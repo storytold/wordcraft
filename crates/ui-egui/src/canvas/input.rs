@@ -43,9 +43,10 @@ pub(crate) fn release_document_selection(app: &mut WordApp) {
 }
 
 impl CanvasState {
-    /// True while a mouse drag-select is in progress (the mini toolbar waits for mouse-up).
+    /// True while the mouse drags out a selection or drags selected text (the mini toolbar waits
+    /// for mouse-up).
     pub fn drag_selecting(&self) -> bool {
-        self.dragging
+        self.dragging || self.dragging_text()
     }
 }
 
@@ -81,9 +82,14 @@ struct PagePointer<'a> {
     clicks: u8,
 }
 
+/// The modifiers of a tool's pointer as egui's.
+fn egui_mods(m: craft::keymap::Mods) -> egui::Modifiers {
+    egui::Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd }
+}
+
 /// The page under `p` and the point on it. With Hide White Space the pages' rects overlap in the margins it hides: a
 /// point there belongs to the page whose shown band is nearest, so a click just past one page's text is still on it.
-fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
+pub(super) fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
     let away = |pl: &PlacedPage| {
         let y = p.y - pl.rect.min.y;
         (pl.band.0 - y).max(0.0).max(y - pl.band.1)
@@ -207,8 +213,7 @@ impl CanvasTool for PageTextTool<'_> {
         };
         let story = self.app.session.sel.focus.story;
         let pp = PagePointer { layout: &layout, page, x, y, story, clicks };
-        let m = pointer.mods;
-        let mods = egui::Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.cmd };
+        let mods = egui_mods(pointer.mods);
         if skip_equation_or_outline(self.app, &pp) {
             return ended();
         }
@@ -217,7 +222,8 @@ impl CanvasTool for PageTextTool<'_> {
         handle_primary_press(self.app, &pp, mods, hf_zone, hf_enter);
         // A press in the header or footer band keeps the gesture: its release decides a double-click there
         // (`handle_completed_click` enters the header or footer), and a tool that is done gets no release.
-        if over_text || self.app.canvas.dragging || hf_zone.is_some() { ToolAction::Claimed } else { ToolAction::Done }
+        let held = self.app.canvas.text_drop.is_some();
+        if over_text || held || self.app.canvas.dragging || hf_zone.is_some() { ToolAction::Claimed } else { ToolAction::Done }
     }
 
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
@@ -225,6 +231,12 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(mut g) = self.app.canvas.object_gesture.take() {
             g.drag(self.app, &layout, self.body, pointer, cx);
             self.app.canvas.object_gesture = Some(g);
+            return;
+        }
+        // Held selected text follows the pointer, inside the view so the edge autoscroll moves the drop point on.
+        if self.app.canvas.text_drop.is_some() {
+            let mods = egui_mods(pointer.mods);
+            super::text_drop::drag(self.app, &layout, self.body.pages, cx.rect.clamp(pointer.pos), mods);
             return;
         }
         if !self.app.canvas.dragging {
@@ -246,6 +258,10 @@ impl CanvasTool for PageTextTool<'_> {
                 self.app.canvas.unit_drag = None;
                 return;
             }
+        }
+        let mods = egui_mods(pointer.mods);
+        if super::text_drop::release(self.app, pointer.pos, mods, self.body.view.rect) {
+            return;
         }
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
             let story = self.app.session.sel.focus.story;
@@ -276,6 +292,8 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(g) = self.app.canvas.object_gesture.take() {
             g.cancel(self.app);
         }
+        // Escape during a text drag: the text stays where it was (#2449).
+        self.app.canvas.text_drop = None;
         self.app.canvas.dragging = false;
         self.app.canvas.column_drag = None;
         self.app.canvas.unit_drag = None;
@@ -285,6 +303,7 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some(g) = self.app.canvas.object_gesture() {
             g.paint(&*self.app, draw, self.body);
         }
+        super::text_drop::paint(&*self.app, &self.layout, self.body, draw);
     }
 
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
@@ -292,6 +311,11 @@ impl CanvasTool for PageTextTool<'_> {
         let Some(pointer) = cx.pointer else { return text() };
         if let Some(c) = ObjectGesture::cursor(&*self.app, &self.layout, self.body, pointer.pos, pointer.mods) {
             return c;
+        }
+        // Dragged text shows Move, or Copy with the copy key held (#2449).
+        if self.app.canvas.dragging_text() {
+            let copy = super::text_drop::copy_key(egui_mods(cx.mods));
+            return Cursor::System(if copy { CursorIcon::Copy } else { CursorIcon::Move });
         }
         // Off the paper the arrow shows, except while a drag that began on the page is still held.
         let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) else {
@@ -309,6 +333,13 @@ impl CanvasTool for PageTextTool<'_> {
         // A text box's own link only follows when Shift is not held; inner text links follow either way.
         if pointer.mods.cmd && self.link_at(pointer.pos, !pointer.mods.shift).is_some() {
             return Cursor::System(CursorIcon::PointingHand);
+        }
+        // Over selected text that can be dragged, the arrow shows, as in Word (#2449).
+        if !self.app.canvas.dragging
+            && self.app.canvas.text_drop.is_none()
+            && super::text_drop::on_selected_text(&*self.app, &self.layout, page, x, y)
+        {
+            return Cursor::System(CursorIcon::Default);
         }
         text()
     }
@@ -470,6 +501,15 @@ fn handle_primary_press(
         && let Some(link) = link_under(app, layout, page, x, y, &pos)
     {
         follow_link(app, link);
+        return true;
+    }
+    // A press on the selected text holds it: a drag moves it, a click puts the caret there (#2449).
+    if clicks == 1
+        && story == app.session.sel.focus.story
+        && super::text_drop::picks_up(mods)
+        && super::text_drop::on_selected_text(app, layout, page, x, y)
+    {
+        super::text_drop::hold(app, pos, page, mods);
         return true;
     }
     let pj = serde_json::to_value(&pos).unwrap_or_default();

@@ -291,6 +291,7 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.typingReplacesSelection", Bool(prefs.typing_replaces_selection)),
                 ("advanced.insertKeyOvertype", Bool(prefs.insert_key_overtype)),
                 ("advanced.overtype", Bool(prefs.overtype)),
+                ("advanced.dragAndDrop", Bool(prefs.drag_and_drop)),
                 ("advanced.alignmentGuides", Bool(ui.alignment_guides)),
                 ("advanced.recentCount", Int(ui.recent_shown() as i64)),
                 ("advanced.units", Choice("auto".to_string())),
@@ -565,6 +566,7 @@ impl PreferencesModel for OptionsModel<'_> {
                     b("advanced.typingReplacesSelection", tl!("Typing replaces selected text"), prefs.typing_replaces_selection),
                     b("advanced.insertKeyOvertype", tl!("Use the Insert key to switch overtype on and off"), prefs.insert_key_overtype),
                     b("advanced.overtype", tl!("Overtype (typing replaces the characters after the caret)"), prefs.overtype),
+                    b("advanced.dragAndDrop", tl!("Allow text to be dragged and dropped"), prefs.drag_and_drop),
                     b("advanced.alignmentGuides", tl!("Show alignment guides when moving pictures and shapes"), app.ui.alignment_guides).help(tl!(
                         "Moved objects snap to the page's edges and centre, the margins and other objects. Hold Alt to move freely."
                     )),
@@ -702,6 +704,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("advanced.typingReplacesSelection", Bool(v)) => self.options(json!({"typingReplacesSelection": v})),
             ("advanced.insertKeyOvertype", Bool(v)) => self.options(json!({"insertKeyOvertype": v})),
             ("advanced.overtype", Bool(v)) => self.options(json!({"overtype": v})),
+            ("advanced.dragAndDrop", Bool(v)) => self.options(json!({"dragAndDrop": v})),
             ("advanced.alignmentGuides", Bool(v)) => self.run("ui.alignmentGuides", json!({"value": v})),
             ("advanced.recentCount", Int(n)) => self.app.ui.recent_count = n.clamp(0, crate::MAX_RECENT as i64) as _,
             ("advanced.units", Choice(c)) => self.options(json!({"units": c})),

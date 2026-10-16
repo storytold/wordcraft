@@ -18,6 +18,7 @@ fn rest_for_tip(h: &mut H) {
 
 mod markup;
 mod overlays;
+mod text_drop;
 
 /// A double-click in the body while editing a header closes the header and ends the gesture.
 #[test]
@@ -1259,6 +1260,8 @@ fn holding_command_over_a_link_shows_the_hand_cursor() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here")), Default::default());
     a.run("select.text", json!({"text": "here"})).unwrap();
     a.run("insert.link", json!({"url": "https://example.com/"})).unwrap();
+    // Off the link: over selected text the arrow shows, as the text can be dragged (#2449).
+    a.run("select.collapse", json!({})).unwrap();
     a.run("view.commentsPane", json!({"value": false})).unwrap();
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
         |ui, app: &mut WordApp| {
