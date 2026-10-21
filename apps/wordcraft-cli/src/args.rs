@@ -28,8 +28,9 @@ pub(crate) enum Command {
     /// `--update-fields` refreshes unlocked fields before saving (if protection blocks updates, they are skipped with a
     /// warning). An .xml file is a Word XML Document (Flat OPC), or with `--format wordml2003` a Word 2003 XML Document.
     /// `--markup` (Print Markup) puts comments beside each page and tracked changes in pdf/png, and a comment list in
-    /// html/md/txt. `--strict` (pdf or png output only) writes nothing and exits 1 if a character can't be drawn or a
-    /// picture is missing or undecodable; the report is on stderr, with one JSON line.
+    /// html/md/txt. `--form-fields` gives a pdf fillable fields for the form fields and content controls. `--strict`
+    /// (pdf or png output only) writes nothing and exits 1 if a character can't be drawn or a picture is missing or
+    /// undecodable; the report is on stderr, with one JSON line.
     #[command(after_help = EXIT_STATUS)]
     Convert(ConvertArgs),
     /// Pages, words, paragraphs and properties (JSON)
@@ -148,6 +149,9 @@ pub(crate) struct ConvertArgs {
     /// For pdf or png output: write nothing and fail if a character can't be drawn or a picture is missing
     #[arg(long)]
     pub(crate) strict: bool,
+    /// For pdf output: fillable fields for the form fields and content controls
+    #[arg(long = "form-fields")]
+    pub(crate) form_fields: bool,
     /// Write locked radio labels in a Word copy when editable radio groups cannot be preserved.
     #[arg(long)]
     pub(crate) flatten_radio_controls: bool,
