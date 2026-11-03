@@ -392,6 +392,11 @@ impl<'a> Shaped<'a> {
                 },
                 _ => w,
             };
+            // Word keeps the height in whole twips and drops the rest of the EMUs: 2007874 EMU
+            // (3161.99tw) is drawn 158.05pt high, and only that has to fit above the bottom margin
+            // (Word for Mac and Windows). Back to whole EMUs first: f32 points keep them to the EMU
+            // for pictures up to a page high.
+            let h = (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32;
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
             let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and
