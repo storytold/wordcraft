@@ -7598,7 +7598,13 @@ fn body_lines(l: &DocLayout, text: &str) -> Vec<String> {
     l.pages
         .iter()
         .flat_map(|p| &p.items)
-        .filter_map(|it| if let Placed::Lines { para, l0, l1, .. } = it { Some(para.lines[*l0..*l1].iter().map(|line| text[line.start..line.stop].to_string())) } else { None })
+        .filter_map(|it| {
+            if let Placed::Lines { para, l0, l1, .. } = it {
+                Some(para.lines[*l0..*l1].iter().map(|line| text[line.start..line.stop].to_string()))
+            } else {
+                None
+            }
+        })
         .flatten()
         .collect()
 }
