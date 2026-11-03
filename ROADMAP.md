@@ -165,6 +165,7 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 
 ## Progress log
 
+- 2026-11-03: Security: removing a Zotero citation that was alone in a note finds the note's reference mark in one pass over each paragraph's objects, instead of counting the objects before every mark again. Readiness unchanged.
 - 2026-11-23: A double-click in a footnote or endnote selects the word, and a triple-click the paragraph, as in the body (#6290). The canvas took any story other than the body or a text box, outside the header and footer area, for a header or footer being left: the press selected nothing and the release ran Close Header and Footer, putting the caret back in the body.
 - 2026-11-17: Review › Compare: a paragraph taken from the revised document keeps its list. Its list reference was the revised document's own id, which in the result named another list or none, so the number was lost or wrong; it now names the result's list, the original's where the definitions match, so the numbers continue (#6900). Readiness unchanged.
 
