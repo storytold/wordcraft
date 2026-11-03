@@ -144,6 +144,9 @@ pub struct Cluster {
     pub obj_d: f32,
     /// The cluster is a decimal separator (decimal tabs align on it).
     pub dot: bool,
+    /// The kerning between this cluster and the next (part of `adv`, usually negative): a line
+    /// that ends between them lays the cluster out without it.
+    pub kern: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

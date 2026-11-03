@@ -894,7 +894,7 @@ impl Scan {
             0.0
         };
         let fits = absorbs
-            || self.x + advance - pl.auto_space_after(j) <= self.right_edge + shrink + 0.01
+            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
         if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
@@ -1057,6 +1057,17 @@ impl Scan {
             self.x = bx;
             self.j = b;
         }
+    }
+}
+
+/// The kerning cluster `j` loses when the line ends after it inside a word: Word measures a line's
+/// last letter without its pair with the letter that goes on to the next line (a cell's width
+/// swept a twip at a time in Word: the letters before a broken kerning pair fit only where they
+/// fit on their own, without the pair).
+fn line_end_kern(pl: &ParaLayout, j: usize) -> f32 {
+    match (pl.clusters.get(j), pl.clusters.get(j + 1)) {
+        (Some(c), Some(next)) if next.kind == ClKind::Text => c.kern,
+        _ => 0.0,
     }
 }
 

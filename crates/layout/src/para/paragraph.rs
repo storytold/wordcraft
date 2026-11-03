@@ -62,6 +62,7 @@ impl Slot {
             obj_h,
             obj_d,
             dot: false,
+            kern: 0.0,
         }
     }
 }
