@@ -139,6 +139,15 @@ impl<'a> Builder<'a> {
         // the height Word gives it.
         let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
             Some((a, d)) => (a * face.upem, d * face.upem),
+            // A character Times New Roman or its metric twin lacks: the twin lacks more than
+            // Times New Roman ("‒", "₽" in Liberation Serif), so the line is as tall as the run's
+            // font, as with Times New Roman in Word, not as the taller fallback. East Asian text
+            // keeps its face's height.
+            None if face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian() => {
+                let (a, d) = wordcraft_fonts::word::line_metrics(&r.face);
+                let k = face.upem / r.face.upem.max(1.0);
+                (a * k, d * k)
+            }
             None => wordcraft_fonts::word::line_metrics(&face),
         };
         let k = size as f64 / face.upem.max(1.0);
@@ -606,6 +615,11 @@ impl<'a> Builder<'a> {
         self.clusters.push(Cluster { start, end, adv, kind: ClKind::Text, style, g0, g1, break_after: false, obj_h: 0.0, obj_d: 0.0, dot: false });
         Some(k)
     }
+}
+
+/// Times New Roman or one of its metric twins.
+fn is_times_twin(family: &str) -> bool {
+    ["Times New Roman", "Liberation Serif", "Tinos"].iter().any(|f| family.eq_ignore_ascii_case(f))
 }
 
 /// Lay out an `EQ \o` field (ECMA-376 Part 1 §17.16.5.20): its arguments drawn on top of one

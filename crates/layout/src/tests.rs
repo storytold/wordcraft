@@ -21,6 +21,7 @@ mod pages;
 mod styleref;
 mod table_contact;
 mod textbox;
+mod times_twin_fallback;
 mod vertical;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
