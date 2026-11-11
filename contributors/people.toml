@@ -220,3 +220,6 @@ sync_github_name = true
 
 [people.StrajnarFilip]
 real_name = "Filip Strajnar"
+
+[people.johanneswilm]
+real_name = "Johannes Wilm"
