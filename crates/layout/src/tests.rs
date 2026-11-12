@@ -7592,6 +7592,34 @@ fn no_line_break_right_after_a_slash() {
     assert!(lines > 10, "{lines} lines");
 }
 
+#[test]
+fn multiple_spacing_adds_a_multiple_of_the_tallest_run_not_of_the_mixed_line() {
+    // A line mixing fonts is taller than either font's own line; Word adds (m - 1) x the tallest
+    // run's own height to it, not (m - 1) x the line's (Word for Mac and Windows: 10pt Times New
+    // Roman with 10pt Courier New, 18.09pt at 1.5 spacing where 1.5 x the 12.34pt line gives 18.51).
+    let font = |(f, size): (&str, f32)| wordcraft_doc::CharProps { font: Some(f.into()), size: Some(size), ..Default::default() };
+    let height = |fonts: &[(&str, f32)], m: f32| {
+        let mut p = wordcraft_doc::Paragraph::with_text("run ", font(fonts[0]));
+        for &f in &fonts[1..] {
+            p.append(wordcraft_doc::Paragraph::with_text("run ", font(f)));
+        }
+        p.props = ParaProps { line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(m)), ..Default::default() };
+        let mut d = Document::new();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = lay(&d);
+        l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.lines[0].height) } else { None }).unwrap()
+    };
+    // The larger sans has the taller ascent, the serif the deeper descent.
+    let (sans, serif) = (("Inter", 12.0), ("Source Serif 4", 10.5));
+    let tallest = height(&[sans], 1.0).max(height(&[serif], 1.0));
+    let mixed = height(&[sans, serif], 1.0);
+    assert!(mixed > tallest + 0.1, "the fonts don't make a taller line together: {mixed} vs {tallest}");
+    for m in [1.5, 2.0] {
+        let got = height(&[sans, serif], m);
+        assert!((got - (mixed + (m - 1.0) * tallest)).abs() < 0.01, "{m}: {got}, line {mixed}, tallest run {tallest}");
+    }
+}
+
 /// #2963: a word after a slash ("caption /заполняется") wraps whole, as in Word. UAX #14 forbids a
 /// break between the space and the slash, and the break after the slash is dropped (Word keeps
 /// "and/or" whole), so the slash word had no break before it and split between two letters.

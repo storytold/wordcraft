@@ -411,7 +411,7 @@ impl<'e> Breaker<'e> {
     /// tallest picture on it (which sits on the baseline).
     fn extents(&self, pl: &ParaLayout, (c0, c1): (usize, usize)) -> Extents {
         let rp = &self.rp;
-        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false };
+        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
@@ -455,6 +455,7 @@ impl<'e> Breaker<'e> {
             };
             ex.asc = ex.asc.max(a);
             ex.desc = ex.desc.max(d);
+            ex.single = ex.single.max(a + d);
             any = true;
             // Text needs its descent below the line; so do inline math (an object with its own
             // descent) and a check box. A line break ending the line is no text.
@@ -472,7 +473,7 @@ impl<'e> Breaker<'e> {
     /// The line's height, baseline and text extent.
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
-        let Extents { mut asc, mut desc, obj_asc, obj_desc, text } = self.extents(pl, range);
+        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
         let mut text_natural = asc + desc;
         let font_desc = desc;
         desc = desc.max(obj_desc);
@@ -518,6 +519,10 @@ impl<'e> Breaker<'e> {
                 }
             }
         }
+        // Multiple spacing adds (m - 1) x the tallest of the line's runs, not of the line: a line
+        // mixing fonts is as much taller as its runs' extents make it, once (Word for Mac and
+        // Windows: 10 pt Times New Roman with 10 pt Courier New at 1.5 and double spacing).
+        let leading = if single > 0.0 && !pictures_alone { single.min(text_natural) } else { text_natural };
         // Keep the picture floor independent of list-label metrics.
         let natural = asc + desc;
         let pictures = if obj_asc > asc { obj_asc + desc } else { 0.0 };
@@ -526,7 +531,9 @@ impl<'e> Breaker<'e> {
         let (height, centred) = match (rp.line_spacing, grid) {
             (LineSpacing::Multiple(m), Some(g)) => ((g.snap_height(natural) * m).max(g.snap_height(pictures)), true),
             (LineSpacing::AtLeast(v), Some(g)) => (g.snap_height(natural.max(pictures)).max(v), true),
-            (LineSpacing::Multiple(m), None) => ((text_natural * m + label_extra).max(text_pictures + (m - 1.0).max(0.0) * text_natural), false),
+            (LineSpacing::Multiple(m), None) => {
+                ((text_natural + (m - 1.0) * leading + label_extra).max(text_pictures + (m - 1.0).max(0.0) * text_natural), false)
+            }
             (LineSpacing::AtLeast(v), None) => (natural.max(text_pictures).max(v), false),
             (LineSpacing::Exactly(v), _) => (v, false),
         };
@@ -699,6 +706,8 @@ struct Extents {
     obj_desc: f32,
     /// Whether the line holds text besides its pictures (spaces and tabs don't count).
     text: bool,
+    /// The tallest of its runs' own heights (ascent plus descent): the multiple's leading.
+    single: f32,
 }
 
 /// A line's height and baseline, and the extent of its text.
