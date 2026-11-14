@@ -284,6 +284,21 @@ fn recovery_restore_opens_beside_unsaved_work_without_autosave_permission() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn template_search_matches_labels_case_insensitively() {
+    let ids = |q: &str| super::matching_templates(q).into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(""),
+        ["blank", "sample", "letter", "resume", "report", "memo", "agenda", "minutes", "invoice", "cover-letter", "proposal", "flyer"]
+    );
+    assert_eq!(ids("  LETTER "), ["letter", "cover-letter"]);
+    assert_eq!(ids("re"), ["resume", "report"]);
+    assert_eq!(ids("meeting"), ["agenda", "minutes"]);
+    assert_eq!(ids("INVOICE"), ["invoice"]);
+    assert_eq!(ids("résumé"), ["resume"]);
+    assert!(ids("no such template").is_empty());
+}
+
 fn personal_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("wc-ui-personal-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
