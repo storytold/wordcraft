@@ -162,13 +162,20 @@ pub(crate) fn show(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBo
     if found.is_empty() {
         return;
     }
+    let multi_section = app.session.doc.sections().len() > 1;
     let lines: Vec<ScreenBoundary> = found
         .iter()
         .filter_map(|b| {
             let placed = body.pages.iter().find(|p| p.page == b.page)?;
             let page = layout.pages.get(b.page)?;
             let at = |x: f32| placed.to_screen(Point::new(f64::from(x), f64::from(b.y)));
-            Some(ScreenBoundary { from: at(0.0), to: at(page.w), body_left: at(page.body.x).x, header: b.header, section: Some(page.section) })
+            Some(ScreenBoundary {
+                from: at(0.0),
+                to: at(page.w),
+                body_left: at(page.body.x).x,
+                header: b.header,
+                section: multi_section.then_some(page.section),
+            })
         })
         .collect();
     if !lines.is_empty() {
