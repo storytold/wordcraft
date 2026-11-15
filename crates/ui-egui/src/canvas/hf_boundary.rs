@@ -53,6 +53,7 @@ pub(in crate::canvas) struct ScreenBoundary {
     to: Pos2,
     body_left: f32,
     header: bool,
+    section: Option<usize>,
 }
 
 /// The look of the boundaries.
@@ -128,18 +129,25 @@ impl Component for HeaderFooterBoundaries<'_> {
             // Just outside the body, so the line never crosses the body's first or last line of text.
             let y = if b.header { b.from.y - style.offset } else { b.from.y + style.offset };
             draw.dashed(&[pos2(b.from.x, y), pos2(b.to.x, y)], draw.dashes(), StrokeWidth::Thin, style.line);
+            let top = if b.header { y } else { y - style.tab_height };
             // The tab hangs from the line toward the body, in the left margin, so it covers neither the
             // header's or footer's text nor the body's. Where the margin is too narrow for it (a narrow
             // margin, zoomed far out) only the line shows; the status bar still names the part edited.
             let run = TextRun::new(tab_label(b.header)).role(TypeRole::Caption).color(style.ink);
             let width = draw.layout(&run, f32::INFINITY).galley.size().x + 2.0 * style.pad;
-            if b.from.x + width + style.offset > b.body_left {
-                continue;
+            if b.from.x + width + style.offset <= b.body_left {
+                let tab = Rect::from_min_size(pos2(b.from.x, top), vec2(width, style.tab_height));
+                draw.fill(&PaintShape::Rect(tab, corner), style.tab);
+                draw.text(tab.shrink2(vec2(style.pad, 0.0)), &run);
             }
-            let top = if b.header { y } else { y - style.tab_height };
-            let tab = Rect::from_min_size(pos2(b.from.x, top), vec2(width, style.tab_height));
-            draw.fill(&PaintShape::Rect(tab, corner), style.tab);
-            draw.text(tab.shrink2(vec2(style.pad, 0.0)), &run);
+            if let Some(section) = b.section {
+                let label = crate::i18n::fmt(tl!("Section {n}"), &[("n", &section.saturating_add(1).to_string())]);
+                let run = TextRun::new(label).role(TypeRole::Caption).color(style.ink);
+                let width = draw.layout(&run, f32::INFINITY).galley.size().x + 2.0 * style.pad;
+                let badge = Rect::from_min_size(pos2(b.to.x - width, top), vec2(width, style.tab_height));
+                draw.fill(&PaintShape::Rect(badge, corner), style.tab);
+                draw.text(badge.shrink2(vec2(style.pad, 0.0)), &run);
+            }
         }
     }
 
@@ -160,7 +168,7 @@ pub(crate) fn show(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBo
             let placed = body.pages.iter().find(|p| p.page == b.page)?;
             let page = layout.pages.get(b.page)?;
             let at = |x: f32| placed.to_screen(Point::new(f64::from(x), f64::from(b.y)));
-            Some(ScreenBoundary { from: at(0.0), to: at(page.w), body_left: at(page.body.x).x, header: b.header })
+            Some(ScreenBoundary { from: at(0.0), to: at(page.w), body_left: at(page.body.x).x, header: b.header, section: Some(page.section) })
         })
         .collect();
     if !lines.is_empty() {
