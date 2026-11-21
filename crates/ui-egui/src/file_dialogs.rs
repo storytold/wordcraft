@@ -442,9 +442,8 @@ impl WordApp {
     fn finish_document_pick(&mut self, path: &str, result: Result<Value, String>) -> Result<Value, String> {
         if let Err(error) = &result
             && !self.has_document()
+            && self.open_backstage(Some("open"))
         {
-            self.ui.backstage = true;
-            self.ui.backstage_page = "open".into();
             self.backstage_state.open_error = None;
             self.backstage_state.browse_error = Some(Self::open_failure_message(path, error));
         } else {

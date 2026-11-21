@@ -48,7 +48,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     };
     // The controls at the end give way in a narrow window (#5886): the step that fits the room the leading controls
     // left in the last pass.
-    let step = app.chrome.title_fit.step();
+    let step = app.chrome_open.title_fit.step();
     // The bar runs the leading closure and then the trailing one, never one inside the other
     // (`TitleBar::show_titled`), so each borrow below succeeds.
     let app = RefCell::new(app);
@@ -73,7 +73,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         // is the room it has, less a gap on either side of the title's place between them.
         let span = if super::interface_direction().is_rtl() { l.min.x - t.min.x } else { t.max.x - l.max.x };
         let room = span - TITLE_FIT_GAP;
-        if a.chrome.title_fit.note(step, t.width(), room) {
+        if a.chrome_open.title_fit.note(step, t.width(), room) {
             ui.ctx().request_repaint();
         }
     }
@@ -188,14 +188,14 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, height: f32, enabled: bool) -> egu
         .glyphs(GlyphRole::Lead)
         .enabled(enabled)
         .show_at(ui, place);
-    let mut open = app.chrome.undo;
+    let mut open = app.chrome_open.undo;
     if out.response.clicked() {
         open = !open;
     }
-    let was_open = app.chrome.undo;
+    let was_open = app.chrome_open.undo;
     // Through the exit fade the list draws what it had when it closed.
-    let closing = if open { None } else { app.chrome.undo_closing.take() };
-    let mut mark = closing.as_ref().map_or(app.chrome.undo_mark, |(_, m)| *m);
+    let closing = if open { None } else { app.chrome_open.undo_closing.take() };
+    let mut mark = closing.as_ref().map_or(app.chrome_open.undo_mark, |(_, m)| *m);
     let mut picked = None;
     let mut drawn = None;
     Popover::new(tl!("Undo History").to_string(), Bind::bound(&mut open)).opened_by(&out.response).show(ui, |ui, cx| {
@@ -227,9 +227,9 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, height: f32, enabled: bool) -> egu
             }
         }
     });
-    app.chrome.undo = open;
-    app.chrome.undo_mark = if open { mark } else { UndoMark::default() };
-    app.chrome.undo_closing = match (open, was_open) {
+    app.chrome_open.undo = open;
+    app.chrome_open.undo_mark = if open { mark } else { UndoMark::default() };
+    app.chrome_open.undo_closing = match (open, was_open) {
         (true, _) => None,
         (false, true) => drawn.map(|l| (l, mark)),
         (false, false) => closing,
@@ -313,15 +313,18 @@ fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
             let _ = app.run("ui.discord", json!({}));
         }
     }
-    let initials: String = app.session.user_initials().chars().take(2).collect();
-    let out = Avatar::new(app.session.author.clone())
-        .initials(initials)
-        .pressable(true)
-        .tooltip(TooltipSpec::new(format!("{} — {}", app.session.author, tl!("set your name in File › Options"))))
-        .show(ui);
-    if out.clicked {
-        let _ = app.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"}));
+    // The account opens File › Options, so it goes with the File tab (`Chrome`).
+    if app.chrome.file_tab {
+        let initials: String = app.session.user_initials().chars().take(2).collect();
+        let out = Avatar::new(app.session.author.clone())
+            .initials(initials)
+            .pressable(true)
+            .tooltip(TooltipSpec::new(format!("{} — {}", app.session.author, tl!("set your name in File › Options"))))
+            .show(ui);
+        if out.clicked {
+            let _ = app.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"}));
+        }
+        rects.push(out.response.rect);
     }
-    rects.push(out.response.rect);
     super::union(rects)
 }

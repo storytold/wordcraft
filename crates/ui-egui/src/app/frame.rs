@@ -82,8 +82,8 @@ impl WordApp {
     /// shell's regions; a window another command swapped in mid-draw returns none.
     pub(super) fn paint_window(&mut self, ui: &mut egui::Ui) -> ShellRegions {
         crate::announce::expose(self, ui.ctx());
-        if self.chrome.ribbon_context_menu {
-            self.chrome.ribbon_context_menu_tick = self.chrome.ribbon_context_menu_tick.wrapping_add(1);
+        if self.chrome_open.ribbon_context_menu {
+            self.chrome_open.ribbon_context_menu_tick = self.chrome_open.ribbon_context_menu_tick.wrapping_add(1);
         }
         // Keep chrome slots mounted in MemoView (preserving egui::Id) while forcing live runs
         // when focus sits outside the canvas or an AccessKit action arrives so Tab traversal,
@@ -91,10 +91,10 @@ impl WordApp {
         let chrome_focus_live = (!self.canvas.focused(ui.ctx()) && ui.ctx().memory(|m| m.focused()).is_some())
             || ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(_))));
         if chrome_focus_live {
-            self.chrome.focus_tick = self.chrome.focus_tick.wrapping_add(1);
+            self.chrome_open.focus_tick = self.chrome_open.focus_tick.wrapping_add(1);
         }
         // The status bar replays on this count; the layout is cached, and the bar reads it anyway.
-        self.chrome.page_total = if self.has_document() { self.session.layout().pages.len() } else { 0 };
+        self.chrome_open.page_total = if self.has_document() { self.session.layout().pages.len() } else { 0 };
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
@@ -107,7 +107,11 @@ impl WordApp {
             .dropped(Bind::given(dropped))
             .window_title(self.window_title())
             .page(self.ui.backstage, crate::backstage::scope(), |_| None, crate::backstage::show)
-            .title_bar_if(mode != craft::ui::shell::ScreenMode::Focus, WordApp::title_bar_slot_version, chrome::title_bar::show)
+            .title_bar_if(
+                self.chrome.title_bar && mode != craft::ui::shell::ScreenMode::Focus,
+                WordApp::title_bar_slot_version,
+                chrome::title_bar::show,
+            )
             .top(Slot::new("screenBar").screen_bar(), WordApp::screen_bar_slot_version, chrome::screen_bar::show)
             // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
             // default size is one options bar high and lays its content in one line, which put the groups beside the
@@ -181,7 +185,7 @@ impl WordApp {
             !self.ui.backstage && (out.screen_mode == craft::ui::shell::ScreenMode::Standard || self.ribbon_dropped) && !out.panels_hidden;
         let ribbon = match ribbon_out.into_inner() {
             Some(r) => {
-                self.chrome.last_ribbon = Some(craft::menu::RibbonOutput {
+                self.chrome_open.last_ribbon = Some(craft::menu::RibbonOutput {
                     shown: r.shown.clone(),
                     picked: None,
                     tab_ids: r.tab_ids.clone(),
@@ -192,8 +196,8 @@ impl WordApp {
                 r
             }
             None if ribbon_visible => {
-                self.chrome.ribbon_context_menu = false;
-                match &self.chrome.last_ribbon {
+                self.chrome_open.ribbon_context_menu = false;
+                match &self.chrome_open.last_ribbon {
                     Some(r) => craft::menu::RibbonOutput {
                         shown: r.shown.clone(),
                         picked: None,
@@ -206,8 +210,8 @@ impl WordApp {
                 }
             }
             None => {
-                self.chrome.ribbon_context_menu = false;
-                self.chrome.last_ribbon = None;
+                self.chrome_open.ribbon_context_menu = false;
+                self.chrome_open.last_ribbon = None;
                 ribbon::no_ribbon()
             }
         };

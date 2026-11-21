@@ -119,7 +119,7 @@ pub(crate) use app::works_without_document;
 pub use app::fonts::ui_fonts;
 #[cfg(any(windows, unix))]
 pub use printing::native_print_papers;
-pub use services::{PrintPaper, Services};
+pub use services::{Chrome, PrintPaper, Services};
 pub use state::{AutoSaveBlock, keeps_everything};
 
 /// A status-bar message and when it stops showing.
@@ -421,6 +421,8 @@ pub struct WordApp {
     /// Shared like the recent list itself, so a change of agent access invalidates every window.
     pub(crate) recent_details: backstage::RecentDetails,
     pub services: Services,
+    /// The window chrome to draw (see [`Chrome`]).
+    pub chrome: Chrome,
     /// The app's host: files, jobs, settings sections and the language, shared with the framework.
     pub(crate) host: std::sync::Arc<craft::host::Host>,
     /// The saved preferences' store, shared with the host.
@@ -615,7 +617,7 @@ pub struct WordApp {
     /// thread (#8823): each reports how it went to this window. Per window.
     open_with: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// The open state of the Quick Access Toolbar menu, the undo list, the status menus and the missing-fonts box.
-    pub(crate) chrome: chrome::ChromeOpen,
+    pub(crate) chrome_open: chrome::ChromeOpen,
     /// The File page's state.
     pub(crate) backstage_state: backstage::BackstageState,
     /// File › Options' state.

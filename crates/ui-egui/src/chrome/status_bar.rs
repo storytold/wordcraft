@@ -32,7 +32,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
     // The controls give way in a narrow window (#5886): the step that fits the room the page left them in the last
     // pass.
-    let step = app.chrome.status_fit.step();
+    let step = app.chrome_open.status_fit.step();
     // The bar runs its body and its trailing region one after the other, never one inside the other, so each
     // borrow below succeeds.
     let app = RefCell::new(app);
@@ -55,7 +55,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         // When the readouts after the page fit at their least, the bar narrows them instead of scrolling them, the
         // page last: a page it cut means this step leaves the readouts too little room, whatever the room says.
         let width = if page.width() + 0.5 < whole { group.width().max(room + 1.0) } else { group.width() };
-        if a.chrome.status_fit.note(step, width, room) {
+        if a.chrome_open.status_fit.note(step, width, room) {
             ui.ctx().request_repaint();
         }
     }

@@ -1712,7 +1712,7 @@ fn typing_after_a_ribbon_tab_click_goes_into_a_child_windows_document() {
     frame(&mut a, vec![]);
     assert_ne!(a.active_viewport(), ViewportId::ROOT);
     let mut click_and_type = |a: &mut WordApp, name: &str, typed: &str| {
-        let controls = a.chrome.last_ribbon.as_ref().and_then(|ribbon| ribbon.controls.clone()).expect("the window shows a ribbon");
+        let controls = a.chrome_open.last_ribbon.as_ref().and_then(|ribbon| ribbon.controls.clone()).expect("the window shows a ribbon");
         let called = |said: &str| said.split_whitespace().eq(name.split_whitespace());
         let shown = controls.elements.iter().find(|e| e.facts.as_ref().and_then(|f| f.name.as_deref()).is_some_and(called));
         let pos = shown.unwrap_or_else(|| panic!("the ribbon shows {name}")).rect.center();
