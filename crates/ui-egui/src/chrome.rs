@@ -259,14 +259,14 @@ impl WordApp {
         }
         if unit == StatusCount::Words {
             let doc_id = self.session.document_id();
-            if let Some((cached_doc, cached_key, words)) = self.chrome.status_words
+            if let Some((cached_doc, cached_key, words)) = self.chrome_open.status_words
                 && cached_doc == doc_id
                 && cached_key == key
             {
                 return words;
             }
             let words = self.session.word_count();
-            self.chrome.status_words = Some((doc_id, key, words));
+            self.chrome_open.status_words = Some((doc_id, key, words));
             return words;
         }
         self.cached_status_counts().in_unit(unit)
@@ -281,7 +281,7 @@ impl WordApp {
         if self.status_counts.0 != key {
             let text = self.session.counted_text();
             let words = self.session.word_count();
-            self.chrome.status_words = Some((self.session.document_id(), key, words));
+            self.chrome_open.status_words = Some((self.session.document_id(), key, words));
             self.status_counts =
                 (key, StatusCounts { words, chars: wordcraft_doc::count_chars(&text), chars_no_spaces: wordcraft_doc::count_chars_no_spaces(&text) });
         }
