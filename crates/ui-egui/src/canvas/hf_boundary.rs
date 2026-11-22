@@ -171,7 +171,7 @@ pub(crate) fn show(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBo
             let at = |x: f32| placed.to_screen(Point::new(f64::from(x), f64::from(b.y)));
             Some(ScreenBoundary {
                 from: at(0.0),
-                to: at(page.w),
+                to: at(page.w - page.markup),
                 body_left: at(page.body.x).x,
                 header: b.header,
                 section: multi_section.then_some(page.section),
