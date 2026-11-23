@@ -820,6 +820,37 @@ fn quitting_from_the_empty_window_asks_about_the_other_windows() {
     assert!(a.quit_requested);
 }
 
+/// Mod+W in a child window with no changes queues `file.close` for the next frame's `run_fired`;
+/// keys delivered to the child while it closes don't reach the document behind it.
+#[test]
+fn keys_after_closing_a_window_go_nowhere() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT);
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+
+    let mac = cfg!(target_os = "macos");
+    let chord = egui::Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Default::default() };
+    let close_shortcut = vec![
+        egui::Event::ModifiersChanged(chord),
+        egui::Event::Key { key: egui::Key::W, physical_key: Some(egui::Key::W), pressed: true, repeat: false, modifiers: chord },
+        egui::Event::Key { key: egui::Key::W, physical_key: Some(egui::Key::W), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ];
+    rig.frame_events(&mut a, Vec::new(), close_shortcut);
+    // `file.close` runs in the next frame's `before_input` (`run_fired`), closing the clean child
+    // before that frame's child events can reach the remaining window.
+    rig.frame_events(&mut a, Vec::new(), vec![egui::Event::Text("x".into())]);
+    assert_eq!(a.window_count(), 1, "the child window closed");
+    rig.frames(&mut a, 2);
+    assert_eq!(text(&a), "First", "keys after closing a window go nowhere");
+}
+
 /// A window whose document closed without the windows following (an agent closed it) isn't
 /// drawn or made active; the next frame closes it.
 #[test]
