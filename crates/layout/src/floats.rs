@@ -163,6 +163,32 @@ pub(crate) fn drawn_size(ctx: &mut Ctx, frame: Option<&PageFrame>, o: &InlineObj
     (w, if fitted == h { h } else { own(fitted) })
 }
 
+/// Clamp a body wrapping float positioned relative to its paragraph or line so it does not rise
+/// above the page's top body edge (`page_top`) in Word 2013+ layout (`compat_mode >= 15`).
+/// Measured in Windows Microsoft Word 16.0.20326.20318 (Letter, 72 pt margins, 72x72 pt
+/// `wrapSquare` float at `posOffset=-72 pt`):
+/// - `relativeFrom="paragraph"`, `compatibilityMode=15`: clamped to `y=72 pt` (`page_top`)
+/// - `relativeFrom="line"`, `compatibilityMode=15`: clamped to `y=72 pt` (`page_top`)
+/// - `relativeFrom="paragraph"`, `compatibilityMode=12`: unclamped (`y=0 pt`)
+/// - `relativeFrom="margin"`, `compatibilityMode=15`: unclamped (`y=0 pt`)
+///
+/// Non-wrapping floats (`BehindText` / `InFrontOfText`) are likewise not clamped.
+///
+/// Shared with engine placement commands (`arrange.bounds`, `arrange.nudge`, `arrange.group`,
+/// `arrange.ungroup`) so body wrapping objects placed above `page_top` keep `Anchor::Page`.
+pub fn clamps_body_para_float(compat_mode: u32, v_rel: Anchor, wrap: Wrap) -> bool {
+    compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT
+        && matches!(v_rel, Anchor::Paragraph | Anchor::Line)
+        && !matches!(wrap, Wrap::Inline | Wrap::BehindText | Wrap::InFrontOfText)
+}
+
+pub(crate) fn clamp_body_para_float(mut r: Rect, float: &Float, page_top: f32, compat_mode: u32) -> Rect {
+    if clamps_body_para_float(compat_mode, float.v_rel, float.wrap) && r.y < page_top {
+        r.y = page_top;
+    }
+    r
+}
+
 /// Where an object of `size` starts on one axis of `area` (start, extent): at `offset` from the
 /// area's start, or aligned in it when `align` is set.
 pub(crate) fn align_in((start, extent): (f32, f32), offset: f32, size: f32, align: Option<FloatAlign>) -> f32 {
@@ -506,7 +532,8 @@ pub(crate) fn place_late(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, oi:
     let Some((w, h, float)) = floating(o) else { return };
     let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let (w, h) = drawn_size(ctx, Some(&frame), o, w, h, float);
-    let rect = float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float);
+    let rect =
+        clamp_body_para_float(float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float), float, pb.page_top, ctx.doc.settings.compat_mode);
     let outline = ctx.wrap_outline(o, (rect.w, rect.h));
     let area = wrap_area(rect, float, outline.as_deref().map(Vec::as_slice)).map(|a| {
         let bounds = a.0;
@@ -596,7 +623,12 @@ fn anchor_floats_but(
             }
             let (w, h) = drawn_size(ctx, Some(&frame), o, w, h, float);
             // Positions relative to the paragraph start above its space before (Word for Windows).
-            let mut r = float_rect(Some(frame), (col_x, width), y0 - before, w, h, float);
+            let mut r = clamp_body_para_float(
+                float_rect(Some(frame), (col_x, width), y0 - before, w, h, float),
+                float,
+                pb.page_top,
+                ctx.doc.settings.compat_mode,
+            );
             let outline = ctx.wrap_outline(o, (r.w, r.h));
             let outline = outline.as_deref().map(Vec::as_slice);
             let mut area = wrap_area(r, float, outline);
@@ -647,6 +679,7 @@ fn anchor_floats_but(
             if float.y < 0.0 && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5 {
                 // Only down: across it stays where it was placed (`settle_early` may have moved it).
                 let moved = Rect { y: float_rect(Some(frame), (col_x, width), top + lead, r.w, r.h, float).y, ..r };
+                let moved = clamp_body_para_float(moved, float, pb.page_top, ctx.doc.settings.compat_mode);
                 // A wrap area moved onto the first line would cover text laid out without it.
                 if area.is_some_and(|(_, b)| b + (moved.y - r.y) > y0 + lead - 0.5) {
                     continue;

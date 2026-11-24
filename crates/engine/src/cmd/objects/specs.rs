@@ -1,4 +1,4 @@
-use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
+use super::arrange::{bounds, copy_to, move_with_text, nudge};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
     adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
@@ -306,20 +306,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("arrange.copyTo", "Copy to", "Layout › Arrange", copy_to)
             .params(r#"{"x": pt, "y": pt, "page"?: n} | {"to": Pos}  (Ctrl+drag: a copy of the selected object lands with its top-left there, or an In Line with Text one at the text position `to`, and is selected; the original and the clipboard stay as they were)"#)
             .when(has_placeable),
-        CommandSpec::new("arrange.nudge", "Nudge", "Layout › Arrange", |s, v| {
-            let d = |k| p::f32(v, k).unwrap_or(0.0).clamp(-MAX_OFFSET, MAX_OFFSET);
-            let (dx, dy) = (d("dx"), d("dy"));
-            if let Some(r) = crate::cmd::canvas::member_nudge(s, dx, dy) {
-                return r;
-            }
-            unalign(s)?;
-            with_float(s, |f| {
-                f.x = (f.x + dx).clamp(-MAX_OFFSET, MAX_OFFSET);
-                f.y = (f.y + dy).clamp(-MAX_OFFSET, MAX_OFFSET);
-            })
-        })
-        .params(r#"{"dx"?: pt, "dy"?: pt}"#)
-        .when(has_floating),
+        CommandSpec::new("arrange.nudge", "Nudge", "Layout › Arrange", nudge)
+            .params(r#"{"dx"?: pt, "dy"?: pt}"#)
+            .when(has_floating),
         CommandSpec::new("arrange.group", "Group", "Layout › Arrange", group)
             .params(r#"{}  (groups the selected pictures, shapes and text boxes: the selected one plus those added with select.addObject)"#)
             .when(can_group),

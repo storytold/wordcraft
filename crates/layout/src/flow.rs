@@ -2,8 +2,9 @@ use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layou
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, continued_exclusions, drawn_size,
-    fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
+    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, WrapArea, anchor_floats, body_wraps, clamp_body_para_float,
+    continued_exclusions, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions,
+    wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
@@ -121,7 +122,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // wrapping says, as the body text after it does.
     // A frame placed from its height (aligned to the bottom or the middle) moves when its text
     // does, and its floats with it: laid out again until it stays put (a few times at most).
-    let mut own = frame_float_areas(ctx, p, page, rect, width);
+    let (mut own, mut floats) = frame_floats(ctx, p, page, rect, pb.page_top);
     let mut settled = own.is_empty();
     for _ in 0..MAX_FRAME_RELAYOUTS {
         if settled {
@@ -132,7 +133,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         let moved = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height(pl.height), &float);
         settled = (moved.y - rect.y).abs() < 0.01 && (moved.x - rect.x).abs() < 0.01;
         rect = moved;
-        own = frame_float_areas(ctx, p, page, rect, width);
+        (own, floats) = frame_floats(ctx, p, page, rect, pb.page_top);
     }
     // Still moving (its text going back and forth around a float): the frame stays where it
     // ended up, and its text goes around the floats there. It is as tall as that text is, so the
@@ -158,17 +159,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let at = ObjFrame { page: Some(page), col: (rect.x, width), para_y: rect.y, table_chr: None, pinned: None, late: None };
     let (behind, front) = place_objects(
         ctx,
-        &ObjectPlacement {
-            story: StoryRef::Body,
-            path: &path,
-            p,
-            pl: &pl,
-            lines: (0, pl.lines.len()),
-            origin,
-            at: &at,
-            floats: &HashMap::new(),
-            depth: 0,
-        },
+        &ObjectPlacement { story: StoryRef::Body, path: &path, p, pl: &pl, lines: (0, pl.lines.len()), origin, at: &at, floats: &floats, depth: 0 },
     );
     // As the flow adds a piece: behind the text at the front, the rest after it, its floating
     // objects raised over the text of the page laid out later.
@@ -193,22 +184,30 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
 /// a frame placed from its height can move each time its text does.
 const MAX_FRAME_RELAYOUTS: usize = 4;
 
-/// The wrap areas of the floating objects of `p`, a paragraph framed at `rect` (`width` wide) on
-/// `page`: each placed as [`place_objects`] places it from the frame.
-fn frame_float_areas(ctx: &mut Ctx, p: &Paragraph, page: PageFrame, rect: wordcraft_geom::Rect, width: f32) -> Vec<WrapArea> {
+/// The placement and wrap areas of the floating objects of `p`, a body paragraph framed at
+/// `rect` on `page`. Text and drawing use the same clamped rects as the body flow.
+fn frame_floats(
+    ctx: &mut Ctx,
+    p: &Paragraph,
+    page: PageFrame,
+    rect: wordcraft_geom::Rect,
+    page_top: f32,
+) -> (Vec<WrapArea>, HashMap<usize, AnchoredFloat>) {
     let left_out = left_out_objects(ctx.doc, p, None, ctx.opts.show_hidden, ctx.hide_deleted);
     let mut areas = Vec::new();
+    let mut floats = HashMap::new();
     for (oi, o) in p.objects.iter().enumerate() {
         let Some((w, h, float)) = floating(o) else { continue };
         if left_out(oi) {
             continue;
         }
         let (w, h) = drawn_size(ctx, Some(&page), o, w, h, float);
-        let r = float_rect(Some(page), (rect.x, width), rect.y, w, h, float);
+        let r = clamp_body_para_float(float_rect(Some(page), (rect.x, rect.w), rect.y, w, h, float), float, page_top, ctx.doc.settings.compat_mode);
+        floats.insert(oi, AnchoredFloat::new(r));
         let outline = ctx.wrap_outline(o, (r.w, r.h));
         areas.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
     }
-    areas
+    (areas, floats)
 }
 /// A closing mark before a continuous section takes no room after content. An otherwise empty
 /// section starting a new page retains its paragraph line.

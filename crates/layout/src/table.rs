@@ -1141,6 +1141,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 it.translate(0.0, dy);
                 items.push(it);
             }
+            let content_end = items.len();
+            let fixed_overflow = t.props.fixed
+                && (c.w - c.margins[1] - c.margins[3] < 4.0
+                    || fixed_cell_object_overflow(items.get(content..content_end).unwrap_or_default(), c.x, c.x + c.w));
             let align = (dy > 0.0).then_some(CellAlign { content: content..items.len(), valign: c.valign, dy, height: align_h });
             let b = c.borders;
             let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
@@ -1200,9 +1204,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 row: ri,
                 cell: ci,
                 story,
-                // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
-                // clips them, as Word does, rather than letting them run past its edges.
-                clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
+                // A fixed table clips cell content when the column is too narrow for text (laid
+                // out 4 pt wide) or an inline object (e.g. an image) overflows the cell's edges.
+                clip: (exact && c.h > span_h + 0.01) || fixed_overflow,
             });
             let top = c.margins[0] + c.borders.top.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             parts.push(CellPart { top, items: first..items.len(), end, align });
@@ -1217,6 +1221,36 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         });
     }
     TableLayout { x, width: total, rows: out }
+}
+
+/// Whether an inline object in a fixed-layout cell reaches past its horizontal edges, including
+/// when the cell turns the line (so the object's height takes up width on the page).
+fn fixed_cell_object_overflow(items: &[Placed], cell_left: f32, cell_right: f32) -> bool {
+    items.iter().any(|it| {
+        let Placed::Lines { x, y, para, l0, l1, turn, .. } = it else { return false };
+        let lines = para.lines.get(*l0..*l1).unwrap_or_default();
+        let Some(first) = lines.first() else { return false };
+        lines.iter().any(|line| {
+            (line.c0..line.c1).any(|k| {
+                let Some(cl) = para.clusters.get(k) else { return false };
+                if !matches!(cl.kind, ClKind::Object(_)) || cl.adv <= 0.0 {
+                    return false;
+                }
+                let (a, b) = if turn.is_turned() {
+                    // The laid-out object's box, in the same line coordinates as inline drawing.
+                    let base = (line.top - first.top) + (line.baseline - line.top);
+                    let top = base - cl.obj_h.max(0.0);
+                    let bottom = top + cl.obj_h + cl.obj_d;
+                    let page_x = |v| crate::placed::turn_point(*turn, *x, *y, 0.0, v).0;
+                    (page_x(top), page_x(bottom))
+                } else {
+                    let (Some(l), Some(r)) = (line.cl_left(k), line.cl_right(k)) else { return false };
+                    (x + l, x + r)
+                };
+                a.min(b) < cell_left - 0.01 || a.max(b) > cell_right + 0.01
+            })
+        })
+    })
 }
 
 /// Split a row at `cut` (points below the row's top) so the part above fits on this page.
