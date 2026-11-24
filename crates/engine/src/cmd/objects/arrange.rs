@@ -1,3 +1,6 @@
+use wordcraft_doc::para::Anchor;
+use wordcraft_layout::hit::ObjectHit;
+
 use super::select::{edit_float, min_size, movable_story, obj_size, select_object, selected_or_text_box, with_obj};
 use super::{CmdError, CmdResult, Float, InlineObject, Pos, Selection, Session, StoryRef, Value, Wrap, json, p};
 
@@ -119,10 +122,11 @@ pub(super) fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Put the object at `pos` with its top-left at (x, y) on `page` (default: where it is), as a
 /// drag does in Word: it floats (an inline object gets Square wrapping) and anchors to the
-/// paragraph under its top edge, positioned relative to that paragraph's column and top. So the
-/// text it lands on flows around it, and it moves with that text. On a page where no paragraph
-/// starts, it anchors to the nearest line and is positioned on the page. Returns the object's
-/// position afterwards.
+/// paragraph under its top edge, positioned relative to that paragraph's column and top (or
+/// vertically to the page when placed above `page_top` in modern compat mode so it is not clamped).
+/// So the text it lands on flows around it, and it moves with that text. On a page where no
+/// paragraph starts, it anchors to the nearest line and is positioned on the page. Returns the
+/// object's position afterwards.
 ///
 /// A drop across pages can be thrown back: while the object sits on its old page it wraps text
 /// away from the paragraph it is anchored to, so once it has moved, that paragraph can move back
@@ -151,7 +155,6 @@ pub(super) fn move_object(s: &mut Session, pos: Pos, page: Option<u64>, x: f32, 
 /// `page` and offset it from there. Objects in headers/footers, or on pages without anchoring
 /// text, retain page-relative anchoring; a body object is placed by its paragraph (#5705).
 fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w, h): (f32, f32)) -> Result<Pos, CmdError> {
-    use wordcraft_doc::para::Anchor;
     if pos.path.depth() > 0 || !movable_story(s, pos.story) {
         return Err(CmdError::Disabled("only objects in the body text, headers and footers can be moved".into()));
     }
@@ -203,16 +206,32 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
     }
     // Then offsets from its paragraph, as laid out with the object there.
     s.touch();
-    let origin = s.layout().object(&at, page).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?.origin;
-    edit_float(s, &at, |f| {
+    let (origin, page_top) = {
+        let lay = s.layout();
+        let hit = lay.object(&at, page).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
+        let top = (!is_unclamped_view(s) && at.path.depth() == 0).then(|| lay.pages.get(hit.page).map(|p| p.body.y)).flatten();
+        (hit.origin, top)
+    };
+    let compat_mode = s.doc.settings.compat_mode;
+    let object = edit_float(s, &at, |f| {
         // On its paragraph now: a page it was anchored to is gone, not only hidden.
         f.page = 0;
         f.h_rel = Anchor::Column;
-        f.v_rel = Anchor::Paragraph;
         f.x = (x - origin.x).clamp(-MAX_OFFSET, MAX_OFFSET);
-        f.y = (y - origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
+        if page_top.is_some_and(|top| y < top) && wordcraft_layout::clamps_body_para_float(compat_mode, Anchor::Paragraph, f.wrap) {
+            // Word 2013+ (compat >= 15) clamps body wrapping Paragraph floats to page_top; keep
+            // Anchor::Page vertically when placed above page_top so moves, bounds, and grouping
+            // preserve the requested visual position.
+            f.v_rel = Anchor::Page;
+            f.y = y.clamp(-MAX_OFFSET, MAX_OFFSET);
+        } else {
+            f.v_rel = Anchor::Paragraph;
+            f.y = (y - origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
+        }
     })?;
-    if let Some(offset) = shifted_float_offset(s, &at, page, y, origin.y) {
+    if object.frame().is_some_and(|(_, _, f)| f.v_rel == Anchor::Paragraph)
+        && let Some(offset) = shifted_float_offset(s, &at, page, y, origin.y)
+    {
         edit_float(s, &at, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
     }
     Ok(at)
@@ -235,41 +254,109 @@ pub(crate) fn shifted_float_offset(s: &mut Session, at: &Pos, page: usize, y: f3
     (hit.page == page && hit.origin.y > old_origin + 0.01 && (hit.rect.y - hit.origin.y - offset).abs() < 0.01).then_some(y - hit.origin.y)
 }
 
+/// Matches layout's non-paginated view modes (`Web | Draft | Outline`), where body float
+/// clamping does not run.
+pub(super) fn is_unclamped_view(s: &Session) -> bool {
+    !s.view.read_mode
+        && matches!(s.view.mode, wordcraft_layout::ViewMode::Web | wordcraft_layout::ViewMode::Draft | wordcraft_layout::ViewMode::Outline)
+}
+
+/// Nudge from the displayed frame, even when making the offsets explicit changes the anchor.
+pub(super) fn nudge(s: &mut Session, v: &Value) -> CmdResult {
+    let limit = |d: f32| d.clamp(-MAX_OFFSET, MAX_OFFSET);
+    let d = |k| limit(p::f32(v, k).unwrap_or(0.0));
+    let (dx, dy) = (d("dx"), d("dy"));
+    if let Some(r) = crate::cmd::canvas::member_nudge(s, dx, dy) {
+        return r;
+    }
+    let (pos, obj) = selected_or_text_box(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
+    let Some((_, _, float)) = obj.frame() else { return Err(CmdError::Disabled("select a floating picture or shape first".into())) };
+    let v_rel = unaligned_v_rel(float);
+    let placement = (!is_unclamped_view(s)
+        && pos.story == StoryRef::Body
+        && pos.path.depth() == 0
+        && wordcraft_layout::clamps_body_para_float(s.doc.settings.compat_mode, v_rel, float.wrap))
+    .then(|| {
+        // Read the frame before unalign: converting a margin alignment to a paragraph offset
+        // can clamp it to the body top before the nudge is applied.
+        let layout = s.layout();
+        let hit = layout.object(&pos, s.page_hint)?;
+        let y = hit.rect.y + dy;
+        let anchor = if y < layout.pages.get(hit.page)?.body.y { Anchor::Page } else { v_rel };
+        let offset = limit(if anchor == Anchor::Page { y } else { y - hit.origin.y });
+        Some((hit, y, anchor, offset))
+    })
+    .flatten();
+    if placement.is_none() {
+        unalign(s, &pos, float)?;
+    }
+    let mut updated = edit_float(s, &pos, |f| {
+        if let Some((hit, _, anchor, offset)) = &placement {
+            unalign_horizontal(f, hit);
+            f.v_rel = *anchor;
+            f.v_align = None;
+            f.y = *offset;
+        } else {
+            f.y = limit(f.y + dy);
+        }
+        f.x = limit(f.x + dx);
+    })?;
+    if let Some((start, y, anchor, offset)) = placement
+        && anchor != Anchor::Page
+        && (float.y < 0.0 || offset < 0.0)
+    {
+        // A negative offset can use the pushed first line instead of the paragraph top. The
+        // nudge can make that placement cover the line, so layout may reject the old origin.
+        s.touch();
+        if let Some(hit) = s.layout().object(&pos, start.page)
+            && hit.page == start.page
+            && (hit.origin.y - start.origin.y).abs() > 0.01
+            && (hit.rect.y - y).abs() > 0.01
+        {
+            updated = edit_float(s, &pos, |f| f.y = limit(y - hit.origin.y))?;
+        }
+    }
+    Ok(json!({"object": serde_json::to_value(updated).unwrap_or(Value::Null)}))
+}
+
+pub(super) fn unaligned_v_rel(float: &Float) -> Anchor {
+    if float.v_align.is_some() && float.v_rel != Anchor::Page { Anchor::Paragraph } else { float.v_rel }
+}
+
+fn unalign_horizontal(float: &mut Float, hit: &ObjectHit) {
+    if float.h_align.is_some() {
+        float.h_align = None;
+        let x = if float.h_rel == Anchor::Page {
+            hit.rect.x
+        } else {
+            float.h_rel = Anchor::Column;
+            hit.rect.x - hit.origin.x
+        };
+        float.x = x.clamp(-MAX_OFFSET, MAX_OFFSET);
+    }
+}
+
 /// Turn the selected floating object's alignment (left, centred, …) into an offset from its
 /// column / paragraph that keeps it where it is, so it can be moved by an offset.
-pub(super) fn unalign(s: &mut Session) -> Result<(), CmdError> {
-    use wordcraft_doc::para::Anchor;
-    let (pos, obj) = selected_or_text_box(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
-    let Some((_, _, float)) = obj.frame() else { return Ok(()) };
+pub(super) fn unalign(s: &mut Session, pos: &Pos, float: &Float) -> Result<(), CmdError> {
     if float.h_align.is_none() && float.v_align.is_none() {
         return Ok(());
     }
-    let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
-    let (ox, oy) = (
-        if float.h_rel == Anchor::Page { hit.rect.x } else { hit.rect.x - hit.origin.x },
-        if float.v_rel == Anchor::Page { hit.rect.y } else { hit.rect.y - hit.origin.y },
-    );
-    edit_float(s, &pos, |f| {
-        if f.h_align.is_some() {
-            f.h_align = None;
-            if f.h_rel != Anchor::Page {
-                f.h_rel = Anchor::Column;
-            }
-            f.x = ox.clamp(-MAX_OFFSET, MAX_OFFSET);
-        }
+    let hit = s.layout().object(pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
+    let oy = if float.v_rel == Anchor::Page { hit.rect.y } else { hit.rect.y - hit.origin.y };
+    edit_float(s, pos, |f| {
+        unalign_horizontal(f, &hit);
         if f.v_align.is_some() {
+            f.v_rel = unaligned_v_rel(f);
             f.v_align = None;
-            if f.v_rel != Anchor::Page {
-                f.v_rel = Anchor::Paragraph;
-            }
             f.y = oy.clamp(-MAX_OFFSET, MAX_OFFSET);
         }
     })?;
     if float.v_align.is_some()
         && float.v_rel != Anchor::Page
-        && let Some(offset) = shifted_float_offset(s, &pos, hit.page, hit.rect.y, hit.origin.y)
+        && let Some(offset) = shifted_float_offset(s, pos, hit.page, hit.rect.y, hit.origin.y)
     {
-        edit_float(s, &pos, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
+        edit_float(s, pos, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
     }
     Ok(())
 }
@@ -278,14 +365,12 @@ pub(super) fn unalign(s: &mut Session) -> Result<(), CmdError> {
 /// follows its paragraph (as layout places any anchor but the page and its margins), rather than
 /// being fixed on the page ("Fix Position on Page").
 pub fn moves_with_text(f: &Float) -> bool {
-    use wordcraft_doc::para::Anchor;
     !matches!(f.v_rel, Anchor::Page | Anchor::Margin | Anchor::TopMargin | Anchor::BottomMargin | Anchor::InsideMargin | Anchor::OutsideMargin)
 }
 
 /// Arrange › Wrap Text › Move with Text / Fix Position on Page: anchor the selected floating
 /// object's vertical position to its paragraph or to the page, keeping it where it is now.
 pub(super) fn move_with_text(s: &mut Session, with_text: bool) -> CmdResult {
-    use wordcraft_doc::para::Anchor;
     let (pos, obj) = selected_or_text_box(s).ok_or_else(|| CmdError::Disabled("no picture or shape selected".into()))?;
     let Some((_, _, float)) = obj.frame() else { return Err(CmdError::Disabled("select a floating picture or shape first".into())) };
     if moves_with_text(float) == with_text {
