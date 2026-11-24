@@ -1,6 +1,7 @@
-use super::arrange::{MAX_OFFSET, move_object, unalign};
+use super::arrange::{MAX_OFFSET, is_unclamped_view, move_object, unalign, unaligned_v_rel};
 use super::select::{FROZEN, INK_GROUP, holds_ink, min_size, movable_story, object_ref, object_selection, picked_objects, selected, shown_members};
-use super::{CmdError, CmdResult, Float, InlineObject, Pos, Selection, Session, Spin, Value, Wrap, json, sel_result};
+use super::{CmdError, CmdResult, Float, InlineObject, Pos, Selection, Session, Spin, StoryRef, Value, Wrap, json, sel_result};
+use wordcraft_doc::para::Anchor;
 
 /// Add objects to the selection (Shift+click): the first one is selected if no object is yet;
 /// one already selected is taken out again.
@@ -137,6 +138,20 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
     Ok(json!({"object": serde_json::to_value(o).unwrap_or(Value::Null), "pos": crate::cmd::pos_json(&pos)}))
 }
 
+/// The displayed origin for a group whose explicit vertical anchor is subject to body clamping.
+fn wrapping_group_origin(s: &mut Session, pos: &Pos, float: &Float) -> Option<(f32, f32, f32)> {
+    if is_unclamped_view(s)
+        || pos.story != StoryRef::Body
+        || pos.path.depth() != 0
+        || !wordcraft_layout::clamps_body_para_float(s.doc.settings.compat_mode, unaligned_v_rel(float), float.wrap)
+    {
+        return None;
+    }
+    let layout = s.layout();
+    let hit = layout.object(pos, s.page_hint)?;
+    Some((hit.rect.y, hit.origin.y, layout.pages.get(hit.page)?.body.y))
+}
+
 /// Split the selected group back into its pictures and shapes (Layout › Arrange › Ungroup), in
 /// the places and sizes the group shows them, anchored where the group was. They stay
 /// selected, so Group puts them back together.
@@ -146,20 +161,28 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
     if holds_ink(&obj) {
         return Err(CmdError::Disabled(INK_GROUP.into()));
     }
+    // Read the group where it is displayed, before unalign can clamp it to the body edge.
+    let inline = float.wrap == Wrap::Inline;
+    let clamp_ctx = wrapping_group_origin(s, &pos, float);
     // Its offsets, explicit: the members are placed from the same anchor.
-    let pos = if float.wrap == Wrap::Inline {
+    let pos = if inline {
         if pos.path.depth() > 0 || !movable_story(s, pos.story) {
             return Err(CmdError::Disabled("only groups in the body text, headers and footers can be ungrouped in line with text".into()));
         }
         let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
         move_object(s, pos, Some(hit.page as u64), hit.rect.x, hit.rect.y, (*w, *h))?
     } else {
-        unalign(s)?;
+        unalign(s, &pos, float)?;
         pos
     };
     let obj = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned().ok_or_else(|| CmdError::Failed("object vanished".into()))?;
     let Some((w, h, float)) = obj.frame() else { return Err(CmdError::Failed("object vanished".into())) };
     let float = float.clone();
+    // In Word 2013+ (compat >= 15), body wrapping floats anchored to Paragraph/Line are clamped
+    // to `page_top` (`page.body.y`). If ungrouping a group (e.g. rotated) places a member above
+    // `page_top`, pin that member's vertical anchor to `Anchor::Page` so it stays where the group
+    // showed it rather than jumping down to `page_top`.
+    let clamp_ctx = if inline { wrapping_group_origin(s, &pos, &float) } else { clamp_ctx };
     // Each member where the group shows it: the group's turn moves its centre about the group's
     // centre and adds to its own turn.
     let members: Vec<InlineObject> = shown_members(&obj, [0.0, 0.0, w, h])
@@ -173,7 +196,12 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> CmdResult {
             if let Some(f) = c.float_mut() {
                 // Each member keeps its own alt text; the group's placement is shared out.
                 let alt = std::mem::take(&mut f.alt);
-                *f = Float { x: (float.x + x).clamp(-MAX_OFFSET, MAX_OFFSET), y: (float.y + y).clamp(-MAX_OFFSET, MAX_OFFSET), alt, ..float.clone() };
+                let (v_rel, fy) = match clamp_ctx {
+                    Some((group_y, _, page_top)) if group_y + y < page_top => (Anchor::Page, group_y + y),
+                    Some((group_y, origin_y, _)) => (float.v_rel, group_y + y - origin_y),
+                    None => (float.v_rel, float.y + y),
+                };
+                *f = Float { v_rel, x: (float.x + x).clamp(-MAX_OFFSET, MAX_OFFSET), y: fy.clamp(-MAX_OFFSET, MAX_OFFSET), alt, ..float.clone() };
                 f.set_spin(spin);
             }
             c
