@@ -350,6 +350,9 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
         }
         pb.y += 8.0;
     }
+    // Keep the current page's geometry for the first piece. New pages use the regular
+    // section top, paired with the bottom that the page builder already uses for them.
+    let body_top = pb.body_bounds.top;
     let mut added = 0usize;
     for id in ids {
         let Some(part) = ctx.doc.parts.get(&id) else { continue };
@@ -369,7 +372,7 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
                     Some(&c) => Some(c),
                     None if pb.at_top() => None,
                     None => {
-                        pb.advance(block, pb.top);
+                        pb.advance(block, body_top);
                         added += 1;
                         continue;
                     }
@@ -392,7 +395,7 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
             pb.y += head.h;
             let Some(rest) = rest else { break };
             note = rest;
-            pb.advance(block, pb.top);
+            pb.advance(block, body_top);
             added += 1;
         }
     }
