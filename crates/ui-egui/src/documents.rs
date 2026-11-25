@@ -410,7 +410,8 @@ mod tests {
         let mut a = app();
         a.windows.single();
         let first = a.session.document_id();
-        a.run("file.new", json!({})).unwrap();
+        // A template opens beside the blank: New on a blank would replace it in its window.
+        a.run("file.new", json!({"template": "letter"})).unwrap();
         a.session.with_document(first, |s| s.run("file.print", &json!({}))).unwrap().unwrap();
         for req in std::mem::take(&mut a.session.ui_requests) {
             assert_eq!(req["document"], first);

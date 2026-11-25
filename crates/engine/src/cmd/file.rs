@@ -87,7 +87,7 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.rename", "Rename Document", "File › Info", rename).params(r#"{"name": string (document name; its extension is kept, so the name may be given with or without it)}"#).pure(),
-        CommandSpec::new("file.new", "New", "File", new).key("Mod+N").params(r#"{"template"?: "blank|sample|letter|resume|report"}"#).pure(),
+        CommandSpec::new("file.new", "New", "File", new).key("Mod+N").params(r#"{"template"?: "blank|sample|letter|resume|report", "replaceBlank"?: bool (an untouched blank document gives way to a new blank one in the same window, as Word does; default true for a blank, false for a template)}"#).pure(),
         CommandSpec::new("file.open", "Open", "File", open)
             .key("Mod+O / Mod+F12 / Mod+Alt+F2")
             .params(r#"{"path": string, "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file)}"#)
@@ -215,17 +215,25 @@ fn privacy(s: &Session) -> Value {
     json!({"removePersonalInfo": s.doc.settings.remove_personal_info, "removeDateTime": s.doc.settings.remove_date_time})
 }
 
-/// Open a new document beside the open ones and make it active: a blank one in the saved
-/// proofing language, or the requested template.
+/// Open a new document and make it active: a blank one in the saved proofing language, or the
+/// requested template. A blank replaces an untouched blank document in its own window, as Word
+/// does when New is clicked from an empty document, so no extra window is left behind. Templates
+/// and documents with content still open beside the others, keeping nothing to lose.
 fn new(s: &mut Session, v: &Value) -> CmdResult {
-    let doc = match p::str(v, "template").unwrap_or("blank") {
+    let template = p::str(v, "template").unwrap_or("blank");
+    let doc = match template {
         "sample" => crate::sample::sample_document(),
         "letter" => crate::sample::letter(),
         "resume" => crate::sample::resume(),
         "report" => crate::sample::report(),
         _ => normal_document(s),
     };
-    s.add_document(doc);
+    let replace = p::bool(v, "replaceBlank").unwrap_or(template == "blank");
+    if replace && s.used_because().is_none() {
+        s.set_document(doc);
+    } else {
+        s.add_document(doc);
+    }
     sel_result(s)
 }
 
