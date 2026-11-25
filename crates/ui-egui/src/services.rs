@@ -5,6 +5,13 @@ pub struct Services {
     /// Printing: the print job layer over the host's jobs (desktop printers, the browser's print
     /// dialog on the web).
     pub print: Option<craft::print::spool::Spool>,
+    /// Desktop: the picture on the system clipboard, if any. On Windows the framework's
+    /// clipboard reads pictures through arboard, whose DIB decoder rejects common clipboard
+    /// bitmaps (a V4/V5 `BI_BITFIELDS` DIB without a copy of its colour masks); the host reads
+    /// the raw clipboard formats and hands them here instead. egui's paste event carries only
+    /// text, so every picture paste goes through this (#45, #3623). `None` (web, or a host that
+    /// has no system clipboard) leaves the framework's own picture read in place.
+    pub clipboard_picture: Option<Box<dyn Fn() -> Option<crate::paste_picture::ClipboardPicture>>>,
     /// Web: told whether the document has unsaved changes after each pass, for the browser's
     /// leave-page guard (`beforeunload` runs between frames and can't ask the app).
     pub on_dirty: Option<Box<dyn Fn(bool)>>,

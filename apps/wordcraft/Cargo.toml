@@ -68,6 +68,9 @@ x11-dl = "2.21"
 xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
 
 [target.'cfg(windows)'.dependencies]
+# Read the clipboard's raw PNG/DIB formats past arboard, whose DIB decoder rejects common
+# clipboard bitmaps (#3623). Already in the build through arboard, at this version.
+clipboard-win = { version = "5.4", features = ["std"] }
 # The update helper: a copy of this program started with `--finish-update`
 # (`craft::update::self_update::finish`).
 craft = { workspace = true, features = ["update"] }
