@@ -47,6 +47,11 @@ impl DialogHooks {
     pub(crate) fn prepare_only(prepare: fn(&mut WordApp, DialogId)) -> DialogHooks {
         DialogHooks { prepare: Some(prepare), settle: keep }
     }
+
+    /// No hook: a dialog that needs nothing of the app while it is open (the picture viewer).
+    pub(crate) fn none() -> DialogHooks {
+        DialogHooks { prepare: None, settle: keep }
+    }
 }
 
 fn keep(_: &mut WordApp, _: &Context, _: DialogId) -> Settle {

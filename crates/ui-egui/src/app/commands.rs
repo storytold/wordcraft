@@ -932,6 +932,11 @@ impl WordApp {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             },
+            // The picture viewer over the selected picture (double-click a picture on the page).
+            "ui.viewPicture" => match crate::picture_view::open_selected(self) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            },
             "ui.linkTextBox" => {
                 let from = wordcraft_engine::cmd::objects::text_box_target(&self.session).filter(|_| command_enabled(self, "shape.link"));
                 let Some((pos, _)) = from else { return Some(Err("select a text box that isn't linked yet first".into())) };
