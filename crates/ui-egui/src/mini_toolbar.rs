@@ -115,12 +115,19 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
     }
     if !app.ui.mini_toolbar || !visible(app) {
         app.canvas.list_preview = None;
+        app.canvas.command_preview = None;
         if app.canvas.command_previewed.is_some() {
             ui.ctx().request_repaint();
         }
         return;
     }
-    let Some(anchor) = app.canvas.mini_anchor else { return };
+    let Some(anchor) = app.canvas.mini_anchor else {
+        // No anchor to place the bar at: drop any preview the bar started before it vanished,
+        // or the preview state and the bar's hover drift apart and repaint each other forever.
+        app.canvas.list_preview = None;
+        app.canvas.command_preview = None;
+        return;
+    };
     // The bar centres over the selection's start rather than drifting to the centre of long selections (#7447);
     // a right-to-left paragraph at the start puts it at the right edge (#7464).
     let start_x = start_x(anchor, starts_rtl(app));

@@ -277,6 +277,21 @@ fn click_balloon(h: &mut H, id: u32) {
     }
 }
 
+/// Opens the selected balloon's "More" menu and runs the named row.
+fn balloon_menu(h: &mut H, id: u32, label: &str) {
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    // The kebab is the "More" button whose rect lies inside the balloon card.
+    let more = h.query_all_by_role_and_label(egui::accesskit::Role::Button, "More").find(|n| card.contains_rect(n.rect()));
+    if let Some(more) = more {
+        more.click();
+    } else {
+        click_at(h, card.right_top() + vec2(-12.0, 12.0));
+    }
+    steps(h, 3);
+    h.get_by_role_and_label(egui::accesskit::Role::MenuItem, label).click();
+    steps(h, 2);
+}
+
 /// Types `text` into the field that has the keyboard.
 fn type_in(h: &mut H, text: &str) {
     h.event(egui::Event::Text(text.into()));
@@ -329,12 +344,10 @@ fn an_empty_comment_balloon_deletes() {
         a.run("view.commentsPane", json!({"value": false})).unwrap();
         let mut h = window(a);
         click_balloon(&mut h, id);
-        let resolve = h.get_by_label("Resolve").rect().center();
-        click_at(&mut h, resolve);
+        balloon_menu(&mut h, id, "Resolve");
         assert!(h.state().session.doc.comments[&id].resolved, "{body:?}: Resolve worked");
         assert_eq!(h.state().canvas.selected_balloon(), Some(id), "{body:?}: the balloon stays selected");
-        let del = h.get_by_label("Delete").rect().center();
-        click_at(&mut h, del);
+        balloon_menu(&mut h, id, "Delete");
         assert!(h.state().session.doc.comments.is_empty(), "{body:?}: the empty comment was deleted");
     }
 }
@@ -383,8 +396,11 @@ fn a_refused_comment_edit_keeps_the_draft() {
 fn replying_to_a_comment_from_its_balloon_posts_the_reply() {
     let (mut h, id) = comment_harness();
     click_balloon(&mut h, id);
-    h.get_by_label("Reply").click();
+    balloon_menu(&mut h, id, "Reply");
     steps(&mut h, 3);
+    // The menu opens the reply field; put the keyboard there explicitly as a person would.
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Add a reply").click();
+    steps(&mut h, 2);
     type_in(&mut h, "A reply");
     leave_field(&mut h);
     let replies: Vec<u32> = h.state().session.doc.comments.iter().filter(|(_, c)| c.parent == Some(id)).map(|(k, _)| *k).collect();
