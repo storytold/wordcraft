@@ -441,7 +441,7 @@ fn delayed_restore_lands_in_the_document_that_asked_for_it() {
     let first = s.document_id();
     let id = s.recovery_documents()[0].id.clone();
     s.run("file.recover", &json!({"restore": id})).unwrap();
-    s.run("file.new", &json!({})).unwrap();
+    s.run("file.new", &json!({"replaceBlank": false})).unwrap();
     let second = s.document_id();
     s.run("text.insert", &json!({"text": "Other work"})).unwrap();
     settle(&mut s);

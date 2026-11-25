@@ -8753,7 +8753,7 @@ fn reading_page_color_follows_saved_prefs_and_new_documents() {
     assert_eq!(s.view.read_page_color, ReadPageColor::Sepia);
     let first = s.document_id();
     s.view.read_page_color = ReadPageColor::None;
-    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.new", json!({"replaceBlank": false}));
     assert_eq!(s.view.read_page_color, ReadPageColor::Sepia);
     run(&mut s, "view.readPageColor", json!({"value": "inverse"}));
     s.activate(first).unwrap();

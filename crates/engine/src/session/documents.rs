@@ -596,6 +596,16 @@ impl Session {
         }
     }
 
+    /// The active document takes the untitled name a stand-in gave back with
+    /// [`Session::release_untitled_name`]. A New that replaces such a document (a Start screen's
+    /// blank) must own `Document1`, or the next untitled document would be called `Document1` too.
+    pub fn claim_untitled_name(&mut self) {
+        if self.untitled == 0 {
+            self.untitled = 1;
+            self.untitled_count = self.untitled_count.max(1);
+        }
+    }
+
     /// Whether the active document is a blank one nobody has used: no file and no name, never
     /// changed, nothing to undo or redo and no text. Opening a file replaces such a document
     /// rather than opening beside it.

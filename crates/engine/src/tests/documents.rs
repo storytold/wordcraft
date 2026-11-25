@@ -274,15 +274,16 @@ fn document_ids_are_unique_across_sessions_and_replacements() {
 #[test]
 fn a_stand_in_document_gives_back_its_untitled_name() {
     let mut s = s();
-    let placeholder = s.document_id();
     s.release_untitled_name();
+    // New replaces the stand-in and takes back `Document1`, so the next untitled document is
+    // `Document2` rather than a second `Document1`.
     run(&mut s, "file.new", json!({}));
-    s.close_document(placeholder).unwrap();
     assert_eq!(s.documents()[0].title, "Document1");
+    run(&mut s, "text.insert", json!({"text": "Work"}));
     run(&mut s, "file.new", json!({}));
     assert_eq!(s.documents()[1].title, "Document2");
-    // A document with work keeps its name.
-    run(&mut s, "text.insert", json!({"text": "Work"}));
+    // A document with work keeps its name: New doesn't replace it, and opened beside it.
+    run(&mut s, "text.insert", json!({"text": "More"}));
     s.release_untitled_name();
     run(&mut s, "file.new", json!({}));
     assert_eq!(s.documents()[2].title, "Document3");
@@ -369,9 +370,9 @@ fn input_method_joins_stay_with_their_window() {
 fn check_spelling_is_one_setting_for_every_open_document() {
     let mut s = s();
     let a = s.document_id();
-    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.new", json!({"replaceBlank": false}));
     let b = s.document_id();
-    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.new", json!({"replaceBlank": false}));
     let c = s.document_id();
     assert!(s.view.proofing);
     s.activate(a).unwrap();

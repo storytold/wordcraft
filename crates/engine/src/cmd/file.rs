@@ -231,6 +231,9 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
     let replace = p::bool(v, "replaceBlank").unwrap_or(template == "blank");
     if replace && s.used_because().is_none() {
         s.set_document(doc);
+        // A Start screen's stand-in gave its name back; the document replacing it takes
+        // `Document1` so the next untitled one is `Document2`.
+        s.claim_untitled_name();
     } else {
         s.add_document(doc);
     }
