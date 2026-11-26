@@ -47,10 +47,7 @@ impl Paint {
     pub fn at(&self, x: f32, y: f32) -> (Rgb, f32) {
         let (stops, t) = match self {
             Paint::Solid(c, a) => return (*c, *a),
-            Paint::Linear { p0, p1, stops } => {
-                let d = (p1.0 - p0.0, p1.1 - p0.1);
-                (stops, ((x - p0.0) * d.0 + (y - p0.1) * d.1) / (d.0 * d.0 + d.1 * d.1).max(1e-6))
-            }
+            Paint::Linear { p0, p1, stops } => (stops, linear_offset((x, y), *p0, *p1)),
             Paint::Radial { c, r, stops } => (stops, (x - c.0).hypot(y - c.1) / r.max(1e-6)),
         };
         let (Some(first), Some(last)) = (stops.first(), stops.last()) else { return (Rgb::BLACK, 0.0) };
@@ -62,6 +59,68 @@ impl Paint {
         let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * f).round().clamp(0.0, 255.0) as u8;
         (Rgb(mix(a.1.0, b.1.0), mix(a.1.1, b.1.1), mix(a.1.2, b.1.2)), a.2 + (b.2 - a.2) * f)
     }
+
+    /// Partition a rule at the gradient stops and at its changes of direction through the
+    /// gradient. Inside each piece, effective luma varies monotonically (up to RGB rounding).
+    pub(super) fn contrast_breaks(&self, from: (f32, f32), to: (f32, f32), under: Option<Rgb>) -> Vec<f32> {
+        let under_luma = under.unwrap_or(Rgb::WHITE).luma();
+        let mut cuts = vec![0.0, 1.0];
+        let mut add = |t| {
+            if t > 0.0 && t < 1.0 {
+                cuts.push(t);
+            }
+        };
+        match self {
+            Self::Linear { p0, p1, stops } => {
+                let first = linear_offset(from, *p0, *p1);
+                let delta = linear_offset(to, *p0, *p1) - first;
+                if delta != 0.0 {
+                    for offset in contrast_offsets(stops, under_luma) {
+                        add((offset - first) / delta);
+                    }
+                }
+            }
+            Self::Radial { c, r, stops } => {
+                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                let len_sq = dx * dx + dy * dy;
+                if len_sq > 0.0 {
+                    let (cx, cy) = (c.0 - from.0, c.1 - from.1);
+                    let nearest = (cx * dx + cy * dy) / len_sq;
+                    let distance_sq = (cx - nearest * dx).powi(2) + (cy - nearest * dy).powi(2);
+                    add(nearest);
+                    for offset in contrast_offsets(stops, under_luma) {
+                        let along_sq = ((offset * r.max(1e-6)).powi(2) - distance_sq) / len_sq;
+                        if along_sq > 0.0 {
+                            let along = along_sq.sqrt();
+                            add(nearest - along);
+                            add(nearest + along);
+                        }
+                    }
+                }
+            }
+            Self::Solid(..) => {}
+        }
+        cuts.sort_unstable_by(f32::total_cmp);
+        cuts.dedup();
+        cuts
+    }
+}
+
+fn linear_offset((x, y): (f32, f32), p0: (f32, f32), p1: (f32, f32)) -> f32 {
+    let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+    ((x - p0.0) * dx + (y - p0.1) * dy) / (dx * dx + dy * dy).max(1e-6)
+}
+
+fn contrast_offsets(stops: &[(f32, Rgb, f32)], under: f32) -> impl Iterator<Item = f32> + '_ {
+    let extrema = stops.windows(2).filter_map(move |pair| {
+        let (a, b) = (pair[0], pair[1]);
+        // Composited luma before rounding is under + alpha * (luma - under); when both
+        // terms of the product vary, the result can turn between the stops.
+        let (da, dl) = (b.2 - a.2, b.1.luma() - a.1.luma());
+        let t = -(a.2 * dl + da * (a.1.luma() - under)) / (2.0 * da * dl);
+        (t > 0.0 && t < 1.0).then_some(a.0 + (b.0 - a.0) * t)
+    });
+    stops.iter().map(|s| s.0).chain(extrema)
 }
 
 /// How shape fill `fill` paints the shape's frame `frame` (#1500). A linear gradient runs across

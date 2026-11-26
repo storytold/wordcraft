@@ -153,7 +153,14 @@ fn separator_rules(blocks: &Blocks, items: &[Placed]) -> Vec<Placed> {
                 }
                 let (Some(a), Some(b)) = (line.cl_left(k), line.cl_right(k)) else { continue };
                 let ry = y + line.top - first.top + line.height / 2.0;
-                rules.push(Placed::Rule { x0: x + a.min(b), y0: ry, x1: x + a.max(b), y1: ry, border: Border::single(0.5) });
+                rules.push(Placed::Rule {
+                    x0: x + a.min(b),
+                    y0: ry,
+                    x1: x + a.max(b),
+                    y1: ry,
+                    border: Border::single(0.5),
+                    surface: crate::RuleSurface::default(),
+                });
             }
         }
     }
@@ -252,26 +259,34 @@ impl NoteBox {
                 continue;
             }
             match it {
-                Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
+                Placed::Lines { story, path, para, l0, l1, x, y, turn, shade } => {
                     let Some(first) = para.lines.get(l0) else { continue };
                     let ft = first.top;
                     // The first line that ends below the cut starts the tail.
                     let k = (l0..l1).find(|&k| para.lines.get(k).is_none_or(|l| y + l.top - ft + l.height > cut + 0.01)).unwrap_or(l1);
                     let ky = para.lines.get(k).map_or(y, |l| y + l.top - ft);
                     if k > l0 {
-                        head.push(Placed::Lines { story, path: path.clone(), para: para.clone(), l0, l1: k, x, y, turn });
+                        let shade = shade.map(|mut r| {
+                            r.h = r.h.min(cut - y + ft - r.y).max(0.0);
+                            r
+                        });
+                        head.push(Placed::Lines { story, path: path.clone(), para: para.clone(), l0, l1: k, x, y, turn, shade });
                     }
                     if k < l1 {
-                        tail.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn });
+                        let shade = shade.map(|r| {
+                            let top = r.y.max(cut - y + ft);
+                            Rect::new(r.x, top, r.w, r.bottom() - top)
+                        });
+                        tail.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn, shade });
                     }
                 }
                 Placed::Fill { rect, color } => {
                     head.push(Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, cut - rect.y), color });
                     tail.push(Placed::Fill { rect: Rect::new(rect.x, cut, rect.w, rect.y + rect.h - cut), color });
                 }
-                Placed::Rule { x0, y0, x1, y1, border } => {
-                    head.push(Placed::Rule { x0, y0: y0.min(cut), x1, y1: y1.min(cut), border });
-                    tail.push(Placed::Rule { x0, y0: y0.max(cut), x1, y1: y1.max(cut), border });
+                Placed::Rule { x0, y0, x1, y1, border, surface } => {
+                    head.push(Placed::Rule { x0, y0: y0.min(cut), x1, y1: y1.min(cut), border, surface });
+                    tail.push(Placed::Rule { x0, y0: y0.max(cut), x1, y1: y1.max(cut), border, surface });
                 }
                 // Not split (cuts avoid them): stays above.
                 other => head.push(other),
@@ -320,7 +335,14 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
         pb.y += 12.0;
         let (x, ry) = (pb.col_x(), pb.y);
         if let Some(pg) = pb.page() {
-            pg.items.push(Placed::Rule { x0: x, y0: ry, x1: x + NOTE_SEP_W, y1: ry, border: Border::single(0.5) });
+            pg.items.push(Placed::Rule {
+                x0: x,
+                y0: ry,
+                x1: x + NOTE_SEP_W,
+                y1: ry,
+                border: Border::single(0.5),
+                surface: crate::RuleSurface::default(),
+            });
         }
         pb.y += 8.0;
     }

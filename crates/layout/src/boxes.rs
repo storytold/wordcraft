@@ -637,7 +637,7 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
             continue;
         }
         match it {
-            Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
+            Placed::Lines { story, path, para, l0, l1, x, y, turn, shade } => {
                 let Some(first) = para.lines.get(l0) else { continue };
                 let mut end = l0;
                 for k in l0..l1 {
@@ -649,14 +649,18 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
                     kept_line = true;
                 }
                 if end > l0 {
-                    out.push(Placed::Lines { story, path, para, l0, l1: end, x, y, turn });
+                    let shade = shade.map(|mut r| {
+                        r.h = r.h.min(limit - y + first.top - r.y).max(0.0);
+                        r
+                    });
+                    out.push(Placed::Lines { story, path, para, l0, l1: end, x, y, turn, shade });
                 }
             }
             Placed::Fill { rect, color } if rect.y < limit => {
                 out.push(Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, rect.h.min(limit - rect.y)), color });
             }
-            Placed::Rule { x0, y0, x1, y1, border } if y0.min(y1) < limit => {
-                out.push(Placed::Rule { x0, y0: y0.min(limit), x1, y1: y1.min(limit), border });
+            Placed::Rule { x0, y0, x1, y1, border, surface } if y0.min(y1) < limit => {
+                out.push(Placed::Rule { x0, y0: y0.min(limit), x1, y1: y1.min(limit), border, surface });
             }
             Placed::Image { rect, .. }
             | Placed::Shape { rect, .. }
@@ -905,12 +909,12 @@ pub(crate) fn push_para(
         return y;
     };
     let h = last.top + last.height - first.top;
-    let lines = Placed::Lines { story, path: Path(path.to_vec()), para: pl.clone(), l0, l1, x, y, turn: TextDirection::Horizontal };
+    let lines = |shade| Placed::Lines { story, path: Path(path.to_vec()), para: pl.clone(), l0, l1, x, y, turn: TextDirection::Horizontal, shade };
     // The line a paragraph shares with the one before, whose mark is hidden, shows that one's
     // shading and borders: this one's start on its own next line, without a top border (Word, #3986).
     let shared = l0 == 0 && pl.shares_line();
     let Some(own) = pl.lines.get(if shared { 1 } else { l0 }).filter(|_| !shared || l1 > 1) else {
-        items.push(lines);
+        items.push(lines(None));
         return y + h;
     };
     let (y_own, e) = if shared { (y + own.top - first.top, Edges { top: 0.0, up: 0.0, ..e }) } else { (y, e) };
@@ -923,12 +927,14 @@ pub(crate) fn push_para(
     // The outer edges of the side borders.
     let sides = pl.rp.borders.unwrap_or_default();
     let (lx, rx) = (left - border_room(sides.left), right + border_room(sides.right));
-    if let Some(c) = pl.rp.shading {
+    let shade = pl.rp.shading.map(|color| {
         let pad = pl.rp.borders.as_ref().map(|b| b.left.map(|l| l.space).unwrap_or(4.0)).unwrap_or(0.0);
         let (sl, sr) = (lx.min(left - pad), rx.max(right + pad));
-        items.push(Placed::Fill { rect: Rect::new(sl, top, sr - sl, bottom - top), color: c });
-    }
-    items.push(lines);
+        let rect = Rect::new(sl, top, sr - sl, bottom - top);
+        items.push(Placed::Fill { rect, color });
+        Rect::new(sl - x, first.top + (top - y), rect.w, rect.h)
+    });
+    items.push(lines(shade));
     if let Some(b) = &pl.rp.borders {
         // All four lines lie beyond their distance from the text (`lx`, `rx`: the side lines'
         // outer edges); `box_rules` runs the top and bottom over the side lines to those edges.
@@ -939,7 +945,10 @@ pub(crate) fn push_para(
         let ty = tb.map_or(top, |t| y_own - t.space - t.width / 2.0);
         let by = bb.map_or(bottom, |t| y + h + t.space + t.width / 2.0);
         // Open at the top where it goes on over the shared line.
-        box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
+        // A paragraph's own `w:pBdr` sits on the enclosing surface (cell, text box, or page),
+        // not inside the paragraph's own shading.
+        let surface = crate::RuleSurface { story: Some(story), fill: None };
+        box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]], surface);
     }
     y + h
 }
@@ -950,19 +959,25 @@ pub(crate) fn push_para(
 /// corners; a side line runs on to the outer edge of the top or bottom line it meets, or by half
 /// its own width where there is none, unless the box goes on there (`joined`: at the top, at the
 /// bottom).
-pub(crate) fn box_rules(items: &mut Vec<Placed>, (x0, y0, x1, y1): (f32, f32, f32, f32), sides: [Option<Border>; 4], joined: [bool; 2]) {
+pub(crate) fn box_rules(
+    items: &mut Vec<Placed>,
+    (x0, y0, x1, y1): (f32, f32, f32, f32),
+    sides: [Option<Border>; 4],
+    joined: [bool; 2],
+    surface: crate::RuleSurface,
+) {
     let [top, bottom, left, right] = sides.map(|b| b.filter(Border::is_visible));
     let half = |t: &Border| display::rule_width(t) / 2.0;
     for (t, y) in [(top, y0), (bottom, y1)] {
         if let Some(t) = t {
             let over = |side: Option<Border>| half(&side.unwrap_or(t));
-            items.push(Placed::Rule { x0: x0 - over(left), y0: y, x1: x1 + over(right), y1: y, border: t });
+            items.push(Placed::Rule { x0: x0 - over(left), y0: y, x1: x1 + over(right), y1: y, border: t, surface });
         }
     }
     for (t, x) in [(left, x0), (right, x1)] {
         if let Some(t) = t {
             let end = |o: Option<Border>, joined: bool| if joined { 0.0 } else { half(&o.unwrap_or(t)) };
-            items.push(Placed::Rule { x0: x, y0: y0 - end(top, joined[0]), x1: x, y1: y1 + end(bottom, joined[1]), border: t });
+            items.push(Placed::Rule { x0: x, y0: y0 - end(top, joined[0]), x1: x, y1: y1 + end(bottom, joined[1]), border: t, surface });
         }
     }
 }

@@ -55,9 +55,9 @@ pub(super) fn page_content_key(page: &Page) -> u64 {
                 Placed::Fill { rect, color } => {
                     (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits(), color.0, color.1, color.2).hash(&mut h);
                 }
-                Placed::Rule { x0, y0, x1, y1, border } => {
+                Placed::Rule { x0, y0, x1, y1, border, surface } => {
                     (x0.to_bits(), y0.to_bits(), x1.to_bits(), y1.to_bits()).hash(&mut h);
-                    let _ = write!(HashFmt(&mut h), "{border:?}");
+                    let _ = write!(HashFmt(&mut h), "{border:?}|{surface:?}");
                 }
                 Placed::Image { rect, media, crop, spin, fx, .. } => {
                     (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits()).hash(&mut h);
