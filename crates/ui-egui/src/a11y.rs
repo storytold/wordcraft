@@ -68,7 +68,7 @@ impl AccessDescriber for DocumentDescriber {
                 }
             }
             for it in &page.items {
-                let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, turn } = it else { continue };
+                let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, turn, .. } = it else { continue };
                 let place = LinePlace { x: *x, y: *y, turn: *turn, scale, origin: pp.rect.min };
                 if !walk.paragraph(path, para, *l0..*l1, &place, &pictures) {
                     break 'pages;

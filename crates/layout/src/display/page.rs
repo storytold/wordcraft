@@ -1,12 +1,13 @@
-use super::glyphs::{Authors, upright_east_asian};
+use super::glyphs::{Authors, text_color, upright_east_asian};
 use super::lines::{LineRender, lines};
 use super::objects::{ShapeLook, effects_in, graphic_draws, object_draws, shape_draws, spun};
 use super::options::{DisplayOptions, Hidden, MarkupOptions};
-use super::paint::Stroke;
+use super::paint::{Paint, Stroke, paint_for};
 use super::{
-    BezPath, Border, BorderStyle, ChangeBar, Document, Draw, HashMap, InlineObject, LineEnd, Page, Placed, Rect, Rgb, Spin, StoryRef, TextDirection,
-    Underline,
+    BezPath, Border, BorderStyle, ChangeBar, Document, Draw, HashMap, InlineObject, LineEnd, Page, Path, Placed, Rect, Rgb, Spin, StoryRef,
+    TextColor, TextDirection, Underline,
 };
+use wordcraft_geom::Point;
 
 /// Colour of moved text (both ends of a tracked move).
 pub const MOVE_COLOR: Rgb = Rgb(0x1A, 0x7F, 0x37);
@@ -47,17 +48,16 @@ pub struct ItemDisplay<'a> {
     doc: &'a Document,
     page: &'a Page,
     authors: Authors<'a>,
-    clips: Clips,
+    surfaces: PageSurfaces,
     /// The page's text boxes (see [`text_frames`]): a turned one's lines are drawn turned.
     turned: Vec<(u32, Rect, Spin)>,
 }
 
 impl<'a> ItemDisplay<'a> {
     pub fn new(doc: &'a Document, page: &'a Page) -> Self {
-        let cells: Vec<Placed> =
-            page.header.iter().chain(&page.footer).chain(&page.items).filter(|c| matches!(c, Placed::Cell { clip: true, .. })).cloned().collect();
+        let surfaces = PageSurfaces::from_page(doc, page);
         let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), turned }
+        ItemDisplay { doc, page, authors: Authors::new(doc), surfaces, turned }
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
@@ -66,7 +66,7 @@ impl<'a> ItemDisplay<'a> {
         let mut out = Vec::new();
         let items = std::slice::from_ref(it);
         let (_, ba) = dimming(opts);
-        stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+        stories_display(self.doc, &[items], Some(&self.surfaces), opts, &self.authors, ba, &mut out);
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
         if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
             let mut turned = Vec::new();
@@ -108,7 +108,7 @@ fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &Displa
 fn stories_display(
     doc: &Document,
     stories: &[&[Placed]],
-    shared: Option<&Clips>,
+    shared: Option<&PageSurfaces>,
     opts: &DisplayOptions,
     authors: &Authors,
     a: f32,
@@ -120,13 +120,14 @@ fn stories_display(
         let frames = text_frames(items);
         let mut spun_frames: Vec<usize> = Vec::new();
         let own;
-        let clips = match shared {
-            Some(c) => c,
+        let surfaces = match shared {
+            Some(s) => s,
             None => {
-                own = clipped_cells(items);
+                own = PageSurfaces::from_items(doc, items);
                 &own
             }
         };
+        let clips = &surfaces.clips;
         let mut done: Vec<u32> = Vec::new();
         for it in items.iter() {
             // The object being dragged is drawn by its preview instead: leave it out here.
@@ -140,7 +141,7 @@ fn stories_display(
                 && turned_frame(&frames, it).is_none()
             {
                 let mut inner = Vec::new();
-                item(doc, it, opts, authors, a, &mut inner);
+                item(doc, it, surfaces, opts, authors, a, &mut inner);
                 out.push(Draw::Clip { rect, items: inner });
                 continue;
             }
@@ -154,7 +155,7 @@ fn stories_display(
                     if let Some((_, rect, warp)) = warps.iter().find(|(w, ..)| w == id) {
                         let lines: Vec<&Placed> =
                             items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if s == id)).collect();
-                        warped_text(WarpedText { doc, lines: &lines, rect: *rect, warp, opts, authors, alpha: a }, out);
+                        warped_text(WarpedText { doc, lines: &lines, rect: *rect, warp, surfaces, opts, authors, alpha: a }, out);
                     }
                 }
                 _ => match turned_frame(&frames, it) {
@@ -173,20 +174,24 @@ fn stories_display(
                                     && let Some(rect) = cell_clip(clips, *story, &path.0)
                                 {
                                     let mut clipped = Vec::new();
-                                    item(doc, line, opts, authors, a, &mut clipped);
+                                    item(doc, line, surfaces, opts, authors, a, &mut clipped);
                                     inner.push(Draw::Clip { rect, items: clipped });
                                 } else {
-                                    item(doc, line, opts, authors, a, &mut inner);
+                                    item(doc, line, surfaces, opts, authors, a, &mut inner);
                                 }
                             }
                             super::objects::spun(*spin, *rect, inner, out);
                         }
                     }
-                    None => item(doc, it, opts, authors, a, out),
+                    None => item(doc, it, surfaces, opts, authors, a, out),
                 },
             }
         }
     }
+}
+
+fn text_box_spin(shape: Spin) -> Spin {
+    Spin::new(shape.deg + if shape.flip_v { 180.0 } else { 0.0 }, false, false)
 }
 
 /// The text boxes among `items`: the story each shows, its frame (unturned) and how its text
@@ -198,8 +203,7 @@ fn text_frames(items: &[Placed]) -> Vec<(u32, Rect, Spin)> {
         .iter()
         .filter_map(|it| {
             let Placed::Object { rect, spin, text_box: Some(id), .. } = it else { return None };
-            let text = Spin::new(spin.deg + if spin.flip_v { 180.0 } else { 0.0 }, false, false);
-            Some((*id, *rect, text))
+            Some((*id, *rect, text_box_spin(*spin)))
         })
         .collect()
 }
@@ -225,13 +229,19 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
     object_draws(o, rect, Spin::default(), 1.0, opts, None, &mut out);
     let Some(id) = text_box else { return out };
     let authors = Authors::new(doc);
+    let mut surfaces = PageSurfaces::from_page(doc, page);
+    if let InlineObject::Shape { fill, .. } = o {
+        let shape = o.frame().map(|(_, _, f)| f.spin()).unwrap_or_default();
+        let paint = fill.as_ref().and_then(|f| paint_for(f, rect));
+        surfaces.box_frames.insert(id, vec![BoxFrame { rect, paint, shape, text: Spin::default(), anchor: None }]);
+    }
     for items in [&page.items, &page.header, &page.footer] {
         let lines: Vec<&Placed> = items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if *s == id)).collect();
         match warped_boxes(doc, items).into_iter().find(|(w, ..)| *w == id) {
             Some((_, rect, warp)) if !lines.is_empty() => {
-                warped_text(WarpedText { doc, lines: &lines, rect, warp: &warp, opts, authors: &authors, alpha: 1.0 }, &mut out)
+                warped_text(WarpedText { doc, lines: &lines, rect, warp: &warp, surfaces: &surfaces, opts, authors: &authors, alpha: 1.0 }, &mut out)
             }
-            _ => lines.into_iter().for_each(|it| item(doc, it, opts, &authors, 1.0, &mut out)),
+            _ => lines.into_iter().for_each(|it| item(doc, it, &surfaces, opts, &authors, 1.0, &mut out)),
         }
     }
     out
@@ -242,9 +252,9 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
 /// order they come in (the first of two that hold a line clips it).
 type Clips = HashMap<StoryRef, HashMap<Vec<u32>, (usize, Rect)>>;
 
-fn clipped_cells(items: &[Placed]) -> Clips {
+fn clipped_cells<'a>(items: impl IntoIterator<Item = &'a Placed>) -> Clips {
     let mut clips = Clips::new();
-    let cells = items.iter().filter_map(|it| match it {
+    let cells = items.into_iter().filter_map(|it| match it {
         Placed::Cell { rect, table, row, cell, story, clip: true, .. } => {
             let mut prefix = table.0.clone();
             prefix.extend([u32::try_from(*row).ok()?, u32::try_from(*cell).ok()?]);
@@ -257,6 +267,314 @@ fn clipped_cells(items: &[Placed]) -> Clips {
         clips.entry(story).or_default().entry(prefix).or_insert((i, rect));
     }
     clips
+}
+
+/// Resolved shading of visible cells, indexed by story and `[table..., row, cell]`.
+type CellFills = HashMap<StoryRef, HashMap<Vec<u32>, CellPaints>>;
+
+struct CellPaints {
+    first: (Rect, Rgb),
+    /// A header row can be repeated in multiple columns on the same page.
+    repeats: Vec<(Rect, Rgb)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CellSurface<'a> {
+    cells: Option<&'a HashMap<Vec<u32>, CellPaints>>,
+    path: &'a [u32],
+}
+
+fn cell_prefixes(path: &[u32]) -> impl DoubleEndedIterator<Item = &[u32]> {
+    (1..=path.len() / 3).map(|i| &path[..i * 3])
+}
+
+impl CellSurface<'_> {
+    pub(super) fn has_fill(self) -> bool {
+        self.cells.is_some()
+    }
+
+    /// The closest ancestor whose shading actually covers this point, not just its path.
+    pub(super) fn at(self, (x, y): (f32, f32)) -> Option<Rgb> {
+        let cells = self.cells?;
+        let point = Point::new(x, y);
+        cell_prefixes(self.path).rev().find_map(|prefix| {
+            let cell = cells.get(prefix)?;
+            std::iter::once(&cell.first).chain(&cell.repeats).find_map(|(rect, color)| rect.contains(point).then_some(*color))
+        })
+    }
+}
+
+/// Shape fills of text-box frames on the page, keyed by the shown story id, in deterministic item
+/// order. Keeping each frame's own fill (`None` when transparent) lets linked boxes with different
+/// fills resolve independently without calling `Document::text_box_chain`.
+type BoxFrames = HashMap<u32, Vec<BoxFrame>>;
+
+struct BoxFrame {
+    rect: Rect,
+    paint: Option<Paint>,
+    shape: Spin,
+    text: Spin,
+    /// The story and layout position of the anchor distinguish enclosing linked frames.
+    anchor: Option<(u32, Point)>,
+}
+
+impl BoxFrame {
+    fn page_point(&self, pos: (f32, f32)) -> (f32, f32) {
+        if self.text.is_identity() { pos } else { self.text.apply(self.rect.x + self.rect.w / 2.0, self.rect.y + self.rect.h / 2.0, pos.0, pos.1) }
+    }
+
+    fn shape_point(&self, pos: (f32, f32)) -> (f32, f32) {
+        if self.shape.is_identity() {
+            pos
+        } else {
+            self.shape.unapply(self.rect.x + self.rect.w / 2.0, self.rect.y + self.rect.h / 2.0, pos.0, pos.1)
+        }
+    }
+
+    fn paint_point(&self, pos: (f32, f32)) -> (f32, f32) {
+        if self.shape == self.text { pos } else { self.shape_point(self.page_point(pos)) }
+    }
+}
+
+fn nearest_frame(frames: &[BoxFrame], (x, y): (f32, f32)) -> Option<&BoxFrame> {
+    let away = |r: Rect| {
+        let dx = (r.x - x).max(x - r.right()).max(0.0);
+        let dy = (r.y - y).max(y - r.bottom()).max(0.0);
+        dx * dx + dy * dy
+    };
+    frames.iter().min_by(|a, b| away(a.rect).total_cmp(&away(b.rect)))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FrameSurface<'a> {
+    frame: &'a BoxFrame,
+    ancestors: [Option<&'a BoxFrame>; wordcraft_doc::MAX_TEXT_BOX_DEPTH - 1],
+    page_bg: Option<Rgb>,
+}
+
+impl FrameSurface<'_> {
+    fn backdrop(&self, pos: (f32, f32), skip: usize) -> Option<Rgb> {
+        self.ancestors[skip..].iter().flatten().rev().fold(self.page_bg, |under, frame| {
+            let Some(paint) = &frame.paint else { return under };
+            let (x, y) = frame.shape_point(pos);
+            if !frame.rect.contains(Point::new(x, y)) {
+                return under;
+            }
+            let (color, alpha) = paint.at(x, y);
+            composite(color, alpha, under)
+        })
+    }
+
+    pub(super) fn at(&self, pos: (f32, f32)) -> Option<Rgb> {
+        let sample = self.frame.paint.as_ref().map(|paint| {
+            let (x, y) = self.frame.paint_point(pos);
+            paint.at(x, y)
+        });
+        if let Some((color, alpha)) = sample
+            && alpha >= 1.0
+        {
+            return Some(color);
+        }
+        let under = if self.ancestors[0].is_none() { self.page_bg } else { self.backdrop(self.frame.page_point(pos), 0) };
+        sample.map_or(under, |(color, alpha)| composite(color, alpha, under))
+    }
+
+    fn contrast_breaks(&self, from: (f32, f32), to: (f32, f32)) -> Vec<f32> {
+        let (a, b) = (self.frame.paint_point(from), self.frame.paint_point(to));
+        if self.ancestors[0].is_none() {
+            return self.frame.paint.as_ref().map_or_else(|| vec![0.0, 1.0], |paint| paint.contrast_breaks(a, b, self.page_bg));
+        }
+        let (p, q) = (self.frame.page_point(from), self.frame.page_point(to));
+        let probe = ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5);
+        let mut cuts = self.frame.paint.as_ref().map_or_else(|| vec![0.0, 1.0], |paint| paint.contrast_breaks(a, b, self.backdrop(probe, 0)));
+        for (i, frame) in self.ancestors.iter().flatten().enumerate() {
+            let Some(paint) = &frame.paint else { continue };
+            let (a, b) = (frame.shape_point(p), frame.shape_point(q));
+            // The inherited surface can start or end abruptly at the frame's edge.
+            for (start, end, edges) in [(a.0, b.0, [frame.rect.x, frame.rect.right()]), (a.1, b.1, [frame.rect.y, frame.rect.bottom()])] {
+                if start != end {
+                    cuts.extend(edges.into_iter().map(|edge| (edge - start) / (end - start)).filter(|&t| t > 0.0 && t < 1.0));
+                }
+            }
+            if !matches!(paint, Paint::Solid(..)) {
+                cuts.extend(paint.contrast_breaks(a, b, self.backdrop(probe, i + 1)));
+            }
+        }
+        cuts.sort_unstable_by(f32::total_cmp);
+        cuts.dedup();
+        cuts
+    }
+}
+
+/// A surface behind a paragraph, either constant or sampled in the frame's paint coordinates.
+#[derive(Clone, Copy)]
+pub(super) enum Surface<'a> {
+    Flat(Option<Rgb>),
+    Frame(FrameSurface<'a>),
+}
+
+/// Page-level clip and surface-fill indexes built once per page/story slice for O(1) lookups.
+struct PageSurfaces {
+    clips: Clips,
+    cell_fills: CellFills,
+    box_frames: BoxFrames,
+}
+
+impl PageSurfaces {
+    fn from_items(doc: &Document, items: &[Placed]) -> Self {
+        Self { clips: clipped_cells(items), cell_fills: cell_fills(items), box_frames: box_frames(doc, &[items]) }
+    }
+
+    fn from_page(doc: &Document, page: &Page) -> Self {
+        let all = || page.header.iter().chain(&page.footer).chain(&page.items);
+        Self { clips: clipped_cells(all()), cell_fills: cell_fills(all()), box_frames: box_frames(doc, &[&page.header, &page.footer, &page.items]) }
+    }
+
+    fn cell_surface<'a>(&'a self, story: StoryRef, path: &'a [u32]) -> CellSurface<'a> {
+        let cells = self.cell_fills.get(&story).filter(|cells| cell_prefixes(path).any(|prefix| cells.contains_key(prefix)));
+        CellSurface { cells, path }
+    }
+
+    /// Comment stories are laid out on white cards; text-box fills may layer over one another.
+    fn story_surface(&self, doc: &Document, story: StoryRef, pos: (f32, f32), page_bg: Option<Rgb>) -> Surface<'_> {
+        let StoryRef::Part(id) = story else { return Surface::Flat(page_bg) };
+        if doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Comment) {
+            return Surface::Flat(Some(Rgb::WHITE));
+        }
+        let Some(frame) = self.box_frames.get(&id).and_then(|frames| nearest_frame(frames, pos)) else {
+            return Surface::Flat(page_bg);
+        };
+        if let Some(Paint::Solid(color, alpha)) = frame.paint
+            && alpha >= 1.0
+        {
+            return Surface::Flat(Some(color));
+        }
+        let mut ancestors = [None::<&BoxFrame>; wordcraft_doc::MAX_TEXT_BOX_DEPTH - 1];
+        let mut current = frame;
+        for i in 0..ancestors.len() {
+            let Some(parent) = current.anchor.and_then(|(id, at)| nearest_frame(self.box_frames.get(&id)?, (at.x, at.y))) else { break };
+            if std::ptr::eq(frame, parent) || ancestors[..i].iter().flatten().any(|&ancestor| std::ptr::eq(ancestor, parent)) {
+                break;
+            }
+            ancestors[i] = Some(parent);
+            current = parent;
+        }
+        if ancestors[0].is_none() {
+            match frame.paint {
+                None => return Surface::Flat(page_bg),
+                Some(Paint::Solid(color, alpha)) => return Surface::Flat(composite(color, alpha, page_bg)),
+                _ => {}
+            }
+        }
+        Surface::Frame(FrameSurface { frame, ancestors, page_bg })
+    }
+}
+
+fn cell_fills<'a>(items: impl IntoIterator<Item = &'a Placed>) -> CellFills {
+    let mut fills = CellFills::new();
+    for it in items {
+        if let Placed::Cell { rect, covered: false, fill: Some(color), table, row, cell, story, .. } = it {
+            let (Ok(r), Ok(c)) = (u32::try_from(*row), u32::try_from(*cell)) else { continue };
+            let mut prefix = table.0.clone();
+            prefix.extend([r, c]);
+            let paint = (*rect, *color);
+            fills
+                .entry(*story)
+                .or_default()
+                .entry(prefix)
+                .and_modify(|cell| cell.repeats.push(paint))
+                .or_insert_with(|| CellPaints { first: paint, repeats: Vec::new() });
+        }
+    }
+    fills
+}
+
+/// Clip children already use placement coordinates; the clip's turn is applied to both the
+/// frame and its text when drawing them.
+fn visit_box_objects<'a>(items: &'a [Placed], depth: usize, visit: &mut impl FnMut(&'a Placed)) {
+    const MAX_CLIP_DEPTH: usize = 64;
+    for it in items {
+        match it {
+            Placed::Object { text_box, group_boxes, .. } if text_box.is_some() || !group_boxes.is_empty() => visit(it),
+            Placed::Clip { items, .. } if depth < MAX_CLIP_DEPTH => visit_box_objects(items, depth + 1, visit),
+            _ => {}
+        }
+    }
+}
+
+fn box_frames(doc: &Document, slices: &[&[Placed]]) -> BoxFrames {
+    let mut needed: HashMap<(StoryRef, &Path), HashMap<usize, Option<&InlineObject>>> = HashMap::new();
+    for items in slices {
+        visit_box_objects(items, 0, &mut |it| {
+            if let Placed::Object { story, path, off, .. } = it {
+                needed.entry((*story, path)).or_default().insert(*off, None);
+            }
+        });
+    }
+    if needed.is_empty() {
+        return BoxFrames::new();
+    }
+    for ((story, path), offsets) in &mut needed {
+        let Some(p) = doc.para(*story, path) else { continue };
+        offsets.retain(|off, _| p.text.get(*off..).is_some_and(|tail| tail.starts_with(wordcraft_doc::para::OBJ)));
+        let Some(last) = offsets.keys().max().copied() else { continue };
+        let markers = p.text.char_indices().take_while(|(off, _)| *off <= last).filter(|(_, c)| *c == wordcraft_doc::para::OBJ);
+        for ((off, _), obj) in markers.zip(&p.objects) {
+            if let Some(slot) = offsets.get_mut(&off) {
+                *slot = Some(obj);
+            }
+        }
+    }
+    let mut frames = BoxFrames::new();
+    for items in slices {
+        visit_box_objects(items, 0, &mut |it| {
+            let Placed::Object { rect, spin, story, path, off, text_box, group_boxes, origin, .. } = it else { return };
+            let obj = needed.get(&(*story, path)).and_then(|m| m.get(off)).copied().flatten();
+            let anchor = match *story {
+                StoryRef::Part(id) => Some((id, *origin)),
+                StoryRef::Body => None,
+            };
+            if let Some(shown) = text_box {
+                let paint = match obj {
+                    Some(InlineObject::Shape { fill: Some(fill), .. }) => paint_for(fill, *rect),
+                    _ => None,
+                };
+                frames.entry(*shown).or_default().push(BoxFrame { rect: *rect, paint, shape: *spin, text: text_box_spin(*spin), anchor });
+            }
+            if !group_boxes.is_empty()
+                && let Some(obj @ InlineObject::Group { .. }) = obj
+            {
+                let fills = obj
+                    .group_rects(rect.x, rect.y, rect.w, rect.h)
+                    .into_iter()
+                    .filter(|(_, c)| !c.frame().is_some_and(|(_, _, f)| f.hidden))
+                    .filter_map(|(_, c)| {
+                        let InlineObject::Shape { fill, float, story: Some(id), .. } = c else { return None };
+                        doc.parts.get(id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox).then_some((fill.as_ref(), float.spin()))
+                    });
+                for ((rel, shown), (fill, own)) in group_boxes.iter().zip(fills) {
+                    let rect = Rect::new(rect.x + rel.x, rect.y + rel.y, rel.w, rel.h);
+                    let paint = fill.and_then(|f| paint_for(f, rect));
+                    let shape = own.within(*spin);
+                    frames.entry(*shown).or_default().push(BoxFrame { rect, paint, shape, text: Spin::default(), anchor });
+                }
+            }
+        });
+    }
+    frames
+}
+
+/// Composite a paint sample over the surface behind it, retaining it when the sample is transparent.
+fn composite(color: Rgb, alpha: f32, under: Option<Rgb>) -> Option<Rgb> {
+    if alpha <= 0.01 {
+        return under;
+    }
+    if alpha >= 1.0 {
+        return Some(color);
+    }
+    let under = under.unwrap_or(Rgb::WHITE);
+    let blend = |fg: u8, bg: u8| (bg as f32 + (fg as f32 - bg as f32) * alpha).round().clamp(0.0, 255.0) as u8;
+    Some(Rgb(blend(color.0, under.0), blend(color.1, under.1), blend(color.2, under.2)))
 }
 
 /// The area to clip a line at `path` of `story` to: its cell's, when that cell is clipped. Only
@@ -311,21 +629,22 @@ fn warped_boxes(doc: &Document, items: &[Placed]) -> Vec<(u32, Rect, wordcraft_d
 /// The text of a warped text box at `rect`: its lines' letters as outlines bent by `warp`, the
 /// box's text stretched over the frame inside its margins (as WordArt is). Underlines, marks and
 /// other decorations are left out; a warp that is drawn flat leaves the text as it is.
-struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc> {
+struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc, 'surf> {
     doc: &'doc Document,
     lines: &'lines [&'placed Placed],
     rect: Rect,
     warp: &'lines wordcraft_doc::wordart::TextWarp,
+    surfaces: &'surf PageSurfaces,
     opts: &'opts DisplayOptions,
     authors: &'authors Authors<'author_doc>,
     alpha: f32,
 }
 
-fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
-    let WarpedText { doc, lines, rect, warp, opts, authors, alpha } = input;
+fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
+    let WarpedText { doc, lines, rect, warp, surfaces, opts, authors, alpha } = input;
     let mut raw = Vec::new();
     for it in lines {
-        item(doc, it, opts, authors, alpha, &mut raw);
+        item(doc, it, surfaces, opts, authors, alpha, &mut raw);
     }
     // The letters: runs with effects as they are, plain runs from their glyphs.
     let mut arts: Vec<(BezPath, Box<wordcraft_doc::wordart::TextEffects>, Rgb, f32)> = Vec::new();
@@ -428,32 +747,105 @@ pub(crate) fn rule_width(b: &Border) -> f32 {
 }
 
 /// A border line from `(x0, y0)` to `(x1, y1)` (paragraph rules and character borders).
-fn rule(x0: f32, y0: f32, x1: f32, y1: f32, b: &Border, alpha: f32) -> Draw {
-    Draw::Line { x0, y0, x1, y1, width: rule_width(b), color: b.color.unwrap_or(Rgb::BLACK), stroke: border_stroke(b.style), alpha, text_bg: None }
+fn rule(x0: f32, y0: f32, x1: f32, y1: f32, b: &Border, auto_color: Rgb, alpha: f32) -> Draw {
+    Draw::Line { x0, y0, x1, y1, width: rule_width(b), color: b.color.unwrap_or(auto_color), stroke: border_stroke(b.style), alpha, text_bg: None }
 }
 
-/// Closed box around one line segment of a character-border group, widened by `space`.
-// Note: border drawn outside text advance, reserve width in line breaking if overlap shows.
-pub(super) fn char_box(b: &Border, x0: f32, x1: f32, top: f32, bottom: f32, alpha: f32, out: &mut Vec<Draw>) {
-    let (l, r) = (x0 - b.space, x1 + b.space);
-    // The top and bottom lines run on over half the side lines, closing the corners.
-    let half = rule_width(b) / 2.0;
-    out.push(rule(l - half, top, r + half, top, b, alpha));
-    out.push(rule(l - half, bottom, r + half, bottom, b, alpha));
-    out.push(rule(l, top, l, bottom, b, alpha));
-    out.push(rule(r, top, r, bottom, b, alpha));
+/// Split only where the automatic ink changes, keeping equal adjacent pieces as one stroke.
+fn surface_rule(start: (f32, f32), end: (f32, f32), b: &Border, surface: FrameSurface<'_>, alpha: f32, out: &mut Vec<Draw>) {
+    let point = |t: f32| match t {
+        0.0 => start,
+        1.0 => end,
+        _ => ((end.0 - start.0).mul_add(t, start.0), (end.1 - start.1).mul_add(t, start.1)),
+    };
+    let ink = |t| text_color(&TextColor::Auto, surface.at(point(t)));
+    let mut emit = |from, to, color| {
+        let ((x0, y0), (x1, y1)) = (point(from), point(to));
+        out.push(rule(x0, y0, x1, y1, b, color, alpha));
+    };
+    let (mut beginning, mut active) = (0.0, None);
+    let mut start_segment = |t, color| {
+        if let Some(previous) = active.replace(color)
+            && previous != color
+        {
+            emit(beginning, t, previous);
+            beginning = t;
+        }
+    };
+    for pair in surface.contrast_breaks(start, end).windows(2) {
+        let (a, z) = (pair[0], pair[1]);
+        // Sample on either side of a stop, not on it: coincident stops can jump in colour.
+        let inset = (z - a) * (8.0 * f32::EPSILON);
+        let (mut left, mut right) = (a + inset, z - inset);
+        let (lc, rc) = (ink(left), ink(right));
+        start_segment(a, lc);
+        if lc != rc {
+            for _ in 0..14 {
+                let mid = (left + right) * 0.5;
+                if ink(mid) == lc {
+                    left = mid;
+                } else {
+                    right = mid;
+                }
+            }
+            start_segment((left + right) * 0.5, rc);
+        }
+    }
+    if let Some(color) = active {
+        emit(beginning, 1.0, color);
+    }
 }
 
-fn item(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, out: &mut Vec<Draw>) {
-    item_in(doc, it, opts, authors, alpha, Spin::default(), out)
+/// One closed character-border group. Only the horizontal strokes change colour within it.
+pub(super) fn char_box(b: &Border, spans: &[(Rgb, f32, f32)], last: (Rgb, f32, f32), (top, bottom): (f32, f32), alpha: f32, out: &mut Vec<Draw>) {
+    let spans = || spans.iter().copied().chain(std::iter::once(last));
+    let (left, lc) = spans().map(|(c, l, _)| (l, c)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((last.1, last.0));
+    let (right, rc) = spans().map(|(c, _, r)| (r, c)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((last.2, last.0));
+    let (l, r) = (left - b.space, right + b.space);
+    // Extend the horizontal edges over half their outer side strokes to close the corners.
+    let half = rule_width(b) * 0.5;
+    for (color, x0, x1) in spans() {
+        let x0 = if x0 == left { l - half } else { x0 };
+        let x1 = if x1 == right { r + half } else { x1 };
+        out.push(rule(x0, top, x1, top, b, color, alpha));
+        out.push(rule(x0, bottom, x1, bottom, b, color, alpha));
+    }
+    out.push(rule(l, top, l, bottom, b, lc, alpha));
+    out.push(rule(r, top, r, bottom, b, rc, alpha));
+}
+
+struct DisplayCtx<'a, 'author_doc> {
+    doc: &'a Document,
+    surfaces: &'a PageSurfaces,
+    opts: &'a DisplayOptions,
+    authors: &'a Authors<'author_doc>,
+    alpha: f32,
+}
+
+fn item(doc: &Document, it: &Placed, surfaces: &PageSurfaces, opts: &DisplayOptions, authors: &Authors, alpha: f32, out: &mut Vec<Draw>) {
+    item_in(&DisplayCtx { doc, surfaces, opts, authors, alpha }, it, Spin::default(), out)
 }
 
 /// [`item`] drawn inside the turn `outer` (a turned Drawing Canvas's members): a shape's
 /// effects follow all the turns it is drawn inside.
-fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, outer: Spin, out: &mut Vec<Draw>) {
+fn item_in(ctx: &DisplayCtx<'_, '_>, it: &Placed, outer: Spin, out: &mut Vec<Draw>) {
+    let DisplayCtx { doc, surfaces, opts, authors, alpha } = *ctx;
     match it {
         Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
-        Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
+        Placed::Rule { x0, y0, x1, y1, border, surface } => {
+            let (start, end) = ((*x0, *y0), (*x1, *y1));
+            let pos = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            let background = if let Some(color) = border.color.or(surface.fill) {
+                Surface::Flat(Some(color))
+            } else {
+                let page_bg = opts.page_background(doc);
+                surface.story.map_or(Surface::Flat(page_bg), |story| surfaces.story_surface(doc, story, pos, page_bg))
+            };
+            match background {
+                Surface::Flat(bg) => out.push(rule(*x0, *y0, *x1, *y1, border, text_color(&TextColor::Auto, bg), alpha)),
+                Surface::Frame(frame) => surface_rule(start, end, border, frame, alpha, out),
+            }
+        }
         Placed::Image { rect, media, crop, spin, fx, .. } => {
             let alpha = alpha * fx.opacity();
             spun(
@@ -495,12 +887,15 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
         Placed::Clip { rect, spin, items } => {
             let mut inner = Vec::new();
             for it in items {
-                item_in(doc, it, opts, authors, alpha, spin.within(outer), &mut inner);
+                item_in(ctx, it, spin.within(outer), &mut inner);
             }
             spun(*spin, *rect, vec![Draw::Clip { rect: *rect, items: inner }], out)
         }
         Placed::Cell { .. } | Placed::Object { .. } => {}
-        Placed::Lines { story, path, para, l0, l1, x, y, turn } if turn.is_turned() => {
+        Placed::Lines { story, path, para, l0, l1, x, y, turn, shade } if turn.is_turned() => {
+            let page_bg = opts.page_background(doc);
+            let cell_bg = surfaces.cell_surface(*story, &path.0);
+            let outer_bg = surfaces.story_surface(doc, *story, (*x, *y), page_bg);
             let mut items = Vec::new();
             lines(
                 LineRender {
@@ -510,10 +905,14 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                     pl: para,
                     range: *l0..*l1,
                     origin: (0.0, 0.0),
+                    placement: (*x, *y, *turn),
                     opts,
                     authors,
                     alpha,
                     down: *turn == TextDirection::Down,
+                    shade: *shade,
+                    cell_bg,
+                    outer_bg,
                 },
                 &mut items,
             );
@@ -528,8 +927,29 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             }
             out.push(Draw::Turned { x: *x, y: *y, turn: *turn, items });
         }
-        Placed::Lines { story, path, para, l0, l1, x, y, .. } => {
-            lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
+        Placed::Lines { story, path, para, l0, l1, x, y, shade, .. } => {
+            let page_bg = opts.page_background(doc);
+            let cell_bg = surfaces.cell_surface(*story, &path.0);
+            let outer_bg = surfaces.story_surface(doc, *story, (*x, *y), page_bg);
+            lines(
+                LineRender {
+                    doc,
+                    story: *story,
+                    path,
+                    pl: para,
+                    range: *l0..*l1,
+                    origin: (*x, *y),
+                    placement: (0.0, 0.0, TextDirection::Horizontal),
+                    opts,
+                    authors,
+                    alpha,
+                    down: false,
+                    shade: *shade,
+                    cell_bg,
+                    outer_bg,
+                },
+                out,
+            )
         }
     }
 }
@@ -541,7 +961,7 @@ mod tests_clips {
 
     /// A cell whose area is told apart by `x`.
     fn cell(story: StoryRef, table: Vec<u32>, row: usize, cell: usize, clip: bool, x: f32) -> Placed {
-        Placed::Cell { rect: Rect::new(x, 0.0, 1.0, 1.0), covered: false, table: DocPath(table), row, cell, story, clip }
+        Placed::Cell { rect: Rect::new(x, 0.0, 1.0, 1.0), covered: false, table: DocPath(table), row, cell, story, clip, fill: None }
     }
 
     /// Which cell (by its `x`) clips a line at `path` of `story`.
@@ -754,5 +1174,30 @@ mod tests_warp_lookups {
         let (a, b, _) = crate::tests::cost_ratio(1, || scan(&short), || scan(&long));
         eprintln!("text-box warp suffix: {a:.6}s -> {b:.6}s for 1000 calls with one million trailing bytes");
         assert!(b <= a * 8.0 + 0.005, "text-box warp lookup scanned the suffix: {a:.6}s -> {b:.6}s");
+    }
+}
+
+#[cfg(test)]
+mod tests_frame_surfaces {
+    use super::{Border, BoxFrame, Document, Draw, PageSurfaces, Paint, Point, Rect, Rgb, Spin, StoryRef, Surface, surface_rule};
+
+    #[test]
+    fn inherited_rule_stops_at_its_linked_anchor_frame() {
+        let frame = |x, paint, anchor| BoxFrame { rect: Rect::new(x, 0.0, 50.0, 35.0), paint, shape: Spin::default(), text: Spin::default(), anchor };
+        let mut surfaces = PageSurfaces::from_items(&Document::new(), &[]);
+        surfaces.box_frames.insert(1, vec![frame(0.0, Some(Paint::solid(Rgb::WHITE)), None), frame(50.0, Some(Paint::solid(Rgb::WHITE)), None)]);
+        surfaces.box_frames.insert(2, vec![frame(25.0, None, Some((1, Point::new(25.0, 10.0))))]);
+        let from = (30.0, 10.0);
+        let to = (70.0, 10.0);
+        let navy = Rgb(0, 18, 54);
+        let Surface::Frame(background) = surfaces.story_surface(&Document::new(), StoryRef::Part(2), from, Some(navy)) else {
+            panic!("the rule crosses from the enclosing frame onto the page");
+        };
+        let mut draws = Vec::new();
+        surface_rule(from, to, &Border::single(0.5), background, 1.0, &mut draws);
+        let [Draw::Line { x0, x1, color: Rgb::BLACK, .. }, Draw::Line { x0: join, x1: right, color: Rgb::WHITE, .. }] = draws.as_slice() else {
+            panic!("expected a dark rule on the anchor frame and a light rule beyond it: {draws:?}");
+        };
+        assert_eq!((*x0, *x1, *join, *right), (from.0, 50.0, 50.0, to.0));
     }
 }
