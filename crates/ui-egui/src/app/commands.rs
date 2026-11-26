@@ -389,7 +389,7 @@ impl WordApp {
         {
             return paste_picture::insert_bitmap(self, &png);
         }
-        let r = r.map_err(|e| e.to_string());
+        let mut r = r.map_err(|e| e.to_string());
         self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
@@ -438,6 +438,12 @@ impl WordApp {
         }
         self.after_command(id, r.is_ok() && stroke_undo_keeps_view);
         panes::after_comment_command(self, id, r.is_ok());
+        if id == "view.ruler"
+            && let Ok(result) = &mut r
+        {
+            self.ui.ruler = self.session.view.ruler;
+            add_saved(result, self.flush_prefs());
+        }
         if let Err(e) = &r {
             self.status(e.clone());
         }

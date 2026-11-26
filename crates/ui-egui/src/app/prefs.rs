@@ -81,6 +81,7 @@ impl WordApp {
         self.session.view.dark_mode = self.ui.dark_page;
         self.session.view.numeral = self.ui.numerals;
         self.session.view.nav_pane = self.ui.nav_pane;
+        self.session.view.ruler = self.ui.ruler;
         self.session.view.styles_pane_dock = self.ui.styles_pane_dock;
         self.session.view.proofing = self.ui.check_spelling;
         self.session.prefs.check_spelling = self.ui.check_spelling;

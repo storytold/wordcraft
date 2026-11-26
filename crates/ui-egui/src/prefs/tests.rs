@@ -117,6 +117,19 @@ fn a_setting_changed_by_command_survives_a_restart() {
     assert!(a.ui.alignment_guides, "a rejected value keeps the setting");
 }
 
+#[test]
+fn ruler_visibility_survives_restarts() {
+    let dir = store_dir("ruler");
+    let mut a = app().with_settings(open(&dir));
+    assert!(a.session.view.ruler);
+    for visible in [false, true] {
+        assert_eq!(a.run("view.ruler", json!({})).unwrap()["saved"], true);
+        a = app().with_settings(open(&dir));
+        assert_eq!(a.session.view.ruler, visible);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #4368: a saved empty user name stays empty; one of only spaces keeps the default.
 #[test]
 fn a_blank_user_name_survives_a_restart() {
