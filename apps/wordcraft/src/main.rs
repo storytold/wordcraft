@@ -586,6 +586,9 @@ fn main() -> eframe::Result {
     let updates_unsafe = start_over_failed.is_some();
     #[cfg(not(target_os = "linux"))]
     let updates_unsafe = false;
+    // Before any thread or logger starts: re-exec on Linux glibc with MALLOC_TRIM_THRESHOLD_
+    // fixed so large freed document/render buffers return to the OS.
+    wordcraft_engine::malloc_tuning::apply();
     // First, so the panic hook and every start-up warning are recorded (`logging`).
     let logger = logging::install();
     logging::install_panic_hook();
