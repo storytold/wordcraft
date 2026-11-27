@@ -264,13 +264,13 @@ fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
     let objects = || wordcraft_engine::cmd::objects::target_objects(s, shapes).into_iter().map(|(_, o)| o);
     match cmd.as_str() {
         "format.color" | "format.underlineColor" => {
-            let st = wordcraft_engine::cmd::format::state(s);
+            let st = wordcraft_engine::cmd::format::cached_state(s);
             let key = if cmd == "format.color" { "color" } else { "underlineColor" };
             st.get(key).and_then(Value::as_str).and_then(parse)
         }
         // The command shades the selected text, not its paragraph, when the selection is text within one.
         "para.shading" if wordcraft_engine::cmd::para::shades_text(s) => {
-            wordcraft_engine::cmd::format::state(s).get("shading").and_then(Value::as_str).and_then(parse)
+            wordcraft_engine::cmd::format::cached_state(s).get("shading").and_then(Value::as_str).and_then(parse)
         }
         "para.shading" => agree(
             wordcraft_engine::cmd::selected_paths(s)
@@ -535,8 +535,10 @@ pub(crate) fn highlight_button_appearance(name: &str) -> (&'static str, Option<C
 /// removes highlighting (#2105).
 fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> ColorPick {
     use wordcraft_doc::props::Highlight;
-    let in_effect = Some(wordcraft_engine::cmd::format::state(&app.session))
-        .and_then(|st| st.get("highlight").and_then(Value::as_str).map(str::to_string))
+    let in_effect = wordcraft_engine::cmd::format::cached_state(&app.session)
+        .get("highlight")
+        .and_then(Value::as_str)
+        .map(str::to_string)
         .unwrap_or_else(|| "none".into());
     let shown: Vec<(&Highlight, Rgb)> = Highlight::ALL.iter().skip(1).filter_map(|h| h.rgb().map(|c| (h, c))).collect();
     let swatches: Vec<(Label, Srgba)> = shown.iter().map(|(h, c)| (Label::from(tl!(h.name()).to_string()), srgba(*c))).collect();
