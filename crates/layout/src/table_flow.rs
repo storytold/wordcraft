@@ -8,7 +8,7 @@ use super::page::{PageBuilder, PageFrame, page_frame};
 use super::placed::Placed;
 use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode, WrapText, table};
 
-/// Read the distribution's opt-in once. Without an explicit \`1\`, use Word's header sequence.
+/// Read the distribution's opt-in once. Without an explicit `1`, use Word's header sequence.
 pub(super) fn legacy_row_headers() -> bool {
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(feature = "legacy-row-headers")
