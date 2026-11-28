@@ -130,8 +130,8 @@ fn the_language_setting_is_a_ui_command_and_persists() {
 /// known, its name in itself.
 const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("uk", &["uk", "uk-UA", "uk_UA.UTF-8"], None),
-    ("pt-br", &["pt-BR", "pt_BR.UTF-8", "pt-BR-Latn"], None),
-    ("pt-pt", &["pt-PT", "pt_PT.UTF-8", "PT-pt", "pt-PT@euro", "pt_PT.UTF-8@euro", "pt-Latn-PT"], Some("Português (Portugal)")),
+    ("pt-br", &["pt-BR", "pt_BR.UTF-8", "pt-BR-Latn", "pt-BR-fonipa"], None),
+    ("pt-pt", &["pt-PT", "pt_PT.UTF-8", "PT-pt", "pt-PT@euro", "pt_PT.UTF-8@euro", "pt-Latn-PT", "pt-PT-fonipa"], Some("Português (Portugal)")),
     ("sr", &["sr", "sr-RS", "sr-Cyrl-RS"], None),
     ("sr-latn", &["sr-Latn-RS", "sr-Latn"], None),
     ("cs", &["cs", "cs-CZ", "cs_CZ.UTF-8"], None),
@@ -196,7 +196,7 @@ fn a_system_locale_and_a_saved_preference_pick_the_language_and_leave_the_docume
     assert_eq!(lang_from_tag("sr-Latn-RS"), Some(lang("sr-latn")));
     // A bare `pt`, the other regions and a private-use tag have no catalog: they stay in English
     // rather than falling through to Brazil's.
-    for tag in ["pt", "pt-AO", "pt_AO.UTF-8", "pt-MZ", "pt-x-PT", "pt-AO-t-pt", "pt-Cyrl-PT", "pt-Cyrl-BR", "pt-BR@cyrillic"] {
+    for tag in ["pt", "pt-AO", "pt_AO.UTF-8", "pt-MZ", "pt-x-PT", "pt-AO-t-pt", "pt-AO-fonipa", "pt-Cyrl-PT", "pt-Cyrl-BR", "pt-BR@cyrillic"] {
         assert_eq!(lang_from_tag(tag), None, "{tag}: a script is never crossed");
     }
     assert_eq!(first_supported(["pt-AO", "pt-AO.UTF-8", "fr-FR"]), Some(lang("fr")));
