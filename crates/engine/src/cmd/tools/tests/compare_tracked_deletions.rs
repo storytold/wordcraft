@@ -2124,3 +2124,257 @@ fn compare_equal_paragraph_preserves_matching_section_format_revision() {
     rej_diff.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(rej_diff.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 36.0);
 }
+
+fn build_many_run_overlap_paras(segments: usize) -> (Paragraph, Paragraph) {
+    let base_fmt = || wordcraft_doc::props::PropChange::boxed(0, CharProps::default());
+    let foreign_fmt = || wordcraft_doc::props::PropChange::boxed(0, CharProps { italic: Some(true), ..Default::default() });
+
+    let mut base_p = Paragraph::new();
+    let mut rev_p = Paragraph::new();
+    for i in 0..segments {
+        let off = i * 4;
+        let chunk = format!("w{i:03}");
+        assert_eq!(chunk.len(), 4);
+        match i % 3 {
+            0 => {
+                // Base has one 4-byte bold run with a Prior fmt_change; revised splits it into
+                // two 2-byte bold runs (the second carrying a foreign fmt_change that Compare
+                // strips). Both halves match base visibly, so both inherit Prior's record and
+                // normalize back into one 4-byte run.
+                let bcp = CharProps { bold: Some(true), fmt_change: base_fmt(), ..Default::default() };
+                base_p.insert_text(off, &chunk, &bcp).unwrap();
+                let rcp1 = CharProps { bold: Some(true), ..Default::default() };
+                let rcp2 = CharProps { bold: Some(true), fmt_change: foreign_fmt(), ..Default::default() };
+                rev_p.insert_text(off, &chunk[..2], &rcp1).unwrap();
+                rev_p.insert_text(off + 2, &chunk[2..], &rcp2).unwrap();
+            }
+            1 => {
+                // Plain bold on both sides with no base fmt_change: remains unrecorded.
+                let cp = CharProps { bold: Some(true), ..Default::default() };
+                base_p.insert_text(off, &chunk, &cp).unwrap();
+                rev_p.insert_text(off, &chunk, &cp).unwrap();
+            }
+            _ => {
+                // Base has one 4-byte italic run with a Prior fmt_change; revised keeps the first
+                // 2 bytes italic (inherits Prior's record) and makes the last 2 bytes bold+italic
+                // (differs visibly, so must not inherit Prior's record).
+                let bcp = CharProps { italic: Some(true), fmt_change: base_fmt(), ..Default::default() };
+                base_p.insert_text(off, &chunk, &bcp).unwrap();
+                let rcp1 = CharProps { italic: Some(true), ..Default::default() };
+                let rcp2 = CharProps { bold: Some(true), italic: Some(true), ..Default::default() };
+                rev_p.insert_text(off, &chunk[..2], &rcp1).unwrap();
+                rev_p.insert_text(off + 2, &chunk[2..], &rcp2).unwrap();
+            }
+        }
+    }
+    (base_p, rev_p)
+}
+
+#[test]
+fn compare_matched_table_many_run_overlap_preserves_matching_base_format_revisions() {
+    let segments = 180usize;
+    let (base_p, rev_p) = build_many_run_overlap_paras(segments);
+
+    let make_doc = |para: Paragraph, author: &str| {
+        let mut doc = Document::new();
+        doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, author, "2026-10-10T08:00:00Z"));
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.props.width = Some(400.0);
+        cell.blocks = vec![para_block(para)];
+        doc.body = vec![
+            Arc::new(Block::Table(wordcraft_doc::table::Table {
+                grid: vec![400.0],
+                rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+                ..Default::default()
+            })),
+            para_block(Paragraph::new()),
+        ];
+        doc
+    };
+
+    let base = make_doc(base_p, "Prior");
+    let rev = make_doc(rev_p, "Foreign");
+    let (cmp, res) = compare_docs(&base, &rev, "many-run-overlap");
+    assert_eq!(res["changes"], 0);
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+    let out_p = cmp.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(out_p.text.len(), segments * 4);
+    for i in 0..segments {
+        let start = i * 4;
+        match i % 3 {
+            0 => {
+                for probe in [start, start + 2] {
+                    let cp = out_p.props_of_char(probe);
+                    assert_eq!(cp.bold, Some(true), "seg {i} @{probe} stays bold");
+                    let ch = cp.fmt_change.as_ref().expect("matching bold segment preserves Prior fmt_change");
+                    assert_eq!(cmp.doc.revisions[ch.rev as usize].author, "Prior");
+                }
+            }
+            1 => {
+                let cp = out_p.props_of_char(start);
+                assert_eq!(cp.bold, Some(true));
+                assert!(cp.fmt_change.is_none(), "unrecorded bold segment {i} has no fmt_change");
+            }
+            _ => {
+                let cp1 = out_p.props_of_char(start);
+                assert_eq!(cp1.italic, Some(true));
+                assert_ne!(cp1.bold, Some(true));
+                let ch = cp1.fmt_change.as_ref().expect("matching italic half preserves Prior fmt_change");
+                assert_eq!(cmp.doc.revisions[ch.rev as usize].author, "Prior");
+
+                let cp2 = out_p.props_of_char(start + 2);
+                assert_eq!(cp2.bold, Some(true));
+                assert_eq!(cp2.italic, Some(true));
+                assert!(cp2.fmt_change.is_none(), "differing bold+italic half {i} must not inherit Prior fmt_change");
+            }
+        }
+    }
+
+    // Normalization merged consecutive equal runs (no adjacent runs with identical props).
+    assert!(out_p.runs.windows(2).all(|w| w[0].props != w[1].props));
+
+    let mut acc = Session::new(cmp.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    let acc_p = acc.doc.para(StoryRef::Body, &leaf_path).unwrap();
+
+    let mut rej = Session::new(cmp.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_p = rej.doc.para(StoryRef::Body, &leaf_path).unwrap();
+
+    for i in 0..segments {
+        let start = i * 4;
+        match i % 3 {
+            0 => {
+                assert_eq!(acc_p.props_of_char(start).bold, Some(true));
+                assert_eq!(acc_p.props_of_char(start + 2).bold, Some(true));
+                assert_ne!(rej_p.props_of_char(start).bold, Some(true), "Reject All reverts bold on seg {i}");
+                assert_ne!(rej_p.props_of_char(start + 2).bold, Some(true), "Reject All reverts bold on seg {i} second half");
+            }
+            1 => {
+                assert_eq!(acc_p.props_of_char(start).bold, Some(true));
+                assert_eq!(rej_p.props_of_char(start).bold, Some(true), "Reject All keeps unrecorded bold on seg {i}");
+            }
+            _ => {
+                assert_eq!(acc_p.props_of_char(start).italic, Some(true));
+                assert_eq!(acc_p.props_of_char(start + 2).bold, Some(true));
+                assert_ne!(rej_p.props_of_char(start).italic, Some(true), "Reject All reverts italic half on seg {i}");
+                assert_eq!(rej_p.props_of_char(start + 2).bold, Some(true), "Reject All keeps differing bold+italic half on seg {i}");
+                assert_eq!(rej_p.props_of_char(start + 2).italic, Some(true));
+            }
+        }
+    }
+}
+
+#[test]
+fn compare_matched_table_tall_vmerge_preserves_matching_and_guards_mismatched_extents() {
+    use wordcraft_doc::props::VMerge;
+
+    let rows_n = 80usize;
+    let split_row = 60usize;
+    let shade = wordcraft_doc::props::Rgb(0xDD, 0xEE, 0xFF);
+
+    let make_cell = |vmerge: VMerge, text: &str, shaded: bool, with_fmt: bool| {
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.props.width = Some(150.0);
+        cell.props.vmerge = vmerge;
+        if shaded {
+            cell.props.shading = Some(shade);
+            if with_fmt {
+                cell.props.fmt_change =
+                    wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CellProps { width: Some(150.0), ..Default::default() });
+            }
+        }
+        if !text.is_empty() {
+            let mut p = Paragraph::new();
+            let cp = CharProps {
+                bold: Some(true),
+                fmt_change: with_fmt.then(|| wordcraft_doc::props::PropChange::boxed(0, CharProps::default()).unwrap()),
+                ..Default::default()
+            };
+            p.insert_text(0, text, &cp).unwrap();
+            cell.blocks = vec![para_block(p)];
+        }
+        cell
+    };
+
+    // Column 0 has two identical back-to-back vertical merges on both sides: [0..60) and [60..80).
+    // Column 1 merges [0..79) in base (row 79 is VMerge::None) vs [0..80) in revised (row 79 is
+    // VMerge::Continue), so every merged cell in column 1 has a continuation count differing by 1.
+    let make_doc = |col1_last: VMerge, with_fmt: bool| {
+        let mut doc = Document::new();
+        if with_fmt {
+            doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+        }
+        let rows = (0..rows_n)
+            .map(|r| {
+                let vm0 = if r == 0 || r == split_row { VMerge::Restart } else { VMerge::Continue };
+                let vm1 = if r == 0 {
+                    VMerge::Restart
+                } else if r == rows_n - 1 {
+                    col1_last
+                } else {
+                    VMerge::Continue
+                };
+                let c0_marked = r == 0 || r == 30 || r == split_row;
+                let c1_marked = r == 0 || r == 40;
+                let c0 = make_cell(vm0, if c0_marked { "keep" } else { "" }, c0_marked, with_fmt && c0_marked);
+                let c1 = make_cell(vm1, if c1_marked { "skip" } else { "" }, c1_marked, with_fmt && c1_marked);
+                wordcraft_doc::table::Row { cells: vec![c0, c1], ..Default::default() }
+            })
+            .collect();
+        doc.body = vec![
+            Arc::new(Block::Table(wordcraft_doc::table::Table { grid: vec![150.0, 150.0], rows, ..Default::default() })),
+            para_block(Paragraph::new()),
+        ];
+        doc
+    };
+
+    let base = roundtrip_docx(&make_doc(VMerge::None, true), "tall-vmerge-base-rt");
+    let rev = make_doc(VMerge::Continue, false);
+    let (cmp, res) = compare_docs(&base, &rev, "tall-vmerge");
+    assert_eq!(res["changes"], 0);
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    let out_tbl = cmp.doc.body[0].as_table().unwrap();
+    for r in [0usize, 30, split_row] {
+        let c0 = &out_tbl.rows[r].cells[0];
+        let ch = c0.props.fmt_change.as_ref().unwrap_or_else(|| panic!("col 0 row {r} preserves cell fmt_change"));
+        assert_eq!(cmp.doc.revisions[ch.rev as usize].author, "Prior");
+        let p_ch = c0.blocks[0].as_para().unwrap().props_of_char(0).fmt_change.as_ref().expect("col 0 run fmt_change preserved");
+        assert_eq!(cmp.doc.revisions[p_ch.rev as usize].author, "Prior");
+    }
+    for r in [0usize, 40] {
+        let c1 = &out_tbl.rows[r].cells[1];
+        assert!(c1.props.fmt_change.is_none(), "col 1 row {r} must not inherit cell fmt_change across extent mismatch");
+        assert!(
+            c1.blocks[0].as_para().unwrap().props_of_char(0).fmt_change.is_none(),
+            "col 1 row {r} must not inherit run fmt_change across extent mismatch"
+        );
+    }
+
+    let mut rej = Session::new(cmp.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_tbl = rej.doc.body[0].as_table().unwrap();
+    for r in [0usize, 30, split_row] {
+        assert_eq!(rej_tbl.rows[r].cells[0].props.shading, None, "Reject All reverts col 0 row {r} shading");
+        assert_ne!(rej_tbl.rows[r].cells[0].blocks[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+    }
+    for r in [0usize, 40] {
+        assert_eq!(rej_tbl.rows[r].cells[1].props.shading, Some(shade), "Reject All keeps col 1 row {r} shading");
+        assert_eq!(rej_tbl.rows[r].cells[1].blocks[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+    }
+
+    let mut acc = Session::new(cmp.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    let acc_tbl = acc.doc.body[0].as_table().unwrap();
+    for r in [0usize, 30, split_row] {
+        assert_eq!(acc_tbl.rows[r].cells[0].props.shading, Some(shade));
+        assert_eq!(acc_tbl.rows[r].cells[0].blocks[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+    }
+    for r in [0usize, 40] {
+        assert_eq!(acc_tbl.rows[r].cells[1].props.shading, Some(shade));
+        assert_eq!(acc_tbl.rows[r].cells[1].blocks[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+    }
+}
