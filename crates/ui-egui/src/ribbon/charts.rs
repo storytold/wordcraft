@@ -59,7 +59,7 @@ pub(super) fn smart_art_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         let on = layouts.iter().position(|l| *l == g.layout);
         let colors = g.colors;
         let theme = &theme;
-        let line = ui.visuals().weak_text_color();
+        let line = craft::ui::style::rgba_color(craft::ui::runtime::env::Env::of(ui).tokens.color.text.muted);
         // One strip of small previews, as the old ribbon: the strip steps and its More button lists them all.
         let painters: Vec<Box<dyn Fn(&ContentPainterCx, egui::Rect) + '_>> = layouts
             .iter()
