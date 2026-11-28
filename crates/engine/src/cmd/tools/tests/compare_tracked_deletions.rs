@@ -1616,3 +1616,383 @@ fn compare_matched_nested_table_preserves_matching_base_format_revisions() {
     rej_changed.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(rej_changed.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).italic, Some(true));
 }
+
+#[test]
+fn compare_matched_table_widened_cell_does_not_inherit_base_format_revision() {
+    let shade = wordcraft_doc::props::Rgb(0xDD, 0xEE, 0xFF);
+    let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+
+    // 1. Base 1-column table vs revised 2-column grid of the same total width with one cell
+    //    spanning both columns (gridSpan=2), identical shading and text, no media. The base cell
+    //    (and its table/row/run) carries a Format record whose old properties lack shading/bold.
+    //    The widened cell must NOT inherit any Format record, and Reject All must keep its shading.
+    let mut base = Document::new();
+    base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+    let mut base_p = Paragraph::new();
+    base_p
+        .insert_text(
+            0,
+            "leaf",
+            &CharProps { bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(0, CharProps::default()), ..Default::default() },
+        )
+        .unwrap();
+    let mut base_cell = wordcraft_doc::table::Cell::empty();
+    base_cell.props.width = Some(200.0);
+    base_cell.props.shading = Some(shade);
+    base_cell.props.fmt_change =
+        wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CellProps { width: Some(200.0), ..Default::default() });
+    base_cell.blocks = vec![para_block(base_p)];
+    let mut base_row = wordcraft_doc::table::Row { cells: vec![base_cell], ..Default::default() };
+    base_row.props.cant_split = true;
+    base_row.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::RowProps::default());
+    let mut base_tbl = wordcraft_doc::table::Table { grid: vec![200.0], rows: vec![base_row], ..Default::default() };
+    base_tbl.props.align = Some(wordcraft_doc::props::Align::Center);
+    base_tbl.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::TableProps::default());
+    base.body = vec![Arc::new(Block::Table(base_tbl)), para_block(Paragraph::new())];
+
+    let mut rev = Document::new();
+    let rev_p = Paragraph::with_text("leaf", CharProps { bold: Some(true), ..Default::default() });
+    let mut rev_cell = wordcraft_doc::table::Cell::empty();
+    rev_cell.props.span = 2;
+    rev_cell.props.width = Some(200.0);
+    rev_cell.props.shading = Some(shade);
+    rev_cell.blocks = vec![para_block(rev_p)];
+    let mut rev_row = wordcraft_doc::table::Row { cells: vec![rev_cell], ..Default::default() };
+    rev_row.props.cant_split = true;
+    let mut rev_tbl = wordcraft_doc::table::Table { grid: vec![100.0, 100.0], rows: vec![rev_row], ..Default::default() };
+    rev_tbl.props.align = Some(wordcraft_doc::props::Align::Center);
+    rev.body = vec![Arc::new(Block::Table(rev_tbl)), para_block(Paragraph::new())];
+
+    let base_rt = roundtrip_docx(&base, "widened-base-rt");
+    assert_eq!(base_rt.body[0].as_table().unwrap().rows[0].cells[0].props.fmt_change.as_ref().unwrap().rev, 0);
+    let rev_rt = roundtrip_docx(&rev, "widened-rev-rt");
+    assert_eq!(rev_rt.body[0].as_table().unwrap().grid.len(), 2);
+    assert_eq!(rev_rt.body[0].as_table().unwrap().rows[0].cells[0].span(), 2);
+
+    let (cmp, res) = compare_docs(&base_rt, &rev, "widened-cell-span");
+    assert_eq!(res["changes"], 0, "widened-cell compare must report 0 changes: {res}");
+    assert!(res.get("notHonoured").and_then(Value::as_array).is_none_or(Vec::is_empty), "notHonoured must stay empty: {res}");
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    let out_tbl = cmp.doc.body[0].as_table().unwrap();
+    let out_cell = &out_tbl.rows[0].cells[0];
+    let out_leaf = cmp.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(out_tbl.grid.len(), 2);
+    assert_eq!(out_cell.span(), 2);
+    assert_eq!(out_cell.props.shading, Some(shade));
+    assert!(out_tbl.props.fmt_change.is_none(), "re-gridded table must not inherit base tblPrChange");
+    assert!(out_tbl.rows[0].props.fmt_change.is_none(), "re-gridded row must not inherit base trPrChange");
+    assert!(out_cell.props.fmt_change.is_none(), "widened cell must carry no inherited Format record");
+    assert!(out_leaf.props_of_char(0).fmt_change.is_none(), "widened cell content must not inherit run Format record");
+
+    let mut rej = Session::new(cmp.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_cell = &rej.doc.body[0].as_table().unwrap().rows[0].cells[0];
+    assert_eq!(rej_cell.props.shading, Some(shade), "Reject All must preserve revised cell shading");
+    assert_eq!(rej.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).bold, Some(true));
+
+    // 2. Identical 4-column grid on both sides, but cell spans shift from [2, 1, 1] to [1, 1, 2]:
+    //    cell 0 and cell 2 change span, and cell 1 keeps span=1 while shifting from grid col 2 to
+    //    grid col 1. None of the three cells may inherit base cell or run Format records.
+    let make_cell = |span: u32, text: &str, with_fmt: bool| {
+        let mut p = Paragraph::new();
+        let cp = CharProps {
+            bold: Some(true),
+            fmt_change: with_fmt.then(|| wordcraft_doc::props::PropChange::boxed(0, CharProps::default()).unwrap()),
+            ..Default::default()
+        };
+        p.insert_text(0, text, &cp).unwrap();
+        let mut c = wordcraft_doc::table::Cell::empty();
+        c.props.span = span;
+        c.props.shading = Some(shade);
+        if with_fmt {
+            c.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CellProps::default());
+        }
+        c.blocks = vec![para_block(p)];
+        c
+    };
+    let mut base_shift = Document::new();
+    base_shift.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+    base_shift.body = vec![
+        Arc::new(Block::Table(wordcraft_doc::table::Table {
+            grid: vec![60.0, 60.0, 60.0, 60.0],
+            rows: vec![wordcraft_doc::table::Row {
+                cells: vec![make_cell(2, "a", true), make_cell(1, "b", true), make_cell(1, "c", true)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })),
+        para_block(Paragraph::new()),
+    ];
+    let mut rev_shift = Document::new();
+    rev_shift.body = vec![
+        Arc::new(Block::Table(wordcraft_doc::table::Table {
+            grid: vec![60.0, 60.0, 60.0, 60.0],
+            rows: vec![wordcraft_doc::table::Row {
+                cells: vec![make_cell(1, "a", false), make_cell(1, "b", false), make_cell(2, "c", false)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })),
+        para_block(Paragraph::new()),
+    ];
+    let base_shift_rt = roundtrip_docx(&base_shift, "shift-base-rt");
+    let (cmp_shift, res_shift) = compare_docs(&base_shift_rt, &rev_shift, "shift-cell-span");
+    assert_eq!(res_shift["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_shift.doc);
+    let out_cells = &cmp_shift.doc.body[0].as_table().unwrap().rows[0].cells;
+    for (idx, cell) in out_cells.iter().enumerate() {
+        assert!(cell.props.fmt_change.is_none(), "cell {idx} must not inherit cell fmt_change across span/column shift");
+        assert!(
+            cell.blocks[0].as_para().unwrap().props_of_char(0).fmt_change.is_none(),
+            "cell {idx} must not inherit run fmt_change across span/column shift"
+        );
+    }
+    let mut rej_shift = Session::new(cmp_shift.doc.clone());
+    rej_shift.run("review.rejectAll", &json!({})).unwrap();
+    for (idx, cell) in rej_shift.doc.body[0].as_table().unwrap().rows[0].cells.iter().enumerate() {
+        assert_eq!(cell.props.shading, Some(shade), "Reject All keeps shading on shifted cell {idx}");
+    }
+}
+
+#[test]
+fn compare_matched_table_vmerge_mismatch_does_not_inherit_base_format_revision() {
+    let shade = wordcraft_doc::props::Rgb(0xEE, 0xDD, 0xFF);
+    let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+
+    // 1. Same 1-column grid, 2 rows, identical shading and text: base has unmerged cells
+    //    (VMerge::None / None) with a cell + run Format record on row 0; revised merges them
+    //    vertically (VMerge::Restart / Continue).
+    let make_vmerge_table = |vmerges: &[wordcraft_doc::props::VMerge], with_fmt: bool| {
+        let rows = vmerges
+            .iter()
+            .enumerate()
+            .map(|(r, &vm)| {
+                let mut cell = wordcraft_doc::table::Cell::empty();
+                cell.props.width = Some(200.0);
+                cell.props.vmerge = vm;
+                if r == 0 {
+                    cell.props.shading = Some(shade);
+                    if with_fmt {
+                        cell.props.fmt_change =
+                            wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CellProps { width: Some(200.0), ..Default::default() });
+                    }
+                    let mut p = Paragraph::new();
+                    let cp = CharProps {
+                        bold: Some(true),
+                        fmt_change: with_fmt.then(|| wordcraft_doc::props::PropChange::boxed(0, CharProps::default()).unwrap()),
+                        ..Default::default()
+                    };
+                    p.insert_text(0, "leaf", &cp).unwrap();
+                    cell.blocks = vec![para_block(p)];
+                }
+                wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }
+            })
+            .collect();
+        wordcraft_doc::table::Table { grid: vec![200.0], rows, ..Default::default() }
+    };
+
+    let mut base = Document::new();
+    base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+    base.body = vec![
+        Arc::new(Block::Table(make_vmerge_table(&[wordcraft_doc::props::VMerge::None, wordcraft_doc::props::VMerge::None], true))),
+        para_block(Paragraph::new()),
+    ];
+    let mut rev = Document::new();
+    rev.body = vec![
+        Arc::new(Block::Table(make_vmerge_table(&[wordcraft_doc::props::VMerge::Restart, wordcraft_doc::props::VMerge::Continue], false))),
+        para_block(Paragraph::new()),
+    ];
+
+    let base_rt = roundtrip_docx(&base, "vmerge-base-rt");
+    let rev_rt = roundtrip_docx(&rev, "vmerge-rev-rt");
+    assert_eq!(rev_rt.body[0].as_table().unwrap().rows[0].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Restart);
+    assert_eq!(rev_rt.body[0].as_table().unwrap().rows[1].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Continue);
+
+    let (cmp, res) = compare_docs(&base_rt, &rev, "vmerge-none-vs-restart");
+    assert_eq!(res["changes"], 0);
+    assert_all_revision_indices_valid(&cmp.doc);
+    let out_cell = &cmp.doc.body[0].as_table().unwrap().rows[0].cells[0];
+    assert_eq!(out_cell.props.vmerge, wordcraft_doc::props::VMerge::Restart);
+    assert!(out_cell.props.fmt_change.is_none(), "vertically merged cell must not inherit base cell fmt_change");
+    assert!(
+        cmp.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).fmt_change.is_none(),
+        "vertically merged cell must not inherit base run fmt_change"
+    );
+
+    let mut rej = Session::new(cmp.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.body[0].as_table().unwrap().rows[0].cells[0].props.shading, Some(shade));
+    assert_eq!(rej.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).bold, Some(true));
+
+    // 2. Vertical merge extent grows from 2 rows (Restart/Continue/None) to 3 rows
+    //    (Restart/Continue/Continue): row 0 is VMerge::Restart on both sides, yet spans more rows.
+    let mut base_ext = Document::new();
+    base_ext.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+    base_ext.body = vec![
+        Arc::new(Block::Table(make_vmerge_table(
+            &[wordcraft_doc::props::VMerge::Restart, wordcraft_doc::props::VMerge::Continue, wordcraft_doc::props::VMerge::None],
+            true,
+        ))),
+        para_block(Paragraph::new()),
+    ];
+    let mut rev_ext = Document::new();
+    rev_ext.body = vec![
+        Arc::new(Block::Table(make_vmerge_table(
+            &[wordcraft_doc::props::VMerge::Restart, wordcraft_doc::props::VMerge::Continue, wordcraft_doc::props::VMerge::Continue],
+            false,
+        ))),
+        para_block(Paragraph::new()),
+    ];
+    let base_ext_rt = roundtrip_docx(&base_ext, "vmerge-ext-base-rt");
+    let (cmp_ext, res_ext) = compare_docs(&base_ext_rt, &rev_ext, "vmerge-extent-growth");
+    assert_eq!(res_ext["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_ext.doc);
+    let out_ext_cell = &cmp_ext.doc.body[0].as_table().unwrap().rows[0].cells[0];
+    assert!(out_ext_cell.props.fmt_change.is_none(), "extended vertical merge must not inherit base cell fmt_change");
+    assert!(cmp_ext.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).fmt_change.is_none());
+
+    let mut rej_ext = Session::new(cmp_ext.doc.clone());
+    rej_ext.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej_ext.doc.body[0].as_table().unwrap().rows[0].cells[0].props.shading, Some(shade));
+}
+
+#[test]
+fn compare_matched_table_row_offset_and_nested_structure_mismatch_guards() {
+    let shade = wordcraft_doc::props::Rgb(0xDD, 0xFF, 0xEE);
+    let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+
+    // 1. Row grid_before/grid_after shift on an identical 2-column grid must prevent row,
+    //    row-exception, cell, and run Format records from attaching across shifted columns.
+    let make_offset_doc = |grid_before: u32, grid_after: u32, with_fmt: bool| {
+        let mut doc = Document::new();
+        if with_fmt {
+            doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+        }
+        let mut p = Paragraph::new();
+        p.insert_text(
+            0,
+            "leaf",
+            &CharProps {
+                bold: Some(true),
+                fmt_change: with_fmt.then(|| wordcraft_doc::props::PropChange::boxed(0, CharProps::default()).unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.props.width = Some(100.0);
+        cell.props.shading = Some(shade);
+        if with_fmt {
+            cell.props.fmt_change =
+                wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CellProps { width: Some(100.0), ..Default::default() });
+        }
+        cell.blocks = vec![para_block(p)];
+        let mut ex = wordcraft_doc::props::TableProps { shading: Some(shade), ..Default::default() };
+        if with_fmt {
+            ex.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::TableProps::default());
+        }
+        let mut row = wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() };
+        row.props.cant_split = true;
+        row.props.grid_before = grid_before;
+        row.props.grid_after = grid_after;
+        row.props.exceptions = Some(Box::new(ex));
+        if with_fmt {
+            row.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::RowProps::default());
+        }
+        doc.body = vec![
+            Arc::new(Block::Table(wordcraft_doc::table::Table { grid: vec![100.0, 100.0], rows: vec![row], ..Default::default() })),
+            para_block(Paragraph::new()),
+        ];
+        doc
+    };
+
+    let base_off = make_offset_doc(0, 1, true);
+    let rev_off = make_offset_doc(1, 0, false);
+    let (cmp_off, res_off) = compare_docs(&base_off, &rev_off, "row-grid-offset");
+    assert_eq!(res_off["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_off.doc);
+    let out_row = &cmp_off.doc.body[0].as_table().unwrap().rows[0];
+    assert_eq!(out_row.props.grid_before, 1);
+    assert!(out_row.props.fmt_change.is_none(), "shifted row must not inherit trPrChange");
+    assert!(out_row.props.exceptions.as_deref().and_then(|e| e.fmt_change.as_ref()).is_none(), "shifted row must not inherit tblPrEx fmt_change");
+    assert!(out_row.cells[0].props.fmt_change.is_none(), "shifted row cell must not inherit tcPrChange");
+    assert!(cmp_off.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).fmt_change.is_none());
+
+    let mut rej_off = Session::new(cmp_off.doc.clone());
+    rej_off.run("review.rejectAll", &json!({})).unwrap();
+    let rej_row = &rej_off.doc.body[0].as_table().unwrap().rows[0];
+    assert!(rej_row.props.cant_split);
+    assert_eq!(rej_row.cells[0].props.shading, Some(shade));
+    assert_eq!(rej_off.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).bold, Some(true));
+
+    // 2. Nested table structural mismatch inside a structurally identical outer table: the outer
+    //    row still preserves its base Format record while the restructured inner table's cell and
+    //    leaf run do not inherit base Format records.
+    let nested_leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0, 0, 0, 0]);
+    let make_nested_doc = |inner_grid: Vec<f32>, inner_span: u32, with_fmt: bool| {
+        let mut doc = Document::new();
+        if with_fmt {
+            doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+        }
+        let mut leaf_p = Paragraph::new();
+        leaf_p
+            .insert_text(
+                0,
+                "leaf",
+                &CharProps {
+                    bold: Some(true),
+                    fmt_change: with_fmt.then(|| wordcraft_doc::props::PropChange::boxed(0, CharProps::default()).unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut inner_cell = wordcraft_doc::table::Cell::empty();
+        inner_cell.props.span = inner_span;
+        inner_cell.props.width = Some(160.0);
+        inner_cell.props.shading = Some(shade);
+        if with_fmt {
+            inner_cell.props.fmt_change =
+                wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CellProps { width: Some(160.0), ..Default::default() });
+        }
+        inner_cell.blocks = vec![para_block(leaf_p)];
+        let inner_tbl = wordcraft_doc::table::Table {
+            grid: inner_grid,
+            rows: vec![wordcraft_doc::table::Row { cells: vec![inner_cell], ..Default::default() }],
+            ..Default::default()
+        };
+        let mut outer_cell = wordcraft_doc::table::Cell::empty();
+        outer_cell.blocks = vec![Arc::new(Block::Table(inner_tbl)), para_block(Paragraph::new())];
+        let mut outer_row = wordcraft_doc::table::Row { cells: vec![outer_cell], ..Default::default() };
+        outer_row.props.cant_split = true;
+        if with_fmt {
+            outer_row.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::RowProps::default());
+        }
+        doc.body = vec![
+            Arc::new(Block::Table(wordcraft_doc::table::Table { grid: vec![200.0], rows: vec![outer_row], ..Default::default() })),
+            para_block(Paragraph::new()),
+        ];
+        doc
+    };
+
+    let base_nested_rt = roundtrip_docx(&make_nested_doc(vec![160.0], 1, true), "nested-struct-base-rt");
+    let rev_nested = make_nested_doc(vec![80.0, 80.0], 2, false);
+    let (cmp_nested, res_nested) = compare_docs(&base_nested_rt, &rev_nested, "nested-struct-mismatch");
+    assert_eq!(res_nested["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_nested.doc);
+
+    let out_outer = cmp_nested.doc.body[0].as_table().unwrap();
+    let out_inner = out_outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    assert!(out_outer.rows[0].props.fmt_change.is_some(), "matching outer row keeps its base trPrChange");
+    assert_eq!(out_inner.rows[0].cells[0].span(), 2);
+    assert!(out_inner.rows[0].cells[0].props.fmt_change.is_none(), "restructured inner cell must not inherit tcPrChange");
+    assert!(cmp_nested.doc.para(StoryRef::Body, &nested_leaf_path).unwrap().props_of_char(0).fmt_change.is_none());
+
+    let mut rej_nested = Session::new(cmp_nested.doc.clone());
+    rej_nested.run("review.rejectAll", &json!({})).unwrap();
+    let rej_outer = rej_nested.doc.body[0].as_table().unwrap();
+    let rej_inner = rej_outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    assert!(!rej_outer.rows[0].props.cant_split, "Reject All reverts outer row cant_split");
+    assert_eq!(rej_inner.rows[0].cells[0].props.shading, Some(shade), "Reject All keeps inner cell shading");
+    assert_eq!(rej_nested.doc.para(StoryRef::Body, &nested_leaf_path).unwrap().props_of_char(0).bold, Some(true));
+}
