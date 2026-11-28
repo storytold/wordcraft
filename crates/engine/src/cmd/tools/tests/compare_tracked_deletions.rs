@@ -873,3 +873,452 @@ fn compare_compacts_many_alternating_deleted_runs_and_note_separators() {
     assert_eq!(sep_out.plain_text(), "---");
     assert!(sep_out.mark.del.is_none());
 }
+
+/// Asserts that every revision index referenced anywhere in `doc` (body, all parts including text
+/// boxes/notes/headers/footers/comments, nested tables to full depth, note separators, last
+/// section, and styles) resolves within `doc.revisions`.
+fn assert_all_revision_indices_valid(doc: &Document) {
+    let limit = doc.revisions.len();
+    let check = |ctx: &str, rev: u32| {
+        assert!((rev as usize) < limit, "dangling revision index {rev} (revisions.len() == {limit}) at {ctx}");
+    };
+    let check_blocks = |label: &str, blocks: &[Arc<Block>]| {
+        let mut stack: Vec<&Block> = blocks.iter().map(|b| &**b).collect();
+        while let Some(blk) = stack.pop() {
+            match blk {
+                Block::Para(p) => {
+                    for (ri, r) in p.runs.iter().enumerate() {
+                        if let Some(id) = r.props.ins {
+                            check(&format!("{label} run[{ri}].ins"), id);
+                        }
+                        if let Some(id) = r.props.del {
+                            check(&format!("{label} run[{ri}].del"), id);
+                        }
+                        if let Some(ch) = &r.props.fmt_change {
+                            check(&format!("{label} run[{ri}].fmt_change"), ch.rev);
+                        }
+                    }
+                    if let Some(id) = p.mark.ins {
+                        check(&format!("{label} mark.ins"), id);
+                    }
+                    if let Some(id) = p.mark.del {
+                        check(&format!("{label} mark.del"), id);
+                    }
+                    if let Some(ch) = &p.mark.fmt_change {
+                        check(&format!("{label} mark.fmt_change"), ch.rev);
+                    }
+                    if let Some(ch) = &p.props.fmt_change {
+                        check(&format!("{label} props.fmt_change"), ch.rev);
+                    }
+                    if let Some(ch) = &p.props.num_change {
+                        check(&format!("{label} props.num_change"), ch.rev);
+                    }
+                    if let Some(ch) = p.section.as_ref().and_then(|s| s.fmt_change.as_ref()) {
+                        check(&format!("{label} section.fmt_change"), ch.rev);
+                    }
+                }
+                Block::Table(t) => {
+                    if let Some(ch) = &t.props.fmt_change {
+                        check(&format!("{label} table.fmt_change"), ch.rev);
+                    }
+                    for (ri, row) in t.rows.iter().enumerate() {
+                        if let Some(ch) = &row.props.fmt_change {
+                            check(&format!("{label} row[{ri}].fmt_change"), ch.rev);
+                        }
+                        if let Some(ch) = row.props.exceptions.as_ref().and_then(|e| e.fmt_change.as_ref()) {
+                            check(&format!("{label} row[{ri}].exceptions.fmt_change"), ch.rev);
+                        }
+                        for (ci, cell) in row.cells.iter().enumerate() {
+                            if let Some(ch) = &cell.props.fmt_change {
+                                check(&format!("{label} cell[{ri},{ci}].fmt_change"), ch.rev);
+                            }
+                            stack.extend(cell.blocks.iter().map(|b| &**b));
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    check_blocks("body", &doc.body);
+    for (&id, part) in &doc.parts {
+        check_blocks(&format!("part({id},{:?})", part.kind), &part.blocks);
+    }
+    for (name, sep) in [("footnote_sep", &doc.footnote_separators), ("endnote_sep", &doc.endnote_separators)] {
+        for blocks in [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten() {
+            check_blocks(name, blocks);
+        }
+    }
+    if let Some(ch) = &doc.last_section.fmt_change {
+        check("last_section.fmt_change", ch.rev);
+    }
+    for st in &doc.styles.styles {
+        if let Some(ch) = &st.para_change {
+            check(&format!("style({}).para_change", st.id), ch.rev);
+        }
+        if let Some(ch) = &st.chr_change {
+            check(&format!("style({}).chr_change", st.id), ch.rev);
+        }
+    }
+}
+
+/// Builds a paragraph containing `discard` deleted by Author D, followed by bold `keep` inserted
+/// by Author I and bearing a foreign Format record (by Author F) whose old formatting was `old`.
+fn para_with_foreign_del_ins_and_fmt(doc: &mut Document, discard: &str, keep: &str, old: CharProps) -> Paragraph {
+    let del_id = doc.revisions.len() as u32;
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Author D", "2026-10-15T09:30:00Z"));
+    let ins_id = doc.revisions.len() as u32;
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Author I", "2026-10-16T10:00:00Z"));
+    let fmt_id = doc.revisions.len() as u32;
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Author F", "2026-10-17T11:00:00Z"));
+    let mut p = Paragraph::new();
+    p.insert_text(0, discard, &CharProps { del: Some(del_id), ..Default::default() }).unwrap();
+    let at = p.len();
+    p.insert_text(
+        at,
+        keep,
+        &CharProps { ins: Some(ins_id), bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(fmt_id, old), ..Default::default() },
+    )
+    .unwrap();
+    p
+}
+
+#[test]
+fn compare_equal_paragraph_strips_foreign_formatting_and_preserves_base_record() {
+    // 1. Round-2 probe: base has bold "keep" with no revisions; revised DOCX has deleted "discard"
+    //    then inserted bold "keep" carrying foreign run + mark + paragraph Format records whose
+    //    old formatting was plain/left-aligned.
+    let mut base = Document::new();
+    let mut base_p = Paragraph::new();
+    base_p.insert_text(0, "keep", &CharProps { bold: Some(true), ..Default::default() }).unwrap();
+    base_p.props.align = Some(wordcraft_doc::props::Align::Center);
+    base.body[0] = para_block(base_p);
+
+    let mut rev = Document::new();
+    let mut rev_p = para_with_foreign_del_ins_and_fmt(&mut rev, "discard", "keep", CharProps::default());
+    let fmt_id = (rev.revisions.len() - 1) as u32;
+    rev_p.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, CharProps { italic: Some(true), ..Default::default() });
+    rev_p.props.align = Some(wordcraft_doc::props::Align::Center);
+    rev_p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, wordcraft_doc::props::ParaProps::default());
+    rev.body[0] = para_block(rev_p);
+
+    // Verify both foreign formatting records survive a DOCX round trip.
+    let rev_rt = roundtrip_docx(&rev, "probe-fmt-rt");
+    let rt_p = rev_rt.body[0].as_para().unwrap();
+    assert!(rt_p.runs.iter().any(|r| r.props.fmt_change.is_some()), "revised DOCX must retain foreign run fmt_change");
+    assert!(rt_p.props.fmt_change.is_some(), "revised DOCX must retain foreign para fmt_change");
+
+    let (cmp, res) = compare_docs(&base, &rev, "equal-foreign-fmt");
+    assert_eq!(res["changes"], 0, "identical resolved text and formatting must report 0 changes: {res}");
+    assert_all_revision_indices_valid(&cmp.doc);
+    let out_p = cmp.doc.body[0].as_para().unwrap();
+    assert_eq!(out_p.plain_text(), "keep");
+    assert!(out_p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()));
+    assert!(out_p.mark.fmt_change.is_none());
+    assert!(out_p.props.fmt_change.is_none());
+
+    let mut acc = Session::new(cmp.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    let acc_p = acc.doc.body[0].as_para().unwrap();
+    assert_eq!(acc_p.plain_text(), "keep");
+    assert_eq!(acc_p.props_of_char(0).bold, Some(true), "Accept All keeps bold");
+    assert_eq!(acc_p.props.align, Some(wordcraft_doc::props::Align::Center), "Accept All keeps alignment");
+
+    let mut rej = Session::new(cmp.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_p = rej.doc.body[0].as_para().unwrap();
+    assert_eq!(rej_p.plain_text(), "keep");
+    assert_eq!(rej_p.props_of_char(0).bold, Some(true), "Reject All must keep unchanged bold formatting");
+    assert_eq!(rej_p.mark.italic, None, "Reject All must not apply foreign mark fmt_change");
+    assert_eq!(rej_p.props.align, Some(wordcraft_doc::props::Align::Center), "Reject All must keep unchanged alignment");
+
+    // 2. Base carries a valid destination-side formatting record ("Prior Author", old=plain) while
+    //    revised carries a foreign Format record (old=italic): Compare keeps base's record with
+    //    its destination index and reports 0 new changes.
+    let mut base_with_fmt = Document::new();
+    base_with_fmt.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior Author", "2026-10-10T08:00:00Z"));
+    let mut bp = Paragraph::new();
+    bp.insert_text(
+        0,
+        "keep",
+        &CharProps { bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(0, CharProps::default()), ..Default::default() },
+    )
+    .unwrap();
+    bp.props.align = Some(wordcraft_doc::props::Align::Center);
+    base_with_fmt.body[0] = para_block(bp);
+
+    let mut rev_italic_old = Document::new();
+    let mut rp = para_with_foreign_del_ins_and_fmt(&mut rev_italic_old, "discard", "keep", CharProps { italic: Some(true), ..Default::default() });
+    rp.props.align = Some(wordcraft_doc::props::Align::Center);
+    rev_italic_old.body[0] = para_block(rp);
+
+    let (cmp_base_fmt, res_base_fmt) = compare_docs(&base_with_fmt, &rev_italic_old, "equal-keep-base-fmt");
+    assert_eq!(res_base_fmt["changes"], 0, "preserving matching base record does not count as a new compare change: {res_base_fmt}");
+    assert_all_revision_indices_valid(&cmp_base_fmt.doc);
+    let kept_ch = cmp_base_fmt.doc.body[0].as_para().unwrap().props_of_char(0).fmt_change.as_ref().expect("base fmt_change preserved");
+    assert_eq!(kept_ch.rev, 0);
+    assert_eq!(cmp_base_fmt.doc.revisions[kept_ch.rev as usize].author, "Prior Author");
+    assert_eq!(kept_ch.old.italic, None, "foreign old=italic must not survive");
+
+    // 3. Equal-paragraph path when formatting comparison is skipped (`formatting: false` and
+    //    `caseChanges: false` with different case): foreign fmt_change must still be stripped.
+    let rev_path = save_temp_docx(&rev, "equal-foreign-fmt-opts");
+    for params in [
+        json!({"path": rev_path.to_string_lossy(), "author": "Compare Study", "formatting": false, "showIn": "new"}),
+        json!({"path": rev_path.to_string_lossy(), "author": "Compare Study", "caseChanges": false, "showIn": "new"}),
+    ] {
+        let mut base_case = base.clone();
+        if params.get("caseChanges") == Some(&json!(false)) {
+            let mut p = Paragraph::new();
+            p.insert_text(0, "KEEP", &CharProps { bold: Some(true), ..Default::default() }).unwrap();
+            p.props.align = Some(wordcraft_doc::props::Align::Center);
+            base_case.body[0] = para_block(p);
+        }
+        let mut s = Session::new(base_case);
+        let r = s.run("review.compare", &params).unwrap();
+        assert_eq!(r["changes"], 0);
+        assert_all_revision_indices_valid(&s.doc);
+        let mut rej_s = Session::new(s.doc.clone());
+        rej_s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej_s.doc.body[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+    }
+    let _ = std::fs::remove_file(&rev_path);
+}
+
+#[test]
+fn compare_matched_table_strips_foreign_formatting_revisions() {
+    let build_table = |p: Paragraph, shading: wordcraft_doc::props::Rgb| {
+        let mut cell = wordcraft_doc::table::Cell::empty();
+        cell.props.shading = Some(shading);
+        cell.blocks = vec![para_block(p)];
+        let mut row = wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() };
+        row.props.cant_split = true;
+        let mut tbl = wordcraft_doc::table::Table { grid: vec![200.0], rows: vec![row], ..Default::default() };
+        tbl.props.align = Some(wordcraft_doc::props::Align::Center);
+        tbl
+    };
+    let shade = wordcraft_doc::props::Rgb(0xEE, 0xFF, 0xDD);
+
+    let mut base = Document::new();
+    let base_tbl = build_table(Paragraph::with_text("keep", CharProps { bold: Some(true), ..Default::default() }), shade);
+    base.body = vec![Arc::new(Block::Table(base_tbl)), para_block(Paragraph::new())];
+
+    let mut rev = Document::new();
+    let rev_p = para_with_foreign_del_ins_and_fmt(&mut rev, "discard", "keep", CharProps::default());
+    let fmt_id = (rev.revisions.len() - 1) as u32;
+    let mut rev_tbl = build_table(rev_p, shade);
+    rev_tbl.props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, wordcraft_doc::props::TableProps::default());
+    rev_tbl.rows[0].props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, wordcraft_doc::props::RowProps::default());
+    rev_tbl.rows[0].cells[0].props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, wordcraft_doc::props::CellProps::default());
+    rev.body = vec![Arc::new(Block::Table(rev_tbl)), para_block(Paragraph::new())];
+
+    let rev_rt = roundtrip_docx(&rev, "matched-tbl-fmt-rt");
+    let rt_tbl = rev_rt.body[0].as_table().unwrap();
+    assert!(rt_tbl.rows[0].cells[0].blocks[0].as_para().unwrap().runs.iter().any(|r| r.props.fmt_change.is_some()));
+
+    let (cmp, res) = compare_docs(&base, &rev, "matched-tbl-foreign-fmt");
+    assert_eq!(res["changes"], 0, "matched table with identical resolved content reports 0 changes: {res}");
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    for (label, cmd) in [("Accept All", "review.acceptAll"), ("Reject All", "review.rejectAll")] {
+        let mut s = Session::new(cmp.doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        let t = s.doc.body[0].as_table().unwrap();
+        let p = t.rows[0].cells[0].blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "keep", "{label}: cell text");
+        assert_eq!(p.props_of_char(0).bold, Some(true), "{label}: cell bold preserved");
+        assert_eq!(t.props.align, Some(wordcraft_doc::props::Align::Center), "{label}: table align preserved");
+        assert!(t.rows[0].props.cant_split, "{label}: row cant_split preserved");
+        assert_eq!(t.rows[0].cells[0].props.shading, Some(shade), "{label}: cell shading preserved");
+    }
+}
+
+#[test]
+fn compare_diff_table_unchanged_cell_strips_foreign_formatting_and_preserves_base_record() {
+    let solid_png = |rgba: [u8; 4]| {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
+    };
+    let red_png = solid_png([220, 20, 20, 255]);
+    let blue_png = solid_png([20, 40, 220, 255]);
+    let shade = wordcraft_doc::props::Rgb(0xDD, 0xEE, 0xFF);
+
+    let make_doc = |png: Vec<u8>, cell1_para: Paragraph, cell1_fmt_change: Option<u32>, extra_revs: Vec<wordcraft_doc::Revision>| {
+        let mut d = Document::new();
+        d.revisions = extra_revs;
+        let k = d.add_media(png, "png");
+        let mut p0 = Paragraph::new();
+        p0.insert_object(
+            0,
+            InlineObject::Image {
+                media: k,
+                w: 32.0,
+                h: 32.0,
+                alt: "img".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        let mut c0 = wordcraft_doc::table::Cell::empty();
+        c0.blocks = vec![para_block(p0)];
+        let mut c1 = wordcraft_doc::table::Cell::empty();
+        c1.props.shading = Some(shade);
+        if let Some(rev_id) = cell1_fmt_change {
+            c1.props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev_id, wordcraft_doc::props::CellProps::default());
+        }
+        c1.blocks = vec![para_block(cell1_para)];
+        let tbl = wordcraft_doc::table::Table {
+            grid: vec![150.0, 150.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![c0, c1], ..Default::default() }],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+        d
+    };
+
+    // 1. Cell 0 replaces image (entering `diff_table`); Cell 1 has unchanged bold "keep" with
+    //    foreign run + cell formatting revisions on the revised side.
+    let base = make_doc(red_png.clone(), Paragraph::with_text("keep", CharProps { bold: Some(true), ..Default::default() }), None, Vec::new());
+    let mut rev_seed = Document::new();
+    let rev_c1_p = para_with_foreign_del_ins_and_fmt(&mut rev_seed, "discard", "keep", CharProps::default());
+    let fmt_id = (rev_seed.revisions.len() - 1) as u32;
+    let rev = make_doc(blue_png.clone(), rev_c1_p, Some(fmt_id), rev_seed.revisions);
+
+    let (cmp, res) = compare_docs(&base, &rev, "diff-table-unchanged-cell");
+    assert!(res["changes"].as_u64().unwrap() >= 1, "cell 0 media change is tracked");
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    for (label, cmd, expected_png) in [("Accept All", "review.acceptAll", &blue_png), ("Reject All", "review.rejectAll", &red_png)] {
+        let mut s = Session::new(cmp.doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        let t = s.doc.body[0].as_table().unwrap();
+        let p0 = t.rows[0].cells[0].blocks[0].as_para().unwrap();
+        let InlineObject::Image { media, .. } = &p0.objects[0] else { panic!("expected image") };
+        assert_eq!(s.doc.media.get(media).map(|b| &**b), Some(expected_png), "{label}: cell 0 image");
+        let c1 = &t.rows[0].cells[1];
+        let p1 = c1.blocks[0].as_para().unwrap();
+        assert_eq!(p1.plain_text(), "keep", "{label}: cell 1 text");
+        assert_eq!(p1.props_of_char(0).bold, Some(true), "{label}: cell 1 bold preserved");
+        assert_eq!(c1.props.shading, Some(shade), "{label}: cell 1 shading preserved");
+    }
+
+    // 2. Base cell 1 has a valid base-side "Prior Author" fmt_change (old=plain) while revised
+    //    cell 1 has a foreign fmt_change (old=italic): destination base record survives cleanly.
+    let base_with_fmt = make_doc(
+        red_png,
+        Paragraph::with_text(
+            "keep",
+            CharProps { bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(0, CharProps::default()), ..Default::default() },
+        ),
+        None,
+        vec![wordcraft_doc::Revision::new(RevisionKind::Format, "Prior Author", "2026-10-10T08:00:00Z")],
+    );
+    let mut rev_seed2 = Document::new();
+    let rev_c1_p2 = para_with_foreign_del_ins_and_fmt(&mut rev_seed2, "discard", "keep", CharProps { italic: Some(true), ..Default::default() });
+    let rev2 = make_doc(blue_png, rev_c1_p2, None, rev_seed2.revisions);
+
+    let (cmp2, _) = compare_docs(&base_with_fmt, &rev2, "diff-table-base-fmt");
+    assert_all_revision_indices_valid(&cmp2.doc);
+    let c1_p = cmp2.doc.body[0].as_table().unwrap().rows[0].cells[1].blocks[0].as_para().unwrap();
+    let ch = c1_p.props_of_char(0).fmt_change.as_ref().expect("base cell 1 fmt_change preserved");
+    assert_eq!(cmp2.doc.revisions[ch.rev as usize].author, "Prior Author");
+    assert_eq!(ch.old.italic, None);
+}
+
+#[test]
+fn compare_adopted_text_box_strips_foreign_formatting_revisions() {
+    let mut tb_base = Session::new(Document::from_text("Main."));
+    tb_base.run("insert.textBox", &json!({"text": "placeholder"})).unwrap();
+    let base_tb_id = tb_base.doc.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(&id, _)| id).unwrap();
+    let mut base_tb_p = Paragraph::with_text("keep", CharProps { bold: Some(true), ..Default::default() });
+    base_tb_p.props.align = Some(wordcraft_doc::props::Align::Center);
+    tb_base.doc.parts.get_mut(&base_tb_id).unwrap().blocks = vec![para_block(base_tb_p)];
+
+    let mut tb_rev = Session::new(Document::from_text("Main."));
+    tb_rev.run("insert.textBox", &json!({"text": "placeholder"})).unwrap();
+    let rev_tb_id = tb_rev.doc.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(&id, _)| id).unwrap();
+    let mut rev_tb_p = para_with_foreign_del_ins_and_fmt(&mut tb_rev.doc, "discard", "keep", CharProps::default());
+    let fmt_id = (tb_rev.doc.revisions.len() - 1) as u32;
+    rev_tb_p.props.align = Some(wordcraft_doc::props::Align::Center);
+    rev_tb_p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, wordcraft_doc::props::ParaProps::default());
+    tb_rev.doc.parts.get_mut(&rev_tb_id).unwrap().blocks = vec![para_block(rev_tb_p)];
+
+    // Verify foreign formatting records in the text box survive DOCX round trip.
+    let rev_rt = roundtrip_docx(&tb_rev.doc, "tb-foreign-fmt-rt");
+    let rt_tb_id = rev_rt.body[0].as_para().unwrap().objects.iter().find_map(InlineObject::text_box).unwrap();
+    let rt_tb_p = rev_rt.parts[&rt_tb_id].blocks[0].as_para().unwrap();
+    assert!(rt_tb_p.runs.iter().any(|r| r.props.fmt_change.is_some()), "revised DOCX text box must retain foreign run fmt_change");
+
+    let (cmp, res) = compare_docs(&tb_base.doc, &tb_rev.doc, "tb-foreign-fmt");
+    assert_eq!(res["changes"], 0, "equal text box must report 0 changes: {res}");
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    let active_tb_id = cmp.doc.body[0].as_para().unwrap().objects.iter().find_map(InlineObject::text_box).unwrap();
+    let active_p = cmp.doc.parts[&active_tb_id].blocks[0].as_para().unwrap();
+    assert!(active_p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()));
+    assert!(active_p.props.fmt_change.is_none());
+
+    for (label, cmd) in [("Accept All", "review.acceptAll"), ("Reject All", "review.rejectAll")] {
+        let mut s = Session::new(cmp.doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        let p = s.doc.parts[&active_tb_id].blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "keep", "{label}: text box text");
+        assert_eq!(p.props_of_char(0).bold, Some(true), "{label}: text box bold preserved");
+        assert_eq!(p.props.align, Some(wordcraft_doc::props::Align::Center), "{label}: text box alignment preserved");
+    }
+}
+
+#[test]
+fn compare_whole_block_insertion_strips_foreign_formatting_revisions() {
+    let base = Document::from_text("Keep");
+
+    let mut rev = Document::from_text("Keep");
+    let mut added_p = para_with_foreign_del_ins_and_fmt(&mut rev, "discard", "Added", CharProps::default());
+    let fmt_id = (rev.revisions.len() - 1) as u32;
+    added_p.props.align = Some(wordcraft_doc::props::Align::Center);
+    added_p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, wordcraft_doc::props::ParaProps::default());
+
+    let cell_p = para_with_foreign_del_ins_and_fmt(&mut rev, "drop", "Cell", CharProps::default());
+    let cell_fmt_id = (rev.revisions.len() - 1) as u32;
+    let mut cell = wordcraft_doc::table::Cell::empty();
+    cell.props.shading = Some(wordcraft_doc::props::Rgb(0xEE, 0xEE, 0xFF));
+    cell.props.fmt_change = wordcraft_doc::props::PropChange::boxed(cell_fmt_id, wordcraft_doc::props::CellProps::default());
+    cell.blocks = vec![para_block(cell_p)];
+    let added_tbl = wordcraft_doc::table::Table {
+        grid: vec![200.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+        ..Default::default()
+    };
+    rev.body.push(para_block(added_p));
+    rev.body.push(Arc::new(Block::Table(added_tbl)));
+
+    let rev_rt = roundtrip_docx(&rev, "whole-ins-fmt-rt");
+    assert!(rev_rt.body[1].as_para().unwrap().runs.iter().any(|r| r.props.fmt_change.is_some()));
+
+    let (cmp, res) = compare_docs(&base, &rev, "whole-ins-foreign-fmt");
+    assert!(res["changes"].as_u64().unwrap() >= 2);
+    assert_all_revision_indices_valid(&cmp.doc);
+
+    let ins_p = cmp.doc.body[1].as_para().unwrap();
+    assert!(ins_p.runs.iter().all(|r| r.props.ins.is_some() && r.props.del.is_none() && r.props.fmt_change.is_none()));
+    assert!(ins_p.props.fmt_change.is_none());
+    let ins_tbl = cmp.doc.body[2].as_table().unwrap();
+    assert!(ins_tbl.rows[0].cells[0].props.fmt_change.is_none());
+    let ins_cell_p = ins_tbl.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert!(ins_cell_p.runs.iter().all(|r| r.props.ins.is_some() && r.props.del.is_none() && r.props.fmt_change.is_none()));
+
+    let mut acc = Session::new(cmp.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc.doc.body[0].as_para().unwrap().plain_text(), "Keep");
+    assert_eq!(acc.doc.body[1].as_para().unwrap().plain_text(), "Added");
+    assert_eq!(acc.doc.body[1].as_para().unwrap().props_of_char(0).bold, Some(true));
+    assert_eq!(acc.doc.body[2].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+
+    let mut rej = Session::new(cmp.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.plain_text(StoryRef::Body).trim(), "Keep");
+}
