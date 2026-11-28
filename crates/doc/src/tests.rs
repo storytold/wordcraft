@@ -172,6 +172,30 @@ fn many_distinct_media_add_in_linear_time() {
 }
 
 #[test]
+fn cloned_documents_share_the_media_index_until_it_changes() {
+    let mut doc = Document::new();
+    let first = doc.add_media(vec![1], "png");
+    let owners = Arc::strong_count(&doc.media[&first]);
+    let mut snapshot = doc.clone();
+    // The clone may own the same media bytes through its media map, but the index is shared.
+    assert!(Arc::strong_count(&doc.media[&first]) <= owners + 1);
+    assert_eq!(doc.add_media(vec![1], "gif"), first);
+    assert!(Arc::strong_count(&doc.media[&first]) <= owners + 1);
+
+    let second = doc.add_media(vec![2], "png");
+    assert!(!snapshot.media.contains_key(&second));
+    assert_eq!(snapshot.add_media(vec![3], "png"), second);
+    assert_eq!(doc.add_media(vec![2], "png"), second);
+    assert_eq!(snapshot.add_media(vec![3], "png"), second);
+
+    let mut replaced = snapshot.clone();
+    replaced.media.insert(first.clone(), Arc::new(vec![4]));
+    assert_ne!(replaced.add_media(vec![1], "png"), first);
+    assert_eq!(replaced.add_media(vec![4], "png"), first);
+    assert_eq!(snapshot.add_media(vec![1], "png"), first);
+}
+
+#[test]
 fn media_keys_skip_taken_names_once() {
     let mut d = Document::new();
     // A file whose media already use the names add_media would pick next.
