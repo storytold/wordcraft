@@ -4,7 +4,7 @@ use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
     para_block,
 };
-use crate::cmd::fmt_revisions::MAX_DEPTH;
+use crate::cmd::fmt_revisions::{MAX_DEPTH, clear_block_table_fmt_changes};
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
@@ -105,6 +105,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
+                clear_block_table_fmt_changes(b);
                 remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
@@ -445,7 +446,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
                 } else if let Some(x) = b.or(a) {
-                    out.push(x.clone());
+                    let mut kept = x.clone();
+                    clear_block_table_fmt_changes(&mut kept);
+                    out.push(kept);
                 }
                 i += 1;
                 j += 1;
@@ -1342,25 +1345,32 @@ fn diff_matched_table(
     if ta == tb || table_media_keys(ta) == table_media_keys(tb) {
         if let (Some(ab), Some(bb)) = (a, b) {
             // The table's text and media are unchanged, but its own, its rows' and its
-            // cells' properties may have changed: property-compare it so those changes
-            // are tracked, then keep the revised table.
+            // cells' properties may have changed: clear any pre-existing table-family
+            // `fmt_change` records at adoption, then property-compare so only Compare's
+            // own changes are tracked on the kept revised table.
             let mut t = (*bb).clone();
+            clear_block_table_fmt_changes(&mut t);
             if ctx.opts.formatting {
+                let baseline = t.clone();
                 let before = doc.revisions.len();
                 crate::cmd::fmt_revisions::compare_block(ab, &mut t, &mut doc.revisions, ctx.author, ctx.date);
-                if doc.revisions.len() > before || block_changed_ignoring_refs(&t, bb) {
+                if doc.revisions.len() > before || block_changed_ignoring_refs(&t, &baseline) {
                     ctx.changes = ctx.changes.saturating_add(1);
                 }
             }
             out.push(t);
         } else if let Some(x) = b.or(a) {
-            out.push(x.clone());
+            let mut kept = x.clone();
+            clear_block_table_fmt_changes(&mut kept);
+            out.push(kept);
         }
     } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
         out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
     } else {
         if let Some(x) = a.or(b) {
-            out.push(x.clone());
+            let mut kept = x.clone();
+            clear_block_table_fmt_changes(&mut kept);
+            out.push(kept);
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
     }
@@ -1461,6 +1471,10 @@ fn diff_table(
                 cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);
                 if cb.blocks.is_empty() {
                     cb.blocks.push(para_block(Paragraph::new()));
+                }
+            } else {
+                for b in &mut cb.blocks {
+                    clear_block_table_fmt_changes(b);
                 }
             }
         }
@@ -1660,8 +1674,16 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
                 p.touch();
             }
             Block::Table(t) => {
-                for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
-                    todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
+                t.props.fmt_change = None;
+                for r in &mut t.rows {
+                    r.props.fmt_change = None;
+                    if let Some(ex) = r.props.exceptions.as_deref_mut() {
+                        ex.fmt_change = None;
+                    }
+                    for c in &mut r.cells {
+                        c.props.fmt_change = None;
+                        todo.extend(c.blocks.iter_mut().map(Arc::make_mut));
+                    }
                 }
             }
         }

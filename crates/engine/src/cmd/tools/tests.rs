@@ -4000,13 +4000,11 @@ fn compare_paragraph_section_change_keeps_live_revised_and_record_base() {
 }
 
 /// Hostile input: the REVISED table already carries another author's `w:tblPrChange` on a property
-/// the comparison does not change. What this test claims is snapshot preservation only: the
-/// pre-existing record's stored properties survive the compare neither dropped nor re-stamped,
-/// and the comparison records nothing new. It does not claim the record still belongs to the
-/// prior author: the result's revision list is the compare's own, so the record's `rev` index
-/// denotes a compare revision there. Remapping revision indices on adoption is #5571's scope.
+/// whose live value matches the original. Compare must clear the foreign record at adoption (its
+/// `rev` index belongs to the revised document's revision list, not the result's), keep the live
+/// properties untouched, and record zero changes so `review.rejectAll` preserves the original.
 #[test]
-fn compare_keeps_a_prior_change_records_snapshot_untouched() {
+fn compare_clears_a_prior_table_change_record_when_props_match() {
     use wordcraft_doc::props::{PropChange, TableProps};
     let original = || table_doc(|_| {});
     let revised = || {
@@ -4021,19 +4019,20 @@ fn compare_keeps_a_prior_change_records_snapshot_untouched() {
         });
         d
     };
-    let (s, r) = compare_saved("hostileprior", original(), &revised(), json!({}));
-    assert_eq!(r["changes"], 0, "an already-tracked change the compare does not alter is not a new change: {r}");
+    let (mut s, r) = compare_saved("hostileprior", original(), &revised(), json!({}));
+    assert_eq!(r["changes"], 0, "matching live props with only a foreign prior record is zero changes: {r}");
     let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
-    let ch = t.props.fmt_change.as_ref().expect("the revised table's pre-existing w:tblPrChange snapshot survives the compare");
-    assert_eq!(ch.old.style.as_deref(), Some("PriorStyle"), "the prior snapshot's stored original is untouched (not re-stamped)");
-    assert!(t.props.style.is_none(), "the live props are the revised ones");
+    assert!(t.props.fmt_change.is_none(), "the revised table's foreign w:tblPrChange is cleared at adoption");
+    assert!(t.props.style.is_none(), "the live props are preserved");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.style.is_none(), "rejectAll preserves the original table style");
 }
 
 /// Hostile input: the revised table carries another author's `w:tblPrChange` while a DIFFERENT
-/// property (a cell's shading) is the real difference. The prior record's snapshot survives
-/// untouched (its attribution in the result's revision list is #5571's concern, not claimed
-/// here), and the compare's own new `w:tcPrChange` is non-vacuous: its stored original is the
-/// BASE, the live cell is the revised shading.
+/// property (a cell's shading) is the real difference. The foreign table record is cleared at
+/// adoption, and Compare's own new `w:tcPrChange` is non-vacuous: its `rev` resolves to Compare's
+/// Format revision, its stored original is the BASE, and the live cell carries the revised shading.
 #[test]
 fn compare_new_change_beside_a_prior_change_record_stays_non_vacuous() {
     use wordcraft_doc::props::{PropChange, Rgb, TableProps};
@@ -4051,14 +4050,440 @@ fn compare_new_change_beside_a_prior_change_record_stays_non_vacuous() {
         });
         d
     };
-    let (s, r) = compare_saved("hostilenew", original(), &revised(), json!({}));
+    let (mut s, r) = compare_saved("hostilenew", original(), &revised(), json!({"author": "Comparer"}));
     assert_eq!(r["changes"], 1, "the cell shading is the one new change: {r}");
     let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
-    let prior = t.props.fmt_change.as_ref().expect("the revised table's pre-existing w:tblPrChange snapshot survives");
-    assert_eq!(prior.old.style.as_deref(), Some("PriorStyle"), "the prior snapshot is not re-stamped");
+    assert!(t.props.fmt_change.is_none(), "the revised table's foreign w:tblPrChange is cleared at adoption");
     let ch = t.rows[0].cells[1].props.fmt_change.as_ref().expect("the new cell shading yields w:tcPrChange");
+    let rev = s.doc.revisions.get(ch.rev as usize).expect("Compare's fmt_change rev resolves in result.revisions");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
     assert_eq!(ch.old.shading, None, "the new record holds the BASE shading, not the live revised one");
     assert_eq!(t.rows[0].cells[1].props.shading, Some(Rgb(0, 128, 0)), "the live cell carries the revised shading");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert!(t.props.style.is_none(), "rejectAll does not apply the cleared foreign table record");
+    assert_eq!(t.rows[0].cells[1].props.shading, None, "rejectAll restores the base cell shading");
+}
+
+/// Save `revised` in native `.wcraft.json` format (preserving every model field such as
+/// `RowProps::exceptions.fmt_change`, `CellPicture`, and deep nesting) and Compare Documents
+/// against `original`.
+fn compare_saved_json(tag: &str, original: Document, revised: &Document, opts: Value) -> (Session, Value) {
+    let path = std::env::temp_dir().join(format!("wc-compare-fmt-{}-{tag}.wcraft.json", std::process::id()));
+    crate::io::save_path(&path, revised).unwrap();
+    let mut args = opts;
+    if let Value::Object(o) = &mut args {
+        o.insert("path".into(), json!(path.to_string_lossy()));
+    }
+    let mut s = Session::new(original);
+    let r = s.run("review.compare", &args).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (s, r)
+}
+
+/// When Compare itself records a property change on a table element that already carried a
+/// pre-existing revised-side `fmt_change`, Compare's own record replaces the foreign one: its
+/// `rev` resolves to Compare's Format revision and its `old` holds the base properties.
+#[test]
+fn compare_replaces_revised_prior_table_fmt_change_when_property_differs() {
+    use wordcraft_doc::props::{Align, PropChange, TableProps};
+    let original = || table_doc(|t| t.props.align = Some(Align::Left));
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.props.fmt_change =
+                PropChange::boxed(0, TableProps { align: Some(Align::Right), style: Some("PriorStyle".into()), ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+    let (s, r) = compare_saved("replace_prior_tbl", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "{r}");
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.props.align, Some(Align::Center), "live alignment is revised");
+    let ch = t.props.fmt_change.as_ref().expect("Compare records w:tblPrChange");
+    let rev = s.doc.revisions.get(ch.rev as usize).expect("rev resolves in result.revisions");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
+    assert_eq!(ch.old.align, Some(Align::Left), "old holds base align, not Prior's Right");
+    assert!(ch.old.style.is_none(), "old holds base style, not Prior's PriorStyle");
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t_rej.props.align, Some(Align::Left));
+    assert!(t_rej.props.style.is_none());
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t_acc.props.align, Some(Align::Center));
+    assert!(t_acc.props.fmt_change.is_none());
+}
+
+/// Matched-table keep-revised path (`compare_block`): pre-existing `fmt_change` records on
+/// per-row `exceptions` (`w:tblPrEx`) and on nested tables (including deeper than `MAX_DEPTH`)
+/// are cleared without altering visible properties, and a real change on `exceptions` produces a
+/// clean `w:trPrChange` whose `old.exceptions` has no stale `fmt_change`.
+#[test]
+fn compare_clears_prior_fmt_changes_in_nested_tables_and_row_exceptions() {
+    use wordcraft_doc::props::{Align, CellProps, PropChange, Rgb, RowProps, TableProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let green = Rgb(0, 0x80, 0);
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+
+    let build_nested = |depth: usize, with_foreign: bool, ex_shading: Rgb| -> Document {
+        let mut inner = Table {
+            grid: vec![50.0],
+            props: TableProps {
+                align: Some(Align::Center),
+                fmt_change: with_foreign.then(|| PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() })).flatten(),
+                ..Default::default()
+            },
+            rows: vec![Row {
+                props: RowProps {
+                    fmt_change: with_foreign.then(|| PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() })).flatten(),
+                    ..Default::default()
+                },
+                cells: vec![Cell {
+                    props: CellProps {
+                        span: 1,
+                        shading: Some(green),
+                        fmt_change: with_foreign.then(|| PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() })).flatten(),
+                        ..Default::default()
+                    },
+                    blocks: vec![para_block(Paragraph::with_text("leaf", CharProps::default()))],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for _ in 0..depth {
+            inner = Table {
+                grid: vec![100.0],
+                rows: vec![Row {
+                    cells: vec![Cell {
+                        props: CellProps { span: 1, ..Default::default() },
+                        blocks: vec![Arc::new(Block::Table(inner)), para_block(Paragraph::new())],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+        }
+        inner.rows[0].props.exceptions = Some(Box::new(TableProps {
+            shading: Some(ex_shading),
+            fmt_change: with_foreign.then(|| PropChange::boxed(0, TableProps { shading: Some(blue), ..Default::default() })).flatten(),
+            ..Default::default()
+        }));
+        let mut d = Document::from_text("x");
+        d.body = vec![Arc::new(Block::Table(inner)), para_block(Paragraph::new())];
+        if with_foreign {
+            d.revisions.push(wordcraft_doc::Revision {
+                kind: RevisionKind::Format,
+                author: "Prior".into(),
+                date: "2020-01-01T00:00:00Z".into(),
+                move_name: None,
+            });
+        }
+        d
+    };
+
+    // Depth deeper than `MAX_DEPTH` (18 > 16), matching visible properties: zero changes, all cleared.
+    let deep = crate::cmd::fmt_revisions::MAX_DEPTH + 2;
+    let (s, r) =
+        compare_saved_json("deep_nested_clear", build_nested(deep, false, green), &build_nested(deep, true, green), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "matching visible props with deep foreign records is zero changes: {r}");
+    let mut cur = s.doc.body[0].as_table().unwrap();
+    let ex = cur.rows[0].props.exceptions.as_deref().expect("visible row exceptions survive");
+    assert_eq!(ex.shading, Some(green), "visible row exception shading is untouched");
+    assert!(ex.fmt_change.is_none(), "foreign row exception fmt_change is cleared");
+    assert!(cur.rows[0].props.fmt_change.is_none());
+    for _ in 0..deep {
+        cur = cur.rows[0].cells[0].blocks[0].as_table().unwrap();
+    }
+    assert!(cur.props.fmt_change.is_none(), "deep nested table fmt_change is cleared past MAX_DEPTH");
+    assert!(cur.rows[0].props.fmt_change.is_none(), "deep nested row fmt_change is cleared past MAX_DEPTH");
+    assert!(cur.rows[0].cells[0].props.fmt_change.is_none(), "deep nested cell fmt_change is cleared past MAX_DEPTH");
+    assert_eq!(cur.props.align, Some(Align::Center), "deep nested visible table align is preserved");
+    assert_eq!(cur.rows[0].cells[0].props.shading, Some(green), "deep nested visible cell shading is preserved");
+
+    // Shallow table where row `exceptions` shading actually changes (green -> red): Compare records
+    // a clean `w:trPrChange` with `old.exceptions.fmt_change == None`, and Reject restores green.
+    let (mut s, r) = compare_saved_json("row_ex_change", build_nested(1, false, green), &build_nested(1, true, red), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 1, "changed row exception shading is one change: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    let ex = t.rows[0].props.exceptions.as_deref().unwrap();
+    assert_eq!(ex.shading, Some(red));
+    assert!(ex.fmt_change.is_none(), "live row exception carries no foreign fmt_change");
+    let ch = t.rows[0].props.fmt_change.as_ref().expect("changed row exception yields w:trPrChange");
+    let rev = s.doc.revisions.get(ch.rev as usize).expect("rev resolves");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
+    let old_ex = ch.old.exceptions.as_deref().expect("old holds original exceptions");
+    assert_eq!(old_ex.shading, Some(green));
+    assert!(old_ex.fmt_change.is_none(), "old.exceptions carries no foreign fmt_change");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t_rej.rows[0].props.exceptions.as_deref().and_then(|e| e.shading), Some(green), "rejectAll restores original exception shading");
+}
+
+/// `diff_table` cell-diff path (triggered when cell media differs): pre-existing `fmt_change`
+/// records on the outer table/row/exceptions/cell AND on a nested table inside an UNCHANGED cell
+/// are cleared, while Compare's own property change on a changed cell is recorded cleanly.
+#[test]
+fn compare_clears_prior_fmt_changes_in_diff_table_including_unchanged_cells() {
+    use wordcraft_doc::props::{Align, CellPicture, CellProps, PropChange, Rgb, RowProps, TableProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let green = Rgb(0, 0x80, 0);
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+
+    let make_doc = |pic_bytes: &[u8], cell10_shading: Option<Rgb>, foreign_on_nested: bool, foreign_on_outer: bool| -> Document {
+        let mut d = Document::from_text("x");
+        let media = d.add_media(pic_bytes.to_vec(), "png");
+        let nested = Table {
+            grid: vec![40.0],
+            props: TableProps {
+                align: Some(Align::Center),
+                fmt_change: foreign_on_nested.then(|| PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() })).flatten(),
+                ..Default::default()
+            },
+            rows: vec![Row {
+                props: RowProps {
+                    exceptions: Some(Box::new(TableProps {
+                        shading: Some(green),
+                        fmt_change: foreign_on_nested
+                            .then(|| PropChange::boxed(0, TableProps { shading: Some(blue), ..Default::default() }))
+                            .flatten(),
+                        ..Default::default()
+                    })),
+                    fmt_change: foreign_on_nested.then(|| PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() })).flatten(),
+                    ..Default::default()
+                },
+                cells: vec![Cell {
+                    props: CellProps {
+                        span: 1,
+                        shading: Some(green),
+                        fmt_change: foreign_on_nested
+                            .then(|| PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() }))
+                            .flatten(),
+                        ..Default::default()
+                    },
+                    blocks: vec![para_block(Paragraph::with_text("inner", CharProps::default()))],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut cell00 = Cell::with_text("A");
+        cell00.props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        let cell01 = Cell {
+            props: CellProps { span: 1, ..Default::default() },
+            blocks: vec![Arc::new(Block::Table(nested)), para_block(Paragraph::new())],
+            ..Default::default()
+        };
+        let mut cell10 = Cell::with_text("B");
+        cell10.props.shading = cell10_shading;
+        if foreign_on_outer {
+            cell10.props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+        }
+        let mut cell11 = Cell::with_text("C");
+        if foreign_on_outer {
+            cell11.props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+        }
+        let outer = Table {
+            grid: vec![100.0, 100.0],
+            props: TableProps {
+                align: Some(Align::Center),
+                fmt_change: foreign_on_outer.then(|| PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() })).flatten(),
+                ..Default::default()
+            },
+            rows: vec![
+                Row {
+                    props: RowProps {
+                        exceptions: Some(Box::new(TableProps {
+                            shading: Some(green),
+                            fmt_change: foreign_on_outer
+                                .then(|| PropChange::boxed(0, TableProps { shading: Some(blue), ..Default::default() }))
+                                .flatten(),
+                            ..Default::default()
+                        })),
+                        fmt_change: foreign_on_outer.then(|| PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() })).flatten(),
+                        ..Default::default()
+                    },
+                    cells: vec![cell00, cell01],
+                    ..Default::default()
+                },
+                Row { cells: vec![cell10, cell11], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        d.body = vec![Arc::new(Block::Table(outer)), para_block(Paragraph::new())];
+        if foreign_on_nested || foreign_on_outer {
+            d.revisions.push(wordcraft_doc::Revision {
+                kind: RevisionKind::Format,
+                author: "Prior".into(),
+                date: "2020-01-01T00:00:00Z".into(),
+                move_name: None,
+            });
+        }
+        d
+    };
+
+    // Both original and revised carry the same nested table in cell[0][1] (so `ca.blocks == cb.blocks`,
+    // taking the unchanged-cell branch in `diff_table`) with pre-existing `fmt_change` records.
+    let original = make_doc(b"img-orig", None, true, false);
+    let revised = make_doc(b"img-rev", Some(red), true, true);
+    let (mut s, r) = compare_saved_json("diff_table_unchanged", original, &revised, json!({"author": "Comparer"}));
+    assert!(r["changes"].as_u64().unwrap_or(0) >= 2, "media + cell shading changes recorded: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.props.fmt_change.is_none(), "outer table foreign fmt_change cleared");
+    assert!(t.rows[0].props.fmt_change.is_none(), "outer row foreign fmt_change cleared");
+    assert!(t.rows[0].props.exceptions.as_deref().unwrap().fmt_change.is_none(), "outer row exception foreign fmt_change cleared");
+    assert_eq!(t.rows[0].props.exceptions.as_deref().unwrap().shading, Some(green), "outer row exception visible shading kept");
+    assert!(t.rows[1].cells[1].props.fmt_change.is_none(), "unchanged outer cell foreign fmt_change cleared");
+
+    // Cell[1][0] had a real shading change: Compare's record replaced the foreign one.
+    let ch10 = t.rows[1].cells[0].props.fmt_change.as_ref().expect("changed cell[1][0] has Compare w:tcPrChange");
+    let rev = s.doc.revisions.get(ch10.rev as usize).expect("rev resolves");
+    assert_eq!(rev.kind, RevisionKind::Format);
+    assert_eq!(rev.author, "Comparer");
+    assert_eq!(ch10.old.shading, None, "old shading is base None, not Prior's blue");
+
+    // Unchanged cell[0][1]'s nested table must have all foreign records cleared.
+    let nested = t.rows[0].cells[1].blocks[0].as_table().unwrap();
+    assert!(nested.props.fmt_change.is_none(), "unchanged-cell nested table fmt_change cleared");
+    assert!(nested.rows[0].props.fmt_change.is_none(), "unchanged-cell nested row fmt_change cleared");
+    assert!(nested.rows[0].props.exceptions.as_deref().unwrap().fmt_change.is_none(), "unchanged-cell nested row exception fmt_change cleared");
+    assert!(nested.rows[0].cells[0].props.fmt_change.is_none(), "unchanged-cell nested cell fmt_change cleared");
+    assert_eq!(nested.props.align, Some(Align::Center));
+    assert_eq!(nested.rows[0].cells[0].props.shading, Some(green));
+
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t_rej.props.align, Some(Align::Center));
+    assert_eq!(t_rej.rows[1].cells[0].props.shading, None);
+    let nested_rej = t_rej.rows[0].cells[1].blocks[0].as_table().unwrap();
+    assert_eq!(nested_rej.props.align, Some(Align::Center));
+    assert_eq!(nested_rej.rows[0].cells[0].props.shading, Some(green));
+}
+
+/// Base-side (ORIGINAL) pre-existing table/row/cell `fmt_change` records are equally foreign to
+/// Compare's result and must be cleared on every path: matched keep-revised (`compare_block` must
+/// not copy base `fmt_change` onto the result), fallback keep-original (`diff_matched_table` when
+/// media differs with incompatible layout), and deleted/inserted tables (`mark_block`).
+#[test]
+fn compare_clears_base_side_prior_table_fmt_changes_on_matched_fallback_and_deleted_tables() {
+    use wordcraft_doc::props::{Align, CellPicture, CellProps, PropChange, Rgb, RowProps, TableProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+
+    let add_prior = |d: &mut Document| {
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "BasePrior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+    };
+
+    // 1. Matched table (keep-revised): base has prior fmt_change, revised is clean with same live props.
+    let mut orig_matched = table_doc(|t| {
+        t.props.align = Some(Align::Center);
+        t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+        t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
+        t.rows[0].cells[0].props.shading = Some(red);
+        t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    });
+    add_prior(&mut orig_matched);
+    let rev_matched = table_doc(|t| {
+        t.props.align = Some(Align::Center);
+        t.rows[0].cells[0].props.shading = Some(red);
+    });
+    let (s, r) = compare_saved_json("base_matched", orig_matched, &rev_matched, json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "matching visible props with base-only prior records is zero changes: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.props.fmt_change.is_none(), "base table fmt_change not copied to result");
+    assert!(t.rows[0].props.fmt_change.is_none(), "base row fmt_change not copied to result");
+    assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "base cell fmt_change not copied to result");
+
+    // 2. Fallback table (kept from ORIGINAL because media differs and grid widths differ):
+    //    base-side prior fmt_change must be cleared on the kept original table.
+    let mut orig_fb = Document::from_text("x");
+    let m1 = orig_fb.add_media(b"pic1".to_vec(), "png");
+    let mut c1 = Cell::with_text("A");
+    c1.props.picture = Some(Box::new(CellPicture { media: m1, size: [10.0, 10.0], ..Default::default() }));
+    c1.props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    let t_orig_fb = Table {
+        grid: vec![100.0],
+        props: TableProps {
+            align: Some(Align::Center),
+            fmt_change: PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() }),
+            ..Default::default()
+        },
+        rows: vec![Row {
+            props: RowProps { fmt_change: PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() }), ..Default::default() },
+            cells: vec![c1],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    orig_fb.body = vec![Arc::new(Block::Table(t_orig_fb)), para_block(Paragraph::new())];
+    add_prior(&mut orig_fb);
+
+    let mut rev_fb = Document::from_text("x");
+    let m2 = rev_fb.add_media(b"pic2".to_vec(), "png");
+    let mut c2 = Cell::with_text("A");
+    c2.props.picture = Some(Box::new(CellPicture { media: m2, size: [10.0, 10.0], ..Default::default() }));
+    let t_rev_fb = Table {
+        grid: vec![150.0], // Incompatible grid forces fallback keeping ORIGINAL table.
+        rows: vec![Row { cells: vec![c2], ..Default::default() }],
+        ..Default::default()
+    };
+    rev_fb.body = vec![Arc::new(Block::Table(t_rev_fb)), para_block(Paragraph::new())];
+    let (s, r) = compare_saved_json("base_fallback", orig_fb, &rev_fb, json!({"author": "Comparer"}));
+    assert!(r["notHonoured"].as_array().is_some_and(|a| a.iter().any(|v| v == "tables")), "fallback path was taken: {r}");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t.props.align, Some(Align::Center), "kept original visible align preserved");
+    assert!(t.props.fmt_change.is_none(), "fallback kept-original table fmt_change cleared");
+    assert!(t.rows[0].props.fmt_change.is_none(), "fallback kept-original row fmt_change cleared");
+    assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "fallback kept-original cell fmt_change cleared");
+
+    // 3. Deleted original + inserted revised table (`mark_block` path, triggered by text change):
+    //    both sides' prior fmt_change records must be cleared.
+    let mut orig_del = table_doc(|t| {
+        t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+        t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
+        t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    });
+    add_prior(&mut orig_del);
+    let mut rev_ins = table_doc(|t| {
+        t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("CHANGED", CharProps::default()))];
+        t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+        t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps { cant_split: true, ..Default::default() });
+        t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+    });
+    add_prior(&mut rev_ins);
+    let (s, _) = compare_saved_json("del_ins_clear", orig_del, &rev_ins, json!({"author": "Comparer"}));
+    let tables: Vec<&Table> = s.doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 2, "deleted original and inserted revised tables");
+    for (idx, t) in tables.iter().enumerate() {
+        assert!(t.props.fmt_change.is_none(), "table {idx} fmt_change cleared on mark_block");
+        assert!(t.rows[0].props.fmt_change.is_none(), "table {idx} row fmt_change cleared on mark_block");
+        assert!(t.rows[0].cells[0].props.fmt_change.is_none(), "table {idx} cell fmt_change cleared on mark_block");
+    }
 }
 
 // ============================================================================================
