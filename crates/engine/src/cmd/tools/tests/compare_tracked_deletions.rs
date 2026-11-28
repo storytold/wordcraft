@@ -762,12 +762,35 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
             &CharProps::default(),
         )
         .unwrap();
-    orphan_box_doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(unref_tb_para)]);
+    let unref_tb_id = orphan_box_doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(unref_tb_para)]);
+    let (cmp_direct, res_direct) = compare_docs_direct(&orphan_box_doc, &plain, "retained-orphan-tb-fn-direct");
+    assert_eq!(res_direct["changes"], 0);
+    let retained_tb = cmp_direct.doc.parts.get(&unref_tb_id).expect("retained unreferenced text box must survive compare pruning");
+    assert_eq!(retained_tb.kind, wordcraft_doc::PartKind::TextBox);
+    let linked_fn_id = retained_tb
+        .blocks
+        .iter()
+        .filter_map(|blk| blk.as_para())
+        .flat_map(|p| p.objects.iter())
+        .find_map(|o| match o {
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("retained unreferenced text box must keep its Footnote NoteRef");
+    assert_eq!(linked_fn_id, retained_fn_id, "text box NoteRef must still target the retained footnote");
+    assert!(
+        cmp_direct.doc.parts.get(&linked_fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
+        "footnote referenced by retained unreferenced text box must survive pruning"
+    );
+    assert!(cmp_direct.doc.plain_text(StoryRef::Part(linked_fn_id)).contains("Retained box note."), "surviving footnote must keep its content");
+
+    // End-to-end through Session::run: post-command `prune_text_boxes` drops the unshown box,
+    // while the footnote preserved during compare remains intact.
     let (cmp_unref_tb, res_unref_tb) = compare_docs(&orphan_box_doc, &plain, "retained-orphan-tb-fn");
     assert_eq!(res_unref_tb["changes"], 0);
     assert!(
         cmp_unref_tb.doc.parts.get(&retained_fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
-        "footnote referenced by retained unreferenced text box must survive pruning"
+        "footnote referenced by retained unreferenced text box must survive Session::run compare"
     );
     assert!(cmp_unref_tb.doc.plain_text(StoryRef::Part(retained_fn_id)).contains("Retained box note."), "surviving footnote must keep its content");
 }
