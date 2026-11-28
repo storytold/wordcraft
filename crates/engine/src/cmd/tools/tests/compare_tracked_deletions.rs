@@ -299,6 +299,22 @@ fn compare_handles_tracked_deletions_in_tables_footnotes_endnotes_and_text_boxes
     for (tag, a, b) in [("tb-base-del", &tb_del, &tb_plain), ("tb-rev-del", &tb_plain, &tb_del)] {
         let (cmp_tb, res_tb) = compare_docs(a, b, tag);
         assert_eq!(res_tb["changes"], 0, "{tag}: {res_tb}");
+        let active_tb_id = cmp_tb
+            .doc
+            .body
+            .iter()
+            .filter_map(|blk| blk.as_para())
+            .flat_map(|p| p.objects.iter())
+            .find_map(InlineObject::text_box)
+            .unwrap_or_else(|| panic!("{tag}: surviving output shape must carry a text-box story ID"));
+        assert!(
+            cmp_tb.doc.parts.get(&active_tb_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+            "{tag}: surviving shape story ID {active_tb_id} must resolve to a TextBox part"
+        );
+        assert!(
+            cmp_tb.doc.plain_text(StoryRef::Part(active_tb_id)).contains("Box content."),
+            "{tag}: surviving text box must contain \"Box content.\""
+        );
         for (&id, part) in &cmp_tb.doc.parts {
             if part.kind == wordcraft_doc::PartKind::TextBox {
                 assert!(!cmp_tb.doc.plain_text(StoryRef::Part(id)).contains("draft"), "{tag}: deleted text box word must not resurrect");
