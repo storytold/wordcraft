@@ -6330,3 +6330,51 @@ fn chart_external_data_unresolved_rel_id_does_not_fire() {
         assert_finding(&report, "REL-REF-MISSING", Some("word/charts/chart1.xml"));
     }
 }
+
+/// CHART-EXTERNAL-DATA: chart identity via incoming relationship uses the same first-binding
+/// relationship index as `c:externalData` resolution, so a shadowed duplicate `chart` declaration
+/// cannot classify a non-chart XML part as a chart.
+#[test]
+fn chart_external_data_chart_identity_uses_first_binding_relationship() {
+    let build = |chart_first: bool| {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &[]));
+        d.set_document(r#"<w:p><w:r><w:t>body</w:t></w:r></w:p>"#);
+        let non_chart_rel =
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="other.xml"/>"#;
+        let chart_rel =
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="candidate.xml"/>"#;
+        let doc_rels = if chart_first { format!("{chart_rel}{non_chart_rel}") } else { format!("{non_chart_rel}{chart_rel}") };
+        d.set_doc_rels(&doc_rels);
+        d.set("word/other.xml", b"<?xml version=\"1.0\"?><root/>".to_vec());
+        d.set(
+            "word/candidate.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" "#,
+                r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<c:chart><c:plotArea/></c:chart><c:externalData r:id="rIdExt"/></c:chartSpace>"#,
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        d.set(
+            "word/_rels/candidate.xml.rels",
+            rels_xml(
+                r#"<Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#,
+            ),
+        );
+        d
+    };
+
+    // Shadowed duplicate chart declaration: rId1 binds to customXml (other.xml), not candidate.xml.
+    let shadowed = validate(&build(false));
+    assert!(!has(&shadowed, "CHART-EXTERNAL-DATA"), "{shadowed:?}");
+    assert!(has(&shadowed, "REL-DUP-ID"), "{shadowed:?}");
+
+    // First-binding chart declaration: rId1 binds candidate.xml as a chart even without CT_CHART.
+    let bound = validate(&build(true));
+    let f = assert_finding(&bound, "CHART-EXTERNAL-DATA", Some("word/candidate.xml"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, Evidence::Observed);
+}

@@ -2201,14 +2201,15 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
 }
 
 /// Established chart parts (lowercased package paths), identified by declared chart content type
-/// or by an official `chart` relationship targeting the part (never by filename or directory).
+/// or by a first-binding official `chart` relationship targeting the part (never by filename or
+/// directory).
 fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
-        scope: "chart part identity from declared content type or chart relationship target";
+        collections: "field.content_types*1,field.entries*1,field.rels*1,lookup.canonical_entry*1,type.HashMap*2";
+        scope: "chart part identity from declared content type or first-binding chart relationship target";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven positive chart-part identities from observed content types and relationships";
+        fallback: "retain proven positive chart-part identities from observed content types and first-binding relationships";
         package_loss: "independent";
     }
 
@@ -2219,7 +2220,7 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
         }
     }
     for rp in &pkg.rels {
-        for r in &rp.rels {
+        for r in package::relationship_bindings(rp).values() {
             if r.role.kind() != Some("chart") {
                 continue;
             }
