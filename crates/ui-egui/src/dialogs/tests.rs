@@ -2359,3 +2359,33 @@ fn organizer_shows_both_lists_and_its_buttons() {
         assert!(between, "{name} stands between the lists {mine:?} {other:?}");
     }
 }
+
+/// Part of #7980: the Organizer's two lists have a visible frame, as before the port; without it an empty list is a
+/// blank patch.
+#[test]
+fn the_organizer_lists_are_framed() {
+    use egui::accesskit::Role;
+    fn rects<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Vec(inner) => inner.iter().for_each(|s| rects(s, out)),
+            egui::Shape::Rect(r) => out.push(r),
+            _ => {}
+        }
+    }
+    let mut h = app_harness(app_with(""));
+    h.run_steps(2);
+    let _ = h.state_mut().run("ui.dialog", json!({"name": "organizer"}));
+    h.run_steps(4);
+    let mut seen = Vec::new();
+    h.output().shapes.iter().for_each(|c| rects(&c.shape, &mut seen));
+    for label in ["Document", "Template"] {
+        let list = h.get_by_role_and_label(Role::List, label).rect();
+        assert!(
+            seen.iter().any(|r| r.stroke.width > 0.0
+                && r.stroke.color.a() > 0
+                && r.rect.contains_rect(list.shrink(2.0))
+                && list.expand(2.0).contains_rect(r.rect)),
+            "the list {label:?} {list:?} has a border"
+        );
+    }
+}

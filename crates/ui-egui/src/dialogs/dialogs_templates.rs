@@ -17,6 +17,7 @@ use craft::ui::notices::Notice;
 use craft::ui::patterns::form_dialogs::{FormCx, PathRow};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::SurfaceKind;
 use egui::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -256,6 +257,7 @@ impl OrganizerDialog {
                 let mine = &self.mine;
                 let source = keyed(mine, |st| text_of(st, "id"));
                 let out = List::new(label(tl!("Document")))
+                    .surface(SurfaceKind::Frame)
                     .select(SelectMode::Single)
                     .selection(Bind::bound(&mut selection))
                     .rename(true)
@@ -303,6 +305,7 @@ impl OrganizerDialog {
                 let other = &self.other;
                 let source = keyed(other, |(n, _)| n.clone());
                 let out = List::new(label(tl!("Template")))
+                    .surface(SurfaceKind::Frame)
                     .select(SelectMode::Single)
                     .selection(Bind::bound(&mut selection))
                     .id_salt("other")
