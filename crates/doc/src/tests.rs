@@ -476,6 +476,27 @@ fn prune_text_boxes_follows_chain_links_transitively() {
     assert_eq!(d.prune_text_boxes(), 0);
 }
 
+#[test]
+fn prune_text_boxes_clears_dangling_link_when_nothing_pruned() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let head = d.add_part(PartKind::TextBox, para_of("head"));
+    let tail = d.add_part(PartKind::TextBox, para_of("tail"));
+    let dangling = d.add_part(PartKind::TextBox, para_of("dangling"));
+
+    d.body.extend(box_para(head, 1));
+    d.body.extend(box_para(tail, 2));
+    d.body.extend(box_para(dangling, 3));
+    d.parts.get_mut(&head).unwrap().body.next = Some(tail);
+    d.parts.get_mut(&dangling).unwrap().body.next = Some(9999);
+
+    assert_eq!(d.prune_text_boxes(), 0);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![head, tail, dangling]);
+    assert_eq!(d.parts[&dangling].body.next, None, "pre-existing dangling link cleared even when no boxes prune");
+    assert_eq!(d.parts[&head].body.next, Some(tail), "valid link untouched");
+}
+
 /// `blocks` in the only cell of `levels` tables, each nested in the next.
 fn nested_tables(levels: usize, blocks: Blocks) -> Blocks {
     (0..levels).fold(blocks, |inner, _| {
