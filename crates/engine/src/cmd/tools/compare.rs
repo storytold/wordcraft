@@ -464,6 +464,32 @@ fn accept_loose_block_deletions(
     }
 }
 
+/// Collects all outgoing note and text-box story IDs referenced by `story` (inline anchors and
+/// any text-box `body.next` chain link).
+fn collect_story_refs(
+    doc: &Document,
+    story: StoryRef,
+    found_notes: &mut std::collections::HashSet<u32>,
+    found_boxes: &mut std::collections::HashSet<u32>,
+) {
+    let own_part = match story {
+        StoryRef::Part(id) => Some(id),
+        StoryRef::Body => None,
+    };
+    let Some(blocks) = doc.story(story) else { return };
+    for_each_para(blocks, |p| {
+        for o in &p.objects {
+            collect_object_story_refs(o, own_part, found_notes, found_boxes);
+        }
+    });
+    if let Some(part_id) = own_part
+        && let Some(next_id) = doc.parts.get(&part_id).and_then(|p| p.body.next)
+        && next_id != part_id
+    {
+        found_boxes.insert(next_id);
+    }
+}
+
 /// Removes note and text-box parts whose reference paths were severed by tracked deletions when no
 /// surviving root can still reach them, while preserving shared parts and unrelated previously
 /// unreferenced parts.
@@ -483,19 +509,9 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
     let mut candidate_boxes: std::collections::HashSet<u32> = deleted_boxes.into_iter().filter(|&id| is_box(doc, id)).collect();
     let mut expand_queue: Vec<u32> = candidate_notes.iter().chain(candidate_boxes.iter()).copied().collect();
     while let Some(part_id) = expand_queue.pop() {
-        let Some(part) = doc.parts.get(&part_id) else { continue };
         let mut found_notes = std::collections::HashSet::new();
         let mut found_boxes = std::collections::HashSet::new();
-        for_each_para(&part.blocks, |p| {
-            for o in &p.objects {
-                collect_object_story_refs(o, Some(part_id), &mut found_notes, &mut found_boxes);
-            }
-        });
-        if let Some(next_id) = part.body.next
-            && next_id != part_id
-        {
-            found_boxes.insert(next_id);
-        }
+        collect_story_refs(doc, StoryRef::Part(part_id), &mut found_notes, &mut found_boxes);
         for nid in found_notes {
             if is_note(doc, nid) && candidate_notes.insert(nid) {
                 expand_queue.push(nid);
@@ -551,24 +567,9 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
     let mut head = 0usize;
     while let Some(story) = bfs_stories.get(head).copied() {
         head += 1;
-        let own_part = match story {
-            StoryRef::Part(id) => Some(id),
-            StoryRef::Body => None,
-        };
-        let Some(blocks) = doc.story(story) else { continue };
         let mut found_notes = std::collections::HashSet::new();
         let mut found_boxes = std::collections::HashSet::new();
-        for_each_para(blocks, |p| {
-            for o in &p.objects {
-                collect_object_story_refs(o, own_part, &mut found_notes, &mut found_boxes);
-            }
-        });
-        if let Some(part_id) = own_part
-            && let Some(next_id) = doc.parts.get(&part_id).and_then(|p| p.body.next)
-            && next_id != part_id
-        {
-            found_boxes.insert(next_id);
-        }
+        collect_story_refs(doc, story, &mut found_notes, &mut found_boxes);
         for nid in found_notes {
             if is_note(doc, nid) && reachable.insert(nid) {
                 bfs_stories.push(StoryRef::Part(nid));
