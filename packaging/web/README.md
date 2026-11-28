@@ -68,7 +68,7 @@ WordCraft needs no CSP. If your site sends one, this is what the app needs.
   hashes again after each update. Run this in the site's folder:
 
   ```sh
-  python3 -I -c 'import re,hashlib,base64; [print(t, "sha256-" + base64.b64encode(hashlib.sha256(b.encode()).digest()).decode()) for t, b in re.findall(r"<(script|style)\b[^>]*>(.*?)</\1>", open("index.html", encoding="utf-8", newline="").read(), re.S)]'
+  python3 -I -c 'import re,hashlib,base64; [print(t, "sha256-" + base64.b64encode(hashlib.sha256(b.encode()).digest()).decode()) for t, b in re.findall(r"<(script|style)\b[^>]*>(.*?)</\1>", open("index.html", encoding="utf-8").read(), re.S)]'
   ```
 
 - **[Same-document host mode](#same-document-host-mode-no-iframe)** doesn't use `index.html`.
@@ -126,7 +126,13 @@ It opts in with `data-host="page"` on that canvas — the exact value `page` —
 the id the app looks up (`id="wordcraft_canvas"`).
 
 ```html
-<canvas id="wordcraft_canvas" data-host="page" style="width: 100%; height: 720px; display: block;"></canvas>
+<link rel="stylesheet" href="editor.css">
+<canvas id="wordcraft_canvas" data-host="page"></canvas>
+```
+
+```css
+/* editor.css: a file of its own, so a CSP without 'unsafe-inline' allows it */
+#wordcraft_canvas { width: 100%; height: 720px; display: block; }
 ```
 
 The page and the app then talk with DOM `CustomEvent`s on the canvas instead of `postMessage`.
