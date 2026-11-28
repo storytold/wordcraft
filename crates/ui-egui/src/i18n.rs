@@ -321,6 +321,9 @@ pub fn lang_from_tag(tag: &str) -> Option<Lang> {
 /// the crate's matcher falls back to `pt-br` even for a Cyrillic `pt-*` tag, so this has to be
 /// rejected before the matcher runs.
 fn foreign_portuguese_script(tag: &str) -> bool {
+    if !portuguese_tag(tag) {
+        return false;
+    }
     let tag = tag.trim().to_ascii_lowercase();
     if tag.split_once('@').is_some_and(|(_, m)| m == "cyrillic") {
         return true;

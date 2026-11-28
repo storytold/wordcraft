@@ -132,7 +132,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("uk", &["uk", "uk-UA", "uk_UA.UTF-8"], None),
     ("pt-br", &["pt-BR", "pt_BR.UTF-8", "pt-BR-Latn", "pt-BR-fonipa"], None),
     ("pt-pt", &["pt-PT", "pt_PT.UTF-8", "PT-pt", "pt-PT@euro", "pt_PT.UTF-8@euro", "pt-Latn-PT", "pt-PT-fonipa"], Some("Português (Portugal)")),
-    ("sr", &["sr", "sr-RS", "sr-Cyrl-RS"], None),
+    ("sr", &["sr", "sr-RS", "sr-Cyrl-RS", "sr_RS@cyrillic"], None),
     ("sr-latn", &["sr-Latn-RS", "sr-Latn"], None),
     ("cs", &["cs", "cs-CZ", "cs_CZ.UTF-8"], None),
     ("ru", &["ru", "ru-RU", "ru_RU.UTF-8", "RU-ru", "ru-Cyrl-RU"], Some("Русский")),
