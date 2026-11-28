@@ -24,6 +24,11 @@ pub fn is_encrypted(bytes: &[u8]) -> bool {
 
 pub use model_bridge::{from_shared_model, to_shared_model};
 
+/// Convert page settings for importers that only need a section of the shared model.
+pub fn to_shared_section(section: &wordcraft_doc::SectionProps) -> Result<craft_wordmodel::SectionProps, DocxError> {
+    model_bridge::convert_ref(section)
+}
+
 /// An alternative format chunk's content, as a [`ChunkImporter`] gets it.
 pub struct AltChunk<'a> {
     pub content_type: &'a str,

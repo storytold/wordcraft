@@ -2,13 +2,9 @@
 
 use wordcraft_doc::{Document, SectionProps};
 
-pub use craft_odf::text::{CryptError, TEMPLATE_MIME, TEXT_MIME, decrypt, encrypt, is_encrypted};
+use crate::shared_section;
 
-fn shared_section(page: &SectionProps) -> craft_wordmodel::SectionProps {
-    let mut d = Document::new();
-    d.last_section = page.clone();
-    wordcraft_docx::to_shared_model(&d).map(|s| s.last_section).unwrap_or_default()
-}
+pub use craft_odf::text::{CryptError, TEMPLATE_MIME, TEXT_MIME, decrypt, encrypt, is_encrypted};
 
 pub fn import(bytes: &[u8]) -> Result<Document, String> {
     let shared = craft_odf::text::import(bytes)?;
