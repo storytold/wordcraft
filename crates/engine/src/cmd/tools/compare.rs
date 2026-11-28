@@ -506,14 +506,14 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
     }
 
     // 2. Compute all parts reachable from surviving roots (Body, Headers, Footers, Comments,
-    //    note separators, and non-candidate notes). Detached TextBoxes are never roots.
+    //    note separators, and non-candidate notes and text boxes).
     let mut reachable: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut bfs_stories: Vec<StoryRef> = vec![StoryRef::Body];
     for (&id, part) in &doc.parts {
         let is_root = match part.kind {
             wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer | wordcraft_doc::PartKind::Comment => true,
             wordcraft_doc::PartKind::Footnote | wordcraft_doc::PartKind::Endnote => !candidate_notes.contains(&id),
-            wordcraft_doc::PartKind::TextBox => false,
+            wordcraft_doc::PartKind::TextBox => !candidate_boxes.contains(&id),
         };
         if is_root {
             reachable.insert(id);

@@ -708,6 +708,41 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
     let (cmp_shared_tb, res_shared_tb) = compare_docs(&shared_tb, &accepted_shared_tb.doc, "shared-tb-anchor");
     assert_eq!(res_shared_tb["changes"], 0, "shared text box must match accepted counterpart: {res_shared_tb}");
     assert!(cmp_shared_tb.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::Footnote));
+
+    // 7. Retained orphaned (previously unreferenced) text box holding a NoteRef to a footnote
+    //    whose body NoteRef was tracked-deleted: the retained box is a non-candidate root, so the
+    //    footnote must survive rather than leaving a dangling NoteRef.
+    let mut orphan_box_doc = Document::from_text("Body.");
+    let retained_fn_id = orphan_box_doc
+        .add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("Retained box note.", CharProps::default()))]);
+    let del_ref_rev = orphan_box_doc.revisions.len() as u32;
+    orphan_box_doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let bp_orphan = orphan_box_doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let at_orphan = bp_orphan.len();
+    bp_orphan
+        .insert_object(
+            at_orphan,
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: retained_fn_id, custom: String::new() },
+            &CharProps { del: Some(del_ref_rev), ..Default::default() },
+        )
+        .unwrap();
+    let mut unref_tb_para = Paragraph::with_text("Orphaned box", CharProps::default());
+    let at_unref = unref_tb_para.len();
+    unref_tb_para
+        .insert_object(
+            at_unref,
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: retained_fn_id, custom: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+    orphan_box_doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(unref_tb_para)]);
+    let (cmp_unref_tb, res_unref_tb) = compare_docs(&orphan_box_doc, &plain, "retained-orphan-tb-fn");
+    assert_eq!(res_unref_tb["changes"], 0);
+    assert!(
+        cmp_unref_tb.doc.parts.get(&retained_fn_id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footnote),
+        "footnote referenced by retained unreferenced text box must survive pruning"
+    );
+    assert!(cmp_unref_tb.doc.plain_text(StoryRef::Part(retained_fn_id)).contains("Retained box note."), "surviving footnote must keep its content");
 }
 
 #[test]
