@@ -873,6 +873,10 @@ struct CorepropAbstainNotes {
 pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
+    /// Optional informational notes from grammar checks, kept isolated from
+    /// ordinary coverage accounting until [`Acc::finish`] so grammar can never
+    /// consume ordinary note slots or alter the verdict.
+    grammar_coverage: Vec<String>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
     /// Whether the reachability incomplete-source list summary has already been noted.
@@ -1128,20 +1132,20 @@ impl Acc {
         }
     }
 
-    /// Record an informational grammar coverage note without ever exhausting
-    /// the note budget or setting `Incomplete`.
+    /// Record an informational grammar coverage note in an isolated buffer so
+    /// grammar notes never consume ordinary note slots or trigger `Incomplete`.
     pub(crate) fn note_grammar(&mut self, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*2";
+            collections: "field.grammar_coverage*2";
             scope: "report accumulator for verdict-invariant grammar notes; no input definition collection";
-            loss: "informational note dropped when fewer than two coverage-note slots remain";
-            fallback: "never exhausts coverage-note budget, never sets Incomplete, never alters verdict";
+            loss: "optional grammar notes capped at the note budget and appended only into spare coverage slots after ordinary note admission";
+            fallback: "kept separate from ordinary coverage until finish(); never exhausts ordinary note budget, never sets Incomplete, never alters verdict";
             package_loss: "independent";
         }
 
-        if self.coverage.len().saturating_add(1) < self.limits.notes {
-            self.coverage.push(message);
+        if self.grammar_coverage.len() < self.limits.notes {
+            self.grammar_coverage.push(message);
         }
     }
 
@@ -1323,10 +1327,10 @@ impl Acc {
     pub(crate) fn finish(mut self) -> Report {
         observation_contract! {
             rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.incomplete*1";
+            collections: "field.checks*1,field.coverage*3,field.findings*3,field.grammar_coverage*1,field.incomplete*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; optional grammar notes fill only spare coverage slots after verdict accounting; never supplies definition absence";
             package_loss: "independent";
         }
 
@@ -1343,6 +1347,10 @@ impl Acc {
         } else {
             Verdict::Pass
         };
+        let spare = self.limits.notes.saturating_sub(self.coverage.len());
+        if spare > 0 {
+            self.coverage.extend(self.grammar_coverage.into_iter().take(spare));
+        }
         Report {
             verdict,
             findings_view: ReportFindings { findings: Findings(self.findings) },

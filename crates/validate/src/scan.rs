@@ -12,7 +12,7 @@ use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
 
-use crate::grammar::{ElementEvent, GrammarScope, GrammarWalk};
+use crate::grammar::{ElementEvent, GrammarAttrValue, GrammarScope, GrammarWalk};
 use crate::observed::{CompleteSet, Completeness, Observed};
 use crate::{Acc, NS_A, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
 
@@ -1493,7 +1493,7 @@ fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*10,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1628,14 +1628,21 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                     note_skipped_fld_char(&mut state, &id, &attrs, reader.resolver());
                 }
-                let numfmt_val = numfmt_attr(&id, &attrs, reader.resolver(), scope, was_suppressed);
+                let numfmt_val = numfmt_attr(
+                    &id,
+                    &attrs,
+                    reader.resolver(),
+                    scope,
+                    was_suppressed,
+                    (&state.declared, &[], complete_entities.as_ref().map(|_| &entity_decls)),
+                );
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
                     is_alt,
                     unresolved: id.unresolved,
                     suppressed: was_suppressed,
-                    numfmt_val: numfmt_val.as_deref(),
+                    numfmt_val: &numfmt_val,
                 };
                 grammar.open(&ev, part, acc);
                 let frame = Frame {
@@ -1698,14 +1705,21 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                     note_skipped_fld_char(&mut state, &id, &attrs, reader.resolver());
                 }
-                let numfmt_val = numfmt_attr(&id, &attrs, reader.resolver(), scope, was_suppressed);
+                let numfmt_val = numfmt_attr(
+                    &id,
+                    &attrs,
+                    reader.resolver(),
+                    scope,
+                    was_suppressed,
+                    (&state.declared, &decls, complete_entities.as_ref().map(|_| &entity_decls)),
+                );
                 let ev = ElementEvent {
                     ns: id.ns,
                     local: &id.local,
                     is_alt,
                     unresolved: id.unresolved,
                     suppressed: was_suppressed,
-                    numfmt_val: numfmt_val.as_deref(),
+                    numfmt_val: &numfmt_val,
                 };
                 grammar.empty(&ev, part, acc);
                 if is_alt {
@@ -1771,7 +1785,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                 } else {
                     None
                 };
-                if handle_general_ref_event(part, outside_err, &mut entity_refs, &mut state, &mut out, acc, |acc| {
+                if handle_general_ref_event(part, outside_err, &mut entity_refs, &mut state, &mut grammar, &mut out, acc, |acc| {
                     scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) {
                     break;
@@ -1850,9 +1864,30 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
     out
 }
 
-/// Extract `w:numFmt/@w:val` for `GRAMMAR-NUMFMT-VALUE` when scanning an unsuppressed WML part.
-fn numfmt_attr(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, scope: GrammarScope, suppressed: bool) -> Option<String> {
-    if !suppressed && scope == GrammarScope::Wml && id.w() && id.local == "numFmt" { attr_ns(attrs, res, NS_W, b"val") } else { None }
+/// Extract `w:numFmt/@w:val` for `GRAMMAR-NUMFMT-VALUE` when scanning an unsuppressed WML part,
+/// preserving the distinction between missing, delivered, and unreadable attribute values.
+fn numfmt_attr(
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    scope: GrammarScope,
+    suppressed: bool,
+    context: (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
+) -> GrammarAttrValue {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1,type.Vec*1";
+        scope: "w:numFmt/@w:val attribute read in unsuppressed Wml-scope parts";
+        loss: "unresolvable DOCTYPE subset, nested/markup entity reference, output bound, or unresolved attribute namespace prefix";
+        fallback: "returns Missing outside unsuppressed Wml w:numFmt; preserves Missing vs Present vs Unreadable on w:numFmt";
+        package_loss: "independent";
+    }
+
+    if !suppressed && scope == GrammarScope::Wml && id.w() && id.local == "numFmt" {
+        attr_ns_grammar(attrs, res, NS_W, b"val", context)
+    } else {
+        GrammarAttrValue::Missing
+    }
 }
 
 /// Entity-reference note flags for one part's scan, plus whether the relationships walk reads the
@@ -1869,6 +1904,7 @@ fn handle_general_ref_event(
     outside_err: Option<&'static str>,
     entity_refs: &mut EntityRefNotes,
     state: &mut State,
+    grammar: &mut GrammarWalk,
     out: &mut PartScan,
     acc: &mut Acc,
     resolve: impl FnOnce(&mut Acc) -> GeneralRefOutcome,
@@ -1902,6 +1938,7 @@ fn handle_general_ref_event(
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             mark_tc_unchecked_entity(state);
+            grammar.mark_child_set_incomplete();
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
@@ -1913,6 +1950,7 @@ fn handle_general_ref_event(
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             mark_tc_unchecked_entity(state);
+            grammar.mark_child_set_incomplete();
             false
         }
     }
@@ -5156,6 +5194,79 @@ fn deliberately_expand_ignorable_entities(raw: &[u8], decls: &BTreeMap<String, S
     Some(out)
 }
 
+/// Append literal attribute text (or plain entity replacement text) with XML 1.0 §3.3.3
+/// attribute-value whitespace normalization (`\r\n`, `\r`, `\n`, `\t` -> `' '`).
+fn push_normalized_attr_text(out: &mut String, text: &str) {
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if prev_cr {
+            prev_cr = false;
+            if ch == '\n' {
+                continue;
+            }
+        }
+        match ch {
+            '\r' => {
+                out.push(' ');
+                prev_cr = true;
+            }
+            '\n' | '\t' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// The value of an attribute as a parser delivers it, when it holds references only to predefined entities, characters
+/// and plain-text internal entities of a resolved DOCTYPE subset (a bounded, non-recursive expansion); `None` otherwise.
+fn delivered_attribute_value(raw: &[u8], decls: &BTreeMap<String, String>) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one attribute value and the declarations of a resolved internal subset";
+        loss: "a reference to anything but a predefined, character or plain internal entity; output bound";
+        fallback: "return no value";
+        package_loss: "independent";
+    }
+
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        push_normalized_attr_text(&mut out, rest.get(..at)?);
+        let after = rest.get(at + 1..)?;
+        let semi = after.find(';')?;
+        let name = after.get(..semi)?;
+        match name {
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "amp" => out.push('&'),
+            "apos" => out.push('\''),
+            "quot" => out.push('"'),
+            _ => {
+                if let Some(number) = name.strip_prefix('#') {
+                    let code = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => number.parse().ok()?,
+                    };
+                    out.push(char::from_u32(code)?);
+                } else {
+                    let expansion = decls.get(name).filter(|text| text.find(['&', '<']).is_none())?;
+                    push_normalized_attr_text(&mut out, expansion);
+                }
+            }
+        }
+        if out.len() > 8192 {
+            return None;
+        }
+        rest = after.get(semi + 1..)?;
+    }
+    push_normalized_attr_text(&mut out, rest);
+    if out.len() > 8192 {
+        return None;
+    }
+    Some(out)
+}
+
 /// Read `mc:Ignorable` through the parse-level [`AttrValue`] taint boundary, distinguishing
 /// operative values, deliberate general-entity expansion from a resolved DOCTYPE subset, and the
 /// inherited malformed-char-ref or mixed-fallback expansion (which also expands any declared
@@ -5420,6 +5531,50 @@ fn namespace_unresolved(id: &ElemId, declared: &[Vec<String>], extra: &[String])
     }
 
     id.unknown.as_deref().is_some_and(|prefix| prefix.is_empty() || nearest_binding(declared, extra, prefix) == Binding::Unresolved)
+}
+
+/// Read a namespaced attribute for grammar evaluation, preserving the distinction
+/// between a missing attribute, a present attribute whose XML-delivered value was
+/// resolved (including plain-text internal entities of a resolved DOCTYPE subset),
+/// and a present attribute whose value could not be delivered or whose namespace
+/// prefix is unresolved.
+fn attr_ns_grammar(
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    uri: &str,
+    name: &[u8],
+    (declared, extra, entities): (&[Vec<String>], &[String], Option<&BTreeMap<String, String>>),
+) -> GrammarAttrValue {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1,type.Vec*1";
+        scope: "namespaced grammar attribute read over one XML element's attributes and resolved internal entities";
+        loss: "unresolvable DOCTYPE subset, nested/markup entity reference, output bound, or unresolved attribute namespace prefix";
+        fallback: "distinguishes Missing, Present(delivered value), and Unreadable without setting Incomplete";
+        package_loss: "independent";
+    }
+
+    if let Some(a) = attrs.iter().find(|a| ns_matches(res.resolve_attribute(a.key).0, uri) && a.key.local_name().as_ref() == name) {
+        let delivered = a
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .ok()
+            .map(|v| v.into_owned())
+            .or_else(|| entities.and_then(|decls| delivered_attribute_value(&a.value, decls)));
+        return match delivered {
+            Some(v) => GrammarAttrValue::Present(v),
+            None => GrammarAttrValue::Unreadable,
+        };
+    }
+    if attrs.iter().any(|a| {
+        a.key.local_name().as_ref() == name
+            && match res.resolve_attribute(a.key).0 {
+                ResolveResult::Unknown(p) => nearest_binding(declared, extra, &lossy(&p)) == Binding::Unresolved,
+                _ => false,
+            }
+    }) {
+        return GrammarAttrValue::Unreadable;
+    }
+    GrammarAttrValue::Missing
 }
 
 /// Find an attribute with the given namespace URI and local name, returning its taint-carrying value.
