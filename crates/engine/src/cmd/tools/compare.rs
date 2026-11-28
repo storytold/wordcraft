@@ -102,12 +102,13 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
+            strip_block_revisions(b);
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
                 let blk = Arc::make_mut(b);
-                strip_block_text_revisions(blk);
+                strip_block_revisions(blk);
                 remap_block_media(blk, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
@@ -116,7 +117,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
     } else {
         for b in &mut revised.body {
-            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+            let blk = Arc::make_mut(b);
+            strip_block_revisions(blk);
+            remap_block_media(blk, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         std::mem::take(&mut revised.body)
     };
@@ -785,38 +788,75 @@ fn strip_arc_block_text_revisions(b: &Arc<Block>) -> Arc<Block> {
     Arc::new(blk)
 }
 
+/// Clears all tracked revision metadata (text and formatting) from `p` while preserving its
+/// current visible formatting, normalizing runs if any revision metadata was cleared.
+fn strip_para_revisions(p: &mut Paragraph) {
+    let mut changed = false;
+    for r in &mut p.runs {
+        changed |= r.props.ins.take().is_some();
+        changed |= r.props.del.take().is_some();
+        changed |= r.props.fmt_change.take().is_some();
+    }
+    changed |= p.mark.ins.take().is_some();
+    changed |= p.mark.del.take().is_some();
+    changed |= p.mark.fmt_change.take().is_some();
+    changed |= p.props.fmt_change.take().is_some();
+    changed |= p.props.num_change.take().is_some();
+    if let Some(sect) = p.section.as_deref_mut() {
+        changed |= sect.fmt_change.take().is_some();
+    }
+    if changed {
+        p.normalize();
+        p.touch();
+    }
+}
+
+/// Whether `b` (or any nested table cell within it) carries any tracked revision metadata
+/// (text insertions/deletions or formatting/numbering/section/table/row/cell change records).
+fn block_has_revisions(b: &Block) -> bool {
+    let mut stack = vec![b];
+    while let Some(blk) = stack.pop() {
+        match blk {
+            Block::Para(p) => {
+                if p.mark.ins.is_some()
+                    || p.mark.del.is_some()
+                    || p.mark.fmt_change.is_some()
+                    || p.props.fmt_change.is_some()
+                    || p.props.num_change.is_some()
+                    || p.section.as_ref().is_some_and(|s| s.fmt_change.is_some())
+                    || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+                {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                if t.props.fmt_change.is_some() {
+                    return true;
+                }
+                for row in &t.rows {
+                    if row.props.fmt_change.is_some() || row.props.exceptions.as_ref().is_some_and(|ex| ex.fmt_change.is_some()) {
+                        return true;
+                    }
+                    for cell in &row.cells {
+                        if cell.props.fmt_change.is_some() {
+                            return true;
+                        }
+                        stack.extend(cell.blocks.iter().map(|x| &**x));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
 /// never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
     let mut stack = vec![b];
     while let Some(block) = stack.pop() {
         match block {
-            Block::Para(p) => {
-                let mut changed = false;
-                for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
-                }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
-                changed |= p.props.fmt_change.take().is_some();
-                changed |= p.props.num_change.take().is_some();
-                if let Some(sect) = p.section.as_deref_mut() {
-                    changed |= sect.fmt_change.take().is_some();
-                }
-                if changed {
-                    p.normalize();
-                    p.touch();
-                }
-            }
+            Block::Para(p) => strip_para_revisions(p),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -832,6 +872,16 @@ fn strip_block_revisions(b: &mut Block) {
             }
         }
     }
+}
+
+/// Returns `b` with all tracked revision metadata cleared, avoiding a deep clone when none exist.
+fn strip_arc_block_revisions(b: &Arc<Block>) -> Arc<Block> {
+    if !block_has_revisions(b) {
+        return b.clone();
+    }
+    let mut blk = (**b).clone();
+    strip_block_revisions(&mut blk);
+    Arc::new(blk)
 }
 
 /// Pushes every text box story ID referenced inside `blocks` (walking nested tables).
@@ -928,20 +978,20 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
-                        strip_para_text_revisions(&mut p);
-                        if ctx.opts.formatting && pa.text == p.text {
-                            let before = doc.revisions.len();
-                            let rev_before = p.rev;
-                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p.rev != rev_before {
-                                ctx.changes = ctx.changes.saturating_add(1);
-                            }
+                        strip_para_revisions(&mut p);
+                        if ctx.opts.formatting
+                            && pa.text == p.text
+                            && crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date)
+                        {
+                            ctx.changes = ctx.changes.saturating_add(1);
                         }
                         out.push(para_block(p));
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
-                } else if let Some(x) = b.or(a) {
+                } else if let Some(x) = b {
+                    out.push(strip_arc_block_revisions(x));
+                } else if let Some(x) = a {
                     out.push(strip_arc_block_text_revisions(x));
                 }
                 i += 1;
@@ -966,10 +1016,13 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 })));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| {
+                                let mut blk = (**x).clone();
+                                strip_block_revisions(&mut blk);
+                                mark_block_mut(&mut blk, &|c| {
                                     c.del = None;
                                     c.ins = Some(ctx.ins);
-                                })));
+                                });
+                                out.push(Arc::new(blk));
                             }
                         }
                     }
@@ -1843,14 +1896,18 @@ fn diff_matched_table(
     out: &mut Vec<Arc<Block>>,
 ) {
     if ta == tb || table_media_keys(ta) == table_media_keys(tb) {
-        if let Some(x) = b.or(a) {
+        if let Some(x) = b {
+            out.push(strip_arc_block_revisions(x));
+        } else if let Some(x) = a {
             out.push(strip_arc_block_text_revisions(x));
         }
     } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
         out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
     } else {
-        if let Some(x) = a.or(b) {
+        if let Some(x) = a {
             out.push(strip_arc_block_text_revisions(x));
+        } else if let Some(x) = b {
+            out.push(strip_arc_block_revisions(x));
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
     }
@@ -1954,8 +2011,8 @@ fn diff_table(
                 }
             } else {
                 for blk in &mut cb.blocks {
-                    if block_has_text_revisions(blk) {
-                        strip_block_text_revisions(Arc::make_mut(blk));
+                    if block_has_revisions(blk) {
+                        strip_block_revisions(Arc::make_mut(blk));
                     }
                 }
             }
@@ -2142,11 +2199,10 @@ fn block_text(b: &Block, depth: usize) -> String {
     }
 }
 
-/// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
-/// updated by `f` iteratively, without recursion or depth truncation.
-fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
-    let mut out = b.clone();
-    let mut todo = vec![&mut out];
+/// Updates all text runs and paragraph marks across all nested table cells in `b` iteratively,
+/// without recursion or depth truncation.
+fn mark_block_mut(b: &mut Block, f: &dyn Fn(&mut CharProps)) {
+    let mut todo = vec![b];
     while let Some(blk) = todo.pop() {
         match blk {
             Block::Para(p) => {
@@ -2162,6 +2218,13 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
             }
         }
     }
+}
+
+/// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
+/// updated by `f` iteratively, without recursion or depth truncation.
+fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
+    let mut out = b.clone();
+    mark_block_mut(&mut out, f);
     out
 }
 
