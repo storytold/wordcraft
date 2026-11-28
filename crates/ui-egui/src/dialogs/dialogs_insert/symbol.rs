@@ -3,6 +3,7 @@ use std::sync::Arc;
 use craft::behavior::{ColumnWidth, Selection, SelectionChange, keyed};
 use craft::font_manager::Catalog;
 use craft::font_manager::picker::FontPickerSettings;
+use craft::theme::Mode;
 use craft::ui::contract::{Bind, CollectionEvent, ColumnKey, ColumnSpec, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Kbd, Text};
@@ -11,7 +12,7 @@ use craft::ui::layout_components::Stack;
 use craft::ui::list::{ListRow, ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{FormCx, FormDialog};
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::table::Table;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
@@ -501,7 +502,7 @@ fn symbol_body(
                 &mut |t, _| Tab::new(word(if *t == 0 { "Symbols" } else { "Special Characters" })),
             );
             for event in out.response.events {
-                if let CollectionEvent::Selection(SelectionChange::Set(keys)) = event
+                if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
                     && let Some(t) = keys.last()
                 {
                     form.tab = *t;
@@ -546,7 +547,7 @@ fn special_table(ui: &mut Ui, form: &mut SymbolForm) -> bool {
     let columns = vec![
         ColumnSpec::new(glyph.clone(), Label::Empty, ColumnWidth::fill(0.5)),
         ColumnSpec::new(name.clone(), word("Special Characters"), ColumnWidth::fill(2.0)),
-        ColumnSpec::new(keys.clone(), word("Shortcut key:"), ColumnWidth::fill(1.0)),
+        ColumnSpec::new(keys.clone(), word("Shortcut key:"), ColumnWidth::Controls(5.5)),
     ];
     let positions: Vec<usize> = (0..SPECIAL.len()).collect();
     let source = keyed(&positions, |at: &usize| *at);
@@ -570,7 +571,7 @@ fn special_table(ui: &mut Ui, form: &mut SymbolForm) -> bool {
     let mut activated = false;
     for event in events {
         match event {
-            CollectionEvent::Selection(SelectionChange::Set(set)) => {
+            CollectionEvent::Selection { change: SelectionChange::Set(set), .. } => {
                 if let Some(at) = set.last() {
                     form.special = *at;
                 }
@@ -614,7 +615,8 @@ fn symbol_page(ui: &mut Ui, form: &mut SymbolForm, catalog: Option<&Arc<Catalog>
     {
         form.jump_to(name);
     }
-    let dark = ui.visuals().dark_mode;
+    // The theme's mode, not egui's `dark_mode`, which the craft theme does not drive (light tiles in the light theme, #8021).
+    let dark = Env::of(ui).view().mode() == Mode::Dark;
     let activated = glyph_grid(ui, form, dark);
     recent_row(ui, form, dark);
     if let Some(c) = form.selected {
@@ -655,7 +657,7 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) {
             .events
     };
     for event in events {
-        if let CollectionEvent::Selection(SelectionChange::Set(rows)) = event
+        if let CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } = event
             && let Some(r) = rows.last().and_then(|i| form.recent.get(*i)).cloned()
             && let Some(c) = r.ch.chars().next()
         {
@@ -702,7 +704,7 @@ fn glyph_grid(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
     let (mut picked, mut activated) = (None, false);
     for event in events {
         match event {
-            CollectionEvent::Selection(SelectionChange::Set(rows)) => picked = rows.last().copied().or(picked),
+            CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } => picked = rows.last().copied().or(picked),
             CollectionEvent::Activate(row) => {
                 picked = Some(row);
                 activated = true;
