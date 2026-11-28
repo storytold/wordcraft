@@ -2812,3 +2812,282 @@ fn compare_new_change_beside_a_prior_change_record_stays_non_vacuous() {
     assert_eq!(ch.old.shading, None, "the new record holds the BASE shading, not the live revised one");
     assert_eq!(t.rows[0].cells[1].props.shading, Some(Rgb(0, 128, 0)), "the live cell carries the revised shading");
 }
+
+// ============================================================================================
+// Probe (#5571): revised-side pre-existing property-change identity and Reject behavior.
+// ============================================================================================
+
+/// Probe (#5571): an ordinary revised document whose table already carries a pre-existing
+/// `w:tblPrChange` from "Prior", while its live (stripped) properties match the original.
+/// Compare must not expose the foreign record with a dangling or misbound revision index,
+/// `review.rejectAll` must preserve the original table properties, and `review.acceptAll`
+/// must keep the revised visible properties.
+#[test]
+fn compare_revised_table_prior_property_change_identity_and_reject() {
+    use wordcraft_doc::props::{Align, PropChange, TableProps};
+    let original = || table_doc(|t| t.props.align = Some(Align::Center));
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.props.fmt_change =
+                PropChange::boxed(0, TableProps { align: Some(Align::Right), style: Some("PriorStyle".into()), ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+
+    let (s, r) = compare_saved("probe_tbl_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if let Some(ch) = t.props.fmt_change.as_ref() {
+        let resolved = s.doc.revisions.get(ch.rev as usize);
+        let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+        if !valid_prior {
+            violations.push(format!(
+                "identity: surviving table fmt_change has rev={}, resolving in result.revisions (len={}) to {:?} instead of Format by \"Prior\"",
+                ch.rev,
+                s.doc.revisions.len(),
+                resolved,
+            ));
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.props.align != Some(Align::Center) || t_rej.props.style.is_some() {
+        violations.push(format!(
+            "rejectAll: expected original table props (align=Some(Center), style=None), got align={:?}, style={:?}",
+            t_rej.props.align, t_rej.props.style,
+        ));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.props.align != Some(Align::Center) || t_acc.props.style.is_some() {
+        violations.push(format!(
+            "acceptAll: expected revised table props (align=Some(Center), style=None), got align={:?}, style={:?}",
+            t_acc.props.align, t_acc.props.style,
+        ));
+    }
+
+    assert!(violations.is_empty(), "table prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
+
+/// Probe (#5571): an ordinary revised document whose row already carries a pre-existing
+/// `w:trPrChange` from "Prior", while its live (stripped) properties match the original.
+#[test]
+fn compare_revised_row_prior_property_change_identity_and_reject() {
+    use wordcraft_doc::props::{HeightRule, PropChange, RowProps};
+    let original = || {
+        table_doc(|t| {
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+        })
+    };
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+            t.rows[0].props.fmt_change =
+                PropChange::boxed(0, RowProps { height: Some(12.0), height_rule: HeightRule::Exact, cant_split: true, ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+
+    let (s, r) = compare_saved("probe_row_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if let Some(ch) = t.rows[0].props.fmt_change.as_ref() {
+        let resolved = s.doc.revisions.get(ch.rev as usize);
+        let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+        if !valid_prior {
+            violations.push(format!(
+                "identity: surviving row fmt_change has rev={}, resolving in result.revisions (len={}) to {:?} instead of Format by \"Prior\"",
+                ch.rev,
+                s.doc.revisions.len(),
+                resolved,
+            ));
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.rows[0].props.height != Some(30.0) || t_rej.rows[0].props.cant_split {
+        violations.push(format!(
+            "rejectAll: expected original row props (height=Some(30.0), cant_split=false), got height={:?}, height_rule={:?}, cant_split={}",
+            t_rej.rows[0].props.height, t_rej.rows[0].props.height_rule, t_rej.rows[0].props.cant_split,
+        ));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.rows[0].props.height != Some(30.0) || t_acc.rows[0].props.cant_split {
+        violations.push(format!(
+            "acceptAll: expected revised row props (height=Some(30.0), cant_split=false), got height={:?}, cant_split={}",
+            t_acc.rows[0].props.height, t_acc.rows[0].props.cant_split,
+        ));
+    }
+
+    assert!(violations.is_empty(), "row prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
+
+/// Probe (#5571): an ordinary revised document whose cell already carries a pre-existing
+/// `w:tcPrChange` from "Prior" (shading was blue, is now red), while its live (stripped)
+/// properties match the original (red shading).
+#[test]
+fn compare_revised_cell_prior_property_change_identity_and_reject() {
+    use wordcraft_doc::props::{CellProps, PropChange, Rgb};
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+    let original = || table_doc(|t| t.rows[0].cells[0].props.shading = Some(red));
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.rows[0].cells[0].props.shading = Some(red);
+            t.rows[0].cells[0].props.fmt_change = PropChange::boxed(0, CellProps { shading: Some(blue), ..Default::default() });
+        });
+        d.revisions.push(wordcraft_doc::Revision {
+            kind: RevisionKind::Format,
+            author: "Prior".into(),
+            date: "2020-01-01T00:00:00Z".into(),
+            move_name: None,
+        });
+        d
+    };
+
+    let (s, r) = compare_saved("probe_cell_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if let Some(ch) = t.rows[0].cells[0].props.fmt_change.as_ref() {
+        let resolved = s.doc.revisions.get(ch.rev as usize);
+        let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+        if !valid_prior {
+            violations.push(format!(
+                "identity: surviving cell fmt_change has rev={}, resolving in result.revisions (len={}) to {:?} instead of Format by \"Prior\"",
+                ch.rev,
+                s.doc.revisions.len(),
+                resolved,
+            ));
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!(
+            "rejectAll: expected original cell shading Some({red:?}), got {:?} (foreign old was Some({blue:?}))",
+            t_rej.rows[0].cells[0].props.shading,
+        ));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!("acceptAll: expected revised cell shading Some({red:?}), got {:?}", t_acc.rows[0].cells[0].props.shading,));
+    }
+
+    assert!(violations.is_empty(), "cell prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
+
+/// Probe (#5571): revised table carrying pre-existing `fmt_change` records at table, row, and
+/// cell levels with distinct revision indices (0, 1, 2 in the revised document), while stripped
+/// properties match the original. Exercises both misbound indices (0, 1 -> Compare's own
+/// Insert/Delete revisions) and an out-of-bounds dangling index (2 -> None).
+#[test]
+fn compare_revised_multiple_prior_property_changes_do_not_dangle_or_misbind() {
+    use wordcraft_doc::props::{Align, CellProps, HeightRule, PropChange, Rgb, RowProps, TableProps};
+    let red = Rgb(0xFF, 0, 0);
+    let blue = Rgb(0, 0, 0xFF);
+    let original = || {
+        table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+            t.rows[0].cells[0].props.shading = Some(red);
+        })
+    };
+    let revised = || {
+        let mut d = table_doc(|t| {
+            t.props.align = Some(Align::Center);
+            t.props.fmt_change = PropChange::boxed(0, TableProps { align: Some(Align::Right), ..Default::default() });
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = HeightRule::AtLeast;
+            t.rows[0].props.fmt_change = PropChange::boxed(1, RowProps { height: Some(12.0), height_rule: HeightRule::Exact, ..Default::default() });
+            t.rows[0].cells[0].props.shading = Some(red);
+            t.rows[0].cells[0].props.fmt_change = PropChange::boxed(2, CellProps { shading: Some(blue), ..Default::default() });
+        });
+        for date in ["2020-01-01T00:00:00Z", "2020-01-02T00:00:00Z", "2020-01-03T00:00:00Z"] {
+            d.revisions.push(wordcraft_doc::Revision { kind: RevisionKind::Format, author: "Prior".into(), date: date.into(), move_name: None });
+        }
+        d
+    };
+
+    let (s, r) = compare_saved("probe_multi_prior", original(), &revised(), json!({"author": "Comparer"}));
+    assert_eq!(r["changes"], 0, "stripped properties match original: compare records no change: {r}");
+
+    let mut violations = Vec::new();
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    for (label, rev_opt) in [
+        ("table", t.props.fmt_change.as_ref().map(|c| c.rev)),
+        ("row", t.rows[0].props.fmt_change.as_ref().map(|c| c.rev)),
+        ("cell", t.rows[0].cells[0].props.fmt_change.as_ref().map(|c| c.rev)),
+    ] {
+        if let Some(rev_idx) = rev_opt {
+            let resolved = s.doc.revisions.get(rev_idx as usize);
+            let valid_prior = resolved.is_some_and(|rev| rev.author == "Prior" && rev.kind == RevisionKind::Format);
+            if !valid_prior {
+                violations.push(format!(
+                    "identity ({label}): surviving fmt_change has rev={rev_idx}, resolving in result.revisions (len={}) to {resolved:?} instead of Format by \"Prior\"",
+                    s.doc.revisions.len(),
+                ));
+            }
+        }
+    }
+
+    let mut rejected = Session::new(s.doc.clone());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    let t_rej = rejected.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_rej.props.align != Some(Align::Center) {
+        violations.push(format!("rejectAll (table): expected align=Some(Center), got {:?}", t_rej.props.align));
+    }
+    if t_rej.rows[0].props.height != Some(30.0) {
+        violations.push(format!("rejectAll (row): expected height=Some(30.0), got {:?}", t_rej.rows[0].props.height));
+    }
+    if t_rej.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!("rejectAll (cell): expected shading=Some({red:?}), got {:?}", t_rej.rows[0].cells[0].props.shading,));
+    }
+
+    let mut accepted = Session::new(s.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    let t_acc = accepted.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    if t_acc.props.align != Some(Align::Center) || t_acc.rows[0].props.height != Some(30.0) || t_acc.rows[0].cells[0].props.shading != Some(red) {
+        violations.push(format!(
+            "acceptAll: expected revised props, got table.align={:?}, row.height={:?}, cell.shading={:?}",
+            t_acc.props.align, t_acc.rows[0].props.height, t_acc.rows[0].cells[0].props.shading,
+        ));
+    }
+
+    assert!(violations.is_empty(), "multi-level prior fmt_change probe failed:\n{}", violations.join("\n"));
+}
