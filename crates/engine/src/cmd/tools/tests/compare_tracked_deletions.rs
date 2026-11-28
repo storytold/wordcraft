@@ -1322,3 +1322,297 @@ fn compare_whole_block_insertion_strips_foreign_formatting_revisions() {
     rej.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(rej.doc.plain_text(StoryRef::Body).trim(), "Keep");
 }
+
+#[test]
+fn compare_matched_table_self_compare_preserves_base_run_format_revision() {
+    // Minimal self-compare: 1x1 table cell holds bold "leaf" with a single base Format record at
+    // destination index 0 authored by "Prior" (old formatting plain). Same DOCX supplied as both
+    // inputs must report 0 changes, preserve the record with destination index 0 and author
+    // "Prior", restore plain on Reject All, and keep bold on Accept All.
+    let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+    let mut single = Document::new();
+    single.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+    let mut cell_p = Paragraph::new();
+    cell_p
+        .insert_text(
+            0,
+            "leaf",
+            &CharProps { bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(0, CharProps::default()), ..Default::default() },
+        )
+        .unwrap();
+    let mut cell = wordcraft_doc::table::Cell::empty();
+    cell.blocks = vec![para_block(cell_p)];
+    let tbl = wordcraft_doc::table::Table {
+        grid: vec![200.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+        ..Default::default()
+    };
+    single.body = vec![Arc::new(Block::Table(tbl)), para_block(Paragraph::new())];
+
+    let single_path = save_temp_docx(&single, "self-tbl-run");
+    let single_reopened = crate::io::open_path(&single_path).unwrap();
+    let reopened_ch = single_reopened.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).fmt_change.as_ref().unwrap();
+    assert_eq!(reopened_ch.rev, 0);
+    assert_eq!(single_reopened.revisions[0].author, "Prior");
+
+    let mut cmp_single = Session::new(single_reopened);
+    let res_single =
+        cmp_single.run("review.compare", &json!({"path": single_path.to_string_lossy(), "author": "Compare Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&single_path);
+
+    assert_eq!(res_single["changes"], 0, "self-comparing a table must report 0 changes: {res_single}");
+    assert_all_revision_indices_valid(&cmp_single.doc);
+    let out_leaf = cmp_single.doc.para(StoryRef::Body, &leaf_path).expect("leaf cell para at explicit path");
+    assert_eq!(out_leaf.plain_text(), "leaf");
+    assert_eq!(out_leaf.props_of_char(0).bold, Some(true));
+    let out_ch = out_leaf.props_of_char(0).fmt_change.as_ref().expect("base run fmt_change preserved on self-compare");
+    assert_eq!(out_ch.rev, 0, "destination revision index must stay 0");
+    assert_eq!(cmp_single.doc.revisions[out_ch.rev as usize].author, "Prior");
+    assert_eq!(out_ch.old.bold, None, "old formatting must stay plain");
+
+    let mut rej_single = Session::new(cmp_single.doc.clone());
+    rej_single.run("review.rejectAll", &json!({})).unwrap();
+    let rej_leaf = rej_single.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(rej_leaf.plain_text(), "leaf");
+    assert_eq!(rej_leaf.props_of_char(0).bold, None, "Reject All must restore plain formatting");
+    assert!(rej_leaf.props_of_char(0).fmt_change.is_none());
+
+    let mut acc_single = Session::new(cmp_single.doc.clone());
+    acc_single.run("review.acceptAll", &json!({})).unwrap();
+    let acc_leaf = acc_single.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(acc_leaf.plain_text(), "leaf");
+    assert_eq!(acc_leaf.props_of_char(0).bold, Some(true), "Accept All must keep bold formatting");
+    assert!(acc_leaf.props_of_char(0).fmt_change.is_none());
+}
+
+#[test]
+fn compare_matched_table_self_compare_preserves_all_six_format_levels() {
+    // All six formatting levels (table, row, cell, paragraph, paragraph-mark, run) on a
+    // self-compared table preserve their destination indices and revert/keep cleanly.
+    let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0]);
+    let shade = wordcraft_doc::props::Rgb(0xEE, 0xFF, 0xDD);
+    let mut full = Document::new();
+    full.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+    let mut full_p = Paragraph::new();
+    full_p
+        .insert_text(
+            0,
+            "leaf",
+            &CharProps { bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(0, CharProps::default()), ..Default::default() },
+        )
+        .unwrap();
+    full_p.mark.italic = Some(true);
+    full_p.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(0, CharProps::default());
+    full_p.props.align = Some(wordcraft_doc::props::Align::Center);
+    full_p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::ParaProps::default());
+
+    let mut full_cell = wordcraft_doc::table::Cell::empty();
+    full_cell.props.shading = Some(shade);
+    full_cell.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::CellProps::default());
+    full_cell.blocks = vec![para_block(full_p)];
+
+    let mut full_row = wordcraft_doc::table::Row { cells: vec![full_cell], ..Default::default() };
+    full_row.props.cant_split = true;
+    full_row.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::RowProps::default());
+
+    let mut full_tbl = wordcraft_doc::table::Table { grid: vec![200.0], rows: vec![full_row], ..Default::default() };
+    full_tbl.props.align = Some(wordcraft_doc::props::Align::Center);
+    full_tbl.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::TableProps::default());
+    full.body = vec![Arc::new(Block::Table(full_tbl)), para_block(Paragraph::new())];
+
+    let full_path = save_temp_docx(&full, "self-tbl-all-levels");
+    let full_reopened = crate::io::open_path(&full_path).unwrap();
+    let rt_tbl = full_reopened.body[0].as_table().unwrap();
+    let rt_para = full_reopened.para(StoryRef::Body, &leaf_path).unwrap();
+    let want_tbl_rev = rt_tbl.props.fmt_change.as_ref().expect("DOCX keeps tblPrChange").rev;
+    let want_row_rev = rt_tbl.rows[0].props.fmt_change.as_ref().expect("DOCX keeps trPrChange").rev;
+    let want_cell_rev = rt_tbl.rows[0].cells[0].props.fmt_change.as_ref().expect("DOCX keeps tcPrChange").rev;
+    let want_para_rev = rt_para.props.fmt_change.as_ref().expect("DOCX keeps pPrChange").rev;
+    let want_mark_rev = rt_para.mark.fmt_change.as_ref().expect("DOCX keeps mark rPrChange").rev;
+    let want_run_rev = rt_para.props_of_char(0).fmt_change.as_ref().expect("DOCX keeps run rPrChange").rev;
+
+    let mut cmp_full = Session::new(full_reopened);
+    let res_full = cmp_full.run("review.compare", &json!({"path": full_path.to_string_lossy(), "author": "Compare Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&full_path);
+
+    assert_eq!(res_full["changes"], 0, "all-level table self-compare must report 0 changes: {res_full}");
+    assert_all_revision_indices_valid(&cmp_full.doc);
+
+    let out_tbl = cmp_full.doc.body[0].as_table().unwrap();
+    let out_p = cmp_full.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    for (label, got_rev, want_rev) in [
+        ("table", out_tbl.props.fmt_change.as_ref().expect("table fmt_change").rev, want_tbl_rev),
+        ("row", out_tbl.rows[0].props.fmt_change.as_ref().expect("row fmt_change").rev, want_row_rev),
+        ("cell", out_tbl.rows[0].cells[0].props.fmt_change.as_ref().expect("cell fmt_change").rev, want_cell_rev),
+        ("para", out_p.props.fmt_change.as_ref().expect("para fmt_change").rev, want_para_rev),
+        ("mark", out_p.mark.fmt_change.as_ref().expect("mark fmt_change").rev, want_mark_rev),
+        ("run", out_p.props_of_char(0).fmt_change.as_ref().expect("run fmt_change").rev, want_run_rev),
+    ] {
+        assert_eq!(got_rev, want_rev, "{label}: destination revision index must be preserved");
+        assert_eq!(cmp_full.doc.revisions[got_rev as usize].author, "Prior", "{label}: author must stay Prior");
+    }
+    assert_eq!(out_tbl.props.fmt_change.as_ref().unwrap().old.align, None);
+    assert!(!out_tbl.rows[0].props.fmt_change.as_ref().unwrap().old.cant_split);
+    assert_eq!(out_tbl.rows[0].cells[0].props.fmt_change.as_ref().unwrap().old.shading, None);
+    assert_eq!(out_p.props.fmt_change.as_ref().unwrap().old.align, None);
+    assert_eq!(out_p.mark.fmt_change.as_ref().unwrap().old.italic, None);
+    assert_eq!(out_p.props_of_char(0).fmt_change.as_ref().unwrap().old.bold, None);
+
+    let mut rej_full = Session::new(cmp_full.doc.clone());
+    rej_full.run("review.rejectAll", &json!({})).unwrap();
+    let rej_t = rej_full.doc.body[0].as_table().unwrap();
+    let rej_p = rej_full.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(rej_t.props.align, None, "Reject All restores table align");
+    assert!(!rej_t.rows[0].props.cant_split, "Reject All restores row cant_split");
+    assert_eq!(rej_t.rows[0].cells[0].props.shading, None, "Reject All restores cell shading");
+    assert_eq!(rej_p.props.align, None, "Reject All restores paragraph align");
+    assert_eq!(rej_p.mark.italic, None, "Reject All restores mark italic");
+    assert_eq!(rej_p.props_of_char(0).bold, None, "Reject All restores plain run");
+
+    let mut acc_full = Session::new(cmp_full.doc.clone());
+    acc_full.run("review.acceptAll", &json!({})).unwrap();
+    let acc_t = acc_full.doc.body[0].as_table().unwrap();
+    let acc_p = acc_full.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(acc_t.props.align, Some(wordcraft_doc::props::Align::Center), "Accept All keeps table align");
+    assert!(acc_t.rows[0].props.cant_split, "Accept All keeps row cant_split");
+    assert_eq!(acc_t.rows[0].cells[0].props.shading, Some(shade), "Accept All keeps cell shading");
+    assert_eq!(acc_p.props.align, Some(wordcraft_doc::props::Align::Center), "Accept All keeps paragraph align");
+    assert_eq!(acc_p.mark.italic, Some(true), "Accept All keeps mark italic");
+    assert_eq!(acc_p.props_of_char(0).bold, Some(true), "Accept All keeps bold run");
+}
+
+#[test]
+fn compare_matched_nested_table_preserves_matching_base_format_revisions() {
+    let shade = wordcraft_doc::props::Rgb(0xDD, 0xEE, 0xFF);
+    let leaf_path = wordcraft_doc::Path(vec![0, 0, 0, 0, 0, 0, 0]);
+
+    let build_nested = |leaf_p: Paragraph, with_container_fmt: Option<u32>| {
+        let mut inner_cell = wordcraft_doc::table::Cell::empty();
+        inner_cell.props.shading = Some(shade);
+        if let Some(rev_id) = with_container_fmt {
+            inner_cell.props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev_id, wordcraft_doc::props::CellProps::default());
+        }
+        inner_cell.blocks = vec![para_block(leaf_p)];
+
+        let mut inner_tbl = wordcraft_doc::table::Table {
+            grid: vec![160.0],
+            rows: vec![wordcraft_doc::table::Row { cells: vec![inner_cell], ..Default::default() }],
+            ..Default::default()
+        };
+        inner_tbl.props.align = Some(wordcraft_doc::props::Align::Center);
+        if let Some(rev_id) = with_container_fmt {
+            inner_tbl.props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev_id, wordcraft_doc::props::TableProps::default());
+        }
+
+        let mut outer_cell = wordcraft_doc::table::Cell::empty();
+        outer_cell.blocks = vec![Arc::new(Block::Table(inner_tbl)), para_block(Paragraph::new())];
+        let mut outer_row = wordcraft_doc::table::Row { cells: vec![outer_cell], ..Default::default() };
+        outer_row.props.cant_split = true;
+        if let Some(rev_id) = with_container_fmt {
+            outer_row.props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev_id, wordcraft_doc::props::RowProps::default());
+        }
+        wordcraft_doc::table::Table { grid: vec![200.0], rows: vec![outer_row], ..Default::default() }
+    };
+
+    // 1. Two-level nested table self-compare with outer row, inner table, inner cell, and leaf
+    //    run Format records authored by "Prior".
+    let mut base = Document::new();
+    base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "Prior", "2026-10-10T08:00:00Z"));
+    let mut base_leaf = Paragraph::new();
+    base_leaf
+        .insert_text(
+            0,
+            "leaf",
+            &CharProps { bold: Some(true), fmt_change: wordcraft_doc::props::PropChange::boxed(0, CharProps::default()), ..Default::default() },
+        )
+        .unwrap();
+    base.body = vec![Arc::new(Block::Table(build_nested(base_leaf, Some(0)))), para_block(Paragraph::new())];
+
+    let base_path = save_temp_docx(&base, "nested-self-tbl");
+    let base_reopened = crate::io::open_path(&base_path).unwrap();
+    let rt_outer = base_reopened.body[0].as_table().unwrap();
+    let rt_inner = rt_outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    let want_outer_row_rev = rt_outer.rows[0].props.fmt_change.as_ref().expect("outer row trPrChange").rev;
+    let want_inner_tbl_rev = rt_inner.props.fmt_change.as_ref().expect("inner table tblPrChange").rev;
+    let want_inner_cell_rev = rt_inner.rows[0].cells[0].props.fmt_change.as_ref().expect("inner cell tcPrChange").rev;
+    let want_leaf_run_rev =
+        base_reopened.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).fmt_change.as_ref().expect("leaf run rPrChange").rev;
+
+    let mut cmp_self = Session::new(base_reopened.clone());
+    let res_self = cmp_self.run("review.compare", &json!({"path": base_path.to_string_lossy(), "author": "Compare Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&base_path);
+
+    assert_eq!(res_self["changes"], 0, "nested table self-compare must report 0 changes: {res_self}");
+    assert_all_revision_indices_valid(&cmp_self.doc);
+    let out_outer = cmp_self.doc.body[0].as_table().unwrap();
+    let out_inner = out_outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    let out_leaf = cmp_self.doc.para(StoryRef::Body, &leaf_path).expect("nested leaf at explicit path");
+    for (label, got_rev, want_rev) in [
+        ("outer row", out_outer.rows[0].props.fmt_change.as_ref().expect("outer row fmt_change").rev, want_outer_row_rev),
+        ("inner table", out_inner.props.fmt_change.as_ref().expect("inner table fmt_change").rev, want_inner_tbl_rev),
+        ("inner cell", out_inner.rows[0].cells[0].props.fmt_change.as_ref().expect("inner cell fmt_change").rev, want_inner_cell_rev),
+        ("leaf run", out_leaf.props_of_char(0).fmt_change.as_ref().expect("leaf run fmt_change").rev, want_leaf_run_rev),
+    ] {
+        assert_eq!(got_rev, want_rev, "{label}: destination index preserved");
+        assert_eq!(cmp_self.doc.revisions[got_rev as usize].author, "Prior", "{label}: author Prior");
+    }
+
+    let mut rej_self = Session::new(cmp_self.doc.clone());
+    rej_self.run("review.rejectAll", &json!({})).unwrap();
+    let rej_outer = rej_self.doc.body[0].as_table().unwrap();
+    let rej_inner = rej_outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    let rej_leaf = rej_self.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert!(!rej_outer.rows[0].props.cant_split, "Reject All restores outer row cant_split");
+    assert_eq!(rej_inner.props.align, None, "Reject All restores inner table align");
+    assert_eq!(rej_inner.rows[0].cells[0].props.shading, None, "Reject All restores inner cell shading");
+    assert_eq!(rej_leaf.props_of_char(0).bold, None, "Reject All restores nested leaf to plain");
+
+    let mut acc_self = Session::new(cmp_self.doc.clone());
+    acc_self.run("review.acceptAll", &json!({})).unwrap();
+    let acc_outer = acc_self.doc.body[0].as_table().unwrap();
+    let acc_inner = acc_outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    let acc_leaf = acc_self.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert!(acc_outer.rows[0].props.cant_split, "Accept All keeps outer row cant_split");
+    assert_eq!(acc_inner.props.align, Some(wordcraft_doc::props::Align::Center), "Accept All keeps inner table align");
+    assert_eq!(acc_inner.rows[0].cells[0].props.shading, Some(shade), "Accept All keeps inner cell shading");
+    assert_eq!(acc_leaf.props_of_char(0).bold, Some(true), "Accept All keeps nested leaf bold");
+
+    // 2. Base has "Prior" Format record (old=plain) while revised has foreign Format record
+    //    (old=italic) + adjacent deletion on identical visible bold "leaf": destination "Prior"
+    //    record wins and foreign old=italic is discarded.
+    let mut rev_foreign = Document::new();
+    let rev_leaf = para_with_foreign_del_ins_and_fmt(&mut rev_foreign, "discard", "leaf", CharProps { italic: Some(true), ..Default::default() });
+    let foreign_fmt_id = (rev_foreign.revisions.len() - 1) as u32;
+    rev_foreign.body = vec![Arc::new(Block::Table(build_nested(rev_leaf, Some(foreign_fmt_id)))), para_block(Paragraph::new())];
+
+    let (cmp_foreign, res_foreign) = compare_docs(&base_reopened, &rev_foreign, "nested-base-vs-foreign");
+    assert_eq!(res_foreign["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_foreign.doc);
+    let kept_leaf = cmp_foreign.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    let kept_ch = kept_leaf.props_of_char(0).fmt_change.as_ref().expect("base Prior fmt_change preserved over foreign");
+    assert_eq!(kept_ch.rev, want_leaf_run_rev);
+    assert_eq!(cmp_foreign.doc.revisions[kept_ch.rev as usize].author, "Prior");
+    assert_eq!(kept_ch.old.italic, None, "foreign old=italic must not leak");
+
+    let mut rej_foreign = Session::new(cmp_foreign.doc.clone());
+    rej_foreign.run("review.rejectAll", &json!({})).unwrap();
+    let rej_f_leaf = rej_foreign.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(rej_f_leaf.props_of_char(0).bold, None);
+    assert_eq!(rej_f_leaf.props_of_char(0).italic, None, "Reject All restores base plain, not foreign italic");
+
+    // 3. Visible formatting differs (revised leaf is italic instead of bold): base's stale
+    //    fmt_change is NOT copied onto mismatched visible properties.
+    let mut rev_changed = Document::new();
+    let italic_leaf = Paragraph::with_text("leaf", CharProps { italic: Some(true), ..Default::default() });
+    rev_changed.body = vec![Arc::new(Block::Table(build_nested(italic_leaf, None))), para_block(Paragraph::new())];
+
+    let (cmp_changed, res_changed) = compare_docs(&base_reopened, &rev_changed, "nested-visible-mismatch");
+    assert_eq!(res_changed["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_changed.doc);
+    let mismatched_leaf = cmp_changed.doc.para(StoryRef::Body, &leaf_path).unwrap();
+    assert_eq!(mismatched_leaf.props_of_char(0).italic, Some(true));
+    assert!(mismatched_leaf.props_of_char(0).fmt_change.is_none(), "stale base fmt_change must not attach to changed visible formatting");
+    let mut rej_changed = Session::new(cmp_changed.doc.clone());
+    rej_changed.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej_changed.doc.para(StoryRef::Body, &leaf_path).unwrap().props_of_char(0).italic, Some(true));
+}
