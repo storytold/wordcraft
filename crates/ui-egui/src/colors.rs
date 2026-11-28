@@ -241,14 +241,55 @@ pub fn apply(app: &mut WordApp, target: &Target, hex: &str) {
     }
 }
 
-/// The colour a target has now (the dialog's Current swatch).
+/// The colour every item has, `None` for no items, no colour, or items that differ.
+fn agree(mut colors: impl Iterator<Item = Option<Rgb>>) -> Option<Rgb> {
+    let first = colors.next()??;
+    colors.all(|c| c == Some(first)).then_some(first)
+}
+
+/// The colour a target has now (the dialog's Current swatch); `None` when it has none, is Automatic,
+/// differs across the selection, or cannot be read (a picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
+    use wordcraft_doc::InlineObject;
     let Target::Run { cmd, .. } = target else { return None };
+    let s = &app.session;
+    let shapes = |o: &InlineObject| matches!(o, InlineObject::Shape { .. }) || o.is_canvas();
+    let objects = || wordcraft_engine::cmd::objects::target_objects(s, shapes).into_iter().map(|(_, o)| o);
     match cmd.as_str() {
-        "format.color" => {
-            let st = wordcraft_engine::cmd::format::state(&app.session);
-            st.get("color").and_then(Value::as_str).and_then(parse)
+        "format.color" | "format.underlineColor" => {
+            let st = wordcraft_engine::cmd::format::state(s);
+            let key = if cmd == "format.color" { "color" } else { "underlineColor" };
+            st.get(key).and_then(Value::as_str).and_then(parse)
         }
+        "para.shading" => agree(
+            wordcraft_engine::cmd::selected_paths(s)
+                .iter()
+                .map(|path| s.doc.para(s.sel.focus.story, path).and_then(|p| s.doc.styles.resolve_para(&p.props).shading)),
+        ),
+        "table.shading" => {
+            let (tp, _, _) = s.sel.focus.path.cell()?;
+            let table = s.doc.table(s.sel.focus.story, &tp)?;
+            agree(wordcraft_engine::cmd::table::selected_cells(s).into_iter().map(|(r, c)| table.rows.get(r)?.cells.get(c)?.props.shading))
+        }
+        "design.pageColor" => s.doc.settings.page_color,
+        "shape.fill" => agree(objects().map(|o| {
+            let fill = match &o {
+                InlineObject::Shape { fill, .. } => fill.as_ref(),
+                o => o.canvas_style().and_then(|c| c.fill.as_ref()),
+            };
+            match fill {
+                Some(wordcraft_doc::fill::Fill::Solid { color, .. }) => Some(*color),
+                _ => None,
+            }
+        })),
+        "shape.outline" => agree(objects().map(|o| match &o {
+            InlineObject::Shape { stroke, .. } => *stroke,
+            o => o.canvas_style().and_then(|c| c.stroke),
+        })),
+        "shape.effects" => agree(objects().map(|o| match &o {
+            InlineObject::Shape { effects, .. } => effects.glow.as_ref().map(|g| g.color),
+            _ => None,
+        })),
         _ => None,
     }
 }
@@ -529,14 +570,15 @@ pub fn highlight_split(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>) 
 // More Colors…
 
 /// The Colors dialog: Standard honeycomb and greys, Custom compact picker. `current` is the colour
-/// the target has now; `key` comes back in the result.
+/// the target has now, `None` when it has none: Current then shows no colour (as in v0.19.1) and
+/// Restore does nothing, while New starts on black. `key` comes back in the result.
 pub fn more_colors(current: Option<Rgb>, key: String, tab: ColorPickerTab) -> ColorPickerDialog {
     let (cells, greys) = standard_cells();
-    ColorPickerDialog::new(key, tl!("Colors").to_string(), current.map_or(Srgba::rgb(0.0, 0.0, 0.0), srgba))
+    let dialog = ColorPickerDialog::new(key, tl!("Colors").to_string(), current.map_or(Srgba::rgb(0.0, 0.0, 0.0), srgba))
         .layout(ColorPickerDialogLayout::Tabbed)
         .standard(cells, greys)
-        .compare(current.is_some())
-        .tab(tab)
+        .tab(tab);
+    if current.is_some() { dialog } else { dialog.no_current() }
 }
 
 /// Opens the Colors dialog for `target`, remembering where its answer goes.
@@ -765,5 +807,33 @@ mod tests {
         assert_eq!(app.canvas.last_font_color, "7A3EC8");
         assert_eq!(app.ui.recent_colors.first().map(String::as_str), Some("7A3EC8"));
         assert!(app.more_colors.is_empty(), "no entry outlives its dialog");
+    }
+
+    /// The Current swatch reads what the selection has, and says "no colour" where there is none or it
+    /// differs (#7984).
+    #[test]
+    fn current_reads_the_selection_and_is_none_when_unset_or_mixed() {
+        let c = |hex: u8| Rgb(hex, hex, hex);
+        assert_eq!(agree([Some(c(1)), Some(c(1))].into_iter()), Some(c(1)), "all alike");
+        assert_eq!(agree([Some(c(1)), Some(c(2))].into_iter()), None, "mixed");
+        assert_eq!(agree([Some(c(1)), None].into_iter()), None, "one has none");
+        assert_eq!(agree(std::iter::empty()), None, "nothing selected");
+
+        // Set on the caret's paragraph directly: the commands lay the page out, which costs ~0.7 s.
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let shading = Target::cmd("para.shading");
+        assert_eq!(current_of(&mut app, &shading), None, "no shading yet");
+        assert_eq!(current_of(&mut app, &Target::cmd("table.shading")), None, "no table, no colour");
+        assert_eq!(current_of(&mut app, &Target::cmd("shape.fill")), None, "no shape selected");
+        let at = app.session.sel.focus.clone();
+        app.session.doc.para_mut(at.story, &at.path).unwrap().props.shading = Some(c(0xAA));
+        assert_eq!(current_of(&mut app, &shading), Some(c(0xAA)), "a collapsed caret reads its paragraph");
+    }
+
+    /// A target with no colour opens with no Current colour, not black (#7984).
+    #[test]
+    fn no_current_colour_is_not_black() {
+        assert!(more_colors(None, "k".into(), ColorPickerTab::Standard).has_no_current());
+        assert!(!more_colors(Some(Rgb(0, 0, 0)), "k".into(), ColorPickerTab::Standard).has_no_current(), "a real black stays a current colour");
     }
 }
