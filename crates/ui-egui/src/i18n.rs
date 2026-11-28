@@ -281,15 +281,16 @@ pub fn normalize_pref(pref: &str) -> Option<&'static str> {
 /// matcher can pick the European catalog; `pt-BR` is left to the matcher too.
 fn non_brazilian_portuguese(tag: &str) -> bool {
     let tag = tag.trim().to_ascii_lowercase();
-    let mut parts = tag.split(['.', '@']).next().unwrap_or("").split(['-', '_']);
+    // A singleton starts an extension or private-use section: in `pt-AO-t-pt` the region is Angola,
+    // not Portugal (`t-pt` names the transformation's source language).
+    let mut parts = tag.split(['.', '@']).next().unwrap_or("").split(['-', '_']).take_while(|p| p.len() > 1);
     if parts.next() != Some("pt") {
         return false;
     }
     let rest: Vec<&str> = parts.collect();
-    // A private-use region (`pt-x-PT`) names no region the matcher can use; a plain `pt` and the
-    // other regions (`pt-AO`, `pt-MZ`) have no catalog and would fall to Brazil's. Only `pt-BR`
-    // and an explicit `pt` region get through.
-    rest.contains(&"x") || (!rest.contains(&"br") && rest.last() != Some(&"pt"))
+    // A plain `pt` and the regions without a catalog (`pt-AO`, `pt-MZ`) keep the English interface
+    // rather than falling to Brazil's. Only `pt-BR` and an explicit `pt` region get through.
+    !rest.contains(&"br") && rest.last() != Some(&"pt")
 }
 
 /// The registered language for a locale tag such as `ja_JP.UTF-8` or `zh-Hant-TW`; `None` when
@@ -309,12 +310,13 @@ pub fn lang_from_tag(tag: &str) -> Option<Lang> {
 /// [`lang_from_tag`] names the catalog itself for these.
 fn european_portuguese(tag: &str) -> bool {
     let tag = tag.trim().to_ascii_lowercase();
-    let mut parts = tag.split(['.', '@']).next().unwrap_or("").split(['-', '_']);
+    // Stop at an extension or private-use singleton: `pt-AO-t-pt` is Angola, not Portugal.
+    let mut parts = tag.split(['.', '@']).next().unwrap_or("").split(['-', '_']).take_while(|p| p.len() > 1);
     if parts.next() != Some("pt") {
         return false;
     }
     let rest: Vec<&str> = parts.collect();
-    rest.last() == Some(&"pt") && !rest.contains(&"x")
+    rest.last() == Some(&"pt")
 }
 
 /// The first of the system's preferred languages WordCraft has, in the user's order: someone

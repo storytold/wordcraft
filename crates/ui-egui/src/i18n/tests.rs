@@ -54,7 +54,7 @@ fn system_locales_map_to_languages() {
     for (tag, expected) in cases {
         assert_eq!(lang_from_tag(tag), expected, "locale {tag}");
     }
-    assert_eq!(first_supported(["pt-PT", "fr-FR"]), Some(lang("fr")), "European Portuguese is skipped, not matched to Brazil's");
+    assert_eq!(first_supported(["pt-PT", "fr-FR"]), Some(lang("pt-pt")), "European Portuguese is the first supported tag");
     assert_eq!(first_supported([UNSUPPORTED, "de-DE"]), Some(lang("de")));
     assert_eq!(first_supported([]), None);
     // `auto` follows the system, which is English under test.
@@ -196,7 +196,7 @@ fn a_system_locale_and_a_saved_preference_pick_the_language_and_leave_the_docume
     assert_eq!(lang_from_tag("sr-Latn-RS"), Some(lang("sr-latn")));
     // A bare `pt`, the other regions and a private-use tag have no catalog: they stay in English
     // rather than falling through to Brazil's.
-    for tag in ["pt", "pt-AO", "pt_AO.UTF-8", "pt-MZ", "pt-x-PT"] {
+    for tag in ["pt", "pt-AO", "pt_AO.UTF-8", "pt-MZ", "pt-x-PT", "pt-AO-t-pt"] {
         assert_eq!(lang_from_tag(tag), None, "{tag}");
     }
     assert_eq!(first_supported(["pt-AO", "pt-AO.UTF-8", "fr-FR"]), Some(lang("fr")));
