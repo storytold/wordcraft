@@ -17824,3 +17824,36 @@ fn header_text_covers_the_whole_band_of_centred_and_right_lines() {
         assert!(hit(x + left - 60.0), "{align:?}: beyond 40pt left of the band the picture is hit");
     }
 }
+
+#[test]
+fn reading_layout_keeps_a_negatively_indented_table_in_the_column() {
+    crate::test_fonts();
+    // #8020: a table indented left of the margin ran out of the column's start edge (right edge when mirrored).
+    for (rtl, width, indent, align) in [
+        (false, 300.0, -36.0, None),
+        (true, 300.0, -36.0, None),
+        (true, 400.0, -36.0, None),
+        (false, 400.0, -36.0, None),
+        (false, 300.0, -36.0, Some(Align::Center)),
+    ] {
+        let mut d = Document::from_text("Before.");
+        let mut t = Table::new(2, 4, width);
+        t.props.indent = Some(indent);
+        t.props.bidi_visual = rtl;
+        t.props.align = align;
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let opts = LayoutOptions { view: ViewMode::Read, web_width: 360.0, read_height: 600.0, ..Default::default() };
+        let l = layout(&d, &mut LayoutCache::new(), &opts);
+        let p = &l.pages[0];
+        let cells: Vec<_> = p.items.iter().filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(*rect) } else { None }).collect();
+        let (left, right) = cells.iter().fold((f32::MAX, 0.0f32), |(l, r), c| (l.min(c.x), r.max(c.x + c.w)));
+        assert!(right > left, "cells placed");
+        // A table wider than the column keeps its start edge there; one that fits is inside at both edges.
+        if !rtl || width <= 300.0 {
+            assert!(left >= p.body.x - 0.5, "rtl {rtl} width {width}: left {left} vs column {}", p.body.x);
+        }
+        if rtl || width <= 300.0 {
+            assert!(right <= p.body.x + p.body.w + 0.5, "rtl {rtl} width {width}: right {right} vs column {}", p.body.x + p.body.w);
+        }
+    }
+}
