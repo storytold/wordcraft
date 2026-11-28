@@ -32,13 +32,11 @@ mod coreprops_timestamp;
 #[cfg(test)]
 mod evidence_audit_tests;
 
-// Step 0 of the grammar work: the tables land before any check reads them. This allow is
-// removed when the first grammar rule uses the module.
 #[cfg(test)]
 mod glossary_descendant_tests;
 #[cfg(test)]
 mod glossary_tests;
-#[allow(dead_code)]
+mod grammar;
 mod model;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -93,6 +91,14 @@ pub(crate) const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/w
 pub(crate) const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
 /// The OPC custom-XML datastore namespace (`ds:schemaRef`).
 pub(crate) const NS_DS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+/// The DrawingML main namespace (`a:theme`, `a:latin`, ...).
+pub(crate) const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+/// The DrawingML chart namespace (`c:chartSpace`, `c:plotArea`, ...).
+pub(crate) const NS_C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+/// The DrawingML picture namespace (`pic:pic`, `pic:spPr`, ...).
+pub(crate) const NS_PIC: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
+/// The bibliography namespace (`b:Sources`).
+pub(crate) const NS_B: &str = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography";
 
 /// Resource budgets shared by every check. Exhausting a budget stops the affected check, records a
 /// coverage note and makes the verdict [`Verdict::Incomplete`] rather than letting the run grow
@@ -1216,7 +1222,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
-        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
+        rules: "DML-COORDINATE,GRAMMAR-CHILD-NOT-ALLOWED,GRAMMAR-CHILD-TOO-MANY,GRAMMAR-NUMFMT-VALUE,GRAMMAR-ORDER,GRAMMAR-REQUIRED-CHILD,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
         collections: "access.prefix*1,access.retain_budget*1,field.bytes*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -1227,11 +1233,17 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("XML-MALFORMED");
     acc.ran("XML-UNDECLARED-PREFIX");
     acc.ran("XML-INVALID-CHAR");
+    acc.ran("GRAMMAR-REQUIRED-CHILD");
+    acc.ran("GRAMMAR-CHILD-NOT-ALLOWED");
+    acc.ran("GRAMMAR-CHILD-TOO-MANY");
+    acc.ran("GRAMMAR-ORDER");
+    acc.ran("GRAMMAR-NUMFMT-VALUE");
     acc.ran("STRUCT-END-P");
     acc.ran("MATH-PLACEMENT");
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    let scopes = grammar_scopes(pkg);
     report_unknown_story_reachability(pkg, acc);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
@@ -1296,7 +1308,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             acc.note(format!("{} declares UTF-16 but its bytes were decoded as UTF-8; the encoding disagreement could not be graded", e.name));
             acc.set_incomplete();
         }
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let scope = scopes.get(&l).copied().unwrap_or_default();
+        let mut scanned = scan::scan_part(&e.name, text, role, scope, acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -2151,6 +2164,79 @@ fn relationship_role(kind: Option<&str>) -> Option<scan::PartRole> {
         "footnotes" => scan::PartRole::Footnotes,
         "endnotes" => scan::PartRole::Endnotes,
         "header" | "footer" => scan::PartRole::Story,
+        _ => return None,
+    })
+}
+
+/// Classify each XML part's grammar vocabulary scope from main-part resolution,
+/// effective content types, and official relationships. Conflicting declarations
+/// merge to [`grammar::GrammarScope::Conflicting`] so traversal order never
+/// chooses a scope.
+fn grammar_scopes(pkg: &Package) -> HashMap<String, grammar::GrammarScope> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.entries*1,field.rels*2,lookup.canonical_entry*1,type.HashMap*3";
+        scope: "source-local grammar vocabulary classification across package declarations";
+        loss: "source unavailable or malformed; conflicting content-type and relationship declarations";
+        fallback: "merge conflicts to Conflicting (grammar skipped) without changing verdict";
+        package_loss: "independent";
+    }
+
+    let mut scopes: HashMap<String, grammar::GrammarScope> = HashMap::new();
+    if let Resolution::One(main) = &pkg.main {
+        scopes.insert(main.to_ascii_lowercase(), grammar::GrammarScope::Wml);
+    }
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        if let Some(scope) = content_type_grammar_scope(pkg.content_types.of(&e.name)) {
+            scopes.entry(e.name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(scope)).or_insert(scope);
+        }
+    }
+    for rp in &pkg.rels {
+        for r in &rp.rels {
+            let Some(scope) = relationship_grammar_scope(r.role.kind()) else { continue };
+            let Some(target) = &r.target_abs else { continue };
+            if let Resolution::One(name) = package::canonical_entry(pkg, target) {
+                scopes.entry(name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(scope)).or_insert(scope);
+            }
+        }
+    }
+    scopes
+}
+
+/// Classify a part's grammar vocabulary scope from its effective content type.
+fn content_type_grammar_scope(ct: Option<&str>) -> Option<grammar::GrammarScope> {
+    use grammar::GrammarScope::{Chart, Theme, Wml};
+    let ct = ct?;
+    if package::is_main_content_type(ct) {
+        return Some(Wml);
+    }
+    Some(match ct {
+        package::COMMENTS_CONTENT_TYPE
+        | package::FOOTNOTES_CONTENT_TYPE
+        | package::ENDNOTES_CONTENT_TYPE
+        | package::HEADER_CONTENT_TYPE
+        | package::FOOTER_CONTENT_TYPE
+        | package::GLOSSARY_CONTENT_TYPE
+        | package::SETTINGS_CONTENT_TYPE
+        | package::STYLES_CONTENT_TYPE
+        | package::NUMBERING_CONTENT_TYPE
+        | package::FONT_TABLE_CONTENT_TYPE
+        | package::WEB_SETTINGS_CONTENT_TYPE
+        | package::BIBLIOGRAPHY_CONTENT_TYPE => Wml,
+        package::CHART_CONTENT_TYPE => Chart,
+        package::THEME_CONTENT_TYPE => Theme,
+        _ => return None,
+    })
+}
+
+/// Classify a part's grammar vocabulary scope from an official relationship kind.
+fn relationship_grammar_scope(kind: Option<&str>) -> Option<grammar::GrammarScope> {
+    use grammar::GrammarScope::{Chart, Theme, Wml};
+    Some(match kind? {
+        "settings" | "glossaryDocument" | "comments" | "footnotes" | "endnotes" | "header" | "footer" | "styles" | "numbering" | "fontTable"
+        | "webSettings" | "bibliography" => Wml,
+        "chart" => Chart,
+        "theme" => Theme,
         _ => return None,
     })
 }
@@ -5585,7 +5671,7 @@ mod budget_tests {
         tiny_zip(&entries)
     }
 
-    const DRAWN: &str = r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="4000" cy="4000"/><wp:docPr id="1" name="Drawing"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+    const DRAWN: &str = r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="4000" cy="4000"/><wp:docPr id="1" name="Drawing"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="1" name="drawn.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rImg"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
 
     #[test]
     fn media_magic_grades_drawn_and_unused_bytes_separately() {
@@ -8707,17 +8793,17 @@ mod budget_tests {
         // An `AlternateContent` of unresolved namespace is the literal one: its cell has block content, and nothing
         // in its Fallback is established (no missing relationship).
         for attr in ["", r#"xmlns:mc="&mcns;""#] {
-            let cell = story(&format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", alt(attr, "<w:p/>")));
+            let cell = story(&format!("<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", alt(attr, "<w:p/>")));
             assert_eq!((rules(&cell), cell.verdict), (vec![], Verdict::Pass), "{attr}: {cell:?}");
             let reference = story(&alt(attr, r#"<w:p><w:hyperlink r:id="rAbsent"/></w:p>"#));
             assert_eq!((rules(&reference), reference.verdict), (vec![], Verdict::Pass), "{attr}: {reference:?}");
         }
         // A check whose answer an unresolved element decides is undecided (Incomplete), never silently passed; the same
         // check against a literal foreign spelling is made. An unrelated unresolved wrapper still decides nothing.
-        let cell = |tag: &str| story(&format!("<w:tbl><w:tr><w:tc><{tag}/></w:tc></w:tr></w:tbl>"));
+        let cell = |tag: &str| story(&format!("<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc><{tag}/></w:tc></w:tr></w:tbl>"));
         assert_eq!(rules(&cell(r#"q:p xmlns:q="urn:2006""#)), ["STRUCT-TC-NO-P"]);
         assert_eq!(cell(&format!("q:p {q}")).verdict, Verdict::Incomplete);
-        let math = |wrapper: &str| story(&format!(r#"<w:p><{wrapper} xmlns:q="urn:&year;"><m:f/></{wrapper}></w:p>"#));
+        let math = |wrapper: &str| story(&format!(r#"<w:p><{wrapper} xmlns:q="urn:&year;"><m:f><m:num/><m:den/></m:f></{wrapper}></w:p>"#));
         assert_eq!(rules(&math("q:vendor")), ["MATH-PLACEMENT"]);
         assert_eq!(rules(&math("q:gc")), ["MATH-PLACEMENT"]);
         assert_eq!(rules(&math("q:wrap")), ["MATH-PLACEMENT"]);
@@ -8736,7 +8822,9 @@ mod budget_tests {
         };
         assert_eq!(rules(&sdt("q:tbl xmlns:q=\"urn:2006\"")), Vec::<&str>::new());
         assert_eq!(sdt(&format!("q:tbl {q}")).verdict, Verdict::Incomplete);
-        let merge = |open: &str, close: &str| settings(&format!("<{open}><w:headerSource/></{close}>"));
+        let merge = |open: &str, close: &str| {
+            settings(&format!(r#"<{open}><w:mainDocumentType w:val="formLetters"/><w:dataType w:val="native"/><w:headerSource/></{close}>"#))
+        };
         assert_eq!(rules(&merge("w:mailMerge", "w:mailMerge")), ["HEADERSOURCE-PRESENT"]);
         assert_eq!(merge(&format!("q:mailMerge {q}"), "q:mailMerge").verdict, Verdict::Incomplete);
         let range = |open: &str, close: &str| {
@@ -9170,7 +9258,7 @@ mod budget_tests {
         xml.push_str("</w:document>");
         let mut acc = Acc::with_limits(Limits { depth: 512, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, grammar::GrammarScope::Wml, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", report.findings);
@@ -9182,9 +9270,28 @@ mod budget_tests {
         let xml = format!(r#"<w:document xmlns:w="{}">{}</w:document>"#, NS_W, "<w:p/>".repeat(10_000));
         let mut acc = Acc::with_limits(Limits { events: 1000, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, grammar::GrammarScope::Wml, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
+    }
+
+    /// Grammar findings exceeding `findings_per_rule` and grammar notes under a tight note budget
+    /// must stay bounded without ever flipping a `Pass` document to `Incomplete`.
+    #[test]
+    fn grammar_finding_and_note_caps_never_mark_incomplete() {
+        let body = format!("{}{}", "<w:p><w:pPr><w:r/></w:pPr></w:p>".repeat(5), "<w:sdtContent><w:p/></w:sdtContent>");
+        let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#).into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let report = validate_bytes_limited(&zip, Limits { findings_per_rule: 2, notes: 1, ..Limits::default() });
+        assert_eq!(report.verdict, Verdict::Pass, "grammar budgets must never flip verdict: {report:?}");
+        let hits: Vec<_> = report.findings.iter().filter(|f| f.rule == "GRAMMAR-CHILD-NOT-ALLOWED").collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|f| f.severity == Severity::Warning));
     }
 
     /// Finding 2 canary: the pairing reports must not run on a partial scan. A field left open when
@@ -13987,7 +14094,7 @@ mod round8_fallback_contributor_tests {
             assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
             assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
         }
-        assert_eq!(rule_ids.len(), 60);
+        assert_eq!(rule_ids.len(), 65);
         assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
         let mut site_keys = HashSet::new();
         for &(variant, grade) in grades::SITE_GRADES {

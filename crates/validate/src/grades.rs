@@ -330,6 +330,34 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// `STRUCT-END-P`: a nonempty main-part cell whose last block is a nested table rather than a
 /// paragraph (ECMA-376 Part 1 §17.4.65).
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `GRAMMAR-REQUIRED-CHILD`: an element closed without a child its ECMA-376
+/// content model requires (minOccurs >= 1, choice groups by member sum).
+/// Evaluation is Strict-first with the Transitional model as a veto. Ships at
+/// Warning severity so grammar findings never move a document's verdict.
+pub(crate) const GRAMMAR_REQUIRED_CHILD: RuleSpec =
+    RuleSpec { id: "GRAMMAR-REQUIRED-CHILD", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-CHILD-NOT-ALLOWED`: a modelled child element that appears in no
+/// child slot of its parent's ECMA-376 content model, evaluated Strict-first
+/// with the Transitional model as a veto. Fallback parents judge against the
+/// union of candidate variants; `<any>` permits any child; unmodelled elements
+/// are skipped. Ships at Warning severity.
+pub(crate) const GRAMMAR_CHILD_NOT_ALLOWED: RuleSpec =
+    RuleSpec { id: "GRAMMAR-CHILD-NOT-ALLOWED", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-CHILD-TOO-MANY`: a child occurring more times than its slot's
+/// `maxOccurs` in the parent's ECMA-376 content model, under Strict-first
+/// evaluation with Transitional veto; fires once at the crossing occurrence.
+/// Ships at Warning severity.
+pub(crate) const GRAMMAR_CHILD_TOO_MANY: RuleSpec =
+    RuleSpec { id: "GRAMMAR-CHILD-TOO-MANY", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-ORDER`: a `w:rPr` child appearing after a sibling that follows it
+/// in `EG_RPrBase` schema declaration order. Fires at most once per `w:rPr`
+/// element. Ships at Warning severity.
+pub(crate) const GRAMMAR_ORDER: RuleSpec = RuleSpec { id: "GRAMMAR-ORDER", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `GRAMMAR-NUMFMT-VALUE`: a `w:numFmt/@w:val` outside the 63-value
+/// `ST_NumberFormat` enumeration (exact, case-sensitive). Checked in Wml-scope
+/// parts whenever `w:val` is present. Ships at Warning severity.
+pub(crate) const GRAMMAR_NUMFMT_VALUE: RuleSpec =
+    RuleSpec { id: "GRAMMAR-NUMFMT-VALUE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 /// `MATH-PLACEMENT`: math elements where Word refuses them (MS-OI29500 Part 1 §22.1.2.77/78).
 pub(crate) const MATH_PLACEMENT: RuleSpec = RuleSpec { id: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `COMMENT-RANGE-COUNT`: more than 32,767 comment ranges in the document (MS-OI29500 Part 1
@@ -411,7 +439,7 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 60 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 65 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
@@ -427,6 +455,11 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &XML_MALFORMED,
     &XML_UNDECLARED_PREFIX,
     &XML_INVALID_CHAR,
+    &GRAMMAR_REQUIRED_CHILD,
+    &GRAMMAR_CHILD_NOT_ALLOWED,
+    &GRAMMAR_CHILD_TOO_MANY,
+    &GRAMMAR_ORDER,
+    &GRAMMAR_NUMFMT_VALUE,
     &STRUCT_END_P,
     &MATH_PLACEMENT,
     &COMMENT_RANGE_COUNT,
@@ -1059,6 +1092,57 @@ impl Acc {
         self.findings.push(Finding { rule: XML_DOCTYPE_ID, severity: cell.severity(), evidence: cell.evidence(), part, message });
         #[cfg(test)]
         crate::evidence_audit_tests::record_doctype_shape(cell);
+    }
+
+    /// Record a grammar finding without ever altering the document's verdict:
+    /// severity is always [`Severity::Warning`], and reaching the per-rule
+    /// finding cap stops recording further findings with an informational note
+    /// instead of setting `Incomplete`.
+    pub(crate) fn add_grammar(&mut self, rule: &'static str, part: Option<String>, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.findings*1,field.rule_counts*1";
+            scope: "report accumulator for verdict-invariant grammar warnings; no input definition collection";
+            loss: "per-rule findings budget stops recording further grammar warnings";
+            fallback: "always Warning severity; never calls set_incomplete() and never alters verdict";
+            package_loss: "independent";
+        }
+
+        let spec = RULES.iter().copied().find(|spec| spec.id() == rule);
+        let evidence = spec.map_or(Evidence::Inferred, |spec| spec.evidence());
+        let cap = self.limits.findings_per_rule;
+        let count = self.rule_counts.entry(rule).or_insert(0);
+        if *count >= cap {
+            if *count == cap {
+                *count = count.saturating_add(1);
+                self.note_grammar(format!("more than {cap} {rule} findings were found; further ones were not recorded"));
+            }
+            return;
+        }
+        *count += 1;
+        self.findings.push(Finding { rule, severity: Severity::Warning, evidence, part, message });
+        if let Some(spec) = spec {
+            let _ = spec;
+            #[cfg(test)]
+            crate::evidence_audit_tests::record_default_shape(spec);
+        }
+    }
+
+    /// Record an informational grammar coverage note without ever exhausting
+    /// the note budget or setting `Incomplete`.
+    pub(crate) fn note_grammar(&mut self, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*2";
+            scope: "report accumulator for verdict-invariant grammar notes; no input definition collection";
+            loss: "informational note dropped when fewer than two coverage-note slots remain";
+            fallback: "never exhausts coverage-note budget, never sets Incomplete, never alters verdict";
+            package_loss: "independent";
+        }
+
+        if self.coverage.len().saturating_add(1) < self.limits.notes {
+            self.coverage.push(message);
+        }
     }
 
     /// Compact multi-slot `COREPROP-TIMESTAMP` abstention bucket notes in place into a single
