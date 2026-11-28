@@ -661,6 +661,31 @@ fn reading_layout_reflows_into_viewport_height_pages_without_changing_print_layo
 }
 
 #[test]
+fn reading_layout_fits_a_wide_table_to_the_column() {
+    crate::test_fonts();
+    // #7988: a 468 pt table is wider than a reading column but must not run past its edge, however it is indented or mirrored.
+    let cases = [(0.0, false, None), (36.0, false, None), (36.0, true, None)];
+    let aligned = [None, Some(Align::Left), Some(Align::Center), Some(Align::Right)].map(|a| (36.0, false, a));
+    let aligned_rtl = [Some(Align::Left), Some(Align::Right)].map(|a| (36.0, true, a));
+    for (indent, rtl, align) in cases.into_iter().chain(aligned).chain(aligned_rtl) {
+        let mut d = Document::from_text("Before.");
+        let mut t = Table::new(2, 4, 468.0);
+        t.props.indent = Some(indent);
+        t.props.bidi_visual = rtl;
+        t.props.align = align;
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let opts = LayoutOptions { view: ViewMode::Read, web_width: 360.0, read_height: 600.0, ..Default::default() };
+        let l = layout(&d, &mut LayoutCache::new(), &opts);
+        let p = &l.pages[0];
+        let cells: Vec<_> = p.items.iter().filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(*rect) } else { None }).collect();
+        let (left, right) = cells.iter().fold((f32::MAX, 0.0f32), |(l, r), c| (l.min(c.x), r.max(c.x + c.w)));
+        assert!(right > left, "cells placed");
+        assert!(right <= p.body.x + p.body.w + 0.5, "indent {indent} rtl {rtl} {align:?}: right {right} vs column {}", p.body.x + p.body.w);
+        assert!(left >= p.body.x - 0.5, "indent {indent} rtl {rtl} {align:?}: left {left} vs column {}", p.body.x);
+    }
+}
+
+#[test]
 fn hit_and_caret_agree() {
     crate::test_fonts();
     let d = Document::from_text("Hello world, this is WordCraft.\nSecond paragraph here.");
@@ -17798,4 +17823,67 @@ fn header_text_covers_the_whole_band_of_centred_and_right_lines() {
         assert!(!hit(x + left - 30.0), "{align:?}: within 40pt left of the band is text");
         assert!(hit(x + left - 60.0), "{align:?}: beyond 40pt left of the band the picture is hit");
     }
+}
+
+#[test]
+fn reading_layout_keeps_a_negatively_indented_table_in_the_column() {
+    crate::test_fonts();
+    // #8020: a table indented left of the margin ran out of the column's start edge (right edge when mirrored).
+    for (rtl, width, indent, align) in [
+        (false, 300.0, -36.0, None),
+        (true, 300.0, -36.0, None),
+        (true, 400.0, -36.0, None),
+        (false, 400.0, -36.0, None),
+        (false, 300.0, -36.0, Some(Align::Center)),
+    ] {
+        let mut d = Document::from_text("Before.");
+        let mut t = Table::new(2, 4, width);
+        t.props.indent = Some(indent);
+        t.props.bidi_visual = rtl;
+        t.props.align = align;
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let opts = LayoutOptions { view: ViewMode::Read, web_width: 360.0, read_height: 600.0, ..Default::default() };
+        let l = layout(&d, &mut LayoutCache::new(), &opts);
+        let p = &l.pages[0];
+        let cells: Vec<_> = p.items.iter().filter_map(|i| if let Placed::Cell { rect, .. } = i { Some(*rect) } else { None }).collect();
+        let (left, right) = cells.iter().fold((f32::MAX, 0.0f32), |(l, r), c| (l.min(c.x), r.max(c.x + c.w)));
+        assert!(right > left, "cells placed");
+        // A table wider than the column keeps its start edge there; one that fits is inside at both edges.
+        if !rtl || width <= 300.0 {
+            assert!(left >= p.body.x - 0.5, "rtl {rtl} width {width}: left {left} vs column {}", p.body.x);
+        }
+        if rtl || width <= 300.0 {
+            assert!(right <= p.body.x + p.body.w + 0.5, "rtl {rtl} width {width}: right {right} vs column {}", p.body.x + p.body.w);
+        }
+    }
+}
+
+#[test]
+fn many_list_definitions_keep_the_list_numbering_in_order() {
+    use wordcraft_doc::numbering::{AbstractNum, Level, Num};
+    use wordcraft_doc::props::NumRef;
+
+    let mut doc = Document::from_text(&(0..512).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n"));
+    let numbering = Arc::make_mut(&mut doc.numbering);
+    numbering.abstracts = (0..12_000).map(|id| AbstractNum { id, levels: vec![Level::default()], ..Default::default() }).collect();
+    numbering.nums = (1..=12_000).map(|id| Num { id, abstract_id: id - 1, ..Default::default() }).collect();
+    for block in &mut doc.body {
+        let Block::Para(p) = Arc::make_mut(block) else { panic!("paragraph fixture") };
+        p.props.numbering = Some(NumRef { num: 12_000, level: 0 });
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+    }
+    let layout = lay(&doc);
+    let labels: Vec<_> = layout
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            Placed::Lines { story: StoryRef::Body, para, .. } => para.label.as_ref().map(|label| label.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.len(), 512);
+    assert_eq!(labels.first().copied(), Some("1."));
+    assert_eq!(labels.last().copied(), Some("512."));
 }
