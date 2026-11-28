@@ -444,11 +444,15 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// opened clean — observed.
 pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose
-/// relationship resolves to a relationship with `TargetMode="External"`.
-/// Measured (#7642, 2026-11-28): Windows Word refused the document (0x800A1401)
-/// and Word for the web forced a read-only "Document corrupted" view without
-/// rendering the chart, both with and without `mc:AlternateContent`; charts
-/// with embedded `c:externalData` opened cleanly on both consumers.
+/// relationship resolves to `TargetMode="External"` with one of the two
+/// measured package relationship type URIs
+/// (`http://schemas.openxmlformats.org/officeDocument/2006/relationships/package`
+/// or `http://schemas.microsoft.com/office/2011/relationships/package`).
+/// Measured (#7642, 2026-11-28, comments 7242181660 and 7246625419): Windows
+/// Word refused the document (0x800A1401) and Word for the web forced a
+/// read-only "Document corrupted" view without rendering the chart, both with
+/// and without `mc:AlternateContent`, for both package URIs; charts with
+/// embedded `c:externalData` opened cleanly on both consumers.
 pub(crate) const CHART_EXTERNAL_DATA: RuleSpec = RuleSpec { id: "CHART-EXTERNAL-DATA", severity: Severity::Error, evidence: Evidence::Observed };
 /// `BOOKMARK-COUNT`: more than 16,380 bookmarks while settings carries
 /// `w:uiCompat97to2003`. MS-OI29500 Part 1 §17.13.6 note (b): Word fails to
@@ -1694,10 +1698,22 @@ impl ChartExternalDataAcc {
     }
 }
 
-/// Retain first-wins `c:externalData` references to external `package` relationships for a chart
-/// owner and report whether its `.rels` can match `CHART-EXTERNAL-DATA`.
-/// A capped collection matters only for such a chart owner; charts without external `package`
-/// relationships neither consume the pooled budget nor mark the run incomplete.
+/// Exact relationship type URIs measured adverse for external chart data
+/// (issue #7642: 2006 URI in comment 7242181660; 2011 URI in probes fn-e5/fn-e6,
+/// comment 7246625419).
+const CHART_EXTERNAL_DATA_REL_TYPE_2006: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
+const CHART_EXTERNAL_DATA_REL_TYPE_2011: &str = "http://schemas.microsoft.com/office/2011/relationships/package";
+
+/// Whether a relationship matches the measured `CHART-EXTERNAL-DATA` predicate:
+/// `TargetMode="External"` and one of the two exact measured package relationship type URIs.
+fn is_chart_external_data_rel(rel: &package::Rel) -> bool {
+    rel.external && matches!(rel.kind.as_str(), CHART_EXTERNAL_DATA_REL_TYPE_2006 | CHART_EXTERNAL_DATA_REL_TYPE_2011)
+}
+
+/// Retain first-wins `c:externalData` references matching the measured external-package
+/// predicate for a chart owner and report whether its `.rels` can match `CHART-EXTERNAL-DATA`.
+/// A capped collection matters only for such a chart owner; charts without matching external
+/// package relationships neither consume the pooled budget nor mark the run incomplete.
 fn retain_chart_external_data_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capped: bool) -> bool {
     observation_contract! {
         rules: "-";
@@ -1717,9 +1733,8 @@ fn retain_chart_external_data_refs(pkg: &Package, owner: &str, ids: &mut Vec<Rel
         return false;
     };
     let by_id = package::relationship_bindings(rp);
-    let is_external_package = |rel: &package::Rel| rel.external && rel.role.kind() == Some("package");
-    let has_external_package = rp.incomplete || by_id.values().any(&is_external_package);
-    ids.retain(|id| matches!(by_id.resolve(id.as_str()), Resolution::One(rel) if is_external_package(rel)));
+    let has_external_package = rp.incomplete || by_id.values().any(is_chart_external_data_rel);
+    ids.retain(|id| matches!(by_id.resolve(id.as_str()), Resolution::One(rel) if is_chart_external_data_rel(rel)));
     has_external_package
 }
 
@@ -2234,15 +2249,17 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
 }
 
 /// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose relationship
-/// resolves to an external `package` relationship (`TargetMode="External"`). Measured (#7642, 2026-11-28):
-/// Windows Word refuses the document (0x800A1401) and Word for the web forces a
-/// read-only "Document corrupted" view without rendering the chart, both with and
-/// without `mc:AlternateContent`; charts with embedded `c:externalData` open cleanly on
-/// both consumers.
+/// resolves to `TargetMode="External"` with one of the two exact measured package
+/// relationship type URIs ([`CHART_EXTERNAL_DATA_REL_TYPE_2006`] or
+/// [`CHART_EXTERNAL_DATA_REL_TYPE_2011`]). Measured (#7642, 2026-11-28,
+/// comments 7242181660 and 7246625419): Windows Word refuses the document (0x800A1401)
+/// and Word for the web forces a read-only "Document corrupted" view without rendering the
+/// chart, both with and without `mc:AlternateContent`, for both package URIs; charts with
+/// embedded `c:externalData` open cleanly on both consumers.
 ///
 /// An unresolved `c:externalData` relationship id is owned by `REL-REF-MISSING`, not
-/// this rule; this check judges only a resolved official `package` relationship with
-/// `TargetMode="External"`.
+/// this rule; this check judges only a resolved relationship matching
+/// [`is_chart_external_data_rel`].
 fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<RelId>)], acc: &mut Acc) {
     observation_contract! {
         rules: "CHART-EXTERNAL-DATA";
@@ -2268,7 +2285,7 @@ fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
-            if rel.external && rel.role.kind() == Some("package") {
+            if is_chart_external_data_rel(rel) {
                 acc.add(
                     "CHART-EXTERNAL-DATA",
                     Some(owner.clone()),

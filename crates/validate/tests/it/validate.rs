@@ -6155,14 +6155,69 @@ fn chart_external_data_external_relationship_fails() {
     }
 }
 
-/// CHART-EXTERNAL-DATA (negative): one-variable control — changing only the chart's
-/// external relationship type from the official `package` role to `hyperlink` (or a
-/// custom suffix lookalike), keeping the chart, `c:externalData` r:id, Target URI and
-/// `TargetMode="External"` identical, must not fire CHART-EXTERNAL-DATA.
+/// CHART-EXTERNAL-DATA (positive, 2011 namespace): a chart part whose c:externalData resolves
+/// to `http://schemas.microsoft.com/office/2011/relationships/package` with TargetMode="External"
+/// fails once with Error / Observed (probes fn-e5/fn-e6, issue #7642 comment 7246625419).
+#[test]
+fn chart_external_data_2011_package_external_relationship_fails() {
+    for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
+        let chart = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
+        );
+        let d = chart_doc(
+            &chart,
+            Some(
+                r#"<Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2011/relationships/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#,
+            ),
+            false,
+            false,
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{ext_elem}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{ext_elem}: {report:?}");
+        let f = assert_finding(&report, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.evidence, Evidence::Observed);
+    }
+}
+
+/// CHART-EXTERNAL-DATA (negative, 2011 namespace): the same 2011 package relationship type
+/// targeting an embedded workbook part opens cleanly and must not fire CHART-EXTERNAL-DATA.
+#[test]
+fn chart_external_data_2011_package_embedded_workbook_passes() {
+    for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
+        let chart = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
+        );
+        let d = chart_doc(
+            &chart,
+            Some(
+                r#"<Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2011/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/>"#,
+            ),
+            false,
+            true,
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{ext_elem}: {report:?}");
+        assert!(report.findings.is_empty(), "{ext_elem}: {report:?}");
+        assert!(!has(&report, "CHART-EXTERNAL-DATA"), "{ext_elem}: {report:?}");
+    }
+}
+
+/// CHART-EXTERNAL-DATA (negative): one-variable controls — changing only the chart's
+/// external relationship type away from the two measured package URIs (to `hyperlink`,
+/// a custom suffix lookalike, or unmeasured Microsoft relationship namespaces), keeping
+/// the chart, `c:externalData` r:id, Target URI and `TargetMode="External"` identical,
+/// must not fire CHART-EXTERNAL-DATA.
 #[test]
 fn chart_external_data_non_package_external_relationship_does_not_fire() {
-    for rel_type in ["http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "http://example.invalid/relationships/package"]
-    {
+    for rel_type in [
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+        "http://example.invalid/relationships/package",
+        "http://schemas.microsoft.com/office/2006/relationships/package",
+        "http://schemas.microsoft.com/office/2007/relationships/package",
+        "http://schemas.microsoft.com/office/2016/09/relationships/package",
+    ] {
         for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
             let chart = format!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
