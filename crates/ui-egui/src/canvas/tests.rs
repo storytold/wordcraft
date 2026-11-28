@@ -253,6 +253,25 @@ fn drawing_over_the_pages_follows_the_read_mode_page_color() {
     assert_eq!(blank(&a), Rgb::WHITE, "the paper under the raster, not the page color");
 }
 
+/// #8019: at 1440 x 900 Read Mode lays out several narrow columns (v0.19.1: 4), not the two the body
+/// text's measure gave after the port.
+#[test]
+fn read_mode_lays_out_several_columns_at_1440() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello WordCraft")), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    let px = ReadingView::screen_scale(1.0) * h.state().session.view.read_width;
+    assert!(px > 0.0 && 4.0 * px < 1440.0, "columns {px} px wide: four do not fit");
+}
+
 /// #299: the caret's colour is worked out only when the caret is drawn: with text selected
 /// there is no caret, so the page's draw list isn't built for it.
 #[test]
