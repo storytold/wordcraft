@@ -4522,7 +4522,7 @@ fn coreprop_f2_u0100_prefixed_bomless_utf16_agrees_across_bom_multiplicity() {
 fn assert_m5_post_zero_rels_split(prefix_label: &str, rels: &str, make_rels_report: &dyn Fn(Vec<u8>) -> Report) {
     let plain = make_rels_report(rels.as_bytes().to_vec());
     assert_eq!(plain.verdict, Verdict::Fail, "rels {prefix_label}: {plain:?}");
-    assert_eq!(plain.checks_run.len(), 58, "rels {prefix_label} checks: {:?}", plain.checks_run);
+    assert_eq!(plain.checks_run.len(), 63, "rels {prefix_label} checks: {:?}", plain.checks_run);
     assert_eq!(plain.coverage_notes.len(), 1, "rels {prefix_label} notes: {:?}", plain.coverage_notes);
     assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert!(plain.checks_run.contains(&"ID-COMMENT-REF"), "rels {prefix_label} should run ID-COMMENT-REF: {:?}", plain.checks_run);
@@ -4542,7 +4542,7 @@ fn assert_m5_post_zero_rels_split(prefix_label: &str, rels: &str, make_rels_repo
                 assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, make_rels_report);
                 assert!(!has(&rep, "XML-DOCTYPE"), "{tag} loses XML-DOCTYPE: {rep:?}");
                 assert_finding(&rep, "XML-INVALID-CHAR", Some("_rels/.rels"));
-                assert_eq!(rep.checks_run.len(), 56, "{tag} checks: {:?}", rep.checks_run);
+                assert_eq!(rep.checks_run.len(), 61, "{tag} checks: {:?}", rep.checks_run);
                 assert!(!rep.checks_run.contains(&"ID-COMMENT-REF"), "{tag}");
                 assert!(!rep.checks_run.contains(&"REF-NOTE"), "{tag}");
                 assert_eq!(rep.coverage_notes.len(), 3, "{tag} notes: {:?}", rep.coverage_notes);
@@ -4985,7 +4985,7 @@ fn coreprop_r8_f2_valid_cjk_root_and_pi_prefixed_bodies_agree_across_all_nine() 
     let cjk_root = r#"<雪:coreProperties xmlns:雪="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#;
     let cjk_plain = coreprop_validate_raw_core(cjk_root.as_bytes().to_vec());
     assert_eq!(cjk_plain.verdict, Verdict::Pass, "cjk root plain: {cjk_plain:?}");
-    assert_eq!(cjk_plain.checks_run.len(), 59, "cjk root checks count: {:?}", cjk_plain.checks_run);
+    assert_eq!(cjk_plain.checks_run.len(), 64, "cjk root checks count: {:?}", cjk_plain.checks_run);
     assert!(cjk_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert!(cjk_plain.findings.is_empty());
     assert!(cjk_plain.coverage_notes.is_empty());
@@ -5013,7 +5013,7 @@ fn coreprop_r8_f2_valid_cjk_root_and_pi_prefixed_bodies_agree_across_all_nine() 
         let core_xml = format!("{pi}{clean_core}");
         let core_plain = coreprop_validate_raw_core(core_xml.as_bytes().to_vec());
         assert_eq!(core_plain.verdict, Verdict::Pass, "{pi_label} core plain: {core_plain:?}");
-        assert_eq!(core_plain.checks_run.len(), 59);
+        assert_eq!(core_plain.checks_run.len(), 64);
         assert!(core_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
         for bom_count in 0..=2 {
             for (enc, bytes) in coreprop_encode_variants(&core_xml, bom_count) {
@@ -5027,7 +5027,7 @@ fn coreprop_r8_f2_valid_cjk_root_and_pi_prefixed_bodies_agree_across_all_nine() 
         let rels_xml_s = format!("{pi}{rels_two}");
         let rels_plain = make_rels(rels_xml_s.as_bytes().to_vec());
         assert_eq!(rels_plain.verdict, Verdict::Fail, "{pi_label} rels plain: {rels_plain:?}");
-        assert_eq!(rels_plain.checks_run.len(), 59);
+        assert_eq!(rels_plain.checks_run.len(), 64);
         assert!(rels_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
         let ts = assert_finding(&rels_plain, "COREPROP-TIMESTAMP", Some("docProps/core.xml"));
         assert_eq!((ts.severity, ts.evidence), (Severity::Error, Evidence::Observed));
@@ -5259,7 +5259,7 @@ fn coreprop_r8_f4b_opposite_order_at_zero_collision() {
             let tag = format!("F4(b) swapped ({enc}, bom={bom_count})");
             if bom_count == 0 && enc != "utf8" {
                 assert_eq!(rep.verdict, Verdict::Pass, "{tag}: opposite-order bytes are valid clean XML: {rep:?}");
-                assert_eq!(rep.checks_run.len(), 59, "{tag} checks: {:?}", rep.checks_run);
+                assert_eq!(rep.checks_run.len(), 64, "{tag} checks: {:?}", rep.checks_run);
                 assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
                 assert!(rep.findings.is_empty(), "{tag}: {:?}", rep.findings);
             } else {
@@ -5556,7 +5556,7 @@ fn coreprop_r8_at_zero_collision_probe() {
         let r1 = coreprop_validate_raw_core([UTF8_BOM, bytes].concat());
         let r2 = coreprop_validate_raw_core([UTF8_BOM, UTF8_BOM, bytes].concat());
         assert_eq!(r0.verdict, Verdict::Pass, "AT0 {label} bom=0: {r0:?}");
-        assert_eq!(r0.checks_run.len(), 59);
+        assert_eq!(r0.checks_run.len(), 64);
         assert!(r0.checks_run.contains(&"COREPROP-TIMESTAMP"));
         assert_eq!(r1.verdict, Verdict::Fail, "AT0 {label} bom=1: {r1:?}");
         assert!(!r1.checks_run.contains(&"COREPROP-TIMESTAMP"));
@@ -5632,9 +5632,9 @@ fn coreprop_r9_low_restored_at_zero_report_controls() {
     // ID-COMMENT-REF and REF-NOTE) at 1/2 UTF-8 BOMs vs 56 checks at 0 BOMs.
     let r0 = make_rels(nul_dt_rels.clone());
     let r1 = make_rels([UTF8_BOM, nul_dt_rels.as_slice()].concat());
-    assert_eq!(r1.checks_run.len(), 58, "restored rels DOCTYPE control keeps 58 checks at bom=1/2");
+    assert_eq!(r1.checks_run.len(), 63, "restored rels DOCTYPE control keeps 63 checks at bom=1/2");
     assert!(r1.checks_run.contains(&"ID-COMMENT-REF") && r1.checks_run.contains(&"REF-NOTE"));
-    assert_eq!(r0.checks_run.len(), 56, "restored rels DOCTYPE control drops to 56 checks at bom=0");
+    assert_eq!(r0.checks_run.len(), 61, "restored rels DOCTYPE control drops to 61 checks at bom=0");
     assert!(!r0.checks_run.contains(&"ID-COMMENT-REF") && !r0.checks_run.contains(&"REF-NOTE"));
 }
 
@@ -5652,7 +5652,7 @@ fn assert_raw_fallback_active_split(
             let rep = run(bytes.clone());
             let tag = format!("{tag_prefix} ({enc}, bom={bom_count})");
             if bom_count == 0 && enc == target_enc {
-                assert_eq!(rep.checks_run.len(), 59, "{tag}");
+                assert_eq!(rep.checks_run.len(), 64, "{tag}");
                 assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
                 if expect_pass_unmarked {
                     assert_eq!(rep.verdict, Verdict::Pass, "{tag}: {rep:?}");
@@ -5693,7 +5693,7 @@ fn coreprop_r9_m1_raw_fallback_pass_readings() {
         let logical = coreprop_bytes_as_utf16_logical(&core_raw, is_le);
         assert!(logical.starts_with('\u{2020}') && !logical.contains('<') && !logical.contains('&'));
         let plain = coreprop_validate_raw_core(logical.as_bytes().to_vec());
-        assert_eq!((plain.verdict, plain.checks_run.len(), plain.coverage_notes.len()), (Verdict::Fail, 58, 1));
+        assert_eq!((plain.verdict, plain.checks_run.len(), plain.coverage_notes.len()), (Verdict::Fail, 63, 1));
         assert!(assert_finding(&plain, "XML-MALFORMED", Some("docProps/core.xml")).message.contains("text before the document element"));
         assert_raw_fallback_active_split(&format!("M1 core {target_enc}"), &logical, target_enc, &plain, true, &coreprop_validate_raw_core);
     }
@@ -5710,7 +5710,7 @@ fn coreprop_r9_m1_raw_fallback_pass_readings() {
             ("garbage-core", &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
         ] {
             let plain = run(logical.as_bytes().to_vec());
-            assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, 56));
+            assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, 61));
             assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
             assert_finding(&plain, "PKG-NO-MAIN", None);
             assert_finding(&plain, "XML-MALFORMED", Some("_rels/.rels"));
@@ -5771,7 +5771,7 @@ fn coreprop_r9_m1_raw_fallback_decl_incomplete_readings() {
 }
 
 fn assert_signature_pass_outcome(tag: &str, rep: &Report, expect_pass: bool) {
-    assert_eq!(rep.checks_run.len(), 59, "{tag}");
+    assert_eq!(rep.checks_run.len(), 64, "{tag}");
     assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
     if expect_pass {
         assert_eq!(rep.verdict, Verdict::Pass, "{tag}: {rep:?}");
@@ -5798,9 +5798,9 @@ fn coreprop_r9_m2_efbbbf_signature_driven_pass() {
     assert_eq!((clean_core.len(), rels_two.len()), (301, 387));
 
     for (label, body_bytes, expect_marked_checks, run, expect_pass) in [
-        ("core", clean_core.as_bytes(), 58usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report, true),
-        ("rels-clean", rels_two.as_bytes(), 56, &make_rels_clean as &dyn Fn(Vec<u8>) -> Report, true),
-        ("rels-bad", rels_two.as_bytes(), 56, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
+        ("core", clean_core.as_bytes(), 63usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-clean", rels_two.as_bytes(), 61, &make_rels_clean as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-bad", rels_two.as_bytes(), 61, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
     ] {
         let raw = [UTF8_BOM, body_bytes].concat();
         for (target_enc, is_le, expected_prefix) in [("utf16be", false, "\u{EFBB}\u{BF3C}"), ("utf16le", true, "\u{BBEF}\u{3CBF}")] {
@@ -5837,9 +5837,9 @@ fn coreprop_r9_m2_fffe_swapped_signature_driven_pass() {
     let rels_two = coreprop_two_rels_xml();
 
     for (label, part_name, body, expect_marked_checks, run, expect_pass) in [
-        ("core", "docProps/core.xml", clean_core.as_str(), 58usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report, true),
-        ("rels-clean", "_rels/.rels", rels_two.as_str(), 56, &make_rels_clean as &dyn Fn(Vec<u8>) -> Report, true),
-        ("rels-bad", "_rels/.rels", rels_two.as_str(), 56, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
+        ("core", "docProps/core.xml", clean_core.as_str(), 63usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-clean", "_rels/.rels", rels_two.as_str(), 61, &make_rels_clean as &dyn Fn(Vec<u8>) -> Report, true),
+        ("rels-bad", "_rels/.rels", rels_two.as_str(), 61, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report, false),
     ] {
         let swapped_units: Vec<u16> = body.encode_utf16().map(u16::swap_bytes).collect();
         let logical = format!("\u{FFFE}{}", String::from_utf16(&swapped_units).expect("valid BMP"));
@@ -5882,7 +5882,7 @@ fn coreprop_r9_m3_at_zero_rels_and_prefix_losses() {
         let r0 = make_rels(payload.to_vec());
         let r1 = make_rels([UTF8_BOM, payload].concat());
         let r2 = make_rels([UTF8_BOM, UTF8_BOM, payload].concat());
-        assert_eq!((r1.verdict, r1.checks_run.len(), r1.coverage_notes.len()), (Verdict::Fail, 58, 1));
+        assert_eq!((r1.verdict, r1.checks_run.len(), r1.coverage_notes.len()), (Verdict::Fail, 63, 1));
         assert_finding(&r1, lost_rule, Some("_rels/.rels"));
         assert_finding(&r1, "XML-INVALID-CHAR", Some("_rels/.rels"));
         assert_finding(&r1, "XML-MALFORMED", Some("_rels/.rels"));
@@ -5890,7 +5890,7 @@ fn coreprop_r9_m3_at_zero_rels_and_prefix_losses() {
         assert_reports_grade_identically(&format!("m3 {label} bom1 vs bom2"), &r2, &r1);
         assert_eq!(r2.checks_run, r1.checks_run);
 
-        assert_eq!((r0.verdict, r0.findings.len(), r0.checks_run.len(), r0.coverage_notes.len()), (Verdict::Fail, 1, 56, 3));
+        assert_eq!((r0.verdict, r0.findings.len(), r0.checks_run.len(), r0.coverage_notes.len()), (Verdict::Fail, 1, 61, 3));
         assert!(!has(&r0, lost_rule) && !has(&r0, "XML-INVALID-CHAR"));
         assert!(assert_finding(&r0, "XML-MALFORMED", Some("_rels/.rels")).message.contains(expected_bom0_msg));
         assert!(!r0.checks_run.contains(&"ID-COMMENT-REF") && !r0.checks_run.contains(&"REF-NOTE"));
@@ -6017,7 +6017,7 @@ fn coreprop_r10_m1_strict_profile_preempts_leading_whitespace_and_no_markup() {
         assert!(logical.starts_with(' '), "first logical unit must be U+0020");
 
         let plain = make_rels_clean(logical.as_bytes().to_vec());
-        assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, 56));
+        assert_eq!((plain.verdict, plain.checks_run.len()), (Verdict::Fail, 61));
         assert!(!plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
         assert_finding(&plain, "PKG-NO-MAIN", None);
         assert_finding(&plain, "XML-MALFORMED", Some("_rels/.rels"));
@@ -6070,7 +6070,7 @@ fn coreprop_r10_m2_two_view_no_markup_part_scoping() {
     };
     let extra_plain = run_extra(payload.as_bytes().to_vec());
     assert_eq!(extra_plain.verdict, Verdict::Pass, "M2 extra plain: {extra_plain:?}");
-    assert_eq!(extra_plain.checks_run.len(), 59, "M2 extra checks: {:?}", extra_plain.checks_run);
+    assert_eq!(extra_plain.checks_run.len(), 64, "M2 extra checks: {:?}", extra_plain.checks_run);
     assert!(extra_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert_eq!(extra_plain.findings.len(), 1, "M2 extra findings: {:?}", extra_plain.findings);
     let extra_f = assert_finding(&extra_plain, "XML-MALFORMED", Some("extra.xml"));
@@ -6100,7 +6100,7 @@ fn coreprop_r10_m2_two_view_no_markup_part_scoping() {
     };
     let rels_plain = run_doc_rels(payload.as_bytes().to_vec());
     assert_eq!(rels_plain.verdict, Verdict::Incomplete, "M2 doc.rels plain: {rels_plain:?}");
-    assert_eq!(rels_plain.checks_run.len(), 59, "M2 doc.rels checks: {:?}", rels_plain.checks_run);
+    assert_eq!(rels_plain.checks_run.len(), 64, "M2 doc.rels checks: {:?}", rels_plain.checks_run);
     assert!(rels_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert_eq!(rels_plain.findings.len(), 1, "M2 doc.rels findings: {:?}", rels_plain.findings);
     let rels_f = assert_finding(&rels_plain, "XML-MALFORMED", Some("word/_rels/document.xml.rels"));
@@ -6185,9 +6185,9 @@ fn coreprop_r10_m3_per_part_byte_limit_splits_utf16_boms() {
 
     for (enc_label, is_le) in [("utf16le", true), ("utf16be", false)] {
         for (bom_count, expected_bytes, expected_verdict, expected_checks, expected_ts, expected_notes) in [
-            (0usize, 268_435_456u64, Verdict::Pass, 59usize, true, 0usize),
-            (1, 268_435_458, Verdict::Incomplete, 58, false, 2),
-            (2, 268_435_460, Verdict::Incomplete, 58, false, 2),
+            (0usize, 268_435_456u64, Verdict::Pass, 64usize, true, 0usize),
+            (1, 268_435_458, Verdict::Incomplete, 63, false, 2),
+            (2, 268_435_460, Verdict::Incomplete, 63, false, 2),
         ] {
             let (zip_bytes, uncompressed_len) = build_sized_zip(is_le, bom_count);
             assert_eq!(uncompressed_len, expected_bytes, "M3 {enc_label} bom={bom_count} uncompressed bytes");
@@ -6233,7 +6233,7 @@ fn assert_at_zero_pair(
     assert_eq!(sorted_finding_rules(&coreprop_validate_raw_core(payload.to_vec())), bom0_core, "{label} core bom=0");
     let r0 = make_rels(payload.to_vec());
     assert_eq!(sorted_finding_rules(&r0), bom0_rels, "{label} rels bom=0");
-    assert_eq!((r0.checks_run.len(), r0.coverage_notes.len()), (56, 3), "{label} rels bom=0");
+    assert_eq!((r0.checks_run.len(), r0.coverage_notes.len()), (61, 3), "{label} rels bom=0");
     for bom_count in 1..=2 {
         let prefix = UTF8_BOM.repeat(bom_count);
         assert_eq!(
@@ -6266,7 +6266,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
-        (56, 3, false),
+        (61, 3, false),
     );
     assert_at_zero_pair(
         "0<",
@@ -6275,7 +6275,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
-        (56, 3, false),
+        (61, 3, false),
     );
     assert_at_zero_pair(
         "<0r/>",
@@ -6284,7 +6284,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-MALFORMED"],
         &["XML-INVALID-CHAR"],
         &["PKG-NO-MAIN", "XML-INVALID-CHAR"],
-        (58, 1, true),
+        (63, 1, true),
     );
     assert_at_zero_pair(
         "0<1/>",
@@ -6293,7 +6293,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
         &["PKG-NO-MAIN", "XML-INVALID-CHAR", "XML-MALFORMED"],
-        (56, 1, false),
+        (61, 1, false),
     );
     assert_at_zero_pair(
         "0<0a0<r/>",
@@ -6302,7 +6302,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
         &["PKG-NO-MAIN", "XML-INVALID-CHAR", "XML-MALFORMED"],
-        (56, 1, false),
+        (61, 1, false),
     );
     assert_at_zero_pair(
         "<0a/>x",
@@ -6311,7 +6311,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
         &["PKG-NO-MAIN", "XML-INVALID-CHAR", "XML-MALFORMED"],
-        (56, 1, false),
+        (61, 1, false),
     );
     assert_at_zero_pair(
         "<0p:x/> ",
@@ -6320,7 +6320,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-UNDECLARED-PREFIX"],
         &["XML-INVALID-CHAR", "XML-UNDECLARED-PREFIX"],
-        (56, 3, false),
+        (61, 3, false),
     );
     assert_at_zero_pair(
         "<000",
@@ -6329,14 +6329,14 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
         &["XML-INVALID-CHAR", "XML-MALFORMED"],
-        (56, 3, false),
+        (61, 3, false),
     );
 
     let nul_dt_rels = format!("\0<!DOCTYPE Relationships>{}", coreprop_two_rels_xml()).into_bytes();
     assert_eq!(nul_dt_rels.len(), 412);
     let dt_rels_0 = make_rels_bad(nul_dt_rels.clone());
     assert_eq!(sorted_finding_rules(&dt_rels_0), vec!["XML-MALFORMED"]);
-    assert_eq!((dt_rels_0.checks_run.len(), dt_rels_0.coverage_notes.len()), (56, 3));
+    assert_eq!((dt_rels_0.checks_run.len(), dt_rels_0.coverage_notes.len()), (61, 3));
 
     let clean_core = coreprop_bare_body("2026-12-02T15:04:05Z");
     let lt_nul_dt_core = format!("<\0!DOCTYPE cp:coreProperties>{clean_core}").into_bytes();
@@ -6354,7 +6354,7 @@ fn coreprop_r10_f4_at_zero_exact_finding_sets() {
         let prefix = UTF8_BOM.repeat(bom_count);
         let dt_rels_m = make_rels_bad([prefix.as_slice(), &nul_dt_rels].concat());
         assert_eq!(sorted_finding_rules(&dt_rels_m), vec!["XML-DOCTYPE", "XML-INVALID-CHAR", "XML-MALFORMED"]);
-        assert_eq!((dt_rels_m.checks_run.len(), dt_rels_m.coverage_notes.len()), (58, 1));
+        assert_eq!((dt_rels_m.checks_run.len(), dt_rels_m.coverage_notes.len()), (63, 1));
         assert_eq!(
             sorted_finding_rules(&coreprop_validate_raw_core([prefix.as_slice(), &lt_nul_dt_core].concat())),
             vec!["XML-INVALID-CHAR", "XML-MALFORMED"]
@@ -6386,7 +6386,7 @@ fn coreprop_r10_f4_swapped_rels_and_sig_incomplete() {
     let swapped_units: Vec<u16> = rels_two.encode_utf16().map(u16::swap_bytes).collect();
     let swapped_rels = String::from_utf16(&swapped_units).expect("swapped ASCII units");
     let swapped_plain = make_rels_clean(swapped_rels.as_bytes().to_vec());
-    assert_eq!((swapped_plain.verdict, swapped_plain.checks_run.len()), (Verdict::Fail, 56));
+    assert_eq!((swapped_plain.verdict, swapped_plain.checks_run.len()), (Verdict::Fail, 61));
     assert!(!swapped_plain.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert_finding(&swapped_plain, "PKG-NO-MAIN", None);
     assert_finding(&swapped_plain, "XML-MALFORMED", Some("_rels/.rels"));
@@ -6395,7 +6395,7 @@ fn coreprop_r10_f4_swapped_rels_and_sig_incomplete() {
             let rep = make_rels_clean(bytes);
             let tag = format!("F4 swapped-rels ({enc}, bom={bom_count})");
             if bom_count == 0 && enc != "utf8" {
-                assert_eq!((rep.verdict, rep.checks_run.len()), (Verdict::Pass, 59), "{tag}: {rep:?}");
+                assert_eq!((rep.verdict, rep.checks_run.len()), (Verdict::Pass, 64), "{tag}: {rep:?}");
                 assert!(rep.checks_run.contains(&"COREPROP-TIMESTAMP"));
                 assert!(rep.findings.is_empty() && rep.coverage_notes.is_empty());
             } else {
@@ -6563,7 +6563,7 @@ fn coreprop_r11_f2_entry_prefix_excludes_part_past_20000() {
         assert!(zip_bytes.len() < (2 << 20), "{tag} expected < 2 MiB, got {}", zip_bytes.len());
         let rep = validate_bytes(zip_bytes);
         assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
-        assert_eq!(rep.checks_run.len(), 49, "{tag} checks: {:?}", rep.checks_run);
+        assert_eq!(rep.checks_run.len(), 54, "{tag} checks: {:?}", rep.checks_run);
         assert!(rep.checks_run.contains(&"XML-MALFORMED"), "{tag}");
         assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
         assert!(rep.findings.is_empty(), "{tag} findings: {:?}", rep.findings);
@@ -6640,7 +6640,7 @@ fn coreprop_r11_f3_zip_order_changes_examined_inventory() {
     // A1: Strict `_RELS/.RELS` targeting `word/document.xml`.
     let strict_rels = coreprop_strict_two_rels_xml();
     let outside_strict = validate_bytes(&build_order_swap_zip(strict_rels.as_bytes(), false));
-    assert_eq!((outside_strict.verdict, outside_strict.checks_run.len()), (Verdict::Incomplete, 49), "{outside_strict:?}");
+    assert_eq!((outside_strict.verdict, outside_strict.checks_run.len()), (Verdict::Incomplete, 54), "{outside_strict:?}");
     assert!(!outside_strict.coverage_notes.iter().any(|n| n.contains("mixed Transitional/Strict")));
 
     let inside_strict = validate_bytes(&build_order_swap_zip(strict_rels.as_bytes(), true));
@@ -6653,11 +6653,11 @@ fn coreprop_r11_f3_zip_order_changes_examined_inventory() {
         r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/other.xml"/>"#,
     );
     let outside_competing = validate_bytes(&build_order_swap_zip(&competing_rels, false));
-    assert_eq!((outside_competing.verdict, outside_competing.checks_run.len()), (Verdict::Incomplete, 49), "{outside_competing:?}");
+    assert_eq!((outside_competing.verdict, outside_competing.checks_run.len()), (Verdict::Incomplete, 54), "{outside_competing:?}");
     assert!(!outside_competing.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument")));
 
     let inside_competing = validate_bytes(&build_order_swap_zip(&competing_rels, true));
-    assert_eq!((inside_competing.verdict, inside_competing.checks_run.len()), (Verdict::Fail, 25), "{inside_competing:?}");
+    assert_eq!((inside_competing.verdict, inside_competing.checks_run.len()), (Verdict::Fail, 30), "{inside_competing:?}");
     assert_finding(&inside_competing, "PKG-CASE-COLLISION", None);
     assert!(inside_competing.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument")));
 
@@ -6703,12 +6703,12 @@ fn coreprop_r11_f3_zip_order_changes_examined_inventory() {
     };
 
     let rels_skipped = validate_bytes(&build_agg_zip(false));
-    assert_eq!((rels_skipped.verdict, rels_skipped.checks_run.len()), (Verdict::Fail, 56), "{rels_skipped:?}");
+    assert_eq!((rels_skipped.verdict, rels_skipped.checks_run.len()), (Verdict::Fail, 61), "{rels_skipped:?}");
     assert_finding(&rels_skipped, "PKG-CASE-COLLISION", None);
     assert!(!has(&rels_skipped, "PKG-NO-MAIN"), "R11-F3 agg rels-skipped must not emit PKG-NO-MAIN");
 
     let bin_skipped = validate_bytes(&build_agg_zip(true));
-    assert_eq!((bin_skipped.verdict, bin_skipped.checks_run.len()), (Verdict::Fail, 58), "{bin_skipped:?}");
+    assert_eq!((bin_skipped.verdict, bin_skipped.checks_run.len()), (Verdict::Fail, 63), "{bin_skipped:?}");
     assert_finding(&bin_skipped, "PKG-CASE-COLLISION", None);
     assert!(assert_finding(&bin_skipped, "PKG-NO-MAIN", None).message.contains("no officeDocument relationship"), "{:?}", bin_skipped.findings);
 }
@@ -6729,7 +6729,7 @@ fn coreprop_r11_f4_finding_and_note_budgets_suppress_core_diagnostics() {
     }
     d_find.add_with_override("docProps/core.xml", CT_CORE_PROPS, b"\0".to_vec());
     let rep_find = validate(&d_find);
-    assert_eq!((rep_find.verdict, rep_find.checks_run.len()), (Verdict::Fail, 58), "{rep_find:?}");
+    assert_eq!((rep_find.verdict, rep_find.checks_run.len()), (Verdict::Fail, 63), "{rep_find:?}");
     assert!(!rep_find.checks_run.contains(&"COREPROP-TIMESTAMP"));
     let core_rules: Vec<_> = rep_find.findings.iter().filter(|f| f.part.as_deref() == Some("docProps/core.xml")).map(|f| f.rule).collect();
     assert_eq!(core_rules, vec!["XML-MALFORMED"], "core should retain only XML-MALFORMED");
@@ -6748,7 +6748,7 @@ fn coreprop_r11_f4_finding_and_note_budgets_suppress_core_diagnostics() {
         }
         d_note.add_with_override("docProps/core.xml", CT_CORE_PROPS, raw_core);
         let rep_note = validate(&d_note);
-        assert_eq!((rep_note.verdict, rep_note.checks_run.len()), (Verdict::Fail, 58), "{label}: {rep_note:?}");
+        assert_eq!((rep_note.verdict, rep_note.checks_run.len()), (Verdict::Fail, 63), "{label}: {rep_note:?}");
         assert!(!rep_note.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label}");
         assert_finding(&rep_note, "XML-MALFORMED", Some("docProps/core.xml"));
         assert_eq!(rep_note.coverage_notes.len(), 10_000, "{label} note count");
@@ -6791,7 +6791,7 @@ fn coreprop_r11_f5_two_view_raw_control_differs_in_media_magic() {
 
     let rep_raw = run_bmp_core(raw_bm_le0);
     assert_eq!(rep_raw.verdict, Verdict::Fail, "R11-F5 raw BM: {rep_raw:?}");
-    assert_eq!(rep_raw.checks_run.len(), 56, "R11-F5 raw BM checks: {:?}", rep_raw.checks_run);
+    assert_eq!(rep_raw.checks_run.len(), 61, "R11-F5 raw BM checks: {:?}", rep_raw.checks_run);
     assert!(!rep_raw.checks_run.contains(&"COREPROP-TIMESTAMP"));
     assert_eq!(rep_raw.coverage_notes.len(), 1, "R11-F5 raw BM notes: {:?}", rep_raw.coverage_notes);
     assert_eq!(sorted_finding_rules(&rep_raw), vec!["XML-MALFORMED"]);
@@ -6826,7 +6826,7 @@ fn coreprop_r11_f6_unclosed_declaration_bound_split() {
             for (enc, bytes) in coreprop_encode_variants(payload, bom_count) {
                 let rep = coreprop_validate_raw_core(bytes);
                 let tag = format!("R11-F6 {label} ({enc}, bom={bom_count})");
-                assert_eq!(rep.checks_run.len(), 58, "{tag} checks: {:?}", rep.checks_run);
+                assert_eq!(rep.checks_run.len(), 63, "{tag} checks: {:?}", rep.checks_run);
                 assert!(!rep.checks_run.contains(&"COREPROP-TIMESTAMP"), "{tag}");
                 if expect_incomplete {
                     assert_eq!(rep.verdict, Verdict::Incomplete, "{tag}: {rep:?}");
@@ -6851,8 +6851,8 @@ fn coreprop_r11_f8_post_zero_markup_can_preserve_findings_and_joins() {
     let make_rels_bad = |raw: Vec<u8>| coreprop_validate_raw_rels(raw, "garbage");
 
     for (part_label, expected_checks, expected_notes, run) in [
-        ("core", 58usize, 1usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
-        ("rels", 56usize, 3usize, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report),
+        ("core", 63usize, 1usize, &coreprop_validate_raw_core as &dyn Fn(Vec<u8>) -> Report),
+        ("rels", 61usize, 3usize, &make_rels_bad as &dyn Fn(Vec<u8>) -> Report),
     ] {
         let base = run(payload.as_bytes().to_vec());
         assert_eq!(base.verdict, Verdict::Fail, "R11-F8 {part_label} base: {base:?}");
