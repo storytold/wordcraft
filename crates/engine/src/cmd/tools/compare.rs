@@ -2093,29 +2093,35 @@ fn row_shell_compatible(a: &wordcraft_doc::table::Row, b: &wordcraft_doc::table:
         && a.cells.len() == b.cells.len()
 }
 
-/// Number of immediately following rows continuing a vertical merge at `[grid_col..grid_col+span)`.
-fn vmerge_continue_rows(following: &[wordcraft_doc::table::Row], grid_col: usize, span: usize) -> usize {
-    let mut count = 0usize;
-    for row in following {
-        let mut x = row.first_grid();
-        let mut continues = false;
-        if grid_col >= x {
-            for cell in &row.cells {
-                let cspan = cell.span();
-                let end = x.saturating_add(cspan);
-                if grid_col < end {
-                    continues = x == grid_col && cspan == span && cell.props.vmerge == wordcraft_doc::props::VMerge::Continue;
-                    break;
-                }
-                x = end;
+/// Precomputes, for every `(row, cell)` in `table`, the number of immediately following rows
+/// continuing a vertical merge at that cell's `[grid_col..grid_col+span)` in one bottom-up pass.
+fn vmerge_continue_counts(table: &wordcraft_doc::table::Table) -> Vec<Vec<usize>> {
+    let mut counts = vec![Vec::new(); table.rows.len()];
+    let mut next_continuing: Vec<(usize, usize, usize)> = Vec::new();
+    let mut curr_continuing: Vec<(usize, usize, usize)> = Vec::new();
+    for (row, row_counts) in table.rows.iter().zip(&mut counts).rev() {
+        row_counts.reserve(row.cells.len());
+        curr_continuing.clear();
+        let mut next_idx = 0usize;
+        let mut col = row.first_grid();
+        for cell in &row.cells {
+            let span = cell.span();
+            while next_continuing.get(next_idx).is_some_and(|&(ncol, _, _)| ncol < col) {
+                next_idx += 1;
             }
+            let below = match next_continuing.get(next_idx) {
+                Some(&(ncol, nspan, ncount)) if ncol == col && nspan == span => ncount,
+                _ => 0,
+            };
+            row_counts.push(below);
+            if cell.props.vmerge == wordcraft_doc::props::VMerge::Continue {
+                curr_continuing.push((col, span, below.saturating_add(1)));
+            }
+            col = col.saturating_add(span);
         }
-        if !continues {
-            break;
-        }
-        count += 1;
+        std::mem::swap(&mut next_continuing, &mut curr_continuing);
     }
-    count
+    counts
 }
 
 /// Preserves destination-side base `fmt_change` records on a media-identical matched table `out`
@@ -2130,12 +2136,9 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
         if let Some(ch) = preserve_base_fmt(&ta.props, &tb.props, strip_table_props, |t| &t.fmt_change) {
             tb.props.fmt_change = Some(ch);
         }
-        let mut tb_tail = tb.rows.as_mut_slice();
-        for (r, ra) in ta.rows.iter().enumerate() {
-            let Some((rb, tb_rest)) = std::mem::take(&mut tb_tail).split_first_mut() else {
-                break;
-            };
-            tb_tail = tb_rest;
+        let vmerge_a = vmerge_continue_counts(ta);
+        let vmerge_b = vmerge_continue_counts(tb);
+        for ((ra, rb), (va, vb)) in ta.rows.iter().zip(&mut tb.rows).zip(vmerge_a.iter().zip(&vmerge_b)) {
             if !row_shell_compatible(ra, rb) {
                 continue;
             }
@@ -2147,16 +2150,14 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
             {
                 eb.fmt_change = Some(ch);
             }
-            let ta_rest = ta.rows.get(r + 1..).unwrap_or_default();
             let (mut col_a, mut col_b) = (ra.first_grid(), rb.first_grid());
-            for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+            for ((ca, cb), (&cont_a, &cont_b)) in ra.cells.iter().zip(&mut rb.cells).zip(va.iter().zip(vb)) {
                 let (span_a, span_b) = (ca.span(), cb.span());
                 let cell_compat = col_a == col_b
                     && ca.controls == cb.controls
                     && span_a == span_b
                     && ca.props.vmerge == cb.props.vmerge
-                    && (ca.props.vmerge == wordcraft_doc::props::VMerge::None
-                        || vmerge_continue_rows(ta_rest, col_a, span_a) == vmerge_continue_rows(tb_tail, col_b, span_b));
+                    && (ca.props.vmerge == wordcraft_doc::props::VMerge::None || cont_a == cont_b);
                 col_a = col_a.saturating_add(span_a);
                 col_b = col_b.saturating_add(span_b);
                 if !cell_compat {
