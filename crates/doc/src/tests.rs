@@ -440,6 +440,42 @@ fn prune_text_boxes_drops_only_unshown_ones() {
     assert_eq!(d.prune_text_boxes(), 0);
 }
 
+#[test]
+fn prune_text_boxes_follows_chain_links_transitively() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let a = d.add_part(PartKind::TextBox, para_of("head"));
+    let b = d.add_part(PartKind::TextBox, para_of("continuation"));
+    let c = d.add_part(PartKind::TextBox, para_of("tail"));
+    let nested_in_b = d.add_part(PartKind::TextBox, para_of("nested in continuation"));
+    let cyc_a = d.add_part(PartKind::TextBox, para_of("cycle a"));
+    let cyc_b = d.add_part(PartKind::TextBox, para_of("cycle b"));
+    let orphan_head = d.add_part(PartKind::TextBox, para_of("unreached head"));
+    let orphan_tail = d.add_part(PartKind::TextBox, para_of("unreached tail"));
+    let dangling_holder = d.add_part(PartKind::TextBox, para_of("dangling link"));
+
+    d.body.extend(box_para(a, 1));
+    d.body.extend(box_para(cyc_a, 2));
+    d.body.extend(box_para(dangling_holder, 3));
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    d.parts.get_mut(&b).unwrap().body.next = Some(c);
+    d.parts.get_mut(&b).unwrap().blocks.extend(box_para(nested_in_b, 4));
+    d.parts.get_mut(&cyc_a).unwrap().body.next = Some(cyc_b);
+    d.parts.get_mut(&cyc_b).unwrap().body.next = Some(cyc_a);
+    d.parts.get_mut(&orphan_head).unwrap().body.next = Some(orphan_tail);
+    d.parts.get_mut(&dangling_holder).unwrap().body.next = Some(9999);
+
+    assert_eq!(d.prune_text_boxes(), 2);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![a, b, c, nested_in_b, cyc_a, cyc_b, dangling_holder]);
+    assert_eq!(d.parts[&a].body.next, Some(b));
+    assert_eq!(d.parts[&b].body.next, Some(c));
+    assert_eq!(d.plain_text(StoryRef::Part(b)), "continuation\ncell");
+    assert_eq!(d.plain_text(StoryRef::Part(c)), "tail");
+    assert_eq!(d.parts[&dangling_holder].body.next, None, "dangling link cleared when unreached boxes prune");
+    assert_eq!(d.prune_text_boxes(), 0);
+}
+
 /// `blocks` in the only cell of `levels` tables, each nested in the next.
 fn nested_tables(levels: usize, blocks: Blocks) -> Blocks {
     (0..levels).fold(blocks, |inner, _| {
