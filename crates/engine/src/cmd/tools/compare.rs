@@ -2023,19 +2023,67 @@ fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
     out.touch();
 }
 
+/// Whether two tables have the same structural shell (grid columns, content controls, row count)
+/// so table properties can be compared and rows paired positionally.
+fn table_shell_compatible(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table) -> bool {
+    a.grid == b.grid && a.controls == b.controls && a.rows.len() == b.rows.len()
+}
+
+/// Whether two table rows have the same structural layout (content controls, leading/trailing grid
+/// skips, cell count) so row properties can be compared and cells paired positionally.
+fn row_shell_compatible(a: &wordcraft_doc::table::Row, b: &wordcraft_doc::table::Row) -> bool {
+    a.controls == b.controls
+        && a.props.grid_before == b.props.grid_before
+        && a.props.grid_after == b.props.grid_after
+        && a.cells.len() == b.cells.len()
+}
+
+/// Number of immediately following rows continuing a vertical merge at `[grid_col..grid_col+span)`.
+fn vmerge_continue_rows(following: &[wordcraft_doc::table::Row], grid_col: usize, span: usize) -> usize {
+    let mut count = 0usize;
+    for row in following {
+        let mut x = row.first_grid();
+        let mut continues = false;
+        if grid_col >= x {
+            for cell in &row.cells {
+                let cspan = cell.span();
+                let end = x.saturating_add(cspan);
+                if grid_col < end {
+                    continues = x == grid_col && cspan == span && cell.props.vmerge == wordcraft_doc::props::VMerge::Continue;
+                    break;
+                }
+                x = end;
+            }
+        }
+        if !continues {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Preserves destination-side base `fmt_change` records on a media-identical matched table `out`
 /// wherever structure and visible properties match `base`, across table, row (including row
 /// exceptions), cell, paragraph, paragraph-mark, run, and nested-table levels.
 fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table) {
     let mut stack = vec![(base, out)];
     while let Some((ta, tb)) = stack.pop() {
+        if !table_shell_compatible(ta, tb) {
+            continue;
+        }
         if let Some(ch) = preserve_base_fmt(&ta.props, &tb.props, strip_table_props, |t| &t.fmt_change) {
             tb.props.fmt_change = Some(ch);
         }
-        if ta.rows.len() != tb.rows.len() {
-            continue;
-        }
-        for (ra, rb) in ta.rows.iter().zip(&mut tb.rows) {
+        let mut tb_tail = tb.rows.as_mut_slice();
+        for (r, ra) in ta.rows.iter().enumerate() {
+            let Some((rb, tb_rest)) = std::mem::take(&mut tb_tail).split_first_mut() else {
+                break;
+            };
+            tb_tail = tb_rest;
+            if !row_shell_compatible(ra, rb) {
+                continue;
+            }
             if let Some(ch) = preserve_base_fmt(&ra.props, &rb.props, strip_row_props, |r| &r.fmt_change) {
                 rb.props.fmt_change = Some(ch);
             }
@@ -2044,10 +2092,21 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
             {
                 eb.fmt_change = Some(ch);
             }
-            if ra.cells.len() != rb.cells.len() {
-                continue;
-            }
+            let ta_rest = ta.rows.get(r + 1..).unwrap_or_default();
+            let (mut col_a, mut col_b) = (ra.first_grid(), rb.first_grid());
             for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+                let (span_a, span_b) = (ca.span(), cb.span());
+                let cell_compat = col_a == col_b
+                    && ca.controls == cb.controls
+                    && span_a == span_b
+                    && ca.props.vmerge == cb.props.vmerge
+                    && (ca.props.vmerge == wordcraft_doc::props::VMerge::None
+                        || vmerge_continue_rows(ta_rest, col_a, span_a) == vmerge_continue_rows(tb_tail, col_b, span_b));
+                col_a = col_a.saturating_add(span_a);
+                col_b = col_b.saturating_add(span_b);
+                if !cell_compat {
+                    continue;
+                }
                 if let Some(ch) = preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |c| &c.fmt_change) {
                     cb.props.fmt_change = Some(ch);
                 }
@@ -2061,7 +2120,9 @@ fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut
                                 preserve_base_para_fmt_changes(pa, pb);
                             }
                         }
-                        (Block::Table(nested_a), Block::Table(_)) if table_has_fmt_changes(nested_a) => {
+                        (Block::Table(nested_a), Block::Table(nested_b))
+                            if table_has_fmt_changes(nested_a) && table_shell_compatible(nested_a, nested_b) =>
+                        {
                             if let Block::Table(nested_b) = Arc::make_mut(bb) {
                                 stack.push((nested_a, nested_b));
                             }
