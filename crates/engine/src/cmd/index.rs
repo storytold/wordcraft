@@ -155,10 +155,11 @@ fn has_index(s: &Session, main: bool) -> bool {
     })
 }
 
-/// Refuses Insert and Update Index when the document's only index is one they can't rebuild,
-/// rather than adding a second index or reporting an update that didn't happen.
+/// Refuses Insert and Update Index when the document has an index they can't rebuild, even beside
+/// one in the main text, rather than adding a second index or reporting an update that left it
+/// unchanged.
 fn check_index_reachable(s: &Session) -> Result<(), CmdError> {
-    if !has_index(s, true) && has_index(s, false) {
+    if has_index(s, false) {
         return Err(CmdError::Failed(
             "the index is in a table, text box, header or footer, where it can't be updated; move it into the main text, then use Update Index"
                 .into(),
@@ -581,6 +582,24 @@ End.",
             assert_eq!(indexes(&s), 1, "INDEX fields after Insert Index");
             assert!(s.run("references.updateIndex", &json!({})).is_err(), "Update Index reports the index it can't rebuild");
         }
+    }
+
+    /// #3670: an index in a table is refused even when the main text also has one, so the update
+    /// can't report success and leave the table's index as it was.
+    #[test]
+    fn an_index_in_a_table_is_refused_beside_one_in_the_main_text() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("references.markEntry", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        let cell = s.doc.para_paths(StoryRef::Body).into_iter().find(|path| path.depth() > 0).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &cell).unwrap();
+        p.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default()).unwrap();
+        assert!(s.run("references.index", &json!({"columns": 2})).is_err());
+        assert!(s.run("references.updateIndex", &json!({})).is_err());
     }
 
     /// #3670: only the headers a page shows count. An INDEX in a first-page header is out of
