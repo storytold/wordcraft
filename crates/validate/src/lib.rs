@@ -450,9 +450,10 @@ pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE",
 /// or `http://schemas.microsoft.com/office/2011/relationships/package`).
 /// Measured (#7642, 2026-11-28, comments 7242181660 and 7246625419): Windows
 /// Word refused the document (0x800A1401) and Word for the web forced a
-/// read-only "Document corrupted" view without rendering the chart, both with
-/// and without `mc:AlternateContent`, for both package URIs; charts with
-/// embedded `c:externalData` opened cleanly on both consumers.
+/// read-only "Document corrupted" view without rendering the chart — for the
+/// 2006 URI in both plain and `mc:AlternateContent` forms, and for the 2011
+/// URI in plain form; charts with embedded `c:externalData` opened cleanly on
+/// both consumers.
 pub(crate) const CHART_EXTERNAL_DATA: RuleSpec = RuleSpec { id: "CHART-EXTERNAL-DATA", severity: Severity::Error, evidence: Evidence::Observed };
 /// `BOOKMARK-COUNT`: more than 16,380 bookmarks while settings carries
 /// `w:uiCompat97to2003`. MS-OI29500 Part 1 §17.13.6 note (b): Word fails to
@@ -2256,10 +2257,11 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
 /// resolves to `TargetMode="External"` with one of the two exact measured package
 /// relationship type URIs ([`CHART_EXTERNAL_DATA_REL_TYPE_2006`] or
 /// [`CHART_EXTERNAL_DATA_REL_TYPE_2011`]). Measured (#7642, 2026-11-28,
-/// comments 7242181660 and 7246625419): Windows Word refuses the document (0x800A1401)
-/// and Word for the web forces a read-only "Document corrupted" view without rendering the
-/// chart, both with and without `mc:AlternateContent`, for both package URIs; charts with
-/// embedded `c:externalData` open cleanly on both consumers.
+/// comments 7242181660 and 7246625419): Windows Word refused the document (0x800A1401)
+/// and Word for the web forced a read-only "Document corrupted" view without rendering the
+/// chart — for the 2006 URI in both plain and `mc:AlternateContent` forms, and for the
+/// 2011 URI in plain form; charts with embedded `c:externalData` opened cleanly on both
+/// consumers.
 ///
 /// An unresolved `c:externalData` relationship id is owned by `REL-REF-MISSING`, not
 /// this rule; this check judges only a resolved relationship matching
