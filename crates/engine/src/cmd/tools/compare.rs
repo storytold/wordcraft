@@ -1883,7 +1883,8 @@ fn remap_note_refs(b: &Block, map: &std::collections::HashMap<u32, u32>, depth: 
 }
 
 /// Emit a matched (`Op::Same`) table pair into `out`. Layout-only or media-identical matches keep
-/// the revised table as on `main`; tables with media differences are diffed cell by cell when
+/// the revised table as on `main` while preserving destination-side base `fmt_change` records
+/// wherever visible properties match; tables with media differences are diffed cell by cell when
 /// compatible and within [`wordcraft_doc::table::MAX_TABLE_DEPTH`], or otherwise preserve the
 /// original table and its media and record a `"tables"` fallback in `notHonoured` without
 /// emitting duplicate table shells.
@@ -1897,7 +1898,14 @@ fn diff_matched_table(
 ) {
     if ta == tb || table_media_keys(ta) == table_media_keys(tb) {
         if let Some(x) = b {
-            out.push(strip_arc_block_revisions(x));
+            let mut blk = strip_arc_block_revisions(x);
+            if ctx.opts.formatting
+                && table_has_fmt_changes(ta)
+                && let Block::Table(t) = Arc::make_mut(&mut blk)
+            {
+                preserve_base_table_fmt_changes(ta, t);
+            }
+            out.push(blk);
         } else if let Some(x) = a {
             out.push(strip_arc_block_text_revisions(x));
         }
@@ -1910,6 +1918,159 @@ fn diff_matched_table(
             out.push(strip_arc_block_revisions(x));
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
+    }
+}
+
+/// Whether `p` carries any formatting revision record (`fmt_change`).
+fn para_has_fmt_changes(p: &Paragraph) -> bool {
+    p.mark.fmt_change.is_some()
+        || p.props.fmt_change.is_some()
+        || p.section.as_ref().is_some_and(|s| s.fmt_change.is_some())
+        || p.runs.iter().any(|r| r.props.fmt_change.is_some())
+}
+
+/// Whether `t` (or any nested table or paragraph inside it) carries any formatting revision record.
+fn table_has_fmt_changes(t: &wordcraft_doc::table::Table) -> bool {
+    let mut stack = vec![t];
+    while let Some(tbl) = stack.pop() {
+        if tbl.props.fmt_change.is_some() {
+            return true;
+        }
+        for row in &tbl.rows {
+            if row.props.fmt_change.is_some() || row.props.exceptions.as_ref().is_some_and(|ex| ex.fmt_change.is_some()) {
+                return true;
+            }
+            for cell in &row.cells {
+                if cell.props.fmt_change.is_some() {
+                    return true;
+                }
+                for blk in &cell.blocks {
+                    match &**blk {
+                        Block::Para(p) if para_has_fmt_changes(p) => return true,
+                        Block::Table(nested) => stack.push(nested),
+                        Block::Para(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Strip revision bookkeeping and content-only header/footer slots from section properties for
+/// formatting comparison (mirroring `fmt_revisions::strip_section`).
+fn strip_section_props(s: &wordcraft_doc::section::SectionProps) -> wordcraft_doc::section::SectionProps {
+    wordcraft_doc::section::SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
+}
+
+/// Returns `base`'s `fmt_change` (preserving its destination revision index) when `out` has no
+/// `fmt_change` and both sides have identical visible formatting after `strip`, mirroring the
+/// equal-formatting branch of `fmt_revisions::Recorder::change_values`.
+fn preserve_base_fmt<T: Clone + PartialEq>(
+    base: &T,
+    out: &T,
+    strip: fn(&T) -> T,
+    get: fn(&T) -> &Option<Box<wordcraft_doc::props::PropChange<T>>>,
+) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
+    let had = get(base).as_ref()?;
+    (get(out).is_none() && strip(base) == strip(out)).then(|| had.clone())
+}
+
+/// Preserves base-side formatting revision records on `out` (same text as `base`) at run,
+/// paragraph-mark, paragraph, and section levels wherever visible properties match.
+fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
+    let mut runs = Vec::new();
+    let (rb, ra): (Vec<_>, Vec<_>) = (base.run_ranges().collect(), out.run_ranges().collect());
+    let (mut i, mut j) = (0, 0);
+    while let (Some((x, pb)), Some((y, pa))) = (rb.get(i), ra.get(j)) {
+        let (from, to) = (x.start.max(y.start), x.end.min(y.end));
+        if from < to
+            && let Some(want) = preserve_base_fmt(*pb, *pa, CharProps::formatting, |c| &c.fmt_change)
+        {
+            runs.push((from, to, want));
+        }
+        if x.end <= y.end {
+            i += 1;
+        }
+        if y.end <= x.end {
+            j += 1;
+        }
+    }
+    let mark = preserve_base_fmt(&base.mark, &out.mark, CharProps::formatting, |c| &c.fmt_change);
+    let props = preserve_base_fmt(&base.props, &out.props, wordcraft_doc::props::ParaProps::formatting, |p| &p.fmt_change);
+    let section = match (base.section.as_deref(), out.section.as_deref()) {
+        (Some(sb), Some(sa)) => preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change),
+        _ => None,
+    };
+    if runs.is_empty() && mark.is_none() && props.is_none() && section.is_none() {
+        return;
+    }
+    for (from, to, want) in runs {
+        let _ = out.format(from, to, &|c| c.fmt_change = Some(want.clone()));
+    }
+    if let Some(m) = mark {
+        out.mark.fmt_change = Some(m);
+    }
+    if let Some(p) = props {
+        out.props.fmt_change = Some(p);
+    }
+    if let Some(s) = section
+        && let Some(sa) = out.section.as_deref_mut()
+    {
+        sa.fmt_change = Some(s);
+    }
+    out.normalize();
+    out.touch();
+}
+
+/// Preserves destination-side base `fmt_change` records on a media-identical matched table `out`
+/// wherever structure and visible properties match `base`, across table, row (including row
+/// exceptions), cell, paragraph, paragraph-mark, run, and nested-table levels.
+fn preserve_base_table_fmt_changes(base: &wordcraft_doc::table::Table, out: &mut wordcraft_doc::table::Table) {
+    let mut stack = vec![(base, out)];
+    while let Some((ta, tb)) = stack.pop() {
+        if let Some(ch) = preserve_base_fmt(&ta.props, &tb.props, strip_table_props, |t| &t.fmt_change) {
+            tb.props.fmt_change = Some(ch);
+        }
+        if ta.rows.len() != tb.rows.len() {
+            continue;
+        }
+        for (ra, rb) in ta.rows.iter().zip(&mut tb.rows) {
+            if let Some(ch) = preserve_base_fmt(&ra.props, &rb.props, strip_row_props, |r| &r.fmt_change) {
+                rb.props.fmt_change = Some(ch);
+            }
+            if let (Some(ea), Some(eb)) = (ra.props.exceptions.as_deref(), rb.props.exceptions.as_deref_mut())
+                && let Some(ch) = preserve_base_fmt(ea, eb, strip_table_props, |t| &t.fmt_change)
+            {
+                eb.fmt_change = Some(ch);
+            }
+            if ra.cells.len() != rb.cells.len() {
+                continue;
+            }
+            for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+                if let Some(ch) = preserve_base_fmt(&ca.props, &cb.props, strip_cell_props, |c| &c.fmt_change) {
+                    cb.props.fmt_change = Some(ch);
+                }
+                if ca.blocks.len() != cb.blocks.len() {
+                    continue;
+                }
+                for (ba, bb) in ca.blocks.iter().zip(&mut cb.blocks) {
+                    match (&**ba, &**bb) {
+                        (Block::Para(pa), Block::Para(pb)) if pa.text == pb.text && para_has_fmt_changes(pa) => {
+                            if let Block::Para(pb) = Arc::make_mut(bb) {
+                                preserve_base_para_fmt_changes(pa, pb);
+                            }
+                        }
+                        (Block::Table(nested_a), Block::Table(_)) if table_has_fmt_changes(nested_a) => {
+                            if let Block::Table(nested_b) = Arc::make_mut(bb) {
+                                stack.push((nested_a, nested_b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
