@@ -1996,3 +1996,80 @@ fn compare_matched_table_row_offset_and_nested_structure_mismatch_guards() {
     assert_eq!(rej_inner.rows[0].cells[0].props.shading, Some(shade), "Reject All keeps inner cell shading");
     assert_eq!(rej_nested.doc.para(StoryRef::Body, &nested_leaf_path).unwrap().props_of_char(0).bold, Some(true));
 }
+
+#[test]
+fn compare_equal_paragraph_preserves_matching_section_format_revision() {
+    let make_two_section_doc = |margin_left: f32, old_margin_left: Option<(f32, &str)>| {
+        let mut doc = Document::new();
+        let mut s0 = wordcraft_doc::section::SectionProps { margin_left, ..Default::default() };
+        if let Some((old_ml, author)) = old_margin_left {
+            let rev_id = doc.revisions.len() as u32;
+            doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, author, "2026-01-01T00:00:00Z"));
+            let old_s = wordcraft_doc::section::SectionProps { margin_left: old_ml, ..Default::default() };
+            s0.fmt_change = wordcraft_doc::props::PropChange::boxed(rev_id, old_s);
+        }
+        let mut p0 = Paragraph::with_text("First section text.", CharProps::default());
+        p0.section = Some(Box::new(s0));
+        let p1 = Paragraph::with_text("Second section text.", CharProps::default());
+        doc.body = vec![para_block(p0), para_block(p1)];
+        doc
+    };
+
+    // 1. Self-compare of a two-section DOCX carrying a pending sectPrChange (author "Prior"):
+    //    record is preserved with destination index 0 and 0 new changes; Reject All restores old
+    //    margins and Accept All keeps new margins.
+    let base_doc = make_two_section_doc(50.0, Some((72.0, "Prior")));
+    let path = save_temp_docx(&base_doc, "equal-para-sect-self");
+    let reopened = crate::io::open_path(&path).unwrap();
+    let reopened_ch = reopened.body[0].as_para().unwrap().section.as_deref().unwrap().fmt_change.as_ref().expect("DOCX keeps sectPrChange");
+    assert_eq!(reopened_ch.rev, 0);
+    assert_eq!(reopened.revisions[0].author, "Prior");
+
+    let mut cmp_self = Session::new(reopened);
+    let res_self = cmp_self.run("review.compare", &json!({"path": path.to_string_lossy(), "author": "Compare Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(res_self["changes"], 0, "preserving matching base sectPrChange must not increment changes: {res_self}");
+    assert_all_revision_indices_valid(&cmp_self.doc);
+    let out_s0 = cmp_self.doc.body[0].as_para().unwrap().section.as_deref().unwrap();
+    let out_ch = out_s0.fmt_change.as_ref().expect("base sectPrChange preserved on equal-paragraph self-compare");
+    assert_eq!(out_ch.rev, 0);
+    assert_eq!(cmp_self.doc.revisions[out_ch.rev as usize].author, "Prior");
+    assert_eq!(out_ch.old.margin_left, 72.0);
+
+    let mut rej_self = Session::new(cmp_self.doc.clone());
+    rej_self.run("review.rejectAll", &json!({})).unwrap();
+    let rej_s0 = rej_self.doc.body[0].as_para().unwrap().section.as_deref().unwrap();
+    assert_eq!(rej_s0.margin_left, 72.0, "Reject All must restore old section margins");
+    assert!(rej_s0.fmt_change.is_none());
+
+    let mut acc_self = Session::new(cmp_self.doc.clone());
+    acc_self.run("review.acceptAll", &json!({})).unwrap();
+    let acc_s0 = acc_self.doc.body[0].as_para().unwrap().section.as_deref().unwrap();
+    assert_eq!(acc_s0.margin_left, 50.0, "Accept All must keep new section margins");
+    assert!(acc_s0.fmt_change.is_none());
+
+    // 2. Same visible section properties with a foreign sectPrChange on the revised side: base's
+    //    destination record wins and foreign record is stripped.
+    let rev_foreign_same = make_two_section_doc(50.0, Some((36.0, "Foreign")));
+    let (cmp_same, res_same) = compare_docs(&base_doc, &rev_foreign_same, "equal-para-sect-same");
+    assert_eq!(res_same["changes"], 0, "matching visible sections with base record report 0 changes: {res_same}");
+    assert_all_revision_indices_valid(&cmp_same.doc);
+    let kept_ch = cmp_same.doc.body[0].as_para().unwrap().section.as_deref().unwrap().fmt_change.as_ref().expect("base sectPrChange preserved");
+    assert_eq!(kept_ch.rev, 0);
+    assert_eq!(cmp_same.doc.revisions[kept_ch.rev as usize].author, "Prior");
+    assert_eq!(kept_ch.old.margin_left, 72.0, "foreign old margin must not leak");
+
+    // 3. Differing visible section properties: revised foreign sectPrChange stays stripped and
+    //    base's sectPrChange is not attached to the differing section.
+    let rev_diff = make_two_section_doc(36.0, Some((90.0, "Foreign")));
+    let (cmp_diff, res_diff) = compare_docs(&base_doc, &rev_diff, "equal-para-sect-diff");
+    assert_eq!(res_diff["changes"], 0);
+    assert_all_revision_indices_valid(&cmp_diff.doc);
+    let diff_s0 = cmp_diff.doc.body[0].as_para().unwrap().section.as_deref().unwrap();
+    assert_eq!(diff_s0.margin_left, 36.0);
+    assert!(diff_s0.fmt_change.is_none(), "differing section must keep revised sectPrChange stripped");
+
+    let mut rej_diff = Session::new(cmp_diff.doc.clone());
+    rej_diff.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej_diff.doc.body[0].as_para().unwrap().section.as_deref().unwrap().margin_left, 36.0);
+}

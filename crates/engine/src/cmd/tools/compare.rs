@@ -979,11 +979,16 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     } else {
                         let mut p = pb.clone();
                         strip_para_revisions(&mut p);
-                        if ctx.opts.formatting
-                            && pa.text == p.text
-                            && crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date)
-                        {
-                            ctx.changes = ctx.changes.saturating_add(1);
+                        if ctx.opts.formatting && pa.text == p.text {
+                            if crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date) {
+                                ctx.changes = ctx.changes.saturating_add(1);
+                            }
+                            if let (Some(sb), Some(sa)) = (pa.section.as_deref(), p.section.as_deref_mut())
+                                && let Some(ch) = preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change)
+                            {
+                                sa.fmt_change = Some(ch);
+                                p.touch();
+                            }
                         }
                         out.push(para_block(p));
                     }
