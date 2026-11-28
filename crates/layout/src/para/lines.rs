@@ -175,8 +175,8 @@ impl<'e> Breaker<'e> {
         let width = env.width.max(MIN_LINE_WIDTH);
         let settings = &env.doc.settings;
         let grid = Some(env.grid).filter(|g| g.line.is_some() && rp.snap_to_grid);
-        // Multiple spacing accounts for the tallest run; `close_line` checks any taller measured
-        // content against exclusions before storing the line.
+        // Keep a paragraph-wide estimate for layout probes; each row starts with its current
+        // content's estimate and `close_line` rechecks a taller measured line.
         let mark_natural = pl.styles.get(mark_style as usize).map(|st| st.ascent + st.descent).unwrap_or(14.0);
         let natural = if matches!(rp.line_spacing, LineSpacing::Multiple(_)) {
             pl.styles
@@ -195,7 +195,7 @@ impl<'e> Breaker<'e> {
             _ => natural,
         }
         .max(1.0);
-        Breaker {
+        let mut breaker = Breaker {
             level,
             mark_style,
             exclusions,
@@ -224,7 +224,7 @@ impl<'e> Breaker<'e> {
             grid,
             bidi: rp.bidi || !pl.bidi_levels.is_empty(),
             est_h,
-            row_h: est_h,
+            row_h: 1.0,
             // Exact spacing fixes the table-contact boundary even when the mark has other metrics.
             table_h: if let LineSpacing::Exactly(h) = rp.line_spacing { h } else { est_h },
             rp,
@@ -240,7 +240,9 @@ impl<'e> Breaker<'e> {
             skipped: 0,
             joined: env.joined,
             wrapped_tab: None,
-        }
+        };
+        breaker.reset_row_height(pl);
+        breaker
     }
 
     /// The first line's start: a joined paragraph's first line pushed below the shared line (its
@@ -297,8 +299,8 @@ impl<'e> Breaker<'e> {
         if matches!(self.rp.line_spacing, LineSpacing::Exactly(_)) { self.table_h } else { self.row_h }
     }
 
-    fn reset_row_height(&mut self) {
-        self.row_h = self.est_h;
+    fn reset_row_height(&mut self, pl: &ParaLayout) {
+        self.row_h = self.measure(pl, (self.i, (self.i + 1).min(self.n))).height.max(1.0);
     }
 
     /// Scan a line, skipping spans too narrow for its first word.
@@ -309,7 +311,7 @@ impl<'e> Breaker<'e> {
             if !sc.skip {
                 return sc;
             }
-            self.skip_row(&sc);
+            self.skip_row(pl, &sc);
         }
     }
 
@@ -374,7 +376,7 @@ impl<'e> Breaker<'e> {
 
     /// The first word doesn't fit the span beside a floating object: try the row's next span,
     /// or the next row.
-    fn skip_row(&mut self, sc: &Scan) {
+    fn skip_row(&mut self, pl: &ParaLayout, sc: &Scan) {
         self.skipped += 1;
         if !self.row_rest.is_empty() {
             return;
@@ -390,7 +392,7 @@ impl<'e> Breaker<'e> {
                 .reduce(f32::min)
                 .unwrap_or(self.top + self.row_h)
         };
-        self.reset_row_height();
+        self.reset_row_height(pl);
     }
 
     /// Finish the line scanned: lay out its clusters, measure and align it, and add it.
@@ -423,7 +425,7 @@ impl<'e> Breaker<'e> {
                         row_end
                     };
                     self.row_rest.clear();
-                    self.reset_row_height();
+                    self.reset_row_height(pl);
                     sc = self.scan_line(pl);
                     continue;
                 }
@@ -440,6 +442,16 @@ impl<'e> Breaker<'e> {
                     self.row_h = v.height;
                     self.row_rest = spans.as_ref().ok().into_iter().flat_map(|spans| spans.iter().skip(current + 1).copied()).collect();
                 } else {
+                    let line_width = (content_end(pl, &sc, c1) - sc.line_start_x).max(0.0);
+                    let fits = spans.as_ref().is_ok_and(|spans| spans.iter().any(|(left, right)| *right - *left + 0.01 >= line_width));
+                    if fits {
+                        // The measured line meets an exclusion, but it can fit in one of the
+                        // remaining spans. Rebreak it there at this top using its measured height.
+                        self.row_h = v.height;
+                        self.row_rest = spans.as_ref().ok().into_iter().flat_map(|spans| spans.iter().copied()).collect();
+                        sc = self.scan_line(pl);
+                        continue;
+                    }
                     self.top = match spans {
                         Err(below) => below,
                         Ok(_) => {
@@ -453,7 +465,7 @@ impl<'e> Breaker<'e> {
                         }
                     };
                     self.row_rest.clear();
-                    self.reset_row_height();
+                    self.reset_row_height(pl);
                     sc = self.scan_line(pl);
                     continue;
                 }
@@ -709,12 +721,12 @@ impl<'e> Breaker<'e> {
         }
         if self.row_rest.is_empty() {
             let row_height = even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
-            // A joined paragraph's first line shares the row above, whose height can exceed this
-            // paragraph's measured line. Keep the following line below the row estimate used to
-            // place that shared line; `Joint::fit` supplies an exclusion for any remaining border.
+            // A joined paragraph's first line shares the row above. Use its paragraph estimate to
+            // keep the following line below the shared row; `Joint::fit` sizes its exclusion with
+            // the same estimate for any remaining border.
             let shared_height = self.joined && self.row_first == 0 && self.lines.len() == 1;
-            self.top += if shared_height { row_height.max(self.row_h) } else { row_height };
-            self.reset_row_height();
+            self.top += if shared_height { row_height.max(self.est_h) } else { row_height };
+            self.reset_row_height(pl);
         }
         if self.i >= self.n {
             // A paragraph ending with a line break gets an empty last line.

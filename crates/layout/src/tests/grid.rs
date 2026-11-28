@@ -250,3 +250,104 @@ fn multiple_spacing_rechecks_tall_run_and_inline_content_against_floats() {
     assert!(height > 72.0, "inline content must make the line taller than the run-based estimate: {height}");
     assert!(y >= 165.0, "the taller line must start below the shape at 165 pt: {y}");
 }
+
+#[test]
+fn multiple_spacing_uses_the_current_run_for_its_first_row_placement() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, ShapeKind, Wrap};
+    use wordcraft_doc::{CharProps, Paragraph, Pos};
+
+    crate::test_fonts();
+    let small = CharProps { font: Some("Source Sans 3".into()), size: Some(11.0), ..Default::default() };
+    let mut p = Paragraph::with_text("Small\nTall", small.clone());
+    p.format(6, 10, &|c| c.size = Some(50.0)).unwrap();
+    p.mark = small;
+    p.props = wordcraft_doc::props::ParaProps {
+        space_before: Some(0.0),
+        space_after: Some(0.0),
+        line_spacing: Some(LineSpacing::Multiple(1.0)),
+        widow_control: Some(false),
+        ..Default::default()
+    };
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 468.0,
+        h: 50.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y: 88.0, ..Default::default() },
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let lines = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { path, para, y, story: StoryRef::Body, .. } if path.0.len() == 1 => {
+                Some(para.lines.iter().map(|line| y + line.top).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(lines.len(), 2);
+    assert!((lines[0] - 72.0).abs() < 0.01, "the short first row ends before the float: {lines:?}");
+    assert!(lines[1] > 130.0, "the taller second row moves below the float: {lines:?}");
+}
+
+#[test]
+fn a_taller_measured_line_rebreaks_in_a_square_float_span_at_the_same_top() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, ShapeKind, Wrap};
+    use wordcraft_doc::{CharProps, Paragraph, Pos};
+
+    crate::test_fonts();
+    let small = CharProps { font: Some("Source Sans 3".into()), size: Some(11.0), ..Default::default() };
+    let mut p = Paragraph::with_text("AB", small.clone());
+    p.format(1, 2, &|c| c.size = Some(50.0)).unwrap();
+    p.mark = small;
+    p.props = wordcraft_doc::props::ParaProps {
+        space_before: Some(0.0),
+        space_after: Some(0.0),
+        line_spacing: Some(LineSpacing::Multiple(3.0)),
+        widow_control: Some(false),
+        ..Default::default()
+    };
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 160.0,
+        h: 100.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 172.0, y: 114.0, ..Default::default() },
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let (top, height, right) = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { path, para, y, story: StoryRef::Body, .. } if path.0.len() == 1 => {
+                let line = para.lines.first()?;
+                Some((y + line.top, line.height, line.xs.last().copied().unwrap_or(0.0)))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(height > 100.0, "the tall run makes the measured line overlap the float: {height}");
+    assert!((top - 72.0).abs() < 0.01, "the line fits the open span beside the float: {top}");
+    assert!(right <= 172.0, "the rebroken line fits the left span: {right}");
+}
