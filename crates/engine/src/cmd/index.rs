@@ -137,10 +137,11 @@ fn index_field(s: &Session) -> Option<(usize, String)> {
 }
 
 /// Whether an INDEX field (a plain one or a range field, as Word files hold it) sits in the main
-/// text's own paragraphs (`main`), or anywhere else: a table cell, a text box, a header or a
-/// footer. Only an index in the main text is rebuilt.
+/// text's own paragraphs (`main`), or anywhere else a reader sees: a table cell, a text box, a
+/// header or a footer in use. Stored headers and footers no page shows (a first-page header
+/// while Different First Page is off) don't count. Only an index in the main text is rebuilt.
 fn has_index(s: &Session, main: bool) -> bool {
-    std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).any(|story| {
+    s.doc.shown_stories().into_iter().any(|story| {
         s.doc
             .para_paths(story)
             .iter()
@@ -159,7 +160,8 @@ fn has_index(s: &Session, main: bool) -> bool {
 fn check_index_reachable(s: &Session) -> Result<(), CmdError> {
     if !has_index(s, true) && has_index(s, false) {
         return Err(CmdError::Failed(
-            "the index is in a table, text box, header or footer, where it can't be updated; move it into the main text".into(),
+            "the index is in a table, text box, header or footer, where it can't be updated; move it into the main text, then use Update Index"
+                .into(),
         ));
     }
     Ok(())
@@ -168,6 +170,11 @@ fn check_index_reachable(s: &Session) -> Result<(), CmdError> {
 fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
     let instr = index_instr(v);
     check_index_reachable(s)?;
+    // An index Word wrote as a range field is rebuilt by Update Index; Insert Index would add a
+    // second one beside it (#8034).
+    if index_field(s).is_none() && has_index(s, true) {
+        return Err(CmdError::Failed("the document already has an index; use Update Index to rebuild it".into()));
+    }
     match index_field(s) {
         Some((i, _)) => {
             // Settings for the index that is there: a new field code, then rebuild it.
@@ -557,5 +564,62 @@ End.",
             assert_eq!(indexes(&s), 1, "INDEX fields after Insert Index");
             assert!(s.run("references.updateIndex", &json!({})).is_err(), "Update Index reports the index it can't rebuild");
         }
+    }
+
+    /// #3670: only the headers a page shows count. An INDEX in a first-page header is out of
+    /// reach while Different First Page is on, and doesn't block Insert Index while it is off.
+    #[test]
+    fn an_index_in_a_header_blocks_insert_only_while_the_header_is_shown() {
+        let with_header_index = |first: bool, title_page: bool| {
+            let mut d = wordcraft_doc::Document::from_text("Kilns are hot.");
+            let mut p = wordcraft_doc::Paragraph::new();
+            p.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+            p.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
+                .unwrap();
+            let id = d.add_part(wordcraft_doc::PartKind::Header, vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))]);
+            if first {
+                d.last_section.headers.first = Some(id);
+            } else {
+                d.last_section.headers.default = Some(id);
+            }
+            d.last_section.title_page = title_page;
+            let mut s = Session::new(d);
+            s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+            s.run("references.markEntry", &json!({})).unwrap();
+            s.run("caret.docEnd", &json!({})).unwrap();
+            s
+        };
+        let body_has_index = |s: &Session| index_field(s).is_some();
+        // Linked (default) header: shown, so Insert Index is refused.
+        let mut s = with_header_index(false, false);
+        assert!(s.run("references.index", &json!({})).is_err());
+        assert!(!body_has_index(&s));
+        // First-page header with Different First Page off: hidden, so the body gets its index.
+        let mut s = with_header_index(true, false);
+        s.run("references.index", &json!({})).unwrap();
+        assert!(body_has_index(&s));
+        // The same header with Different First Page on is shown again.
+        let mut s = with_header_index(true, true);
+        assert!(s.run("references.index", &json!({})).is_err());
+        assert!(!body_has_index(&s));
+    }
+
+    /// An index Word wrote as a range field in the main text is rebuilt by Update Index; Insert
+    /// Index says so instead of adding a second one (#8034).
+    #[test]
+    fn insert_index_leaves_a_range_field_index_in_the_main_text_to_update_index() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("references.markEntry", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let end = p.len();
+        p.insert_object(end, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(end, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
+        let before = s.doc.body.len();
+        assert!(s.run("references.index", &json!({})).is_err());
+        assert_eq!(s.doc.body.len(), before, "no second index was added");
+        assert!(s.run("references.updateIndex", &json!({})).is_ok());
     }
 }
