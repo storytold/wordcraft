@@ -180,11 +180,28 @@ pub(crate) struct CappedText {
     held: Vec<usize>,
     /// A line break held back at the top level, dropped if nothing follows it.
     newline: bool,
+    /// Keep U+FFFC too.
+    keep_obj: bool,
+    /// Keep nothing, and set [`Self::cut`] at the first character that is neither whitespace nor
+    /// U+FFFC.
+    text_only: bool,
 }
 
 impl CappedText {
     pub(crate) fn new(max_chars: usize) -> Self {
-        Self { out: String::new(), left: max_chars, cut: false, held: Vec::new(), newline: false }
+        Self { out: String::new(), left: max_chars, cut: false, held: Vec::new(), newline: false, keep_obj: false, text_only: false }
+    }
+
+    /// A walk that sets [`Self::cut`] at the first real character (not whitespace or U+FFFC)
+    /// [`text_of`] would write.
+    pub(crate) fn first_text() -> Self {
+        Self { text_only: true, ..Self::new(0) }
+    }
+
+    /// A walk that keeps nothing and sets [`Self::cut`] at the first character [`text_of`] would
+    /// write, U+FFFC included, less the last line break: it tells whether that text is empty.
+    pub(crate) fn probe() -> Self {
+        Self { keep_obj: true, ..Self::new(0) }
     }
 
     /// The text kept, and whether more followed it.
@@ -222,6 +239,10 @@ impl CappedText {
     }
 
     fn emit(&mut self, c: char) {
+        if self.text_only {
+            self.cut |= !c.is_whitespace() && c != para::OBJ;
+            return;
+        }
         if c == '\n' {
             if std::mem::replace(&mut self.newline, true) {
                 self.keep('\n');
@@ -231,7 +252,7 @@ impl CappedText {
         if std::mem::take(&mut self.newline) {
             self.keep('\n');
         }
-        if c != para::OBJ {
+        if c != para::OBJ || self.keep_obj {
             self.keep(c);
         }
     }

@@ -1130,14 +1130,15 @@ impl Document {
     /// For `a` and `b` in one block list (as a range field's markers are), the first `max_chars`
     /// characters of the plain text of [`Self::copy_range`]`(a, b)`, U+FFFC left out, read in
     /// place: nothing past them is copied or walked. True when more text follows them. `None` when
-    /// the two are in different stories or block lists.
+    /// the two are in different stories or block lists. A body with no real text past leading
+    /// whitespace is read to its end to tell whether the copy gives its text boxes' text instead.
     pub fn range_text(&self, a: &Pos, b: &Pos, max_chars: usize) -> Option<(String, bool)> {
         let (a, b) = order(a, b);
         if a.story != b.story || a.path.parent() != b.path.parent() {
             return None;
         }
-        let mut t = crate::text_walk::CappedText::new(max_chars);
-        if let Some(bl) = self.container(a.story, &a.path) {
+        let body = |t: &mut crate::text_walk::CappedText| {
+            let Some(bl) = self.container(a.story, &a.path) else { return };
             for i in a.path.last()..=b.path.last() {
                 let Some(blk) = bl.get(i) else { break };
                 if t.cut {
@@ -1152,8 +1153,92 @@ impl Document {
                     Block::Table(_) => t.block(blk, 0),
                 }
             }
+        };
+        let mut t = crate::text_walk::CappedText::new(max_chars);
+        body(&mut t);
+        let (text, more) = t.finish();
+        if text.chars().any(|c| !c.is_whitespace()) {
+            return Some((text, more));
+        }
+        if more {
+            // Only whitespace so far: real text further on makes the body the result, and so does
+            // a document without text boxes.
+            if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
+                return Some((text, more));
+            }
+            let mut rest = crate::text_walk::CappedText::first_text();
+            body(&mut rest);
+            if rest.cut {
+                return Some((text, more));
+            }
+        }
+        // The body has no real text, so the copy's plain text is the text of its non-empty text
+        // boxes joined by line breaks ([`Fragment::plain_text`]), read here in order with the
+        // same cap; with none, it is the body's.
+        let mut t = crate::text_walk::CappedText::new(max_chars);
+        let mut any = false;
+        self.each_para_in_range(&a, &b, &mut |p, from, to| {
+            let mut k = 0usize;
+            for (i, c) in p.text.char_indices() {
+                if i >= to || t.cut {
+                    break;
+                }
+                crate::work::steps(1);
+                if c != OBJ {
+                    continue;
+                }
+                if i >= from
+                    && let Some(o) = p.objects.get(k)
+                {
+                    for id in o.text_boxes() {
+                        if t.cut {
+                            break;
+                        }
+                        let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox) else { continue };
+                        // A part whose plain text is empty is left out.
+                        let mut probe = crate::text_walk::CappedText::probe();
+                        for blk in &part.blocks {
+                            if probe.cut {
+                                break;
+                            }
+                            probe.block(blk, 0);
+                        }
+                        if !probe.cut {
+                            continue;
+                        }
+                        any = true;
+                        for blk in &part.blocks {
+                            if t.cut {
+                                break;
+                            }
+                            t.block(blk, 0);
+                        }
+                    }
+                }
+                k += 1;
+            }
+        });
+        if !any {
+            return Some((text, more));
         }
         Some(t.finish())
+    }
+
+    /// For ordered `a` and `b` in one block list, each paragraph `a..b` covers with the byte range
+    /// of it that lies inside, tables' paragraphs whole.
+    fn each_para_in_range(&self, a: &Pos, b: &Pos, f: &mut dyn FnMut(&Paragraph, usize, usize)) {
+        let Some(bl) = self.container(a.story, &a.path) else { return };
+        for i in a.path.last()..=b.path.last() {
+            let Some(blk) = bl.get(i) else { break };
+            match &**blk {
+                Block::Para(p) => {
+                    let to = if i == b.path.last() { b.off } else { p.len() };
+                    let from = if i == a.path.last() { a.off } else { 0 };
+                    f(p, from, to);
+                }
+                Block::Table(_) => each_para(blk, 0, &mut |p| f(p, 0, p.len())),
+            }
+        }
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.

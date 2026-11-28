@@ -138,6 +138,52 @@ fn range_text_is_the_start_of_the_copied_text() {
     t.rows[1].cells[1].blocks.insert(0, Arc::new(Block::Table(inner)));
     t.rows[1].cells[1].blocks.push(crate::para_block(Paragraph::with_text("d", CharProps::default())));
     d.insert_block(StoryRef::Body, &Path::top(2), Block::Table(t)).unwrap();
+    assert_range_text_is_the_copied_text(&d);
+    // A range holding only a text box gives the box's text, as its copy does; body text next to
+    // a box gives the body text.
+    let mut d = doc(&["", "x"]);
+    text_box(&mut d, &Pos::body(0, 0), "Bøx one");
+    text_box(&mut d, &Pos::body(1, 1), "Box two");
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 3), Some(("Bøx".into(), true)));
+    assert_eq!(d.range_text(&Pos::body(1, 0), &Pos::body(1, 4), 9), Some(("x".into(), false)));
+    assert_range_text_is_the_copied_text(&d);
+    // More spaces than the limit before a box still give the box's text; real text after them
+    // gives the body's.
+    let mut d = doc(&["   ", "  y"]);
+    text_box(&mut d, &Pos::body(0, 3), "Box");
+    text_box(&mut d, &Pos::body(1, 3), "Other");
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 6), 2), Some(("Bo".into(), true)));
+    assert_eq!(d.range_text(&Pos::body(1, 0), &Pos::body(1, 6), 1), Some((" ".into(), true)));
+    assert_range_text_is_the_copied_text(&d);
+    // A box whose only text is a field result of U+FFFC still counts as a box with text.
+    let mut d = doc(&[""]);
+    let mut p = Paragraph::new();
+    let obj =
+        InlineObject::Field { instr: "AUTHOR".into(), result: "\u{FFFC}".into(), locked: false, dirty: false, code: false, form: String::new() };
+    p.insert_object(0, obj, &CharProps::default()).unwrap();
+    let mut cell = Table::new(1, 1, 100.0);
+    cell.rows[0].cells[0].blocks = vec![para_block(p.clone())];
+    let id = d.add_part(PartKind::TextBox, vec![para_block(p)]);
+    d.insert_object(&Pos::body(0, 0), box_shape(Some(id)), &CharProps::default()).unwrap();
+    // The same in a one-cell table.
+    let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(cell))]);
+    d.insert_object(&Pos::body(0, 3), box_shape(Some(id)), &CharProps::default()).unwrap();
+    // A one-cell table holding only a soft line break has no text: the cell drops it.
+    let mut soft = Table::new(1, 1, 100.0);
+    soft.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("\n", CharProps::default()))];
+    let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(soft))]);
+    d.insert_object(&Pos::body(0, 6), box_shape(Some(id)), &CharProps::default()).unwrap();
+    // So has a one-cell table holding an empty two-row table: the cell drops its row breaks.
+    let mut outer = Table::new(1, 1, 100.0);
+    outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(Table::new(2, 1, 50.0)))];
+    let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(outer))]);
+    d.insert_object(&Pos::body(0, 9), box_shape(Some(id)), &CharProps::default()).unwrap();
+    text_box(&mut d, &Pos::body(0, 12), "abc");
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 15), 9), Some(("\n\nabc".into(), false)));
+    assert_range_text_is_the_copied_text(&d);
+}
+
+fn assert_range_text_is_the_copied_text(d: &Document) {
     let mut at = Vec::new();
     for path in d.para_paths(StoryRef::Body) {
         let text = d.para(StoryRef::Body, &path).unwrap().text.clone();
@@ -173,6 +219,25 @@ fn range_text_reads_no_further_than_its_limit() {
         steps
     };
     assert_eq!(cost(80_000), cost(10_000));
+    // So does a range of spaces in a document without text boxes.
+    let space_cost = |n: usize| {
+        let d = doc(&[&" ".repeat(n)]);
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, n), 2000).unwrap_or_default());
+        assert_eq!((got.0.chars().count(), got.1), (2000, true));
+        steps
+    };
+    assert_eq!(space_cost(80_000), space_cost(10_000));
+    // So does a range holding only a text box, read from the box.
+    let box_cost = |n: usize| {
+        let mut d = doc(&[""]);
+        text_box(&mut d, &Pos::body(0, 0), &"é".repeat(n));
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 2000).unwrap_or_default());
+        assert_eq!((got.0.chars().count(), got.1), (2000, true));
+        steps
+    };
+    assert_eq!(box_cost(80_000), box_cost(10_000));
 }
 
 /// Shading a pasted paragraph gets from its style is kept as direct shading on an empty unshaded destination (#6157).
