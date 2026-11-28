@@ -476,8 +476,9 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
     };
     let is_box = |doc: &Document, id: u32| doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox);
 
-    // 1. Expand candidate notes/boxes transitively through removed story anchors (e.g. a deleted
-    //    text box holding a footnote reference or a nested text box).
+    // 1. Expand candidate notes/boxes transitively through removed story anchors and text-box
+    //    chain links (e.g. a deleted text box holding a footnote reference, nested text box, or
+    //    `body.next` chain target).
     let mut candidate_notes: std::collections::HashSet<u32> = deleted_notes.into_iter().filter(|&id| is_note(doc, id)).collect();
     let mut candidate_boxes: std::collections::HashSet<u32> = deleted_boxes.into_iter().filter(|&id| is_box(doc, id)).collect();
     let mut expand_queue: Vec<u32> = candidate_notes.iter().chain(candidate_boxes.iter()).copied().collect();
@@ -490,6 +491,11 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
                 collect_object_story_refs(o, Some(part_id), &mut found_notes, &mut found_boxes);
             }
         });
+        if let Some(next_id) = part.body.next
+            && next_id != part_id
+        {
+            found_boxes.insert(next_id);
+        }
         for nid in found_notes {
             if is_note(doc, nid) && candidate_notes.insert(nid) {
                 expand_queue.push(nid);
@@ -557,6 +563,12 @@ fn prune_deleted_story_parts(doc: &mut Document, deleted_notes: std::collections
                 collect_object_story_refs(o, own_part, &mut found_notes, &mut found_boxes);
             }
         });
+        if let Some(part_id) = own_part
+            && let Some(next_id) = doc.parts.get(&part_id).and_then(|p| p.body.next)
+            && next_id != part_id
+        {
+            found_boxes.insert(next_id);
+        }
         for nid in found_notes {
             if is_note(doc, nid) && reachable.insert(nid) {
                 bfs_stories.push(StoryRef::Part(nid));
