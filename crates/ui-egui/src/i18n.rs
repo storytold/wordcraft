@@ -296,13 +296,28 @@ fn non_brazilian_portuguese(tag: &str) -> bool {
 /// The registered language for a locale tag such as `ja_JP.UTF-8` or `zh-Hant-TW`; `None` when
 /// there is no catalog for it. `C`/`POSIX` mean English.
 pub fn lang_from_tag(tag: &str) -> Option<Lang> {
-    if non_brazilian_portuguese(tag) {
+    if non_brazilian_portuguese(tag) || foreign_portuguese_script(tag) {
         return None;
     }
     if european_portuguese(tag) {
         return Lang::from_code("pt-pt");
     }
     I18N.match_tag(tag).and_then(|lang| Lang::from_code(I18N.code(lang)))
+}
+
+/// A Portuguese tag written in another script. A script is never crossed to a Latin catalog, and
+/// the crate's matcher falls back to `pt-br` even for a Cyrillic `pt-*` tag, so this has to be
+/// rejected before the matcher runs.
+fn foreign_portuguese_script(tag: &str) -> bool {
+    let tag = tag.trim().to_ascii_lowercase();
+    if tag.split_once('@').is_some_and(|(_, m)| m == "cyrillic") {
+        return true;
+    }
+    let mut parts = tag.split(['.', '@']).next().unwrap_or("").split(['-', '_']).take_while(|p| p.len() > 1);
+    if parts.next() != Some("pt") {
+        return false;
+    }
+    parts.any(|p| p.len() == 4 && p != "latn")
 }
 
 /// `pt-PT` written without a script (`pt-PT`, `pt_PT.UTF-8`) or with the Latin one
@@ -316,7 +331,8 @@ fn european_portuguese(tag: &str) -> bool {
         return false;
     }
     let rest: Vec<&str> = parts.collect();
-    rest.last() == Some(&"pt")
+    // A script other than Latn is a different writing system: `pt-Cyrl-PT` is not `pt-pt`.
+    rest.last() == Some(&"pt") && !rest.iter().any(|p| p.len() == 4 && *p != "latn")
 }
 
 /// The first of the system's preferred languages WordCraft has, in the user's order: someone
