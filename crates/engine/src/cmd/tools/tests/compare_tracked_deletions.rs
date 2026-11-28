@@ -799,12 +799,26 @@ fn compare_prunes_notes_orphaned_by_deleted_text_box_anchors_and_preserves_share
 fn compare_pruning_respects_text_box_chain_links() {
     let plain = Document::from_text("Body.");
 
-    // 1. Surviving box A chained transitively to B -> C where B's and C's anchors are
-    //    tracked-deleted: both B and C must survive with chain links and content intact.
-    let mut rev_sess = Session::new(Document::from_text("Body."));
-    rev_sess.run("insert.textBox", &json!({"text": "Box A."})).unwrap();
-    let rev_with_a = rev_sess.doc;
-    let mut chained_base = rev_with_a.clone();
+    let assert_chain_preserved = |doc: &Document, a_id: u32, b_id: u32, c_id: u32, ctx: &str| {
+        let part_a = doc.parts.get(&a_id).unwrap_or_else(|| panic!("{ctx}: surviving box A must remain"));
+        assert_eq!(part_a.kind, wordcraft_doc::PartKind::TextBox);
+        assert_eq!(part_a.body.next, Some(b_id), "{ctx}: surviving box A must keep its chain link to B");
+        let part_b = doc.parts.get(&b_id).unwrap_or_else(|| panic!("{ctx}: chained box B must survive pruning"));
+        assert_eq!(part_b.kind, wordcraft_doc::PartKind::TextBox);
+        assert_eq!(part_b.body.next, Some(c_id), "{ctx}: chained box B must keep its transitive link to C");
+        assert!(doc.plain_text(StoryRef::Part(b_id)).contains("Box B overflow."), "{ctx}: chained box B content must be preserved");
+        let part_c = doc.parts.get(&c_id).unwrap_or_else(|| panic!("{ctx}: transitively chained box C must survive pruning"));
+        assert_eq!(part_c.kind, wordcraft_doc::PartKind::TextBox);
+        assert!(doc.plain_text(StoryRef::Part(c_id)).contains("Box C tail."), "{ctx}: transitively chained box C content must be preserved");
+    };
+
+    // 1a. Surviving body box A chained transitively to B -> C where B's and C's anchors are
+    //     tracked-deleted, compared against `plain` so box A stays anchored in the compare output
+    //     body (as a compare deletion). Runs end-to-end through Session::run("review.compare", …),
+    //     exercising both `prune_deleted_story_parts` and post-command `Document::prune_text_boxes`.
+    let mut base_sess = Session::new(Document::from_text("Body."));
+    base_sess.run("insert.textBox", &json!({"text": "Box A."})).unwrap();
+    let mut chained_base = base_sess.doc;
     let a_id = chained_base.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(&id, _)| id).unwrap();
     let b_id =
         chained_base.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Box B overflow.", CharProps::default()))]);
@@ -819,21 +833,40 @@ fn compare_pruning_respects_text_box_chain_links() {
     let at = bp.len();
     bp.insert_object(at, text_box_shape(c_id), &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
 
-    let (cmp_chain, res_chain) = compare_docs_direct(&chained_base, &rev_with_a, "tb-chain-survive");
-    assert_eq!(res_chain["changes"], 0, "surviving chained box matches revised box A: {res_chain}");
-    let part_a = cmp_chain.doc.parts.get(&a_id).expect("surviving box A must remain");
-    assert_eq!(part_a.kind, wordcraft_doc::PartKind::TextBox);
-    assert_eq!(part_a.body.next, Some(b_id), "surviving box A must keep its chain link to B");
-    let part_b = cmp_chain.doc.parts.get(&b_id).expect("chained box B must survive pruning");
-    assert_eq!(part_b.kind, wordcraft_doc::PartKind::TextBox);
-    assert_eq!(part_b.body.next, Some(c_id), "chained box B must keep its transitive link to C");
-    assert!(cmp_chain.doc.plain_text(StoryRef::Part(b_id)).contains("Box B overflow."), "chained box B content must be preserved");
-    let part_c = cmp_chain.doc.parts.get(&c_id).expect("transitively chained box C must survive pruning");
-    assert_eq!(part_c.kind, wordcraft_doc::PartKind::TextBox);
-    assert!(cmp_chain.doc.plain_text(StoryRef::Part(c_id)).contains("Box C tail."), "transitively chained box C content must be preserved");
+    let (cmp_body_chain, res_body_chain) = compare_docs(&chained_base, &plain, "tb-chain-survive-body");
+    assert!(res_body_chain["changes"].as_u64().unwrap() >= 1, "removing body box A counts as a change: {res_body_chain}");
+    assert_chain_preserved(&cmp_body_chain.doc, a_id, b_id, c_id, "body A->B->C via Session::run");
+
+    // 1b. Surviving header box A chained transitively to B -> C while body holds tracked-deleted
+    //     anchors for B and C: zero body changes, header keeps A anchored, and both continuation
+    //     links and stories survive end-to-end through Session::run("review.compare", …).
+    let mut hdr_chained_base = Document::from_text("Body.");
+    let ha_id = hdr_chained_base.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Box A.", CharProps::default()))]);
+    let hb_id =
+        hdr_chained_base.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Box B overflow.", CharProps::default()))]);
+    let hc_id =
+        hdr_chained_base.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Box C tail.", CharProps::default()))]);
+    hdr_chained_base.parts.get_mut(&ha_id).unwrap().body.next = Some(hb_id);
+    hdr_chained_base.parts.get_mut(&hb_id).unwrap().body.next = Some(hc_id);
+    let mut hdr_para = Paragraph::with_text("Header ", CharProps::default());
+    let at_hdr = hdr_para.len();
+    hdr_para.insert_object(at_hdr, text_box_shape(ha_id), &CharProps::default()).unwrap();
+    let hdr_id = hdr_chained_base.add_part(wordcraft_doc::PartKind::Header, vec![para_block(hdr_para)]);
+    hdr_chained_base.last_section.headers.default = Some(hdr_id);
+    let del_rev = hdr_chained_base.revisions.len() as u32;
+    hdr_chained_base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let bp = hdr_chained_base.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let at = bp.len();
+    bp.insert_object(at, text_box_shape(hb_id), &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
+    let at = bp.len();
+    bp.insert_object(at, text_box_shape(hc_id), &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
+
+    let (cmp_hdr_chain, res_hdr_chain) = compare_docs(&hdr_chained_base, &plain, "tb-chain-survive-header");
+    assert_eq!(res_hdr_chain["changes"], 0, "matching body with header box A->B->C reports zero changes: {res_hdr_chain}");
+    assert_chain_preserved(&cmp_hdr_chain.doc, ha_id, hb_id, hc_id, "header A->B->C via Session::run");
 
     // 2. Control: B chained only from a deleted box A and otherwise unreferenced (no anchor of its
-    //    own) must still be pruned along with A.
+    //    own) must still be pruned along with A both directly and end-to-end through Session::run.
     let mut del_chain_unref = Document::from_text("Body.");
     let del_a =
         del_chain_unref.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Deleted A.", CharProps::default()))]);
@@ -846,14 +879,25 @@ fn compare_pruning_respects_text_box_chain_links() {
     let at = bp.len();
     bp.insert_object(at, text_box_shape(del_a), &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
 
-    let (cmp_del_unref, res_del_unref) = compare_docs_direct(&del_chain_unref, &plain, "tb-chain-del-unref");
-    assert_eq!(res_del_unref["changes"], 0);
-    assert!(
-        !cmp_del_unref.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
-        "box chained only from a deleted box must be pruned"
-    );
+    for (cmp_del_unref, res_del_unref, label) in [
+        {
+            let (s, r) = compare_docs_direct(&del_chain_unref, &plain, "tb-chain-del-unref-direct");
+            (s, r, "direct")
+        },
+        {
+            let (s, r) = compare_docs(&del_chain_unref, &plain, "tb-chain-del-unref");
+            (s, r, "Session::run")
+        },
+    ] {
+        assert_eq!(res_del_unref["changes"], 0);
+        assert!(
+            !cmp_del_unref.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+            "box chained only from a deleted box must be pruned ({label})"
+        );
+    }
 
-    // 3. Control: both A and B have tracked-deleted anchors with A -> B -> both prune.
+    // 3. Control: both A and B have tracked-deleted anchors with A -> B -> both prune directly
+    //    and end-to-end through Session::run.
     let mut del_chain_both = Document::from_text("Body.");
     let both_a =
         del_chain_both.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Deleted A.", CharProps::default()))]);
@@ -868,12 +912,22 @@ fn compare_pruning_respects_text_box_chain_links() {
     let at = bp.len();
     bp.insert_object(at, text_box_shape(both_b), &CharProps { del: Some(del_rev), ..Default::default() }).unwrap();
 
-    let (cmp_del_both, res_del_both) = compare_docs_direct(&del_chain_both, &plain, "tb-chain-del-both");
-    assert_eq!(res_del_both["changes"], 0);
-    assert!(
-        !cmp_del_both.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
-        "deleted chain with tracked-deleted anchors on both ends must be pruned"
-    );
+    for (cmp_del_both, res_del_both, label) in [
+        {
+            let (s, r) = compare_docs_direct(&del_chain_both, &plain, "tb-chain-del-both-direct");
+            (s, r, "direct")
+        },
+        {
+            let (s, r) = compare_docs(&del_chain_both, &plain, "tb-chain-del-both");
+            (s, r, "Session::run")
+        },
+    ] {
+        assert_eq!(res_del_both["changes"], 0);
+        assert!(
+            !cmp_del_both.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox),
+            "deleted chain with tracked-deleted anchors on both ends must be pruned ({label})"
+        );
+    }
 }
 
 #[test]
