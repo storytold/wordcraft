@@ -2161,14 +2161,15 @@ fn is_chart_part(pkg: &Package, part: &str) -> bool {
 }
 
 /// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose relationship
-/// resolves to a relationship with `TargetMode="External"`. Measured (#7642, 2026-11-28):
+/// resolves to an external `package` relationship (`TargetMode="External"`). Measured (#7642, 2026-11-28):
 /// Windows Word refuses the document (0x800A1401) and Word for the web forces a
 /// read-only "Document corrupted" view without rendering the chart, both with and
 /// without `mc:AlternateContent`; charts with embedded `c:externalData` open cleanly on
 /// both consumers.
 ///
 /// An unresolved `c:externalData` relationship id is owned by `REL-REF-MISSING`, not
-/// this rule; this check judges only a resolved relationship with `TargetMode="External"`.
+/// this rule; this check judges only a resolved official `package` relationship with
+/// `TargetMode="External"`.
 fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<RelId>)], acc: &mut Acc) {
     observation_contract! {
         rules: "CHART-EXTERNAL-DATA";
@@ -2193,11 +2194,11 @@ fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
-            if rel.external {
+            if rel.external && rel.role.kind() == Some("package") {
                 acc.add(
                     "CHART-EXTERNAL-DATA",
                     Some(owner.clone()),
-                    format!("c:externalData in {owner} references external relationship {id} (TargetMode=\"External\")"),
+                    format!("c:externalData in {owner} references external package relationship {id} (TargetMode=\"External\")"),
                 );
             }
         }

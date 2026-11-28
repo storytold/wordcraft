@@ -6155,6 +6155,30 @@ fn chart_external_data_external_relationship_fails() {
     }
 }
 
+/// CHART-EXTERNAL-DATA (negative): one-variable control — changing only the chart's
+/// external relationship type from the official `package` role to `hyperlink` (or a
+/// custom suffix lookalike), keeping the chart, `c:externalData` r:id, Target URI and
+/// `TargetMode="External"` identical, must not fire CHART-EXTERNAL-DATA.
+#[test]
+fn chart_external_data_non_package_external_relationship_does_not_fire() {
+    for rel_type in ["http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "http://example.invalid/relationships/package"]
+    {
+        for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
+            let chart = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
+            );
+            let d = chart_doc(
+                &chart,
+                Some(&format!(r#"<Relationship Id="rId1" Type="{rel_type}" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#)),
+                false,
+                false,
+            );
+            let report = validate(&d);
+            assert!(!has(&report, "CHART-EXTERNAL-DATA"), "type={rel_type} elem={ext_elem}: {report:?}");
+        }
+    }
+}
+
 /// CHART-EXTERNAL-DATA (positive + AlternateContent): AlternateContent in the document
 /// and/or chart part does not suppress the finding.
 #[test]
