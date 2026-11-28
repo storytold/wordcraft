@@ -164,7 +164,24 @@ fn check_index_reachable(s: &Session) -> Result<(), CmdError> {
                 .into(),
         ));
     }
+    // A range-field index after text in its paragraph is not rebuilt either: Update Index only
+    // takes one that starts its paragraph.
+    if range_index_after_text(s) {
+        return Err(CmdError::Failed(
+            "the index follows text in its paragraph, where it can't be updated; put it at the start of its own paragraph in the main text".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Whether a main-text range-field INDEX has text before it in its paragraph.
+fn range_index_after_text(s: &Session) -> bool {
+    s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| {
+        p.objects_with_offsets().any(|(off, o)| {
+            matches!(o, InlineObject::FieldStart { instr, .. } if FieldCode::parse(instr).name == "INDEX")
+                && !p.text.get(..off).is_some_and(|t| t.chars().all(|c| c.is_whitespace() || c == wordcraft_doc::para::OBJ))
+        })
+    })
 }
 
 fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
@@ -612,14 +629,36 @@ End.",
         s.run("select.text", &json!({"text": "Kilns"})).unwrap();
         s.run("references.markEntry", &json!({})).unwrap();
         s.run("caret.docEnd", &json!({})).unwrap();
+        let at = s.doc.body.len();
+        let mut para = wordcraft_doc::para::Paragraph::new();
+        para.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        para.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
+        s.doc.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Para(para)).unwrap();
+        let before = s.doc.body.len();
+        assert!(s.run("references.index", &json!({})).is_err());
+        assert_eq!(s.doc.body.len(), before, "no second index was added");
+        s.run("references.updateIndex", &json!({})).unwrap();
+        let text: String =
+            s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.replace(wordcraft_doc::para::OBJ, "")).collect::<Vec<_>>().join(
+                "
+",
+            );
+        assert!(text.contains("Kilns are hot."), "the text before the index survives: {text:?}");
+        assert!(text.contains("Kilns, 1"), "Update Index generated an entry: {text:?}");
+    }
+
+    #[test]
+    fn a_range_field_index_after_text_is_refused_not_reported_updated() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("references.markEntry", &json!({})).unwrap();
         let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
         let end = p.len();
         p.insert_object(end, InlineObject::FieldEnd, &CharProps::default()).unwrap();
         p.insert_object(end, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
             .unwrap();
-        let before = s.doc.body.len();
+        assert!(s.run("references.updateIndex", &json!({})).is_err());
         assert!(s.run("references.index", &json!({})).is_err());
-        assert_eq!(s.doc.body.len(), before, "no second index was added");
-        assert!(s.run("references.updateIndex", &json!({})).is_ok());
     }
 }
