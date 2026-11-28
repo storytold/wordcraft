@@ -1981,37 +1981,87 @@ fn preserve_base_fmt<T: Clone + PartialEq>(
     (get(out).is_none() && strip(base) == strip(out)).then(|| had.clone())
 }
 
+/// Appends `len` bytes with `props` to `runs`, extending the last run when its properties match.
+fn push_run_segment(runs: &mut Vec<wordcraft_doc::para::Run>, len: usize, props: &CharProps) {
+    if let Some(last) = runs.last_mut()
+        && last.props == *props
+    {
+        last.len = last.len.saturating_add(len);
+    } else {
+        runs.push(wordcraft_doc::para::Run { len, props: props.clone() });
+    }
+}
+
+/// Walks `base.runs` and `out.runs` in one pass, returning a complete run list for `out` with
+/// matching base `fmt_change` records applied (or `None` if no segment matched).
+fn preserve_base_run_fmt_changes(base: &Paragraph, out: &Paragraph) -> Option<Vec<wordcraft_doc::para::Run>> {
+    if base.runs.is_empty() || out.runs.is_empty() {
+        return None;
+    }
+    let mut new_runs = Vec::with_capacity(out.runs.len());
+    let mut changed = false;
+    let mut bi = 0usize;
+    let mut bx_start = 0usize;
+    let mut y_start = 0usize;
+    for out_run in &out.runs {
+        let y_end = y_start.saturating_add(out_run.len);
+        let mut cursor = y_start;
+        while let Some(base_run) = base.runs.get(bi) {
+            let bx_end = bx_start.saturating_add(base_run.len);
+            if bx_end <= cursor {
+                bx_start = bx_end;
+                bi += 1;
+                continue;
+            }
+            if bx_start >= y_end {
+                break;
+            }
+            let seg_end = bx_end.min(y_end);
+            let seg_len = seg_end - cursor;
+            if seg_len > 0 {
+                let want = (seg_end <= out.text.len() && out.text.is_char_boundary(cursor) && out.text.is_char_boundary(seg_end))
+                    .then(|| preserve_base_fmt(&base_run.props, &out_run.props, CharProps::formatting, |c| &c.fmt_change))
+                    .flatten();
+                if let Some(want) = want {
+                    let mut props = out_run.props.clone();
+                    props.fmt_change = Some(want);
+                    changed = true;
+                    new_runs.push(wordcraft_doc::para::Run { len: seg_len, props });
+                } else {
+                    push_run_segment(&mut new_runs, seg_len, &out_run.props);
+                }
+                cursor = seg_end;
+            }
+            if bx_end <= y_end {
+                bx_start = bx_end;
+                bi += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < y_end {
+            push_run_segment(&mut new_runs, y_end - cursor, &out_run.props);
+        }
+        y_start = y_end;
+    }
+    changed.then_some(new_runs)
+}
+
 /// Preserves base-side formatting revision records on `out` (same text as `base`) at run,
 /// paragraph-mark, paragraph, and section levels wherever visible properties match.
 fn preserve_base_para_fmt_changes(base: &Paragraph, out: &mut Paragraph) {
-    let mut runs = Vec::new();
-    let (rb, ra): (Vec<_>, Vec<_>) = (base.run_ranges().collect(), out.run_ranges().collect());
-    let (mut i, mut j) = (0, 0);
-    while let (Some((x, pb)), Some((y, pa))) = (rb.get(i), ra.get(j)) {
-        let (from, to) = (x.start.max(y.start), x.end.min(y.end));
-        if from < to
-            && let Some(want) = preserve_base_fmt(*pb, *pa, CharProps::formatting, |c| &c.fmt_change)
-        {
-            runs.push((from, to, want));
-        }
-        if x.end <= y.end {
-            i += 1;
-        }
-        if y.end <= x.end {
-            j += 1;
-        }
-    }
+    let runs = preserve_base_run_fmt_changes(base, out);
     let mark = preserve_base_fmt(&base.mark, &out.mark, CharProps::formatting, |c| &c.fmt_change);
     let props = preserve_base_fmt(&base.props, &out.props, wordcraft_doc::props::ParaProps::formatting, |p| &p.fmt_change);
     let section = match (base.section.as_deref(), out.section.as_deref()) {
         (Some(sb), Some(sa)) => preserve_base_fmt(sb, sa, strip_section_props, |s| &s.fmt_change),
         _ => None,
     };
-    if runs.is_empty() && mark.is_none() && props.is_none() && section.is_none() {
+    if runs.is_none() && mark.is_none() && props.is_none() && section.is_none() {
         return;
     }
-    for (from, to, want) in runs {
-        let _ = out.format(from, to, &|c| c.fmt_change = Some(want.clone()));
+    if let Some(runs) = runs {
+        out.runs = runs;
     }
     if let Some(m) = mark {
         out.mark.fmt_change = Some(m);
