@@ -312,3 +312,14 @@ checker verifies the pairing (CT-MISMATCH, Error, observed — this row).
 The corpus was regenerated; MANIFEST.md carries the fixed hashes.
 
 The remaining nine stress files have not yet been shown to this consumer.
+
+## CHART-EXTERNAL-DATA — synthetic pairs (issue #7642, 2026-11-28)
+
+Measured in issue #7642 (comment 7242181660, 2026-11-28) using synthetic pairs against a clean control on both Windows Word and Word for the web:
+
+| Variant | Windows Word | Word for the web |
+| --- | --- | --- |
+| Chart `c:externalData` targeting an `External` relationship (`file:///` workbook, no embedded part) | Refused (`0x800A1401`) | Forced read-only "Document corrupted" view; chart never rendered |
+| Same with `mc:AlternateContent` present | Refused (`0x800A1401`) | Forced read-only "Document corrupted" view; chart never rendered |
+| Chart `c:externalData` targeting an internal embedded workbook part | Opened cleanly | Opened cleanly |
+| Chart `c:externalData` targeting an internal embedded workbook part + `mc:AlternateContent` | Opened cleanly | Opened cleanly |

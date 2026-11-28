@@ -85,6 +85,8 @@ pub(crate) const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/w
 pub(crate) const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
 /// The OPC custom-XML datastore namespace (`ds:schemaRef`).
 pub(crate) const NS_DS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+/// The DrawingML chart namespace (`c:chartSpace`, `c:externalData`).
+pub(crate) const NS_C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
 /// Resource budgets shared by every check. Exhausting a budget stops the affected check, records a
 /// coverage note and makes the verdict [`Verdict::Incomplete`] rather than letting the run grow
@@ -441,6 +443,13 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// an image/png target drew the corruption banner while the text/xml twin
 /// opened clean — observed.
 pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
+/// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose
+/// relationship resolves to a relationship with `TargetMode="External"`.
+/// Measured (#7642, 2026-11-28): Windows Word refused the document (0x800A1401)
+/// and Word for the web forced a read-only "Document corrupted" view without
+/// rendering the chart, both with and without `mc:AlternateContent`; charts
+/// with embedded `c:externalData` opened cleanly on both consumers.
+pub(crate) const CHART_EXTERNAL_DATA: RuleSpec = RuleSpec { id: "CHART-EXTERNAL-DATA", severity: Severity::Error, evidence: Evidence::Observed };
 /// `BOOKMARK-COUNT`: more than 16,380 bookmarks while settings carries
 /// `w:uiCompat97to2003`. MS-OI29500 Part 1 §17.13.6 note (b): Word fails to
 /// open such a file (the limit without the flag is 2,147,483,647). Batch
@@ -523,6 +532,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     PROTECTION_PASSWORD,
     HEADERSOURCE_PRESENT,
     CONTENTPART_TYPE,
+    CHART_EXTERNAL_DATA,
     REL_DUP_ID,
     REL_DANGLING,
     REL_TYPED,
@@ -793,7 +803,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 fn check_document(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.content_parts*1";
+        collections: "field.chart_external_data*1,field.content_parts*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -827,6 +837,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
+    check_chart_external_data(pkg, &xml.chart_external_data(), acc);
     if !pkg.roots_ambiguous {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -1248,6 +1259,7 @@ struct PartFacts {
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
     exemptions: Observed<Vec<RelId>>,
+    chart_external_data: Observed<Vec<RelId>>,
     facts: scan::StoryFacts,
     listings: (Observed<Vec<(DecimalId, String)>>, Observed<Vec<(DecimalId, String)>>),
     special_notes: Observed<Vec<(String, DecimalId, bool, String)>>,
@@ -1264,7 +1276,7 @@ impl PartFacts {
     ) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "type.Observed*6,type.Vec*6";
+            collections: "type.Observed*7,type.Vec*7";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1284,6 +1296,7 @@ impl PartFacts {
             drawing_refs_complete,
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
+            chart_external_data: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
             special_notes: Observed::with_status(Vec::new(), note_status),
         }
@@ -1315,6 +1328,23 @@ impl XmlScan {
         }
 
         self.parts.values().filter(|p| !p.content.prefix().is_empty()).map(|p| (p.name.clone(), p.content.prefix().clone())).collect()
+    }
+    /// Retained `c:externalData` relationship IDs per scanned part, for positive presence checks.
+    fn chart_external_data(&self) -> Vec<(String, Vec<RelId>)> {
+        observation_contract! {
+            rules: "-";
+            collections: "access.prefix*2,field.chart_external_data*2,field.parts*1,type.Vec*2";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        self.parts
+            .values()
+            .filter(|p| !p.chart_external_data.prefix().is_empty())
+            .map(|p| (p.name.clone(), p.chart_external_data.prefix().clone()))
+            .collect()
     }
     /// Explicit package-global scope for counts and legacy document-wide duplicate rules.
     fn package_facts(&self) -> scan::StoryFacts {
@@ -1425,7 +1455,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
+        collections: "access.prefix*1,access.retain_budget*1,field.chart_external_data*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*16";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1454,6 +1484,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut content_parts: Vec<(String, Vec<RelId>)> = Vec::new();
     let mut content_part_total = 0usize;
     let mut content_part_capped_any = false;
+    let mut chart_external_data: Vec<(String, Vec<RelId>)> = Vec::new();
+    let mut chart_external_data_total = 0usize;
+    let mut chart_external_data_capped_any = false;
     let mut content_part_exemptions: Vec<(String, Vec<RelId>)> = Vec::new();
     let mut content_part_exemptions_total = 0usize;
     let mut content_part_incomplete_owners: HashSet<String> = HashSet::new();
@@ -1545,6 +1578,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
+        let chart_capped =
+            append_content_parts(&mut chart_external_data, &mut chart_external_data_total, &e.name, scanned.chart_external_data, acc.limits.facts);
+        chart_external_data_capped_any |= scanned.chart_external_data_capped | chart_capped;
         retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
         let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
         let mut exemptions_capped = append_content_parts(
@@ -1618,9 +1654,20 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         );
         acc.set_incomplete();
     }
+    note_chart_external_data_cap(chart_external_data_capped_any, acc);
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
-    store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
+    store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, chart_external_data, content_part_incomplete_owners);
     XmlScan { graph, parts, compat }
+}
+
+/// Record a coverage note and mark the run incomplete when the `c:externalData` fact budget stopped collection.
+fn note_chart_external_data_cap(capped: bool, acc: &mut Acc) {
+    if capped {
+        acc.note(
+            "the fact budget stopped collection of some c:externalData references, so CHART-EXTERNAL-DATA did not check every reference".to_string(),
+        );
+        acc.set_incomplete();
+    }
 }
 
 /// Attach each relationship fact collection's loss to its contributing source.
@@ -1629,11 +1676,12 @@ fn store_relationship_observations(
     refs: Vec<(String, Vec<RefFact>)>,
     content: Vec<(String, Vec<RelId>)>,
     exemptions: Vec<(String, Vec<RelId>)>,
+    chart_external_data: Vec<(String, Vec<RelId>)>,
     incomplete: HashSet<String>,
 ) {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*2,access.project*3,field.content*3,field.exemptions*3,field.references*2,type.BTreeMap*1,type.HashSet*1,type.Vec*6";
+        collections: "access.invalidate*2,access.project*4,field.chart_external_data*2,field.content*3,field.exemptions*3,field.references*2,type.BTreeMap*1,type.HashSet*1,type.Vec*8";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1657,6 +1705,11 @@ fn store_relationship_observations(
                 merged.extend(values);
                 merged
             });
+        }
+    }
+    for (name, values) in chart_external_data {
+        if let Some(part) = parts.get_mut(&PartId::new(&name)) {
+            part.chart_external_data = part.chart_external_data.project(|_| values);
         }
     }
     for name in incomplete {
@@ -2078,6 +2131,73 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
                     "CONTENTPART-TYPE",
                     Some(owner.clone()),
                     format!("w:contentPart in {owner} references {target} (relationship {id}), whose content type is {ct}, not text/xml"),
+                );
+            }
+        }
+    }
+}
+
+/// Whether `part` is a chart part, established by its declared content type or by an
+/// official `chart` relationship targeting it (never by filename or directory).
+fn is_chart_part(pkg: &Package, part: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.rels*2,lookup.canonical_entry*1";
+        scope: "chart part identity from declared content type or chart relationship target";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven positive chart-part identities from observed content types and relationships";
+        package_loss: "independent";
+    }
+
+    pkg.content_types.of(part).is_some_and(|ct| ct.eq_ignore_ascii_case(package::CHART_CONTENT_TYPE))
+        || pkg.rels.iter().any(|rp| {
+            rp.rels.iter().any(|r| {
+                r.role.kind() == Some("chart")
+                    && r.target_abs.as_deref().is_some_and(
+                        |target| matches!(package::canonical_entry(pkg, target), Resolution::One(name) if name.eq_ignore_ascii_case(part)),
+                    )
+            })
+        })
+}
+
+/// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose relationship
+/// resolves to a relationship with `TargetMode="External"`. Measured (#7642, 2026-11-28):
+/// Windows Word refuses the document (0x800A1401) and Word for the web forces a
+/// read-only "Document corrupted" view without rendering the chart, both with and
+/// without `mc:AlternateContent`; charts with embedded `c:externalData` open cleanly on
+/// both consumers.
+///
+/// An unresolved `c:externalData` relationship id is owned by `REL-REF-MISSING`, not
+/// this rule; this check judges only a resolved relationship with `TargetMode="External"`.
+fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<RelId>)], acc: &mut Acc) {
+    observation_contract! {
+        rules: "CHART-EXTERNAL-DATA";
+        collections: "field.rels*1,type.HashSet*2,type.Vec*1";
+        scope: "chart-part c:externalData relationship references resolved against each chart part's own .rels";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence; unresolved or unexamined relationships produce no finding here";
+        package_loss: "independent";
+    }
+
+    acc.ran("CHART-EXTERNAL-DATA");
+    for (owner, ids) in chart_external_data {
+        if !is_chart_part(pkg, owner) {
+            continue;
+        }
+        let rels_name = package::rels_part_name(owner);
+        let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&rels_name)) else { continue };
+        let by_id = package::relationship_bindings(rp);
+        let mut seen: std::collections::HashSet<&RelId> = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
+            if rel.external {
+                acc.add(
+                    "CHART-EXTERNAL-DATA",
+                    Some(owner.clone()),
+                    format!("c:externalData in {owner} references external relationship {id} (TargetMode=\"External\")"),
                 );
             }
         }
