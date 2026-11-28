@@ -509,12 +509,16 @@ pub(crate) fn body_top_for(ctx: &mut Ctx, sect: &SectionProps, header: Option<u3
     let (bl, ..) =
         with_pin(ctx, id, sect, 1, None, |ctx| layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, sect.text_width(), 0, Some(frame))));
     ctx.track_totals = track;
-    // A wrapping float anchored to the header's text reaches with it: the body clears the
-    // logo, not just the header's lines (#2361). Page-fixed and non-wrapping floats (a
-    // watermark box, #149) don't count. Items sit in the box's frame, whose top is the
-    // header offset. A margin-anchored float is measured from the rendered body top when the
-    // header is placed (`headers_footers`, #2485), so it follows the body instead of pushing
-    // it down: only anchors that keep their place in the header count here.
+    // A wrapping float that hangs above the header's first line — a logo set up in the top
+    // margin, as in the reported document (#2361) — reaches with the header: the body clears
+    // the logo, not just the header's lines. Objects placed at or below the text are governed
+    // by Word's measured rules (#6805): at mode 15 the header's own text wraps around them and
+    // its height already counts them, older modes leave the text and the body where they are,
+    // so only the reach in `bl.height` counts there. Page-fixed and non-wrapping floats (a
+    // watermark box, #149) don't count, and a margin-anchored float is measured from the
+    // rendered body top when the header is placed (`headers_footers`, #2485), so it follows
+    // the body instead of pushing it down: only anchors that keep their place in the header
+    // count here. Items sit in the box's frame, whose top is the header offset.
     let mut bottom = bl.height;
     for it in &bl.items {
         let Placed::Object { rect, spin, story, path, off, wrap, .. } = it else { continue };
@@ -528,7 +532,13 @@ pub(crate) fn body_top_for(ctx: &mut Ctx, sect: &SectionProps, header: Option<u3
             .and_then(InlineObject::frame)
             .is_some_and(|(_, _, f)| matches!(f.v_rel, Anchor::Paragraph | Anchor::Line));
         if anchored {
-            bottom = bottom.max(spin.bounds(*rect).bottom());
+            let bounds = spin.bounds(*rect);
+            // Only an object hanging past the frame's top pushes the body down (the reported
+            // logo starts 26.45 pt above its paragraph); one starting at or under the text
+            // top keeps the #6805 behaviour above.
+            if bounds.y < 0.0 {
+                bottom = bottom.max(bounds.bottom());
+            }
         }
     }
     // Word starts the body right below a header that reaches past the top margin, no gap;
