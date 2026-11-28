@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 
 use vello_cpu::{RenderContext, RenderSettings};
 
-const MAX_SPARES: usize = 6;
+const MAX_SPARES: usize = 2;
 /// Pixel area above a 100%-zoom page even at 2x HiDPI (~2000x2000). Contexts expanded past this
 /// (e.g. 200% zoom) are dropped once renders return to normal size so large buffers aren't pinned.
 const OVERSIZED_PIXELS: u64 = 4_000_000;
@@ -413,5 +413,27 @@ mod tests {
         // Oversized primary dropped at streak == OVERSIZED_SHRINK_STREAK; next take rebuilds a fresh one.
         pooled(&pool, 400, 400);
         assert_eq!(pool.built(), 3, "oversized primary should be replaced once back at normal sizes");
+    }
+
+    #[test]
+    fn spare_pool_caps_retained_contexts_at_max_spares() {
+        let pool = ContextPool::new();
+        let retained = MAX_SPARES + usize::from(crate::default_threads() > 0);
+        let total = retained + 1;
+        let held: Vec<_> = (0..total).map(|_| pool.take(240, 160)).collect();
+        assert_eq!(pool.built(), total);
+        for ctx in held {
+            pool.give_back(ctx);
+        }
+
+        // Primary (when default_threads() > 0) + MAX_SPARES spares are retained; checking that many out builds nothing new.
+        let reused: Vec<_> = (0..retained).map(|_| pool.take(240, 160)).collect();
+        assert_eq!(pool.built(), total, "retained contexts should be reused");
+        let extra = pool.take(240, 160);
+        assert_eq!(pool.built(), total + 1, "excess spare beyond MAX_SPARES should have been dropped");
+        pool.give_back(extra);
+        for ctx in reused {
+            pool.give_back(ctx);
+        }
     }
 }
