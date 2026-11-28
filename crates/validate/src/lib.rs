@@ -2215,9 +2215,13 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
     }
 }
 
+/// Exact ECMA-376 Part 1 §14.2.1 chart relationship type URI for `CHART-EXTERNAL-DATA`'s
+/// incoming-relationship chart-identity fallback.
+const CHART_REL_TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+
 /// Established chart parts (lowercased package paths), identified by declared chart content type
-/// or by a first-binding official `chart` relationship targeting the part (never by filename or
-/// directory).
+/// or by a first-binding relationship with exact type URI [`CHART_REL_TYPE`] targeting the part
+/// (never by filename, directory, or suffix classification).
 fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
     observation_contract! {
         rules: "-";
@@ -2236,7 +2240,7 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
     }
     for rp in &pkg.rels {
         for r in package::relationship_bindings(rp).values() {
-            if r.role.kind() != Some("chart") {
+            if r.kind != CHART_REL_TYPE {
                 continue;
             }
             let Some(target) = &r.target_abs else { continue };

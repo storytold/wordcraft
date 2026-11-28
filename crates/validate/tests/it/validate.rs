@@ -6387,18 +6387,18 @@ fn chart_external_data_unresolved_rel_id_does_not_fire() {
 }
 
 /// CHART-EXTERNAL-DATA: chart identity via incoming relationship uses the same first-binding
-/// relationship index as `c:externalData` resolution, so a shadowed duplicate `chart` declaration
-/// cannot classify a non-chart XML part as a chart.
+/// relationship index as `c:externalData` resolution and exact chart relationship type URI
+/// matching, so neither a shadowed duplicate `chart` declaration nor a non-2006 `/chart`
+/// namespace URI can classify a non-chart XML part as a chart.
 #[test]
 fn chart_external_data_chart_identity_uses_first_binding_relationship() {
-    let build = |chart_first: bool| {
+    let build = |chart_first: bool, chart_rel_type: &str| {
         let mut d = Doc::minimal();
         d.set("[Content_Types].xml", content_types_xml(&[], &[]));
         d.set_document(r#"<w:p><w:r><w:t>body</w:t></w:r></w:p>"#);
         let non_chart_rel =
             r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="other.xml"/>"#;
-        let chart_rel =
-            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="candidate.xml"/>"#;
+        let chart_rel = format!(r#"<Relationship Id="rId1" Type="{chart_rel_type}" Target="candidate.xml"/>"#);
         let doc_rels = if chart_first { format!("{chart_rel}{non_chart_rel}") } else { format!("{non_chart_rel}{chart_rel}") };
         d.set_doc_rels(&doc_rels);
         d.set("word/other.xml", b"<?xml version=\"1.0\"?><root/>".to_vec());
@@ -6422,14 +6422,20 @@ fn chart_external_data_chart_identity_uses_first_binding_relationship() {
         d
     };
 
+    let chart_2006 = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+
     // Shadowed duplicate chart declaration: rId1 binds to customXml (other.xml), not candidate.xml.
-    let shadowed = validate(&build(false));
+    let shadowed = validate(&build(false, chart_2006));
     assert!(!has(&shadowed, "CHART-EXTERNAL-DATA"), "{shadowed:?}");
     assert!(has(&shadowed, "REL-DUP-ID"), "{shadowed:?}");
 
-    // First-binding chart declaration: rId1 binds candidate.xml as a chart even without CT_CHART.
-    let bound = validate(&build(true));
+    // First-binding exact 2006 chart declaration: rId1 binds candidate.xml as a chart even without CT_CHART.
+    let bound = validate(&build(true, chart_2006));
     let f = assert_finding(&bound, "CHART-EXTERNAL-DATA", Some("word/candidate.xml"));
     assert_eq!(f.severity, Severity::Error);
     assert_eq!(f.evidence, Evidence::Observed);
+
+    // Non-2006 /chart namespace URI does not trigger the chart-identity fallback without CT_CHART.
+    let other_ns = validate(&build(true, "http://schemas.microsoft.com/office/2011/relationships/chart"));
+    assert!(!has(&other_ns, "CHART-EXTERNAL-DATA"), "{other_ns:?}");
 }
