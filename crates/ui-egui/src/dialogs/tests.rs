@@ -2458,3 +2458,37 @@ fn the_organizer_lists_are_framed() {
         );
     }
 }
+
+/// Part of #7981 and #7980: the lists of Customize Ribbon and its Quick Access Toolbar page have a visible
+/// frame, as before the port; without it an empty list is a blank patch.
+#[test]
+fn the_ribbon_customizer_lists_are_framed() {
+    use egui::accesskit::Role;
+    fn rects<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Vec(inner) => inner.iter().for_each(|s| rects(s, out)),
+            egui::Shape::Rect(r) => out.push(r),
+            _ => {}
+        }
+    }
+    fn assert_framed(h: &egui_kittest::Harness<'_, WordApp>, label: &str) {
+        let list = h.get_by_role_and_label(Role::List, label).rect();
+        let mut seen = Vec::new();
+        h.output().shapes.iter().for_each(|c| rects(&c.shape, &mut seen));
+        assert!(
+            seen.iter().any(|r| r.stroke.width > 0.0
+                && r.stroke.color.a() > 0
+                && r.rect.contains_rect(list.shrink(2.0))
+                && list.expand(2.0).contains_rect(r.rect)),
+            "the list {label:?} {list:?} has a border"
+        );
+    }
+    let mut h = app_harness(app_with(""));
+    open_named(&mut h, "customizeRibbon", json!({}));
+    assert_framed(&h, "Categories:");
+    assert_framed(&h, "Commands:");
+    assert_framed(&h, "Ribbon tabs");
+    h.get_by_role_and_label(Role::Tab, "Quick Access Toolbar").click();
+    h.run_steps(3);
+    assert_framed(&h, "Quick Access Toolbar");
+}
