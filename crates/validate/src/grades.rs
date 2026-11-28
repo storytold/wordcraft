@@ -31,7 +31,9 @@ pub struct Report {
     /// Informational notes about skipped checks and observations from completed checks,
     /// such as unattached custom XML schemas.
     pub coverage_notes: Vec<String>,
-    /// Every rule id that executed, in the documented order.
+    /// Every rule id whose check pass ran, in the documented order. Per-part skips
+    /// (such as unreadable parts, DTD-tainted parts, or inactive/conflicting grammar
+    /// scopes) are disclosed in `coverage_notes`.
     pub checks_run: Vec<&'static str>,
 }
 
