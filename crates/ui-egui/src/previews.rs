@@ -10,7 +10,10 @@ use std::sync::Arc;
 use craft::theme::Mode;
 use craft::ui::display::Picture;
 use craft::ui::list::ThumbAspect;
-use craft::ui::primitives::textures::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
+use craft::ui::primitives::ContentPainterCx;
+use craft::ui::primitives::textures::{
+    LoadedPicture, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
+};
 use craft::ui::runtime::env::Label;
 use egui::{Color32, ColorImage, Vec2};
 use wordcraft_doc::props::CharProps;
@@ -163,19 +166,37 @@ pub(crate) fn dim(img: &mut ColorImage) {
 
 /// Renders an equation off the frame for [`math_picture`]: the inputs of one tile, owned so the render job
 /// can run on a queue lane.
+#[derive(Clone)]
 pub(crate) struct MathSource {
     nodes: Arc<wordcraft_doc::math::Arg>,
     display: bool,
     pt: f32,
     aspect: [u16; 2],
     ink: Color32,
+    /// Shrink `pt` until the ink clears the picture's edges (symbols of any width, in any font).
+    fit: bool,
 }
 
 impl MathSource {
     /// An equation of `nodes` (`display` style, font size `pt`) for a picture `aspect[0]` wide to `aspect[1]` high,
     /// inked `ink`. The picture is an ink mask baked in `ink`, so the theme's text colour is part of its revision.
     pub(crate) fn new(nodes: wordcraft_doc::math::Arg, display: bool, pt: f32, aspect: [u16; 2], ink: Color32) -> Self {
-        MathSource { nodes: Arc::new(nodes), display, pt, aspect, ink }
+        MathSource { nodes: Arc::new(nodes), display, pt, aspect, ink, fit: false }
+    }
+
+    /// This source, its size cut down where its ink would reach the picture's edge.
+    pub(crate) fn fitted(mut self) -> Self {
+        self.fit = true;
+        self
+    }
+
+    /// The picture for a `w`×`h` pt box at `ppp`, fitted when asked.
+    pub(crate) fn image(&self, w: f32, h: f32, ppp: f32) -> Option<ColorImage> {
+        if self.fit {
+            math_image_fitted(&self.nodes, self.display, self.pt, w, h, ppp)
+        } else {
+            math_image(&self.nodes, self.display, self.pt, w, h, ppp)
+        }
     }
 
     /// The shape the tile or button shows the picture in.
@@ -199,10 +220,9 @@ impl ThumbSource<u64> for MathSource {
     }
 
     fn render(&self, _key: &u64, request: &ThumbRequest) -> ThumbRender {
-        let (nodes, display, pt, size, ink, ppp) =
-            (Arc::clone(&self.nodes), self.display, self.pt, self.size_for(request), self.ink, request.pixels_per_point);
+        let (source, size, ink, ppp) = (self.clone(), self.size_for(request), self.ink, request.pixels_per_point);
         ThumbRender::Later(Box::new(move |_| {
-            Ok(match math_image(&nodes, display, pt, size.x, size.y, ppp) {
+            Ok(match source.image(size.x, size.y, ppp) {
                 Some(mut img) => {
                     for p in &mut img.pixels {
                         *p = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), p.a());
@@ -225,9 +245,47 @@ pub(crate) fn math_thumbnails(ctx: &egui::Context) -> Thumbnails<u64> {
     Thumbnails::in_context(ctx, "wordcraft.math", ThumbnailOptions::new())
 }
 
+/// The picture request for a tile `rect`: sized by its short side. The picture is fitted into the rect, so a
+/// request from the long side of a tall tile (24 x 52 pt in the ribbon) shrinks the symbol to a speck.
+pub(crate) fn cell_request(rect: egui::Rect, pixels_per_point: f32) -> ThumbRequest {
+    ThumbRequest::for_cell(rect.width().min(rect.height()), pixels_per_point)
+}
+
+/// Paints the equation picture `key` in a rect, asked for at the size it is painted, for a `GalleryFace::Paint`. The
+/// picture is an ink mask, so it is drawn without the transparency grid; the store's placeholder shows until the render
+/// lands. lean: only `GalleryFace::rendered` lacks `Picture`'s `checker(false)`; drop this once it has one.
+pub(crate) fn math_painter<'a>(key: u64, thumbnails: &'a Thumbnails<u64>, source: &'a MathSource) -> impl Fn(&ContentPainterCx, egui::Rect) + 'a {
+    move |cx, rect| {
+        let request = cell_request(rect, cx.pixels_per_point());
+        let state = thumbnails.state(cx.painter.ctx(), source, &key, &request, Priority::VISIBLE);
+        thumbnails.paint(cx, rect, &state, &ThumbPaint::default().checker(false));
+    }
+}
+
 /// An equation picture that shows the framework's placeholder until the render lands.
 pub(crate) fn math_picture<'a>(label: impl Into<Label>, key: u64, thumbnails: &'a Thumbnails<u64>, source: &'a MathSource) -> Picture<'a> {
-    Picture::rendered(label, key, thumbnails, source)
+    Picture::rendered(label, key, thumbnails, source).checker(false)
+}
+
+/// [`math_image`], redrawn smaller while the ink reaches within a margin of the picture's edge, so a glyph
+/// wider than the tile in this platform's font is shrunk to fit and narrow ones keep `pt`. Measured, not assumed.
+fn math_image_fitted(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, h: f32, ppp: f32) -> Option<ColorImage> {
+    let mut pt = pt;
+    let mut img = math_image(nodes, display, pt, w, h, ppp)?;
+    for _ in 0..4 {
+        let [iw, ih] = img.size;
+        let margin = (iw / 16).max(2);
+        let cols: Vec<usize> = (0..iw).filter(|x| (0..ih).any(|y| img.pixels[y * iw + x].a() > 64)).collect();
+        let (Some(lo), Some(hi)) = (cols.first().copied(), cols.last().copied()) else { break };
+        if lo >= margin && hi + margin < iw {
+            break;
+        }
+        // Clipped ink under-measures, so always step down by at least a tenth.
+        let room = iw.saturating_sub(2 * margin) as f32 / (hi - lo + 1) as f32;
+        pt *= room.min(0.9);
+        img = math_image(nodes, display, pt, w, h, ppp)?;
+    }
+    Some(img)
 }
 
 /// An equation rasterised for a tile of `w`×`h` points, as an ink mask.
