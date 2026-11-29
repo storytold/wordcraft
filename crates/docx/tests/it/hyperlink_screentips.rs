@@ -1,10 +1,8 @@
 //! Original OOXML fixtures. ScreenTips are hyperlink data, not run formatting.
-use std::io::{Read, Write};
-
 use wordcraft_doc::{CharProps, Pos};
 
 fn package() -> Vec<u8> {
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zip = craft_zip::Writer::new();
     for (name, xml) in [
         (
             "word/document.xml",
@@ -19,10 +17,9 @@ fn package() -> Vec<u8> {
             r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="external" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.invalid/reference" TargetMode="External"/></Relationships>"#,
         ),
     ] {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(xml.as_bytes()).unwrap();
+        zip.add(name, xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    zip.finish().unwrap().into_inner()
+    zip.finish().unwrap()
 }
 
 #[test]
@@ -31,8 +28,8 @@ fn hyperlink_screentips_survive_edited_saves_without_merging_different_hints() {
     for _ in 0..2 {
         doc.insert_text(&Pos::body(0, 0), "Edit. ", &CharProps::default()).unwrap();
         let bytes = wordcraft_docx::write(&doc).unwrap();
-        let mut xml = String::new();
-        zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 100, max_total_bytes: 1 << 20 }).unwrap();
+        let xml = String::from_utf8(zip.read("word/document.xml", 1 << 16).unwrap().unwrap()).unwrap();
         assert_eq!(xml.matches("w:tooltip=").count(), 3, "{xml}");
         for tip in ["Original café &amp; &quot;Ω&quot;", "Different hint", "Internal hint"] {
             assert!(xml.contains(&format!("w:tooltip=\"{tip}\"")), "{xml}");

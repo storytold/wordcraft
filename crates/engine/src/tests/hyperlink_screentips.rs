@@ -147,3 +147,41 @@ fn hyperlink_screentips_do_not_follow_collapsed_same_target_link_insertion() {
         assert_eq!(props.link_tooltip.as_deref(), if (3..6).contains(&off) { None } else { Some("Original hint Ω") });
     }
 }
+
+#[test]
+fn accepting_or_rejecting_tracked_formatting_keeps_hyperlink_screentips() {
+    for (command, italic) in [("review.acceptAll", true), ("review.rejectAll", false)] {
+        let mut s = linked();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "format.italic", json!({}));
+        assert!(s.doc.body[0].as_para().unwrap().props_of_char(0).fmt_change.is_some());
+
+        // Reopen the tracked change from DOCX before resolving it, as for an imported revision.
+        let bytes = crate::io::save_bytes("test.docx", &s.doc).unwrap();
+        let doc = crate::io::open_bytes("test.docx", &bytes).unwrap();
+        let mut s = Session::new(doc);
+        assert!(s.doc.body[0].as_para().unwrap().props_of_char(0).fmt_change.is_some());
+        run(&mut s, command, json!({}));
+
+        for path in ["test.docx", "test.json"] {
+            let bytes = crate::io::save_bytes(path, &s.doc).unwrap();
+            let doc = crate::io::open_bytes(path, &bytes).unwrap();
+            let p = doc.body[0].as_para().unwrap();
+            let props = p.props_of_char(0);
+            assert_eq!(p.text, "Linked text");
+            assert_eq!(props.link.as_deref(), Some("https://example.invalid/original"));
+            assert_eq!(props.link_tooltip.as_deref(), Some("Original hint Ω"));
+            assert_eq!(props.italic.unwrap_or_default(), italic);
+            assert!(props.fmt_change.is_none());
+        }
+    }
+}
+
+#[test]
+fn applying_a_link_to_a_whole_paragraph_does_not_link_its_mark() {
+    let mut s = linked();
+    run(&mut s, "format.set", json!({"props":{"link":"#other","linkTooltip":"Updated hint"}}));
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props_of_char(0).link_tooltip.as_deref(), Some("Updated hint"));
+    assert_eq!((p.mark.link.as_deref(), p.mark.link_tooltip.as_deref()), (None, None));
+}
