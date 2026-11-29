@@ -3,6 +3,8 @@ name = "wordcraft-fonts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "WordCraft fonts: font database (bundled OFL + system), metrics, glyph outlines, shaping"
 
 [lints]

@@ -3,6 +3,8 @@ name = "wordcraft-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "WordCraft MCP server: every command as a tool, headless or bridged to the running app"
 
 [lints]

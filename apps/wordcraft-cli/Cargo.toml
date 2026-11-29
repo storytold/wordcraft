@@ -3,6 +3,8 @@ name = "wordcraft-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 publish = false
 description = "WordCraft command line: convert, inspect, render, run commands, MCP server"
 
