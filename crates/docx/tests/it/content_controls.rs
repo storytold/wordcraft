@@ -392,3 +392,66 @@ fn range_toc_without_control_stays_unwrapped_and_section_break_toc_control_hands
     let xml_sect = document_xml(&write(&d_sect).unwrap());
     assert!(xml_sect.contains("Chapter One") && xml_sect.contains("Section"), "{xml_sect}");
 }
+
+/// Word-tolerated schema-invalid markup where `<w:p>` is nested inside `<w:t>` (#6291):
+/// content in cell-level, body-level, inline, multi-paragraph, and doubly-nested SDTs is
+/// recovered on read and emitted in schema-valid form on save.
+#[test]
+fn wrapped_paragraph_inside_text_run_survives_in_cell_and_body_sdt() {
+    let wrap_p = |inner: &str| format!(r#"<w:p><w:r><w:t xml:space="preserve">{inner}</w:t></w:r></w:p>"#);
+    let cell_sdt =
+        sdt(r#"<w:id w:val="101"/><w:tag w:val="clause"/><w:alias w:val="Clause"/>"#, &wrap_p(&p(&t("Payment is due within thirty days."))));
+    let table = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc>{}</w:tc><w:tc>{cell_sdt}</w:tc></w:tr></w:tbl>"#,
+        p(&t("Terms")),
+    );
+    let body_sdt = sdt(r#"<w:id w:val="102"/><w:tag w:val="notice"/><w:alias w:val="Notice"/>"#, &wrap_p(&p(&t("Body clause text."))));
+    let multi_sdt = sdt(r#"<w:id w:val="103"/>"#, &wrap_p(&format!("{}{}", p(&t("First line.")), p(&t("Second line.")))));
+    let double_wrapped = sdt(r#"<w:id w:val="104"/>"#, &wrap_p(&wrap_p(&p(&t("Doubly wrapped.")))));
+    let inline_sdt = p(&format!(
+        "{}{}",
+        t("Before "),
+        sdt(r#"<w:id w:val="105"/>"#, &format!(r#"<w:r><w:t xml:space="preserve">{}</w:t></w:r>"#, p(&t("inline wrapped")))),
+    ));
+
+    let bytes = package(&format!("{table}{body_sdt}{multi_sdt}{double_wrapped}{inline_sdt}"));
+    let d = read(&bytes).unwrap();
+
+    // Cell-level SDT recovered with its metadata and text.
+    let tbl = d.body[0].as_table().expect("table block");
+    assert_eq!(tbl.rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "Terms");
+    assert_eq!(tbl.rows[0].cells[1].blocks.len(), 1, "no spurious empty wrapper paragraph");
+    assert_eq!(tbl.rows[0].cells[1].blocks[0].as_para().unwrap().plain_text(), "Payment is due within thirty days.");
+    let c101 = by_id(&d, 101);
+    assert_eq!(c101.tag, "clause");
+    assert_eq!(c101.title, "Clause");
+
+    // Body-level, multi-paragraph, doubly-nested, and inline SDTs all recover without loss.
+    let all_text = d.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(all_text.contains("Body clause text."), "{all_text}");
+    assert!(all_text.contains("First line.\nSecond line."), "{all_text}");
+    assert!(all_text.contains("Doubly wrapped."), "{all_text}");
+    assert!(all_text.contains("Before inline wrapped"), "{all_text}");
+    assert_eq!(by_id(&d, 102).tag, "notice");
+
+    // Saved XML is schema-sane (no <w:p> inside <w:t>) and round-trips identically.
+    let saved = write(&d).unwrap();
+    let xml = document_xml(&saved);
+    assert!(!xml.contains("<w:t><w:p") && !xml.contains(r#"<w:t xml:space="preserve"><w:p"#), "schema-invalid wrapper leaked into output: {xml}");
+    assert!(xml.contains("Payment is due within thirty days."), "{xml}");
+    let back = read(&saved).unwrap();
+    assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), all_text);
+    assert_eq!(controls(&back).len(), controls(&d).len());
+}
+
+/// Deeply nested `<w:p><w:r><w:t>` wrappers stay bounded and never panic or hang.
+#[test]
+fn deeply_nested_wrapped_text_runs_stay_bounded() {
+    let mut inner = p(&t("core"));
+    for _ in 0..300 {
+        inner = format!(r#"<w:p><w:r><w:t>{inner}</w:t></w:r></w:p>"#);
+    }
+    if let Ok(d) = read(&package(&inner)) {
+        let _ = write(&d).unwrap();
+    }
+}

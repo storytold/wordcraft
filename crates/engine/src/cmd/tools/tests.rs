@@ -3091,3 +3091,104 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+fn build_raw_docx(body: &str) -> Vec<u8> {
+    const W_NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    const ROOT_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {W_NS}><w:body>{body}</w:body></w:document>"#);
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.finish().unwrap()
+}
+
+fn read_docx_document_xml(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    let mut ar = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 1000, max_total_bytes: 16 << 20 }).unwrap();
+    String::from_utf8(ar.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap()
+}
+
+fn assert_compare_accept_reject_round_trip(tmp: &TempTestDir, label: &str, base_body: &str, rev_body: &str, expect_tables: usize) -> Document {
+    let base_path = tmp.path(&format!("{label}-base.docx"));
+    let rev_path = tmp.path(&format!("{label}-rev.docx"));
+    std::fs::write(&base_path, build_raw_docx(base_body)).unwrap();
+    std::fs::write(&rev_path, build_raw_docx(rev_body)).unwrap();
+
+    let orig_doc = crate::io::open_path(&base_path).unwrap();
+    let rev_doc = crate::io::open_path(&rev_path).unwrap();
+
+    let mut s = Session::new(orig_doc.clone());
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert_eq!(r["changes"], 1, "{label}: expected 1 change, got {r}");
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), expect_tables, "{label}: table count");
+
+    let cmp_path = tmp.path(&format!("{label}-cmp.docx"));
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let out_xml = read_docx_document_xml(&cmp_path);
+    assert!(!out_xml.contains("<w:t><w:p") && !out_xml.contains(r#"<w:t xml:space="preserve"><w:p"#), "{label}: {out_xml}");
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+    let mut acc = Session::new(reopened.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc.doc.plain_text(StoryRef::Body), rev_doc.plain_text(StoryRef::Body), "{label}: acceptAll text");
+    assert_eq!(acc.doc.body.len(), rev_doc.body.len(), "{label}: acceptAll block count");
+    assert_eq!(acc.doc.body.iter().filter(|b| b.as_table().is_some()).count(), expect_tables, "{label}: acceptAll tables");
+
+    let mut rej = Session::new(reopened);
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej.doc.plain_text(StoryRef::Body), orig_doc.plain_text(StoryRef::Body), "{label}: rejectAll text");
+    assert_eq!(rej.doc.body.len(), orig_doc.body.len(), "{label}: rejectAll block count");
+    assert_eq!(rej.doc.body.iter().filter(|b| b.as_table().is_some()).count(), expect_tables, "{label}: rejectAll tables");
+
+    s.doc
+}
+
+/// Issue #6291: SDT content wrapped inside `<w:p><w:r><w:t><w:p>...</w:p></w:t></w:r></w:p>`
+/// survives Compare in both table cells and body-level SDTs, marks the change in place,
+/// emits schema-valid DOCX, and satisfies Accept All ≡ revised and Reject All ≡ original.
+#[test]
+fn compare_preserves_sdt_wrapped_content_in_cell_and_body() {
+    let tmp = TempTestDir::new("wc-compare-6291");
+    let cell_body = |sentence: &str, wrapped: bool| -> String {
+        let inner = format!(r#"<w:p><w:r><w:t xml:space="preserve">{sentence}</w:t></w:r></w:p>"#);
+        let sdt_inner = if wrapped { format!(r#"<w:p><w:r><w:t xml:space="preserve">{inner}</w:t></w:r></w:p>"#) } else { inner };
+        format!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Intro.</w:t></w:r></w:p><w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">Terms</w:t></w:r></w:p></w:tc><w:tc><w:sdt><w:sdtPr><w:id w:val="101"/><w:tag w:val="clause"/><w:alias w:val="Clause"/></w:sdtPr><w:sdtContent>{sdt_inner}</w:sdtContent></w:sdt></w:tc></w:tr></w:tbl><w:p><w:r><w:t xml:space="preserve">Closing.</w:t></w:r></w:p>"#
+        )
+    };
+
+    for (label, wrapped) in [("wrapped-cell", true), ("clean-cell", false)] {
+        let cmp = assert_compare_accept_reject_round_trip(
+            &tmp,
+            label,
+            &cell_body("Payment is due within thirty days.", wrapped),
+            &cell_body("Payment is due within forty-five days.", wrapped),
+            1,
+        );
+        let tbl = cmp.body.iter().find_map(|b| b.as_table()).unwrap();
+        let cell_p = tbl.rows[0].cells[1].blocks[0].as_para().unwrap();
+        assert!(cell_p.runs.iter().any(|r| r.props.del.is_some()), "{label}: deleted run marked");
+        assert!(cell_p.runs.iter().any(|r| r.props.ins.is_some()), "{label}: inserted run marked");
+        let cell_text = cell_p.plain_text();
+        assert!(
+            cell_text.contains("Payment is due within ") && cell_text.contains("thirty") && cell_text.contains("forty-five"),
+            "{label}: {cell_text}"
+        );
+    }
+
+    let body_sdt = |sentence: &str| -> String {
+        format!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Before.</w:t></w:r></w:p><w:sdt><w:sdtPr><w:id w:val="201"/><w:tag w:val="notice"/><w:alias w:val="Notice"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t xml:space="preserve"><w:p><w:r><w:t xml:space="preserve">{sentence}</w:t></w:r></w:p></w:t></w:r></w:p></w:sdtContent></w:sdt><w:p><w:r><w:t xml:space="preserve">After.</w:t></w:r></w:p>"#
+        )
+    };
+    let body_cmp = assert_compare_accept_reject_round_trip(
+        &tmp,
+        "wrapped-body",
+        &body_sdt("Notice period is thirty days."),
+        &body_sdt("Notice period is sixty days."),
+        0,
+    );
+    let body_p = body_cmp.body[1].as_para().unwrap();
+    assert!(body_p.runs.iter().any(|r| r.props.del.is_some()), "wrapped-body: deleted run marked");
+    assert!(body_p.runs.iter().any(|r| r.props.ins.is_some()), "wrapped-body: inserted run marked");
+}
