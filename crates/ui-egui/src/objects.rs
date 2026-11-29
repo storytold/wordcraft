@@ -534,11 +534,6 @@ impl ObjectGesture {
         // A Behind Text object reached only for dragging lies under the text: text over it keeps its click.
         let hit = front.is_some();
         let object = front.or_else(|| behind_drag_at(app, layout, body, at))?;
-        // Double-click a SmartArt graphic (selected by the first click) to edit its text.
-        if p.clicks >= 2 && wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session).is_some() {
-            let _ = app.run("smartArt.textPane", json!({"value": true}));
-            return Some(Self::inert());
-        }
         // Ctrl/⌘+click on a linked picture or shape follows its link, as on linked text (#5267).
         if hit
             && mods.cmd
@@ -561,6 +556,13 @@ impl ObjectGesture {
             && matches!(hit_object(app, &object), Some(InlineObject::Image { .. }))
         {
             crate::picture_view::open_hit(app, &object);
+            return Some(Self::inert());
+        }
+        // Double-click a SmartArt graphic (selected by the first click) to edit its text. Checked
+        // after the picture hit: a body picture clicked twice opens its viewer even if some
+        // SmartArt elsewhere is still selected.
+        if p.clicks >= 2 && wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session).is_some() {
+            let _ = app.run("smartArt.textPane", json!({"value": true}));
             return Some(Self::inert());
         }
         // Shift/Ctrl+click adds an object to the selected ones (or takes it out), for Group.
