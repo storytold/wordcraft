@@ -326,11 +326,22 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
     let resolved = wordcraft_layout::CellBorders::new(&s.doc, t);
     let draws = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).is_some_and(|x| x.is_visible());
     // One side is taken off when a line already shows all along that edge, drawn by the cells
-    // there or by every cell beyond them, as the button toggles.
+    // there or by cells beyond them that span the whole side, as the button toggles.
     let shown = one_side.is_some_and(|i| {
         cells.iter().filter(|(_, _, edge)| edge[i]).all(|&(r, c, _)| {
+            if draws(r, c, i) {
+                return true;
+            }
             let across = beside(t, r, c, i, (g0, g1));
-            draws(r, c, i) || (!across.is_empty() && across.into_iter().all(|(nr, nc)| draws(nr, nc, (i + 2) % 4)))
+            if matches!(i, 1 | 3) {
+                // The cell beside it in the row has the same height.
+                return !across.is_empty() && across.into_iter().all(|(nr, nc)| draws(nr, nc, (i + 2) % 4));
+            }
+            // Above or below: the cells drawing the facing line must cover the side's grid
+            // columns within the block, so a row that skips columns there leaves it uncovered.
+            let (a, z) = super::grid_cols(t, r, c);
+            let drawing = across.into_iter().filter(|&(nr, nc)| draws(nr, nc, (i + 2) % 4)).map(|(nr, nc)| super::grid_cols(t, nr, nc));
+            covers(drawing.collect(), (a.max(g0), z.min(g1)))
         })
     });
     // The sides to set: (row, cell, side, border).
@@ -364,6 +375,19 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
     }
     touch_cells(s, &range.table)?;
     sel_result(s)
+}
+
+/// Whether the grid column spans `parts` (first, last) cover every column of `a..=z`.
+fn covers(mut parts: Vec<(usize, usize)>, (a, z): (usize, usize)) -> bool {
+    parts.sort_unstable();
+    let mut next = a;
+    for (pa, pz) in parts {
+        if pa > next {
+            break;
+        }
+        next = next.max(pz + 1);
+    }
+    next > z
 }
 
 /// `cells` with the rest of each vertically merged cell's run: the merged cell is one cell over

@@ -238,3 +238,22 @@ fn no_border_clears_all_of_a_vertically_merged_cell() {
     assert_eq!(shown(&s, 1, 1), [false; 4], "the merged cell's second row keeps no line");
     assert!(shown(&s, 1, 0)[1] && shown(&s, 2, 1)[2], "the cells around it keep their other lines");
 }
+
+/// The cells below draw a line along only part of the edge when their row skips the rest of its
+/// columns (`w:gridAfter`): the press completes it.
+#[test]
+fn one_side_completes_a_line_over_a_row_that_skips_columns() {
+    let mut s = doc();
+    let nil = Border { style: wordcraft_doc::props::BorderStyle::None, width: 0.0, color: None, space: 0.0 };
+    let line = Border { style: wordcraft_doc::props::BorderStyle::Single, width: 0.5, color: None, space: 0.0 };
+    let tb = s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap();
+    tb.rows[0].cells.truncate(1);
+    tb.rows[0].cells[0].props.span = 3;
+    tb.rows[0].cells[0].props.borders = Some(Borders { bottom: Some(nil), ..Default::default() });
+    tb.rows[1].cells.truncate(1);
+    tb.rows[1].props.grid_after = 2;
+    tb.rows[1].cells[0].props.borders = Some(Borders { top: Some(line), ..Default::default() });
+    select(&mut s, (0, 0), (0, 2));
+    borders(&mut s, "bottom");
+    assert!(drawn(&s, 0, 0)[2], "the selected cell's bottom gets the line all along it");
+}
