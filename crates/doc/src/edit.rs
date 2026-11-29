@@ -1204,8 +1204,9 @@ impl Document {
         };
         let mut t = crate::text_walk::CappedText::new(max_chars);
         body(&mut t);
+        let overflow_visible = t.overflow_visible;
         let (text, more) = t.finish();
-        if text.chars().any(|c| !c.is_whitespace()) {
+        if overflow_visible || text.chars().any(|c| !c.is_whitespace()) {
             return Some((text, more));
         }
         if more {

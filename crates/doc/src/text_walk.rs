@@ -175,6 +175,8 @@ pub(crate) struct CappedText {
     left: usize,
     /// Set when a character came after the last one kept.
     pub(crate) cut: bool,
+    /// Set when a character after the last one kept was not whitespace or U+FFFC.
+    pub(crate) overflow_visible: bool,
     /// For each open table cell, the line breaks held back: [`text_of`] trims them from a cell's
     /// end and writes the others as spaces.
     held: Vec<usize>,
@@ -189,7 +191,16 @@ pub(crate) struct CappedText {
 
 impl CappedText {
     pub(crate) fn new(max_chars: usize) -> Self {
-        Self { out: String::new(), left: max_chars, cut: false, held: Vec::new(), newline: false, keep_obj: false, text_only: false }
+        Self {
+            out: String::new(),
+            left: max_chars,
+            cut: false,
+            overflow_visible: false,
+            held: Vec::new(),
+            newline: false,
+            keep_obj: false,
+            text_only: false,
+        }
     }
 
     /// A walk that sets [`Self::cut`] at the first real character (not whitespace or U+FFFC)
@@ -277,6 +288,7 @@ impl CappedText {
     fn keep(&mut self, c: char) {
         if self.left == 0 {
             self.cut = true;
+            self.overflow_visible |= !c.is_whitespace() && c != para::OBJ;
             return;
         }
         self.left -= 1;

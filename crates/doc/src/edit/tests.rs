@@ -438,7 +438,7 @@ fn range_text_reads_no_further_than_its_limit() {
         };
         text_box(&mut d, &at, &"x".repeat(4000));
         let after_box = Pos { off: 3, ..at };
-        d.insert_text(&after_box, &" ".repeat(3000), &CharProps::default()).unwrap();
+        d.insert_text(&after_box, &"x".repeat(3000), &CharProps::default()).unwrap();
         if with_table {
             let mut table = Table::new(1, 1, 100.0);
             table.rows[0].cells[0].blocks = (0..10_000).map(|_| para_block(Paragraph::new())).collect();
@@ -450,14 +450,13 @@ fn range_text_reads_no_further_than_its_limit() {
             }
         }
         let end = Pos::body(d.body.len() - 1, if !in_table && !with_table { 3003 } else { 0 });
-        let got = d.range_text(&Pos::body(0, 0), &end, 2000).unwrap_or_default();
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &end, 2000).unwrap_or_default());
         assert_eq!(got, ("x".repeat(2000), true));
         let mut visited = 0;
-        let steps = crate::work::count(|| {
-            d.each_para_in_range(&Pos::body(0, 0), &end, &mut |_, _, _, _, _| {
-                visited += 1;
-                false
-            });
+        d.each_para_in_range(&Pos::body(0, 0), &end, &mut |_, _, _, _, _| {
+            visited += 1;
+            false
         });
         assert_eq!(visited, 1);
         steps
@@ -591,6 +590,35 @@ fn range_text_skips_spaces_in_a_paragraph_without_boxes() {
     for outside in [0, 100] {
         assert_eq!(cost(24_000, outside), cost(3000, outside));
     }
+}
+
+#[test]
+fn range_text_stops_at_visible_field_overflow_before_a_text_box() {
+    let cost = |suffix: usize| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let field = InlineObject::Field {
+            instr: "AUTHOR".into(),
+            result: format!("{}x", " ".repeat(2000)),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, field, &props).unwrap();
+        p.insert_text(p.len(), &" ".repeat(suffix), &props).unwrap();
+        let box_at = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        text_box(&mut d, &box_at, "Box");
+        let from = Pos::body(0, 0);
+        let end = Pos::body(0, box_at.off + OBJ.len_utf8());
+        let full = d.copy_range(&from, &end).plain_text();
+        let want = (full.chars().take(2000).collect(), full.chars().count() > 2000);
+        assert_eq!(want, (" ".repeat(2000), true));
+        crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some(want.clone())))
+    };
+    assert_eq!(cost(24_000), cost(3000));
 }
 
 #[test]
