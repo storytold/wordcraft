@@ -1819,6 +1819,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nightly"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24#1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24"
+dependencies = [
+ "winsafe",
+]
+
+[[package]]
 name = "craft-odf"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=7097741460d683b4ddf1ba78026e7759f2d5ee21#7097741460d683b4ddf1ba78026e7759f2d5ee21"
@@ -9098,6 +9106,7 @@ name = "wordcraft"
 version = "0.18.1"
 dependencies = [
  "craft",
+ "craft-nightly",
  "craft-proof",
  "eframe",
  "egui",
