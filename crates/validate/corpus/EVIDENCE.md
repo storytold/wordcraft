@@ -303,8 +303,11 @@ form on both tested consumers and remain `Warning`/`ByConstruction`.
 Across the isolated, closure, forms, and #7735 follow-up series, 102 part-role
 and declaration-form combinations have been probed: 90 adverse (`Error` with
 `Observed` evidence) and 12 tolerated (`Warning` with `ByConstruction`
-evidence: 9 across three consumers, plus the three diagram definition external
-cells tolerated on Windows and Word for the web with Mac legs still owed).
+evidence: 9 from the earlier series — 8 with three judgeable consumer
+tolerances and the XHTML `altChunk` external cell tolerated on Windows and Mac
+with the Word for the web leg not judgeable — plus the three diagram definition
+external cells tolerated on Windows and Word for the web with Mac legs still
+owed).
 Package, chart, and custom XML item relationships in the ATTLIST form were
 already measured adverse in the 2026-11-22–23 isolated series; footnotes
 relationships in the internal entity and ATTLIST forms remain tolerated from
