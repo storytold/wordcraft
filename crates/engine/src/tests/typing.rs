@@ -4365,3 +4365,29 @@ fn zwnj_types_the_persian_half_space_inside_a_word() {
     run(&mut s, "text.zwnj", json!({}));
     assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, expected);
 }
+
+/// #3447: Ctrl+Right and Ctrl+Left cross a Persian word with a half-space in one press, in a
+/// paragraph that mixes it with English, and never stop at the half-space.
+#[test]
+fn word_moves_cross_a_half_space_word_in_one_press() {
+    let mut s = s();
+    let text = "I want می\u{200C}خواهم today";
+    typ(&mut s, text);
+    let start = "I want ".len();
+    let end = start + "می\u{200C}خواهم".len();
+    let at = |s: &mut crate::Session, off: usize| {
+        let mut pos = s.sel.focus.clone();
+        pos.off = off;
+        s.sel = crate::Selection::caret(pos);
+    };
+    at(&mut s, start);
+    run(&mut s, "caret.wordRight", json!({}));
+    let off = s.sel.focus.off;
+    assert!(off >= end, "Word Right from the word's start stops at {off}, inside the word ({start}..{end})");
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus.off, start, "Word Left comes back to the word's start");
+    // From inside the second part, Word Left goes to the start of the whole word.
+    at(&mut s, start + "می\u{200C}خو".len());
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus.off, start);
+}

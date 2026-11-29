@@ -34,7 +34,8 @@ compared with Word's defaults. The key can be reassigned in Customize Keyboard. 
 stays inside its word for Select Word and Ctrl+arrow movement (`is_word_char`). The Symbol dialog's Special
 Characters tab lists it as Zero Width Non-Joiner, with its key, and inserts it through the command.
 
-Evidence: `crates/engine/src/tests/typing.rs::zwnj_types_the_persian_half_space_inside_a_word` and
+Evidence: `crates/engine/src/tests/typing.rs::zwnj_types_the_persian_half_space_inside_a_word`,
+`crates/engine/src/tests/typing.rs::word_moves_cross_a_half_space_word_in_one_press`,
 the `Mod+Shift+2 types a half-space` row of `crates/ui-egui/src/tests.rs::default_chords_fire_their_commands`,
 and `crates/ui-egui/src/dialogs/dialogs_insert/tests.rs::special_characters_list_the_half_space_with_its_command`.
 
