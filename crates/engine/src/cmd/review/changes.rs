@@ -366,7 +366,35 @@ fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
                 }
                 end
             } else {
-                // Trailing merge group: `last_section` may itself be the deleted section.
+                // Trailing merge group: one section in `start..total` always survives, though it
+                // may be an earlier section (`last_section` deleted) or `last_section` itself.
+                // Protect any part explicitly referenced by every section in the group (so
+                // whichever section survives still owns it), and for any slot where every section
+                // in the group has an explicit wholly-deleted part, protect `last_section`'s part
+                // (Compare never marks the surviving section's own explicit part deleted).
+                let group = sections.get(start..total).unwrap_or_default();
+                if let Some((last_sec, _)) = group.last() {
+                    let last_slots = section_hf_ids(last_sec);
+                    for id in last_slots.into_iter().flatten() {
+                        if group.iter().all(|(sec, _)| section_hf_ids(sec).contains(&Some(id))) {
+                            protected.insert(id);
+                        }
+                    }
+                    for (slot, last_id) in last_slots.into_iter().enumerate() {
+                        if let Some(id) = last_id
+                            && group.iter().all(|(sec, _)| {
+                                section_hf_ids(sec)
+                                    .get(slot)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|pid| doc.parts.get(&pid))
+                                    .is_some_and(|part| is_wholly_deleted_hf_by(doc, part, &group_revs))
+                            })
+                        {
+                            protected.insert(id);
+                        }
+                    }
+                }
                 total
             };
             for (sec, _) in sections.get(start..last_deleted_idx).unwrap_or_default() {
