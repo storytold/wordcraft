@@ -168,10 +168,13 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
 /// Read the picture through the host's clipboard service when there is one, falling back to the
 /// framework's clipboard read (web, tests, and platforms where arboard reads pictures well).
 fn host_picture(app: &WordApp) -> Option<ClipboardPicture> {
-    // A copied file list is a separate clipboard flavour from a bitmap. Read it first so a host
-    // bitmap reader that finds no PNG/DIB cannot swallow file-only clipboard content.
+    // A copied file list is a separate clipboard flavour from a bitmap. Take it first so a host
+    // bitmap reader that finds no PNG/DIB cannot swallow file-only clipboard content, but only when
+    // it actually names a picture: a text file beside a bitmap must not hide that bitmap from
+    // Paste Special.
     let clip = system_clipboard::handle(app);
-    if let Some(files) = clip.as_ref().and_then(|c| c.read_files().ok().flatten()).filter(|f| !f.is_empty()) {
+    let files = clip.as_ref().and_then(|c| c.read_files().ok().flatten());
+    if let Some(files) = files.filter(|f| f.iter().any(|p| is_picture_file(p))) {
         return Some(ClipboardPicture::Files(files));
     }
     if let Some(read) = app.services.clipboard_picture.as_ref() {
@@ -271,6 +274,14 @@ mod tests {
     fn app_with(picture: impl Fn() -> Option<ClipboardPicture> + 'static) -> WordApp {
         let services = Services { clipboard_picture: Some(Box::new(picture)), ..Default::default() };
         WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), services)
+    }
+
+    /// A text file in the copied list must not hide a bitmap beside it from Paste Special (#8098).
+    #[test]
+    fn a_nonpicture_file_list_does_not_hide_the_clipboard_bitmap() {
+        let files = Flavor::new(URI_LIST, b"file:///notes.txt\r\n".to_vec());
+        let a = app_holding(&[files, rgba8(2, 2, 90)]);
+        assert!(clipboard_png(&a).is_some(), "the bitmap is still offered when no copied file is a picture");
     }
 
     /// A BITMAPV5HEADER DIB of 32-bit pixels (bottom-up) with `alpha_mask`: `BI_RGB`, or with
