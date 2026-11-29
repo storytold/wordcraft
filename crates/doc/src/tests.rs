@@ -487,10 +487,8 @@ fn nested_group_text_boxes_are_collected_and_slots_repointed_in_order() {
     assert_eq!(outer.text_boxes(), vec![1, 2, 3, 4, 5]);
     let slots = outer.text_box_slots();
     assert_eq!(slots.len(), 6);
-    for slot in slots {
-        if let Some(id) = slot {
-            *id += 100;
-        }
+    for id in slots.into_iter().flatten() {
+        *id += 100;
     }
     assert_eq!(outer.text_boxes(), vec![101, 102, 103, 104, 105]);
 }
