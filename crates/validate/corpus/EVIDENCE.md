@@ -217,17 +217,18 @@ declarations for document and relationships roles.
 
 ## XML-DOCTYPE — issue #7735 follow-up batches, 2026-11-28
 
-Four follow-up probe batches measured the remaining interim declaration forms
-on Word for Windows and Word for the web (one-factor probes: each probe differs
-from its matched control only by the DOCTYPE injected into one part; every
-control opened clean on both consumers). Batches 1, 2a, and 2b probed an
-internal subset containing only an `ATTLIST` declaration for the part's root
-and an external `SYSTEM` identifier with no internal subset; batch 3 probed
-one-factor external `PUBLIC` rewrites of all 24 promoted External cells. Under
-the union rule, refusal or corruption-banner degradation on at least one tested
-modern consumer establishes an adverse cell (`Error` with `Observed` evidence).
-Word for Mac legs for these four batches remain owed (machine offline until
-2026-11-29).
+Five follow-up probe batches measured the remaining interim declaration forms
+and external `PUBLIC` forms on Word for Windows and Word for the web (one-factor
+probes: each probe differs from its matched control only by the DOCTYPE injected
+into one part; every control opened clean on both consumers). Batches 1, 2a, and
+2b probed an internal subset containing only an `ATTLIST` declaration for the
+part's root and an external `SYSTEM` identifier with no internal subset; batch 3
+probed one-factor external `PUBLIC` rewrites of all 24 promoted External cells;
+and batch 4 probed one-factor external `PUBLIC` declarations on the seven
+originally shipped adverse part roles. Under the union rule, refusal or
+corruption-banner degradation on at least one tested modern consumer establishes
+an adverse cell (`Error` with `Observed` evidence). Word for Mac legs for these
+five batches remain owed (machine offline until 2026-11-29).
 
 ### Batch 1 — entity-probed part roles (issue #7735, comment 7243358292)
 
@@ -343,16 +344,40 @@ while their `PUBLIC` form retains `Warning`/`ByConstruction`.
 | Chart relationships | External PUBLIC | Behaves like External SYSTEM (tolerated in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
 | Footnotes relationships | External PUBLIC | Behaves like External SYSTEM (tolerated in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
 
-Noted gap in batch 3: the originally shipped adverse cells (`styles`,
-`settings`, `fontTable`, `theme`, `numbering`, `stylesWithEffects`, and main
-document) were probed in the earlier series with external `SYSTEM` identifiers;
-their external `PUBLIC` forms were not probed in batch 3 and remain unmeasured
-in this record (their shipped grading and interim labelling are unchanged).
+The seven originally shipped adverse part roles (main document, `styles`,
+`stylesWithEffects`, `settings`, `fontTable`, `theme`, and `numbering`) were
+probed in the earlier series with external `SYSTEM` identifiers rather than in
+batch 3; their external `PUBLIC` forms were subsequently measured in batch 4
+below.
 
-Across the isolated, closure, forms, and #7735 follow-up series (batches 1–3),
-126 part-role and declaration-form combinations have been probed (102 from the
-earlier series and batches 1–2b, plus 24 External PUBLIC variants in batch 3):
-112 adverse (`Error` with `Observed` evidence) and 14 tolerated (`Warning` with
+### Batch 4 — External PUBLIC forms of the seven originally shipped adverse part roles (issue #7735, comment 7249197897)
+
+Seven one-factor-audited probes adding an external `PUBLIC` DOCTYPE to exactly
+one originally shipped adverse part role (main document, `styles`,
+`stylesWithEffects`, `settings`, `fontTable`, `theme`, `numbering`), measured
+on Word for Windows and Word for the web with valid controls on both consumers.
+Windows refused all seven probes; Word for the web refused six of seven (five
+outright and `stylesWithEffects` as read-only Viewing with the "Document
+corrupted" banner). `numbering` opened clean in Editing on Word for the web,
+but Windows refuses it (`0x800A16A0`), so it is adverse under the union rule.
+All seven shipped roles are therefore adverse for external `PUBLIC` on at least
+one consumer, matching the shipped grading with no code change.
+
+| Target role | Declaration form | Word for Windows | Word for the web | Word for Mac | Record |
+| --- | --- | --- | --- | --- | --- |
+| Main document | External PUBLIC | Desktop open refused (`0x800A1401`) | Refused outright | Owed | #7735 batch-4 measurement (2026-11-28, comment 7249197897) |
+| Styles | External PUBLIC | Desktop open refused (`0x800A16A0`) | Refused outright | Owed | #7735 batch-4 measurement (2026-11-28, comment 7249197897) |
+| Styles with effects | External PUBLIC | Desktop open refused (`0x800A16A0`) | Read-only Viewing with "Document corrupted" banner | Owed | #7735 batch-4 measurement (2026-11-28, comment 7249197897) |
+| Settings | External PUBLIC | Desktop open refused (`0x800A16A0`) | Refused outright | Owed | #7735 batch-4 measurement (2026-11-28, comment 7249197897) |
+| Font table | External PUBLIC | Desktop open refused (`0x800A16A0`) | Refused outright | Owed | #7735 batch-4 measurement (2026-11-28, comment 7249197897) |
+| Theme | External PUBLIC | Desktop open refused (`0x800A16A0`) | Refused outright | Owed | #7735 batch-4 measurement (2026-11-28, comment 7249197897) |
+| Numbering | External PUBLIC | Desktop open refused (`0x800A16A0`) | Opened clean in Editing | Owed | #7735 batch-4 measurement (2026-11-28, comment 7249197897) |
+
+Across the isolated, closure, forms, and #7735 follow-up series (batches 1–4),
+133 part-role and declaration-form combinations have been probed (102 from the
+earlier series and batches 1–2b, plus 24 External PUBLIC variants in batch 3
+and 7 External PUBLIC variants in batch 4):
+119 adverse (`Error` with `Observed` evidence) and 14 tolerated (`Warning` with
 `ByConstruction` evidence: 9 from the earlier series — 8 with three judgeable
 consumer tolerances and the XHTML `altChunk` external cell tolerated on Windows
 and Mac with the Word for the web leg not judgeable — plus the three diagram
