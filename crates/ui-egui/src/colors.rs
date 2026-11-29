@@ -252,7 +252,9 @@ fn cell_shading(table: &wordcraft_doc::Table, cells: impl IntoIterator<Item = (u
     agree(cells.into_iter().filter_map(|(r, c)| table.rows.get(r)?.cells.get(c).map(|cell| cell.props.shading)))
 }
 
-/// The colour a target has now (the dialog's Current swatch); `None` when it has none, is Automatic,
+/// The colour a target has now (the dialog's Current swatch), read from what its command changes:
+/// `para.shading` reads the selected text's shading when the selection is text within one paragraph,
+/// else the paragraphs'; `shape.effects` reads shapes only. `None` when it has none, is Automatic,
 /// differs across the selection, or cannot be read (a picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
     use wordcraft_doc::InlineObject;
@@ -265,6 +267,10 @@ fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
             let st = wordcraft_engine::cmd::format::state(s);
             let key = if cmd == "format.color" { "color" } else { "underlineColor" };
             st.get(key).and_then(Value::as_str).and_then(parse)
+        }
+        // The command shades the selected text, not its paragraph, when the selection is text within one.
+        "para.shading" if wordcraft_engine::cmd::para::shades_text(s) => {
+            wordcraft_engine::cmd::format::state(s).get("shading").and_then(Value::as_str).and_then(parse)
         }
         "para.shading" => agree(
             wordcraft_engine::cmd::selected_paths(s)
@@ -291,7 +297,8 @@ fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
             InlineObject::Shape { stroke, .. } => *stroke,
             o => o.canvas_style().and_then(|c| c.stroke),
         })),
-        "shape.effects" => agree(objects().map(|o| match &o {
+        // Glow is applied to shapes only, so a canvas in the selection is not read.
+        "shape.effects" => agree(objects().filter(|o| matches!(o, InlineObject::Shape { .. })).map(|o| match &o {
             InlineObject::Shape { effects, .. } => effects.glow.as_ref().map(|g| g.color),
             _ => None,
         })),
@@ -833,6 +840,22 @@ mod tests {
         let at = app.session.sel.focus.clone();
         app.session.doc.para_mut(at.story, &at.path).unwrap().props.shading = Some(c(0xAA));
         assert_eq!(current_of(&mut app, &shading), Some(c(0xAA)), "a collapsed caret reads its paragraph");
+    }
+
+    /// Text selected inside a paragraph is what Shading changes, so Current must not report the
+    /// paragraph's shading for it (#7984).
+    #[test]
+    fn partial_selection_reads_the_text_shading_not_the_paragraph() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("hello world")), crate::Services::default());
+        let at = app.session.sel.focus.clone();
+        app.session.doc.para_mut(at.story, &at.path).unwrap().props.shading = Some(Rgb(0xAA, 0xAA, 0xAA));
+        let mut end = at.clone();
+        end.off = 5;
+        app.session.sel = wordcraft_engine::Selection { anchor: at, focus: end };
+        let shading = Target::cmd("para.shading");
+        assert_eq!(current_of(&mut app, &shading), None, "the text has no shading, whatever its paragraph has");
+        let _ = app.session.run("format.shading", &json!({"color": "112233"}));
+        assert_eq!(current_of(&mut app, &shading), Some(Rgb(0x11, 0x22, 0x33)), "the selected run's shading");
     }
 
     /// A ragged table's missing cells do not blank Current when the real cells agree (#7984).
