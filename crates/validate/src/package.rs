@@ -1199,82 +1199,118 @@ fn eocd_candidate_at(bytes: &[u8], i: usize, last_header: &mut Option<usize>) ->
     Some(EocdCandidate { span_start, comment_end, directory })
 }
 
-/// Verified `[data_start, data_end)` payload range for one central-directory record,
-/// matching the zip reader's local-header walk and bounded strictly before the directory.
-fn entry_payload_span(bytes: &[u8], local_offset: u64, compressed_size: u64, directory_start: u64) -> Option<(usize, usize)> {
+/// Resolve the local header's compressed size, following the local ZIP64 extra field
+/// when the 32-bit field holds the `0xFFFF_FFFF` sentinel.
+fn local_compressed_size(local_header: &[u8], local_extra: &[u8]) -> Option<u64> {
+    let raw = u32_at(local_header, 18)?;
+    if raw != u32::MAX {
+        return Some(u64::from(raw));
+    }
+    let mut offset = 0usize;
+    while offset < local_extra.len() {
+        let tag = u16_at(local_extra, offset)?;
+        let len = usize::from(u16_at(local_extra, offset + 2)?);
+        offset = offset.checked_add(4)?;
+        let end = offset.checked_add(len)?;
+        let field = local_extra.get(offset..end)?;
+        if tag == 0x0001 {
+            // APPNOTE §4.5.3: local ZIP64 extra field stores uncompressed (0..8) then compressed (8..16).
+            return u64_at(field, 8);
+        }
+        offset = end;
+    }
+    None
+}
+
+/// Verified `[data_start, data_end)` payload range for one central-directory record.
+/// Confirms local header signature, filename bytes, compression method, data-descriptor flag
+/// consistency, and compressed-size agreement (allowing zeroed local sizes when the
+/// data-descriptor flag is set), while permitting legitimate local vs central extra-field
+/// differences. Bounded strictly before the central directory.
+fn entry_payload_span(
+    bytes: &[u8],
+    local_offset: u64,
+    compressed_size: u64,
+    central_header: &[u8],
+    central_name: &[u8],
+    directory_start: u64,
+) -> Option<(usize, usize)> {
     let local = usize::try_from(local_offset).ok()?;
-    if u32_at(bytes, local)? != 0x0403_4B50 {
+    let local_header = bytes.get(local..local.checked_add(30)?)?;
+    if u32_at(local_header, 0)? != 0x0403_4B50 {
         return None;
     }
-    let name_len = usize::from(u16_at(bytes, local + 26)?);
-    let extra_len = usize::from(u16_at(bytes, local + 28)?);
-    let data_start = local.checked_add(30)?.checked_add(name_len)?.checked_add(extra_len)?;
+    let name_len = usize::from(u16_at(local_header, 26)?);
+    let extra_len = usize::from(u16_at(local_header, 28)?);
+    let name_start = local.checked_add(30)?;
+    let name_end = name_start.checked_add(name_len)?;
+    if bytes.get(name_start..name_end)? != central_name {
+        return None;
+    }
+    let data_start = name_end.checked_add(extra_len)?;
+    let local_extra = bytes.get(name_end..data_start)?;
+    if u16_at(local_header, 8)? != u16_at(central_header, 10)? {
+        return None;
+    }
+    let local_dd = u16_at(local_header, 6)? & 0x0008 != 0;
+    let central_dd = u16_at(central_header, 8)? & 0x0008 != 0;
+    if local_dd != central_dd {
+        return None;
+    }
+    if local_dd {
+        let zeroed_local = u32_at(local_header, 18)? == 0 && u32_at(local_header, 22)? == 0;
+        if !zeroed_local && local_compressed_size(local_header, local_extra)? != compressed_size {
+            return None;
+        }
+    } else if local_compressed_size(local_header, local_extra)? != compressed_size {
+        return None;
+    }
     let compressed = usize::try_from(compressed_size).ok()?;
     let data_end = data_start.checked_add(compressed)?;
     let cd_start = usize::try_from(directory_start).ok()?;
     (data_end <= cd_start && data_end <= bytes.len()).then_some((data_start, data_end))
 }
 
-/// Sorted, non-dominated verified payload intervals for a complete central directory.
-/// Both `start` and `end` are strictly increasing, so single-interval containment is one binary search.
-fn directory_payload_spans(bytes: &[u8], dir: &CentralDirectory) -> Option<Vec<(usize, usize)>> {
-    observation_contract! {
-        rules: "-";
-        collections: "type.Vec*2";
-        scope: "verified local-header payload intervals of an accepted, non-truncated central directory";
-        loss: "malformed or out-of-bounds local header omits that entry's span";
-        fallback: "omitted spans never shield competing footers; ambiguity stays disputed";
-        package_loss: "independent";
+/// Verified payload interval of the final record in a complete central directory.
+/// Only the last central record may shield a competing earlier footer.
+fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usize, usize)> {
+    if dir.total == 0 {
+        return None;
     }
-
-    let mut spans = Vec::with_capacity(usize::try_from(dir.total).ok()?.min(1 << 16));
     let mut i = usize::try_from(dir.start).ok()?;
-    for _ in 0..dir.total {
+    for idx in 0..dir.total {
         if u32_at(bytes, i)? != 0x0201_4B50 {
             return None;
         }
         let name_len = usize::from(u16_at(bytes, i + 28)?);
         let extra_len = usize::from(u16_at(bytes, i + 30)?);
         let comment_len = usize::from(u16_at(bytes, i + 32)?);
+        let header = bytes.get(i..i + 46)?;
+        let name = bytes.get(i + 46..i + 46 + name_len)?;
         let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        let (local, compressed) = reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, dir.start)?;
-        if let Some(span) = entry_payload_span(bytes, local, compressed, dir.start) {
-            spans.push(span);
+        let next = i.checked_add(46 + name_len + extra_len + comment_len)?;
+        bytes.get(..next)?;
+        if idx + 1 == dir.total {
+            let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
+            return entry_payload_span(bytes, local, compressed, header, name, dir.start);
         }
-        i = i.checked_add(46 + name_len + extra_len + comment_len)?;
-        bytes.get(..i)?;
+        i = next;
     }
-    spans.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
-    let mut max_end: Option<usize> = None;
-    spans.retain(|&(_, end)| {
-        if max_end.is_none_or(|prev| end > prev) {
-            max_end = Some(end);
-            true
-        } else {
-            false
-        }
-    });
-    Some(spans)
-}
-
-/// Whether `[span_start, span_end]` lies inside a single verified entry payload interval.
-fn span_contains(spans: &[(usize, usize)], span_start: usize, span_end: usize) -> bool {
-    let idx = spans.partition_point(|&(start, _)| start <= span_start);
-    idx.checked_sub(1).and_then(|i| spans.get(i)).is_some_and(|&(_, end)| end >= span_end)
+    None
 }
 
 /// Whether every competing earlier EOCD candidate is provably unreachable: the first (latest)
 /// candidate already ends at EOF and matched the reader across its full central directory, and
-/// every disagreeing earlier candidate ends before EOF and lies entirely within a single verified
-/// local-entry payload of that outer directory (e.g. a stored nested ZIP).
+/// every disagreeing earlier candidate ends before EOF and lies entirely within the verified
+/// local-header payload of the final central-directory entry (e.g. a trailing stored nested ZIP).
 fn competing_footers_unreachable(bytes: &[u8], selected: &EocdSelection, dir: &CentralDirectory) -> bool {
     const SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
     let Some(first_tuple) = selected.directory.as_ref().map(DirectoryView::tuple) else {
         return false;
     };
-    let Some(spans) = directory_payload_spans(bytes, dir) else {
+    let Some((payload_start, payload_end)) = final_entry_payload_span(bytes, dir) else {
         return false;
     };
     let start = bytes.len().saturating_sub(22 + 0xFFFF);
@@ -1297,7 +1333,7 @@ fn competing_footers_unreachable(bytes: &[u8], selected: &EocdSelection, dir: &C
         if candidate.directory.as_ref().map(DirectoryView::tuple) == Some(first_tuple) {
             continue;
         }
-        if candidate.comment_end >= bytes.len() || !span_contains(&spans, candidate.span_start, candidate.comment_end) {
+        if candidate.comment_end >= bytes.len() || candidate.span_start < payload_start || candidate.comment_end > payload_end {
             return false;
         }
     }
