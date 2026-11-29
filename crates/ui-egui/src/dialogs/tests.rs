@@ -2340,6 +2340,18 @@ fn dialog_previews_are_drawn_larger_than_a_control() {
         );
     }
 }
+/// #7977: Borders and Shading draws its edge preview at sample size, not as a thumbnail.
+#[test]
+fn borders_preview_is_larger_than_a_thumbnail() {
+    use egui::accesskit::Role;
+    let mut h = app_harness(app_with("Lanterns"));
+    h.state_mut().run("ui.dialog", json!({"name": "borders"})).unwrap();
+    h.run_steps(6);
+    let preview = h.get_by_role_and_label(Role::Group, "Preview").rect();
+    let button = h.get_by_role_and_label(Role::Button, "Cancel").rect();
+    assert!(preview.height() > 2.0 * button.height(), "the preview is {}pt high beside a {}pt button", preview.height(), button.height());
+}
+
 /// #7982: Custom Properties' hint wraps inside the dialog instead of running under the Cancel button.
 #[test]
 fn custom_properties_hint_does_not_run_under_the_buttons() {
