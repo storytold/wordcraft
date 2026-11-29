@@ -43,6 +43,7 @@ craft = { workspace = true, features = [
     "platform-appearance",
     "platform-clipboard-system",
 ] }
+craft-nightly = { workspace = true }
 
 [dev-dependencies]
 # Temporary settings folders for the `prefs` tests.
