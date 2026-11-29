@@ -42,8 +42,13 @@ pub fn names_picture_files(text: &str) -> bool {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).peekable();
     lines.peek().is_some()
         && lines.take(MAX_FILES + 1).enumerate().all(|(i, l)| {
-            let path = l.strip_prefix("file://").unwrap_or(l);
-            i < MAX_FILES && (l.starts_with("file://") || Path::new(path).is_absolute()) && is_picture_file(Path::new(path))
+            // A `file://` address's extension is checked after decoding escapes such as `shot%2Epng`.
+            // Invalid UTF-8 is replaced here; `named_files` skips those addresses individually.
+            let path = match l.strip_prefix("file://") {
+                Some(address) => String::from_utf8_lossy(&percent_decoded(address)).into_owned(),
+                None => l.to_owned(),
+            };
+            i < MAX_FILES && (l.starts_with("file://") || Path::new(&path).is_absolute()) && is_picture_file(Path::new(&path))
         })
 }
 
@@ -259,6 +264,20 @@ mod tests {
         let abs = if cfg!(windows) { r"C:\tmp\b.JPG" } else { "/tmp/b.JPG" };
         assert!(names_picture_files(&format!("file:///home/me/shot%201.png\n{abs}\n")));
         assert!(!names_picture_files("see /tmp/b.png") && !names_picture_files("notes.txt") && !names_picture_files(""));
+    }
+
+    #[test]
+    fn an_escaped_extension_in_a_file_address_names_a_picture() {
+        assert!(names_picture_files("file:///tmp/shot%2Epng"));
+        assert!(names_picture_files("file:///tmp/shot%2epng\nfile:///tmp/a%20b.png"));
+        assert!(!names_picture_files("file:///tmp/notes%2Etxt"));
+        // `file:///C:/…` names `C:/…` on Windows, where `/tmp/…` isn't absolute.
+        let (address, path) =
+            if cfg!(windows) { ("file:///C:/tmp/shot%2Epng", "C:/tmp/shot.png") } else { ("file:///tmp/shot%2Epng", "/tmp/shot.png") };
+        assert_eq!(named_files(address), vec![PathBuf::from(path)]);
+        let mixed = format!("file:///tmp/%FF.png\n{address}");
+        assert!(names_picture_files(&mixed));
+        assert_eq!(named_files(&mixed), vec![PathBuf::from(path)]);
     }
 
     /// Text on the clipboard wins over a picture beside it (#584).
