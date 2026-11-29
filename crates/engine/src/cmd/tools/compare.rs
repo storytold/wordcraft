@@ -41,7 +41,11 @@ struct DiffCtx<'a> {
     table_fallbacks: &'a mut usize,
     changes: usize,
     plain_revised: bool,
+    textbox_depth: usize,
 }
+
+/// Maximum nested text-box recursion depth when diffing VML shape text in place.
+const MAX_TEXTBOX_DIFF_DEPTH: usize = 8;
 
 /// Changed paragraphs longer than this (in characters) are compared word by word even at
 /// character level, so the comparison table stays small.
@@ -134,6 +138,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             table_fallbacks: &mut table_fallbacks,
             changes: 0,
             plain_revised,
+            textbox_depth: 0,
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         if compare_notes {
@@ -2007,6 +2012,114 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
+/// Non-text shell of a text-bearing legacy VML shape (`extra.vml` with a textbox slot and an
+/// unlinked `TextBox` story), used to recognize when two VML shapes differ only in their textbox
+/// text and should be marked in place instead of replaced whole-shape.
+fn vml_textbox_shell(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    o: &InlineObject,
+) -> Option<(InlineObject, wordcraft_doc::TextBody)> {
+    let InlineObject::Shape { story: Some(id), extra, .. } = o else {
+        return None;
+    };
+    if !extra.vml.as_ref().is_some_and(|v| v.has_textbox()) {
+        return None;
+    }
+    let part = parts.get(id).filter(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_none())?;
+    let mut shell = o.clone();
+    if let InlineObject::Shape { story, .. } = &mut shell {
+        *story = None;
+    }
+    Some((shell, part.body))
+}
+
+/// Pairs deleted and inserted tokens within one non-`Same` run that represent the same VML
+/// text-bearing shape (identical non-text properties, VML shell, and textbox body settings) in
+/// document order, returning `(del_rel_idx, ins_rel_idx)` pairs.
+fn pair_vml_text_shapes(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    del_toks: &[Tok<'_>],
+    ins_toks: &[Tok<'_>],
+    ctx: &mut DiffCtx<'_>,
+) -> Vec<(usize, usize)> {
+    if ctx.textbox_depth >= MAX_TEXTBOX_DIFF_DEPTH {
+        return Vec::new();
+    }
+    let old_shapes: Vec<(usize, (InlineObject, wordcraft_doc::TextBody))> = del_toks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| match t {
+            Tok::Obj(o, _) => vml_textbox_shell(parts, o).map(|shell| (idx, shell)),
+            Tok::Text(_, _) => None,
+        })
+        .collect();
+    if old_shapes.is_empty() {
+        return Vec::new();
+    }
+    let new_shapes: Vec<(usize, (InlineObject, wordcraft_doc::TextBody))> = ins_toks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| match t {
+            Tok::Obj(o, _) => vml_textbox_shell(parts, o).map(|shell| (idx, shell)),
+            Tok::Text(_, _) => None,
+        })
+        .collect();
+    if new_shapes.is_empty() {
+        return Vec::new();
+    }
+    let old_keys: Vec<_> = old_shapes.iter().map(|(_, s)| s).collect();
+    let new_keys: Vec<_> = new_shapes.iter().map(|(_, s)| s).collect();
+    let ops = lcs_ops(&old_keys, &new_keys, ctx.budget);
+    let mut pairs = Vec::new();
+    let (mut oi, mut ni) = (0usize, 0usize);
+    for op in ops {
+        match op {
+            Op::Same => {
+                if let (Some((di, _)), Some((ii, _))) = (old_shapes.get(oi), new_shapes.get(ni)) {
+                    pairs.push((*di, *ii));
+                }
+                oi += 1;
+                ni += 1;
+            }
+            Op::Del => oi += 1,
+            Op::Ins => ni += 1,
+        }
+    }
+    pairs
+}
+
+/// Diffs the textbox content of two non-text-identical VML shapes in place and returns a shape
+/// pointing at the new merged textbox story while keeping the original VML shell untouched.
+fn diff_vml_shape_in_place(doc: &mut Document, oa: &InlineObject, ob: &InlineObject, ctx: &mut DiffCtx<'_>) -> Option<InlineObject> {
+    let (InlineObject::Shape { story: Some(sa), .. }, InlineObject::Shape { story: Some(sb), .. }) = (oa, ob) else {
+        return None;
+    };
+    let old_blocks = doc.parts.get(sa)?.blocks.clone();
+    let new_part = doc.parts.get(sb)?;
+    let mut new_blocks = new_part.blocks.clone();
+    for b in &mut new_blocks {
+        strip_block_revisions(Arc::make_mut(b));
+    }
+    let body = new_part.body;
+
+    ctx.textbox_depth = ctx.textbox_depth.saturating_add(1);
+    let mut diffed = diff_blocks(doc, &old_blocks, &new_blocks, ctx, 0);
+    ctx.textbox_depth = ctx.textbox_depth.saturating_sub(1);
+    if diffed.is_empty() {
+        diffed.push(para_block(Paragraph::new()));
+    }
+
+    let merged_id = doc.add_part(wordcraft_doc::PartKind::TextBox, diffed);
+    if let Some(part) = doc.parts.get_mut(&merged_id) {
+        part.body = body;
+    }
+    let mut merged = ob.clone();
+    if let InlineObject::Shape { story, .. } = &mut merged {
+        *story = Some(merged_id);
+    }
+    Some(merged)
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
@@ -2057,10 +2170,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
-    let (mut i, mut j) = (0, 0);
-    for op in ops {
-        match op {
-            Op::Same => {
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while k < ops.len() {
+        match ops.get(k) {
+            Some(Op::Same) => {
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the
                 // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
@@ -2079,17 +2192,79 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 put(&mut p, tb.get(j), &props);
                 i += 1;
                 j += 1;
+                k += 1;
             }
-            Op::Del => {
-                let props = output_props(&mut a_props, ta.get(i), &fallback);
-                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
-                i += 1;
+            Some(_) => {
+                let run = ops.get(k..).unwrap_or_default().iter().take_while(|o| **o != Op::Same).count();
+                let dels = ops.get(k..k + run).unwrap_or_default().iter().filter(|o| **o == Op::Del).count();
+                let inss = run - dels;
+                let pairs = pair_vml_text_shapes(&doc.parts, ta.get(i..i + dels).unwrap_or_default(), tb.get(j..j + inss).unwrap_or_default(), ctx);
+                if pairs.is_empty() {
+                    for op in ops.get(k..k + run).unwrap_or_default() {
+                        match op {
+                            Op::Del => {
+                                let props = output_props(&mut a_props, ta.get(i), &fallback);
+                                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                                i += 1;
+                            }
+                            Op::Ins => {
+                                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                                j += 1;
+                            }
+                            Op::Same => {}
+                        }
+                    }
+                } else {
+                    let (mut di, mut dj) = (0usize, 0usize);
+                    for (pair_d, pair_i) in pairs {
+                        while di < pair_d {
+                            let props = output_props(&mut a_props, ta.get(i + di), &fallback);
+                            put(&mut p, ta.get(i + di), &CharProps { del: Some(ctx.del), ..props });
+                            di += 1;
+                        }
+                        while dj < pair_i {
+                            let props = tb.get(j + dj).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                            put(&mut p, tb.get(j + dj), &CharProps { ins: Some(ctx.ins), ..props });
+                            dj += 1;
+                        }
+                        let old_props = output_props(&mut a_props, ta.get(i + di), &fallback);
+                        let props = if plain_revised {
+                            old_props.clone()
+                        } else {
+                            let mut p_b = output_props(&mut b_props, tb.get(j + dj), &fallback_b);
+                            p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+                            p_b
+                        };
+                        if let (Some(Tok::Obj(oa, _)), Some(Tok::Obj(ob, _))) = (ta.get(i + di), tb.get(j + dj))
+                            && let Some(merged) = diff_vml_shape_in_place(doc, oa, ob, ctx)
+                        {
+                            let at = p.len();
+                            let _ = p.insert_object(at, merged, &props);
+                        } else {
+                            put(&mut p, ta.get(i + di), &CharProps { del: Some(ctx.del), ..old_props });
+                            let ins_props = tb.get(j + dj).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                            put(&mut p, tb.get(j + dj), &CharProps { ins: Some(ctx.ins), ..ins_props });
+                        }
+                        di += 1;
+                        dj += 1;
+                    }
+                    while di < dels {
+                        let props = output_props(&mut a_props, ta.get(i + di), &fallback);
+                        put(&mut p, ta.get(i + di), &CharProps { del: Some(ctx.del), ..props });
+                        di += 1;
+                    }
+                    while dj < inss {
+                        let props = tb.get(j + dj).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                        put(&mut p, tb.get(j + dj), &CharProps { ins: Some(ctx.ins), ..props });
+                        dj += 1;
+                    }
+                    i += dels;
+                    j += inss;
+                }
+                k += run.max(1);
             }
-            Op::Ins => {
-                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
-                j += 1;
-            }
+            None => break,
         }
     }
     p
