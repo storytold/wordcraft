@@ -27,6 +27,7 @@ A pointer such as `the:34` is one-based and follows body reading order, includin
 
 | Tool | Access and arguments |
 | --- | --- |
+| `review_wordCount` | Read |
 | `review_thesaurus` | Read · `word?:string` |
 | `document_comments` | Read · `start?:index` |
 | `review_newComment` | Edit · `text:text` |

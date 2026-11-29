@@ -56,6 +56,7 @@ const COMMANDS: &[Action] = &[
     Action::new("text.newParagraph", "Edit", true, ""),
     Action::new("text.lineBreak", "Edit", true, ""),
     Action::new("text.pageBreak", "Edit", true, ""),
+    Action::new("review.wordCount", "Review", false, ""),
     Action::new("review.thesaurus", "Review", false, "word?:string"),
     Action::new("picture.useAttachment", "Pictures", true, "use:string width?:number alt?:text fill?:string"),
     Action::new("picture.size", "Pictures", true, "width?:number height?:number lockAspect?:boolean scale?:number original?:boolean"),
@@ -338,6 +339,7 @@ impl Host for WordApp {
         a.validate(args)?;
         let start = args["start"].as_u64().unwrap_or(0) as usize;
         match a.id {
+            "review.wordCount" => Ok(wordcraft_engine::cmd::review::word_count_snapshot(&mut self.session)),
             "format.state" => Ok(wordcraft_engine::cmd::format::state(&self.session)),
             "styles.list" => Ok(wordcraft_engine::cmd::para::style_list(&self.session)),
             "picture.useAttachment" => self.use_word_picture(args),

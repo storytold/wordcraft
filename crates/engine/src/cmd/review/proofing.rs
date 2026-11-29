@@ -4,6 +4,11 @@ pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(b) = p::bool(v, "includeTextBoxes") {
         s.prefs.count_notes = b;
     }
+    Ok(word_count_snapshot(s))
+}
+
+/// Read the Word Count dialog's figures without changing its saved counting scope.
+pub fn word_count_snapshot(s: &mut Session) -> Value {
     let stories = s.counted_stories();
     // A selected picture, shape or text box isn't a text selection: count the document.
     let text = if s.sel.is_collapsed() || crate::cmd::objects::object_selection(s).is_some() { s.counted_text() } else { s.selected_text() };
@@ -32,10 +37,10 @@ pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
             .sum()
     };
     let pages = s.layout().pages.len();
-    Ok(json!({
+    json!({
         "pages": pages, "words": words, "characters": chars_no_spaces, "charactersWithSpaces": chars, "paragraphs": paragraphs, "lines": lines,
         "includeTextBoxes": s.prefs.count_notes,
-    }))
+    })
 }
 
 /// Issues (spelling + grammar) in one paragraph as positions, each in its run's language and

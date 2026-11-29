@@ -40,6 +40,7 @@ fn inspecting_styles_preserves_the_typing_group_and_applying_a_style_is_undoable
     let blank = host.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     host.execute("text.insert", json!({"text":"A"})).unwrap();
     let before = host.call("format_state", &json!({})).unwrap();
+    assert_eq!(host.call("review_wordCount", &json!({})).unwrap()["words"], 1);
     assert!(host.call("styles_list", &json!({})).unwrap().as_array().unwrap().iter().any(|s| s["name"] == "Heading 1"));
     host.execute("text.insert", json!({"text":"B"})).unwrap();
     host.call("styles_apply", &json!({"style":"Heading 1"})).unwrap();
