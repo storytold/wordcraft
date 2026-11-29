@@ -908,3 +908,284 @@ fn transactional_root_vml_merge_unwinds_whole_root_when_inner_tail_declines_afte
         }
     }
 }
+
+#[test]
+fn compare_shared_story_dag_does_not_exponentially_blow_up() {
+    // A 24-level acyclic diamond DAG (each non-leaf story references the next story twice: 2^23
+    // paths) must key and compare in linear time via memoization, both against a small revised
+    // document and against an identical 24-level diamond DAG.
+    let template = vml_shape_template();
+    let build_diamond_dag = |leaf_text: &str| -> Document {
+        let mut d = Document::new();
+        let mut next_id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text(leaf_text, CharProps::default()))]);
+        for _ in 0..23 {
+            let mut p = Paragraph::new();
+            p.insert_object(p.len(), shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+            p.insert_object(p.len(), shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+            next_id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p)]);
+        }
+        let mut root_p = Paragraph::new();
+        root_p.insert_object(0, shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+        d.body = vec![para_block(root_p)];
+        d
+    };
+
+    let orig_dag = build_diamond_dag("Leaf");
+    let mut rev_small = Document::new();
+    let small_id = rev_small.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Small", CharProps::default()))]);
+    let mut rev_p = Paragraph::new();
+    rev_p.insert_object(0, shape_with_story(&template, small_id), &CharProps::default()).unwrap();
+    rev_small.body = vec![para_block(rev_p)];
+
+    let mut budget = wordcraft_doc::AdoptBudget::default();
+    let (_, changes) = compare_docs_with_budget_for_test(orig_dag.clone(), rev_small, &mut budget).unwrap();
+    assert!(changes > 0, "DAG original vs different small revised doc must report changes");
+
+    // Directly test memoized subtree equality (`part_key_eq`) on two 24-level diamond DAGs (2^23
+    // paths each) with completely distinct story IDs in one `parts` map, both matching and
+    // differing only at the leaf.
+    let mut combined = Document::new();
+    let add_diamond = |doc: &mut Document, levels: usize, leaf: &str| -> Paragraph {
+        let mut next_id = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text(leaf, CharProps::default()))]);
+        for _ in 0..levels {
+            let mut p = Paragraph::new();
+            p.insert_object(p.len(), shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+            p.insert_object(p.len(), shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+            next_id = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p)]);
+        }
+        let mut root_p = Paragraph::new();
+        root_p.insert_object(0, shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+        root_p
+    };
+    let dag_a = add_diamond(&mut combined, 23, "Leaf");
+    let dag_b = add_diamond(&mut combined, 23, "Leaf");
+    let dag_diff = add_diamond(&mut combined, 23, "Other");
+    assert!(
+        crate::cmd::tools::compare::same_objects_for_test(&combined.parts, true, &dag_a, &dag_b),
+        "identical 24-level DAGs with distinct IDs must compare equal"
+    );
+    assert!(
+        !crate::cmd::tools::compare::same_objects_for_test(&combined.parts, true, &dag_a, &dag_diff),
+        "24-level DAGs differing at leaf must compare unequal"
+    );
+
+    // End-to-end compare of two identical 10-level DAGs (fits within AdoptBudget::default()).
+    let build_depth_dag = |depth: usize, leaf: &str| -> Document {
+        let mut d = Document::new();
+        let mut next_id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text(leaf, CharProps::default()))]);
+        for _ in 0..depth {
+            let mut p = Paragraph::new();
+            p.insert_object(p.len(), shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+            p.insert_object(p.len(), shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+            next_id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p)]);
+        }
+        let mut root_p = Paragraph::new();
+        root_p.insert_object(0, shape_with_story(&template, next_id), &CharProps::default()).unwrap();
+        d.body = vec![para_block(root_p)];
+        d
+    };
+    let mut eq_budget = wordcraft_doc::AdoptBudget::default();
+    let (_, eq_changes) = compare_docs_with_budget_for_test(build_depth_dag(10, "Leaf"), build_depth_dag(10, "Leaf"), &mut eq_budget).unwrap();
+    assert_eq!(eq_changes, 0, "identical DAGs must compare equal with 0 changes");
+}
+
+#[test]
+fn compare_group_detects_story_moved_between_child_slots() {
+    // Moving a textbox story from child 0 to child 1 inside an otherwise identical group must NOT
+    // compare equal in `same_objects`; Compare must record the change and Reject All must restore
+    // the story onto child 0 while Accept All keeps it on child 1.
+    let make_group_doc = |story_on_second: bool| -> Document {
+        let mut d = Document::new();
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Moved", CharProps::default()))]);
+        let make_child = |x: f32, story: Option<u32>| wordcraft_doc::para::GroupChild {
+            x,
+            y: 0.0,
+            obj: InlineObject::Shape {
+                kind: wordcraft_doc::para::ShapeKind::Rectangle,
+                w: 50.0,
+                h: 30.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.75,
+                freeform: None,
+                effects: Default::default(),
+                story,
+                float: Default::default(),
+                extra: Default::default(),
+            },
+        };
+        let group = InlineObject::Group {
+            w: 120.0,
+            h: 30.0,
+            ch_w: 120.0,
+            ch_h: 30.0,
+            children: vec![
+                make_child(0.0, if story_on_second { None } else { Some(sid) }),
+                make_child(60.0, if story_on_second { Some(sid) } else { None }),
+            ],
+            float: Default::default(),
+            canvas: None,
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, group, &CharProps::default()).unwrap();
+        d.body = vec![para_block(p)];
+        d
+    };
+
+    let orig = make_group_doc(false);
+    let rev = make_group_doc(true);
+    let mut budget = wordcraft_doc::AdoptBudget::default();
+    let (compared, changes) = compare_docs_with_budget_for_test(orig, rev, &mut budget).unwrap();
+    assert!(changes > 0, "moving a textbox story between group child slots must be detected as a change");
+
+    let child_texts = |d: &Document| -> Vec<Option<String>> {
+        let p = d.body[0].as_para().unwrap();
+        assert_eq!(p.objects.len(), 1, "resolved doc should have one group: {:?}", p.objects);
+        let InlineObject::Group { children, .. } = &p.objects[0] else { panic!("expected group") };
+        children.iter().map(|c| c.obj.text_box().map(|id| d.plain_text(StoryRef::Part(id)))).collect()
+    };
+
+    let marked_bytes = serde_json::to_vec(&compared).unwrap();
+    let mut rejected = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(child_texts(&rejected.doc), vec![Some("Moved".into()), None], "Reject All must restore story on child 0");
+
+    let mut accepted = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(child_texts(&accepted.doc), vec![None, Some("Moved".into())], "Accept All must keep story on child 1");
+}
+
+#[test]
+fn compare_vml_textbox_formatting_only_change_tracked_and_rejectable() {
+    // Making "Status" bold inside a VML textbox with no text or shell edit must be detected and
+    // tracked in place when `formatting: true`, so Reject All restores unbold formatting, while
+    // `formatting: false` keeps ignoring the formatting-only edit.
+    let template = vml_shape_template();
+    let make_doc = |bold: Option<bool>| -> Document {
+        let mut d = Document::new();
+        let props = CharProps { bold, ..Default::default() };
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Status", props))]);
+        let mut p = Paragraph::new();
+        p.insert_object(0, shape_with_story(&template, sid), &CharProps::default()).unwrap();
+        d.body = vec![para_block(p)];
+        d
+    };
+
+    let dir = TempTestDir::new("wc-6257-vml-fmt-only");
+    let orig_path = dir.path("orig.docx");
+    let rev_path = dir.path("rev.docx");
+    crate::io::save_path(&orig_path, &make_doc(None)).unwrap();
+    crate::io::save_path(&rev_path, &make_doc(Some(true))).unwrap();
+
+    // With formatting: true — tracked in place inside the VML textbox, exact Accept/Reject endpoints.
+    let mut s_fmt = Session::new(crate::io::open_path(&orig_path).unwrap());
+    let res = s_fmt.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "formatting": true })).unwrap();
+    assert!(res["changes"].as_u64().unwrap() > 0, "bold-only edit inside VML textbox must record a change: {res}");
+    let top_shapes = body_shapes(&s_fmt.doc);
+    assert_eq!(top_shapes.len(), 1, "formatting-only edit inside VML textbox should merge in place: {top_shapes:?}");
+    assert!(!top_shapes[0].0 && !top_shapes[0].1, "root VML shape must stay unmarked");
+
+    let status_bold = |d: &Document| -> Option<bool> {
+        let sid = body_shapes(d)[0].2.expect("textbox story");
+        let p = d.parts.get(&sid).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "Status");
+        p.props_of_char(0).bold
+    };
+
+    let marked_bytes = serde_json::to_vec(&s_fmt.doc).unwrap();
+    let mut accepted = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(status_bold(&accepted.doc), Some(true), "Accept All must keep Status bold");
+
+    let mut rejected = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    assert_ne!(status_bold(&rejected.doc), Some(true), "Reject All must restore Status to unbold");
+
+    // With formatting: false — formatting-only change stays ignored.
+    let mut s_no_fmt = Session::new(crate::io::open_path(&orig_path).unwrap());
+    let res_no_fmt = s_no_fmt.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "formatting": false })).unwrap();
+    assert_eq!(res_no_fmt["changes"].as_u64().unwrap(), 0, "formatting: false must ignore bold-only textbox edit: {res_no_fmt}");
+}
+
+#[test]
+fn aborted_root_vml_merge_keeps_evaluated_cells_charged() {
+    // Cells already evaluated before a root VML merge aborts must stay charged against the
+    // per-compare cell budget rather than being refunded on rollback.
+    let template = vml_shape_template();
+    let mut tpl_wide = template.clone();
+    if let InlineObject::Shape { w, .. } = &mut tpl_wide {
+        *w = 120.0;
+    }
+
+    let mut doc = Document::new();
+    let inner_a1 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("A old", CharProps::default()))]);
+    let inner_a2 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("B old", CharProps::default()))]);
+    let mut p_old = Paragraph::new();
+    p_old.insert_object(p_old.len(), shape_with_story(&template, inner_a1), &CharProps::default()).unwrap();
+    p_old.insert_object(p_old.len(), shape_with_story(&tpl_wide, inner_a2), &CharProps::default()).unwrap();
+    let outer_a = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p_old)]);
+
+    let inner_b1 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("A new", CharProps::default()))]);
+    let inner_b2 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("B new", CharProps::default()))]);
+    let mut p_new = Paragraph::new();
+    p_new.insert_object(p_new.len(), shape_with_story(&tpl_wide, inner_b2), &CharProps::default()).unwrap();
+    p_new.insert_object(p_new.len(), shape_with_story(&template, inner_b1), &CharProps::default()).unwrap();
+    let outer_b = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p_new)]);
+
+    doc.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Test".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+    });
+    doc.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Delete,
+        author: "Test".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+    });
+
+    // 5 cells allows the inner word_diff (2x2 = 4 cells) to run, leaving 1 cell < 4 for the inner
+    // pairing LCS so the root aborts after spending 4 cells.
+    let mut budget = 5u64;
+    let parts_before = doc.parts.len();
+    let res = diff_vml_shape_in_place_for_test(&mut doc, &shape_with_story(&template, outer_a), &shape_with_story(&template, outer_b), &mut budget);
+    assert!(res.is_none(), "expected root merge abort");
+    assert_eq!(doc.parts.len(), parts_before, "parts must still roll back");
+    assert!(budget < 5, "evaluated cells must remain charged after rollback (budget={budget})");
+}
+
+#[test]
+fn nested_text_diff_budget_decline_aborts_root_vml_merge() {
+    // With 1 cell at compare entry, the outer token LCS spends that 1 cell; the single matching
+    // VML shell pairs via prefix with 0 cells; then the inner text diff ("old" -> "new") declines
+    // its LCS window with 0 cells left and must abort the root merge to atomic delete+insert.
+    let template = vml_shape_template();
+    let make_doc = |text: &str| -> Document {
+        let mut d = Document::new();
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
+        let mut p = Paragraph::new();
+        p.insert_object(0, shape_with_story(&template, sid), &CharProps::default()).unwrap();
+        d.body = vec![para_block(p)];
+        d
+    };
+
+    let orig = make_doc("old");
+    let rev = make_doc("new");
+    let mut adopt_budget = wordcraft_doc::AdoptBudget::default();
+    let (compared, changes) = compare_docs_with_cell_budget_for_test(orig.clone(), rev.clone(), &mut adopt_budget, 1).unwrap();
+    assert!(changes > 0);
+    let top = body_shapes(&compared);
+    assert_eq!(top.len(), 2, "declined inner text LCS must unwind root merge to atomic delete+insert: {top:?}");
+    assert!(top[0].0 && !top[0].1);
+    assert!(!top[1].0 && top[1].1);
+    assert_eq!(compared.parts.len(), orig.parts.len() + rev.parts.len(), "aborted root merge must leak zero parts");
+
+    // Positive control: with 3 cells (1 outer token + 1 inner block + 1 inner token), merges in place.
+    let mut adopt_budget_ok = wordcraft_doc::AdoptBudget::default();
+    let (merged, merged_changes) = compare_docs_with_cell_budget_for_test(orig, rev, &mut adopt_budget_ok, 3).unwrap();
+    assert!(merged_changes > 0);
+    let merged_top = body_shapes(&merged);
+    assert_eq!(merged_top.len(), 1, "sufficient cell budget must merge in place: {merged_top:?}");
+    assert!(!merged_top[0].0 && !merged_top[0].1);
+}

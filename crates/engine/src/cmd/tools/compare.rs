@@ -484,7 +484,11 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
         // Tables match as a whole, by their text.
         Block::Table(_) => format!("\u{0}table\u{0}{}", ctx.opts.key(&block_text(b, depth))),
     };
-    let ops = lcs_ops(&old.iter().map(key).collect::<Vec<_>>(), &new.iter().map(key).collect::<Vec<_>>(), ctx.budget);
+    let (ops, budget_declined) = lcs_ops_checked(&old.iter().map(key).collect::<Vec<_>>(), &new.iter().map(key).collect::<Vec<_>>(), ctx.budget);
+    if ctx.textbox_depth > 0 && budget_declined {
+        ctx.tx_aborted = true;
+        return Vec::new();
+    }
     let mut out: Vec<Arc<Block>> = Vec::new();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while k < ops.len() {
@@ -496,7 +500,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 let (a, b) = (old.get(i), new.get(j));
                 // The revised block, with its formatting and object changes tracked.
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
-                    if !same_objects(&doc.parts, ctx.opts, pa, pb) {
+                    if !same_objects(&doc.parts, ctx.opts, ctx.opts.formatting && !ctx.plain_revised, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         out.push(para_block(word_diff(doc, pa, pb, ctx)));
@@ -1924,22 +1928,119 @@ enum Key {
 }
 
 #[derive(PartialEq)]
-struct ObjKey {
-    obj: Box<InlineObject>,
-    stories: Vec<PartKey>,
+struct ParaFmtKey {
+    props: wordcraft_doc::props::ParaProps,
+    mark: CharProps,
+    runs: Vec<(usize, CharProps)>,
 }
 
 #[derive(PartialEq)]
+struct TableFmtKey {
+    grid: Vec<f32>,
+    props: wordcraft_doc::props::TableProps,
+    rows: Vec<(wordcraft_doc::props::RowProps, Vec<wordcraft_doc::props::CellProps>)>,
+}
+
+struct ObjKey {
+    obj: Box<InlineObject>,
+    /// Text box story keys aligned 1-to-1 with `obj.text_box_slots()`, so a story moved between
+    /// group children produces a distinct comparison key.
+    stories: Vec<Option<Arc<PartKey>>>,
+}
+
+impl PartialEq for ObjKey {
+    fn eq(&self, other: &Self) -> bool {
+        let mut seen = std::collections::HashMap::new();
+        obj_key_eq(self, other, &mut seen)
+    }
+}
+
 enum PartKey {
     Expanded { body: wordcraft_doc::TextBody, blocks: Vec<BlockKey> },
     Opaque(u32),
 }
 
-#[derive(PartialEq)]
 enum BlockKey {
-    Para { text: String, objects: Vec<ObjKey> },
-    Table(Vec<Vec<Vec<BlockKey>>>),
+    Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>> },
+    Table { cells: Vec<Vec<Vec<BlockKey>>>, fmt: Option<Box<TableFmtKey>> },
     RawTable(Box<wordcraft_doc::table::Table>),
+}
+
+fn obj_key_eq(a: &ObjKey, b: &ObjKey, seen: &mut std::collections::HashMap<(usize, usize), bool>) -> bool {
+    if a.obj != b.obj || a.stories.len() != b.stories.len() {
+        return false;
+    }
+    a.stories.iter().zip(&b.stories).all(|(sa, sb)| match (sa, sb) {
+        (None, None) => true,
+        (Some(pa), Some(pb)) => part_key_eq(pa, pb, seen),
+        _ => false,
+    })
+}
+
+fn part_key_eq(a: &Arc<PartKey>, b: &Arc<PartKey>, seen: &mut std::collections::HashMap<(usize, usize), bool>) -> bool {
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    let pair = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+    if let Some(&eq) = seen.get(&pair) {
+        return eq;
+    }
+    let eq = match (a.as_ref(), b.as_ref()) {
+        (PartKey::Opaque(x), PartKey::Opaque(y)) => x == y,
+        (PartKey::Expanded { body: ba, blocks: bla }, PartKey::Expanded { body: bb, blocks: blb }) => {
+            ba == bb && bla.len() == blb.len() && bla.iter().zip(blb).all(|(x, y)| block_key_eq(x, y, seen))
+        }
+        _ => false,
+    };
+    seen.insert(pair, eq);
+    eq
+}
+
+fn block_key_eq(a: &BlockKey, b: &BlockKey, seen: &mut std::collections::HashMap<(usize, usize), bool>) -> bool {
+    match (a, b) {
+        (BlockKey::Para { text: ta, objects: oa, fmt: fa }, BlockKey::Para { text: tb, objects: ob, fmt: fb }) => {
+            ta == tb && fa == fb && oa.len() == ob.len() && oa.iter().zip(ob).all(|(x, y)| obj_key_eq(x, y, seen))
+        }
+        (BlockKey::Table { cells: ca, fmt: fa }, BlockKey::Table { cells: cb, fmt: fb }) => {
+            fa == fb
+                && ca.len() == cb.len()
+                && ca.iter().zip(cb).all(|(ra, rb)| {
+                    ra.len() == rb.len()
+                        && ra.iter().zip(rb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(ba, bb)| block_key_eq(ba, bb, seen)))
+                })
+        }
+        (BlockKey::RawTable(ta), BlockKey::RawTable(tb)) => ta == tb,
+        _ => false,
+    }
+}
+
+/// Coalesced formatting signature for a paragraph matching what `fmt_revisions::compare_formatting`
+/// tracks (paragraph properties, paragraph mark, and run formatting with revision metadata stripped).
+fn para_formatting_key(p: &Paragraph) -> ParaFmtKey {
+    let mut runs: Vec<(usize, CharProps)> = Vec::new();
+    for r in &p.runs {
+        if r.len == 0 {
+            continue;
+        }
+        let fmt = r.props.formatting();
+        if let Some((prev_len, prev_fmt)) = runs.last_mut()
+            && *prev_fmt == fmt
+        {
+            *prev_len = prev_len.saturating_add(r.len);
+        } else {
+            runs.push((r.len, fmt));
+        }
+    }
+    ParaFmtKey { props: p.props.formatting(), mark: p.mark.formatting(), runs }
+}
+
+/// Formatting signature for a table matching what `diff_table` tracks when `formatting` is enabled.
+fn table_formatting_key(t: &wordcraft_doc::table::Table) -> TableFmtKey {
+    TableFmtKey {
+        grid: t.grid.clone(),
+        props: strip_table_props(&t.props),
+        rows: t.rows.iter().map(|r| (strip_row_props(&r.props), r.cells.iter().map(|c| strip_cell_props(&c.props)).collect())).collect(),
+    }
 }
 
 /// Normalizes preserved VML shell metadata on `o` (and any group children) for semantic equality
@@ -1967,45 +2068,65 @@ fn canonicalize_vml_for_key(o: &mut InlineObject) {
     }
 }
 
-/// Computes a comparison key for an inline object, recursively including nested text box stories
-/// up to [`wordcraft_doc::MAX_STORY_DEPTH`].
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
-    Key::Obj(obj_key_inner(parts, o, 0))
+/// Memoized builder for inline-object comparison keys so shared text box stories in a DAG are
+/// expanded at most once per `(story_id, depth)` instead of exponentially per reference path.
+struct KeyBuilder {
+    track_fmt: bool,
+    parts: std::collections::HashMap<(u32, usize), Arc<PartKey>>,
 }
 
-fn obj_key_inner(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject, depth: usize) -> ObjKey {
-    let stories = o.text_boxes().into_iter().map(|id| part_key(parts, id, depth)).collect();
-    let mut clean = o.clone();
-    for story in clean.text_box_slots() {
-        *story = None;
+impl KeyBuilder {
+    fn new(track_fmt: bool) -> Self {
+        Self { track_fmt, parts: std::collections::HashMap::new() }
     }
-    canonicalize_vml_for_key(&mut clean);
-    ObjKey { obj: Box::new(clean), stories }
-}
 
-fn part_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, id: u32, depth: usize) -> PartKey {
-    if depth >= wordcraft_doc::MAX_STORY_DEPTH {
-        return PartKey::Opaque(id);
+    fn obj_key(&mut self, parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> ObjKey {
+        self.obj_key_inner(parts, o, 0)
     }
-    match parts.get(&id) {
-        Some(part) => PartKey::Expanded { body: part.body, blocks: part.blocks.iter().map(|b| block_key(parts, b, depth + 1, 0)).collect() },
-        None => PartKey::Opaque(id),
-    }
-}
 
-fn block_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, b: &Block, depth: usize, table_depth: usize) -> BlockKey {
-    match b {
-        Block::Para(p) => {
-            let objects = p.objects.iter().map(|o| obj_key_inner(parts, o, depth)).collect();
-            BlockKey::Para { text: p.text.clone(), objects }
+    fn obj_key_inner(&mut self, parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject, depth: usize) -> ObjKey {
+        let mut clean = o.clone();
+        let stories = clean.text_box_slots().into_iter().map(|slot| slot.take().map(|id| self.part_key(parts, id, depth))).collect();
+        canonicalize_vml_for_key(&mut clean);
+        ObjKey { obj: Box::new(clean), stories }
+    }
+
+    fn part_key(&mut self, parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, id: u32, depth: usize) -> Arc<PartKey> {
+        if let Some(cached) = self.parts.get(&(id, depth)) {
+            return Arc::clone(cached);
         }
-        Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(
-            t.rows
-                .iter()
-                .map(|r| r.cells.iter().map(|c| c.blocks.iter().map(|cb| block_key(parts, cb, depth, table_depth + 1)).collect()).collect())
-                .collect(),
-        ),
-        Block::Table(t) => BlockKey::RawTable(Box::new(t.clone())),
+        let key = if depth >= wordcraft_doc::MAX_STORY_DEPTH {
+            Arc::new(PartKey::Opaque(id))
+        } else {
+            match parts.get(&id) {
+                Some(part) => {
+                    let blocks = part.blocks.iter().map(|b| self.block_key(parts, b, depth + 1, 0)).collect();
+                    Arc::new(PartKey::Expanded { body: part.body, blocks })
+                }
+                None => Arc::new(PartKey::Opaque(id)),
+            }
+        };
+        self.parts.insert((id, depth), Arc::clone(&key));
+        key
+    }
+
+    fn block_key(&mut self, parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, b: &Block, depth: usize, table_depth: usize) -> BlockKey {
+        match b {
+            Block::Para(p) => {
+                let objects = p.objects.iter().map(|o| self.obj_key_inner(parts, o, depth)).collect();
+                let fmt = self.track_fmt.then(|| Box::new(para_formatting_key(p)));
+                BlockKey::Para { text: p.text.clone(), objects, fmt }
+            }
+            Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table {
+                cells: t
+                    .rows
+                    .iter()
+                    .map(|r| r.cells.iter().map(|c| c.blocks.iter().map(|cb| self.block_key(parts, cb, depth, table_depth + 1)).collect()).collect())
+                    .collect(),
+                fmt: self.track_fmt.then(|| Box::new(table_formatting_key(t))),
+            },
+            Block::Table(t) => BlockKey::RawTable(Box::new(t.clone())),
+        }
     }
 }
 
@@ -2032,8 +2153,18 @@ fn note_ref_positions(p: &Paragraph, opts: &CompareOptions) -> Vec<String> {
 
 /// Whether two paragraphs hold the same objects, as compared, with note references at the same
 /// normalized text positions.
-fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
-    if a.objects.len() != b.objects.len() || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, x) == obj_key(parts, y)) {
+fn same_objects(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    opts: &CompareOptions,
+    track_fmt: bool,
+    a: &Paragraph,
+    b: &Paragraph,
+) -> bool {
+    if a.objects.len() != b.objects.len() {
+        return false;
+    }
+    let mut builder = KeyBuilder::new(track_fmt);
+    if !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || builder.obj_key(parts, x) == builder.obj_key(parts, y)) {
         return false;
     }
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
@@ -2314,7 +2445,6 @@ fn diff_vml_shape_in_place(doc: &mut Document, oa: &InlineObject, ob: &InlineObj
         let saved_changes = ctx.changes;
         let saved_char_fallbacks = *ctx.char_fallbacks;
         let saved_table_fallbacks = *ctx.table_fallbacks;
-        let saved_budget = *ctx.budget;
         ctx.tx_allocated.clear();
         ctx.tx_aborted = false;
 
@@ -2327,7 +2457,6 @@ fn diff_vml_shape_in_place(doc: &mut Document, oa: &InlineObject, ob: &InlineObj
             ctx.changes = saved_changes;
             *ctx.char_fallbacks = saved_char_fallbacks;
             *ctx.table_fallbacks = saved_table_fallbacks;
-            *ctx.budget = saved_budget;
             ctx.tx_aborted = false;
             return None;
         }
@@ -2402,14 +2531,19 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
+    let mut builder = KeyBuilder::new(ctx.opts.formatting && !plain_revised);
     let (ka, kb): (Vec<_>, Vec<_>) = {
-        let key = |t: &Tok<'_>| match t {
+        let mut key = |t: &Tok<'_>| match t {
             Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
+            Tok::Obj(o, _) => Key::Obj(builder.obj_key(&doc.parts, o)),
         };
-        (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
+        (ta.iter().map(&mut key).collect(), tb.iter().map(&mut key).collect())
     };
-    let ops = lcs_ops(&ka, &kb, ctx.budget);
+    let (ops, budget_declined) = lcs_ops_checked(&ka, &kb, ctx.budget);
+    if ctx.textbox_depth > 0 && budget_declined {
+        ctx.tx_aborted = true;
+        return Paragraph::new();
+    }
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
     // a short interior match need folding back into its surrounding edit.
@@ -2589,4 +2723,15 @@ pub(super) fn diff_vml_shape_in_place_for_test(doc: &mut Document, oa: &InlineOb
         tx_aborted: false,
     };
     diff_vml_shape_in_place(doc, oa, ob, &mut ctx)
+}
+
+#[cfg(test)]
+pub(super) fn same_objects_for_test(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    track_fmt: bool,
+    a: &Paragraph,
+    b: &Paragraph,
+) -> bool {
+    let opts = CompareOptions { case: true, white_space: true, formatting: track_fmt, characters: false };
+    same_objects(parts, &opts, track_fmt, a, b)
 }
