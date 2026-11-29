@@ -866,6 +866,36 @@ fn xml_doctype_ambiguous_rels_owner_grades_warning_by_construction() {
 }
 
 #[test]
+fn xml_doctype_incomplete_identity_rels_owner_grades_warning_by_construction() {
+    let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
+    let header_xml = format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#);
+
+    // An unexplained directory-record residual (triggered here by `word/pad.xml` alongside
+    // `/word/pad.xml`) leaves package entry-identity discovery incomplete (`identity_incomplete`),
+    // so a single visible header entry must not supply Error/Observed owner evidence.
+    let mut doc = Doc::minimal();
+    doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
+    doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), attlist));
+    doc.set("word/pad.xml", "<pad/>");
+    doc.set("xword/pad.xml", "<pad/>");
+    let incomplete_zip = replace_all(&doc.build(), b"xword/pad.xml", b"/word/pad.xml");
+    let report = validate_bytes(&incomplete_zip);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("unaccounted records were not examined")),
+        "expected unexplained directory residual note: {:?}",
+        report.coverage_notes
+    );
+    let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+    assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+    // Control: the same shape without the unexplained residual has complete discovery and grades Error/Observed.
+    let report = validate(&doc);
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+    assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+}
+
+#[test]
 fn xml_doctype_classificationlabels_external_public_warns_while_system_errors() {
     let part = "docMetadata/LabelInfo.xml";
     let content_type = "application/vnd.ms-office.classificationlabels+xml";

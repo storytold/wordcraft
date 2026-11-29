@@ -920,17 +920,21 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
-/// Whether `owner` resolves uniquely to an existing non-directory package entry.
+/// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
+/// archive entry-identity and duplicate discovery.
 fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
-        scope: "relationships owner part identity; requires an observed entry with no duplicate or case-colliding archive record";
-        loss: "archive entry cap or unreadable entry with unrecoverable identity";
-        fallback: "absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
+        scope: "relationships owner part identity; requires complete archive entry-identity and duplicate discovery and an observed entry with no duplicate or case-colliding archive record";
+        loss: "archive entry cap, raw central-directory record cap, or unreadable entry with unrecoverable identity";
+        fallback: "incomplete discovery or absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
         package_loss: "independent";
     }
 
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
+        return false;
+    }
     let owner = owner.trim_start_matches('/');
     let Resolution::One(_) = canonical_entry(pkg, owner) else {
         return false;
@@ -7712,6 +7716,109 @@ mod budget_tests {
             "the duplicate must still be reported under a generous budget: {:?}",
             full.findings
         );
+    }
+
+    /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
+    /// Error/Observed evidence for relationships-part XML-DOCTYPE findings, even when one header
+    /// entry is visible in the examined prefix.
+    #[test]
+    fn xml_doctype_incomplete_discovery_rels_owner_grades_warning_by_construction() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let header = format!(r#"<w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let header_rels = br#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        fn doctype_finding(report: &Report) -> &Finding {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/header1.xml.rels"))
+                .unwrap_or_else(|| panic!("expected XML-DOCTYPE on header1.xml.rels: {report:?}"))
+        }
+
+        // Case 1: entry-count cap (`entries_truncated = true`) leaves a sixth entry unexamined
+        // while one header entry and its rels sit inside the examined prefix.
+        let truncated_entries_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct.clone()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/header1.xml", header.clone()),
+            ("word/_rels/header1.xml.rels", header_rels.clone()),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 5, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Incomplete, "entry-capped package should be Incomplete: {capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.contains("only the first 5 were examined")),
+            "expected entry-truncation coverage note: {:?}",
+            capped.coverage_notes
+        );
+        let finding = doctype_finding(&capped);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: the same package under complete discovery grades Error/Observed.
+        let full = validate_bytes_limited(&truncated_entries_zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Fail, "complete discovery control should Fail: {full:?}");
+        let finding = doctype_finding(&full);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
+        // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
+        // pushes raw directory records from 6 to 7.
+        let truncated_dir_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels.clone()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 6, ..Limits::default() });
+        assert!(
+            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_dir.coverage_notes
+        );
+        let finding = doctype_finding(&capped_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: with complete central-directory discovery, the duplicate is unrelated (`word/pad.xml`),
+        // so `word/header1.xml` is uniquely resolved and grades Error/Observed.
+        let full_dir = validate_bytes_limited(&truncated_dir_zip, Limits::default());
+        assert_eq!(full_dir.verdict, Verdict::Fail, "complete directory control should Fail: {full_dir:?}");
+        let finding = doctype_finding(&full_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
+        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
+        let hidden_dup_header_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels),
+                ("word/xeader1.xml", header),
+            ]),
+            b"word/xeader1.xml",
+            b"word/header1.xml",
+        );
+        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 5, ..Limits::default() });
+        assert!(
+            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_hidden.coverage_notes
+        );
+        let finding = doctype_finding(&capped_hidden);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
