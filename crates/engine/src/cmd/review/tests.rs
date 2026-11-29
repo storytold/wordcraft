@@ -1206,3 +1206,331 @@ fn preexisting_table_with_redlined_cell_content_preserves_table_shell() {
         assert!(s_rt.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
     }
 }
+
+/// Helper for #8093 tests: a paragraph whose text and paragraph mark are wholly marked with `rev`
+/// as a deletion (`del = true`) or insertion (`del = false`).
+fn tracked_para(text: &str, rev: u32, del: bool) -> wordcraft_doc::Paragraph {
+    let mut props = wordcraft_doc::CharProps::default();
+    if del {
+        props.del = Some(rev);
+    } else {
+        props.ins = Some(rev);
+    }
+    let mut p = wordcraft_doc::Paragraph::with_text(text, props.clone());
+    p.mark = props;
+    p
+}
+
+/// Helper for #8093 tests: a 2×2 table with text A1/B1/A2/B2.
+fn sample_table_2x2() -> wordcraft_doc::table::Table {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, table::Table};
+
+    let mut t = Table::new(2, 2, 240.0);
+    for (r, row_texts) in [["A1", "B1"], ["A2", "B2"]].iter().enumerate() {
+        for (c, txt) in row_texts.iter().enumerate() {
+            t.rows[r].cells[c].blocks = vec![Arc::new(Block::Para(Paragraph::with_text(txt, CharProps::default())))];
+        }
+    }
+    t
+}
+
+/// Block summary (`"P:<text>"` or `"T:<r>x<c>"`) for asserting block-level structure cleanly.
+fn block_shapes(blocks: &[std::sync::Arc<wordcraft_doc::Block>]) -> Vec<String> {
+    blocks
+        .iter()
+        .map(|b| match &**b {
+            wordcraft_doc::Block::Para(p) => format!("P:{}", p.plain_text()),
+            wordcraft_doc::Block::Table(t) => format!("T:{}x{}", t.rows.len(), t.rows.first().map(|r| r.cells.len()).unwrap_or(0)),
+        })
+        .collect()
+}
+
+/// #8093: Accepting a wholly-deleted paragraph before a table removes it outright (no stray empty
+/// paragraph), while Reject restores it with text, formatting, and position intact. Symmetric for
+/// rejecting an inserted paragraph before a table; a partially deleted paragraph stays.
+#[test]
+fn accept_removes_deleted_para_before_table_and_reject_restores_it() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let mut middle = tracked_para("Middle", 0, true);
+    middle.props.style = Some("Heading1".into());
+    middle.runs[0].props.bold = Some(true);
+    let table = sample_table_2x2();
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(middle)),
+        Arc::new(Block::Table(table.clone())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    // Accept All removes the deleted paragraph; table and surrounding paragraphs are untouched.
+    let mut s_acc = Session::new(doc.clone());
+    s_acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_acc.doc.body), ["P:Before", "T:2x2", "P:After"]);
+    assert_eq!(s_acc.doc.body[1].as_table().unwrap(), &table);
+    assert!(s_acc.doc.revisions.is_empty());
+
+    // Reject All restores the deleted paragraph with its text, formatting, and position.
+    let mut s_rej = Session::new(doc.clone());
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_rej.doc.body), ["P:Before", "P:Middle", "T:2x2", "P:After"]);
+    let restored = s_rej.doc.body[1].as_para().unwrap();
+    assert_eq!(restored.props.style.as_deref(), Some("Heading1"));
+    assert_eq!(restored.runs[0].props.bold, Some(true));
+    assert_eq!((restored.mark.del, restored.runs[0].props.del), (None, None));
+    assert!(s_rej.doc.revisions.is_empty());
+
+    // Ranged `review.accept` spanning across the deleted paragraph into the table also removes it.
+    let mut s_sel = Session::new(doc.clone());
+    s_sel.sel = crate::Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 0 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 0 },
+    };
+    s_sel.run("review.accept", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_sel.doc.body), ["P:Before", "T:2x2", "P:After"]);
+
+    // Symmetric case: rejecting a wholly-inserted paragraph before a table removes it too.
+    let mut ins_doc = Document::new();
+    ins_doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+    ins_doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(tracked_para("Inserted", 0, false))),
+        Arc::new(Block::Table(table.clone())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+    let mut s_ins_rej = Session::new(ins_doc);
+    s_ins_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_ins_rej.doc.body), ["P:Before", "T:2x2", "P:After"]);
+
+    // Partially deleted paragraph before a table keeps its live text and clears the deleted mark.
+    let mut partial = Document::new();
+    partial.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let mut p = Paragraph::with_text("Keep drop", CharProps::default());
+    p.format(4, 9, &|c| c.del = Some(0)).unwrap();
+    p.mark.del = Some(0);
+    partial.body =
+        vec![Arc::new(Block::Para(p)), Arc::new(Block::Table(table)), Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default())))];
+    let mut s_part = Session::new(partial);
+    s_part.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_part.doc.body), ["P:Keep", "T:2x2", "P:After"]);
+}
+
+/// #8093: Multiple consecutive deleted paragraphs before a table (and a leading deleted paragraph
+/// at block 0 before a table) all vanish on Accept All and return in order on Reject All.
+#[test]
+fn accept_removes_consecutive_deleted_paras_before_table() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Revision, RevisionKind};
+
+    let table = sample_table_2x2();
+
+    // Consecutive deleted paragraphs mid-body before a table.
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(tracked_para("Gone 1", 0, true))),
+        Arc::new(Block::Para(tracked_para("Gone 2", 0, true))),
+        Arc::new(Block::Para(tracked_para("Gone 3", 0, true))),
+        Arc::new(Block::Table(table.clone())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    let mut s_acc = Session::new(doc.clone());
+    s_acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_acc.doc.body), ["P:Before", "T:2x2", "P:After"]);
+
+    let mut s_rej = Session::new(doc);
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_rej.doc.body), ["P:Before", "P:Gone 1", "P:Gone 2", "P:Gone 3", "T:2x2", "P:After"]);
+
+    // Leading deleted paragraph at index 0 immediately before a table.
+    let mut lead = Document::new();
+    lead.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    lead.body = vec![
+        Arc::new(Block::Para(tracked_para("Lead gone", 0, true))),
+        Arc::new(Block::Table(table)),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+    let mut s_lead = Session::new(lead);
+    s_lead.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_lead.doc.body), ["T:2x2", "P:After"]);
+}
+
+/// #8093: The same resolver path removes a deleted paragraph before a table inside part stories
+/// (headers, footers, footnotes, endnotes, text boxes), inside an outer table cell before a nested
+/// table, and when the deleted paragraph before a body table carries a section break.
+#[test]
+fn accept_removes_deleted_para_before_table_in_parts_nested_tables_and_sections() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Revision, RevisionKind, table::Table};
+
+    let mut base = Session::new(Document::new());
+    base.run("text.insert", &json!({"text": "Intro"})).unwrap();
+    let header = base.run("insert.header", &json!({"text": "H"})).unwrap()["story"].as_u64().unwrap() as u32;
+    base.run("insert.closeHeader", &json!({})).unwrap();
+    let footer = base.run("insert.footer", &json!({"text": "F"})).unwrap()["story"].as_u64().unwrap() as u32;
+    base.run("insert.closeHeader", &json!({})).unwrap();
+    let in_body = json!({"pos": {"block": 0, "off": 5}});
+    base.run("caret.set", &in_body).unwrap();
+    let footnote = base.run("references.footnote", &json!({"text": "N"})).unwrap()["id"].as_u64().unwrap() as u32;
+    base.run("caret.set", &in_body).unwrap();
+    let endnote = base.run("references.endnote", &json!({"text": "E"})).unwrap()["id"].as_u64().unwrap() as u32;
+    base.run("caret.set", &in_body).unwrap();
+    let text_box = base.run("insert.textBox", &json!({"text": "B"})).unwrap()["story"].as_u64().unwrap() as u32;
+
+    let mut doc = base.doc;
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let rev = (doc.revisions.len() - 1) as u32;
+
+    // Body: keep the Intro paragraph (which holds the footnote/endnote/textbox anchors), then a
+    // deleted paragraph carrying a section break immediately before a table whose cell (0, 0) has
+    // a deleted paragraph before a nested table.
+    let mut sec = doc.last_section.clone();
+    sec.margin_left = 108.0;
+    let mut sec_para = tracked_para("Sectioned gone", rev, true);
+    sec_para.section = Some(Box::new(sec));
+
+    let nested = Table::new(1, 1, 120.0);
+    let mut outer = Table::new(1, 1, 240.0);
+    outer.rows[0].cells[0].blocks = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Cell keep", CharProps::default()))),
+        Arc::new(Block::Para(tracked_para("Cell gone", rev, true))),
+        Arc::new(Block::Table(nested)),
+        Arc::new(Block::Para(Paragraph::with_text("Cell tail", CharProps::default()))),
+    ];
+    let intro = doc.body[0].clone();
+    doc.body = vec![
+        intro,
+        Arc::new(Block::Para(sec_para)),
+        Arc::new(Block::Table(outer)),
+        Arc::new(Block::Para(Paragraph::with_text("Outro", CharProps::default()))),
+    ];
+
+    // Part stories walked by `resolve_all`: Header, Footer, Footnote, Endnote, TextBox.
+    let part_ids = [("header", header), ("footer", footer), ("footnote", footnote), ("endnote", endnote), ("text_box", text_box)];
+    for &(_, id) in &part_ids {
+        doc.parts.get_mut(&id).unwrap().blocks = vec![
+            Arc::new(Block::Para(Paragraph::with_text("Part keep", CharProps::default()))),
+            Arc::new(Block::Para(tracked_para("Part gone", rev, true))),
+            Arc::new(Block::Table(Table::new(1, 1, 180.0))),
+            Arc::new(Block::Para(Paragraph::with_text("Part tail", CharProps::default()))),
+        ];
+    }
+
+    let mut s_acc = Session::new(doc.clone());
+    s_acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_acc.doc.body.len(), 3);
+    assert!(s_acc.doc.body[1].as_table().is_some());
+    assert_eq!(s_acc.doc.body[2].as_para().unwrap().plain_text(), "Outro");
+    assert_eq!(s_acc.doc.sections().len(), 1, "section break on deleted para before table absorbed");
+    let cell_blocks = &s_acc.doc.body[1].as_table().unwrap().rows[0].cells[0].blocks;
+    assert_eq!(block_shapes(cell_blocks), ["P:Cell keep", "T:1x1", "P:Cell tail"]);
+    for &(label, id) in &part_ids {
+        let bl = &s_acc.doc.parts.get(&id).unwrap().blocks;
+        assert_eq!(block_shapes(bl), ["P:Part keep", "T:1x1", "P:Part tail"], "{label}");
+    }
+
+    let mut s_rej = Session::new(doc);
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_rej.doc.body.len(), 4);
+    assert_eq!(s_rej.doc.body[1].as_para().unwrap().plain_text(), "Sectioned gone");
+    assert!(s_rej.doc.body[2].as_table().is_some());
+    assert_eq!(s_rej.doc.body[3].as_para().unwrap().plain_text(), "Outro");
+    assert_eq!(s_rej.doc.sections().len(), 2);
+    let cell_blocks = &s_rej.doc.body[2].as_table().unwrap().rows[0].cells[0].blocks;
+    assert_eq!(block_shapes(cell_blocks), ["P:Cell keep", "P:Cell gone", "T:1x1", "P:Cell tail"]);
+    for &(label, id) in &part_ids {
+        let bl = &s_rej.doc.parts.get(&id).unwrap().blocks;
+        assert_eq!(block_shapes(bl), ["P:Part keep", "P:Part gone", "T:1x1", "P:Part tail"], "{label}");
+    }
+}
+
+/// Pin current story-terminal deleted paragraph behaviour (#8113): #8093 must not alter
+/// container-terminal mark semantics when no block follows in the container.
+#[test]
+fn accept_keeps_story_terminal_deleted_para_unchanged() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Revision, RevisionKind};
+
+    let mut plain = Document::new();
+    plain.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    plain.body =
+        vec![Arc::new(Block::Para(Paragraph::with_text("First", CharProps::default()))), Arc::new(Block::Para(tracked_para("Terminal", 0, true)))];
+    let mut s_plain = Session::new(plain);
+    s_plain.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_plain.doc.body), ["P:First", "P:"]);
+    assert_eq!(s_plain.doc.body[1].as_para().unwrap().mark.del, None);
+
+    let mut after_tbl = Document::new();
+    after_tbl.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    after_tbl.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("First", CharProps::default()))),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(tracked_para("Trailing", 0, true))),
+    ];
+    let mut s_after = Session::new(after_tbl);
+    s_after.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_after.doc.body), ["P:First", "T:2x2", "P:"]);
+    assert_eq!(s_after.doc.body[2].as_para().unwrap().mark.del, None);
+}
+
+/// #8093 end-to-end: `review.compare` + `review.acceptAll` on `[Para, Para-to-delete, Table, Para]`
+/// yields the revised block structure with no empty paragraph before the table, and `rejectAll`
+/// restores the original exactly.
+#[test]
+fn compare_and_accept_all_removes_deleted_para_before_table() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-compare-8093-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let table = sample_table_2x2();
+
+    let mut orig = Document::new();
+    orig.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(Paragraph::with_text("Middle to delete", CharProps::default()))),
+        Arc::new(Block::Table(table.clone())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    let mut rev = Document::new();
+    rev.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Table(table)),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    let rev_path = dir.join("revised.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    let mut compared = Session::new(orig);
+    compared.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+    assert_eq!(block_shapes(&compared.doc.body), ["P:Before", "P:Middle to delete", "T:2x2", "P:After"]);
+    let del_para = compared.doc.body[1].as_para().unwrap();
+    assert!(del_para.mark.del.is_some(), "compare marks the deleted paragraph's mark");
+    assert!(del_para.runs.iter().all(|r| r.props.del.is_some()), "compare marks the deleted paragraph's runs");
+
+    let mut accepted = Session::new(compared.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&accepted.doc.body), ["P:Before", "T:2x2", "P:After"]);
+    assert!(accepted.doc.revisions.is_empty());
+
+    let mut rejected = Session::new(compared.doc);
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&rejected.doc.body), ["P:Before", "P:Middle to delete", "T:2x2", "P:After"]);
+    assert!(rejected.doc.revisions.is_empty());
+}
