@@ -386,14 +386,23 @@ impl CachedTocTabs {
 }
 
 pub(super) fn cached_toc_tabs(s: &Session) -> CachedTocTabs {
-    let span = toc_range(s).map(|(start, end)| (start.saturating_add(1), end)).or_else(|| {
-        s.doc.field_ranges(StoryRef::Body).into_iter().find_map(|r| {
-            let f = FieldCode::parse(&r.instr);
-            (r.depth == 0 && !r.locked && r.start.path.depth() == 0 && r.end.path.depth() == 0 && f.name == "TOC" && !f.is_table_of_figures())
-                .then_some((r.start.path.last(), r.end.path.last()))
+    let span = toc_range(s)
+        .and_then(|(start, end)| {
+            let instr = toc_field(s.doc.body.get(start)?.as_para()?)?;
+            Some((start.saturating_add(1), end, FieldCode::parse(&instr)))
         })
-    });
-    let Some(blocks) = span.and_then(|(start, end)| s.doc.body.get(start..=end)) else { return CachedTocTabs::default() };
+        .or_else(|| {
+            s.doc.field_ranges(StoryRef::Body).into_iter().find_map(|r| {
+                let f = FieldCode::parse(&r.instr);
+                (r.depth == 0 && !r.locked && r.start.path.depth() == 0 && r.end.path.depth() == 0 && f.name == "TOC" && !f.is_table_of_figures())
+                    .then_some((r.start.path.last(), r.end.path.last(), f))
+            })
+        });
+    let Some((blocks, field)) = span.and_then(|(start, end, field)| Some((s.doc.body.get(start..=end)?, field))) else {
+        return CachedTocTabs::default();
+    };
+    let no_pages = field.has('n').then(|| field.arg('n').and_then(level_range).unwrap_or((1, 9)));
+    let separator = field.arg('p').unwrap_or("\t");
     let mut tabs = CachedTocTabs::default();
     for p in blocks.iter().filter_map(|b| b.as_para()) {
         let Some(style) = &p.props.style else { continue };
@@ -402,8 +411,11 @@ pub(super) fn cached_toc_tabs(s: &Session) -> CachedTocTabs {
         }
         let direct = p.props.tabs.clone().unwrap_or_default();
         let plain = p.plain_text();
-        // A page number follows the final tab; ignore it when matching a regenerated entry.
-        let text = plain.rsplit_once('\t').map_or(plain.as_str(), |(text, _)| text);
+        // Strip the page-number segment only when this level actually shows page numbers.
+        let level = style.strip_prefix("TOC").and_then(|n| n.parse::<u8>().ok());
+        let show_page = no_pages.is_none_or(|(a, b)| level.is_none_or(|n| !(a..=b).contains(&n)));
+        let text =
+            if show_page && !separator.is_empty() { plain.rsplit_once(separator).map_or(plain.as_str(), |(text, _)| text) } else { plain.as_str() };
         if !text.is_empty() {
             tabs.entries.entry((style.clone(), text.to_string())).or_default().push_back(direct.clone());
         }

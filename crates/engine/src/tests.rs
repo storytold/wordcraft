@@ -14198,7 +14198,8 @@ fn toc_number_tabs_do_not_bleed_between_entries_of_the_same_level() {
     }
     let mut s = Session::new(d);
     run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": false}));
-    for _ in 0..3 {
+    let mut long_x = None;
+    for pass in 0..5 {
         let layout = s.layout();
         let mut count = 0;
         for (i, b) in s.doc.body.iter().enumerate() {
@@ -14209,10 +14210,17 @@ fn toc_number_tabs_do_not_bleed_between_entries_of_the_same_level() {
                 assert!((title.x - expected).abs() < 1.0, "short entry moved to {}", title.x);
             } else {
                 assert!(title.x > expected, "long entry needs more room");
+                if let Some(previous) = long_x {
+                    assert!((title.x - previous as f32).abs() < 0.5, "long entry moved on pass {pass}: {previous} -> {}", title.x);
+                }
+                long_x = Some(title.x);
             }
             count += 1;
         }
         assert_eq!(count, 2);
+        if pass == 2 {
+            run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": false, "pageNumbers": false}));
+        }
         let bytes = wordcraft_docx::write(&s.doc).unwrap();
         s = Session::new(wordcraft_docx::read(&bytes).unwrap());
         run(&mut s, "references.updateToc", json!({}));
