@@ -219,3 +219,22 @@ fn one_side_completes_a_line_drawn_along_part_of_the_edge() {
     assert!(drawn(&s, 0, 0)[2], "the line goes all along the selected cell's bottom");
     assert!((0..3).all(|c| drawn(&s, 1, c)[0]), "and along the tops of the cells below");
 }
+
+/// A cell merged over two rows is one cell: selected from its first row, No Border clears its
+/// outline in the second row too.
+#[test]
+fn no_border_clears_all_of_a_vertically_merged_cell() {
+    use wordcraft_doc::props::VMerge;
+    let mut s = doc();
+    let tb = s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap();
+    tb.rows[0].cells[1].props.vmerge = VMerge::Restart;
+    tb.rows[1].cells[1].props.vmerge = VMerge::Continue;
+    s.run("table.selectTable", &json!({})).unwrap();
+    borders(&mut s, "all");
+    // The merged cell, as selecting it from its first row selects it.
+    select(&mut s, (0, 0), (1, 1));
+    borders(&mut s, "none");
+    assert_eq!(shown(&s, 0, 1), [false; 4]);
+    assert_eq!(shown(&s, 1, 1), [false; 4], "the merged cell's second row keeps no line");
+    assert!(shown(&s, 1, 0)[1] && shown(&s, 2, 1)[2], "the cells around it keep their other lines");
+}

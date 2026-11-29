@@ -294,9 +294,9 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
     }
     let t = s.doc.table(range.story, &range.table).ok_or_else(|| CmdError::Disabled("the selection isn't in a table".into()))?;
     let (g0, g1) = range.cols;
-    let picked = range.cells(t);
+    let picked = with_merge_runs(t, range.cells(t));
     // The selected cells' grid columns, row by row from the block's first row.
-    let r0 = range.rows.0;
+    let r0 = picked.iter().map(|&(r, _)| r).min().unwrap_or(range.rows.0);
     let mut spans: Vec<Vec<(usize, usize)>> = Vec::new();
     for &(r, c) in &picked {
         let i = r.saturating_sub(r0);
@@ -364,6 +364,29 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
     }
     touch_cells(s, &range.table)?;
     sel_result(s)
+}
+
+/// `cells` with the rest of each vertically merged cell's run: the merged cell is one cell over
+/// its rows, though selecting it from its first row takes in only that row.
+fn with_merge_runs(t: &Table, mut cells: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    // The cell starting at grid column `g` of row `r`, when there is one.
+    let at = |r: usize, g: usize| t.cell_at_grid(r, g).filter(|&c| t.grid_col(r, c) == g);
+    let continues =
+        |r: usize, c: usize| t.rows.get(r).and_then(|row| row.cells.get(c)).is_some_and(|x| x.props.vmerge == wordcraft_doc::props::VMerge::Continue);
+    let mut seen: std::collections::HashSet<(usize, usize)> = cells.iter().copied().collect();
+    let mut i = 0;
+    while let Some(&(r, c)) = cells.get(i) {
+        i += 1;
+        let g = t.grid_col(r, c);
+        let below = at(r + 1, g).filter(|&nc| continues(r + 1, nc)).map(|nc| (r + 1, nc));
+        let above = r.checked_sub(1).filter(|_| continues(r, c)).and_then(|pr| at(pr, g).map(|pc| (pr, pc)));
+        for next in [below, above].into_iter().flatten() {
+            if seen.insert(next) {
+                cells.push(next);
+            }
+        }
+    }
+    cells
 }
 
 /// The cells across side `i` (top, left, bottom, right) of cell (`r`, `c`) whose facing edge lies
