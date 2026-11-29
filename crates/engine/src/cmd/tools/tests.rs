@@ -3108,6 +3108,27 @@ fn read_docx_document_xml(path: &std::path::Path) -> String {
     String::from_utf8(ar.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap()
 }
 
+fn block_structure_summary(blocks: &[Arc<Block>]) -> Vec<String> {
+    blocks
+        .iter()
+        .map(|b| match &**b {
+            Block::Para(p) => {
+                let mut sdts = Vec::new();
+                let one = vec![b.clone()];
+                wordcraft_doc::control::walk_controls(&one, &mut |c| {
+                    sdts.push(format!("{:?}:{}:{}", c.id, c.tag, c.title));
+                });
+                format!("P({:?}, sdts={sdts:?})", p.plain_text())
+            }
+            Block::Table(t) => {
+                let rows: Vec<Vec<Vec<String>>> =
+                    t.rows.iter().map(|r| r.cells.iter().map(|c| block_structure_summary(&c.blocks)).collect()).collect();
+                format!("T({rows:?})")
+            }
+        })
+        .collect()
+}
+
 fn assert_compare_accept_reject_round_trip(tmp: &TempTestDir, label: &str, base_body: &str, rev_body: &str, expect_tables: usize) -> Document {
     let base_path = tmp.path(&format!("{label}-base.docx"));
     let rev_path = tmp.path(&format!("{label}-rev.docx"));
@@ -3131,14 +3152,12 @@ fn assert_compare_accept_reject_round_trip(tmp: &TempTestDir, label: &str, base_
     let mut acc = Session::new(reopened.clone());
     acc.run("review.acceptAll", &json!({})).unwrap();
     assert_eq!(acc.doc.plain_text(StoryRef::Body), rev_doc.plain_text(StoryRef::Body), "{label}: acceptAll text");
-    assert_eq!(acc.doc.body.len(), rev_doc.body.len(), "{label}: acceptAll block count");
-    assert_eq!(acc.doc.body.iter().filter(|b| b.as_table().is_some()).count(), expect_tables, "{label}: acceptAll tables");
+    assert_eq!(block_structure_summary(&acc.doc.body), block_structure_summary(&rev_doc.body), "{label}: acceptAll block structure");
 
     let mut rej = Session::new(reopened);
     rej.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(rej.doc.plain_text(StoryRef::Body), orig_doc.plain_text(StoryRef::Body), "{label}: rejectAll text");
-    assert_eq!(rej.doc.body.len(), orig_doc.body.len(), "{label}: rejectAll block count");
-    assert_eq!(rej.doc.body.iter().filter(|b| b.as_table().is_some()).count(), expect_tables, "{label}: rejectAll tables");
+    assert_eq!(block_structure_summary(&rej.doc.body), block_structure_summary(&orig_doc.body), "{label}: rejectAll block structure");
 
     s.doc
 }
@@ -3191,4 +3210,59 @@ fn compare_preserves_sdt_wrapped_content_in_cell_and_body() {
     let body_p = body_cmp.body[1].as_para().unwrap();
     assert!(body_p.runs.iter().any(|r| r.props.del.is_some()), "wrapped-body: deleted run marked");
     assert!(body_p.runs.iter().any(|r| r.props.ins.is_some()), "wrapped-body: inserted run marked");
+}
+
+/// Finding 4 (#6291): outer tables with matching dimensions/grid/spans/merges but incompatible
+/// cell block topology (e.g. paragraph vs nested table + empty paragraph, or mismatched nested
+/// table dimensions) must not pair cell by cell; they fall back to whole-table deletion and
+/// insertion as on base, while matching nested table layouts still pair cleanly.
+#[test]
+fn compare_falls_back_to_whole_table_when_cell_nested_table_topology_differs() {
+    let tmp = TempTestDir::new("wc-compare-6291-f4");
+    let para_cell = r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    let nested_1x1 = |txt: &str| {
+        format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>{txt}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>"#
+        )
+    };
+    let nested_1x2 = r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tbl><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>"#;
+
+    // 1. Paragraph cell vs nested-table cell -> whole-table del+ins fallback (2 outer tables).
+    let base_path = tmp.path("f4-base.docx");
+    let rev_path = tmp.path("f4-rev.docx");
+    std::fs::write(&base_path, build_raw_docx(para_cell)).unwrap();
+    std::fs::write(&rev_path, build_raw_docx(&nested_1x1("B"))).unwrap();
+
+    let orig_doc = crate::io::open_path(&base_path).unwrap();
+    let mut s = Session::new(orig_doc);
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert_eq!(r["changes"], 1, "whole-table replacement counts as 1 change, got {r}");
+
+    let tables: Vec<&wordcraft_doc::table::Table> = s.doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 2, "incompatible cell nested-table topology must fall back to whole-table del+ins");
+    let del_p = tables[0].rows[0].cells[0].blocks[0].as_para().expect("deleted outer table holds paragraph A");
+    assert_eq!(del_p.plain_text(), "A");
+    assert!(del_p.runs.iter().all(|run| run.props.del.is_some()));
+    let ins_nested = tables[1].rows[0].cells[0].blocks[0].as_table().expect("inserted outer table holds nested table B");
+    let ins_p = ins_nested.rows[0].cells[0].blocks[0].as_para().expect("nested table holds paragraph B");
+    assert_eq!(ins_p.plain_text(), "B");
+    assert!(ins_p.runs.iter().all(|run| run.props.ins.is_some()));
+
+    // 2. Incompatible nested-table dimensions (1x1 vs 1x2) -> whole-table del+ins fallback.
+    let n1_path = tmp.path("f4-n1.docx");
+    let n2_path = tmp.path("f4-n2.docx");
+    std::fs::write(&n1_path, build_raw_docx(&nested_1x1("A"))).unwrap();
+    std::fs::write(&n2_path, build_raw_docx(nested_1x2)).unwrap();
+    let mut s_dim = Session::new(crate::io::open_path(&n1_path).unwrap());
+    let r_dim = s_dim.run("review.compare", &json!({"path": n2_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert_eq!(r_dim["changes"], 1, "incompatible nested dimensions count as 1 whole-table change");
+    assert_eq!(s_dim.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 2, "incompatible nested dimensions emit 2 outer tables");
+
+    // 3. Matching nested-table topology (1x1 -> 1x1 text edit) pairs cleanly and round-trips.
+    let cmp_same_nested = assert_compare_accept_reject_round_trip(&tmp, "f4-same-nested", &nested_1x1("Old value"), &nested_1x1("New value"), 1);
+    let outer = cmp_same_nested.body.iter().find_map(|b| b.as_table()).unwrap();
+    let inner = outer.rows[0].cells[0].blocks[0].as_table().unwrap();
+    let inner_p = inner.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert!(inner_p.runs.iter().any(|run| run.props.del.is_some()));
+    assert!(inner_p.runs.iter().any(|run| run.props.ins.is_some()));
 }
