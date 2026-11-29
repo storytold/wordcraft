@@ -103,6 +103,7 @@ A pointer such as `the:34` is one-based and follows body reading order, includin
 | `format_shrinkFont` | Edit |
 | `format_clear` | Edit |
 | `format_resetChar` | Edit |
+| `format_state` | Read |
 | `format_bold` | Edit · `value?:boolean` |
 | `format_italic` | Edit · `value?:boolean` |
 | `format_font` | Edit · `name:string` |
@@ -128,6 +129,8 @@ A pointer such as `the:34` is one-based and follows body reading order, includin
 | `para_heading3` | Edit |
 | `para_moveUp` | Edit |
 | `para_moveDown` | Edit |
+| `styles_list` | Read |
+| `styles_apply` | Edit · `style:string` |
 | `para_style` | Edit · `style:string` |
 | `para_align` | Edit · `value:string` |
 | `para_bullets` | Edit · `off?:boolean` |

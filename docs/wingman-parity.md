@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | Occurrence editing | Find one occurrence and insert before or after it, with optional paragraph breaks. | `document_wordOccurrence`, `text_insertAtWord` |
 | Text and review | Search the document, start a paragraph or consult the thesaurus. | `edit_find`, `text_newParagraph`, `review_thesaurus` |
+| Styles and formatting | Inspect the current selection's formatting, list document styles, and apply a style by name or ID in edit mode. | `format_state`, `styles_list`, `styles_apply` |
 | Pictures | Crop an existing picture or use the attached picture. | `picture_crop`, `picture_useAttachment` |
 | Rephrasing | Right-click a selection, choose a style, then choose an alternative. Only the last step replaces text; normal Undo restores it. | Editor UI |
 
