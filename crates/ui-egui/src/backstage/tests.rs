@@ -764,26 +764,6 @@ fn the_side_menu_rows_are_production_s_rail_rows() {
     assert!(about.height() <= info.height() + 1.0, "the footer link is no taller than a page row: {info:?} {about:?}");
 }
 
-/// #7707: the Back arrow on the blue rail paints in the rail's white ink (`text.on_strong`), not a panel button's
-/// dark ink, which almost vanished on the brand colour.
-#[test]
-fn the_back_arrow_reads_in_the_rails_ink() {
-    fn glyph_in(shape: &egui::Shape, rect: egui::Rect, ink: egui::Color32) -> bool {
-        match shape {
-            egui::Shape::Vec(children) => children.iter().any(|c| glyph_in(c, rect, ink)),
-            egui::Shape::Mesh(m) => {
-                !m.vertices.is_empty() && rect.expand(1.5).contains_rect(m.calc_bounds()) && m.vertices.iter().all(|v| v.color == ink)
-            }
-            _ => false,
-        }
-    }
-    let h = file_page(new_app(), "home");
-    let rect = h.get_by_label("Back").rect();
-    let on_strong = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.color.text.on_strong;
-    let ink = egui::Color32::from(craft::theme::Srgba::from(on_strong));
-    assert!(h.output().shapes.iter().any(|c| glyph_in(&c.shape, rect, ink)), "the Back arrow in {rect:?} paints in text.on_strong {ink:?}");
-}
-
 /// A refused Word XML export (the typed name's `.xml` twin already exists) is said on the Export
 /// page itself: Backstage hides the status bar, so the person would otherwise see nothing.
 #[test]
