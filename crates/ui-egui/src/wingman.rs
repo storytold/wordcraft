@@ -338,6 +338,8 @@ impl Host for WordApp {
         a.validate(args)?;
         let start = args["start"].as_u64().unwrap_or(0) as usize;
         match a.id {
+            "format.state" => Ok(wordcraft_engine::cmd::format::state(&self.session)),
+            "styles.list" => Ok(wordcraft_engine::cmd::para::style_list(&self.session)),
             "picture.useAttachment" => self.use_word_picture(args),
             "document.wordOccurrence" => {
                 let (start, end) = self.occurrence(args)?;

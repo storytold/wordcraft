@@ -33,6 +33,23 @@ fn ribbon_opens_a_writable_composer_and_sends_without_editing_the_document() {
 }
 
 #[test]
+fn inspecting_styles_preserves_the_typing_group_and_applying_a_style_is_undoable() {
+    let mut host = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let blank = host.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    host.execute("text.insert", json!({"text":"A"})).unwrap();
+    let before = host.call("format_state", &json!({})).unwrap();
+    assert!(host.call("styles_list", &json!({})).unwrap().as_array().unwrap().iter().any(|s| s["name"] == "Heading 1"));
+    host.execute("text.insert", json!({"text":"B"})).unwrap();
+    host.call("styles_apply", &json!({"style":"Heading 1"})).unwrap();
+    assert_eq!(host.call("format_state", &json!({})).unwrap()["styleName"], "Heading 1");
+    host.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(host.call("format_state", &json!({})).unwrap()["style"], before["style"]);
+    assert!(host.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("AB"));
+    host.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(host.session.doc.plain_text(wordcraft_doc::StoryRef::Body), blank);
+}
+
+#[test]
 fn command_index_matches_the_advertised_host_contract() {
     let host = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     let tools = host.tools();
