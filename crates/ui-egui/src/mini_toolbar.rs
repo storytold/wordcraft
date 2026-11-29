@@ -126,6 +126,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
         // or the preview state and the bar's hover drift apart and repaint each other forever.
         app.canvas.list_preview = None;
         app.canvas.command_preview = None;
+        if app.canvas.command_previewed.is_some() {
+            ui.ctx().request_repaint();
+        }
         return;
     };
     // The bar centres over the selection's start rather than drifting to the centre of long selections (#7447);

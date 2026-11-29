@@ -237,13 +237,20 @@ fn anchor_of(layout: &DocLayout, page_hint: usize, pos: &Pos) -> Option<(usize, 
 /// The position of the comment's end marker, so the leader hangs from the bottom-right of the
 /// marked run rather than its left edge. Falls back to the start for a one-sided anchor.
 fn comment_end_of(app: &WordApp, start: &Pos, id: u32) -> Option<Pos> {
-    let para = app.session.doc.para(start.story, &start.path)?;
-    for off in para.object_offsets() {
-        if off <= start.off {
-            continue;
-        }
-        if matches!(para.object_at(off), Some(wordcraft_doc::InlineObject::CommentEnd { id: end }) if *end == id) {
-            return Some(Pos { story: start.story, path: start.path.clone(), off });
+    let doc = &app.session.doc;
+    let container = doc.container(start.story, &start.path)?;
+    // A selection can span paragraphs: CommentStart sits in the first one and CommentEnd in a
+    // later one. Walk the paragraphs from the start in document order, not just the start one.
+    let from = start.path.last();
+    for index in from..container.len() {
+        let Some(para) = container.get(index).and_then(|b| b.as_para()) else { continue };
+        for off in para.object_offsets() {
+            if index == from && off <= start.off {
+                continue;
+            }
+            if matches!(para.object_at(off), Some(wordcraft_doc::InlineObject::CommentEnd { id: end }) if *end == id) {
+                return Some(Pos { story: start.story, path: start.path.with_last(index), off });
+            }
         }
     }
     None
