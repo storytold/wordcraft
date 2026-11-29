@@ -812,3 +812,124 @@ fn deleted_final_section_and_body_leaves_no_trailing_empty_paragraph_on_accept()
     assert_part_live(&rejected, rejected.last_section.footers.first.unwrap(), "B first", "trailing-rej-bf");
     assert_part_live(&rejected, rejected.last_section.footers.even.unwrap(), "B even", "trailing-rej-be");
 }
+
+/// Asserts that every paragraph in header/footer `id` has all runs and its paragraph mark marked inserted.
+fn assert_part_wholly_inserted(doc: &Document, id: u32, expected: &str, label: &str) {
+    let part = doc.parts.get(&id).unwrap_or_else(|| panic!("{label}: missing part {id}"));
+    assert!(!part.blocks.is_empty(), "{label}: part {id} has blocks");
+    for b in &part.blocks {
+        let p = b.as_para().unwrap_or_else(|| panic!("{label}: expected paragraph in part {id}"));
+        assert!(p.mark.ins.is_some() && p.mark.del.is_none(), "{label}: part {id} paragraph mark must carry ins only");
+        assert!(p.runs.iter().all(|r| r.props.ins.is_some() && r.props.del.is_none()), "{label}: all runs in inserted part {id} must carry ins only");
+    }
+    assert_eq!(live_part_text(doc, id), expected, "{label}: inserted part {id} text");
+}
+
+/// #6276 finding 1 residual: when a deleted section is removed and a surviving section transitions
+/// from inheriting (`None`) in `original` to an explicit header/footer slot in `revised` (both on
+/// a non-final survivor and on a final survivor), Compare adopts the newly explicit revised slot as
+/// wholly inserted so Accept All retains the revised explicit content and Reject All strips it back
+/// to the original inherited state with zero orphans.
+#[test]
+fn survivor_gaining_explicit_header_on_section_deletion_roundtrips_accept_and_reject() {
+    let tmp = TempTestDir::new("wc-cmp-6276-different");
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    // Case A (`different/`): A owns "A header", Y owns bold "Twin", Z inherits from Y (`None`),
+    // C follows with its own header. Revised deletes Y and gives Z an explicit plain "Twin".
+    let mut base = Document::new();
+    let ha = add_hf_with_props(&mut base, false, "A header", &plain);
+    let hy = add_hf_with_props(&mut base, false, "Twin", &bold);
+    let hc = add_hf_with_props(&mut base, false, "C header default", &plain);
+    let sa = SectionProps { headers: HeaderSet { default: Some(ha), ..Default::default() }, ..SectionProps::default() };
+    let sy = SectionProps { headers: HeaderSet { default: Some(hy), ..Default::default() }, ..SectionProps::default() };
+    let sz = SectionProps::default(); // inherits from Y
+    base.body =
+        vec![text_para("Body A"), break_para(sa), text_para("Body Y"), break_para(sy), text_para("Body Z"), break_para(sz), text_para("Body C")];
+    base.last_section.headers.default = Some(hc);
+
+    let mut rev = Document::new();
+    let rha = add_hf_with_props(&mut rev, false, "A header", &plain);
+    let rhz = add_hf_with_props(&mut rev, false, "Twin", &plain);
+    let rhc = add_hf_with_props(&mut rev, false, "C header default", &plain);
+    let rsa = SectionProps { headers: HeaderSet { default: Some(rha), ..Default::default() }, ..SectionProps::default() };
+    let rsz = SectionProps { headers: HeaderSet { default: Some(rhz), ..Default::default() }, ..SectionProps::default() };
+    rev.body = vec![text_para("Body A"), break_para(rsa), text_para("Body Z"), break_para(rsz), text_para("Body C")];
+    rev.last_section.headers.default = Some(rhc);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "different-nonfinal", base.clone(), &rev);
+    for (label, doc) in [("diff-mem", &compared), ("diff-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let secs = doc.sections();
+        assert_eq!(secs.len(), 4, "{label}: compared keeps 4 sections");
+        assert_part_live(doc, secs[0].1.headers.default.unwrap(), "A header", label);
+        assert_part_wholly_deleted(doc, secs[1].1.headers.default.unwrap(), label);
+        let z_hdr = secs[2].1.headers.default.expect("Z carries adopted revised header");
+        assert_part_wholly_inserted(doc, z_hdr, "Twin", label);
+        assert_eq!(doc.parts.get(&z_hdr).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold, None, "{label}: Z's header is plain");
+        assert_part_live(doc, secs[3].1.headers.default.unwrap(), "C header default", label);
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "different-nonfinal", reopened.clone(), true);
+    assert_eq!(accepted.body.len(), rev.body.len(), "Accept All body length matches revised");
+    assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+    assert_eq!(accepted.sections().len(), 3);
+    assert_no_dangling_or_orphaned_hf(&accepted, "diff-accept");
+    assert_eq!(stored_hf_ids(&accepted).len(), 3, "Accept All retains A, Z, and C headers");
+    let acc_secs = accepted.sections();
+    assert_part_live(&accepted, acc_secs[0].1.headers.default.unwrap(), "A header", "diff-acc-a");
+    let acc_z = acc_secs[1].1.headers.default.expect("Accept All gives Z an explicit header");
+    assert_part_live(&accepted, acc_z, "Twin", "diff-acc-z");
+    assert_eq!(accepted.parts.get(&acc_z).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold, None, "Z's accepted header stays plain");
+    assert_part_live(&accepted, acc_secs[2].1.headers.default.unwrap(), "C header default", "diff-acc-c");
+
+    let rejected = resolve_and_roundtrip(&tmp, "different-nonfinal", reopened, false);
+    assert_eq!(rejected.body.len(), base.body.len(), "Reject All body length matches original");
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_eq!(rejected.sections().len(), 4);
+    assert_no_dangling_or_orphaned_hf(&rejected, "diff-reject");
+    assert_eq!(stored_hf_ids(&rejected).len(), 3, "Reject All strips Z's adopted header and restores A, Y, C");
+    let rej_secs = rejected.sections();
+    assert_part_live(&rejected, rej_secs[0].1.headers.default.unwrap(), "A header", "diff-rej-a");
+    let rej_y = rej_secs[1].1.headers.default.expect("Reject All restores Y header");
+    assert_part_live(&rejected, rej_y, "Twin", "diff-rej-y");
+    assert_eq!(rejected.parts.get(&rej_y).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold, Some(true), "Y's rejected header stays bold");
+    assert_eq!(rej_secs[2].1.headers.default, None, "Reject All restores Z's inherited state");
+    assert_part_live(&rejected, rej_secs[3].1.headers.default.unwrap(), "C header default", "diff-rej-c");
+
+    // Case B: final survivor (`last_section`) transitions from inherited (`None`) to explicit.
+    let mut base_f = Document::new();
+    let f_ha = add_hf_with_props(&mut base_f, false, "A header", &plain);
+    let f_hy = add_hf_with_props(&mut base_f, false, "Twin", &bold);
+    let f_sa = SectionProps { headers: HeaderSet { default: Some(f_ha), ..Default::default() }, ..SectionProps::default() };
+    let f_sy = SectionProps { headers: HeaderSet { default: Some(f_hy), ..Default::default() }, ..SectionProps::default() };
+    base_f.body = vec![text_para("Body A"), break_para(f_sa), text_para("Body Y"), break_para(f_sy), text_para("Body Z")];
+    // `base_f.last_section.headers.default == None` (inherits from Y).
+
+    let mut rev_f = Document::new();
+    let rf_ha = add_hf_with_props(&mut rev_f, false, "A header", &plain);
+    let rf_hz = add_hf_with_props(&mut rev_f, false, "Twin", &plain);
+    let rf_sa = SectionProps { headers: HeaderSet { default: Some(rf_ha), ..Default::default() }, ..SectionProps::default() };
+    rev_f.body = vec![text_para("Body A"), break_para(rf_sa), text_para("Body Z")];
+    rev_f.last_section.headers.default = Some(rf_hz);
+
+    let (_, reopened_f) = compare_and_roundtrip(&tmp, "different-final", base_f.clone(), &rev_f);
+    assert_no_dangling_or_orphaned_hf(&reopened_f, "diff-final-rt");
+    assert_part_wholly_deleted(&reopened_f, reopened_f.sections()[1].1.headers.default.unwrap(), "diff-final-y");
+    assert_part_wholly_inserted(&reopened_f, reopened_f.last_section.headers.default.unwrap(), "Twin", "diff-final-z");
+
+    let acc_f = resolve_and_roundtrip(&tmp, "different-final", reopened_f.clone(), true);
+    assert_eq!(acc_f.sections().len(), 2);
+    assert_no_dangling_or_orphaned_hf(&acc_f, "diff-final-acc");
+    assert_part_live(&acc_f, acc_f.sections()[0].1.headers.default.unwrap(), "A header", "diff-final-acc-a");
+    let acc_fz = acc_f.last_section.headers.default.expect("final survivor keeps newly explicit header");
+    assert_part_live(&acc_f, acc_fz, "Twin", "diff-final-acc-z");
+    assert_eq!(acc_f.parts.get(&acc_fz).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold, None);
+
+    let rej_f = resolve_and_roundtrip(&tmp, "different-final", reopened_f, false);
+    assert_eq!(rej_f.sections().len(), 3);
+    assert_no_dangling_or_orphaned_hf(&rej_f, "diff-final-rej");
+    assert_eq!(rej_f.last_section.headers.default, None, "Reject All restores final survivor inheritance");
+    assert_part_live(&rej_f, rej_f.sections()[1].1.headers.default.unwrap(), "Twin", "diff-final-rej-y");
+}
