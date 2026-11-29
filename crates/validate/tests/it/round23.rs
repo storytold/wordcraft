@@ -377,6 +377,165 @@ fn stored_no_signature_control() {
     stored_nested_case(false);
 }
 #[test]
+fn stored_nested_zip_non_final_entry_stays_disputed() {
+    // High 1: identical in shape to stored_nested_zip, but with one further ordinary part after
+    // the embedded-zip entry so the embedded zip is NOT the final central-directory record.
+    let inner = plain(&clean_recs(false));
+    for (nested, label) in [(false, "non-final control"), (true, "non-final stored nested zip")] {
+        let body = if nested { inner.clone() } else { vec![b'z'; inner.len()] };
+        let mut recs = clean_recs(false);
+        recs[0] = rec(
+            b"[Content_Types].xml",
+            ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+        );
+        recs.push(rec(b"word/embeddings/pkg.bin", body));
+        recs.push(rec(b"word/extra.xml", r#"<?xml version="1.0" encoding="UTF-8"?><x/>"#));
+        let z = plain(&recs);
+        let mut a = zip::ZipArchive::new(Cursor::new(z.as_slice())).unwrap();
+        assert_eq!(a.len(), 7);
+        assert_eq!(a.offset(), 0);
+        for i in 0..a.len() {
+            let mut f = a.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let r = run(label, &z);
+        if nested {
+            disputed(label, &r).unwrap();
+            assert!(r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")));
+        } else {
+            assert_clean(&r);
+        }
+    }
+}
+#[test]
+fn stored_nested_zip_inconsistent_local_header_stays_disputed() {
+    // High 2: stored_nested_zip shape with the final containing entry's local header made
+    // inconsistent with its central record must keep the dispute standing (Incomplete).
+    let inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs.push(rec(b"word/embeddings/pkg.bin", inner.clone()));
+    let base = plain(&recs);
+    let local = {
+        let mut a = zip::ZipArchive::new(Cursor::new(base.as_slice())).unwrap();
+        a.by_name("word/embeddings/pkg.bin").unwrap().header_start() as usize
+    };
+    assert_eq!(&base[local..local + 4], &[0x50, 0x4B, 0x03, 0x04]);
+
+    // 1. Local compressed size disagrees with central compressed size (no data-descriptor flag).
+    let mut bad_size = base.clone();
+    let wrong_size = (inner.len() as u32).saturating_sub(1);
+    bad_size[local + 18..local + 22].copy_from_slice(&wrong_size.to_le_bytes());
+
+    // 2. Local filename bytes disagree with central record's name (same length, same data_start).
+    let mut bad_name = base.clone();
+    let name_len = u16::from_le_bytes(bad_name[local + 26..local + 28].try_into().unwrap()) as usize;
+    bad_name[local + 30 + name_len - 1] = b'x';
+
+    // 3. Data-descriptor bit set only in local header (central flag remains 0) with zeroed local sizes.
+    let mut bad_dd = base.clone();
+    bad_dd[local + 6..local + 8].copy_from_slice(&0x0008u16.to_le_bytes());
+    bad_dd[local + 18..local + 22].copy_from_slice(&0u32.to_le_bytes());
+    bad_dd[local + 22..local + 26].copy_from_slice(&0u32.to_le_bytes());
+
+    for (label, z) in [
+        ("inconsistent local compressed size", bad_size),
+        ("inconsistent local filename", bad_name),
+        ("inconsistent local data-descriptor flag", bad_dd),
+    ] {
+        let mut a = zip::ZipArchive::new(Cursor::new(z.as_slice())).unwrap();
+        assert_eq!(a.len(), 6, "{label}");
+        assert_eq!(a.offset(), 0, "{label}");
+        for i in 0..a.len() {
+            let mut f = a.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let r = run(label, &z);
+        disputed(label, &r).unwrap();
+        assert!(r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")), "{label}");
+    }
+}
+#[test]
+fn stored_nested_zip_legitimate_local_header_variants_pass() {
+    // High 2 positive boundaries: data-descriptor flag with zeroed local sizes and legitimate
+    // local-vs-central extra-field differences must remain accepted for the final entry.
+    let inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs.push(rec(b"word/embeddings/pkg.bin", inner.clone()));
+
+    // Variant 1: data-descriptor flag set in both local and central headers, zeroed local sizes,
+    // trailing 16-byte data descriptor before the central directory.
+    {
+        let mut out = Vec::new();
+        let mut offs = write_locals(&mut out, &recs[..recs.len() - 1]);
+        let last = recs.last().unwrap();
+        offs.push(out.len() as u64);
+        let crc = crc32(&last.body);
+        let len = last.body.len() as u32;
+        le32(&mut out, 0x0403_4B50);
+        le16(&mut out, 20);
+        le16(&mut out, last.flags | 0x0008);
+        le16(&mut out, 0);
+        le16(&mut out, 0);
+        le16(&mut out, 0x21);
+        le32(&mut out, 0);
+        le32(&mut out, 0);
+        le32(&mut out, 0);
+        le16(&mut out, last.name.len() as u16);
+        le16(&mut out, 0);
+        out.extend_from_slice(&last.name);
+        out.extend_from_slice(&last.body);
+        le32(&mut out, 0x0807_4B50);
+        le32(&mut out, crc);
+        le32(&mut out, len);
+        le32(&mut out, len);
+        let cd = out.len() as u64;
+        let mut cd_recs = recs.clone();
+        cd_recs.last_mut().unwrap().flags |= 0x0008;
+        write_cd(&mut out, &cd_recs, &offs, &all(cd_recs.len()), 0);
+        let size = out.len() as u64 - cd;
+        write_eocd(&mut out, cd_recs.len() as u16, size as u32, cd as u32);
+        assert_clean(&run("stored nested zip with data descriptor", &out));
+    }
+
+    // Variant 2: local header carries an extra field absent from the central directory record.
+    {
+        let mut out = Vec::new();
+        let mut offs = write_locals(&mut out, &recs[..recs.len() - 1]);
+        let last = recs.last().unwrap();
+        offs.push(out.len() as u64);
+        let local_extra = [0xFE, 0xCA, 0x04, 0x00, 1, 2, 3, 4];
+        le32(&mut out, 0x0403_4B50);
+        le16(&mut out, 20);
+        le16(&mut out, last.flags);
+        le16(&mut out, 0);
+        le16(&mut out, 0);
+        le16(&mut out, 0x21);
+        le32(&mut out, crc32(&last.body));
+        le32(&mut out, last.body.len() as u32);
+        le32(&mut out, last.body.len() as u32);
+        le16(&mut out, last.name.len() as u16);
+        le16(&mut out, local_extra.len() as u16);
+        out.extend_from_slice(&last.name);
+        out.extend_from_slice(&local_extra);
+        out.extend_from_slice(&last.body);
+        let cd = out.len() as u64;
+        write_cd(&mut out, &recs, &offs, &all(recs.len()), 0);
+        let size = out.len() as u64 - cd;
+        write_eocd(&mut out, recs.len() as u16, size as u32, cd as u32);
+        assert_clean(&run("stored nested zip with local-only extra field", &out));
+    }
+}
+#[test]
 fn stored_nested_zip_preserves_outer_defects() {
     let inner = plain(&clean_recs(false));
     let mut recs = clean_recs(false);
