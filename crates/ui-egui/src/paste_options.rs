@@ -10,7 +10,7 @@ use craft::ui::contract::{Props as _, Show as _};
 use egui::{Context, Order, pos2, vec2};
 use serde_json::json;
 
-use crate::{WordApp, theme::Tokens};
+use crate::WordApp;
 
 const BUTTON_W: f32 = 58.0;
 const BUTTON_H: f32 = 20.0;
@@ -102,6 +102,13 @@ pub fn wants_escape(app: &mut WordApp, ctx: &Context) -> bool {
     button_pos(app, ctx).is_some()
 }
 
+/// The craft theme's colours for the button and its menu: the raised surface popups sit on, and
+/// the normal text colour (egui's own visuals are not driven by the craft theme).
+fn menu_colours(ui: &egui::Ui) -> (egui::Color32, egui::Color32) {
+    let env = craft::ui::runtime::env::Env::of(ui);
+    (craft::ui::style::rgba_color(env.tokens.color.surface.raised), craft::ui::style::rgba_color(env.tokens.color.text.normal))
+}
+
 /// Escape with the button showing: hide the offer for this revision (it comes back with the next
 /// paste) and close its menu. True when it took the key, so nothing nearer the page also acts on it.
 pub fn dismiss(app: &mut WordApp, ctx: &Context) -> bool {
@@ -131,19 +138,18 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
     if tapped {
         app.paste_options.open = !app.paste_options.open;
     }
-    let t = Tokens::get(ctx);
     let current = wordcraft_engine::cmd::paste::paste_mode(&app.session);
     let mut chosen = None;
     let mut button_rect = egui::Rect::NOTHING;
     egui::Area::new(egui::Id::unique("wc_paste_options")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).fill(t.menu).inner_margin(2.0).show(ui, |ui| {
+        egui::Frame::popup(ui.style()).fill(menu_colours(ui).0).inner_margin(2.0).show(ui, |ui| {
             let row = ui.horizontal(|ui| {
                 // The framework's icon button: its label is the accessible name (screen readers and
                 // tests find the button by it); the "(Ctrl)" beside it names the key that opens it.
                 let label = tl!("Paste Options");
                 let clicked =
                     IconButton::new(crate::icons::id("paste")).label(label).tooltip(label).selected(app.paste_options.open).show(ui).clicked();
-                ui.label(egui::RichText::new(tl!("(Ctrl)")).size(12.0).color(t.text));
+                ui.label(egui::RichText::new(tl!("(Ctrl)")).size(12.0).color(menu_colours(ui).1));
                 clicked
             });
             button_rect = row.response.rect;
@@ -163,7 +169,7 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
             area.pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(pos2(at.x, button_rect.min.y - 6.0))
         };
         let shown = area.show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).fill(t.menu).show(ui, |ui| {
+            egui::Frame::popup(ui.style()).fill(menu_colours(ui).0).show(ui, |ui| {
                 ui.set_min_width(190.0);
                 for (id, label) in wordcraft_engine::cmd::paste::PASTE_OPTIONS {
                     // The option the paste is in now is highlighted.
