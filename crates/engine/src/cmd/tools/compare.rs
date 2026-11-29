@@ -129,7 +129,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let author = p::str(v, "author").map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).unwrap_or_else(|| s.author.clone());
     let date = crate::cmd::now_iso();
     let mut adopt_budget = wordcraft_doc::AdoptBudget::default();
-    let run_params = CompareRun { opts: &opts, compare_notes, plain_revised, author: &author, date: &date };
+    let run_params = CompareRun { opts: &opts, compare_notes, plain_revised, author: &author, date: &date, cell_budget: MAX_COMPARE_CELLS };
     let (work_doc, changes, char_fallbacks, table_fallbacks) = compare_documents_with_budget(work_doc, revised, &run_params, &mut adopt_budget)?;
 
     s.doc = work_doc;
@@ -175,6 +175,7 @@ struct CompareRun<'a> {
     plain_revised: bool,
     author: &'a str,
     date: &'a str,
+    cell_budget: u64,
 }
 
 /// Core compare pipeline over owned `work_doc` and `revised` documents, failing closed with a
@@ -190,7 +191,7 @@ fn compare_documents_with_budget(
     work_doc.validate_textbox_stories().map_err(|e| CompareError::from_adopt("original", e))?;
     revised.validate_textbox_stories().map_err(|e| CompareError::from_adopt("revised", e))?;
 
-    let mut budget = MAX_COMPARE_CELLS;
+    let mut budget = run.cell_budget;
     let mut raw_media = std::mem::take(&mut revised.media);
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut work_doc, &mut revised, &mut raw_media, &mut media_map, run.opts, run.compare_notes, adopt_budget)?;
@@ -533,6 +534,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 let dels = ops.get(k..k + run).unwrap_or_default().iter().filter(|o| **o == Op::Del).count();
                 let inss = run - dels;
                 for x in 0..dels.max(inss) {
+                    if ctx.tx_aborted {
+                        return out;
+                    }
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
@@ -1754,12 +1758,19 @@ const MAX_COMPARE_CELLS: u64 = 50_000_000;
 /// are trimmed to re-anchor alignment without table allocations. When the remaining cells
 /// exceed `budget`, the unaligned tail degrades honestly as whole deletions and insertions.
 pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<Op> {
+    lcs_ops_checked(a, b, budget).0
+}
+
+/// Like [`lcs_ops`], also returning `true` when any remaining DP window was declined because its
+/// cell count exceeded `budget` (even if a common prefix, suffix, or earlier window matched).
+fn lcs_ops_checked<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> (Vec<Op>, bool) {
     let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (ra, rb) = (a.get(pre..).unwrap_or_default(), b.get(pre..).unwrap_or_default());
     let suf = ra.iter().rev().zip(rb.iter().rev()).take_while(|(x, y)| x == y).count();
     let mut rem_a = ra.get(..ra.len().saturating_sub(suf)).unwrap_or_default();
     let mut rem_b = rb.get(..rb.len().saturating_sub(suf)).unwrap_or_default();
     let mut ops = vec![Op::Same; pre];
+    let mut budget_declined = false;
 
     while !rem_a.is_empty() && !rem_b.is_empty() {
         let p = rem_a.iter().zip(rem_b).take_while(|(x, y)| x == y).count();
@@ -1776,6 +1787,7 @@ pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<O
         let m = rem_b.len().min(MAX_LCS);
         let cells = (n as u64).saturating_mul(m as u64);
         if cells > *budget || n == 0 || m == 0 {
+            budget_declined = cells > *budget;
             break;
         }
         *budget = budget.saturating_sub(cells);
@@ -1829,7 +1841,7 @@ pub(super) fn lcs_ops<T: PartialEq>(a: &[T], b: &[T], budget: &mut u64) -> Vec<O
     ops.extend(std::iter::repeat_n(Op::Del, rem_a.len()));
     ops.extend(std::iter::repeat_n(Op::Ins, rem_b.len()));
     ops.extend(std::iter::repeat_n(Op::Same, suf));
-    ops
+    (ops, budget_declined)
 }
 
 /// How short an interior match can be, inside a run of edits, before it's folded into the
@@ -2244,7 +2256,15 @@ fn pair_vml_text_shapes(
     }
     let old_keys: Vec<_> = old_shapes.iter().map(|(_, s)| s).collect();
     let new_keys: Vec<_> = new_shapes.iter().map(|(_, s)| s).collect();
-    let ops = lcs_ops(&old_keys, &new_keys, ctx.budget);
+    let (ops, budget_declined) = lcs_ops_checked(&old_keys, &new_keys, ctx.budget);
+    // Standing invariant: inside an active root transaction, any inner LCS budget decline — even
+    // after a preserved common prefix, suffix, or earlier window — aborts the whole root merge so
+    // it rolls back to atomic delete+insert instead of partially merging the prefix and leaking
+    // an unmatched tail into the outer story.
+    if ctx.textbox_depth > 0 && budget_declined {
+        ctx.tx_aborted = true;
+        return Vec::new();
+    }
     let mut pairs = Vec::new();
     let (mut oi, mut ni) = (0usize, 0usize);
     for op in ops {
@@ -2260,11 +2280,9 @@ fn pair_vml_text_shapes(
             Op::Ins => ni += 1,
         }
     }
-    // Standing invariant: inside an active root transaction, if matching inner VML shells failed
-    // to pair (e.g. LCS budget exhausted), abort so the root falls back atomically instead of
-    // splitting mid-tree.
     if ctx.textbox_depth > 0 && pairs.is_empty() && old_shapes.iter().any(|(_, os)| new_shapes.iter().any(|(_, ns)| os == ns)) {
         ctx.tx_aborted = true;
+        return Vec::new();
     }
     pairs
 }
@@ -2540,8 +2558,18 @@ pub(super) fn compare_docs_with_budget_for_test(
     revised: Document,
     adopt_budget: &mut wordcraft_doc::AdoptBudget,
 ) -> Result<(Document, usize), CompareError> {
+    compare_docs_with_cell_budget_for_test(original, revised, adopt_budget, MAX_COMPARE_CELLS)
+}
+
+#[cfg(test)]
+pub(super) fn compare_docs_with_cell_budget_for_test(
+    original: Document,
+    revised: Document,
+    adopt_budget: &mut wordcraft_doc::AdoptBudget,
+    cell_budget: u64,
+) -> Result<(Document, usize), CompareError> {
     let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
-    let run = CompareRun { opts: &opts, compare_notes: true, plain_revised: false, author: "Test", date: "2026-01-01T00:00:00Z" };
+    let run = CompareRun { opts: &opts, compare_notes: true, plain_revised: false, author: "Test", date: "2026-01-01T00:00:00Z", cell_budget };
     let (doc, changes, _, _) = compare_documents_with_budget(original, revised, &run, adopt_budget)?;
     Ok((doc, changes))
 }

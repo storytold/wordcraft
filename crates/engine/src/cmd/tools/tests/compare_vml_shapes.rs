@@ -772,3 +772,127 @@ fn transactional_root_vml_merge_rolls_back_cleanly_on_inner_abort() {
     assert_eq!(doc.parts.len(), parts_before, "rolled-back root merge must leak zero parts");
     assert_eq!(doc.revisions.len(), revs_before, "rolled-back root merge must restore revisions");
 }
+
+fn shape_with_width_and_story(template: &InlineObject, width: f32, story_id: u32) -> InlineObject {
+    let mut o = shape_with_story(template, story_id);
+    if let InlineObject::Shape { w, .. } = &mut o {
+        *w = width;
+    }
+    o
+}
+
+fn build_root_with_inner_shapes(template: &InlineObject, inner: &[(f32, &str)]) -> Document {
+    let mut doc = Document::new();
+    let mut outer_para = Paragraph::new();
+    for &(width, text) in inner {
+        let sid = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
+        outer_para.insert_object(outer_para.len(), shape_with_width_and_story(template, width, sid), &CharProps::default()).unwrap();
+    }
+    let outer_sid = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(outer_para)]);
+    let mut top = Paragraph::new();
+    top.insert_object(0, shape_with_story(template, outer_sid), &CharProps::default()).unwrap();
+    doc.body = vec![para_block(top)];
+    doc
+}
+
+fn root_inner_shapes(doc: &Document) -> Vec<(f32, String)> {
+    let top_shapes = body_shapes(doc);
+    assert_eq!(top_shapes.len(), 1, "resolved doc must have one root shape: {top_shapes:?}");
+    assert!(!top_shapes[0].0 && !top_shapes[0].1, "resolved root shape must have no pending revisions: {top_shapes:?}");
+    let outer_sid = top_shapes[0].2.expect("outer story");
+    let outer_para = doc.parts.get(&outer_sid).expect("outer part").blocks[0].as_para().expect("outer para");
+    let mut out = Vec::new();
+    for (off, obj) in outer_para.objects_with_offsets() {
+        let c = outer_para.props_of_char(off);
+        assert!(c.ins.is_none() && c.del.is_none(), "resolved inner shape must have no pending revisions");
+        if let InlineObject::Shape { w, story: Some(sid), .. } = obj {
+            out.push((*w, doc.plain_text(StoryRef::Part(*sid))));
+        }
+    }
+    out
+}
+
+#[test]
+fn transactional_root_vml_merge_unwinds_whole_root_when_inner_tail_declines_after_matching_prefix() {
+    // #6257 closeout: a matching first inner shell (width 60) must NOT mask an LCS budget decline
+    // on the swapped tail ([80, 100] vs [100, 80]). Any inner decline — whether after a preserved
+    // common prefix or suffix — must unwind the whole root merge to atomic delete+insert with no
+    // leaked merged stories or inner anchors, and exact Accept/Reject endpoints.
+    let template = vml_shape_template();
+
+    let layouts: [(&str, [(f32, &str); 3], [(f32, &str); 3]); 2] = [
+        (
+            "matching-prefix-swapped-tail",
+            [(60.0, "Prefix old"), (80.0, "Alpha old"), (100.0, "Beta old")],
+            [(60.0, "Prefix new"), (100.0, "Beta new"), (80.0, "Alpha new")],
+        ),
+        (
+            "swapped-head-matching-suffix",
+            [(80.0, "Alpha old"), (100.0, "Beta old"), (60.0, "Suffix old")],
+            [(100.0, "Beta new"), (80.0, "Alpha new"), (60.0, "Suffix new")],
+        ),
+    ];
+
+    for (label, orig_inner, rev_inner) in layouts {
+        let orig_doc = build_root_with_inner_shapes(&template, &orig_inner);
+        let rev_doc = build_root_with_inner_shapes(&template, &rev_inner);
+        let expected_orig: Vec<(f32, String)> = orig_inner.iter().map(|&(w, t)| (w, t.to_string())).collect();
+        let expected_rev: Vec<(f32, String)> = rev_inner.iter().map(|&(w, t)| (w, t.to_string())).collect();
+
+        // Zero budget and tight budgets that still fall short of the 2x2=4 inner pairing matrix
+        // (1+9+3 = 13 leaves 3 cells for inner pairing after outer and inner word_diff).
+        for cell_budget in [0u64, 3, 13] {
+            let mut adopt_budget = wordcraft_doc::AdoptBudget::default();
+            let (compared, changes) =
+                compare_docs_with_cell_budget_for_test(orig_doc.clone(), rev_doc.clone(), &mut adopt_budget, cell_budget).unwrap();
+            assert!(changes > 0, "{label} (budget {cell_budget}): expected tracked changes");
+
+            // Whole-root atomic replacement: deleted original root + inserted revised root.
+            let top_shapes = body_shapes(&compared);
+            assert_eq!(top_shapes.len(), 2, "{label} (budget {cell_budget}): root must replace atomically, not merge: {top_shapes:?}");
+            assert!(top_shapes[0].0 && !top_shapes[0].1, "{label} (budget {cell_budget}): first root must be deleted original");
+            assert!(!top_shapes[1].0 && top_shapes[1].1, "{label} (budget {cell_budget}): second root must be inserted revised");
+
+            // No leaked merged outer or inner stories beyond original + adopted revised stories.
+            assert_eq!(
+                compared.parts.len(),
+                orig_doc.parts.len() + rev_doc.parts.len(),
+                "{label} (budget {cell_budget}): rolled-back root merge must leak zero merged stories"
+            );
+
+            // Both root stories still point straight at clean original/revised inner shapes with no
+            // inner revision anchors emitted inside either outer story.
+            for &(_, _, sid, _) in &top_shapes {
+                let outer_para = compared.parts.get(&sid.unwrap()).unwrap().blocks[0].as_para().unwrap();
+                assert_eq!(outer_para.objects.len(), 3, "{label} (budget {cell_budget}): outer story must keep original 3 inner anchors");
+                for (off, _) in outer_para.objects_with_offsets() {
+                    let c = outer_para.props_of_char(off);
+                    assert!(c.ins.is_none() && c.del.is_none(), "{label} (budget {cell_budget}): outer story must not carry inner diff anchors");
+                }
+            }
+
+            // Accept All == revised, Reject All == original.
+            let marked_bytes = serde_json::to_vec(&compared).unwrap();
+            for (cmd, want) in [("review.acceptAll", &expected_rev), ("review.rejectAll", &expected_orig)] {
+                let mut resolved = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+                resolved.run(cmd, &json!({})).unwrap();
+                assert_eq!(&root_inner_shapes(&resolved.doc), want, "{label} (budget {cell_budget}) {cmd}: exact endpoints required");
+            }
+        }
+
+        // Positive control: with sufficient budget, the same document merges in place cleanly and
+        // preserves exact Accept/Reject endpoints.
+        let mut adopt_budget = wordcraft_doc::AdoptBudget::default();
+        let (merged, changes) = compare_docs_with_cell_budget_for_test(orig_doc, rev_doc, &mut adopt_budget, 100).unwrap();
+        assert!(changes > 0, "{label} (sufficient budget): expected tracked changes");
+        let top_shapes = body_shapes(&merged);
+        assert_eq!(top_shapes.len(), 1, "{label} (sufficient budget): expected in-place root merge: {top_shapes:?}");
+        assert!(!top_shapes[0].0 && !top_shapes[0].1, "{label} (sufficient budget): root anchor must stay unmarked");
+        let marked_bytes = serde_json::to_vec(&merged).unwrap();
+        for (cmd, want) in [("review.acceptAll", &expected_rev), ("review.rejectAll", &expected_orig)] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            assert_eq!(&root_inner_shapes(&resolved.doc), want, "{label} (sufficient budget) {cmd}: exact endpoints required");
+        }
+    }
+}
