@@ -1192,3 +1192,59 @@ fn the_title_bar_search_keeps_its_index_until_the_commands_or_the_language_chang
         assert!(!std::sync::Arc::ptr_eq(&rebuilt, &index(&h)), "another interface language builds it again");
     }
 }
+
+#[test]
+fn slot_versions_stay_stable_while_idle_or_scrolling_and_invalidate_on_changes() {
+    let mut app = new_app();
+    let tb0 = app.title_bar_slot_version().expect("title bar memoizes while closed");
+    let sb0 = app.status_bar_slot_version().expect("status bar memoizes without toast");
+    let rb0 = app.ribbon_slot_version().expect("ribbon memoizes when settled");
+    let sc0 = app.screen_bar_slot_version().expect("screen bar memoizes when closed");
+    assert_eq!(app.title_bar_slot_version(), Some(tb0));
+    assert_eq!(app.status_bar_slot_version(), Some(sb0));
+    assert_eq!(app.ribbon_slot_version(), Some(rb0));
+    assert_eq!(app.screen_bar_slot_version(), Some(sc0));
+
+    // Canvas scrolling leaves title bar and ribbon slot versions unchanged while updating status bar.
+    app.canvas.viewed_page = Some(4);
+    assert_eq!(app.title_bar_slot_version(), Some(tb0));
+    assert_eq!(app.ribbon_slot_version(), Some(rb0));
+    assert_ne!(app.status_bar_slot_version(), Some(sb0));
+
+    // Switching ribbon tab invalidates ribbon only; opening popups/keytips bypasses memoization.
+    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    assert_ne!(app.ribbon_slot_version(), Some(rb0));
+    app.chrome.search = true;
+    assert_eq!(app.title_bar_slot_version(), None);
+    assert_eq!(app.screen_bar_slot_version(), None);
+    app.chrome.search = false;
+    app.keytips_active = true;
+    assert_eq!(app.ribbon_slot_version(), None);
+    assert_eq!(app.title_bar_slot_version(), None);
+
+    // Mid-word typing on the Home tab leaves title_bar and ribbon slot versions stable after the
+    // first edit makes the document dirty, while formatting changes still invalidate ribbon_slot_version.
+    app.keytips_active = false;
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    app.run("text.insert", json!({"text": "a"})).unwrap();
+    let tb_dirty = app.title_bar_slot_version().expect("title bar memoizes after edit");
+    let rb_typed = app.ribbon_slot_version().expect("ribbon memoizes during Home typing");
+    app.run("text.insert", json!({"text": "b"})).unwrap();
+    assert_eq!(app.title_bar_slot_version(), Some(tb_dirty));
+    assert_eq!(app.ribbon_slot_version(), Some(rb_typed));
+    app.run("format.bold", json!({"value": true})).unwrap();
+    let rb_bold = app.ribbon_slot_version().expect("ribbon memoizes after bold");
+    assert_ne!(rb_bold, rb_typed);
+
+    // Editing a gallery pen or custom ribbon group command list invalidates ribbon_slot_version.
+    if let Some(pen) = app.session.view.draw.pens.first_mut() {
+        pen.width += 1.0;
+        let rb_pen = app.ribbon_slot_version().expect("ribbon memoizes after pen edit");
+        assert_ne!(rb_pen, rb_bold);
+    }
+    if let Some(group) = app.session.ribbon.tabs.first_mut().and_then(|t| t.groups.first_mut()) {
+        let rb_before_cmd = app.ribbon_slot_version();
+        group.commands.push("edit.paste".into());
+        assert_ne!(app.ribbon_slot_version(), rb_before_cmd);
+    }
+}
