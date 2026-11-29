@@ -7,4 +7,3 @@ Use `@document`, `@editor`, or `@selection` in a request. Wingman can read parag
 For example: “Find the paragraph that mentions shipping delays, make it a Heading 2, and add a comment asking for the source.”
 
 Configure an endpoint using the pane’s configuration button. The app stores `wingman.json` in its own settings directory; a Nightly profile uses its own copy. Use read-only access for inspection, and switch to edit access to change the document. A visual request captures the document page or slide, never the desktop.
-
