@@ -94,15 +94,6 @@ fn object_value_from_shared(
             };
             Ok(Target::Graphic { w, h, alt, float: convert(float)?, graphic })
         }
-        // This model has no picture frame shape: DrawingML's `frame` preset is read as a
-        // rectangle, without the frame's border width.
-        mut shape @ Source::Shape { kind: craft_wordmodel::para::ShapeKind::Frame, .. } => {
-            if let Source::Shape { kind, extra, .. } = &mut shape {
-                *kind = craft_wordmodel::para::ShapeKind::Rectangle;
-                extra.corner = None;
-            }
-            convert(shape)
-        }
         Source::Group { w, h, float, ch_w, ch_h, children, canvas } => Ok(Target::Group {
             w,
             h,
@@ -224,7 +215,10 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.numbering = Arc::new(convert((*numbering).clone())?);
     document.comments = convert(comments)?;
     document.revisions = convert(revisions)?;
+    // The shared model keeps an omitted `compatibilityMode` as `None` (Word 2007 rules); the app model has no `None`.
+    let compat_mode = settings.effective_compat_mode();
     document.settings = convert(settings)?;
+    document.settings.compat_mode = compat_mode;
     document.core = convert(core)?;
     document.sources = convert(sources)?;
     document.custom_props = convert(custom_props)?;
@@ -330,7 +324,7 @@ fn object_value_to_shared(source: &wordcraft_doc::para::InlineObject) -> Result<
 }
 
 fn group_child_value_to_shared(source: &wordcraft_doc::para::GroupChild) -> Result<craft_wordmodel::para::GroupChild, DocxError> {
-    Ok(craft_wordmodel::para::GroupChild { x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
+    Ok(craft_wordmodel::para::GroupChild { link: None, x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
 }
 
 fn table_value_to_shared(source: &wordcraft_doc::table::Table) -> Result<craft_wordmodel::table::Table, DocxError> {
@@ -478,9 +472,9 @@ mod tests {
             .collect()
     }
 
-    /// A picture frame shape opens as a rectangle instead of failing the whole document.
+    /// A picture frame shape opens as a frame and keeps its own border width.
     #[test]
-    fn a_frame_shape_reads_as_a_rectangle() {
+    fn a_frame_shape_keeps_its_kind_and_border_width() {
         let shape = |kind| craft_wordmodel::para::InlineObject::Shape {
             kind,
             w: 40.0,
@@ -497,7 +491,7 @@ mod tests {
         let doc = from_shared_model(doc_with(vec![shape(craft_wordmodel::para::ShapeKind::Frame)])).expect("from_shared_model");
         let found = objects(&doc);
         let [wordcraft_doc::para::InlineObject::Shape { kind, w, extra, .. }] = found.as_slice() else { panic!("{found:?}") };
-        assert_eq!((*kind, *w, extra.corner), (wordcraft_doc::para::ShapeKind::Rectangle, 40.0, None));
+        assert_eq!((*kind, *w, extra.corner), (wordcraft_doc::para::ShapeKind::Frame, 40.0, Some(2604)));
     }
 
     /// A chart's series formatting and axis settings survive the trip through this model, so
@@ -567,6 +561,7 @@ mod tests {
             ch_w: 64.0,
             ch_h: 48.0,
             children: vec![craft_wordmodel::para::GroupChild {
+                link: None,
                 x: 4.0,
                 y: 6.0,
                 obj: craft_wordmodel::para::InlineObject::Field {
@@ -594,7 +589,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        source.settings.compat_mode = 11;
+        source.settings.compat_mode = Some(11);
         let image = Arc::new(vec![0x5a; 1 << 16]);
         source.media.insert("image1.png".into(), image.clone());
 
