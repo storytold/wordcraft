@@ -92,6 +92,16 @@ fn page_of(pages: &[PlacedPage], p: Pos2) -> Option<(usize, f32, f32)> {
     Some((placed.page, at.x as f32, at.y as f32))
 }
 
+/// Resolve an external picture drop using the same page and text hit testing as the caret.
+pub(crate) fn picture_drop_target(app: &WordApp, layout: &DocLayout, pages: &[PlacedPage], view: egui::Rect, point: Pos2) -> Option<(Pos, usize)> {
+    if !view.contains(point) || !app.has_document() || app.ui.backstage || app.modal_open() || app.session.view.read_mode {
+        return None;
+    }
+    let (page, x, y) = page_of(pages, point)?;
+    let story = pointer_story(app, layout, page, x, y, app.session.sel.focus.story);
+    Some((layout.hit(page, x, y, story)?, page))
+}
+
 impl<'a> PageTextTool<'a> {
     /// The tool for this pass over `app`'s document. The shell facts say whether the I-beam is
     /// drawn (Windows, native: on the web the host OS is the browser's) and which key follows a link.

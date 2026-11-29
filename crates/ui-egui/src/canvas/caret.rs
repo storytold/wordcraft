@@ -140,6 +140,18 @@ fn step(app: &mut WordApp, request: LookRequest) -> Look {
     l
 }
 
+/// Draw the prospective insertion caret without changing the editor's caret or focus.
+pub(super) fn paint_picture_drop(app: &WordApp, ui: &Ui, layout: &wordcraft_layout::DocLayout, body: &PageBody<'_>, point: egui::Pos2) {
+    let Some((pos, page)) = super::picture_drop_target(app, layout, body.pages, body.view.rect, point) else { return };
+    let Some(caret) = layout.caret_on(&pos, page) else { return };
+    let Some(placed) = body.pages.iter().find(|placed| placed.page == caret.page) else { return };
+    let top = placed.to_screen(Point::new(f64::from(caret.x), f64::from(caret.top)));
+    let size = egui::vec2(caret.width * placed.scale as f32, caret.height * placed.scale as f32);
+    let end = top + if size.x > size.y { egui::vec2(size.x, 0.0) } else { egui::vec2(0.0, size.y) };
+    let color = super::caret_color_on(app, layout, caret.page, caret.x, caret.top);
+    ui.painter().with_clip_rect(body.view.rect).line_segment([top, end], egui::Stroke::new(2.0, color));
+}
+
 /// Paints the caret, its glide and fade, and the composition, over the pages of `body`; reports
 /// the editor to the input method with this pass's final caret.
 pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body: &PageBody<'_>, motion: MotionMode) {
