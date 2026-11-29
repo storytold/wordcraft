@@ -292,26 +292,34 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
     if one_side.is_none() && !matches!(kind, "all" | "none" | "outside" | "inside") {
         return sel_result(s);
     }
-    let t = s.doc.table_mut(range.story, &range.table)?;
-    let ((r0, r1), (g0, g1)) = (range.rows, range.cols);
-    // Each selected cell, and which of its sides (top, left, bottom, right) are on the block's edge.
-    // A row's first and last cells are on it too when the row skips grid columns (`w:gridBefore`,
-    // `w:gridAfter`): the layout draws those as the table's outer edge.
-    let cells: Vec<(usize, usize, [bool; 4])> = range
-        .cells(t)
-        .into_iter()
-        .map(|(r, c)| {
+    let t = s.doc.table(range.story, &range.table).ok_or_else(|| CmdError::Disabled("the selection isn't in a table".into()))?;
+    let (g0, g1) = range.cols;
+    let picked = range.cells(t);
+    let spans: Vec<(usize, (usize, usize))> = picked.iter().map(|&(r, c)| (r, super::grid_cols(t, r, c))).collect();
+    // Whether a selected cell in row `r` covers any of grid columns `a..=z`.
+    let picked_in = |r: Option<usize>, (a, z): (usize, usize)| r.is_some_and(|r| spans.iter().any(|&(sr, (sa, sz))| sr == r && sa <= z && sz >= a));
+    // Each selected cell, and which of its sides (top, left, bottom, right) are on the block's edge:
+    // above and below, where no selected cell lies across that side (a row that skips the selected
+    // grid columns with `w:gridBefore` leaves a gap in the block). A row's first and last cells are
+    // on it too when the row skips grid columns (`w:gridBefore`, `w:gridAfter`): the layout draws
+    // those as the table's outer edge.
+    let cells: Vec<(usize, usize, [bool; 4])> = picked
+        .iter()
+        .map(|&(r, c)| {
             let (a, z) = super::grid_cols(t, r, c);
             let last = t.rows.get(r).map_or(0, |row| row.cells.len().saturating_sub(1));
-            (r, c, [r <= r0, a <= g0 || c == 0, r >= r1, z >= g1 || c >= last])
+            (r, c, [!picked_in(r.checked_sub(1), (a, z)), a <= g0 || c == 0, !picked_in(Some(r + 1), (a, z)), z >= g1 || c >= last])
         })
         .collect();
-    // One side is taken off when every cell along that edge already shows it, as the button toggles.
+    // Whether cell (`r`, `c`) draws a line on side `i`, its own or one the table or its style gives it.
+    let draws = |r: usize, c: usize, i: usize| side(&wordcraft_layout::cell_borders(&s.doc, t, r, c), i).is_some_and(|x| x.is_visible());
+    // One side is taken off when a line already shows all along that edge, drawn by the cells
+    // there or the ones beyond, as the button toggles.
     let shown = one_side.is_some_and(|i| {
-        cells.iter().filter(|(_, _, edge)| edge[i]).all(|(r, c, _)| {
-            let own = t.rows.get(*r).and_then(|row| row.cells.get(*c)).and_then(|cl| cl.props.borders);
-            own.as_ref().and_then(|x| side(x, i)).is_some_and(|x| x.is_visible())
-        })
+        cells
+            .iter()
+            .filter(|(_, _, edge)| edge[i])
+            .all(|&(r, c, _)| draws(r, c, i) || beside(t, r, c, i, (g0, g1)).into_iter().any(|(nr, nc)| draws(nr, nc, (i + 2) % 4)))
     });
     // The sides to set: (row, cell, side, border).
     let mut writes: Vec<(usize, usize, usize, Border)> = Vec::new();
@@ -335,6 +343,7 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
             }
         }
     }
+    let t = s.doc.table_mut(range.story, &range.table)?;
     for (r, c, i, new) in writes {
         let Some(cl) = t.rows.get_mut(r).and_then(|row| row.cells.get_mut(c)) else { continue };
         let mut cur = cl.props.borders.unwrap_or_default();

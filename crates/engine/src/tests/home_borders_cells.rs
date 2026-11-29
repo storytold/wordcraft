@@ -32,6 +32,13 @@ fn cell_borders(s: &Session, r: usize, c: usize) -> Borders {
     table(s).rows[r].cells[c].props.borders.unwrap_or_default()
 }
 
+/// Which sides of cell (`r`, `c`) the layout draws a line on, the table style's lines included:
+/// top, left, bottom, right.
+fn drawn(s: &Session, r: usize, c: usize) -> [bool; 4] {
+    let b = wordcraft_layout::cell_borders(&s.doc, table(s), r, c);
+    [b.top, b.left, b.bottom, b.right].map(|x| x.is_some_and(|x| x.is_visible()))
+}
+
 /// Which sides of cell (`r`, `c`) show a line: top, left, bottom, right.
 fn shown(s: &Session, r: usize, c: usize) -> [bool; 4] {
     let b = cell_borders(s, r, c);
@@ -124,8 +131,9 @@ fn a_row_that_skips_grid_columns_has_its_first_cell_on_the_outside() {
 #[test]
 fn one_side_toggles_along_the_block_edge_and_no_border_clears_the_cells() {
     let mut s = doc();
-    // The middle row.
+    // The middle row, with no line on it or around it.
     select(&mut s, (1, 1), (0, 2));
+    borders(&mut s, "none");
     borders(&mut s, "bottom");
     for c in 0..3 {
         assert_eq!(shown(&s, 1, c), [false, false, true, false], "cell (1, {c})");
@@ -152,4 +160,42 @@ fn a_caret_in_a_cell_still_borders_its_paragraph() {
     borders(&mut s, "all");
     assert!(para_borders(&s), "without whole cells selected, the paragraph is bordered as before");
     assert_eq!(table(&s).rows[0].cells[0].props.borders, None);
+}
+
+/// A line the table's style draws counts as shown: the first press of one side takes it off,
+/// from the cells along the edge and the ones beyond it, and the second puts it back.
+#[test]
+fn one_side_takes_off_a_line_the_table_style_draws() {
+    let mut s = doc();
+    assert!(table(&s).rows[1].cells.iter().all(|c| c.props.borders.is_none()), "no cell has borders of its own");
+    assert!((0..3).all(|c| drawn(&s, 1, c)[2]), "Table Grid draws the middle row's bottom line");
+    select(&mut s, (1, 1), (0, 2));
+    borders(&mut s, "bottom");
+    for c in 0..3 {
+        assert!(!drawn(&s, 1, c)[2] && !drawn(&s, 2, c)[0], "the first press takes the line off cell (1, {c})");
+        assert!(drawn(&s, 1, c)[0], "the other sides keep the style's lines, cell (1, {c})");
+    }
+    borders(&mut s, "bottom");
+    assert!((0..3).all(|c| drawn(&s, 1, c)[2]), "the second press puts it back");
+}
+
+/// A column whose middle row skips it (`w:gridBefore`) is two blocks of cells: the cells above
+/// and below the gap face it with an outer edge, not an inside one.
+#[test]
+fn a_column_with_a_skipped_middle_cell_has_outer_edges_at_the_gap() {
+    let mut s = doc();
+    let tb = s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap();
+    tb.rows[1].cells.remove(0);
+    tb.rows[1].props.grid_before = 1;
+    s.run("table.selectTable", &json!({})).unwrap();
+    borders(&mut s, "none");
+    // The first grid column: cells (0, 0) and (2, 0); the middle row has no cell there.
+    select(&mut s, (0, 2), (0, 0));
+    borders(&mut s, "outside");
+    assert_eq!(shown(&s, 0, 0), [true; 4], "Outside draws the bottom of the cell above the gap");
+    assert_eq!(shown(&s, 2, 0), [true; 4], "and the top of the cell below it");
+    borders(&mut s, "none");
+    borders(&mut s, "inside");
+    assert_eq!(shown(&s, 0, 0), [false; 4], "Inside has no line between cells that don't meet");
+    assert_eq!(shown(&s, 2, 0), [false; 4]);
 }
