@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{CharProps, CmdError, CmdResult, InlineObject, Pos, Selection, Session, StoryRef, Value, json, p, sel_result};
 
 /// What a link can point to inside the document (Insert › Link › Place in This Document): the top
@@ -72,11 +74,15 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         s.sel = Selection::caret(end);
         s.pending = Some(CharProps::default());
     } else if let Some(text) = retyped_text(s, v) {
+        let tooltip = retyped_link_tooltip(s, &url);
         // Text to display changed: the selection is retyped with it, then linked (as in Word).
         crate::cmd::paste_text(s, &text)?;
         let end = s.sel.focus.clone();
         let start = Pos { off: end.off.saturating_sub(text.len()), ..end.clone() };
-        s.doc.format_range(&start, &end, &apply_link)?;
+        s.doc.format_range(&start, &end, &|props| {
+            apply_link(props);
+            props.link_tooltip = tooltip.clone();
+        })?;
         s.sel = Selection::caret(end);
         s.pending = Some(CharProps::default());
     } else {
@@ -84,6 +90,17 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.format_range(&a, &b, &apply_link)?;
     }
     sel_result(s)
+}
+
+/// Replacement text gets a ScreenTip only when the whole selection has the same target and tip.
+fn retyped_link_tooltip(s: &Session, url: &str) -> Option<Arc<str>> {
+    let (start, end) = s.sel.ordered();
+    let para = s.doc.para(start.story, &start.path)?;
+    let mut runs = para.run_ranges().filter(|(range, _)| range.start < end.off && start.off < range.end).map(|(_, props)| props);
+    let first = runs.next()?;
+    let tooltip = first.link_tooltip.as_ref()?;
+    let same_link = |props: &CharProps| props.link.as_deref() == Some(url) && props.link_tooltip.as_ref() == Some(tooltip);
+    (same_link(first) && runs.all(same_link)).then(|| tooltip.clone())
 }
 
 /// The `text` to retype a selection with before linking it: only when it differs from the selected

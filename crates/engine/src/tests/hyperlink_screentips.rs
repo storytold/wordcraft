@@ -135,6 +135,36 @@ fn hyperlink_screentips_survive_same_target_insert_link_per_selected_run() {
 }
 
 #[test]
+fn retyping_link_text_keeps_only_a_shared_screentip_for_the_same_target() {
+    let original = "https://example.invalid/original";
+    let other = "https://example.invalid/other";
+    let hint = "Original hint Ω";
+    for (tail_target, tail_hint, requested, expected) in [
+        (Some(original), Some(hint), original, Some(hint)),
+        (Some(original), Some(hint), other, None),
+        (Some(original), Some("Other hint"), original, None),
+        (Some(other), Some(hint), original, None),
+        (None, None, original, None),
+    ] {
+        let mut s = linked();
+        s.doc
+            .format_range(&Pos::body(0, 7), &Pos::body(0, 11), &|props| {
+                props.italic = Some(true);
+                props.link = tail_target.map(str::to_owned);
+                props.link_tooltip = tail_hint.map(Into::into);
+            })
+            .unwrap();
+        run(&mut s, "insert.link", json!({"url": requested, "text": "Renamed λ"}));
+        let p = s.doc.body[0].as_para().unwrap();
+        assert_eq!(p.text, "Renamed λ");
+        for (_, props) in p.run_ranges() {
+            assert_eq!(props.link.as_deref(), Some(requested));
+            assert_eq!(props.link_tooltip.as_deref(), expected);
+        }
+    }
+}
+
+#[test]
 fn hyperlink_screentips_do_not_follow_collapsed_same_target_link_insertion() {
     let mut s = linked();
     s.sel = Selection::caret(Pos::body(0, 3));
