@@ -646,7 +646,29 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
 fn entry_tabs(s: &Session, props: &wordcraft_doc::ParaProps, text: &str, right: TabStop) -> Vec<TabStop> {
     let mut tabs = props.tabs.clone().unwrap_or_default();
     tabs.retain(|t| t.pos < right.pos - 0.5 && !matches!(t.align, TabAlign::Right | TabAlign::Bar));
-    if !text.contains('\t') {
+    if let Some((number, _)) = text.split_once('\t') {
+        // Use the TOC paragraph's own font and shaping, not the heading's original font or
+        // a character count. A long number can already be past the inherited/cached stop.
+        let (number_end, minimum) = number_tab_bounds(s, props, number, right.pos);
+        if minimum < right.pos - 0.5 {
+            let style = s.doc.styles.resolve_para(props);
+            let mut sufficient = false;
+            for t in
+                style.tabs.into_iter().filter(|t| t.pos < right.pos - 0.5 && matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal))
+            {
+                if t.pos > number_end + 0.01 {
+                    sufficient = true;
+                } else {
+                    // Clear the inherited stop as well as replacing any cached direct stop.
+                    tabs.retain(|old| (old.pos - t.pos).abs() >= 0.5);
+                    tabs.push(TabStop { pos: t.pos, align: TabAlign::Clear, leader: TabLeader::None });
+                }
+            }
+            if !sufficient {
+                tabs.push(TabStop { pos: minimum, align: TabAlign::Left, leader: TabLeader::None });
+            }
+        }
+    } else {
         let style = s.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: props.style.clone(), ..Default::default() });
         for t in style.tabs {
             if t.pos < right.pos - 0.5 && !matches!(t.align, TabAlign::Right | TabAlign::Bar) {
@@ -656,4 +678,40 @@ fn entry_tabs(s: &Session, props: &wordcraft_doc::ParaProps, text: &str, right: 
     }
     tabs.push(right);
     tabs
+}
+
+/// End of the shaped number and of the following space, in column coordinates. An existing
+/// stop just beyond the number is already usable; the space is for a newly created stop.
+fn number_tab_bounds(s: &Session, props: &wordcraft_doc::ParaProps, number: &str, width: f32) -> (f32, f32) {
+    use wordcraft_layout::para::{Grid, ParaEnv, layout_para};
+    let text = format!("{number} ");
+    let mut p = Paragraph::with_text(&text, CharProps::default());
+    p.props = props.clone();
+    let layout = layout_para(
+        &p,
+        &ParaEnv {
+            doc: &s.doc,
+            width: width + 0.5,
+            label: None,
+            fields: &Default::default(),
+            show_hidden: false,
+            field_codes: false,
+            hide_deleted: Default::default(),
+            table: None,
+            proofing: None,
+            typing_word: None,
+            numeral: Default::default(),
+            exclusions: &[],
+            eq_number: 0,
+            read_line_spacing: None,
+            grid: Grid::default(),
+            fit_objects: false,
+            fitted: &[],
+            joined: false,
+        },
+    );
+    let start = layout.rp.indent_left + layout.rp.indent_first;
+    let end = start + layout.clusters.iter().filter(|c| c.start < number.len()).map(|c| c.adv).sum::<f32>();
+    let space = layout.clusters.iter().filter(|c| c.start >= number.len() && c.start < text.len()).map(|c| c.adv).sum::<f32>();
+    (end, end + space.max(1.0))
 }
