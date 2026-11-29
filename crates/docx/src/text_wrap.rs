@@ -888,7 +888,14 @@ fn flatten_text_children(
     }
 }
 
-fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &[(String, String)], ns: &NsScope, out: &mut Vec<Node>) {
+fn push_nested_inline_node(
+    mut inner: El,
+    rtpl: &RunTemplate,
+    tag: &TextTag<'_>,
+    run_t_ns: &[(String, String)],
+    ns: &mut NsScope,
+    out: &mut Vec<Node>,
+) {
     if is_run_child_element(ns, &inner) {
         apply_ns_decls(&mut inner, &tag.ns_decls);
         out.push(Node::El(wrap_in_run(rtpl, inner)));
@@ -927,16 +934,23 @@ fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTempl
     ns.pop();
 }
 
-fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ns: &NsScope, parent_ns_decls: &[(String, String)]) {
-    if let Some(pr) = &rtpl.rpr
-        && ns.w_local_el(el) == Some("r")
-        && !el.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("rPr")))
-    {
-        let mut pr = pr.clone();
-        let combined = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
-        restore_shadowed_ns(&mut pr, ns, rtpl.ns_depth, &combined);
-        el.children.insert(0, Node::El(pr));
+fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ns: &mut NsScope, parent_ns_decls: &[(String, String)]) {
+    let Some(pr) = &rtpl.rpr else {
+        return;
+    };
+    if ns.w_local_el(el) != Some("r") {
+        return;
     }
+    ns.push(el);
+    let has_rpr = el.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("rPr")));
+    ns.pop();
+    if has_rpr {
+        return;
+    }
+    let mut pr = pr.clone();
+    let combined = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
+    restore_shadowed_ns(&mut pr, ns, rtpl.ns_depth, &combined);
+    el.children.insert(0, Node::El(pr));
 }
 
 fn wrap_in_run(rtpl: &RunTemplate, child: El) -> El {
@@ -1068,5 +1082,77 @@ mod tests {
             })
             .unwrap_or_default();
         assert_eq!(pretty_paras, vec!["X"]);
+    }
+
+    #[test]
+    fn lift_does_not_duplicate_rpr_when_inner_run_uses_local_namespace_alias() {
+        let count_rpr = |run: &El, ns: &mut NsScope| -> usize {
+            ns.push(run);
+            let n = run.children.iter().filter(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("rPr"))).count();
+            ns.pop();
+            n
+        };
+
+        // Block lift: outer run is bold, inner run declares xmlns:z locally and has <z:rPr><z:i/></z:rPr>.
+        let block_input = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></q:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(block_input.as_bytes()).expect("should normalize");
+        let root = parse_strict_ns(&out);
+        let mut ns = NsScope::default();
+        ns.push(&root);
+        let body = root.children.iter().find_map(|n| match n {
+            Node::El(e) if ns.w_local_el(e) == Some("body") => Some(e),
+            _ => None,
+        });
+        let body = body.expect("body");
+        ns.push(body);
+        let para = body.children.iter().find_map(|n| match n {
+            Node::El(e) if ns.w_local_el(e) == Some("p") => Some(e),
+            _ => None,
+        });
+        let para = para.expect("lifted para");
+        ns.push(para);
+        let run = para.children.iter().find_map(|n| match n {
+            Node::El(e) if ns.w_local_el(e) == Some("r") => Some(e),
+            _ => None,
+        });
+        let run = run.expect("lifted run");
+        assert_eq!(count_rpr(run, &mut ns), 1, "must not emit duplicate rPr: {}", String::from_utf8_lossy(&out));
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(out_str.contains("<z:rPr><z:i/></z:rPr>"), "explicit italic rPr must remain: {out_str}");
+        assert!(!out_str.contains("<w:b/>"), "outer bold must not override explicit inner rPr: {out_str}");
+
+        // Default-namespace alias on inner run, shadowed w prefix, rPr-local alias, and inline-flattened runs all keep a single rPr.
+        for case in [
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><rPr><i/></rPr><t>X</t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r xmlns:w="urn:shadow" xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></q:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r><z:rPr xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:i/></z:rPr><w:t>X</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></w:r></w:p></w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+            ),
+            format!(
+                r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#
+            ),
+        ] {
+            let out = normalize_xml(case.as_bytes()).expect("should normalize case");
+            let _ = parse_strict_ns(&out);
+            let out_str = String::from_utf8_lossy(&out);
+            assert!(!out_str.contains("<w:b/>"), "outer bold must not duplicate explicit inner rPr: {out_str}");
+        }
+
+        // Inner run without rPr still inherits outer bold even with a run-local alias.
+        let inherit_input = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t><w:p><w:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:t>X</z:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let inherit_out = normalize_xml(inherit_input.as_bytes()).expect("should normalize inherit case");
+        let _ = parse_strict_ns(&inherit_out);
+        assert!(String::from_utf8_lossy(&inherit_out).contains("<w:b/>"));
     }
 }

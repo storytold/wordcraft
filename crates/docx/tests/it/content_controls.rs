@@ -501,3 +501,24 @@ fn wrapped_paragraph_preserves_explicit_spaces_around_nested_block() {
     let paras: Vec<String> = d.body.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
     assert_eq!(paras, vec![" ", "X", " "]);
 }
+
+/// Finding 1 (round 2, #6291): a run-local WordprocessingML namespace alias carrying `<z:rPr>`
+/// must be recognized by the lift's `rPr` check so inherited outer run properties do not produce
+/// duplicate `rPr` elements and override the inner run's explicit formatting.
+#[test]
+fn wrapped_paragraph_run_local_namespace_rpr_is_not_overridden_by_outer_rpr() {
+    let body = r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r xmlns:z="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><z:rPr><z:i/></z:rPr><z:t>X</z:t></q:r></w:p></w:t></w:r></w:p>"#;
+    let d = read(&package(body)).expect("run-local alias rPr must parse cleanly");
+    let para = d.body[0].as_para().expect("lifted paragraph");
+    assert_eq!(para.plain_text(), "X");
+    assert_eq!(para.runs.len(), 1);
+    assert_eq!(para.runs[0].props.italic, Some(true), "explicit inner italic must be kept");
+    assert_ne!(para.runs[0].props.bold, Some(true), "inherited outer bold must not override inner rPr");
+
+    let saved = write(&d).unwrap();
+    let back = read(&saved).unwrap();
+    let back_p = back.body[0].as_para().expect("round-tripped paragraph");
+    assert_eq!(back_p.plain_text(), "X");
+    assert_eq!(back_p.runs[0].props.italic, Some(true));
+    assert_ne!(back_p.runs[0].props.bold, Some(true));
+}
