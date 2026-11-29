@@ -291,9 +291,43 @@ fn strip_char_revisions(c: &mut CharProps) -> bool {
     changed
 }
 
+/// Clears source revision metadata from a content control's typed `run_props` and verbatim OOXML
+/// `rpr_xml` / `end_pr_xml` fragments while preserving current formatting.
+///
+/// When a property bag is emptied by stripping (or when `canonicalize` is true for equality
+/// comparison), the empty bag is removed (`run_props = None`, empty XML wrappers cleared) so
+/// identical visible controls compare equal regardless of source revision history.
+fn strip_control_revisions(ctl: &mut wordcraft_doc::control::ContentControl, canonicalize: bool) -> bool {
+    let mut changed = false;
+    let (cleaned_rpr, rpr_changed) = wordcraft_docx::clean_control_xml(&ctl.rpr_xml, canonicalize);
+    if rpr_changed {
+        ctl.rpr_xml = cleaned_rpr;
+        changed = true;
+    }
+    let (cleaned_end, end_changed) = wordcraft_docx::clean_control_xml(&ctl.end_pr_xml, canonicalize);
+    if end_changed {
+        ctl.end_pr_xml = cleaned_end;
+        changed = true;
+    }
+    if let Some(props) = ctl.run_props.as_mut() {
+        let stripped_props = strip_char_revisions(props);
+        if (stripped_props || rpr_changed || canonicalize) && props.is_empty() {
+            ctl.run_props = None;
+            changed = true;
+        } else if stripped_props {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Clears source revision metadata from every inline-object variant that carries property records
 /// (iteratively walking grouped children), preserving current formatting.
 fn strip_object_revisions(root: &mut InlineObject) -> bool {
+    strip_object_revisions_with(root, false)
+}
+
+fn strip_object_revisions_with(root: &mut InlineObject, canonicalize: bool) -> bool {
     let mut changed = false;
     let mut stack = vec![root];
     while let Some(o) = stack.pop() {
@@ -302,9 +336,7 @@ fn strip_object_revisions(root: &mut InlineObject) -> bool {
                 changed |= strip_char_revisions(props);
             }
             InlineObject::ControlStart { control } => {
-                if let Some(props) = control.run_props.as_mut() {
-                    changed |= strip_char_revisions(props);
-                }
+                changed |= strip_control_revisions(control, canonicalize);
             }
             InlineObject::Group { children, .. } => {
                 for child in children {
@@ -337,9 +369,7 @@ fn strip_object_revisions(root: &mut InlineObject) -> bool {
 fn strip_control_wrap_revisions(wrap: &mut wordcraft_doc::control::ControlWrap) -> bool {
     let mut changed = false;
     for ctl in &mut wrap.open {
-        if let Some(props) = ctl.run_props.as_mut() {
-            changed |= strip_char_revisions(props);
-        }
+        changed |= strip_control_revisions(ctl, false);
     }
     changed
 }
@@ -1432,7 +1462,8 @@ fn diff_matched_table(
     }
 }
 
-/// Whether two control wrappers match up to source revision metadata in `run_props`.
+/// Whether two control wrappers match up to source revision metadata in `run_props`, `rpr_xml`,
+/// and `end_pr_xml`.
 fn same_control_wrap(a: &wordcraft_doc::control::ControlWrap, b: &wordcraft_doc::control::ControlWrap) -> bool {
     if a == b {
         return true;
@@ -1446,12 +1477,8 @@ fn same_control_wrap(a: &wordcraft_doc::control::ControlWrap, b: &wordcraft_doc:
         }
         let mut x = x.clone();
         let mut y = y.clone();
-        if let Some(p) = x.run_props.as_mut() {
-            strip_char_revisions(p);
-        }
-        if let Some(p) = y.run_props.as_mut() {
-            strip_char_revisions(p);
-        }
+        strip_control_revisions(&mut x, true);
+        strip_control_revisions(&mut y, true);
         x == y
     })
 }
@@ -1951,7 +1978,7 @@ fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &Inl
     for story in o.text_box_slots() {
         *story = None;
     }
-    strip_object_revisions(&mut o);
+    strip_object_revisions_with(&mut o, true);
     Key::Obj(Box::new(o), texts)
 }
 
