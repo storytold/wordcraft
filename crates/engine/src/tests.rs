@@ -14179,6 +14179,47 @@ fn toc_number_tabs_fit_long_labels_after_docx_update() {
 }
 
 #[test]
+fn toc_number_tabs_do_not_bleed_between_entries_of_the_same_level() {
+    use wordcraft_doc::props::{NumRef, TabAlign, TabLeader, TabStop};
+    let mut d = wordcraft_doc::Document::from_text("\nLong\nShort");
+    let left = TabStop { pos: 24.0, align: TabAlign::Left, leader: TabLeader::None };
+    let style = Arc::make_mut(&mut d.styles).get_mut("TOC1").unwrap();
+    style.para.indent_left = Some(0.0);
+    style.para.indent_first = Some(0.0);
+    style.para.tabs = Some(vec![left]);
+    for (i, label) in [(1, "10.12.3.15"), (2, "%1.")] {
+        let numbering = Arc::make_mut(&mut d.numbering);
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let aid = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|n| n.id == aid).unwrap().levels[0].text = label.into();
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+    }
+    let mut s = Session::new(d);
+    run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": false}));
+    for _ in 0..3 {
+        let layout = s.layout();
+        let mut count = 0;
+        for (i, b) in s.doc.body.iter().enumerate() {
+            let Some(p) = b.as_para().filter(|p| p.props.style.as_deref() == Some("TOC1")) else { continue };
+            let title = layout.caret(&Pos::body(i, p.text.find('\t').unwrap() + 1)).unwrap();
+            let expected = s.doc.last_section.margin_left + left.pos;
+            if p.text.contains("Short") {
+                assert!((title.x - expected).abs() < 1.0, "short entry moved to {}", title.x);
+            } else {
+                assert!(title.x > expected, "long entry needs more room");
+            }
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        run(&mut s, "references.updateToc", json!({}));
+    }
+}
+
+#[test]
 fn toc_keeps_direct_number_tabs() {
     use wordcraft_doc::props::{CharProps, NumRef, TabAlign, TabLeader, TabStop};
     let left = TabStop { pos: 24.0, align: TabAlign::Left, leader: TabLeader::None };

@@ -368,8 +368,24 @@ fn toc_field(p: &Paragraph) -> Option<String> {
     })
 }
 
-/// The first cached number-separator tab formatting at each TOC level.
-pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
+/// Direct tab formatting of individual existing entries, with a fallback for legacy level
+/// formatting when an entry is new or its text has changed.
+#[derive(Clone, Default)]
+pub(super) struct CachedTocTabs {
+    entries: std::collections::HashMap<(String, String), std::collections::VecDeque<Vec<TabStop>>>,
+    pub(super) levels: Vec<(String, Vec<TabStop>)>,
+}
+
+impl CachedTocTabs {
+    fn take(&mut self, style: &str, text: &str) -> Option<Vec<TabStop>> {
+        self.entries
+            .get_mut(&(style.to_string(), text.to_string()))
+            .and_then(|entries| entries.pop_front())
+            .or_else(|| self.levels.iter().find(|(id, _)| id == style).map(|(_, tabs)| tabs.clone()))
+    }
+}
+
+pub(super) fn cached_toc_tabs(s: &Session) -> CachedTocTabs {
     let span = toc_range(s).map(|(start, end)| (start.saturating_add(1), end)).or_else(|| {
         s.doc.field_ranges(StoryRef::Body).into_iter().find_map(|r| {
             let f = FieldCode::parse(&r.instr);
@@ -377,18 +393,33 @@ pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
                 .then_some((r.start.path.last(), r.end.path.last()))
         })
     });
-    let Some(blocks) = span.and_then(|(start, end)| s.doc.body.get(start..=end)) else { return Vec::new() };
-    let mut tabs: Vec<(String, Vec<TabStop>)> = Vec::new();
+    let Some(blocks) = span.and_then(|(start, end)| s.doc.body.get(start..=end)) else { return CachedTocTabs::default() };
+    let mut tabs = CachedTocTabs::default();
     for p in blocks.iter().filter_map(|b| b.as_para()) {
         let Some(style) = &p.props.style else { continue };
-        let Some(direct) = &p.props.tabs else { continue };
-        if !direct.iter().any(|t| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal)) {
+        if !style.starts_with("TOC") || style == "TOCHeading" {
             continue;
         }
-        if !style.starts_with("TOC") || style == "TOCHeading" || tabs.iter().any(|(id, _)| id == style) {
+        let direct = p.props.tabs.clone().unwrap_or_default();
+        let plain = p.plain_text();
+        // A page number follows the final tab; ignore it when matching a regenerated entry.
+        let text = plain.rsplit_once('\t').map_or(plain.as_str(), |(text, _)| text);
+        if !text.is_empty() {
+            tabs.entries.entry((style.clone(), text.to_string())).or_default().push_back(direct.clone());
+        }
+        // A correction for one entry must never become the template for other entries.
+        // Detect a generated stop even when there was no inherited stop to clear.
+        if direct.iter().any(|t| t.align == TabAlign::Clear) || tabs.levels.iter().any(|(id, _)| id == style) {
             continue;
         }
-        tabs.push((style.clone(), direct.clone()));
+        let number_stops = direct.iter().filter(|t| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal));
+        let generated = text.split_once('\t').and_then(|(number, _)| {
+            let right = direct.iter().find(|t| t.align == TabAlign::Right)?;
+            Some(number_tab_bounds(s, &p.props, number, right.pos).1)
+        });
+        if number_stops.clone().any(|t| generated.is_none_or(|pos| (t.pos - pos).abs() >= 0.5)) {
+            tabs.levels.push((style.clone(), direct));
+        }
     }
     tabs
 }
@@ -451,7 +482,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
 /// Replaces a TOC whose title sits above the section break its field's paragraph ends
 /// (`title_above_break`): the field takes `v`'s settings, the title `v`'s `title` if one is given
 /// (otherwise it is kept, as Word's Insert Table of Contents keeps it), and the entries are rebuilt.
-fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
+fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, tabs: &CachedTocTabs) -> Result<(), CmdError> {
     let new_title = checked_title(v)?;
     let instr = toc_instr(v);
     let field = s.doc.para_mut(StoryRef::Body, &Path::top(start))?;
@@ -524,7 +555,7 @@ pub fn update_toc(s: &mut Session) -> Result<(), CmdError> {
 
 /// Rebuild the entries the TOC field's switches ask for. The tab leader is `leader`, or the one
 /// the entries had (Word keeps it in the entries' tab stops, not in the field).
-fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
+fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &CachedTocTabs) -> Result<(), CmdError> {
     range_toc_to_field(s)?;
     let Some((start, end)) = toc_range(s) else { return Ok(()) };
     let Some(instr) = s.doc.body.get(start).and_then(|b| b.as_para()).and_then(toc_field) else { return Ok(()) };
@@ -562,6 +593,8 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
+    let mut tabs = tabs.clone();
+    let entry_tabs_cache: Vec<_> = entries.iter().map(|e| tabs.take(&format!("TOC{}", e.level + 1), &e.text)).collect();
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
         for e in &entries {
@@ -615,7 +648,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             }
             para.mark = CharProps::default();
             if e.text.contains('\t') {
-                para.props.tabs = tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
+                para.props.tabs = entry_tabs_cache[k].clone().filter(|tabs| !tabs.is_empty());
                 // Without a stop for the number (LibreOffice's Contents styles have only the page
                 // number's right stop), its tab would run to the page number: the entry gets a
                 // left stop as far after its indent as the heading's text is after its number.
@@ -652,19 +685,25 @@ fn entry_tabs(s: &Session, props: &wordcraft_doc::ParaProps, text: &str, right: 
         let (number_end, minimum) = number_tab_bounds(s, props, number, right.pos);
         if minimum < right.pos - 0.5 {
             let style = s.doc.styles.resolve_para(props);
-            let mut sufficient = false;
+            let mut usable = Vec::new();
             for t in
                 style.tabs.into_iter().filter(|t| t.pos < right.pos - 0.5 && matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal))
             {
                 if t.pos > number_end + 0.01 {
-                    sufficient = true;
+                    usable.push(t);
                 } else {
                     // Clear the inherited stop as well as replacing any cached direct stop.
-                    tabs.retain(|old| (old.pos - t.pos).abs() >= 0.5);
+                    tabs.retain(|old| old.pos > number_end + 0.01 || (old.pos - t.pos).abs() >= 0.5);
                     tabs.push(TabStop { pos: t.pos, align: TabAlign::Clear, leader: TabLeader::None });
                 }
             }
-            if !sufficient {
+            // A Clear can mask an inherited usable stop within the resolver's tolerance.
+            for t in &usable {
+                if tabs.iter().any(|old| old.align == TabAlign::Clear && (old.pos - t.pos).abs() < 0.5) && !tabs.contains(t) {
+                    tabs.push(*t);
+                }
+            }
+            if usable.is_empty() {
                 tabs.push(TabStop { pos: minimum, align: TabAlign::Left, leader: TabLeader::None });
             }
         }
@@ -714,4 +753,24 @@ fn number_tab_bounds(s: &Session, props: &wordcraft_doc::ParaProps, number: &str
     let end = start + layout.clusters.iter().filter(|c| c.start < number.len()).map(|c| c.adv).sum::<f32>();
     let space = layout.clusters.iter().filter(|c| c.start >= number.len() && c.start < text.len()).map(|c| c.adv).sum::<f32>();
     (end, end + space.max(1.0))
+}
+
+#[cfg(test)]
+#[test]
+fn toc_clear_keeps_a_nearby_usable_number_stop() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut props = wordcraft_doc::ParaProps { style: Some("TOC1".into()), ..Default::default() };
+    let right = TabStop { pos: 400.0, align: TabAlign::Right, leader: TabLeader::Dot };
+    let (end, _) = number_tab_bounds(&s, &props, "10.12", right.pos);
+    let left = |pos| TabStop { pos, align: TabAlign::Left, leader: TabLeader::None };
+    let usable = left(end + 0.125);
+    let stops = vec![left(end - 0.125), usable];
+    for direct in [true, false] {
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("TOC1").unwrap().para.tabs = (!direct).then(|| stops.clone());
+        props.tabs = direct.then(|| stops.clone());
+        props.tabs = Some(entry_tabs(&s, &props, "10.12\tTitle", right));
+        let resolved = s.doc.styles.resolve_para(&props);
+        assert!(resolved.tabs.contains(&usable), "the usable number stop must survive a nearby Clear");
+        assert!(resolved.tabs.contains(&right));
+    }
 }
