@@ -187,13 +187,13 @@ impl StyleIndex {
             if let Some(n) = num
                 && let Some((l, def)) = counters.next_label_indexed(&numbering, n.num, n.level)
                 && (def.format != NumFormat::Bullet
-                    || (!def.legal && def.custom_format.as_deref().is_some_and(|p| wordcraft_doc::numbering::custom_pad_width(p).is_some())))
+                    || def.custom_format.as_deref().is_some_and(|p| wordcraft_doc::numbering::custom_pad_width(p).is_some()))
             {
                 let vals = counters.values_indexed(&numbering, n.num).unwrap_or_default();
                 for (k, v) in vals.iter().enumerate().take(usize::from(n.level.min(8)) + 1) {
                     let Some(lv) = numbering.level(n.num, k as u8) else { continue };
                     let pads = lv.custom_format.as_deref().is_some_and(|p| wordcraft_doc::numbering::custom_pad_width(p).is_some());
-                    if matches!(lv.format, NumFormat::None | NumFormat::Bullet) && !(pads && !def.legal) {
+                    if matches!(lv.format, NumFormat::None | NumFormat::Bullet) && !pads {
                         continue;
                     }
                     let v = if *v == 0 { lv.start } else { *v };

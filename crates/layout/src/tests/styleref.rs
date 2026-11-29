@@ -166,6 +166,29 @@ fn legal_numbering_suppresses_the_custom_pattern_in_the_number_field() {
     assert_eq!(headers(&d), [vec!["[1]"], vec!["[1]"]], "legal numbering shows decimal for every level");
 }
 
+#[test]
+fn legal_custom_pattern_with_none_or_bullet_fallback_numbers_the_heading() {
+    for format in [wordcraft_doc::section::NumFormat::None, wordcraft_doc::section::NumFormat::Bullet] {
+        let mut d = doc(&[("Heading1", "One", false), ("Normal", "Text", true)], &[r#"STYLEREF "Heading 1" \n"#]);
+        let num = {
+            let n = Arc::make_mut(&mut d.numbering);
+            let id = n.add_list(ListKind::Numbered);
+            if let Some(a) = n.abstracts.first_mut() {
+                a.levels[0] = wordcraft_doc::numbering::Level {
+                    text: "[%1]".into(),
+                    format,
+                    legal: true,
+                    custom_format: Some("0001, 0002, 0003, ...".into()),
+                    ..Default::default()
+                };
+            }
+            id
+        };
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
+        assert_eq!(headers(&d), [vec!["[1]"], vec!["[1]"]], "{format:?} custom format remains numbered under legal numbering");
+    }
+}
+
 /// #4985: a heading on a "none" list level (its label is its text, `Note`) shows its parent's
 /// number in full context (`\w`): the parent is not taken for the heading's own level, which
 /// has no number to list.
