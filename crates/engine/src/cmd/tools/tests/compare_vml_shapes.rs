@@ -188,7 +188,10 @@ fn vml_shape_with_non_text_property_change_replaces_whole_shape_preserving_vml()
     assert_ne!(spids[0], spids[1], "duplicate VML o:spid in marked document: {spids:?}");
     assert_eq!(spids[1], "_x0000_s1026", "live/inserted copy should keep original o:spid: {spids:?}");
 
-    for (cmd, want_text, want_w) in [("review.acceptAll", "Status approved", 300.0), ("review.rejectAll", "Status pending", 200.0)] {
+    for (cmd, want_text, want_w, want_id, want_spid) in [
+        ("review.acceptAll", "Status approved", 300.0, ids[1].as_str(), spids[1].as_str()),
+        ("review.rejectAll", "Status pending", 200.0, ids[0].as_str(), spids[0].as_str()),
+    ] {
         let mut reopened = Session::new(wordcraft_docx::read(&out_bytes).unwrap());
         reopened.run(cmd, &json!({})).unwrap();
         let resolved = body_shapes(&reopened.doc);
@@ -198,6 +201,9 @@ fn vml_shape_with_non_text_property_change_replaces_whole_shape_preserving_vml()
         let resolved_xml = read_doc_xml(&wordcraft_docx::write(&reopened.doc).unwrap());
         assert_eq!(resolved_xml.matches("<w:pict>").count(), 1, "{cmd}: {resolved_xml}");
         assert!(!resolved_xml.contains("wps:wsp") && !resolved_xml.contains("000000"), "{cmd}: {resolved_xml}");
+        let (resolved_ids, resolved_spids) = vml_rect_ids(&resolved_xml);
+        assert_eq!(resolved_ids, vec![want_id.to_string()], "{cmd}: surviving id mismatch: {resolved_xml}");
+        assert_eq!(resolved_spids, vec![want_spid.to_string()], "{cmd}: surviving o:spid mismatch: {resolved_xml}");
     }
 }
 
@@ -390,4 +396,178 @@ fn semantically_equivalent_vml_shells_pair_in_place_while_real_edits_replace_who
         let rej_xml = read_doc_xml(&wordcraft_docx::write(&rej.doc).unwrap());
         assert!(!rej_xml.contains(marker), "{label} reject must restore original without {marker}: {rej_xml}");
     }
+}
+
+fn vml_shape_template() -> InlineObject {
+    let sample = build_vml_docx(&format!("<w:p>{}</w:p>", vml_textbox_rect("Rect1", "_x0000_s1026", "width:120pt;height:40pt", "tpl")));
+    let doc = wordcraft_docx::read(&sample).unwrap();
+    doc.body[0].as_para().unwrap().objects[0].clone()
+}
+
+fn shape_with_story(template: &InlineObject, story_id: u32) -> InlineObject {
+    let mut o = template.clone();
+    if let InlineObject::Shape { story, .. } = &mut o {
+        *story = Some(story_id);
+    }
+    o
+}
+
+fn build_deep_vml_doc(template: &InlineObject, depth: u32, leaf_text: &str) -> Document {
+    let mut doc = Document::new();
+    let mut top = Paragraph::new();
+    top.insert_object(0, shape_with_story(template, 1), &CharProps::default()).unwrap();
+    doc.body = vec![para_block(top)];
+    for level in 1..depth {
+        let mut p = Paragraph::with_text(&format!("Level {level}"), CharProps::default());
+        p.insert_object(p.len(), shape_with_story(template, level + 1), &CharProps::default()).unwrap();
+        doc.parts
+            .insert(level, wordcraft_doc::Part { kind: wordcraft_doc::PartKind::TextBox, blocks: vec![para_block(p)], body: Default::default() });
+    }
+    doc.parts.insert(
+        depth,
+        wordcraft_doc::Part {
+            kind: wordcraft_doc::PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text(leaf_text, CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    doc
+}
+
+fn collect_linear_chain_texts(doc: &Document, max_steps: usize) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut cur = doc.body[0].as_para().unwrap().objects.first().and_then(InlineObject::text_box);
+    while let Some(id) = cur {
+        assert!(texts.len() < max_steps, "unexpectedly long or cyclic chain");
+        let p = doc.parts.get(&id).expect("missing nested textbox part").blocks[0].as_para().unwrap();
+        texts.push(p.plain_text());
+        cur = p.objects.first().and_then(InlineObject::text_box);
+    }
+    texts
+}
+
+#[test]
+fn deep_nested_vml_textbox_beyond_old_cap_survives_adoption_and_resolves_cleanly() {
+    // #6257 fix2: revised textbox stories nested deeper than the old depth-8 adoption cap (and
+    // even beyond MAX_OBJ_KEY_DEPTH = 32) must survive adoption and diff cleanly so Accept All
+    // matches revised and Reject All matches original.
+    let template = vml_shape_template();
+    for depth in [12u32, 40u32] {
+        let base_doc = build_deep_vml_doc(&template, depth, "Deep status pending");
+        let rev_doc = build_deep_vml_doc(&template, depth, "Deep status approved");
+
+        let tmp = TempTestDir::new(&format!("wc-6257-deep-{depth}"));
+        let rev_path = tmp.path("revised.json");
+        std::fs::write(&rev_path, serde_json::to_vec(&rev_doc).unwrap()).unwrap();
+
+        let mut s = Session::new(base_doc);
+        let r = s
+            .run(
+                "review.compare",
+                &json!({
+                    "path": rev_path.to_string_lossy(),
+                    "caseChanges": true,
+                    "whiteSpace": true,
+                    "formatting": true,
+                    "level": "word",
+                    "showIn": "new",
+                }),
+            )
+            .unwrap();
+        assert!(r["changes"].as_u64().unwrap() > 0, "depth {depth}: expected deep edit to be detected: {r}");
+
+        let marked_bytes = serde_json::to_vec(&s.doc).unwrap();
+        let expected_prefix: Vec<String> = (1..depth).map(|l| format!("Level {l}")).collect();
+
+        for (cmd, want_leaf) in [("review.acceptAll", "Deep status approved"), ("review.rejectAll", "Deep status pending")] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            let mut want = expected_prefix.clone();
+            want.push(want_leaf.to_string());
+            let got = collect_linear_chain_texts(&resolved.doc, (depth as usize) + 5);
+            assert_eq!(got, want, "depth {depth} {cmd}: chain mismatch");
+        }
+    }
+}
+
+fn build_cyclic_vml_doc(template: &InlineObject, outer_text: &str, inner_text: &str) -> Document {
+    let mut doc = Document::new();
+    let mut top = Paragraph::new();
+    top.insert_object(0, shape_with_story(template, 1), &CharProps::default()).unwrap();
+    doc.body = vec![para_block(top)];
+
+    let mut p1 = Paragraph::with_text(outer_text, CharProps::default());
+    p1.insert_object(p1.len(), shape_with_story(template, 2), &CharProps::default()).unwrap();
+    doc.parts.insert(1, wordcraft_doc::Part { kind: wordcraft_doc::PartKind::TextBox, blocks: vec![para_block(p1)], body: Default::default() });
+
+    let mut p2 = Paragraph::with_text(inner_text, CharProps::default());
+    p2.insert_object(p2.len(), shape_with_story(template, 1), &CharProps::default()).unwrap();
+    doc.parts.insert(2, wordcraft_doc::Part { kind: wordcraft_doc::PartKind::TextBox, blocks: vec![para_block(p2)], body: Default::default() });
+    doc
+}
+
+#[test]
+fn cyclic_vml_textbox_compare_terminates_preserves_cycle_and_resolves_both_sides() {
+    // #6257 fix2: genuine cyclic stories (1 -> 2 -> 1) must terminate safely without silently
+    // dropping the cyclic back-edge or content.
+    let template = vml_shape_template();
+
+    // Unchanged 2-cycle reports zero changes.
+    let same_base = build_cyclic_vml_doc(&template, "Outer", "Inner");
+    let same_rev = build_cyclic_vml_doc(&template, "Outer", "Inner");
+    let tmp_same = TempTestDir::new("wc-6257-cycle-same");
+    let same_rev_path = tmp_same.path("rev.json");
+    std::fs::write(&same_rev_path, serde_json::to_vec(&same_rev).unwrap()).unwrap();
+    let mut s_same = Session::new(same_base);
+    let r_same = s_same.run("review.compare", &json!({ "path": same_rev_path.to_string_lossy(), "showIn": "new" })).unwrap();
+    assert_eq!(r_same["changes"].as_u64().unwrap(), 0, "identical cycles should have no changes: {r_same}");
+
+    // Edited 2-cycle marks the inner edit in place while preserving the back-edge.
+    let edit_base = build_cyclic_vml_doc(&template, "Outer", "Inner pending");
+    let edit_rev = build_cyclic_vml_doc(&template, "Outer", "Inner approved");
+    let tmp_edit = TempTestDir::new("wc-6257-cycle-edit");
+    let edit_rev_path = tmp_edit.path("rev.json");
+    std::fs::write(&edit_rev_path, serde_json::to_vec(&edit_rev).unwrap()).unwrap();
+    let mut s_edit = Session::new(edit_base);
+    let r_edit = s_edit.run("review.compare", &json!({ "path": edit_rev_path.to_string_lossy(), "showIn": "new" })).unwrap();
+    assert!(r_edit["changes"].as_u64().unwrap() > 0, "edited cycle must record changes: {r_edit}");
+
+    let marked_bytes = serde_json::to_vec(&s_edit.doc).unwrap();
+    for (cmd, want_inner) in [("review.acceptAll", "Inner approved"), ("review.rejectAll", "Inner pending")] {
+        let mut resolved = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+        resolved.run(cmd, &json!({})).unwrap();
+        let outer_id = resolved.doc.body[0].as_para().unwrap().objects[0].text_box().expect("outer story");
+        let p_outer = resolved.doc.parts[&outer_id].blocks[0].as_para().unwrap();
+        assert_eq!(p_outer.plain_text(), "Outer", "{cmd}");
+        let inner_id = p_outer.objects[0].text_box().expect("inner story");
+        assert_ne!(inner_id, outer_id);
+        let p_inner = resolved.doc.parts[&inner_id].blocks[0].as_para().unwrap();
+        assert_eq!(p_inner.plain_text(), want_inner, "{cmd}");
+        assert_eq!(p_inner.objects[0].text_box(), Some(outer_id), "{cmd}: cycle back-edge must stay intact");
+    }
+
+    // Mismatched topology: 2-cycle original vs finite depth-2 revised.
+    let mis_base = build_cyclic_vml_doc(&template, "Outer", "Inner cyclic");
+    let mis_rev = build_deep_vml_doc(&template, 2, "Inner finite");
+    let tmp_mis = TempTestDir::new("wc-6257-cycle-mismatch");
+    let mis_rev_path = tmp_mis.path("rev.json");
+    std::fs::write(&mis_rev_path, serde_json::to_vec(&mis_rev).unwrap()).unwrap();
+    let mut s_mis = Session::new(mis_base);
+    let r_mis = s_mis.run("review.compare", &json!({ "path": mis_rev_path.to_string_lossy(), "showIn": "new" })).unwrap();
+    assert!(r_mis["changes"].as_u64().unwrap() > 0, "{r_mis}");
+    let mis_bytes = serde_json::to_vec(&s_mis.doc).unwrap();
+
+    let mut acc = Session::new(serde_json::from_slice(&mis_bytes).unwrap());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(collect_linear_chain_texts(&acc.doc, 10), vec!["Level 1".to_string(), "Inner finite".to_string()]);
+
+    let mut rej = Session::new(serde_json::from_slice(&mis_bytes).unwrap());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let r_outer = rej.doc.body[0].as_para().unwrap().objects[0].text_box().unwrap();
+    let r_p1 = rej.doc.parts[&r_outer].blocks[0].as_para().unwrap();
+    assert_eq!(r_p1.plain_text(), "Outer");
+    let r_inner = r_p1.objects[0].text_box().unwrap();
+    let r_p2 = rej.doc.parts[&r_inner].blocks[0].as_para().unwrap();
+    assert_eq!(r_p2.plain_text(), "Inner cyclic");
+    assert!(r_p2.objects[0].text_box().is_some(), "reject must preserve cyclic tail");
 }

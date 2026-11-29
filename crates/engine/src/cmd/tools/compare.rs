@@ -42,6 +42,9 @@ struct DiffCtx<'a> {
     changes: usize,
     plain_revised: bool,
     textbox_depth: usize,
+    /// Active `(old_story_id, new_story_id) -> merged_story_id` stack for in-place VML textbox
+    /// diffing so genuine cyclic textbox graphs terminate and preserve their cycle structure.
+    active_vml_pairs: Vec<((u32, u32), u32)>,
 }
 
 /// Maximum nested text-box recursion depth when diffing VML shape text in place.
@@ -139,6 +142,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             changes: 0,
             plain_revised,
             textbox_depth: 0,
+            active_vml_pairs: Vec::new(),
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         if compare_notes {
@@ -1837,7 +1841,13 @@ struct ObjKey {
 
 #[derive(PartialEq)]
 enum PartKey {
-    Expanded { body: wordcraft_doc::TextBody, blocks: Vec<BlockKey> },
+    Expanded {
+        body: wordcraft_doc::TextBody,
+        blocks: Vec<BlockKey>,
+    },
+    /// Back-edge to an active ancestor story `distance` frames up the expansion stack, so
+    /// isomorphic cycles across documents compare equal without depending on raw part ids.
+    Cycle(usize),
     Opaque(u32),
 }
 
@@ -1875,17 +1885,12 @@ fn canonicalize_vml_for_key(o: &mut InlineObject) {
 
 /// Computes a comparison key for an inline object, recursively including nested text box stories.
 fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
-    let mut visited = std::collections::HashSet::new();
-    Key::Obj(obj_key_inner(parts, o, 0, &mut visited))
+    let mut active = Vec::new();
+    Key::Obj(obj_key_inner(parts, o, 0, &mut active))
 }
 
-fn obj_key_inner(
-    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
-    o: &InlineObject,
-    depth: usize,
-    visited: &mut std::collections::HashSet<u32>,
-) -> ObjKey {
-    let stories = o.text_boxes().into_iter().map(|id| part_key(parts, id, depth, visited)).collect();
+fn obj_key_inner(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject, depth: usize, active: &mut Vec<u32>) -> ObjKey {
+    let stories = o.text_boxes().into_iter().map(|id| part_key(parts, id, depth, active)).collect();
     let mut clean = o.clone();
     for story in clean.text_box_slots() {
         *story = None;
@@ -1894,20 +1899,19 @@ fn obj_key_inner(
     ObjKey { obj: Box::new(clean), stories }
 }
 
-fn part_key(
-    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
-    id: u32,
-    depth: usize,
-    visited: &mut std::collections::HashSet<u32>,
-) -> PartKey {
-    if depth >= MAX_OBJ_KEY_DEPTH || !visited.insert(id) {
+fn part_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, id: u32, depth: usize, active: &mut Vec<u32>) -> PartKey {
+    if let Some(pos) = active.iter().rposition(|&seen| seen == id) {
+        return PartKey::Cycle(active.len() - pos);
+    }
+    if depth >= MAX_OBJ_KEY_DEPTH {
         return PartKey::Opaque(id);
     }
+    active.push(id);
     let out = match parts.get(&id) {
-        Some(part) => PartKey::Expanded { body: part.body, blocks: part.blocks.iter().map(|b| block_key(parts, b, depth + 1, 0, visited)).collect() },
+        Some(part) => PartKey::Expanded { body: part.body, blocks: part.blocks.iter().map(|b| block_key(parts, b, depth + 1, 0, active)).collect() },
         None => PartKey::Opaque(id),
     };
-    visited.remove(&id);
+    active.pop();
     out
 }
 
@@ -1916,17 +1920,17 @@ fn block_key(
     b: &Block,
     depth: usize,
     table_depth: usize,
-    visited: &mut std::collections::HashSet<u32>,
+    active: &mut Vec<u32>,
 ) -> BlockKey {
     match b {
         Block::Para(p) => {
-            let objects = p.objects.iter().map(|o| obj_key_inner(parts, o, depth, visited)).collect();
+            let objects = p.objects.iter().map(|o| obj_key_inner(parts, o, depth, active)).collect();
             BlockKey::Para { text: p.text.clone(), objects }
         }
         Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(
             t.rows
                 .iter()
-                .map(|r| r.cells.iter().map(|c| c.blocks.iter().map(|cb| block_key(parts, cb, depth, table_depth + 1, visited)).collect()).collect())
+                .map(|r| r.cells.iter().map(|c| c.blocks.iter().map(|cb| block_key(parts, cb, depth, table_depth + 1, active)).collect()).collect())
                 .collect(),
         ),
         Block::Table(t) => BlockKey::RawTable(Box::new(t.clone())),
@@ -2193,6 +2197,18 @@ fn diff_vml_shape_in_place(doc: &mut Document, oa: &InlineObject, ob: &InlineObj
     let (InlineObject::Shape { story: Some(sa), .. }, InlineObject::Shape { story: Some(sb), .. }) = (oa, ob) else {
         return None;
     };
+    if let Some(&(_, merged_id)) = ctx.active_vml_pairs.iter().rev().find(|&&((a, b), _)| a == *sa && b == *sb) {
+        let mut merged = ob.clone();
+        if let InlineObject::Shape { story, .. } = &mut merged {
+            *story = Some(merged_id);
+        }
+        return Some(merged);
+    }
+    if ctx.active_vml_pairs.iter().any(|&((a, b), _)| a == *sa || b == *sb) {
+        // Mismatched cycle topology between original and revised: fall back to whole-shape
+        // replacement so Accept/Reject each recover their exact side.
+        return None;
+    }
     let old_blocks = doc.parts.get(sa)?.blocks.clone();
     let new_part = doc.parts.get(sb)?;
     let mut new_blocks = new_part.blocks.clone();
@@ -2201,15 +2217,18 @@ fn diff_vml_shape_in_place(doc: &mut Document, oa: &InlineObject, ob: &InlineObj
     }
     let body = new_part.body;
 
+    let merged_id = doc.try_add_part(wordcraft_doc::PartKind::TextBox, Vec::new()).ok()?;
+    ctx.active_vml_pairs.push(((*sa, *sb), merged_id));
     ctx.textbox_depth = ctx.textbox_depth.saturating_add(1);
     let mut diffed = diff_blocks(doc, &old_blocks, &new_blocks, ctx, 0);
     ctx.textbox_depth = ctx.textbox_depth.saturating_sub(1);
+    ctx.active_vml_pairs.pop();
     if diffed.is_empty() {
         diffed.push(para_block(Paragraph::new()));
     }
 
-    let merged_id = doc.add_part(wordcraft_doc::PartKind::TextBox, diffed);
     if let Some(part) = doc.parts.get_mut(&merged_id) {
+        part.blocks = diffed;
         part.body = body;
     }
     let mut merged = ob.clone();
