@@ -4781,3 +4781,20 @@ fn vml_horizontal_rules_are_read_and_kept() {
     let d = read_body(&body);
     assert_eq!(rules(&d).iter().map(|r| r.0).collect::<Vec<_>>(), [None, None]);
 }
+
+#[test]
+fn hide_spelling_and_grammar_errors_survive_a_save() {
+    let settings_xml = |d: &Document| {
+        let bytes = wordcraft_docx::write(d).unwrap();
+        let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        String::from_utf8(z.read("word/settings.xml", 16 << 20).unwrap().unwrap()).unwrap()
+    };
+    let d = with_settings(Some("<w:hideSpellingErrors/><w:hideGrammaticalErrors/>"));
+    let saved = settings_xml(&d);
+    assert!(saved.contains("<w:hideSpellingErrors") && saved.contains("<w:hideGrammaticalErrors"), "{saved}");
+    let again = wordcraft_docx::read(&wordcraft_docx::write(&d).unwrap()).unwrap();
+    let saved = settings_xml(&again);
+    assert!(saved.contains("<w:hideSpellingErrors") && saved.contains("<w:hideGrammaticalErrors"), "second save: {saved}");
+    let plain = settings_xml(&with_settings(Some("")));
+    assert!(!plain.contains("hideSpellingErrors") && !plain.contains("hideGrammaticalErrors"), "not invented: {plain}");
+}
