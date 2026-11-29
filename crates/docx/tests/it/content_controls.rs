@@ -545,3 +545,25 @@ fn encrypted_wrapped_package_reads_and_errors_cleanly() {
     let bad_enc = wordcraft_docx::encrypt_standard_for_tests(&zw.finish().unwrap(), "secret", 128).unwrap();
     assert!(matches!(wordcraft_docx::read_with_password(&bad_enc, Some("secret")), Err(wordcraft_docx::DocxError::NotWord(_))));
 }
+
+/// Crafted large `w:rPr` multiplied across many inline pieces inside `<w:t>` hits the
+/// normalization output budget and falls back cleanly to the unmodified reader path.
+#[test]
+fn large_rpr_with_many_wrapped_pieces_falls_back_to_base_reader() {
+    let big_rpr = format!("<w:rPr>{}</w:rPr>", "<w:b/>".repeat(500));
+    let pieces = "a<w:tab/>".repeat(600);
+    let body = format!(r#"<w:p><w:r>{big_rpr}<w:t xml:space="preserve">{pieces}<w:p><w:r><w:t>NESTED</w:t></w:r></w:p></w:t></w:r></w:p>"#);
+    let d = read(&package(&body)).expect("budget fallback must still read with base behaviour");
+    let text = d.plain_text(StoryRef::Body);
+    assert_eq!(text, "a".repeat(600), "direct text preserved and nested element dropped by base reader fallback");
+    assert!(!text.contains("NESTED"), "partial normalization must not leak nested paragraph");
+
+    // Byte-budget exhaustion (large attribute value in rPr x many pieces) also falls back cleanly.
+    let wide_rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(40 * 1024));
+    let wide_body = format!(
+        r#"<w:p><w:r>{wide_rpr}<w:t xml:space="preserve">{}<w:p><w:r><w:t>NESTED</w:t></w:r></w:p></w:t></w:r></w:p>"#,
+        "b<w:tab/>".repeat(500)
+    );
+    let d2 = read(&package(&wide_body)).expect("byte-budget fallback must still read with base behaviour");
+    assert_eq!(d2.plain_text(StoryRef::Body), "b".repeat(500));
+}

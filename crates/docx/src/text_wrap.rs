@@ -24,6 +24,134 @@ const MAX_PART: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 256;
 
+/// Output budget for newly materialized nodes and string bytes during XML normalization.
+/// Guards against quadratic amplification when a large `w:rPr` / `w:pPr` subtree or namespace
+/// declaration list is cloned across many emitted runs or paragraphs.
+const MAX_ADDED_NODES: usize = 250_000;
+const MAX_ADDED_BYTES: usize = 16 * 1024 * 1024;
+const NODE_BYTES_OVERHEAD: usize = 64;
+const ATTR_BYTES_OVERHEAD: usize = 48;
+
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl Cost {
+    fn add(self, other: Cost) -> Cost {
+        Cost { nodes: self.nodes.saturating_add(other.nodes), bytes: self.bytes.saturating_add(other.bytes) }
+    }
+}
+
+struct Budget {
+    max_nodes: usize,
+    max_bytes: usize,
+    used_nodes: usize,
+    used_bytes: usize,
+    exhausted: bool,
+}
+
+impl Budget {
+    fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        Self { max_nodes, max_bytes, used_nodes: 0, used_bytes: 0, exhausted: false }
+    }
+
+    fn charge(&mut self, cost: Cost) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        let next_nodes = self.used_nodes.saturating_add(cost.nodes);
+        let next_bytes = self.used_bytes.saturating_add(cost.bytes);
+        if next_nodes > self.max_nodes || next_bytes > self.max_bytes {
+            self.exhausted = true;
+            return false;
+        }
+        self.used_nodes = next_nodes;
+        self.used_bytes = next_bytes;
+        true
+    }
+
+    fn fail(&mut self) {
+        self.exhausted = true;
+    }
+}
+
+struct NormCtx {
+    ns: NsScope,
+    budget: Budget,
+    changed: bool,
+}
+
+impl NormCtx {
+    fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        Self { ns: NsScope::default(), budget: Budget::new(max_nodes, max_bytes), changed: false }
+    }
+}
+
+fn attrs_cost(attrs: &[(String, String)]) -> Cost {
+    let mut bytes = 0usize;
+    for (k, v) in attrs {
+        bytes = bytes.saturating_add(k.len()).saturating_add(v.len()).saturating_add(ATTR_BYTES_OVERHEAD);
+    }
+    Cost { nodes: 0, bytes }
+}
+
+fn el_shell_cost(name: &str, attrs: &[(String, String)]) -> Cost {
+    Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(name.len()) }.add(attrs_cost(attrs))
+}
+
+fn subtree_cost(el: &El) -> Option<Cost> {
+    fn walk(el: &El, depth: usize, acc: &mut Cost) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        *acc = acc.add(el_shell_cost(&el.name, &el.attrs));
+        for n in &el.children {
+            match n {
+                Node::El(c) => {
+                    if !walk(c, depth + 1, acc) {
+                        return false;
+                    }
+                }
+                Node::Text(s) | Node::CData(s) | Node::Comment(s) => {
+                    acc.nodes = acc.nodes.saturating_add(1);
+                    acc.bytes = acc.bytes.saturating_add(NODE_BYTES_OVERHEAD).saturating_add(s.len());
+                }
+                Node::Pi { target, data } => {
+                    acc.nodes = acc.nodes.saturating_add(1);
+                    acc.bytes = acc.bytes.saturating_add(NODE_BYTES_OVERHEAD).saturating_add(target.len()).saturating_add(data.len());
+                }
+            }
+        }
+        true
+    }
+    let mut acc = Cost::default();
+    walk(el, 0, &mut acc).then_some(acc)
+}
+
+fn deep_text_len(el: &El) -> Option<usize> {
+    fn walk(el: &El, depth: usize, acc: &mut usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        for n in &el.children {
+            match n {
+                Node::El(c) => {
+                    if !walk(c, depth + 1, acc) {
+                        return false;
+                    }
+                }
+                Node::Text(s) | Node::CData(s) => *acc = acc.saturating_add(s.len()),
+                Node::Pi { .. } | Node::Comment(_) => {}
+            }
+        }
+        true
+    }
+    let mut acc = 0usize;
+    walk(el, 0, &mut acc).then_some(acc)
+}
+
 /// Owned byte buffer that zeroizes itself on drop when holding decrypted plaintext.
 struct MaybeWipe {
     bytes: Vec<u8>,
@@ -111,6 +239,10 @@ fn normalize_package_inner(bytes: &[u8], wipe: bool) -> Option<Vec<u8>> {
 /// Returns `None` when nothing changed, when the XML is malformed, or if namespace validity
 /// cannot be guaranteed (so `craft-docx` still reads or reports errors on the original bytes).
 pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+    normalize_xml_with_budget(bytes, MAX_ADDED_NODES, MAX_ADDED_BYTES)
+}
+
+fn normalize_xml_with_budget(bytes: &[u8], max_nodes: usize, max_bytes: usize) -> Option<Vec<u8>> {
     if bytes.len() as u64 > MAX_PART || !might_have_element_inside_text_tag(bytes) {
         return None;
     }
@@ -136,10 +268,9 @@ pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
         split_depth: 2,
     };
     let mut root = opts.parse(bytes).ok()?;
-    let mut ns = NsScope::default();
-    let mut changed = false;
-    normalize_el(&mut root, &mut ns, false, 0, &mut changed);
-    if !changed || !is_tree_ns_well_formed(&root) {
+    let mut ctx = NormCtx::new(max_nodes, max_bytes);
+    normalize_el(&mut root, &mut ctx, false, 0);
+    if ctx.budget.exhausted || !ctx.changed || !is_tree_ns_well_formed(&root) {
         return None;
     }
     let mut w = Writer::document();
@@ -440,17 +571,22 @@ fn merge_ns_decls(outer: &[(String, String)], inner: &[(String, String)]) -> Vec
     out
 }
 
-fn apply_ns_decls(el: &mut El, decls: &[(String, String)]) {
+fn apply_ns_decls(el: &mut El, decls: &[(String, String)], budget: &mut Budget) -> bool {
     for (k, v) in decls {
         if !el.attrs.iter().any(|(ek, _)| ek == k) {
+            let cost = Cost { nodes: 0, bytes: k.len().saturating_add(v.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
+            if !budget.charge(cost) {
+                return false;
+            }
             el.attrs.push((k.clone(), v.clone()));
         }
     }
+    true
 }
 
 /// Restore any namespace binding active in `ns` at `orig_depth` that `shadowing_attrs` overrides
 /// with a different URI, so a cloned property element (`pPr`/`rPr`) keeps its original bindings.
-fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowing_attrs: &[(String, String)]) {
+fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowing_attrs: &[(String, String)], budget: &mut Budget) -> bool {
     for (k, new_uri) in shadowing_attrs {
         let prefix = if k == "xmlns" {
             ""
@@ -461,9 +597,14 @@ fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowi
         };
         let orig_uri = ns.uri_of_at_depth(prefix, orig_depth).unwrap_or("");
         if orig_uri != new_uri.as_str() && !target.attrs.iter().any(|(ek, _)| ek == k) && (k == "xmlns" || !orig_uri.is_empty()) {
+            let cost = Cost { nodes: 0, bytes: k.len().saturating_add(orig_uri.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
+            if !budget.charge(cost) {
+                return false;
+            }
             target.attrs.push((k.clone(), orig_uri.to_string()));
         }
     }
+    true
 }
 
 /// Verify that every prefixed element and attribute name in `root` resolves to an in-scope
@@ -654,57 +795,80 @@ fn run_has_element_in_text(ns: &mut NsScope, run: &El) -> bool {
     found
 }
 
-fn normalize_el(el: &mut El, ns: &mut NsScope, in_block_container: bool, depth: usize, changed: &mut bool) {
-    if depth > MAX_DEPTH {
+fn normalize_el(el: &mut El, ctx: &mut NormCtx, in_block_container: bool, depth: usize) {
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
         return;
     }
-    ns.push(el);
-    let child_block_ctx = match ns.w_local(&el.name) {
+    ctx.ns.push(el);
+    let child_block_ctx = match ctx.ns.w_local(&el.name) {
         Some(local) if is_block_root(local) => true,
         Some(local) if is_transparent_container(local) => in_block_container,
         Some(_) => false,
-        None if ns.is_mc_transparent(&el.name) => in_block_container,
+        None if ctx.ns.is_mc_transparent(&el.name) => in_block_container,
         None => false,
     };
 
     if child_block_ctx {
-        let mut passes = 0;
-        while passes < MAX_DEPTH && el.children.iter().any(|n| matches!(n, Node::El(p) if para_has_block_in_text(ns, p))) {
-            let old = std::mem::take(&mut el.children);
-            for node in old {
-                match node {
-                    Node::El(p) if para_has_block_in_text(ns, &p) => {
-                        el.children.extend(lift_blocks_from_para(p, ns));
-                        *changed = true;
-                    }
-                    other => el.children.push(other),
-                }
-            }
-            passes += 1;
-        }
+        normalize_block_children(el, ctx);
     } else {
-        let mut passes = 0;
-        while passes < MAX_DEPTH && el.children.iter().any(|n| matches!(n, Node::El(r) if run_has_element_in_text(ns, r))) {
-            let old = std::mem::take(&mut el.children);
-            for node in old {
-                match node {
-                    Node::El(r) if run_has_element_in_text(ns, &r) => {
-                        el.children.extend(flatten_inline_run(r, ns));
-                        *changed = true;
-                    }
-                    other => el.children.push(other),
-                }
-            }
-            passes += 1;
-        }
+        normalize_inline_children(el, ctx);
     }
 
     for child in &mut el.children {
+        if ctx.budget.exhausted {
+            break;
+        }
         if let Node::El(c) = child {
-            normalize_el(c, ns, child_block_ctx, depth + 1, changed);
+            normalize_el(c, ctx, child_block_ctx, depth + 1);
         }
     }
-    ns.pop();
+    ctx.ns.pop();
+}
+
+fn normalize_block_children(el: &mut El, ctx: &mut NormCtx) {
+    let mut passes = 0;
+    while !ctx.budget.exhausted
+        && passes < MAX_DEPTH
+        && el.children.iter().any(|n| matches!(n, Node::El(p) if para_has_block_in_text(&mut ctx.ns, p)))
+    {
+        let old = std::mem::take(&mut el.children);
+        for node in old {
+            if ctx.budget.exhausted {
+                return;
+            }
+            match node {
+                Node::El(p) if para_has_block_in_text(&mut ctx.ns, &p) => {
+                    el.children.extend(lift_blocks_from_para(p, ctx));
+                    ctx.changed = true;
+                }
+                other => el.children.push(other),
+            }
+        }
+        passes += 1;
+    }
+}
+
+fn normalize_inline_children(el: &mut El, ctx: &mut NormCtx) {
+    let mut passes = 0;
+    while !ctx.budget.exhausted
+        && passes < MAX_DEPTH
+        && el.children.iter().any(|n| matches!(n, Node::El(r) if run_has_element_in_text(&mut ctx.ns, r)))
+    {
+        let old = std::mem::take(&mut el.children);
+        for node in old {
+            if ctx.budget.exhausted {
+                return;
+            }
+            match node {
+                Node::El(r) if run_has_element_in_text(&mut ctx.ns, &r) => {
+                    el.children.extend(flatten_inline_run(r, ctx));
+                    ctx.changed = true;
+                }
+                other => el.children.push(other),
+            }
+        }
+        passes += 1;
+    }
 }
 
 struct ParaTemplate {
@@ -713,6 +877,8 @@ struct ParaTemplate {
     ns_decls: Vec<(String, String)>,
     ns_depth: usize,
     ppr: Option<El>,
+    shell_cost: Cost,
+    ppr_cost: Cost,
 }
 
 struct RunTemplate {
@@ -721,115 +887,198 @@ struct RunTemplate {
     ns_decls: Vec<(String, String)>,
     ns_depth: usize,
     rpr: Option<El>,
+    shell_cost: Cost,
+    rpr_cost: Cost,
 }
 
 struct TextTag<'a> {
     name: &'a str,
     attrs: &'a [(String, String)],
     ns_decls: Vec<(String, String)>,
+    shell_cost: Cost,
+}
+
+fn extract_first_prop(children: Vec<Node>, ns: &NsScope, prop_local: &str) -> (Option<El>, Vec<Node>) {
+    let mut prop: Option<El> = None;
+    let mut rest = Vec::with_capacity(children.len());
+    for node in children {
+        match node {
+            Node::El(c) if ns.w_local_el(&c) == Some(prop_local) => {
+                if prop.is_none() {
+                    prop = Some(c);
+                }
+            }
+            other => rest.push(other),
+        }
+    }
+    (prop, rest)
 }
 
 /// Split a `<w:p>` whose direct `<w:r>/<w:t>` contains block elements (`w:p`, `w:tbl`, `w:sdt`)
 /// into sibling block elements, keeping leading/trailing inline content in its own `<w:p>` only
 /// when non-empty.
-fn lift_blocks_from_para(para: El, ns: &mut NsScope) -> Vec<Node> {
-    ns.push(&para);
-    let para_ns_depth = ns.depth();
+fn lift_blocks_from_para(para: El, ctx: &mut NormCtx) -> Vec<Node> {
+    ctx.ns.push(&para);
+    let para_ns_depth = ctx.ns.depth();
     let para_ns_decls = collect_ns_decls(&para.attrs);
-    let ppr = para.children.iter().find_map(|n| match n {
-        Node::El(c) if ns.w_local_el(c) == Some("pPr") => Some(c.clone()),
-        _ => None,
-    });
-    let ptpl = ParaTemplate { name: para.name, attrs: para.attrs, ns_decls: para_ns_decls, ns_depth: para_ns_depth, ppr };
+    let shell_cost = el_shell_cost(&para.name, &para.attrs);
+    let (ppr, children) = extract_first_prop(para.children, &ctx.ns, "pPr");
+    let ppr_cost = match ppr.as_ref() {
+        Some(pr) => match subtree_cost(pr) {
+            Some(c) => c,
+            None => {
+                ctx.budget.fail();
+                ctx.ns.pop();
+                return Vec::new();
+            }
+        },
+        None => Cost::default(),
+    };
+    let ptpl = ParaTemplate { name: para.name, attrs: para.attrs, ns_decls: para_ns_decls, ns_depth: para_ns_depth, ppr, shell_cost, ppr_cost };
 
     let mut out: Vec<Node> = Vec::new();
     let mut cur_inline: Vec<Node> = Vec::new();
 
-    for node in para.children {
+    for node in children {
+        if ctx.budget.exhausted {
+            break;
+        }
         match node {
-            Node::El(c) if ns.w_local_el(&c) == Some("pPr") => {}
-            Node::El(r) if run_has_block_in_text(ns, &r) => {
-                lift_blocks_from_run(r, &ptpl, ns, &mut cur_inline, &mut out);
+            Node::El(r) if run_has_block_in_text(&mut ctx.ns, &r) => {
+                lift_blocks_from_run(r, &ptpl, ctx, &mut cur_inline, &mut out);
             }
             other => cur_inline.push(other),
         }
     }
-    flush_inline_to_blocks(&mut cur_inline, &ptpl, ns, &mut out);
-    ns.pop();
+    if !ctx.budget.exhausted {
+        flush_inline_to_blocks(&mut cur_inline, &ptpl, ctx, &mut out);
+    }
+    ctx.ns.pop();
     out
 }
 
-fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ns: &mut NsScope, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
-    ns.push(&run);
-    let run_ns_depth = ns.depth();
+fn build_run_template(run: El, ctx: &mut NormCtx) -> Option<(RunTemplate, Vec<Node>)> {
+    let run_ns_depth = ctx.ns.depth();
     let run_ns_decls = collect_ns_decls(&run.attrs);
-    let para_run_ns = merge_ns_decls(&ptpl.ns_decls, &run_ns_decls);
-    let rpr = run.children.iter().find_map(|n| match n {
-        Node::El(c) if ns.w_local_el(c) == Some("rPr") => Some(c.clone()),
-        _ => None,
-    });
-    let rtpl = RunTemplate { name: run.name, attrs: run.attrs, ns_decls: run_ns_decls, ns_depth: run_ns_depth, rpr };
+    let shell_cost = el_shell_cost(&run.name, &run.attrs);
+    let (rpr, children) = extract_first_prop(run.children, &ctx.ns, "rPr");
+    let rpr_cost = match rpr.as_ref() {
+        Some(pr) => match subtree_cost(pr) {
+            Some(c) => c,
+            None => {
+                ctx.budget.fail();
+                return None;
+            }
+        },
+        None => Cost::default(),
+    };
+    Some((RunTemplate { name: run.name, attrs: run.attrs, ns_decls: run_ns_decls, ns_depth: run_ns_depth, rpr, shell_cost, rpr_cost }, children))
+}
 
-    for child in run.children {
+fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
+    ctx.ns.push(&run);
+    let Some((rtpl, children)) = build_run_template(run, ctx) else {
+        ctx.ns.pop();
+        return;
+    };
+    let para_run_ns = merge_ns_decls(&ptpl.ns_decls, &rtpl.ns_decls);
+
+    for child in children {
+        if ctx.budget.exhausted {
+            break;
+        }
         match child {
-            Node::El(c) if ns.w_local_el(&c) == Some("rPr") => {}
-            Node::El(t) if is_text_tag(ns, &t) => {
-                ns.push(&t);
-                let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(ns, b)));
-                if has_blk {
-                    let t_ns_decls = collect_ns_decls(&t.attrs);
-                    let run_t_ns = merge_ns_decls(&rtpl.ns_decls, &t_ns_decls);
-                    let para_run_t_ns = merge_ns_decls(&para_run_ns, &t_ns_decls);
-                    let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls };
-                    let preserve_space = ns.preserve_space();
-                    for item in t.children {
-                        match item {
-                            Node::El(mut blk) if is_block_element(ns, &blk) => {
-                                flush_inline_to_blocks(cur_inline, ptpl, ns, out);
-                                apply_ns_decls(&mut blk, &para_run_t_ns);
-                                inherit_para_and_run_props(&mut blk, ptpl, &rtpl, ns);
-                                out.push(Node::El(blk));
-                            }
-                            Node::Text(s) | Node::CData(s) => {
-                                if !s.is_empty() && (preserve_space || !s.trim().is_empty()) {
-                                    cur_inline.push(Node::El(make_text_run(&rtpl, &tag, s)));
-                                }
-                            }
-                            Node::El(inner) => push_nested_inline_node(inner, &rtpl, &tag, &run_t_ns, ns, cur_inline),
-                            Node::Pi { .. } | Node::Comment(_) => {}
-                        }
-                    }
-                    ns.pop();
-                } else {
-                    ns.pop();
-                    cur_inline.push(Node::El(wrap_in_run(&rtpl, t)));
+            Node::El(t) if is_text_tag(&ctx.ns, &t) => {
+                lift_blocks_from_text_tag(t, ptpl, &rtpl, &para_run_ns, ctx, cur_inline, out);
+            }
+            Node::El(other) => {
+                if let Some(wrapped) = wrap_in_run(&rtpl, other, &mut ctx.budget) {
+                    cur_inline.push(Node::El(wrapped));
                 }
             }
-            Node::El(other) => cur_inline.push(Node::El(wrap_in_run(&rtpl, other))),
             _ => {}
         }
     }
-    ns.pop();
+    ctx.ns.pop();
 }
 
-fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ns: &NsScope, out: &mut Vec<Node>) {
-    if cur_inline.is_empty() {
+fn lift_blocks_from_text_tag(
+    t: El,
+    ptpl: &ParaTemplate,
+    rtpl: &RunTemplate,
+    para_run_ns: &[(String, String)],
+    ctx: &mut NormCtx,
+    cur_inline: &mut Vec<Node>,
+    out: &mut Vec<Node>,
+) {
+    ctx.ns.push(&t);
+    let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(&mut ctx.ns, b)));
+    if !has_blk {
+        ctx.ns.pop();
+        if let Some(wrapped) = wrap_in_run(rtpl, t, &mut ctx.budget) {
+            cur_inline.push(Node::El(wrapped));
+        }
+        return;
+    }
+    let t_ns_decls = collect_ns_decls(&t.attrs);
+    let run_t_ns = merge_ns_decls(&rtpl.ns_decls, &t_ns_decls);
+    let para_run_t_ns = merge_ns_decls(para_run_ns, &t_ns_decls);
+    let shell_cost = el_shell_cost(&t.name, &t.attrs);
+    let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls, shell_cost };
+    let preserve_space = ctx.ns.preserve_space();
+    for item in t.children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        match item {
+            Node::El(mut blk) if is_block_element(&mut ctx.ns, &blk) => {
+                flush_inline_to_blocks(cur_inline, ptpl, ctx, out);
+                if !apply_ns_decls(&mut blk, &para_run_t_ns, &mut ctx.budget) {
+                    break;
+                }
+                inherit_para_and_run_props(&mut blk, ptpl, rtpl, ctx);
+                if !ctx.budget.exhausted {
+                    out.push(Node::El(blk));
+                }
+            }
+            Node::Text(s) | Node::CData(s) => {
+                if !s.is_empty()
+                    && (preserve_space || !s.trim().is_empty())
+                    && let Some(run_el) = make_text_run(rtpl, &tag, s, &mut ctx.budget)
+                {
+                    cur_inline.push(Node::El(run_el));
+                }
+            }
+            Node::El(inner) => push_nested_inline_node(inner, rtpl, &tag, &run_t_ns, ctx, cur_inline),
+            Node::Pi { .. } | Node::Comment(_) => {}
+        }
+    }
+    ctx.ns.pop();
+}
+
+fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ctx: &mut NormCtx, out: &mut Vec<Node>) {
+    if cur_inline.is_empty() || ctx.budget.exhausted {
         return;
     }
     let has_content = cur_inline.iter().any(|n| match n {
-        Node::El(e) => !is_marker_element(ns, e),
+        Node::El(e) => !is_marker_element(&ctx.ns, e),
         Node::Text(s) | Node::CData(s) => !s.trim().is_empty(),
         _ => false,
     });
     if !has_content {
         for n in cur_inline.drain(..) {
             if let Node::El(mut e) = n
-                && is_marker_element(ns, &e)
+                && is_marker_element(&ctx.ns, &e)
             {
-                apply_ns_decls(&mut e, &ptpl.ns_decls);
+                if !apply_ns_decls(&mut e, &ptpl.ns_decls, &mut ctx.budget) {
+                    return;
+                }
                 out.push(Node::El(e));
             }
         }
+        return;
+    }
+    if !ctx.budget.charge(ptpl.shell_cost.add(ptpl.ppr_cost)) {
         return;
     }
     let mut children = Vec::with_capacity(cur_inline.len() + usize::from(ptpl.ppr.is_some()));
@@ -842,33 +1091,37 @@ fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ns: &
 
 /// Flatten a `<w:r>` whose `<w:t>` or `<w:delText>` contains element children in an inline
 /// context (where lifting block elements is not possible or only inline elements were nested).
-fn flatten_inline_run(run: El, ns: &mut NsScope) -> Vec<Node> {
-    ns.push(&run);
-    let run_ns_depth = ns.depth();
-    let run_ns_decls = collect_ns_decls(&run.attrs);
-    let rpr = run.children.iter().find_map(|n| match n {
-        Node::El(c) if ns.w_local_el(c) == Some("rPr") => Some(c.clone()),
-        _ => None,
-    });
-    let rtpl = RunTemplate { name: run.name, attrs: run.attrs, ns_decls: run_ns_decls, ns_depth: run_ns_depth, rpr };
+fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
+    ctx.ns.push(&run);
+    let Some((rtpl, children)) = build_run_template(run, ctx) else {
+        ctx.ns.pop();
+        return Vec::new();
+    };
 
     let mut out: Vec<Node> = Vec::new();
-    for child in run.children {
+    for child in children {
+        if ctx.budget.exhausted {
+            break;
+        }
         match child {
-            Node::El(c) if ns.w_local_el(&c) == Some("rPr") => {}
-            Node::El(t) if is_text_tag(ns, &t) && has_element_child(&t) => {
-                ns.push(&t);
+            Node::El(t) if is_text_tag(&ctx.ns, &t) && has_element_child(&t) => {
+                ctx.ns.push(&t);
                 let t_ns_decls = collect_ns_decls(&t.attrs);
                 let run_t_ns = merge_ns_decls(&rtpl.ns_decls, &t_ns_decls);
-                let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls };
-                flatten_text_children(t.children, &rtpl, &tag, &run_t_ns, ns, &mut out);
-                ns.pop();
+                let shell_cost = el_shell_cost(&t.name, &t.attrs);
+                let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls, shell_cost };
+                flatten_text_children(t.children, &rtpl, &tag, &run_t_ns, ctx, &mut out);
+                ctx.ns.pop();
             }
-            Node::El(other) => out.push(Node::El(wrap_in_run(&rtpl, other))),
+            Node::El(other) => {
+                if let Some(wrapped) = wrap_in_run(&rtpl, other, &mut ctx.budget) {
+                    out.push(Node::El(wrapped));
+                }
+            }
             _ => {}
         }
     }
-    ns.pop();
+    ctx.ns.pop();
     out
 }
 
@@ -877,47 +1130,72 @@ fn flatten_text_children(
     rtpl: &RunTemplate,
     tag: &TextTag<'_>,
     run_t_ns: &[(String, String)],
-    ns: &mut NsScope,
+    ctx: &mut NormCtx,
     out: &mut Vec<Node>,
 ) {
     let mut seen_para = false;
     for item in children {
+        if ctx.budget.exhausted {
+            break;
+        }
         match item {
             Node::Text(s) | Node::CData(s) => {
-                if !s.is_empty() {
-                    out.push(Node::El(make_text_run(rtpl, tag, s)));
+                if !s.is_empty()
+                    && let Some(run_el) = make_text_run(rtpl, tag, s, &mut ctx.budget)
+                {
+                    out.push(Node::El(run_el));
                 }
             }
-            Node::El(p) if ns.w_local_el(&p) == Some("p") => {
+            Node::El(p) if ctx.ns.w_local_el(&p) == Some("p") => {
                 if seen_para {
-                    let br = El::new(ns.w_qname_at_depth("br", rtpl.ns_depth));
-                    out.push(Node::El(wrap_in_run(rtpl, br)));
+                    let br_name = ctx.ns.w_qname_at_depth("br", rtpl.ns_depth);
+                    let br_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(br_name.len()) };
+                    if !ctx.budget.charge(br_cost) {
+                        break;
+                    }
+                    let Some(wrapped) = wrap_in_run(rtpl, El::new(br_name), &mut ctx.budget) else {
+                        break;
+                    };
+                    out.push(Node::El(wrapped));
                 }
                 seen_para = true;
-                ns.push(&p);
-                let p_ns_decls = collect_ns_decls(&p.attrs);
-                let run_t_p_ns = merge_ns_decls(run_t_ns, &p_ns_decls);
-                let preserve_space = ns.preserve_space();
-                for pc in p.children {
-                    match pc {
-                        Node::El(c) if ns.w_local_el(&c) == Some("pPr") => {}
-                        Node::El(mut c) => {
-                            apply_ns_decls(&mut c, &run_t_p_ns);
-                            inherit_run_props(&mut c, rtpl, ns, &[]);
-                            out.push(Node::El(c));
-                        }
-                        Node::Text(s) | Node::CData(s) if !s.is_empty() && (preserve_space || !s.trim().is_empty()) => {
-                            out.push(Node::El(make_text_run(rtpl, tag, s)));
-                        }
-                        _ => {}
-                    }
-                }
-                ns.pop();
+                flatten_nested_para(p, rtpl, tag, run_t_ns, ctx, out);
             }
-            Node::El(inner) => push_nested_inline_node(inner, rtpl, tag, run_t_ns, ns, out),
+            Node::El(inner) => push_nested_inline_node(inner, rtpl, tag, run_t_ns, ctx, out),
             Node::Pi { .. } | Node::Comment(_) => {}
         }
     }
+}
+
+fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &[(String, String)], ctx: &mut NormCtx, out: &mut Vec<Node>) {
+    ctx.ns.push(&p);
+    let p_ns_decls = collect_ns_decls(&p.attrs);
+    let run_t_p_ns = merge_ns_decls(run_t_ns, &p_ns_decls);
+    let preserve_space = ctx.ns.preserve_space();
+    for pc in p.children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        match pc {
+            Node::El(c) if ctx.ns.w_local_el(&c) == Some("pPr") => {}
+            Node::El(mut c) => {
+                if !apply_ns_decls(&mut c, &run_t_p_ns, &mut ctx.budget) {
+                    break;
+                }
+                inherit_run_props(&mut c, rtpl, ctx, &[]);
+                if !ctx.budget.exhausted {
+                    out.push(Node::El(c));
+                }
+            }
+            Node::Text(s) | Node::CData(s) if !s.is_empty() && (preserve_space || !s.trim().is_empty()) => {
+                if let Some(run_el) = make_text_run(rtpl, tag, s, &mut ctx.budget) {
+                    out.push(Node::El(run_el));
+                }
+            }
+            _ => {}
+        }
+    }
+    ctx.ns.pop();
 }
 
 fn push_nested_inline_node(
@@ -925,82 +1203,129 @@ fn push_nested_inline_node(
     rtpl: &RunTemplate,
     tag: &TextTag<'_>,
     run_t_ns: &[(String, String)],
-    ns: &mut NsScope,
+    ctx: &mut NormCtx,
     out: &mut Vec<Node>,
 ) {
-    if is_run_child_element(ns, &inner) {
-        apply_ns_decls(&mut inner, &tag.ns_decls);
-        out.push(Node::El(wrap_in_run(rtpl, inner)));
-    } else if is_inline_element(ns, &inner) {
-        apply_ns_decls(&mut inner, run_t_ns);
-        inherit_run_props(&mut inner, rtpl, ns, &[]);
-        out.push(Node::El(inner));
+    if ctx.budget.exhausted {
+        return;
+    }
+    if is_run_child_element(&ctx.ns, &inner) {
+        if apply_ns_decls(&mut inner, &tag.ns_decls, &mut ctx.budget)
+            && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
+        {
+            out.push(Node::El(wrapped));
+        }
+    } else if is_inline_element(&ctx.ns, &inner) {
+        if apply_ns_decls(&mut inner, run_t_ns, &mut ctx.budget) {
+            inherit_run_props(&mut inner, rtpl, ctx, &[]);
+            if !ctx.budget.exhausted {
+                out.push(Node::El(inner));
+            }
+        }
     } else {
+        let Some(len) = deep_text_len(&inner) else {
+            ctx.budget.fail();
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        if ctx.budget.used_bytes.saturating_add(len) > ctx.budget.max_bytes {
+            ctx.budget.fail();
+            return;
+        }
         let fallback = inner.deep_text();
-        if !fallback.is_empty() {
-            out.push(Node::El(make_text_run(rtpl, tag, fallback)));
+        if !fallback.is_empty()
+            && let Some(run_el) = make_text_run(rtpl, tag, fallback, &mut ctx.budget)
+        {
+            out.push(Node::El(run_el));
         }
     }
 }
 
-fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ns: &mut NsScope) {
-    if ns.w_local_el(blk) != Some("p") {
+fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx) {
+    if ctx.budget.exhausted || ctx.ns.w_local_el(blk) != Some("p") {
         return;
     }
-    ns.push(blk);
+    ctx.ns.push(blk);
     let blk_ns_decls = collect_ns_decls(&blk.attrs);
     if let Some(pr) = &ptpl.ppr
-        && !blk.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("pPr")))
+        && !blk.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("pPr")))
     {
+        if !ctx.budget.charge(ptpl.ppr_cost) {
+            ctx.ns.pop();
+            return;
+        }
         let mut pr = pr.clone();
-        restore_shadowed_ns(&mut pr, ns, ptpl.ns_depth, &blk_ns_decls);
+        if !restore_shadowed_ns(&mut pr, &ctx.ns, ptpl.ns_depth, &blk_ns_decls, &mut ctx.budget) {
+            ctx.ns.pop();
+            return;
+        }
         blk.children.insert(0, Node::El(pr));
     }
     if rtpl.rpr.is_some() {
         for child in &mut blk.children {
+            if ctx.budget.exhausted {
+                break;
+            }
             if let Node::El(r) = child {
-                inherit_run_props(r, rtpl, ns, &blk_ns_decls);
+                inherit_run_props(r, rtpl, ctx, &blk_ns_decls);
             }
         }
     }
-    ns.pop();
+    ctx.ns.pop();
 }
 
-fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ns: &mut NsScope, parent_ns_decls: &[(String, String)]) {
+fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx, parent_ns_decls: &[(String, String)]) {
     let Some(pr) = &rtpl.rpr else {
         return;
     };
-    if ns.w_local_el(el) != Some("r") {
+    if ctx.budget.exhausted || ctx.ns.w_local_el(el) != Some("r") {
         return;
     }
-    ns.push(el);
-    let has_rpr = el.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("rPr")));
-    ns.pop();
+    ctx.ns.push(el);
+    let has_rpr = el.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("rPr")));
+    ctx.ns.pop();
     if has_rpr {
+        return;
+    }
+    if !ctx.budget.charge(rtpl.rpr_cost) {
         return;
     }
     let mut pr = pr.clone();
     let combined = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
-    restore_shadowed_ns(&mut pr, ns, rtpl.ns_depth, &combined);
+    if !restore_shadowed_ns(&mut pr, &ctx.ns, rtpl.ns_depth, &combined, &mut ctx.budget) {
+        return;
+    }
     el.children.insert(0, Node::El(pr));
 }
 
-fn wrap_in_run(rtpl: &RunTemplate, child: El) -> El {
+fn wrap_in_run(rtpl: &RunTemplate, child: El, budget: &mut Budget) -> Option<El> {
+    if !budget.charge(rtpl.shell_cost.add(rtpl.rpr_cost)) {
+        return None;
+    }
     let mut children = Vec::with_capacity(1 + usize::from(rtpl.rpr.is_some()));
     if let Some(pr) = &rtpl.rpr {
         children.push(Node::El(pr.clone()));
     }
     children.push(Node::El(child));
-    El { name: rtpl.name.clone(), attrs: rtpl.attrs.clone(), children }
+    Some(El { name: rtpl.name.clone(), attrs: rtpl.attrs.clone(), children })
 }
 
-fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String) -> El {
+fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String, budget: &mut Budget) -> Option<El> {
+    let add_space_attr =
+        (text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace)) && !tag.attrs.iter().any(|(k, _)| k == "xml:space");
+    let extra_attr_bytes = if add_space_attr { "xml:space".len() + "preserve".len() + ATTR_BYTES_OVERHEAD } else { 0 };
+    let text_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(text.len()).saturating_add(extra_attr_bytes) };
+    if !budget.charge(tag.shell_cost.add(text_cost)) {
+        return None;
+    }
     let mut attrs = tag.attrs.to_vec();
-    if (text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace)) && !attrs.iter().any(|(k, _)| k == "xml:space") {
+    if add_space_attr {
         attrs.push(("xml:space".into(), "preserve".into()));
     }
     let t = El { name: tag.name.to_string(), attrs, children: vec![Node::Text(text)] };
-    wrap_in_run(rtpl, t)
+    wrap_in_run(rtpl, t, budget)
 }
 
 #[cfg(test)]
@@ -1186,5 +1511,26 @@ mod tests {
         let inherit_out = normalize_xml(inherit_input.as_bytes()).expect("should normalize inherit case");
         let _ = parse_strict_ns(&inherit_out);
         assert!(String::from_utf8_lossy(&inherit_out).contains("<w:b/>"));
+    }
+
+    #[test]
+    fn output_budget_aborts_on_large_rpr_or_ppr_amplification() {
+        // Node budget exhaustion: 500-element rPr x 600 inline pieces > MAX_ADDED_NODES (250,000).
+        let big_rpr = format!("<w:rPr>{}</w:rPr>", "<w:b/>".repeat(500));
+        let many_pieces = "x<w:tab/>".repeat(600);
+        let node_bomb = format!("{DOC_OPEN}<w:p><w:r>{big_rpr}<w:t>{many_pieces}</w:t></w:r></w:p>{DOC_CLOSE}");
+        assert!(normalize_xml(node_bomb.as_bytes()).is_none(), "node budget must abort rPr amplification");
+
+        // Byte budget exhaustion: 40 KiB rPr attribute x 500 pieces > MAX_ADDED_BYTES (16 MiB).
+        let long_val = "A".repeat(40 * 1024);
+        let wide_rpr = format!(r#"<w:rPr><w:rStyle w:val="{long_val}"/></w:rPr>"#);
+        let byte_bomb = format!("{DOC_OPEN}<w:p><w:r>{wide_rpr}<w:t>{}</w:t></w:r></w:p>{DOC_CLOSE}", "x<w:tab/>".repeat(500));
+        assert!(normalize_xml(byte_bomb.as_bytes()).is_none(), "byte budget must abort rPr amplification");
+
+        // Inherited pPr amplification across many lifted paragraphs also aborts cleanly.
+        let big_ppr = format!("<w:pPr>{}</w:pPr>", "<w:keepNext/>".repeat(500));
+        let many_paras = "<w:p><w:r><w:t>P</w:t></w:r></w:p>".repeat(600);
+        let ppr_bomb = format!("{DOC_OPEN}<w:p>{big_ppr}<w:r><w:t>{many_paras}</w:t></w:r></w:p>{DOC_CLOSE}");
+        assert!(normalize_xml(ppr_bomb.as_bytes()).is_none(), "node budget must abort pPr amplification");
     }
 }
