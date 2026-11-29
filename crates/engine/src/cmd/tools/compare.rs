@@ -100,13 +100,13 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
-            strip_block_annotation_revisions(b);
+            strip_block_revisions(b);
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
                 let block = Arc::make_mut(b);
-                strip_block_annotation_revisions(block);
+                strip_block_revisions(block);
                 remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
@@ -116,7 +116,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     } else {
         for b in &mut revised.body {
             let block = Arc::make_mut(b);
-            strip_block_annotation_revisions(block);
+            strip_block_revisions(block);
             remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         std::mem::take(&mut revised.body)
@@ -372,35 +372,6 @@ fn strip_control_wrap_revisions(wrap: &mut wordcraft_doc::control::ControlWrap) 
         changed |= strip_control_revisions(ctl, false);
     }
     changed
-}
-
-/// Clears source revision metadata from inline-object annotation properties and table/row/cell
-/// control wrappers across a block tree, preserving current formatting.
-fn strip_block_annotation_revisions(b: &mut Block) {
-    let mut stack = vec![b];
-    while let Some(block) = stack.pop() {
-        match block {
-            Block::Para(p) => {
-                let mut changed = false;
-                for o in &mut p.objects {
-                    changed |= strip_object_revisions(o);
-                }
-                if changed {
-                    p.touch();
-                }
-            }
-            Block::Table(t) => {
-                strip_control_wrap_revisions(&mut t.controls);
-                for row in &mut t.rows {
-                    strip_control_wrap_revisions(&mut row.controls);
-                    for cell in &mut row.cells {
-                        strip_control_wrap_revisions(&mut cell.controls);
-                        stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
@@ -2016,10 +1987,12 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 }
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
-/// between them. Objects with text (fields, equations…) count as their text. Each token records
-/// the byte range it came from in `p`, so its output segment can take that source run's
-/// formatting. An object's flattened text (or a broken marker's placeholder) maps to the marker's
-/// own range, which is the nearest formatting the object has.
+/// between them. Objects with text (fields, equations…) count as their text, except Ruby guides
+/// which stay atomic objects so a guide formatting or reading change is tracked without losing the
+/// annotation at either endpoint. Each token records the byte range it came from in `p`, so its
+/// output segment can take that source run's formatting. An object's flattened text (or a broken
+/// marker's placeholder) maps to the marker's own range, which is the nearest formatting the
+/// object has.
 fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
     fn push(v: &mut Vec<Tok<'_>>, cur: &mut String, start: usize, end: usize, c: char, characters: bool) {
         cur.push(c);
@@ -2041,7 +2014,7 @@ fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
             continue;
         }
         match objects.next() {
-            Some(o) if o.plain_text().is_empty() => {
+            Some(o) if o.plain_text().is_empty() || matches!(o, InlineObject::Ruby { .. }) => {
                 if !cur.is_empty() {
                     v.push(Tok::Text(std::mem::take(&mut cur), cur_start..i));
                 }
