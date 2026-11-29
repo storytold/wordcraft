@@ -555,6 +555,7 @@ impl ObjectGesture {
             && hit
             && !mods.shift
             && !mods.cmd
+            && !mods.alt
             && object.member.is_none()
             && object.story == StoryRef::Body
             && matches!(hit_object(app, &object), Some(InlineObject::Image { .. }))
