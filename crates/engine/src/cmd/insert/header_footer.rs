@@ -207,16 +207,19 @@ pub(crate) fn saved_copy(s: &Session) -> Option<wordcraft_doc::Document> {
 
 /// Takes headers/footers `ids` out of the document and every section that refers to them;
 /// whether anything was taken away.
-pub(super) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> bool {
+pub(crate) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> bool {
     if ids.is_empty() {
         return false;
     }
-    let clear = |set: &mut wordcraft_doc::section::HeaderSet| {
+    let clear = |set: &mut wordcraft_doc::section::HeaderSet| -> bool {
+        let mut changed = false;
         for slot in [&mut set.default, &mut set.first, &mut set.even] {
             if slot.is_some_and(|id| ids.contains(&id)) {
                 *slot = None;
+                changed = true;
             }
         }
+        changed
     };
     clear(&mut doc.last_section.headers);
     clear(&mut doc.last_section.footers);
@@ -225,8 +228,10 @@ pub(super) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> b
             && let Ok(p) = doc.para_mut(StoryRef::Body, &path)
             && let Some(sec) = p.section.as_mut()
         {
-            clear(&mut sec.headers);
-            clear(&mut sec.footers);
+            let changed = clear(&mut sec.headers) | clear(&mut sec.footers);
+            if changed {
+                p.touch();
+            }
         }
     }
     let mut any = false;

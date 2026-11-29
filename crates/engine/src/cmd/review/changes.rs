@@ -241,7 +241,41 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Res
     Ok(())
 }
 
+/// Whether `part` is a header or footer whose entire content (every paragraph's runs and
+/// paragraph mark, including inside any tables) is marked deleted — as Compare marks a deleted
+/// section's header or footer part. Accepting all changes strips such parts before body section
+/// breaks are merged, so a surviving preceding section's headers are absorbed intact.
+fn is_wholly_deleted_hf(part: &wordcraft_doc::Part) -> bool {
+    if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
+        return false;
+    }
+    let mut saw_para = false;
+    let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
+    while let Some(block) = stack.pop() {
+        match block {
+            wordcraft_doc::Block::Para(p) => {
+                saw_para = true;
+                if p.mark.del.is_none() || !p.runs.iter().all(|r| r.props.del.is_some()) {
+                    return false;
+                }
+            }
+            wordcraft_doc::Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        stack.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
+            }
+        }
+    }
+    saw_para
+}
+
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
+    if accept {
+        let deleted_hf: Vec<u32> = s.doc.parts.iter().filter(|(_, part)| is_wholly_deleted_hf(part)).map(|(&id, _)| id).collect();
+        crate::cmd::insert::strip_headers(&mut s.doc, &deleted_hf);
+    }
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
