@@ -522,3 +522,26 @@ fn wrapped_paragraph_run_local_namespace_rpr_is_not_overridden_by_outer_rpr() {
     assert_eq!(back_p.runs[0].props.italic, Some(true));
     assert_ne!(back_p.runs[0].props.bold, Some(true));
 }
+
+#[test]
+fn encrypted_wrapped_package_reads_and_errors_cleanly() {
+    let wrapped = package(&sdt(
+        r#"<w:id w:val="201"/>"#,
+        &format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("Encrypted wrapped text."))),
+    ));
+    let enc = wordcraft_docx::encrypt_standard_for_tests(&wrapped, "secret", 128).unwrap();
+
+    assert!(matches!(wordcraft_docx::read(&enc), Err(wordcraft_docx::DocxError::PasswordRequired)));
+    assert!(matches!(wordcraft_docx::read_with_password(&enc, Some("wrong")), Err(wordcraft_docx::DocxError::WrongPassword)));
+
+    let doc = wordcraft_docx::read_with_password(&enc, Some("secret")).unwrap();
+    assert_eq!(doc.plain_text(StoryRef::Body), "Encrypted wrapped text.");
+
+    // Post-decrypt error path where normalization runs (invalid root element after normalization) still fails cleanly.
+    let bad_doc = format!(r#"<w:notADocument {NS}><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:notADocument>"#, p(&t("X")));
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", bad_doc.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    let bad_enc = wordcraft_docx::encrypt_standard_for_tests(&zw.finish().unwrap(), "secret", 128).unwrap();
+    assert!(matches!(wordcraft_docx::read_with_password(&bad_enc, Some("secret")), Err(wordcraft_docx::DocxError::NotWord(_))));
+}

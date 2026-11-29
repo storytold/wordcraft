@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, Writer};
 use craft_zip::{Archive, Compression, Limits as ZipLimits, Writer as ZipWriter};
+use zeroize::{Zeroize, Zeroizing};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const W_NS_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
@@ -23,17 +24,47 @@ const MAX_PART: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 256;
 
+/// Owned byte buffer that zeroizes itself on drop when holding decrypted plaintext.
+struct MaybeWipe {
+    bytes: Vec<u8>,
+    wipe: bool,
+}
+
+impl MaybeWipe {
+    fn new(bytes: Vec<u8>, wipe: bool) -> Self {
+        Self { bytes, wipe }
+    }
+}
+
+impl Drop for MaybeWipe {
+    fn drop(&mut self) {
+        if self.wipe {
+            self.bytes.zeroize();
+        }
+    }
+}
+
 /// Normalize a `.docx` ZIP package if any XML story part has WordprocessingML elements nested
 /// inside `<w:t>` or `<w:delText>`. Returns `None` when nothing needed normalization (or if
 /// the archive cannot be safely rewritten), letting `craft-docx` read the original bytes.
 pub(crate) fn normalize_package(bytes: &[u8]) -> Option<Vec<u8>> {
+    normalize_package_inner(bytes, false)
+}
+
+/// Same as [`normalize_package`], wrapping the resulting plaintext package in [`Zeroizing`] and
+/// wiping intermediate decrypted part buffers on drop (including error paths).
+pub(crate) fn normalize_package_encrypted(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    normalize_package_inner(bytes, true).map(Zeroizing::new)
+}
+
+fn normalize_package_inner(bytes: &[u8], wipe: bool) -> Option<Vec<u8>> {
     let limits = ZipLimits { max_entries: MAX_ENTRIES, max_total_bytes: MAX_TOTAL };
     let mut scan = Archive::open(bytes, limits).ok()?;
     if scan.has_duplicate_names() {
         return None;
     }
 
-    let mut replacements: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut replacements: HashMap<usize, MaybeWipe> = HashMap::new();
     for i in 0..scan.len() {
         if scan.entry_is_dir(i).ok()? == Some(true) {
             continue;
@@ -44,11 +75,12 @@ pub(crate) fn normalize_package(bytes: &[u8]) -> Option<Vec<u8>> {
         if !is_candidate_xml_part(&name) {
             continue;
         }
-        let Ok(Some(data)) = scan.read_virtual_index(i, MAX_PART) else {
+        let Ok(Some(raw)) = scan.read_virtual_index(i, MAX_PART) else {
             continue;
         };
-        if let Some(fixed) = normalize_xml(&data) {
-            replacements.insert(i, fixed);
+        let data = MaybeWipe::new(raw, wipe);
+        if let Some(fixed) = normalize_xml(&data.bytes) {
+            replacements.insert(i, MaybeWipe::new(fixed, wipe));
         }
     }
 
@@ -64,11 +96,11 @@ pub(crate) fn normalize_package(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         let name = src.virtual_entry_name(i).ok()??;
         if let Some(fixed) = replacements.remove(&i) {
-            dst.add(&name, &fixed, Compression::Deflated).ok()?;
+            dst.add(&name, &fixed.bytes, Compression::Deflated).ok()?;
         } else {
-            let data = src.read_virtual_index(i, MAX_PART).ok()??;
+            let data = MaybeWipe::new(src.read_virtual_index(i, MAX_PART).ok()??, wipe);
             let comp = if src.is_stored(&name) == Some(true) { Compression::Stored } else { Compression::Deflated };
-            dst.add(&name, &data, comp).ok()?;
+            dst.add(&name, &data.bytes, comp).ok()?;
         }
     }
     dst.finish().ok()

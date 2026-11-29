@@ -62,11 +62,12 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
     };
 
     if is_encrypted(bytes) {
-        let decrypted = decrypt(bytes, opts.password)?;
-        let normalized = text_wrap::normalize_package(&decrypted);
+        let decrypted = zeroize::Zeroizing::new(decrypt(bytes, opts.password)?);
+        let normalized = text_wrap::normalize_package_encrypted(&decrypted);
         let shared_opts =
             craft_docx::ReadOptions { password: None, chunks: opts.chunks.as_ref().map(|_| &bridge_importer as craft_docx::ChunkImporter) };
-        let shared = craft_docx::read_with(normalized.as_deref().unwrap_or(&decrypted), &shared_opts)?;
+        let package_bytes = normalized.as_deref().map_or(decrypted.as_slice(), Vec::as_slice);
+        let shared = craft_docx::read_with(package_bytes, &shared_opts)?;
         return from_shared_model(shared);
     }
 
