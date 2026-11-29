@@ -362,13 +362,35 @@ fn table_borders(t: &Table, style: Option<&TableStyleProps>) -> Borders {
 /// The borders the layout draws for cell `ci` of row `ri`, before a right-to-left table mirrors
 /// them: the cell's own, then its row's table property exceptions, then the table style's
 /// conditional parts it is in, then the table's outer or inside borders. Home › Borders toggles
-/// on these, so a line the table style shows counts as shown (#7874).
+/// on these, so a line the table style shows counts as shown (#7874). For many cells of one
+/// table, [`CellBorders`] resolves the table's part once.
 pub fn cell_borders(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Borders {
-    let Some(cell) = t.rows.get(ri).and_then(|row| row.cells.get(ci)) else { return Borders::default() };
-    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
-    let (g, span, ncols) = (t.grid_col(ri, ci), cell.span(), grid_cols(t).max(1));
-    let look = style.as_ref().map(|st| region_look(st, region_of(t, Some(st), ri, g, span, ncols)));
-    resolved_cell_borders(t, ri, ci, (g, span, ncols), look.as_ref().map(|l| l.borders.as_slice()), table_borders(t, style.as_ref()))
+    CellBorders::new(doc, t).of(ri, ci)
+}
+
+/// [`cell_borders`] for the cells of one table: its style, borders and grid width resolved once.
+pub struct CellBorders<'a> {
+    t: &'a Table,
+    style: Option<TableStyleProps>,
+    tborders: Borders,
+    ncols: usize,
+}
+
+impl<'a> CellBorders<'a> {
+    pub fn new(doc: &wordcraft_doc::Document, t: &'a Table) -> Self {
+        let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+        let tborders = table_borders(t, style.as_ref());
+        CellBorders { t, style, tborders, ncols: grid_cols(t).max(1) }
+    }
+
+    /// The borders cell `ci` of row `ri` draws, as [`cell_borders`] gives them.
+    pub fn of(&self, ri: usize, ci: usize) -> Borders {
+        let t = self.t;
+        let Some(cell) = t.rows.get(ri).and_then(|row| row.cells.get(ci)) else { return Borders::default() };
+        let (g, span) = (t.grid_col(ri, ci), cell.span());
+        let look = self.style.as_ref().map(|st| region_look(st, region_of(t, Some(st), ri, g, span, self.ncols)));
+        resolved_cell_borders(t, ri, ci, (g, span, self.ncols), look.as_ref().map(|l| l.borders.as_slice()), self.tborders)
+    }
 }
 
 /// [`cell_borders`] for cell `ci` of row `ri`, which starts at grid column `g` and is `span`

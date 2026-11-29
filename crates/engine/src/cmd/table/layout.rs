@@ -323,7 +323,8 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
         })
         .collect();
     // Whether cell (`r`, `c`) draws a line on side `i`, its own or one the table or its style gives it.
-    let draws = |r: usize, c: usize, i: usize| side(&wordcraft_layout::cell_borders(&s.doc, t, r, c), i).is_some_and(|x| x.is_visible());
+    let resolved = wordcraft_layout::CellBorders::new(&s.doc, t);
+    let draws = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).is_some_and(|x| x.is_visible());
     // One side is taken off when a line already shows all along that edge, drawn by the cells
     // there or by every cell beyond them, as the button toggles.
     let shown = one_side.is_some_and(|i| {
