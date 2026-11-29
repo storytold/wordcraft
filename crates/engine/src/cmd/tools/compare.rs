@@ -1817,22 +1817,120 @@ enum Tok<'a> {
     Obj(&'a InlineObject, std::ops::Range<usize>),
 }
 
-/// What a comparison sees of a token: the text as the options say, an object with the text of
-/// the text boxes it shows instead of their story ids (each document numbers its own stories).
+/// Maximum nested text-box recursion depth when expanding comparison keys for inline objects.
+const MAX_OBJ_KEY_DEPTH: usize = 32;
+
+/// What a comparison sees of a token: the text as the options say, or an inline object with its
+/// referenced text box stories expanded recursively (including nested shapes and text boxes)
+/// instead of raw story ids (each document numbers its own stories).
 #[derive(PartialEq)]
 enum Key {
     Text(String),
-    Obj(Box<InlineObject>, Vec<String>),
+    Obj(ObjKey),
 }
 
-/// Computes a comparison key for an inline object, taking text box content from `parts` into account.
+#[derive(PartialEq)]
+struct ObjKey {
+    obj: Box<InlineObject>,
+    stories: Vec<PartKey>,
+}
+
+#[derive(PartialEq)]
+enum PartKey {
+    Expanded { body: wordcraft_doc::TextBody, blocks: Vec<BlockKey> },
+    Opaque(u32),
+}
+
+#[derive(PartialEq)]
+enum BlockKey {
+    Para { text: String, objects: Vec<ObjKey> },
+    Table(Vec<Vec<Vec<BlockKey>>>),
+    RawTable(Box<wordcraft_doc::table::Table>),
+}
+
+/// Normalizes preserved VML shell metadata on `o` (and any group children) for semantic equality
+/// checks so XML attribute ordering and equivalent numeric/boolean spellings (e.g. `80pt` vs
+/// `80.0pt`, `f` vs `false`) match while real attribute/property changes stay distinct.
+fn canonicalize_vml_for_key(o: &mut InlineObject) {
+    match o {
+        InlineObject::Shape { extra, .. } => {
+            if let Some(vml) = &mut extra.vml {
+                let (shell_a, shell_b) = vml.shell_key();
+                *vml = Arc::new(wordcraft_doc::connector::VmlShape {
+                    before_txbx: shell_a.to_string(),
+                    after_txbx: shell_b.map(str::to_string),
+                    baseline: String::new(),
+                    canonical_shell: String::new(),
+                });
+            }
+        }
+        InlineObject::Group { children, .. } => {
+            for child in children {
+                canonicalize_vml_for_key(&mut child.obj);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Computes a comparison key for an inline object, recursively including nested text box stories.
 fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
-    let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
-    let mut o = o.clone();
-    for story in o.text_box_slots() {
+    let mut visited = std::collections::HashSet::new();
+    Key::Obj(obj_key_inner(parts, o, 0, &mut visited))
+}
+
+fn obj_key_inner(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    o: &InlineObject,
+    depth: usize,
+    visited: &mut std::collections::HashSet<u32>,
+) -> ObjKey {
+    let stories = o.text_boxes().into_iter().map(|id| part_key(parts, id, depth, visited)).collect();
+    let mut clean = o.clone();
+    for story in clean.text_box_slots() {
         *story = None;
     }
-    Key::Obj(Box::new(o), texts)
+    canonicalize_vml_for_key(&mut clean);
+    ObjKey { obj: Box::new(clean), stories }
+}
+
+fn part_key(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    id: u32,
+    depth: usize,
+    visited: &mut std::collections::HashSet<u32>,
+) -> PartKey {
+    if depth >= MAX_OBJ_KEY_DEPTH || !visited.insert(id) {
+        return PartKey::Opaque(id);
+    }
+    let out = match parts.get(&id) {
+        Some(part) => PartKey::Expanded { body: part.body, blocks: part.blocks.iter().map(|b| block_key(parts, b, depth + 1, 0, visited)).collect() },
+        None => PartKey::Opaque(id),
+    };
+    visited.remove(&id);
+    out
+}
+
+fn block_key(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    b: &Block,
+    depth: usize,
+    table_depth: usize,
+    visited: &mut std::collections::HashSet<u32>,
+) -> BlockKey {
+    match b {
+        Block::Para(p) => {
+            let objects = p.objects.iter().map(|o| obj_key_inner(parts, o, depth, visited)).collect();
+            BlockKey::Para { text: p.text.clone(), objects }
+        }
+        Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(
+            t.rows
+                .iter()
+                .map(|r| r.cells.iter().map(|c| c.blocks.iter().map(|cb| block_key(parts, cb, depth, table_depth + 1, visited)).collect()).collect())
+                .collect(),
+        ),
+        Block::Table(t) => BlockKey::RawTable(Box::new(t.clone())),
+    }
 }
 
 /// Normalized plain-text prefixes immediately preceding each `NoteRef` in `p`.
@@ -2013,8 +2111,8 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
 }
 
 /// Non-text shell of a text-bearing legacy VML shape (`extra.vml` with a textbox slot and an
-/// unlinked `TextBox` story), used to recognize when two VML shapes differ only in their textbox
-/// text and should be marked in place instead of replaced whole-shape.
+/// unlinked `TextBox` story), canonicalized so semantically equivalent VML markup (attribute order,
+/// numeric/boolean spelling) pairs in place instead of replacing the whole shape.
 fn vml_textbox_shell(
     parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
     o: &InlineObject,
@@ -2030,6 +2128,7 @@ fn vml_textbox_shell(
     if let InlineObject::Shape { story, .. } = &mut shell {
         *story = None;
     }
+    canonicalize_vml_for_key(&mut shell);
     Some((shell, part.body))
 }
 

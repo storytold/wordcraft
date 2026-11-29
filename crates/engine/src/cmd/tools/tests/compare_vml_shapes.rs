@@ -179,6 +179,14 @@ fn vml_shape_with_non_text_property_change_replaces_whole_shape_preserving_vml()
 
     assert_eq!(out_xml.matches("<w:pict>").count(), 2, "{out_xml}");
     assert!(!out_xml.contains("wps:wsp") && !out_xml.contains("000000"), "no DrawingML or spurious fill: {out_xml}");
+    // #6257 finding 5: wholesale replacement must not duplicate shape IDs or o:spid in the marked file.
+    let (ids, spids) = vml_rect_ids(&out_xml);
+    assert_eq!(ids.len(), 2, "{ids:?}: {out_xml}");
+    assert_ne!(ids[0], ids[1], "duplicate VML shape id in marked document: {ids:?}");
+    assert_eq!(ids[1], "Rect1", "live/inserted copy should keep original id: {ids:?}");
+    assert_eq!(spids.len(), 2, "{spids:?}: {out_xml}");
+    assert_ne!(spids[0], spids[1], "duplicate VML o:spid in marked document: {spids:?}");
+    assert_eq!(spids[1], "_x0000_s1026", "live/inserted copy should keep original o:spid: {spids:?}");
 
     for (cmd, want_text, want_w) in [("review.acceptAll", "Status approved", 300.0), ("review.rejectAll", "Status pending", 200.0)] {
         let mut reopened = Session::new(wordcraft_docx::read(&out_bytes).unwrap());
@@ -251,5 +259,135 @@ fn vml_shape_edited_alongside_surrounding_paragraph_text_stays_in_place() {
         let resolved = body_shapes(&reopened.doc);
         assert_eq!(resolved.len(), 1, "{cmd}: {resolved:?}");
         assert_eq!(reopened.doc.plain_text(StoryRef::Part(resolved[0].2.unwrap())), want_box, "{cmd}");
+    }
+}
+
+fn vml_rect_ids(xml: &str) -> (Vec<String>, Vec<String>) {
+    fn attr_val<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let needle = format!(r#" {name}=""#);
+        let rest = tag.split_once(&needle)?.1;
+        Some(rest.split_once('"')?.0)
+    }
+    let mut ids = Vec::new();
+    let mut spids = Vec::new();
+    for chunk in xml.split("<v:rect").skip(1) {
+        let tag = chunk.split_once('>').map_or(chunk, |(head, _)| head);
+        if let Some(id) = attr_val(tag, "id") {
+            ids.push(id.to_string());
+        }
+        if let Some(spid) = attr_val(tag, "o:spid") {
+            spids.push(spid.to_string());
+        }
+    }
+    (ids, spids)
+}
+
+#[test]
+fn nested_vml_textbox_edit_is_diffed_in_place_and_reject_restores_original() {
+    // #6257 finding 1: editing text inside a VML shape nested inside another VML shape's textbox
+    // must not be bypassed by the outer object equality check; Reject All must restore original.
+    let nested = |inner_text: &str| {
+        format!(
+            concat!(
+                r#"<w:p><w:r><w:pict><v:rect style="width:200pt;height:80pt" filled="f">"#,
+                r#"<v:textbox><w:txbxContent><w:p><w:r><w:t>Status pending</w:t></w:r>"#,
+                r#"<w:r><w:pict><v:rect style="width:80pt;height:30pt" filled="f">"#,
+                r#"<v:textbox><w:txbxContent><w:p><w:r><w:t>{inner_text}</w:t></w:r></w:p></w:txbxContent></v:textbox>"#,
+                r#"</v:rect></w:pict></w:r>"#,
+                r#"</w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"#,
+            ),
+            inner_text = inner_text,
+        )
+    };
+    let base = build_vml_docx(&nested("Else"));
+    let rev = build_vml_docx(&nested("Status approved"));
+
+    let (s, out_bytes, out_xml) = compare_baseline(&base, &rev, "wc-6257-nested");
+
+    // Outer shape stays in place; inner shape stays in place with tracked text revisions.
+    let outer = body_shapes(&s.doc);
+    assert_eq!(outer.len(), 1, "outer shape stays in place: {outer:?}");
+    assert!(!outer[0].0 && !outer[0].1, "outer shape anchor unmarked: {outer:?}");
+    let outer_sid = outer[0].2.unwrap();
+    let outer_para = s.doc.parts.get(&outer_sid).unwrap().blocks[0].as_para().unwrap();
+    assert_eq!(outer_para.objects.len(), 1, "inner shape stays in place: {:?}", outer_para.objects);
+    let InlineObject::Shape { story: Some(inner_sid), .. } = &outer_para.objects[0] else {
+        panic!("expected inner shape: {:?}", outer_para.objects);
+    };
+    let inner_runs = shape_story_runs(&s.doc, *inner_sid);
+    assert!(inner_runs.iter().any(|(t, _, del)| t == "Else" && *del), "inner del missing: {inner_runs:?}");
+    assert!(inner_runs.iter().any(|(t, ins, _)| t.contains("Status") && *ins), "inner ins missing: {inner_runs:?}");
+    assert_eq!(out_xml.matches("<w:pict>").count(), 2, "1 outer + 1 inner pict: {out_xml}");
+    assert!(!out_xml.contains("wps:wsp") && !out_xml.contains("<w:drawing"), "{out_xml}");
+
+    for (cmd, want_inner) in [("review.acceptAll", "Status approved"), ("review.rejectAll", "Else")] {
+        let mut reopened = Session::new(wordcraft_docx::read(&out_bytes).unwrap());
+        reopened.run(cmd, &json!({})).unwrap();
+        let resolved_outer = body_shapes(&reopened.doc);
+        assert_eq!(resolved_outer.len(), 1, "{cmd}: {resolved_outer:?}");
+        let osid = resolved_outer[0].2.unwrap();
+        assert_eq!(reopened.doc.plain_text(StoryRef::Part(osid)), "Status pending", "{cmd}");
+        let op = reopened.doc.parts.get(&osid).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(op.objects.len(), 1, "{cmd}: {:?}", op.objects);
+        let InlineObject::Shape { story: Some(isid), .. } = &op.objects[0] else { panic!() };
+        assert_eq!(reopened.doc.plain_text(StoryRef::Part(*isid)), want_inner, "{cmd}");
+    }
+}
+
+#[test]
+fn semantically_equivalent_vml_shells_pair_in_place_while_real_edits_replace_whole() {
+    // #6257 finding 4: reordered attributes and equivalent numeric/boolean spellings must pair in
+    // place on text-only edits, while real attribute additions (stroked="f", title="...") must
+    // trigger whole-shape replacement so Accept/Reject recover each side's attributes.
+    let base_rect = r#"<w:p><w:r><w:pict><v:rect style="width:80pt;height:30pt" filled="f"><v:textbox><w:txbxContent><w:p><w:r><w:t>Status pending</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"#;
+    let base = build_vml_docx(base_rect);
+
+    for (label, rev_open) in [
+        ("attr-order", r#"<v:rect filled="f" style="width:80pt;height:30pt">"#),
+        ("numeric-and-bool", r#"<v:rect style="height:30.00pt; width:80.0pt;" filled="false">"#),
+    ] {
+        let rev = build_vml_docx(&format!(
+            "<w:p><w:r><w:pict>{rev_open}<v:textbox><w:txbxContent><w:p><w:r><w:t>Status approved</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"
+        ));
+        let (s, out_bytes, out_xml) = compare_baseline(&base, &rev, &format!("wc-6257-{label}"));
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 1, "{label}: must pair in place: {shapes:?}");
+        assert!(!shapes[0].0 && !shapes[0].1, "{label}: anchor must be unmarked: {shapes:?}");
+        assert_eq!(
+            shape_story_runs(&s.doc, shapes[0].2.unwrap()),
+            vec![("Status ".into(), false, false), ("pending".into(), false, true), ("approved".into(), true, false)],
+            "{label}",
+        );
+        assert_eq!(out_xml.matches("<w:pict>").count(), 1, "{label}: {out_xml}");
+        for (cmd, want) in [("review.acceptAll", "Status approved"), ("review.rejectAll", "Status pending")] {
+            let mut reopened = Session::new(wordcraft_docx::read(&out_bytes).unwrap());
+            reopened.run(cmd, &json!({})).unwrap();
+            let resolved = body_shapes(&reopened.doc);
+            assert_eq!(resolved.len(), 1, "{label} {cmd}");
+            assert_eq!(reopened.doc.plain_text(StoryRef::Part(resolved[0].2.unwrap())), want, "{label} {cmd}");
+        }
+    }
+
+    for (label, rev_open, marker) in [
+        ("stroked-off", r#"<v:rect style="width:80.0pt; height:30pt" filled="f" stroked="f">"#, r#"stroked="f""#),
+        ("title-added", r#"<v:rect style="width:80pt;height:30pt" filled="f" title="Live title">"#, r#"title="Live title""#),
+    ] {
+        let rev = build_vml_docx(&format!(
+            "<w:p><w:r><w:pict>{rev_open}<v:textbox><w:txbxContent><w:p><w:r><w:t>Status pending</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"
+        ));
+        let (s, out_bytes, out_xml) = compare_baseline(&base, &rev, &format!("wc-6257-{label}"));
+        let shapes = body_shapes(&s.doc);
+        assert_eq!(shapes.len(), 2, "{label}: real attribute change must replace whole shape: {shapes:?}");
+        assert_eq!(out_xml.matches("<w:pict>").count(), 2, "{label}: {out_xml}");
+
+        let mut acc = Session::new(wordcraft_docx::read(&out_bytes).unwrap());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        let acc_xml = read_doc_xml(&wordcraft_docx::write(&acc.doc).unwrap());
+        assert!(acc_xml.contains(marker), "{label} accept must retain {marker}: {acc_xml}");
+
+        let mut rej = Session::new(wordcraft_docx::read(&out_bytes).unwrap());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        let rej_xml = read_doc_xml(&wordcraft_docx::write(&rej.doc).unwrap());
+        assert!(!rej_xml.contains(marker), "{label} reject must restore original without {marker}: {rej_xml}");
     }
 }
