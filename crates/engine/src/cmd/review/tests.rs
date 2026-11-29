@@ -387,6 +387,24 @@ fn enter_after_a_commented_word_still_autocorrects_it() {
     assert_eq!(s.doc.body.iter().filter(|b| b.as_para().is_some()).count(), 2, "a new paragraph follows");
 }
 
+/// Enter at the very start of a paragraph whose first cell is a comment end must split after the
+/// marker, not move the whole marked range into the new paragraph.
+#[test]
+fn enter_at_a_leading_comment_end_splits_after_it() {
+    let mut s = Session::new(Document::from_text("body"));
+    s.doc
+        .para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(0, InlineObject::CommentEnd { id: 1 }, &wordcraft_doc::CharProps::default())
+        .unwrap();
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let first = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(first.objects_with_offsets().any(|(_, o)| matches!(o, InlineObject::CommentEnd { .. })), "marker stays in the first paragraph");
+    let second = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(second.text, "body", "the text moves to the new paragraph");
+}
+
 /// #1055: the caret's own comment is the one whose range holds it, not any in its paragraph.
 #[test]
 fn comment_range_at_caret_needs_the_caret_inside_the_range() {

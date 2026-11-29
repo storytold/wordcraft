@@ -170,8 +170,10 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
         }
         crate::cmd::tools::autocorrect_word(s, true)?;
         s.autocap.take_if(|c| c.depth == u64::MAX);
-        at = s.doc.past_end_markers(&s.sel.focus);
     }
+    // Apply on every path, including a caret at offset 0 holding a leading end marker: the split
+    // must land after the markers, or the whole marked range moves into the new paragraph.
+    at = s.doc.past_end_markers(&s.sel.focus);
     let new = split_para(s, &at)?;
     s.sel = Selection::caret(new);
     s.goal_x = None;
