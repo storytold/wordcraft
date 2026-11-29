@@ -104,35 +104,35 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
 /// (typed paragraphs, one undo step for all) no extra snapshot is taken.
 fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
     crate::cmd::controls::prepare_edit(s)?;
-    // Breaking the paragraph at a comment's end marker must not extend its marked range.
-    if s.sel.is_collapsed() {
-        s.sel = Selection::caret(s.doc.past_end_markers(&s.sel.focus));
-    }
+    // Leave the caret where the word ends: AutoCorrect below must read that word, and an end
+    // marker is U+FFFC, which would otherwise hide the word boundary. The paragraph split uses
+    // `split_at`, past the markers, so the new text stays outside a comment's marked range.
     if let Some(text) = sample_text(s) {
         let end = s.sel.focus.clone();
         s.sel = Selection { anchor: Pos { off: 0, ..end.clone() }, focus: end };
         return type_text(s, &text);
     }
     let mut at = delete_selection(s)?;
-    let auto = border_line(s, &at)
+    let split_at = s.doc.past_end_markers(&at);
+    let auto = border_line(s, &split_at)
         .map(EnterAutoFormat::Border)
-        .or_else(|| table_line(s, &at).map(EnterAutoFormat::Table))
-        .or_else(|| heading_line(s, &at).map(EnterAutoFormat::Heading));
+        .or_else(|| table_line(s, &split_at).map(EnterAutoFormat::Table))
+        .or_else(|| heading_line(s, &split_at).map(EnterAutoFormat::Heading));
     if let Some(auto) = auto {
         // Word: Undo right after reverts only the AutoFormat, so the typed characters come back
         // and the Enter stays. Record that plain Enter as its own undo step.
         let plain = if undo_step {
             let (doc, sel) = (s.doc.clone(), s.sel.clone());
-            let new = split_para(s, &at)?;
+            let new = split_para(s, &split_at)?;
             s.sel = Selection::caret(new);
             Some((std::mem::replace(&mut s.doc, doc), std::mem::replace(&mut s.sel, sel)))
         } else {
             None
         };
         match auto {
-            EnterAutoFormat::Border(line) => apply_border_line(s, &at, line)?,
-            EnterAutoFormat::Table(cols) => apply_table_line(s, &at, &cols)?,
-            EnterAutoFormat::Heading(level) => apply_heading_line(s, &at, level)?,
+            EnterAutoFormat::Border(line) => apply_border_line(s, &split_at, line)?,
+            EnterAutoFormat::Table(cols) => apply_table_line(s, &split_at, &cols)?,
+            EnterAutoFormat::Heading(level) => apply_heading_line(s, &split_at, level)?,
         }
         s.goal_x = None;
         if let Some((plain_doc, plain_sel)) = plain {
@@ -150,12 +150,13 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
             crate::cmd::tools::autocorrect_word(s, true)?;
             s.autocap.take_if(|c| c.depth == u64::MAX);
             let (done_doc, done_sel) = (std::mem::replace(&mut s.doc, doc), std::mem::replace(&mut s.sel, sel));
-            let new = split_para(s, &at)?;
+            let new = split_para(s, &split_at)?;
             let c = s.doc.para_at(&new).map(|p| p.mark.clone()).unwrap_or_default();
             s.sel = Selection::caret(new);
             let plain_doc = std::mem::replace(&mut s.doc, done_doc);
             let plain_sel = std::mem::replace(&mut s.sel, done_sel);
-            let new = split_para(s, &s.sel.focus.clone())?;
+            let at_after = s.doc.past_end_markers(&s.sel.focus);
+            let new = split_para(s, &at_after)?;
             let p = s.doc.para_mut(new.story, &new.path)?;
             // The new paragraph is formatted as after a plain Enter (the closing mark's
             // formatting, or none when the next style starts afresh); its mark keeps its revisions.
@@ -169,7 +170,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
         }
         crate::cmd::tools::autocorrect_word(s, true)?;
         s.autocap.take_if(|c| c.depth == u64::MAX);
-        at = s.sel.focus.clone();
+        at = s.doc.past_end_markers(&s.sel.focus);
     }
     let new = split_para(s, &at)?;
     s.sel = Selection::caret(new);

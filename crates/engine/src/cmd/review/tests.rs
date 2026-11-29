@@ -367,6 +367,26 @@ fn typing_skips_alternating_comment_and_field_end_markers() {
     assert!(p.text.ends_with("Xabc"), "typed text follows the markers: {:?}", p.text);
 }
 
+/// Enter must still finish the word that ends at a comment's end marker, while splitting after
+/// the marker so the new paragraph stays outside the marked range.
+#[test]
+fn enter_after_a_commented_word_still_autocorrects_it() {
+    let mut s = Session::new(Document::from_text("teh"));
+    // An end marker alone stands for a comment that started in an earlier paragraph; the word
+    // before it must still be finished by AutoCorrect on Enter.
+    s.doc
+        .para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(3, InlineObject::CommentEnd { id: 1 }, &wordcraft_doc::CharProps::default())
+        .unwrap();
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 3}})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let first = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(first.text.to_lowercase().contains("the"), "the typo is still corrected: {:?}", first.text);
+    assert!(first.objects_with_offsets().any(|(_, o)| matches!(o, InlineObject::CommentEnd { .. })), "marker stays in the first paragraph");
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_para().is_some()).count(), 2, "a new paragraph follows");
+}
+
 /// #1055: the caret's own comment is the one whose range holds it, not any in its paragraph.
 #[test]
 fn comment_range_at_caret_needs_the_caret_inside_the_range() {
