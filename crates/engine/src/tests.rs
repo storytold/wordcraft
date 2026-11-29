@@ -14410,6 +14410,49 @@ fn inspect_cuts_a_multibyte_range_field_result_at_2000_characters() {
     assert_eq!((bib["result"].as_str(), &bib["resultTruncated"]), (Some(want.as_str()), &json!(true)));
 }
 
+/// A range field whose markers hold only spaces and a text box gives the box's text in
+/// `document.inspect`, cut at 2000 characters and marked when it is cut.
+#[test]
+fn inspect_gives_a_range_field_its_text_box_text() {
+    use wordcraft_doc::{CharProps, InlineObject, Paragraph, PartKind, para_block};
+    let mut s = s();
+    let id = run(&mut s, "insert.pageNumber", json!({}))["story"].as_u64().unwrap();
+    let key = u32::try_from(id).unwrap();
+    let c = CharProps::default();
+    let range = |s: &mut crate::Session, instr: &str, text: &str| {
+        let story = s.doc.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
+        let shape = InlineObject::Shape {
+            kind: wordcraft_doc::para::ShapeKind::TextBox,
+            w: 72.0,
+            h: 36.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.75,
+            float: Default::default(),
+            story: Some(story),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let mut p = Paragraph::new();
+        p.insert_object(0, InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false }, &c).unwrap();
+        p.insert_text(p.len(), "  ", &c).unwrap();
+        p.insert_object(p.len(), shape, &c).unwrap();
+        p.insert_object(p.len(), InlineObject::FieldEnd, &c).unwrap();
+        para_block(p)
+    };
+    let short = range(&mut s, "TOC", "Boxed");
+    let long = range(&mut s, "BIBLIOGRAPHY", &"b".repeat(2500));
+    s.doc.parts.get_mut(&key).unwrap().blocks.extend([short, long]);
+    let doc = run(&mut s, "document.inspect", json!({}));
+    let part = doc["parts"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+    let fields = part["fields"].as_array().unwrap();
+    let toc = fields.iter().find(|f| f["code"] == "TOC").unwrap();
+    assert_eq!((toc["result"].as_str(), toc.get("resultTruncated")), (Some("Boxed"), None), "{fields:?}");
+    let bib = fields.iter().find(|f| f["code"] == "BIBLIOGRAPHY").unwrap();
+    assert_eq!((bib["result"].as_str(), &bib["resultTruncated"]), (Some("b".repeat(2000).as_str()), &json!(true)));
+}
+
 /// #4467 review: a field name in lower case is a page field all the same, and a field in a table
 /// nested deeper than `document.inspect` walks (8 tables) is left out with `fieldsTruncated`.
 #[test]

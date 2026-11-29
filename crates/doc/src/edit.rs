@@ -1197,6 +1197,7 @@ impl Document {
             let mut possible_box = false;
             let mut first_object = start_object;
             let is_box = |o: &crate::para::InlineObject| {
+                crate::work::steps(1);
                 o.text_boxes().into_iter().any(|id| {
                     crate::work::steps(1);
                     self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
@@ -1204,26 +1205,41 @@ impl Document {
             };
             let mut body_text = false;
             self.each_para_in_range(&a, &b, &mut |p, from, to, depth| {
-                let mut k = first_object.take();
-                // A paragraph with no text box anywhere is passed over without reading its text;
-                // in one with a text box, only the objects between `from` and `to` count, and
-                // real text before them settles the result as the body's.
-                if !p.objects.iter().any(&is_box) {
+                let hint = first_object.take();
+                let span = p.text.get(from..to.min(p.text.len())).unwrap_or_default();
+                // A paragraph without objects cannot supply a text box. Leading real text
+                // settles the result before later paragraphs are read.
+                if p.objects.is_empty() {
+                    if depth <= 16
+                        && span.starts_with(|c: char| {
+                            crate::work::steps(1);
+                            c != OBJ && !c.is_whitespace()
+                        })
+                    {
+                        body_text = true;
+                        return false;
+                    }
                     return true;
                 }
-                for c in p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars() {
-                    crate::work::steps(1);
-                    if c != OBJ {
-                        if depth <= 16 && !c.is_whitespace() {
+                let start = hint.unwrap_or_else(|| crate::text_walk::object_index_before(p, from));
+                let mut offsets = span.chars();
+                let mut next_object = start;
+                for (k, o) in p.objects.iter().enumerate().skip(start) {
+                    let boxed = is_box(o);
+                    if !boxed && o.plain_text().is_empty() {
+                        continue;
+                    }
+                    while next_object <= k {
+                        let Some(c) = offsets.next() else { return true };
+                        crate::work::steps(1);
+                        if c == OBJ {
+                            next_object += 1;
+                        } else if depth <= 16 && !c.is_whitespace() {
                             body_text = true;
                             return false;
                         }
-                        continue;
                     }
-                    let k = k.get_or_insert_with(|| crate::text_walk::object_index_before(p, from));
-                    let o = p.objects.get(*k);
-                    *k += 1;
-                    if o.is_some_and(&is_box) {
+                    if boxed {
                         possible_box = true;
                         return false;
                     }

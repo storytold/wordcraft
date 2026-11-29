@@ -700,6 +700,8 @@ fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<Valu
 /// listed as [`story_fields`] lists inline ones, after them; the result is the text between the
 /// markers as it is, at most [`MAX_RANGE_RESULT`] characters of it (`resultTruncated` when it is
 /// cut: a bibliography or a long TOC). False when a limit cut the list short.
+/// Empty or whitespace-only text between the markers gives the range's nonempty text-box
+/// content instead, with the same character limit.
 /// `text_boxes` is whether the document has any text-box part.
 fn range_fields(doc: &Document, story: StoryRef, text_boxes: bool, out: &mut Vec<Value>) -> bool {
     for r in doc.field_ranges(story) {

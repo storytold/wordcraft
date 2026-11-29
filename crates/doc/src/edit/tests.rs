@@ -147,6 +147,10 @@ fn range_text_is_the_start_of_the_copied_text() {
     assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 3), Some(("Bøx".into(), true)));
     assert_eq!(d.range_text(&Pos::body(1, 0), &Pos::body(1, 4), 9), Some(("x".into(), false)));
     assert_range_text_is_the_copied_text(&d);
+    // A box longer than a range field's 2000-character limit gives its first 2000 characters.
+    let mut d = doc(&[""]);
+    text_box(&mut d, &Pos::body(0, 0), &"b".repeat(2500));
+    assert_eq!(d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 2000), Some(("b".repeat(2000), true)));
     // More spaces than the limit before a box still give the box's text; real text after them
     // gives the body's.
     let mut d = doc(&["   ", "  y"]);
@@ -471,6 +475,75 @@ fn range_text_reads_no_further_than_its_limit() {
         steps
     };
     assert_eq!(box_trailing_table_cost(true), box_trailing_table_cost(false));
+}
+
+#[test]
+fn range_text_work_does_not_grow_with_objects_outside_fields() {
+    let cost = |outside: usize, inside_box: bool| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let field =
+            InlineObject::Field { instr: "AUTHOR".into(), result: "Outside".into(), locked: false, dirty: false, code: false, form: String::new() };
+        let mut at = 0;
+        for _ in 0..outside {
+            d.insert_object(&Pos::body(0, at), field.clone(), &props).unwrap();
+            at += OBJ.len_utf8();
+        }
+        for _ in 0..8 {
+            d.insert_object(&Pos::body(0, at), InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &props).unwrap();
+            at += OBJ.len_utf8();
+            d.insert_text(&Pos::body(0, at), &" ".repeat(3000), &props).unwrap();
+            at += 3000;
+            if inside_box {
+                text_box(&mut d, &Pos::body(0, at), "Inside");
+                at += OBJ.len_utf8();
+            }
+            d.insert_object(&Pos::body(0, at), InlineObject::FieldEnd, &props).unwrap();
+            at += OBJ.len_utf8();
+        }
+        for _ in 0..outside {
+            d.insert_object(&Pos::body(0, at), field.clone(), &props).unwrap();
+            at += OBJ.len_utf8();
+        }
+        text_box(&mut d, &Pos::body(0, at), "Outside");
+        let ranges = d.field_ranges(StoryRef::Body);
+        assert_eq!(ranges.len(), 8);
+        let want = if inside_box { ("Inside".into(), false) } else { (" ".repeat(2000), true) };
+        crate::work::count(|| {
+            for range in &ranges {
+                let from = Pos { off: range.start.off + OBJ.len_utf8(), ..range.start.clone() };
+                assert_eq!(d.range_text_with_hints(&from, &range.end, 2000, Some(range.start_object + 1), Some(true)), Some(want.clone()));
+            }
+        })
+    };
+    for inside_box in [false, true] {
+        assert_eq!(cost(1024, inside_box), cost(128, inside_box));
+    }
+}
+
+/// Spaces in a paragraph whose objects hold no text box cost the same however many there are,
+/// with few or many objects outside the range and a text box elsewhere in the document.
+#[test]
+fn range_text_skips_spaces_in_a_paragraph_without_boxes() {
+    let cost = |n: usize, outside: usize| {
+        let mut d = doc(&["", "after"]);
+        let props = CharProps::default();
+        let field =
+            InlineObject::Field { instr: "AUTHOR".into(), result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(0, 0), field.clone(), &props).unwrap();
+        d.insert_text(&Pos::body(0, OBJ.len_utf8()), &" ".repeat(n), &props).unwrap();
+        for i in 0..outside {
+            d.insert_object(&Pos::body(0, OBJ.len_utf8() * (1 + i) + n), field.clone(), &props).unwrap();
+        }
+        text_box(&mut d, &Pos::body(1, 5), "Elsewhere");
+        let end = Pos::body(0, OBJ.len_utf8() + n);
+        let steps = crate::work::count(|| assert_eq!(d.range_text(&Pos::body(0, 0), &end, 2000), Some((" ".repeat(2000), true))));
+        assert!(steps < n as u64, "{steps} steps examined a range of {n} spaces");
+        steps
+    };
+    for outside in [0, 100] {
+        assert_eq!(cost(24_000, outside), cost(3000, outside));
+    }
 }
 
 #[test]
