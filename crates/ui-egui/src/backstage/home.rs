@@ -55,6 +55,7 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 app.ui.backstage = false;
                 app.canvas.focus_page_after_pass();
             }
+            #[cfg(not(target_arch = "wasm32"))]
             StartAction::RevealRecent(path) => {
                 // The framework renders "Show in Folder" but no app handled it, so the click did nothing.
                 // Reveal the file in the system file manager; report a failure on the Open page.
