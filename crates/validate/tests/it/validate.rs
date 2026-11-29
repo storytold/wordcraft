@@ -445,7 +445,8 @@ fn xml_doctype_package_relationships_evidence_uses_the_relationships_role() {
     for (declaration, severity, evidence) in [
         (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Severity::Error, Evidence::Observed),
         (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Severity::Error, Evidence::Observed),
-        ("<!DOCTYPE Relationships SYSTEM 'wordcraft-test.dtd'>", Severity::Warning, Evidence::ByConstruction),
+        ("<!DOCTYPE Relationships SYSTEM 'wordcraft-test.dtd'>", Severity::Error, Evidence::Observed),
+        ("<!DOCTYPE Relationships>", Severity::Warning, Evidence::ByConstruction),
     ] {
         let mut doc = Doc::minimal();
         doc.add_with_override(part, CT_STYLES, with_doctype(original.clone(), declaration));

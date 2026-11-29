@@ -841,7 +841,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
         collections: "field.bytes*1,field.content_types*3,field.entries*1";
         scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 56 part-role and declaration-form combinations, 47 with an adverse outcome and 9 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships and diagram layout, colors, and quickStyle parts in the internal entity and ATTLIST forms, and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix contains 102 part-role and declaration-form combinations, 90 with an adverse outcome and 12 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external identifier forms (Mac leg still owed for external), and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -883,24 +883,23 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             };
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
-                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => internal_form,
-                (InternalEntity | InternalAttlist, Some(owner)) => {
+                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
+                (_, Some(owner)) => {
                     let content_type = pkg.content_types.of(owner);
-                    (form == InternalEntity && is_main_document(owner, content_type))
+                    (form != InternalAttlist && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
                         || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || (form == InternalEntity
-                            && matches!(
-                                content_type,
-                                Some(
-                                    package::HEADER_CONTENT_TYPE
-                                        | package::FOOTER_CONTENT_TYPE
-                                        | package::ENDNOTES_CONTENT_TYPE
-                                        | package::COMMENTS_CONTENT_TYPE
-                                )
-                            ))
+                        || matches!(
+                            content_type,
+                            Some(
+                                package::HEADER_CONTENT_TYPE
+                                    | package::FOOTER_CONTENT_TYPE
+                                    | package::ENDNOTES_CONTENT_TYPE
+                                    | package::COMMENTS_CONTENT_TYPE
+                            )
+                        )
+                        || (form == ExternalOnly && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
                 }
-                (ExternalOnly, Some(_)) => false,
                 (_, None) => {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
