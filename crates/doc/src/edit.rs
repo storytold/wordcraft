@@ -303,7 +303,8 @@ fn object_cost(o: &InlineObject) -> usize {
                     let adj = w.adj.iter().map(|(name, _)| std::mem::size_of::<(String, i64)>().saturating_add(name.len()));
                     adj.fold(w.preset.len(), usize::saturating_add)
                 });
-                float(f).saturating_add(warp)
+                let vml = extra.vml.as_ref().map_or(0, |v| v.heap_bytes());
+                float(f).saturating_add(warp).saturating_add(vml)
             }
             InlineObject::Group { float: f, children, .. } => {
                 todo.extend(children.iter().map(|c| &c.obj));

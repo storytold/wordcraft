@@ -293,3 +293,52 @@ fn a_preset_takes_its_gradient_from_the_shapetype() {
         assert_eq!((kind, fill), (ShapeKind::Diamond, Some(want.clone())));
     }
 }
+
+#[test]
+fn text_only_edit_in_vml_shape_keeps_vml_without_spurious_fill() {
+    // #6257: editing the textbox text (including tracked revisions) of a VML shape must keep the
+    // shape as `<w:pict>` without converting it to DrawingML (`wps:wsp`) or adding fill/stroke
+    // attributes absent from the input.
+    let body = pict(concat!(
+        r#"<v:rect id="Rect1" o:spid="_x0000_s1026" style="width:200pt;height:40pt" filled="f" stroked="t">"#,
+        r#"<v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">Status pending</w:t></w:r></w:p></w:txbxContent></v:textbox>"#,
+        r#"</v:rect>"#,
+    ));
+    let mut d = read_body(&body);
+    let story_id = objects(&d)[0].text_box().expect("vml textbox story");
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Reviewer".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: None,
+    });
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Insert,
+        author: "Reviewer".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: None,
+    });
+    let mut p = Paragraph::new();
+    let _ = p.insert_text(0, "Status ", &wordcraft_doc::CharProps::default());
+    let at = p.len();
+    let _ = p.insert_text(at, "pending", &wordcraft_doc::CharProps { del: Some(0), ..Default::default() });
+    let at = p.len();
+    let _ = p.insert_text(at, "approved", &wordcraft_doc::CharProps { ins: Some(1), ..Default::default() });
+    d.parts.get_mut(&story_id).unwrap().blocks = vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))];
+
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(xml.contains("<w:pict>"), "must stay VML: {xml}");
+    assert!(!xml.contains("wps:wsp") && !xml.contains("<w:drawing"), "must not convert to DrawingML: {xml}");
+    assert!(!xml.contains("000000") && !xml.contains("a:solidFill"), "must not gain spurious fill/color: {xml}");
+    assert!(xml.contains(r#"id="Rect1""#) && xml.contains(r#"filled="f""#) && xml.contains(r#"stroked="t""#), "{xml}");
+    assert!(xml.contains("<w:delText") && xml.contains("pending") && xml.contains("<w:ins") && xml.contains("approved"), "{xml}");
+
+    let again = wordcraft_docx::read(&saved).unwrap();
+    let again_id = objects(&again)[0].text_box().expect("round-tripped textbox story");
+    let again_p = again.parts.get(&again_id).unwrap().blocks[0].as_para().unwrap();
+    assert_eq!(again_p.final_text(), "Status approved");
+    assert!(again_p.run_ranges().any(|(r, c)| &again_p.text[r] == "pending" && c.del.is_some()));
+    assert!(again_p.run_ranges().any(|(r, c)| &again_p.text[r] == "approved" && c.ins.is_some()));
+}

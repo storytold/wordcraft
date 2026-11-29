@@ -200,7 +200,11 @@ fn hidden_drawings_stay_hidden() {
     let xml = document_xml(&saved);
     let marked =
         |tag: &str| xml.split(&format!("<{tag} ")).skip(1).filter(|a| a.split('>').next().is_some_and(|a| a.contains(r#"hidden="1""#))).count();
-    assert_eq!((marked("wp:docPr"), marked("wps:cNvPr")), (3, 1), "{xml}");
+    let vml_hidden =
+        xml.split("<w:pict>").skip(1).filter(|p| p.split("</w:pict>").next().is_some_and(|inner| inner.contains("visibility:hidden"))).count();
+    // Preserved VML shapes keep their `visibility:hidden` inside `<w:pict>`; DrawingML shapes keep
+    // `hidden="1"` on `wp:docPr` / `wps:cNvPr`.
+    assert_eq!((marked("wp:docPr"), marked("wps:cNvPr"), vml_hidden), (1, 1, 3), "{xml}");
     assert_eq!(hidden(&wordcraft_docx::read(&saved).unwrap()), want);
 }
 

@@ -2856,16 +2856,18 @@ fn vml_preset_hostile_types_never_panic() {
     }
 }
 
-/// #1377: a VML preset shape is kept on save, as its DrawingML preset with its fill.
+/// #1377 / #6257: a VML preset shape survives saving: unmodified it stays VML (`w:pict`) without
+/// lossy conversion, and once its geometry or style is edited it writes as its DrawingML preset.
 #[test]
 fn vml_preset_shape_survives_saving() {
     let body = format!(
         r##"<w:p><w:r><w:pict>{VML_RIGHT_ARROW_TYPE}<v:shape type="#_x0000_t13" style="width:120pt;height:40pt" fillcolor="#ffa500"/></w:pict></w:r></w:p>"##
     );
-    let saved = wordcraft_docx::write(&read_body(&body)).unwrap();
+    let doc = read_body(&body);
+    let saved = wordcraft_docx::write(&doc).unwrap();
     let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
     let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
-    assert!(xml.contains(r#"prst="rightArrow""#), "{xml}");
+    assert!(xml.contains("<w:pict>") && xml.contains(r##"type="#_x0000_t13""##) && !xml.contains("<wps:wsp"), "{xml}");
     let again = wordcraft_docx::read(&saved).unwrap();
     assert!(
         matches!(
@@ -2882,17 +2884,29 @@ fn vml_preset_shape_survives_saving() {
         "{:?}",
         paras(&again)[0].objects
     );
+    // Once a non-text property is edited, saving falls back to the DrawingML preset.
+    let mut edited = doc;
+    if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut edited.body[0])
+        && let InlineObject::Shape { w, .. } = &mut p.objects[0]
+    {
+        *w = 140.0;
+    }
+    let edited_saved = wordcraft_docx::write(&edited).unwrap();
+    let mut z = craft_zip::Archive::open(&edited_saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let edited_xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(edited_xml.contains(r#"prst="rightArrow""#), "{edited_xml}");
 }
 
-/// #1377: a VML preset drawn as its nearest shape (a left arrow, `o:spt` 66) is kept on save as
-/// that shape's DrawingML preset, as a DrawingML left arrow is.
+/// #1377 / #6257: a VML preset drawn as its nearest shape (a left arrow, `o:spt` 66) stays VML
+/// when unmodified, and writes as its DrawingML preset when its non-text properties are edited.
 #[test]
 fn vml_nearest_preset_shape_survives_saving() {
     let body = r##"<w:p><w:r><w:pict><v:shape type="#_x0000_t66" style="width:60pt;height:20pt" fillcolor="#ffa500"/></w:pict></w:r></w:p>"##;
-    let saved = wordcraft_docx::write(&read_body(body)).unwrap();
+    let doc = read_body(body);
+    let saved = wordcraft_docx::write(&doc).unwrap();
     let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
     let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
-    assert!(xml.contains(r#"prst="leftArrow""#), "{xml}");
+    assert!(xml.contains("<w:pict>") && xml.contains(r##"type="#_x0000_t66""##) && !xml.contains("<wps:wsp"), "{xml}");
     let again = wordcraft_docx::read(&saved).unwrap();
     assert!(
         matches!(
@@ -2902,6 +2916,16 @@ fn vml_nearest_preset_shape_survives_saving() {
         "{:?}",
         paras(&again)[0].objects
     );
+    let mut edited = doc;
+    if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut edited.body[0])
+        && let InlineObject::Shape { w, .. } = &mut p.objects[0]
+    {
+        *w = 80.0;
+    }
+    let edited_saved = wordcraft_docx::write(&edited).unwrap();
+    let mut z = craft_zip::Archive::open(&edited_saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let edited_xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(edited_xml.contains(r#"prst="leftArrow""#), "{edited_xml}");
 }
 
 /// #743: a cover page from Word: a group holding a rectangle filled through its style, a
