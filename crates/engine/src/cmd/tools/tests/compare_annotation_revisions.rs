@@ -3,8 +3,11 @@
 //! table/row/cell control wrappers) and ignores them during object equality checks.
 
 use wordcraft_doc::control::{ContentControl, ControlKind, ControlWrap};
+use wordcraft_doc::numbering::{AbstractNum, Level, Num};
 use wordcraft_doc::para::{GroupChild, RubyAlign, ShapeKind};
-use wordcraft_doc::props::PropChange;
+use wordcraft_doc::props::{PropChange, Underline};
+use wordcraft_doc::section::SectionProps;
+use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart, TableStyleParts};
 use wordcraft_doc::{PartKind, Revision, Table};
 
 use super::*;
@@ -12,7 +15,14 @@ use super::*;
 /// Collects every revision index in `doc` that is out of bounds for `doc.revisions` across runs,
 /// paragraph marks, paragraph/section/table/row/cell properties, inline-object annotation
 /// properties (including Ruby guides, content controls, and grouped children), table/row/cell
-/// control wrappers, parts (notes, text boxes, headers/footers…), glossary blocks, and styles.
+/// control wrappers, parts (notes, text boxes, headers/footers…), note separators, glossary
+/// blocks, numbering levels (abstract and per-num overrides), and styles (including conditional
+/// table-style character properties and document defaults).
+///
+/// Known limitation: this walker is a bounds check against `doc.revisions.len()`. A foreign
+/// revision index that happens to fall within `0..doc.revisions.len()` (silently aliasing an
+/// existing revision entry) passes this check; tests must assert absence of foreign revision slots
+/// directly on adopted runs/objects/properties to guard against in-range aliasing.
 fn collect_dangling_revision_indices(doc: &Document) -> Vec<String> {
     let limit = doc.revisions.len();
     let mut bad = Vec::new();
@@ -155,11 +165,32 @@ fn collect_dangling_revision_indices(doc: &Document) -> Vec<String> {
     for (id, part) in &doc.parts {
         check_blocks(&part.blocks, &format!("part({id})"), &mut bad);
     }
+    for (name, seps) in [("footnote_separators", &doc.footnote_separators), ("endnote_separators", &doc.endnote_separators)] {
+        for (slot, blocks) in [
+            ("separator", &seps.separator),
+            ("continuation_separator", &seps.continuation_separator),
+            ("continuation_notice", &seps.continuation_notice),
+        ] {
+            if let Some(bl) = blocks {
+                check_blocks(bl, &format!("{name}.{slot}"), &mut bad);
+            }
+        }
+    }
     for (gi, bb) in doc.glossary.iter().enumerate() {
         check_blocks(&bb.blocks, &format!("glossary[{gi}]"), &mut bad);
     }
     if let Some(ch) = doc.last_section.fmt_change.as_deref() {
         check_rev(ch.rev, "last_section.fmt_change", &mut bad);
+    }
+    for abs in &doc.numbering.abstracts {
+        for (li, lvl) in abs.levels.iter().enumerate() {
+            check_char(&lvl.chr, &format!("numbering.abstract({}).level[{li}].chr", abs.id), limit, &mut bad);
+        }
+    }
+    for num in &doc.numbering.nums {
+        for (lvl_idx, lvl) in &num.level_overrides {
+            check_char(&lvl.chr, &format!("numbering.num({}).override[{lvl_idx}].chr", num.id), limit, &mut bad);
+        }
     }
     for st in &doc.styles.styles {
         if let Some(ch) = st.para_change.as_deref() {
@@ -168,7 +199,34 @@ fn collect_dangling_revision_indices(doc: &Document) -> Vec<String> {
         if let Some(ch) = st.chr_change.as_deref() {
             check_rev(ch.rev, &format!("style({}).chr_change", st.id), &mut bad);
         }
+        if let Some(ch) = st.para.fmt_change.as_deref() {
+            check_rev(ch.rev, &format!("style({}).para.fmt_change", st.id), &mut bad);
+        }
+        if let Some(ch) = st.para.num_change.as_deref() {
+            check_rev(ch.rev, &format!("style({}).para.num_change", st.id), &mut bad);
+        }
         check_char(&st.chr, &format!("style({}).chr", st.id), limit, &mut bad);
+        if let Some(tbl) = &st.table {
+            for (slot, chr) in [
+                ("header_chr", &tbl.header_chr),
+                ("band_chr", &tbl.band_chr),
+                ("first_col_chr", &tbl.first_col_chr),
+                ("total_chr", &tbl.total_chr),
+                ("last_col_chr", &tbl.last_col_chr),
+                ("col_band_chr", &tbl.col_band_chr),
+            ] {
+                check_char(chr, &format!("style({}).table.{slot}", st.id), limit, &mut bad);
+            }
+            for (part, fmt) in &tbl.regions {
+                check_char(&fmt.chr, &format!("style({}).table.regions({part:?}).chr", st.id), limit, &mut bad);
+            }
+        }
+    }
+    if let Some(ch) = doc.styles.default_para.fmt_change.as_deref() {
+        check_rev(ch.rev, "styles.default_para.fmt_change", &mut bad);
+    }
+    if let Some(ch) = doc.styles.default_para.num_change.as_deref() {
+        check_rev(ch.rev, "styles.default_para.num_change", &mut bad);
     }
     check_char(&doc.styles.default_chr, "styles.default_chr", limit, &mut bad);
     bad
@@ -265,6 +323,58 @@ fn revision_index_walker_catches_dangling_annotation_indices() {
     tbl_doc.body.push(Arc::new(Block::Table(t)));
     let bad = collect_dangling_revision_indices(&tbl_doc);
     assert!(!bad.is_empty(), "walker must report dangling index inside Table ControlWrap");
+
+    // 5. Dangling index inside footnote/endnote separators.
+    let mut sep_doc = doc.clone();
+    sep_doc.footnote_separators.separator = Some(vec![para_block(Paragraph::with_text(
+        "sep",
+        CharProps { fmt_change: PropChange::boxed(4, CharProps::default()), ..CharProps::default() },
+    ))]);
+    assert!(!collect_dangling_revision_indices(&sep_doc).is_empty(), "walker must report dangling index in footnote separator");
+
+    let mut end_sep_doc = doc.clone();
+    end_sep_doc.endnote_separators.continuation_notice =
+        Some(vec![para_block(Paragraph::with_text("cont", CharProps { ins: Some(4), ..CharProps::default() }))]);
+    assert!(!collect_dangling_revision_indices(&end_sep_doc).is_empty(), "walker must report dangling index in endnote continuation notice");
+
+    // 6. Dangling index inside numbering-level char props (abstract and per-num override).
+    let mut abs_num_doc = doc.clone();
+    let bad_lvl = Level { chr: CharProps { fmt_change: PropChange::boxed(4, CharProps::default()), ..CharProps::default() }, ..Level::default() };
+    Arc::make_mut(&mut abs_num_doc.numbering).abstracts.push(AbstractNum { id: 99, levels: vec![bad_lvl.clone()], ..Default::default() });
+    assert!(!collect_dangling_revision_indices(&abs_num_doc).is_empty(), "walker must report dangling index in abstract numbering level chr");
+
+    let mut ovr_num_doc = doc.clone();
+    Arc::make_mut(&mut ovr_num_doc.numbering).nums.push(Num {
+        id: 99,
+        abstract_id: 0,
+        start_overrides: Vec::new(),
+        level_overrides: vec![(0, bad_lvl)],
+    });
+    assert!(!collect_dangling_revision_indices(&ovr_num_doc).is_empty(), "walker must report dangling index in num level_override chr");
+
+    // 7. Dangling index inside conditional table-style char props (named fields and regions map).
+    let bad_chr = CharProps { fmt_change: PropChange::boxed(4, CharProps::default()), ..CharProps::default() };
+    let mut tstyle_named_doc = doc.clone();
+    Arc::make_mut(&mut tstyle_named_doc.styles).styles.push(Style {
+        id: "BadTableNamed".into(),
+        name: "BadTableNamed".into(),
+        kind: StyleKind::Table,
+        table: Some(TableStyleParts { header_chr: bad_chr.clone(), ..Default::default() }),
+        ..Default::default()
+    });
+    assert!(!collect_dangling_revision_indices(&tstyle_named_doc).is_empty(), "walker must report dangling index in table style header_chr");
+
+    let mut tstyle_region_doc = doc.clone();
+    let mut parts = TableStyleParts::default();
+    parts.regions.insert(TablePart::NwCell, PartFormat { chr: bad_chr, ..Default::default() });
+    Arc::make_mut(&mut tstyle_region_doc.styles).styles.push(Style {
+        id: "BadTableRegion".into(),
+        name: "BadTableRegion".into(),
+        kind: StyleKind::Table,
+        table: Some(parts),
+        ..Default::default()
+    });
+    assert!(!collect_dangling_revision_indices(&tstyle_region_doc).is_empty(), "walker must report dangling index in table style regions chr");
 }
 
 /// #8049 Manifestation 1: adding a paragraph whose Ruby annotation carries a valid source Format
@@ -397,8 +507,9 @@ fn compare_ignores_source_annotation_revision_record_for_identical_ruby_guide() 
     assert_all_revision_indices_valid(&s2.doc);
     assert_eq!(s2.doc.body[0].as_para().unwrap().objects.len(), 1);
 
-    // Direction 3: genuine visible difference on annotation (not bold -> bold + foreign record)
-    // is still detected as a change and never leaks the foreign revision index.
+    // Direction 3 (#8049 fix round 1 item 3): genuine visible difference on annotation (not bold ->
+    // bold + foreign record) is detected as a change, never leaks the foreign revision index, AND
+    // preserves the Ruby object with the right formatting at both Accept All and Reject All.
     let mut orig_plain_ruby = Document::new();
     orig_plain_ruby.body = vec![para_block(ruby_para(ruby_guide(false, (None, None, None))))];
     let rev_bold_path = save_temp_json("m2-diff-ruby", &rev);
@@ -408,6 +519,59 @@ fn compare_ignores_source_annotation_revision_record_for_identical_ruby_guide() 
 
     assert!(r3["changes"].as_u64().unwrap() >= 1, "a real visible Ruby formatting difference still counts");
     assert_all_revision_indices_valid(&s3.doc);
+    let cmp_p = s3.doc.body[0].as_para().unwrap();
+    assert_eq!(cmp_p.objects.len(), 2, "compare keeps original (del) and revised (ins) Ruby objects");
+    for obj in &cmp_p.objects {
+        let InlineObject::Ruby { props, .. } = obj else {
+            panic!("expected Ruby object in compare output, got {obj:?}");
+        };
+        assert!(props.ins.is_none() && props.del.is_none() && props.fmt_change.is_none(), "no foreign revision slots on Ruby");
+    }
+
+    let mut acc3 = Session::new(s3.doc.clone());
+    acc3.run("review.acceptAll", &json!({})).unwrap();
+    assert_all_revision_indices_valid(&acc3.doc);
+    let acc3_p = acc3.doc.body[0].as_para().unwrap();
+    assert_eq!(acc3_p.objects.len(), 1, "Accept All preserves the Ruby object");
+    assert_eq!(acc3_p.objects[0], ruby_guide(true, (None, None, None)), "Accept All keeps bold Ruby guide");
+
+    let mut rej3 = Session::new(s3.doc.clone());
+    rej3.run("review.rejectAll", &json!({})).unwrap();
+    assert_all_revision_indices_valid(&rej3.doc);
+    let rej3_p = rej3.doc.body[0].as_para().unwrap();
+    assert_eq!(rej3_p.objects.len(), 1, "Reject All preserves the Ruby object");
+    assert_eq!(rej3_p.objects[0], ruby_guide(false, (None, None, None)), "Reject All restores non-bold Ruby guide");
+
+    // Surrounding text + Ruby guide bold edit preserves surrounding text and Ruby object at both endpoints.
+    let surrounded = |bold: bool, rev_slot: Option<u32>| {
+        let mut p = Paragraph::with_text("前 ", CharProps::default());
+        let at = p.len();
+        p.insert_object(at, ruby_guide(bold, (None, None, rev_slot)), &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_text(at, " 後", &CharProps::default()).unwrap();
+        p
+    };
+    let mut orig_sur = Document::new();
+    orig_sur.body = vec![para_block(surrounded(false, None))];
+    let mut rev_sur = Document::new();
+    rev_sur.revisions = source_revisions(5);
+    rev_sur.body = vec![para_block(surrounded(true, Some(4)))];
+    let rev_sur_path = save_temp_json("m2-diff-ruby-surrounded", &rev_sur);
+    let mut s4 = Session::new(orig_sur);
+    let r4 = s4.run("review.compare", &json!({"path": rev_sur_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_sur_path);
+    assert_eq!(r4["changes"], 1);
+    assert_all_revision_indices_valid(&s4.doc);
+
+    let mut acc4 = Session::new(s4.doc.clone());
+    acc4.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc4.doc.body[0].as_para().unwrap().plain_text(), "前 漢字 後");
+    assert_eq!(acc4.doc.body[0].as_para().unwrap().objects, vec![ruby_guide(true, (None, None, None))]);
+
+    let mut rej4 = Session::new(s4.doc.clone());
+    rej4.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej4.doc.body[0].as_para().unwrap().plain_text(), "前 漢字 後");
+    assert_eq!(rej4.doc.body[0].as_para().unwrap().objects, vec![ruby_guide(false, (None, None, None))]);
 }
 
 /// #8049 generalized coverage: source revision slots inside ContentControl::run_props (both inline
@@ -626,4 +790,403 @@ fn compare_preexisting_revisions_elsewhere_remain_valid() {
     assert_eq!(rej.doc.plain_text(StoryRef::Body), "Keep bold word.\nOld line.");
     let rej_p0 = rej.doc.body[0].as_para().unwrap();
     assert_ne!(rej_p0.props_of_char("Keep bold ".len()).italic, Some(true));
+}
+
+fn build_minimal_docx(body_xml: &str) -> Vec<u8> {
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">
+  <w:body>{body_xml}<w:sectPr/></w:body>
+</w:document>"#
+    );
+    let mut zw = craft_zip::Writer::new();
+    for (name, xml) in [("[Content_Types].xml", content_types), ("_rels/.rels", rels), ("word/document.xml", doc_xml.as_str())] {
+        zw.add(name, xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    }
+    zw.finish().unwrap()
+}
+
+fn save_temp_docx(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("wc-8049-{tag}-{}.docx", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn export_document_xml(doc: &Document) -> String {
+    let bytes = wordcraft_docx::write(doc).unwrap();
+    let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap()
+}
+
+/// #8049 fix round 1 item 1: DOCX content controls carry `w:sdtPr/w:rPr` verbatim in `rpr_xml`
+/// (and `w:sdtEndPr` in `end_pr_xml`). A source-only `w:rPrChange` inside `w:sdtPr/w:rPr` must not
+/// cause a false diff, must not survive into the compare result, and must not reach DOCX export
+/// after Accept All.
+#[test]
+fn compare_strips_docx_content_control_rpr_xml_revisions_and_export_stays_clean() {
+    // 1. Two DOCX rich-text controls with identical text and bold run props; only revised carries
+    //    `w:rPrChange` inside `w:sdtPr/w:rPr` (and pretty-printed whitespace).
+    let orig_docx = build_minimal_docx(
+        r#"<w:p><w:sdt>
+            <w:sdtPr><w:tag w:val="f1"/><w:rPr><w:b/></w:rPr></w:sdtPr>
+            <w:sdtContent><w:r><w:t>Hello</w:t></w:r></w:sdtContent>
+        </w:sdt></w:p>"#,
+    );
+    let rev_docx = build_minimal_docx(
+        r#"<w:p><w:sdt>
+            <w:sdtPr>
+              <w:tag w:val="f1"/>
+              <w:rPr>
+                <w:b/>
+                <w:rPrChange w:id="9" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z">
+                  <w:rPr><w:i/></w:rPr>
+                </w:rPrChange>
+              </w:rPr>
+            </w:sdtPr>
+            <w:sdtContent><w:r><w:t>Hello</w:t></w:r></w:sdtContent>
+        </w:sdt></w:p>"#,
+    );
+    let orig_path = save_temp_docx("item1-orig", &orig_docx);
+    let rev_path = save_temp_docx("item1-rev", &rev_docx);
+
+    let mut s = Session::new(Document::new());
+    let r = s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&orig_path);
+    let _ = std::fs::remove_file(&rev_path);
+
+    assert_eq!(r["changes"], 0, "source-only w:rPrChange inside w:sdtPr/w:rPr must compare equal");
+    assert_all_revision_indices_valid(&s.doc);
+    let p = s.doc.body[0].as_para().unwrap();
+    let InlineObject::ControlStart { control } = &p.objects[0] else {
+        panic!("expected ControlStart, got {:?}", p.objects);
+    };
+    assert_eq!(control.run_props.as_ref().and_then(|rp| rp.bold), Some(true));
+    assert!(control.rpr_xml.contains("w:b"), "bold formatting stays in rpr_xml: {}", control.rpr_xml);
+    assert!(!control.rpr_xml.contains("rPrChange"), "w:rPrChange stripped from rpr_xml: {}", control.rpr_xml);
+    assert!(!control.rpr_xml.contains("SourceAuthor"), "source author stripped from rpr_xml");
+
+    for cmd in ["review.acceptAll", "review.rejectAll"] {
+        let mut ep = Session::new(s.doc.clone());
+        ep.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&ep.doc);
+        let xml = export_document_xml(&ep.doc);
+        assert!(xml.contains("<w:b"), "{cmd}: exported DOCX preserves control bold");
+        assert!(!xml.contains("rPrChange"), "{cmd}: exported DOCX must not carry source w:rPrChange");
+        assert!(!xml.contains("SourceAuthor"), "{cmd}: exported DOCX must not carry SourceAuthor");
+    }
+
+    // 2. Added DOCX paragraph carrying a rich-text control with `w:rPrChange` in both `w:rPr` and
+    //    `w:sdtEndPr/w:rPr` must strip both on adoption while preserving bold formatting.
+    let orig_add_docx = build_minimal_docx(r#"<w:p><w:r><w:t>Intro.</w:t></w:r></w:p>"#);
+    let rev_add_docx = build_minimal_docx(
+        r#"<w:p><w:r><w:t>Intro.</w:t></w:r></w:p>
+        <w:p><w:sdt>
+            <w:sdtPr><w:rPr><w:b/><w:rPrChange w:id="3" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr></w:sdtPr>
+            <w:sdtEndPr><w:rPr><w:rPrChange w:id="4" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"><w:rPr><w:u w:val="single"/></w:rPr></w:rPrChange></w:rPr></w:sdtEndPr>
+            <w:sdtContent><w:r><w:t>Added</w:t></w:r></w:sdtContent>
+        </w:sdt></w:p>"#,
+    );
+    let orig_add_path = save_temp_docx("item1-add-orig", &orig_add_docx);
+    let rev_add_path = save_temp_docx("item1-add-rev", &rev_add_docx);
+
+    let mut s_add = Session::new(Document::new());
+    let r_add = s_add.run("review.compare", &json!({"original": orig_add_path.to_string_lossy(), "path": rev_add_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&orig_add_path);
+    let _ = std::fs::remove_file(&rev_add_path);
+
+    assert_eq!(r_add["changes"], 1);
+    assert_all_revision_indices_valid(&s_add.doc);
+    let mut acc_add = Session::new(s_add.doc.clone());
+    acc_add.run("review.acceptAll", &json!({})).unwrap();
+    let exported = export_document_xml(&acc_add.doc);
+    assert!(exported.contains("<w:b"), "added control keeps bold in exported DOCX");
+    assert!(!exported.contains("rPrChange"), "added control must not export source w:rPrChange");
+    assert!(!exported.contains("SourceAuthor"), "added control must not export SourceAuthor");
+    assert!(!exported.contains("sdtEndPr"), "emptied w:sdtEndPr wrapper is dropped");
+
+    // 3. Revision-only `w:rPr` on revised DOCX control vs absent `w:rPr` on original DOCX control
+    //    must compare equal and clear both `rpr_xml` and `run_props`.
+    let orig_empty_docx = build_minimal_docx(
+        r#"<w:p><w:sdt><w:sdtPr><w:tag w:val="e1"/></w:sdtPr><w:sdtContent><w:r><w:t>Plain</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+    );
+    let rev_empty_docx = build_minimal_docx(
+        r#"<w:p><w:sdt>
+            <w:sdtPr><w:tag w:val="e1"/><w:rPr><w:rPrChange w:id="5" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"><w:rPr><w:b/></w:rPr></w:rPrChange></w:rPr></w:sdtPr>
+            <w:sdtContent><w:r><w:t>Plain</w:t></w:r></w:sdtContent>
+        </w:sdt></w:p>"#,
+    );
+    let orig_e_path = save_temp_docx("item1-empty-orig", &orig_empty_docx);
+    let rev_e_path = save_temp_docx("item1-empty-rev", &rev_empty_docx);
+
+    let mut s_e = Session::new(Document::new());
+    let r_e = s_e.run("review.compare", &json!({"original": orig_e_path.to_string_lossy(), "path": rev_e_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&orig_e_path);
+    let _ = std::fs::remove_file(&rev_e_path);
+
+    assert_eq!(r_e["changes"], 0, "revision-only w:rPr must compare equal to absent w:rPr");
+    let InlineObject::ControlStart { control: ce } = &s_e.doc.body[0].as_para().unwrap().objects[0] else {
+        panic!("expected ControlStart");
+    };
+    assert!(ce.rpr_xml.is_empty(), "emptied rpr_xml cleared");
+    assert!(ce.run_props.is_none(), "emptied run_props cleared to None");
+    let exported_e = export_document_xml(&s_e.doc);
+    assert!(!exported_e.contains("rPrChange") && !exported_e.contains("SourceAuthor"));
+}
+
+/// #8049 fix round 1 item 2: revised body blocks, adopted VML text-box stories, DOCX tables with
+/// tracked row property changes, and section-break paragraphs must strip ALL source revision
+/// records on adoption (preventing both out-of-range dangling indices AND silent in-range aliasing
+/// of Compare's own Ins/Del entries) while preserving current formatting.
+#[test]
+fn compare_strips_ordinary_revision_records_on_body_textbox_table_and_section_adoption() {
+    let five_tracked_runs_xml = r#"
+        <w:r><w:rPr><w:b/><w:rPrChange w:id="0" w:author="A0" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t xml:space="preserve">One </w:t></w:r>
+        <w:r><w:rPr><w:i/><w:rPrChange w:id="1" w:author="A1" w:date="2026-01-02T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t xml:space="preserve">Two </w:t></w:r>
+        <w:r><w:rPr><w:u w:val="single"/><w:rPrChange w:id="2" w:author="A2" w:date="2026-01-03T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t xml:space="preserve">Three </w:t></w:r>
+        <w:r><w:rPr><w:strike/><w:rPrChange w:id="3" w:author="A3" w:date="2026-01-04T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t xml:space="preserve">Four </w:t></w:r>
+        <w:r><w:rPr><w:caps/><w:rPrChange w:id="4" w:author="A4" w:date="2026-01-05T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>Five</w:t></w:r>
+    "#;
+
+    // 1. Added DOCX body paragraph with 5 ordinary run fmtChanges (indices 0..=4).
+    let orig_body = build_minimal_docx(r#"<w:p><w:r><w:t>Intro.</w:t></w:r></w:p>"#);
+    let rev_body = build_minimal_docx(&format!(r#"<w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:p>{five_tracked_runs_xml}</w:p>"#));
+    let orig_p = save_temp_docx("item2-body-orig", &orig_body);
+    let rev_p = save_temp_docx("item2-body-rev", &rev_body);
+
+    let mut s = Session::new(Document::new());
+    let r = s.run("review.compare", &json!({"original": orig_p.to_string_lossy(), "path": rev_p.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&orig_p);
+    let _ = std::fs::remove_file(&rev_p);
+
+    assert_eq!(r["changes"], 1);
+    assert_eq!(s.doc.revisions.len(), 2, "only Compare's Insert and Delete entries exist");
+    assert_all_revision_indices_valid(&s.doc);
+    let added = s.doc.body[1].as_para().unwrap();
+    assert!(added.runs.iter().all(|run| run.props.fmt_change.is_none()), "no foreign fmt_change (including in-range 0..=1) may survive");
+    assert!(added.runs.iter().all(|run| run.props.del.is_none() && run.props.ins == Some(0)));
+
+    let mut acc = Session::new(s.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_all_revision_indices_valid(&acc.doc);
+    let acc_p = acc.doc.body[1].as_para().unwrap();
+    assert_eq!(acc_p.plain_text(), "One Two Three Four Five");
+    assert_eq!(acc_p.props_of_char(0).bold, Some(true));
+    assert_eq!(acc_p.props_of_char("One ".len()).italic, Some(true));
+    assert_eq!(acc_p.props_of_char("One Two ".len()).underline, Some(Underline::Single));
+    assert_eq!(acc_p.props_of_char("One Two Three ".len()).strike, Some(true));
+    assert_eq!(acc_p.props_of_char("One Two Three Four ".len()).caps, Some(true));
+    assert!(acc_p.runs.iter().all(|run| run.props.fmt_change.is_none() && run.props.ins.is_none() && run.props.del.is_none()));
+
+    let mut rej = Session::new(s.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_all_revision_indices_valid(&rej.doc);
+    assert_eq!(rej.doc.plain_text(StoryRef::Body).trim_end_matches('\n'), "Intro.");
+
+    // 2. Added DOCX VML text box carrying 5 ordinary run fmtChanges inside its story.
+    let rev_vml = build_minimal_docx(&format!(
+        r#"<w:p><w:r><w:t>Intro.</w:t></w:r></w:p>
+        <w:p><w:r><w:pict><v:shape style="width:120pt;height:40pt"><v:textbox><w:txbxContent>
+            <w:p>{five_tracked_runs_xml}</w:p>
+        </w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"#
+    ));
+    let orig_vml_p = save_temp_docx("item2-vml-orig", &orig_body);
+    let rev_vml_p = save_temp_docx("item2-vml-rev", &rev_vml);
+
+    let mut s_vml = Session::new(Document::new());
+    s_vml.run("review.compare", &json!({"original": orig_vml_p.to_string_lossy(), "path": rev_vml_p.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&orig_vml_p);
+    let _ = std::fs::remove_file(&rev_vml_p);
+
+    assert_eq!(s_vml.doc.revisions.len(), 2);
+    assert_all_revision_indices_valid(&s_vml.doc);
+    let tb_part = s_vml.doc.parts.values().find(|p| p.kind == PartKind::TextBox).expect("adopted VML text box part");
+    let tb_para = tb_part.blocks[0].as_para().unwrap();
+    assert_eq!(tb_para.plain_text(), "One Two Three Four Five");
+    assert!(
+        tb_para.runs.iter().all(|run| run.props.fmt_change.is_none() && run.props.ins.is_none() && run.props.del.is_none()),
+        "adopted VML text-box runs must carry zero source revision slots (no dangling, no aliasing)"
+    );
+    assert_eq!(tb_para.props_of_char(0).bold, Some(true));
+    assert_eq!(tb_para.props_of_char("One ".len()).italic, Some(true));
+
+    // 3. DOCX table with 5 tracked row property changes (w:trPrChange) — both added and matched.
+    let mut rows_xml = String::new();
+    for i in 0..5 {
+        rows_xml.push_str(&format!(
+            r#"<w:tr>
+                <w:trPr>
+                    <w:cantSplit/>
+                    <w:trPrChange w:id="{i}" w:author="RowAuthor{i}" w:date="2026-01-0{}T00:00:00Z"><w:trPr/></w:trPrChange>
+                </w:trPr>
+                <w:tc><w:p><w:r><w:t>R{i}</w:t></w:r></w:p></w:tc>
+            </w:tr>"#,
+            i + 1
+        ));
+    }
+    let rev_tbl = build_minimal_docx(&format!(r#"<w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:tbl>{rows_xml}</w:tbl>"#));
+    let orig_tbl_p = save_temp_docx("item2-tbl-orig", &orig_body);
+    let rev_tbl_p = save_temp_docx("item2-tbl-rev", &rev_tbl);
+
+    let mut s_tbl = Session::new(Document::new());
+    s_tbl.run("review.compare", &json!({"original": orig_tbl_p.to_string_lossy(), "path": rev_tbl_p.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&orig_tbl_p);
+    let _ = std::fs::remove_file(&rev_tbl_p);
+
+    assert_eq!(s_tbl.doc.revisions.len(), 2);
+    assert_all_revision_indices_valid(&s_tbl.doc);
+    let Block::Table(out_tbl) = &*s_tbl.doc.body[1] else {
+        panic!("expected added table");
+    };
+    assert_eq!(out_tbl.rows.len(), 5);
+    assert!(out_tbl.rows.iter().all(|row| row.props.cant_split), "current row properties preserved");
+    assert!(
+        out_tbl.rows.iter().all(|row| row.props.fmt_change.is_none()),
+        "all 5 source row fmt_changes stripped (no dangling 2..=4, no aliased 0..=1)"
+    );
+
+    // Same-text matched DOCX table carrying 5 tracked row property changes on revised side.
+    let mut clean_rows_xml = String::new();
+    for i in 0..5 {
+        clean_rows_xml.push_str(&format!(r#"<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:p><w:r><w:t>R{i}</w:t></w:r></w:p></w:tc></w:tr>"#));
+    }
+    let orig_same_tbl = build_minimal_docx(&format!(r#"<w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:tbl>{clean_rows_xml}</w:tbl>"#));
+    let orig_st_p = save_temp_docx("item2-same-tbl-orig", &orig_same_tbl);
+    let rev_st_p = save_temp_docx("item2-same-tbl-rev", &rev_tbl);
+    let mut s_st = Session::new(Document::new());
+    s_st.run("review.compare", &json!({"original": orig_st_p.to_string_lossy(), "path": rev_st_p.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&orig_st_p);
+    let _ = std::fs::remove_file(&rev_st_p);
+    assert_all_revision_indices_valid(&s_st.doc);
+    let Block::Table(matched_tbl) = &*s_st.doc.body[1] else {
+        panic!("expected matched table");
+    };
+    assert!(matched_tbl.rows.iter().all(|row| row.props.cant_split && row.props.fmt_change.is_none()));
+
+    // 4. Native section-break paragraphs carrying `section.fmt_change` at both index 0 (in-range
+    //    aliasing) and index 4 (out-of-range dangling).
+    let orig_sec = Document::from_text("Intro.");
+    let mut rev_sec = Document::from_text("Intro.");
+    rev_sec.revisions = source_revisions(5);
+    let mut p_sec_alias = Paragraph::with_text("Section A", CharProps::default());
+    p_sec_alias.section =
+        Some(Box::new(SectionProps { page_w: 792.0, fmt_change: PropChange::boxed(0, SectionProps::default()), ..SectionProps::default() }));
+    let mut p_sec_dangle = Paragraph::with_text("Section B", CharProps::default());
+    p_sec_dangle.section =
+        Some(Box::new(SectionProps { page_w: 842.0, fmt_change: PropChange::boxed(4, SectionProps::default()), ..SectionProps::default() }));
+    rev_sec.body.push(para_block(p_sec_alias));
+    rev_sec.body.push(para_block(p_sec_dangle));
+
+    let rev_sec_path = save_temp_json("item2-section-break", &rev_sec);
+    let mut s_sec = Session::new(orig_sec);
+    s_sec.run("review.compare", &json!({"path": rev_sec_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_sec_path);
+
+    assert_eq!(s_sec.doc.revisions.len(), 2);
+    assert_all_revision_indices_valid(&s_sec.doc);
+    for (idx, expected_w) in [(1usize, 792.0f32), (2usize, 842.0f32)] {
+        let sect = s_sec.doc.body[idx].as_para().unwrap().section.as_deref().expect("section break preserved");
+        assert_eq!(sect.page_w, expected_w, "current section properties preserved");
+        assert!(sect.fmt_change.is_none(), "source section.fmt_change stripped");
+    }
+}
+
+/// #8049 fix round 1 item 4: stripping a source-only revision record from `ContentControl::run_props`
+/// leaves an emptied property bag, which must be removed (`None`) / treated as absent so identical
+/// visible controls compare equal with zero changes.
+#[test]
+fn compare_treats_control_run_props_emptied_by_stripping_as_absent() {
+    let make_ctl = |run_props: Option<CharProps>| {
+        let mut c = ContentControl::new(ControlKind::RichText);
+        c.tag = "clean".into();
+        c.run_props = run_props;
+        c
+    };
+    let make_para = |run_props: Option<CharProps>| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, InlineObject::ControlStart { control: Box::new(make_ctl(run_props)) }, &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_text(at, "Same text", &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_object(at, InlineObject::ControlEnd, &CharProps::default()).unwrap();
+        p
+    };
+
+    // Direction 1: absent on original, revision-only bag on revised.
+    let mut orig = Document::new();
+    orig.body = vec![para_block(make_para(None))];
+
+    let mut rev = Document::new();
+    rev.revisions = source_revisions(5);
+    rev.body = vec![para_block(make_para(Some(CharProps { fmt_change: PropChange::boxed(4, CharProps::default()), ..CharProps::default() })))];
+
+    let rev_path = save_temp_json("item4-rev-empty-bag", &rev);
+    let mut s = Session::new(orig.clone());
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+
+    assert_eq!(r["changes"], 0, "control emptied by stripping must compare equal to absent run_props");
+    assert_all_revision_indices_valid(&s.doc);
+    let InlineObject::ControlStart { control } = &s.doc.body[0].as_para().unwrap().objects[0] else {
+        panic!("expected ControlStart");
+    };
+    assert!(control.run_props.is_none(), "emptied run_props bag is removed");
+    for cmd in ["review.acceptAll", "review.rejectAll"] {
+        let mut ep = Session::new(s.doc.clone());
+        ep.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&ep.doc);
+        let p = ep.doc.body[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "Same text");
+        let InlineObject::ControlStart { control } = &p.objects[0] else {
+            panic!("{cmd}: expected ControlStart");
+        };
+        assert!(control.run_props.is_none());
+    }
+
+    // Direction 2: revision-only bag on original (valid index 0), absent on revised.
+    let mut orig_rev = Document::new();
+    orig_rev.revisions = source_revisions(1);
+    orig_rev.body = vec![para_block(make_para(Some(CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..CharProps::default() })))];
+    let mut rev_none = Document::new();
+    rev_none.body = vec![para_block(make_para(None))];
+
+    let rev_none_path = save_temp_json("item4-orig-empty-bag", &rev_none);
+    let mut s2 = Session::new(orig_rev);
+    let r2 = s2.run("review.compare", &json!({"path": rev_none_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_none_path);
+    assert_eq!(r2["changes"], 0, "original revision-only bag must compare equal to absent revised bag");
+    assert_all_revision_indices_valid(&s2.doc);
+
+    // Direction 3: Table ControlWrap absent vs revision-only bag compares equal and clears emptied bag.
+    let mut orig_t = Table::new(1, 1, 100.0);
+    orig_t.controls = ControlWrap { open: vec![make_ctl(None)], close: 1 };
+    let mut rev_t = Table::new(1, 1, 100.0);
+    rev_t.controls = ControlWrap {
+        open: vec![make_ctl(Some(CharProps { fmt_change: PropChange::boxed(4, CharProps::default()), ..CharProps::default() }))],
+        close: 1,
+    };
+    let mut orig_tdoc = Document::new();
+    orig_tdoc.body = vec![Arc::new(Block::Table(orig_t)), para_block(Paragraph::with_text("End", CharProps::default()))];
+    let mut rev_tdoc = Document::new();
+    rev_tdoc.revisions = source_revisions(5);
+    rev_tdoc.body = vec![Arc::new(Block::Table(rev_t)), para_block(Paragraph::with_text("End", CharProps::default()))];
+    let rev_t_path = save_temp_json("item4-table-wrap-empty-bag", &rev_tdoc);
+    let mut s3 = Session::new(orig_tdoc);
+    let r3 = s3.run("review.compare", &json!({"path": rev_t_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_t_path);
+    assert_eq!(r3["changes"], 0);
+    assert_all_revision_indices_valid(&s3.doc);
+    let Block::Table(out_t) = &*s3.doc.body[0] else {
+        panic!("expected Table");
+    };
+    assert!(out_t.controls.open[0].run_props.is_none());
 }

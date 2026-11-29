@@ -90,7 +90,8 @@ mod tests {
         let rpr_only = r#"<w:rPr><w:rPrChange w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:rPr><w:b/></w:rPr></w:rPrChange></w:rPr>"#;
         assert_eq!(clean_control_xml(rpr_only, false), (String::new(), true));
 
-        let end_pr = r#"<w:sdtEndPr><w:rPr><w:rPrChange w:id="2" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr></w:sdtEndPr>"#;
+        let end_pr =
+            r#"<w:sdtEndPr><w:rPr><w:rPrChange w:id="2" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr></w:sdtEndPr>"#;
         assert_eq!(clean_control_xml(end_pr, false), (String::new(), true));
     }
 
