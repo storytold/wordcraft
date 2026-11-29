@@ -18,6 +18,8 @@ fn ribbon_opens_a_writable_composer_and_sends_without_editing_the_document() {
     h.run_steps(4);
     h.get_by_label("Wingman").click();
     h.run_steps(3);
+    let canvas = h.state().canvas.canvas_rect().expect("the editor canvas stays visible");
+    assert!(canvas.right() <= h.get_by_label("Wingman message").rect().left(), "the canvas cannot cover the dock");
     h.get_by_label("Wingman message").click();
     h.run_steps(2);
     h.get_by_label("Wingman message").type_text("/help");
