@@ -689,6 +689,9 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
         form.font = r.font;
         form.selected = Some(c);
         form.load();
+        // `load()` falls back to the font's first glyph if `c` is absent; keep `c` so selecting
+        // or activating a cross-font recent entry inserts the clicked symbol, not a fallback.
+        form.selected = Some(c);
         form.sync_code();
         form.reveal = form.index_of(c);
     }
