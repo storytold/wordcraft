@@ -241,11 +241,24 @@ fn resolve_loose_blocks(blocks: &mut wordcraft_doc::Blocks, accept: bool) -> Res
     Ok(())
 }
 
+/// Stable identity of a deletion revision across DOCX round-trip (where per-element `w:id`
+/// values are renumbered while author and date remain intact).
+fn del_rev_key(doc: &wordcraft_doc::Document, rev_id: u32) -> (String, String) {
+    doc.revisions.get(rev_id as usize).map(|r| (r.author.clone(), r.date.clone())).unwrap_or_else(|| (String::new(), rev_id.to_string()))
+}
+
+/// Every header/footer part ID explicitly referenced by `sec`.
+fn section_hf_ids(sec: &wordcraft_doc::section::SectionProps) -> [Option<u32>; 6] {
+    [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
+}
+
 /// Whether `part` is a header or footer whose entire content (every paragraph's runs and
-/// paragraph mark, including inside any tables) is marked deleted — as Compare marks a deleted
-/// section's header or footer part. Accepting all changes strips such parts before body section
-/// breaks are merged, so a surviving preceding section's headers are absorbed intact.
-fn is_wholly_deleted_hf(part: &wordcraft_doc::Part) -> bool {
+/// paragraph mark, including inside any tables) is marked deleted by a revision in `allowed_revs`.
+fn is_wholly_deleted_hf_by(
+    doc: &wordcraft_doc::Document,
+    part: &wordcraft_doc::Part,
+    allowed_revs: &std::collections::BTreeSet<(String, String)>,
+) -> bool {
     if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
         return false;
     }
@@ -255,8 +268,15 @@ fn is_wholly_deleted_hf(part: &wordcraft_doc::Part) -> bool {
         match block {
             wordcraft_doc::Block::Para(p) => {
                 saw_para = true;
-                if p.mark.del.is_none() || !p.runs.iter().all(|r| r.props.del.is_some()) {
+                let Some(mark_del) = p.mark.del else { return false };
+                if !allowed_revs.contains(&del_rev_key(doc, mark_del)) {
                     return false;
+                }
+                for r in &p.runs {
+                    let Some(run_del) = r.props.del else { return false };
+                    if !allowed_revs.contains(&del_rev_key(doc, run_del)) {
+                        return false;
+                    }
                 }
             }
             wordcraft_doc::Block::Table(t) => {
@@ -271,9 +291,73 @@ fn is_wholly_deleted_hf(part: &wordcraft_doc::Part) -> bool {
     saw_para
 }
 
+/// Header and footer part IDs eligible to be stripped on Accept All: parts owned exclusively by
+/// sections participating in a section-break deletion in this resolution (never referenced by any
+/// surviving section whose break is untouched) whose entire content is marked deleted by a
+/// revision matching a deleted section break in their merge group.
+fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
+    let mut sections: Vec<(&wordcraft_doc::section::SectionProps, Option<u32>)> = Vec::new();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            sections.push((sec, p.mark.del));
+        }
+    }
+    if sections.is_empty() {
+        return Vec::new();
+    }
+    sections.push((&doc.last_section, None));
+
+    let total = sections.len();
+    let mut protected: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut candidate_revs: std::collections::BTreeMap<u32, Vec<std::collections::BTreeSet<(String, String)>>> = std::collections::BTreeMap::new();
+
+    let mut start = 0usize;
+    while start < total {
+        let mut end = start;
+        while end + 1 < total && sections.get(end).is_some_and(|(_, del)| del.is_some()) {
+            end += 1;
+        }
+        if start == end {
+            // Singleton section: no adjacent break is deleted, so it unconditionally survives.
+            if let Some((sec, _)) = sections.get(start) {
+                protected.extend(section_hf_ids(sec).into_iter().flatten());
+            }
+        } else {
+            let group_revs: std::collections::BTreeSet<(String, String)> =
+                sections.get(start..end).unwrap_or_default().iter().filter_map(|(_, del)| del.map(|id| del_rev_key(doc, id))).collect();
+            let last_deleted_idx = if end + 1 < total {
+                // Non-final merge group: `end` carries a live break, so `end` survives.
+                if let Some((sec, _)) = sections.get(end) {
+                    protected.extend(section_hf_ids(sec).into_iter().flatten());
+                }
+                end
+            } else {
+                // Trailing merge group: `last_section` may itself be the deleted section.
+                total
+            };
+            for (sec, _) in sections.get(start..last_deleted_idx).unwrap_or_default() {
+                for id in section_hf_ids(sec).into_iter().flatten() {
+                    candidate_revs.entry(id).or_default().push(group_revs.clone());
+                }
+            }
+        }
+        start = end + 1;
+    }
+
+    candidate_revs
+        .into_iter()
+        .filter(|(id, groups)| {
+            !protected.contains(id) && doc.parts.get(id).is_some_and(|part| groups.iter().all(|revs| is_wholly_deleted_hf_by(doc, part, revs)))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     if accept {
-        let deleted_hf: Vec<u32> = s.doc.parts.iter().filter(|(_, part)| is_wholly_deleted_hf(part)).map(|(&id, _)| id).collect();
+        let deleted_hf = deleted_section_hf_parts(&s.doc);
         crate::cmd::insert::strip_headers(&mut s.doc, &deleted_hf);
     }
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
