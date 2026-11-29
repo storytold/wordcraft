@@ -257,7 +257,11 @@ const DISCORD_ICON: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wo
 /// window they give way by `step` (#5886, as the old bar's fit): at 1 the Discord button drops its label, at 2 the
 /// search shows its magnifier alone as well.
 fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let wingman = (app.ui.show_wingman && app.has_document()).then(|| app.wingman_launcher(ui).rect);
     let mut rects = vec![super::search::show(app, ui, step >= 2)];
+    #[cfg(not(target_arch = "wasm32"))]
+    rects.extend(wingman);
     if app.ui.show_discord {
         let tip = TooltipSpec::new(tl!("Join the ArtCraft community on Discord").to_string());
         let clicked = if step >= 1 {

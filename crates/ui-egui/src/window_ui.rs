@@ -18,6 +18,10 @@ use crate::{Status, WordApp, backstage, canvas, chrome, colors, dialogs, file_di
 /// A window's state while another window is drawn. Fields mirror their namesakes in [`WordApp`]
 /// and, for the ribbon tab and Backstage, in [`Prefs`].
 pub(crate) struct WindowUi {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) wingman: craft_wingman::Wingman,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) wingman_open: bool,
     pub(crate) canvas: canvas::CanvasState,
     pub(crate) restrict: crate::restrict_pane::RestrictPane,
     pub(crate) spelling_review: Option<crate::proofing_pane::SpellingForm>,
@@ -73,6 +77,10 @@ impl WindowUi {
     pub(crate) fn new(document: u64) -> WindowUi {
         let Prefs { tab, backstage, backstage_page, nav_collapsed, .. } = Prefs::default();
         WindowUi {
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman_open: false,
             canvas: Default::default(),
             restrict: Default::default(),
             spelling_review: None,
@@ -186,6 +194,10 @@ impl WordApp {
             autosave_path: _,
             parked: _,
             // Per window.
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman,
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman_open,
             ui,
             canvas,
             restrict,
@@ -228,6 +240,7 @@ impl WordApp {
             // App-wide: preferences, recent lists, and the settings the session owns while
             // running.
             ribbon_collapsed: _,
+            show_wingman: _,
             quick_access_toolbar: _,
             recent: _,
             recent_symbols: _,
@@ -286,6 +299,10 @@ impl WordApp {
             nav_collapsed,
         } = ui;
         swap_fields!(w:
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman,
+            #[cfg(not(target_arch = "wasm32"))]
+            wingman_open,
             canvas,
             restrict,
             spelling_review,

@@ -119,6 +119,8 @@ impl WordApp {
                 if !app.has_document() || stale(app) {
                     return;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                app.wingman_pane(ui);
                 panes::show(app, ui, |ui, _cx, app| {
                     if app.session.md_source.is_some() {
                         crate::md_source::show(app, ui);
