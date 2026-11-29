@@ -138,7 +138,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         };
         let mut body_trace = BodySectionTrace::default();
         let mut out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0, Some(&mut body_trace));
-        reconcile_deleted_sections(&mut s.doc, &old, &new, &revised, &body_trace, &mut out, &mut ctx);
+        reconcile_deleted_sections(&mut s.doc, (&old, &new), &revised, (&mut raw_media, &mut media_map), &body_trace, &mut out, &mut ctx);
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
         }
@@ -947,16 +947,34 @@ fn reconcile_mismatched_empty_breaks(
     }
 }
 
+/// Returns a mutable reference to header/footer slot `0..6` of `sec` in fixed slot order:
+/// `[headers.default, headers.first, headers.even, footers.default, footers.first, footers.even]`.
+fn section_slot_mut(sec: &mut SectionProps, slot: usize) -> Option<&mut Option<u32>> {
+    match slot {
+        0 => Some(&mut sec.headers.default),
+        1 => Some(&mut sec.headers.first),
+        2 => Some(&mut sec.headers.even),
+        3 => Some(&mut sec.footers.default),
+        4 => Some(&mut sec.footers.first),
+        5 => Some(&mut sec.footers.even),
+        _ => None,
+    }
+}
+
 /// Marks header/footer story parts owned exclusively by deleted sections as tracked deletions,
-/// keeping any part owned or still inherited by a surviving section untouched.
+/// keeping any part owned or still inherited by a surviving section untouched. Returns
+/// `(orig_sec_u, slot, rev_part_id)` entries for surviving sections that gained a newly explicit
+/// header/footer slot in `revised` not satisfied by inheriting a kept deleted-owner part.
 fn mark_deleted_section_parts(
     doc: &mut Document,
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
     surviving: &[(usize, usize)],
     is_surviving: &[bool],
     del: u32,
-) {
+    plain_revised: bool,
+) -> Vec<(usize, usize, u32)> {
     let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
+    let mut gained_slots: Vec<(usize, usize, u32)> = Vec::new();
     for &(u, v) in surviving {
         let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { continue };
         let own = o.own_slots();
@@ -964,7 +982,9 @@ fn mark_deleted_section_parts(
         for slot in 0..6 {
             if let Some(id) = own.get(slot).copied().flatten() {
                 surviving_parts.insert(id);
-            } else if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
+                continue;
+            }
+            let inherited_from_deleted_owner = if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
                 // Linked to an earlier section: keep if the defining section survived; otherwise
                 // keep the deleted owner's part only when this section is the first surviving
                 // section after `owner_u`, explicitly owns that slot in `revised` (not still
@@ -973,9 +993,23 @@ fn mark_deleted_section_parts(
                 let owner_survived = is_surviving.get(owner_u).copied().unwrap_or(false);
                 let first_survivor_after_owner = !is_surviving.get(owner_u.saturating_add(1)..u).is_some_and(|slice| slice.iter().any(|&s| s));
                 let rev_explicit = rev_own.get(slot).copied().flatten().is_some();
-                if owner_survived || (first_survivor_after_owner && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot)) {
+                if owner_survived {
                     surviving_parts.insert(id);
+                    false
+                } else if first_survivor_after_owner && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot) {
+                    surviving_parts.insert(id);
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if !plain_revised
+                && !inherited_from_deleted_owner
+                && let Some(rev_part_id) = rev_own.get(slot).copied().flatten()
+            {
+                gained_slots.push((u, slot, rev_part_id));
             }
         }
     }
@@ -997,6 +1031,70 @@ fn mark_deleted_section_parts(
             part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(del)))).collect();
         }
     }
+    gained_slots
+}
+
+/// Adopts revised header/footer parts for surviving sections that transitioned from inherited
+/// (`None`) in `original` to explicit (`Some`) in `revised`, marking the adopted parts as wholly
+/// inserted so Accept All retains the revised explicit story and Reject All strips it back to
+/// inherited (`None`).
+fn adopt_gained_section_parts(
+    doc: &mut Document,
+    revised: &Document,
+    (raw_media, media_map): (&mut BTreeMap<String, Arc<Vec<u8>>>, &mut BTreeMap<String, String>),
+    (orig_secs, out_breaks): (&[SectionInfo], &[(usize, usize)]),
+    out: &mut [Arc<Block>],
+    gained_slots: &[(usize, usize, u32)],
+    ctx: &mut DiffCtx<'_>,
+) {
+    if gained_slots.is_empty() {
+        return;
+    }
+    let old_break_to_out: BTreeMap<usize, usize> = out_breaks.iter().map(|&(out_idx, old_idx)| (old_idx, out_idx)).collect();
+    let mut adopted_parts: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(u, slot, rev_part_id) in gained_slots {
+        let Some(orig_sec) = orig_secs.get(u) else { continue };
+        let target_out_idx = match orig_sec.break_block {
+            Some(old_idx) => match old_break_to_out.get(&old_idx).copied() {
+                Some(out_idx) if matches!(out.get(out_idx).map(|b| &**b), Some(Block::Para(p)) if p.section.is_some()) => Some(out_idx),
+                _ => continue,
+            },
+            None => None,
+        };
+        let new_id = if let Some(&id) = adopted_parts.get(&rev_part_id) {
+            id
+        } else {
+            let Some(rev_part) = revised.parts.get(&rev_part_id) else { continue };
+            let kind = if slot < 3 { wordcraft_doc::PartKind::Header } else { wordcraft_doc::PartKind::Footer };
+            let mut adopted = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_part.blocks);
+            if adopted.is_empty() {
+                adopted.push(para_block(Paragraph::new()));
+            }
+            let marked: Vec<Arc<Block>> = adopted.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
+            let id = doc.add_part(kind, marked);
+            adopted_parts.insert(rev_part_id, id);
+            id
+        };
+        match target_out_idx {
+            Some(out_idx) => {
+                if let Some(blk) = out.get_mut(out_idx)
+                    && let Block::Para(p) = Arc::make_mut(blk)
+                    && let Some(sec) = p.section.as_deref_mut()
+                    && let Some(slot_ref) = section_slot_mut(sec, slot)
+                {
+                    *slot_ref = Some(new_id);
+                    p.touch();
+                    ctx.changes = ctx.changes.saturating_add(1);
+                }
+            }
+            None => {
+                if let Some(slot_ref) = section_slot_mut(&mut doc.last_section, slot) {
+                    *slot_ref = Some(new_id);
+                    ctx.changes = ctx.changes.saturating_add(1);
+                }
+            }
+        }
+    }
 }
 
 /// Ensures deleted sections do not leave their header/footer parts live and referenced in the
@@ -1006,14 +1104,16 @@ fn mark_deleted_section_parts(
 /// When `orig` has more sections than `revised`, aligns surviving sections in document order,
 /// marks header/footer parts owned exclusively by deleted sections as tracked deletions (so no
 /// deleted section's header/footer survives as live text, Accept All strips them cleanly before
-/// section breaks merge, and Reject All restores them intact), and records a `w:sectPrChange` on
-/// `doc.last_section` when the original final section was deleted and non-header/footer section
-/// properties (such as `title_page`) changed.
+/// section breaks merge, and Reject All restores them intact), adopts newly explicit revised
+/// header/footer slots on surviving sections as wholly-inserted parts (so Accept All retains the
+/// revised explicit story and Reject All restores the original inherited state), and records a
+/// `w:sectPrChange` on `doc.last_section` when the original final section was deleted and
+/// non-header/footer section properties (such as `title_page`) changed.
 fn reconcile_deleted_sections(
     doc: &mut Document,
-    old: &[Arc<Block>],
-    new: &[Arc<Block>],
+    (old, new): (&[Arc<Block>], &[Arc<Block>]),
     revised: &Document,
+    media: (&mut BTreeMap<String, Arc<Vec<u8>>>, &mut BTreeMap<String, String>),
     trace: &BodySectionTrace,
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
@@ -1037,7 +1137,8 @@ fn reconcile_deleted_sections(
     }
 
     reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, &trace.out_breaks, out, ctx);
-    mark_deleted_section_parts(doc, (&orig_secs, &rev_secs), &surviving, &is_surviving, ctx.del);
+    let gained_slots = mark_deleted_section_parts(doc, (&orig_secs, &rev_secs), &surviving, &is_surviving, ctx.del, ctx.plain_revised);
+    adopt_gained_section_parts(doc, revised, media, (&orig_secs, &trace.out_breaks), out, &gained_slots, ctx);
 
     // When the original final section itself was deleted, `doc.last_section` will become the
     // surviving final section after Accept All removes the preceding break(s). Track any

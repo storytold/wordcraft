@@ -387,11 +387,78 @@ fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
         .collect()
 }
 
-fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
-    if accept {
-        let deleted_hf = deleted_section_hf_parts(&s.doc);
-        crate::cmd::insert::strip_headers(&mut s.doc, &deleted_hf);
+/// Whether `part` is a header or footer whose entire content (every paragraph's runs and
+/// paragraph mark, including inside any tables) is marked inserted by a revision in `allowed_revs`
+/// (and carries no deletions).
+fn is_wholly_inserted_hf_by(
+    doc: &wordcraft_doc::Document,
+    part: &wordcraft_doc::Part,
+    allowed_revs: &std::collections::BTreeSet<(String, String)>,
+) -> bool {
+    if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) || part.blocks.is_empty() {
+        return false;
     }
+    let mut saw_para = false;
+    let mut stack: Vec<&wordcraft_doc::Block> = part.blocks.iter().map(|b| &**b).collect();
+    while let Some(block) = stack.pop() {
+        match block {
+            wordcraft_doc::Block::Para(p) => {
+                saw_para = true;
+                if p.mark.del.is_some() {
+                    return false;
+                }
+                let Some(mark_ins) = p.mark.ins else { return false };
+                if !allowed_revs.contains(&del_rev_key(doc, mark_ins)) {
+                    return false;
+                }
+                for r in &p.runs {
+                    if r.props.del.is_some() {
+                        return false;
+                    }
+                    let Some(run_ins) = r.props.ins else { return false };
+                    if !allowed_revs.contains(&del_rev_key(doc, run_ins)) {
+                        return false;
+                    }
+                }
+            }
+            wordcraft_doc::Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        stack.extend(cell.blocks.iter().map(|b| &**b));
+                    }
+                }
+            }
+        }
+    }
+    saw_para
+}
+
+/// Header and footer part IDs eligible to be stripped on Reject All: parts whose entire content
+/// (including every paragraph mark) is marked inserted by a revision matching a tracked
+/// section-break deletion or insertion in the document body.
+fn inserted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
+    let mut section_revs: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && p.section.is_some()
+        {
+            if let Some(id) = p.mark.del {
+                section_revs.insert(del_rev_key(doc, id));
+            }
+            if let Some(id) = p.mark.ins {
+                section_revs.insert(del_rev_key(doc, id));
+            }
+        }
+    }
+    if section_revs.is_empty() {
+        return Vec::new();
+    }
+    doc.parts.iter().filter(|(_, part)| is_wholly_inserted_hf_by(doc, part, &section_revs)).map(|(&id, _)| id).collect()
+}
+
+fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
+    let strip_hf = if accept { deleted_section_hf_parts(&s.doc) } else { inserted_section_hf_parts(&s.doc) };
+    crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
