@@ -1,0 +1,18 @@
+# Wingman capability map — WordCraft
+
+[Guide](wingman.md) · [Command index](wingman-commands.md) · [Capability map](wingman-parity.md)
+
+**Live references:** `@document`, `@editor`, `@selection`, `@attachment`. Type a reference in the composer to include it in the request.
+
+| Editor workflow | What Wingman can do | Relevant tools |
+| --- | --- | --- |
+| Occurrence editing | Find one occurrence and insert before or after it, with optional paragraph breaks. | `document_wordOccurrence`, `text_insertAtWord` |
+| Text and review | Search the document, start a paragraph or consult the thesaurus. | `edit_find`, `text_newParagraph`, `review_thesaurus` |
+| Pictures | Crop an existing picture or use the attached picture. | `picture_crop`, `picture_useAttachment` |
+| Rephrasing | Right-click a selection, choose a style, then choose an alternative. Only the last step replaces text; normal Undo restores it. | Editor UI |
+
+**Try it:** “Find the 34th occurrence of “the”. Show the paragraph first, then insert the new sentence after that occurrence.”
+
+## Maintaining the contract
+
+From this checkout, run `cargo test --locked -p wordcraft-ui-egui --lib wingman`. The parity fixture compares this editor’s advertised tools with the command index and checks the documented access classifications. Update both when deliberately changing the contract. No provider, credentials, or sibling checkout is needed for the fixture.
