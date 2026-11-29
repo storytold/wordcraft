@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - DOCX: Word 2010 custom number formats (`w:numFmt w:val="custom" w:format="…"`, patent-style `[0001]` paragraph numbering) are read and re-emitted on save, so the format round-trips instead of degrading to `[1]` and being stripped (#5318, #5317).
-- Control protocol: `list.define` / `list.get` expose each level's `customFormat` — omitted keeps the level's pattern, `null` clears it, an explicit `format` supersedes it; a wrong-typed value is rejected with a parameter error.
+- Control protocol: `list.define` / `list.get` expose each level's `customFormat` — omitted keeps the level's pattern unless `format` is supplied; `null` clears it, while a supplied pattern is retained even alongside `format`. Recognized patterns determine the label; a wrong-typed value is rejected with a parameter error.
 
 ### Fixed
 
