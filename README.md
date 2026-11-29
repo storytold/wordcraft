@@ -133,6 +133,19 @@ The honest picture, area by area, is in [ROADMAP.md](ROADMAP.md), the
 
 ## Quick start
 
+Prerequisites: [Rust](https://rustup.rs/) 1.95 or newer (the `rust-version` in the root
+`Cargo.toml`). On Debian/Ubuntu, also install the system libraries the desktop build needs (the
+same set CI installs):
+
+```sh
+sudo apt-get install build-essential pkg-config libx11-dev libxkbcommon-dev libwayland-dev \
+  libxcursor-dev libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev
+```
+
+On macOS, install the Xcode Command Line Tools; on Windows, the Visual Studio Build Tools with the
+MSVC toolchain. The desktop app needs a graphical session; on a headless machine use
+`wordcraft-cli` (below) or start the app with `--control PORT`.
+
 ```sh
 git clone https://github.com/storytold/wordcraft
 cd wordcraft
@@ -199,7 +212,9 @@ writes (`--page`; `--scale` doesn't matter), prints nothing on stdout when it re
 same way. The engine takes `strict: true` on `file.save`, `file.saveAs`, `file.exportPdf` and
 `file.exportPng`, and `file.strictReport {markup?, page?}` returns the report without writing.
 
-Web: `cd apps/wordcraft-web && trunk serve`, then open <http://127.0.0.1:8771/?sample>.
+Web: install [trunk](https://trunkrs.dev/) (`cargo install trunk --locked`) and the WebAssembly
+target (`rustup target add wasm32-unknown-unknown`), then `cd apps/wordcraft-web && trunk serve`,
+and open <http://127.0.0.1:8771/?sample>.
 
 ## For agents: CLI and MCP
 
