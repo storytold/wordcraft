@@ -24,6 +24,8 @@ pub(crate) struct ChromeOpen {
     pub(crate) title_fit: Fit,
     /// How the status bar's controls fit the room the page leaves them.
     pub(crate) status_fit: Fit,
+    /// Cached help search entries and index, keyed by registry pointer and interface language.
+    pub(crate) search_cache: Option<search::SearchCache>,
 }
 
 /// The steps a bar's group of controls takes in a narrow window, from the fullest to the most compact.

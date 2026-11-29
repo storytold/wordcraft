@@ -1126,3 +1126,23 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
     });
     assert!(has_14pt_knob, "Zoom slider should paint a {glyph_md} pt thumb (ControlSize::Md) matching 14 pt IconButton icons inside {slider:?}");
 }
+
+#[test]
+fn title_bar_search_cache_reuses_across_resizes_and_invalidates_on_language_change() {
+    let mut h = harness(new_app());
+    let first = h.state().chrome.search_cache.as_ref().expect("search cache populated after title bar renders");
+    assert_eq!(first.builds, 1);
+
+    // Resizing the window forces title_bar to re-run, but the cached SearchIndex must be reused without rebuilding.
+    h.set_size(egui::vec2(1200.0, 900.0));
+    crate::test_harness::frames(&mut h, 2);
+    let after_resize = h.state().chrome.search_cache.as_ref().expect("search cache stays populated across resize");
+    assert_eq!(after_resize.builds, 1);
+
+    // Changing the UI language invalidates and rebuilds the cache for the new locale.
+    h.state_mut().ui.language = "pt-BR".into();
+    crate::test_harness::frames(&mut h, 2);
+    let after_lang = h.state().chrome.search_cache.as_ref().expect("search cache rebuilt for new language");
+    assert_eq!(after_lang.lang, "pt-BR");
+    assert_eq!(after_lang.builds, 2);
+}

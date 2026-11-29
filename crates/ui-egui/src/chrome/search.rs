@@ -49,16 +49,38 @@ pub(crate) fn is_open(app: &WordApp) -> bool {
     app.chrome.search
 }
 
+/// Cached command search entries and index so title-bar frames do not rebuild and stem every registry command
+/// on every pass or window resize.
+pub(crate) struct SearchCache {
+    pub(crate) registry_ptr: usize,
+    pub(crate) lang: String,
+    pub(crate) builds: u64,
+    entries: Vec<HelpEntry>,
+    index: SearchIndex,
+}
+
 /// Shows the search field, and its results while it is open, as the inspected region the keytips badge; returns the
 /// rect it took. `compact` (a narrow window, #5886) shows the magnifier alone, and the search opens as a box over
 /// the window, since the bar has no room for the field.
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect {
-    // Built in every pass the field runs: the palette opens inside its own `show`, so the entries are there before
-    // it knows. The list lives for the pass only.
-    let entries = help_entries(app);
+    let registry_ptr = std::sync::Arc::as_ptr(&app.session.registry) as usize;
+    let lang = app.ui.language.clone();
+    let cache_valid = app.chrome.search_cache.as_ref().is_some_and(|c| c.registry_ptr == registry_ptr && c.lang == lang);
+    if !cache_valid {
+        let entries = help_entries(app);
+        let env = Env::of(ui);
+        let view = env.view();
+        let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
+        let builds = app.chrome.search_cache.as_ref().map_or(0, |c| c.builds) + 1;
+        app.chrome.search_cache = Some(SearchCache { registry_ptr, lang, builds, entries, index });
+    }
     let suggested: Vec<CommandRef> = crate::dialogs::SEARCH_SUGGESTIONS.iter().map(|id| CommandRef::new(*id)).collect();
     let mut open = app.chrome.search;
     let name = tl!("Search commands and help").to_string();
+    let Some(cache) = app.chrome.search_cache.as_ref() else {
+        return egui::Rect::NOTHING;
+    };
+    let (entries, index) = (cache.entries.as_slice(), &cache.index);
     let ((rect, out), _) = inspect::record(ui, crate::keytips::search_region(), |ui| {
         let mut rect = None;
         if compact {
@@ -68,10 +90,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect 
             }
             rect = Some(button.response.rect);
         }
-        let env = Env::of(ui);
-        let view = env.view();
-        let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
-        let out = CommandPalette::new(name.clone(), &entries, &index, Bind::bound(&mut open))
+        let out = CommandPalette::new(name.clone(), entries, index, Bind::bound(&mut open))
             .face(if compact { PaletteFace::Dialog } else { PaletteFace::InPlace })
             .placeholder(Label::from(name.clone()))
             .suggested((Label::from(tl!("Suggested").to_string()), suggested))
