@@ -54,8 +54,11 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
             What::Revision(revision) => BalloonItem::revision(revision, c.page, c.anchor),
         })
         .collect();
-    let scale = out.pages.first().map_or(1.0, |p| p.scale as f32);
-    let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw * scale) } else { (BalloonPlace::Floating, FLOAT_WIDTH * scale) };
+    // A card is UI, not page content: keep it a fixed screen size at every zoom. Multiplying by the
+    // page scale made a 216 pt card balloon to ~3x at high zoom while its text stayed the same size,
+    // leaving a huge empty card. BalloonPlace::Column still puts it beside the page, clamped into the
+    // work area so it stays on screen when a zoomed page is wider than the window.
+    let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw) } else { (BalloonPlace::Floating, FLOAT_WIDTH) };
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
     let shown =
         CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments).place(place).width(width).read_only(!editable).show(ui);
