@@ -238,6 +238,184 @@ fn range_text_reads_no_further_than_its_limit() {
         steps
     };
     assert_eq!(box_cost(80_000), box_cost(10_000));
+
+    let unrelated_box_cost = |len: usize| {
+        let mut d = doc(&[&" ".repeat(len), ""]);
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, len), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(unrelated_box_cost(80_000), unrelated_box_cost(10_000));
+
+    let text_after_cap_cost = |tail: usize| {
+        let body = format!("{}x{}", " ".repeat(2000), "y".repeat(tail));
+        let mut d = doc(&[&body, ""]);
+        let field = InlineObject::Field { instr: "AUTHOR".into(), result: " ".into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(0, 0), field, &CharProps::default()).unwrap();
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let end = Pos::body(0, d.para_at(&Pos::body(0, 0)).unwrap().len());
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &end, 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(text_after_cap_cost(80_000), text_after_cap_cost(10_000));
+
+    let text_before_object_cost = |len: usize| {
+        let mut d = doc(&[&" ".repeat(2000), "x", &" ".repeat(len), ""]);
+        let field = InlineObject::Field { instr: "AUTHOR".into(), result: " ".into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(2, len), field, &CharProps::default()).unwrap();
+        text_box(&mut d, &Pos::body(3, 0), "Box");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(3, 3), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(text_before_object_cost(80_000), text_before_object_cost(10_000));
+
+    let short = doc(&["abc"]);
+    assert_eq!(short.range_text(&Pos::body(0, 0), &Pos::body(0, 10), 2000), Some(("abc".into(), false)));
+
+    let no_box_cost = |with_field: bool| {
+        let mut d = doc(&[&" ".repeat(80_000)]);
+        if with_field {
+            let field =
+                InlineObject::Field { instr: "AUTHOR".into(), result: "A".into(), locked: false, dirty: false, code: false, form: String::new() };
+            d.insert_object(&Pos::body(0, 80_000), field, &CharProps::default()).unwrap();
+        }
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 80_000), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(no_box_cost(true), no_box_cost(false));
+
+    let late_cost = |prefix_len: usize, text: &str| {
+        let prefix = "\u{e9}".repeat(prefix_len);
+        let d = doc(&[&format!("{prefix}{text}")]);
+        let (a, b) = (Pos::body(0, prefix.len()), Pos::body(0, prefix.len() + text.len()));
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&a, &b, 2000).unwrap_or_default());
+        assert_eq!(got, (text.chars().take(2000).collect(), text.chars().count() > 2000));
+        steps
+    };
+    for text in ["\u{e9}".repeat(4000), " ".repeat(32)] {
+        assert_eq!(late_cost(80_000, &text), late_cost(0, &text));
+    }
+
+    let trailing_table_cost = |with_table: bool, in_table: bool| {
+        let mut d = doc(&[""]);
+        let at = if in_table {
+            d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(Table::new(1, 1, 100.0))).unwrap();
+            Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 }
+        } else {
+            Pos::body(0, 0)
+        };
+        text_box(&mut d, &at, &"x".repeat(4000));
+        let after_box = Pos { off: 3, ..at };
+        d.insert_text(&after_box, &" ".repeat(3000), &CharProps::default()).unwrap();
+        if with_table {
+            let mut table = Table::new(1, 1, 100.0);
+            table.rows[0].cells[0].blocks = (0..10_000).map(|_| para_block(Paragraph::new())).collect();
+            if in_table {
+                let outer = d.table_mut(StoryRef::Body, &Path::top(0)).unwrap();
+                outer.rows[0].cells[0].blocks.push(Arc::new(Block::Table(table)));
+            } else {
+                d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+            }
+        }
+        let end = Pos::body(d.body.len() - 1, if !in_table && !with_table { 3003 } else { 0 });
+        let got = d.range_text(&Pos::body(0, 0), &end, 2000).unwrap_or_default();
+        assert_eq!(got, ("x".repeat(2000), true));
+        let mut visited = 0;
+        let steps = crate::work::count(|| {
+            d.each_para_in_range(&Pos::body(0, 0), &end, &mut |_, _, _, _| {
+                visited += 1;
+                false
+            });
+        });
+        assert_eq!(visited, 1);
+        steps
+    };
+    for in_table in [false, true] {
+        assert_eq!(trailing_table_cost(true, in_table), trailing_table_cost(false, in_table));
+    }
+
+    let box_trailing_table_cost = |with_table: bool| {
+        let mut d = doc(&[""]);
+        let id = text_box(&mut d, &Pos::body(0, 0), &"x".repeat(4000));
+        if with_table {
+            let mut table = Table::new(1, 1, 100.0);
+            table.rows[0].cells[0].blocks = (0..10_000).map(|_| para_block(Paragraph::new())).collect();
+            d.parts.get_mut(&id).unwrap().blocks.push(Arc::new(Block::Table(table)));
+        }
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 3), 2000).unwrap_or_default());
+        assert_eq!(got, ("x".repeat(2000), true));
+        steps
+    };
+    assert_eq!(box_trailing_table_cost(true), box_trailing_table_cost(false));
+}
+
+#[test]
+fn range_text_uses_extraction_depth_for_body_text_only() {
+    for depth in [16, 17] {
+        for field in [false, true] {
+            let mut d = doc(&[&" ".repeat(3000), ""]);
+            let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Box", CharProps::default()))]);
+            let mut p = Paragraph::new();
+            if field {
+                let object =
+                    InlineObject::Field { instr: "AUTHOR".into(), result: "x".into(), locked: false, dirty: false, code: false, form: String::new() };
+                p.insert_object(0, object, &CharProps::default()).unwrap();
+            } else {
+                p = Paragraph::with_text("x", CharProps::default());
+            }
+            p.insert_object(p.len(), box_shape(Some(id)), &CharProps::default()).unwrap();
+            let mut block = Block::Para(p);
+            for _ in 0..depth {
+                let mut table = Table::new(1, 1, 100.0);
+                table.rows[0].cells[0].blocks = vec![Arc::new(block)];
+                block = Block::Table(table);
+            }
+            d.insert_block(StoryRef::Body, &Path::top(1), block).unwrap();
+            let (a, b) = (Pos::body(0, 0), Pos::body(2, 0));
+            let copied = d.copy_range(&a, &b).plain_text();
+            let want = if depth > 16 { "Box".into() } else { " ".repeat(2000) };
+            assert_eq!(copied.chars().take(2000).collect::<String>(), want);
+            assert_eq!(d.range_text(&a, &b, 2000), Some((want, depth <= 16)));
+        }
+    }
+}
+
+#[test]
+fn range_text_normalizes_byte_offsets_like_copy_range() {
+    let mut body = doc(&["\u{e9}x\u{1f642}", "\u{e9}"]);
+    text_box(&mut body, &Pos::body(1, 2), "Box");
+    let mut boxes = doc(&["\u{2003}"]);
+    text_box(&mut boxes, &Pos::body(0, 3), "Box");
+    for d in [&body, &boxes] {
+        let paths = d.para_paths(StoryRef::Body);
+        for ap in &paths {
+            for bp in &paths {
+                let alen = d.para(StoryRef::Body, ap).unwrap().len();
+                let blen = d.para(StoryRef::Body, bp).unwrap().len();
+                for ao in 0..=alen + 1 {
+                    for bo in 0..=blen + 1 {
+                        let a = Pos { story: StoryRef::Body, path: ap.clone(), off: ao };
+                        let b = Pos { story: StoryRef::Body, path: bp.clone(), off: bo };
+                        let full: String = d.copy_range(&a, &b).plain_text().chars().filter(|c| *c != OBJ).collect();
+                        for max in [0, 1, 3, 20] {
+                            let want = full.chars().take(max).collect();
+                            assert_eq!(d.range_text(&a, &b, max), Some((want, full.chars().count() > max)), "{a:?} {b:?} {max}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Shading a pasted paragraph gets from its style is kept as direct shading on an empty unshaded destination (#6157).

@@ -268,16 +268,15 @@ impl CappedText {
 
     /// Bytes `from..to` of `p` as [`para::Paragraph::plain_text`] writes them, then a line break.
     pub(crate) fn para(&mut self, p: &para::Paragraph, from: usize, to: usize) {
-        let mut k = 0usize;
-        for (i, c) in p.text.char_indices() {
-            if i >= to || self.cut {
+        let mut k = None;
+        for c in p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars() {
+            if self.cut {
                 break;
             }
             crate::work::steps(1);
             if c == para::OBJ {
-                if i >= from
-                    && let Some(o) = p.objects.get(k)
-                {
+                let k = k.get_or_insert_with(|| object_index_before(p, from));
+                if let Some(o) = p.objects.get(*k) {
                     for oc in o.plain_text().chars() {
                         if self.cut {
                             break;
@@ -285,8 +284,8 @@ impl CappedText {
                         self.push(oc);
                     }
                 }
-                k += 1;
-            } else if i >= from {
+                *k += 1;
+            } else {
                 self.push(c);
             }
         }
@@ -295,6 +294,7 @@ impl CappedText {
 
     /// `b` as [`text_of`] writes it at `depth`.
     pub(crate) fn block(&mut self, b: &Block, depth: usize) {
+        crate::work::steps(1);
         if depth > 16 {
             return;
         }
@@ -323,6 +323,24 @@ impl CappedText {
             }
         }
     }
+}
+
+pub(crate) fn object_index_before(p: &para::Paragraph, from: usize) -> usize {
+    p.text.get(..from).unwrap_or_default().chars().inspect(|_| crate::work::steps(1)).filter(|c| *c == para::OBJ).count()
+}
+
+pub(crate) fn objects_in_range(p: &para::Paragraph, from: usize, to: usize) -> impl Iterator<Item = &InlineObject> {
+    let mut k = None;
+    p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars().filter_map(move |c| {
+        crate::work::steps(1);
+        if c != para::OBJ {
+            return None;
+        }
+        let k = k.get_or_insert_with(|| object_index_before(p, from));
+        let object = p.objects.get(*k);
+        *k += 1;
+        object
+    })
 }
 
 pub(crate) fn story_word_count_of(

@@ -694,6 +694,7 @@ fn edge_para_in_block(blk: &Block, prefix: &mut Vec<u32>, depth: usize, last: bo
 
 /// Trim a paragraph to the offset range `from..to`, optionally clearing section breaks.
 fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> Paragraph {
+    let (from, to) = (para.clamp(from), para.clamp(to));
     let mut p = para.clone();
     let _ = p.delete(to.min(p.len()), p.len());
     let _ = p.delete(0, from.min(p.len()));
@@ -1133,9 +1134,14 @@ impl Document {
     /// the two are in different stories or block lists. A body with no real text past leading
     /// whitespace is read to its end to tell whether the copy gives its text boxes' text instead.
     pub fn range_text(&self, a: &Pos, b: &Pos, max_chars: usize) -> Option<(String, bool)> {
-        let (a, b) = order(a, b);
+        let (mut a, mut b) = order(a, b);
         if a.story != b.story || a.path.parent() != b.path.parent() {
             return None;
+        }
+        for at in [&mut a, &mut b] {
+            if let Some(p) = self.para(at.story, &at.path) {
+                at.off = p.clamp(at.off);
+            }
         }
         let body = |t: &mut crate::text_walk::CappedText| {
             let Some(bl) = self.container(a.story, &a.path) else { return };
@@ -1146,6 +1152,7 @@ impl Document {
                 }
                 match &**blk {
                     Block::Para(p) => {
+                        crate::work::steps(1);
                         let to = if i == b.path.last() { b.off } else { p.len() };
                         let from = if i == a.path.last() { a.off } else { 0 };
                         t.para(p, from, to);
@@ -1161,9 +1168,56 @@ impl Document {
             return Some((text, more));
         }
         if more {
-            // Only whitespace so far: real text further on makes the body the result, and so does
-            // a document without text boxes.
             if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
+                return Some((text, more));
+            }
+            let mut possible_box = false;
+            self.each_para_in_range(&a, &b, &mut |p, _, _, _| {
+                possible_box = p.objects.iter().any(|o| {
+                    o.text_boxes().into_iter().any(|id| {
+                        crate::work::steps(1);
+                        self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
+                    })
+                });
+                !possible_box
+            });
+            if !possible_box {
+                return Some((text, more));
+            }
+            let mut has_box = false;
+            let mut has_text = false;
+            self.each_para_in_range(&a, &b, &mut |p, from, to, depth| {
+                if depth > 16 && p.objects.is_empty() {
+                    return true;
+                }
+                let mut k = None;
+                for c in p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars() {
+                    crate::work::steps(1);
+                    if c != OBJ {
+                        if depth <= 16 && !c.is_whitespace() {
+                            has_text = true;
+                            return false;
+                        }
+                        continue;
+                    }
+                    let k = k.get_or_insert_with(|| crate::text_walk::object_index_before(p, from));
+                    let Some(o) = p.objects.get(*k) else { continue };
+                    *k += 1;
+                    if o.text_boxes().into_iter().any(|id| {
+                        crate::work::steps(1);
+                        self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
+                    }) {
+                        has_box = true;
+                        return false;
+                    }
+                    if depth <= 16 && o.plain_text().chars().any(|c| !c.is_whitespace() && c != OBJ) {
+                        has_text = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            if has_text || !has_box {
                 return Some((text, more));
             }
             let mut rest = crate::text_walk::CappedText::first_text();
@@ -1177,46 +1231,40 @@ impl Document {
         // same cap; with none, it is the body's.
         let mut t = crate::text_walk::CappedText::new(max_chars);
         let mut any = false;
-        self.each_para_in_range(&a, &b, &mut |p, from, to| {
-            let mut k = 0usize;
-            for (i, c) in p.text.char_indices() {
-                if i >= to || t.cut {
+        self.each_para_in_range(&a, &b, &mut |p, from, to, _| {
+            for o in crate::text_walk::objects_in_range(p, from, to) {
+                if t.cut {
                     break;
                 }
-                crate::work::steps(1);
-                if c != OBJ {
-                    continue;
-                }
-                if i >= from
-                    && let Some(o) = p.objects.get(k)
-                {
-                    for id in o.text_boxes() {
+                for id in o.text_boxes() {
+                    if t.cut {
+                        break;
+                    }
+                    let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox) else { continue };
+                    // A part whose plain text is empty is left out.
+                    let mut probe = crate::text_walk::CappedText::probe();
+                    for blk in &part.blocks {
+                        if probe.cut {
+                            break;
+                        }
+                        probe.block(blk, 0);
+                    }
+                    if !probe.cut {
+                        continue;
+                    }
+                    any = true;
+                    for blk in &part.blocks {
                         if t.cut {
                             break;
                         }
-                        let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox) else { continue };
-                        // A part whose plain text is empty is left out.
-                        let mut probe = crate::text_walk::CappedText::probe();
-                        for blk in &part.blocks {
-                            if probe.cut {
-                                break;
-                            }
-                            probe.block(blk, 0);
-                        }
-                        if !probe.cut {
-                            continue;
-                        }
-                        any = true;
-                        for blk in &part.blocks {
-                            if t.cut {
-                                break;
-                            }
-                            t.block(blk, 0);
-                        }
+                        t.block(blk, 0);
                     }
                 }
-                k += 1;
+                if t.cut {
+                    break;
+                }
             }
+            !t.cut
         });
         if !any {
             return Some((text, more));
@@ -1226,17 +1274,40 @@ impl Document {
 
     /// For ordered `a` and `b` in one block list, each paragraph `a..b` covers with the byte range
     /// of it that lies inside, tables' paragraphs whole.
-    fn each_para_in_range(&self, a: &Pos, b: &Pos, f: &mut dyn FnMut(&Paragraph, usize, usize)) {
+    fn each_para_in_range(&self, a: &Pos, b: &Pos, f: &mut dyn FnMut(&Paragraph, usize, usize, usize) -> bool) {
         let Some(bl) = self.container(a.story, &a.path) else { return };
         for i in a.path.last()..=b.path.last() {
             let Some(blk) = bl.get(i) else { break };
+            crate::work::steps(1);
             match &**blk {
                 Block::Para(p) => {
                     let to = if i == b.path.last() { b.off } else { p.len() };
                     let from = if i == a.path.last() { a.off } else { 0 };
-                    f(p, from, to);
+                    if !f(p, from, to, 0) {
+                        return;
+                    }
                 }
-                Block::Table(_) => each_para(blk, 0, &mut |p| f(p, 0, p.len())),
+                Block::Table(t) => {
+                    fn children(t: &crate::Table) -> impl Iterator<Item = &Block> {
+                        t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).map(|b| &**b)
+                    }
+                    let mut todo: Vec<Box<dyn Iterator<Item = &Block>>> = vec![Box::new(children(t))];
+                    while let Some(blocks) = todo.last_mut() {
+                        let Some(block) = blocks.next() else {
+                            todo.pop();
+                            continue;
+                        };
+                        crate::work::steps(1);
+                        match block {
+                            Block::Para(p) => {
+                                if !f(p, 0, p.len(), todo.len()) {
+                                    return;
+                                }
+                            }
+                            Block::Table(t) => todo.push(Box::new(children(t))),
+                        }
+                    }
+                }
             }
         }
     }
