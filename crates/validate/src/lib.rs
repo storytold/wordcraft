@@ -905,10 +905,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
                         || is_measured_adverse_doctype(form, content_type)
-                        || (form == InternalEntity
-                            && custom_xml_targets
-                                .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                                .contains(entry.name.to_ascii_lowercase().as_str()))
+                        || custom_xml_targets
+                            .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
+                            .contains(entry.name.to_ascii_lowercase().as_str())
                 }
             };
             if is_measured_adverse {
@@ -920,38 +919,39 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
-/// The adverse non-relationships roles in the isolated, closure, and forms probe series.
+/// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
 fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
+    if form == scan::DoctypeForm::Other {
+        return false;
+    }
     // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
     if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
         return true;
     }
-    match content_type {
+    matches!(
+        content_type,
         Some(
             package::STYLES_CONTENT_TYPE
-            | package::FONT_TABLE_CONTENT_TYPE
-            | package::THEME_CONTENT_TYPE
-            | package::NUMBERING_CONTENT_TYPE
-            | "application/vnd.ms-word.stylesWithEffects+xml",
-        ) => true,
-        Some(
-            package::HEADER_CONTENT_TYPE
-            | package::FOOTER_CONTENT_TYPE
-            | package::FOOTNOTES_CONTENT_TYPE
-            | package::ENDNOTES_CONTENT_TYPE
-            | package::COMMENTS_CONTENT_TYPE
-            | package::GLOSSARY_CONTENT_TYPE
-            | package::CHART_CONTENT_TYPE
-            | package::COMMENTS_EXTENDED_CONTENT_TYPE
-            | package::COMMENTS_IDS_CONTENT_TYPE
-            | package::PEOPLE_CONTENT_TYPE
-            | "application/vnd.openxmlformats-package.core-properties+xml"
-            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
-            | "application/vnd.ms-office.classificationlabels+xml"
-            | "application/vnd.ms-office.webextension+xml",
-        ) => form == scan::DoctypeForm::InternalEntity,
-        _ => false,
-    }
+                | package::FONT_TABLE_CONTENT_TYPE
+                | package::THEME_CONTENT_TYPE
+                | package::NUMBERING_CONTENT_TYPE
+                | "application/vnd.ms-word.stylesWithEffects+xml"
+                | package::HEADER_CONTENT_TYPE
+                | package::FOOTER_CONTENT_TYPE
+                | package::FOOTNOTES_CONTENT_TYPE
+                | package::ENDNOTES_CONTENT_TYPE
+                | package::COMMENTS_CONTENT_TYPE
+                | package::GLOSSARY_CONTENT_TYPE
+                | package::CHART_CONTENT_TYPE
+                | package::COMMENTS_EXTENDED_CONTENT_TYPE
+                | package::COMMENTS_IDS_CONTENT_TYPE
+                | package::PEOPLE_CONTENT_TYPE
+                | "application/vnd.openxmlformats-package.core-properties+xml"
+                | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
+                | "application/vnd.ms-office.classificationlabels+xml"
+                | "application/vnd.ms-office.webextension+xml"
+        )
+    )
 }
 
 fn is_diagram_definition_path(path: &str) -> bool {
