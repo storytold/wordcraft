@@ -570,18 +570,25 @@ fn context_menu_panel_keeps_its_own_width_under_the_toolbar() {
     assert!(copy.max.x + 20.0 < justify.max.x, "the panel ({copy:?}) is narrower than the toolbar ({justify:?})");
 }
 
-#[test]
-fn escape_in_a_ribbon_list_does_not_open_the_context_menu() {
-    let mut h = bar_over("brown fox");
-    let current = format_state(&mut h).get("size").and_then(Value::as_f64).unwrap_or_default();
+/// Open the ribbon's size combo through its text area and its supported Alt+Down shortcut.
+/// The pointer-only chevron is inside the combo's bounds and its position depends on the shared field metrics.
+fn open_ribbon_size_list(h: &mut H) {
+    let current = format_state(h).get("size").and_then(Value::as_f64).unwrap_or_default();
     let current = if current.fract() == 0.0 { format!("{current:.0}") } else { current.to_string() };
-    let size = h
+    let text = h
         .get_all_by_role(Role::TextInput)
         .filter(|n| n.value().as_deref() == Some(current.as_str()))
         .map(|n| n.rect())
         .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
         .expect("the ribbon has a size field");
-    click_at(&mut h, pos2(size.max.x + 8.0, size.center().y));
+    click_at(h, text.center());
+    press_key(h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+}
+
+#[test]
+fn escape_in_a_ribbon_list_does_not_open_the_context_menu() {
+    let mut h = bar_over("brown fox");
+    open_ribbon_size_list(&mut h);
     let list_open = |h: &H| h.query_all_by_label("28").next().is_some();
     assert!(list_open(&h), "the size list is open");
     press_key(&mut h, egui::Key::Escape, Default::default());
@@ -633,15 +640,7 @@ fn a_click_on_the_ribbon_puts_the_bar_away_until_the_selection_changes() {
 #[test]
 fn picking_from_a_ribbon_list_over_the_page_keeps_the_bar_away() {
     let mut h = bar_over("brown fox");
-    let size = format_state(&mut h).get("size").and_then(Value::as_f64).unwrap_or_default();
-    let size = if size.fract() == 0.0 { format!("{size:.0}") } else { size.to_string() };
-    let size_box = h
-        .get_all_by_role(Role::TextInput)
-        .filter(|n| n.value().as_deref() == Some(size.as_str()))
-        .map(|n| n.rect())
-        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
-        .expect("the ribbon has a size box");
-    click_at(&mut h, pos2(size_box.max.x + 8.0, size_box.center().y));
+    open_ribbon_size_list(&mut h);
     assert!(!bar_shown(&h), "opening the ribbon's list puts the bar away");
     let item = h.get_by_label("28").rect().center();
     assert!(canvas(&h).contains(item), "the list's 28 should hang over the page for this test");
