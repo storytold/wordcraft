@@ -217,15 +217,17 @@ declarations for document and relationships roles.
 
 ## XML-DOCTYPE — issue #7735 follow-up batches, 2026-11-28
 
-Three follow-up probe batches measured the remaining interim declaration forms
+Four follow-up probe batches measured the remaining interim declaration forms
 on Word for Windows and Word for the web (one-factor probes: each probe differs
 from its matched control only by the DOCTYPE injected into one part; every
-control opened clean on both consumers). Forms probed: an internal subset
-containing only an `ATTLIST` declaration for the part's root, and an external
-`SYSTEM` identifier with no internal subset. Under the union rule, refusal or
-corruption-banner degradation on at least one tested modern consumer establishes
-an adverse cell (`Error` with `Observed` evidence). Word for Mac legs for these
-three batches remain owed (machine offline until 2026-11-29).
+control opened clean on both consumers). Batches 1, 2a, and 2b probed an
+internal subset containing only an `ATTLIST` declaration for the part's root
+and an external `SYSTEM` identifier with no internal subset; batch 3 probed
+one-factor external `PUBLIC` rewrites of all 24 promoted External cells. Under
+the union rule, refusal or corruption-banner degradation on at least one tested
+modern consumer establishes an adverse cell (`Error` with `Observed` evidence).
+Word for Mac legs for these four batches remain owed (machine offline until
+2026-11-29).
 
 ### Batch 1 — entity-probed part roles (issue #7735, comment 7243358292)
 
@@ -300,14 +302,63 @@ form on both tested consumers and remain `Warning`/`ByConstruction`.
 | Diagram colors | External SYSTEM | Opened (tolerated) | Opened clean in Editing | Owed | #7735 comment 7246172147 |
 | Diagram quickStyle | External SYSTEM | Opened (tolerated) | Opened clean in Editing | Owed | #7735 comment 7246172147 |
 
-Across the isolated, closure, forms, and #7735 follow-up series, 102 part-role
-and declaration-form combinations have been probed: 90 adverse (`Error` with
-`Observed` evidence) and 12 tolerated (`Warning` with `ByConstruction`
-evidence: 9 from the earlier series — 8 with three judgeable consumer
-tolerances and the XHTML `altChunk` external cell tolerated on Windows and Mac
-with the Word for the web leg not judgeable — plus the three diagram definition
-external cells tolerated on Windows and Word for the web with Mac legs still
-owed).
+### Batch 3 — External PUBLIC forms of the promoted External cells (issue #7735, comment 7249008262)
+
+24 one-factor rewrites of the batch 1, 2a, and 2b External SYSTEM probes (only
+the DOCTYPE declaration changed, to an external `PUBLIC` identifier with no
+internal subset). Both the Windows Word control and the Word for the web
+control opened clean in Editing. For 22 of the 24 cells, `PUBLIC` behaves like
+`SYSTEM` and is refused by at least one consumer, so those promotions stand for
+both external syntaxes. Two part roles diverge: **classification labels**
+(`LabelInfo`) and **web extension** (`webextension`) are adverse under external
+`SYSTEM` (refused on Word for the web) but **tolerated under external `PUBLIC`
+by both consumers** (Windows opened; Word for the web opened clean in Editing).
+External grading for those two roles is therefore scoped to `SYSTEM` syntax,
+while their `PUBLIC` form retains `Warning`/`ByConstruction`.
+
+| Target role | Declaration form | Word for Windows | Word for the web | Word for Mac | Record |
+| --- | --- | --- | --- | --- | --- |
+| Header | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Footer | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Footnotes | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Endnotes | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Comments | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Glossary document | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Chart | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Custom XML item | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Package core properties | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Comments extended (`commentsExtended`) | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Comments IDs (`commentsIds`) | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| People (`people`) | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Diagram data | External PUBLIC | Desktop open refused (`0x800A1401`/`0x800A16A0`) | Adverse (behaves like External SYSTEM) | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Classification labels (`LabelInfo`) | External PUBLIC | Opened (tolerated) | Opened clean in Editing | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Web extension (`webextension`) | External PUBLIC | Opened (tolerated) | Opened clean in Editing | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Header relationships | External PUBLIC | Opened (tolerated, as in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Footer relationships | External PUBLIC | Opened (tolerated, as in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Endnotes relationships | External PUBLIC | Opened (tolerated, as in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Comments relationships | External PUBLIC | Opened (tolerated, as in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Package relationships (`_rels/.rels`) | External PUBLIC | Behaves like External SYSTEM (refused in batch 2a) | Opening refused outright | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Main-document relationships | External PUBLIC | Behaves like External SYSTEM (refused in batch 2a) | Opening refused outright | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Custom XML item relationships | External PUBLIC | Behaves like External SYSTEM (refused in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Chart relationships | External PUBLIC | Behaves like External SYSTEM (tolerated in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+| Footnotes relationships | External PUBLIC | Behaves like External SYSTEM (tolerated in batch 2a) | Editing refused as corrupt | Owed | #7735 batch-3 measurement (2026-11-28, comment 7249008262) |
+
+Noted gap in batch 3: the originally shipped adverse cells (`styles`,
+`settings`, `fontTable`, `theme`, `numbering`, `stylesWithEffects`, and main
+document) were probed in the earlier series with external `SYSTEM` identifiers;
+their external `PUBLIC` forms were not probed in batch 3 and remain unmeasured
+in this record (their shipped grading and interim labelling are unchanged).
+
+Across the isolated, closure, forms, and #7735 follow-up series (batches 1–3),
+126 part-role and declaration-form combinations have been probed (102 from the
+earlier series and batches 1–2b, plus 24 External PUBLIC variants in batch 3):
+112 adverse (`Error` with `Observed` evidence) and 14 tolerated (`Warning` with
+`ByConstruction` evidence: 9 from the earlier series — 8 with three judgeable
+consumer tolerances and the XHTML `altChunk` external cell tolerated on Windows
+and Mac with the Word for the web leg not judgeable — plus the three diagram
+definition external cells from batch 2b and the two classification labels / web
+extension external `PUBLIC` cells from batch 3, all tolerated on Windows and
+Word for the web with Mac legs still owed).
 Package, chart, and custom XML item relationships in the ATTLIST form were
 already measured adverse in the 2026-11-22–23 isolated series; footnotes
 relationships in the internal entity and ATTLIST forms remain tolerated from
@@ -320,7 +371,8 @@ part roles outside the probed set) continue to report `Warning` with
 
 The #7735 grading regression fixtures in `tests/it/validate.rs` are original,
 repository-licensed packages generated by the shared `Doc` test builder with
-synthetic ATTLIST, external-identifier, and bare DOCTYPE declarations.
+synthetic ATTLIST, external `SYSTEM`, external `PUBLIC`, and bare DOCTYPE
+declarations.
 
 ## Corpus probes — media mismatches
 
