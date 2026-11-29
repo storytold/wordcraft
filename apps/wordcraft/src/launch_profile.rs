@@ -152,8 +152,12 @@ mod tests {
             for form in [pair, reversed] {
                 let mut argv = args(form);
                 argv.push(flag.into());
-                let direct = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::new()).unwrap();
+                let direct = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
                 assert!(direct.is_version_query());
+                argv.push("letter with spaces.docx".into());
+                let with_document = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::new()).unwrap();
+                assert!(!with_document.is_version_query());
+                assert_eq!(with_document.passthrough_args, args(&[flag, "letter with spaces.docx"]));
 
                 let mut with_sep = args(form);
                 with_sep.push("--".into());
