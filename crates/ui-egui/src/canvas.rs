@@ -622,6 +622,9 @@ fn navigation_options() -> NavigationOptions {
     options.middle_button =
         if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) { MiddleButton::Pan } else { MiddleButton::AutoScroll };
     options.wheel = WheelScheme::Document;
+    // The framework default of 16 pt per wheel notch is too slow to move through a document;
+    // give each notch a fuller step. The user's ui.scrollSpeed still scales this (Slow/Normal/Fast).
+    options.wheel_line = 48.0;
     options
 }
 
