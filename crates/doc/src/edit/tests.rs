@@ -300,7 +300,7 @@ fn range_text_reads_no_further_than_its_limit() {
         let end = if paras == 0 { Pos::body(0, 10_000) } else { Pos::body(paras, 1) };
         crate::work::count(|| {
             for _ in 0..8 {
-                assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, None, Some(false)), Some((" ".repeat(2000), true)));
+                assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, None, Some(false), None), Some((" ".repeat(2000), true)));
             }
             assert_eq!(d.range_text(&Pos::body(0, 0), &end, 2000), Some((" ".repeat(2000), true)));
         })
@@ -312,7 +312,7 @@ fn range_text_reads_no_further_than_its_limit() {
     let mut d = doc(&["ab"]);
     text_box(&mut d, &Pos::body(0, 1), "Box");
     let end = Pos::body(0, 100);
-    assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, Some(usize::MAX), None), d.range_text(&Pos::body(0, 0), &end, 2000));
+    assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, Some(usize::MAX), None, None), d.range_text(&Pos::body(0, 0), &end, 2000));
     // So is one given for a start inside an object marker, which moves back to the marker.
     let mut d = doc(&[""]);
     let props = CharProps::default();
@@ -323,7 +323,7 @@ fn range_text_reads_no_further_than_its_limit() {
     }
     let end = Pos::body(0, OBJ.len_utf8());
     assert!(d.range_text(&Pos::body(0, 1), &end, 2000).is_some_and(|(t, _)| t.contains("First") && !t.contains("Second")));
-    assert_eq!(d.range_text_with_hints(&Pos::body(0, 1), &end, 2000, Some(1), None), d.range_text(&Pos::body(0, 1), &end, 2000));
+    assert_eq!(d.range_text_with_hints(&Pos::body(0, 1), &end, 2000, Some(1), None, None), d.range_text(&Pos::body(0, 1), &end, 2000));
 
     let text_after_cap_cost = |tail: usize| {
         let body = format!("{}x{}", " ".repeat(2000), "y".repeat(tail));
@@ -411,7 +411,7 @@ fn range_text_reads_no_further_than_its_limit() {
         assert_eq!(range.start_object, 1);
         let mut got = (String::new(), false);
         let steps = crate::work::count(|| {
-            got = d.range_text_with_hints(&Pos::body(0, start), &range.end, 2000, Some(range.start_object + 1), None).unwrap_or_default();
+            got = d.range_text_with_hints(&Pos::body(0, start), &range.end, 2000, Some(range.start_object + 1), None, None).unwrap_or_default();
         });
         assert_eq!(got, (result.chars().take(2000).collect(), result.chars().count() > 2000));
         assert_eq!(Some(got), d.range_text(&Pos::body(0, start), &range.end, 2000));
@@ -512,7 +512,7 @@ fn range_text_work_does_not_grow_with_objects_outside_fields() {
         crate::work::count(|| {
             for range in &ranges {
                 let from = Pos { off: range.start.off + OBJ.len_utf8(), ..range.start.clone() };
-                assert_eq!(d.range_text_with_hints(&from, &range.end, 2000, Some(range.start_object + 1), Some(true)), Some(want.clone()));
+                assert_eq!(d.range_text_with_hints(&from, &range.end, 2000, Some(range.start_object + 1), Some(true), None), Some(want.clone()));
             }
         })
     };
@@ -544,6 +544,70 @@ fn range_text_skips_spaces_in_a_paragraph_without_boxes() {
     for outside in [0, 100] {
         assert_eq!(cost(24_000, outside), cost(3000, outside));
     }
+}
+
+#[test]
+fn range_text_bounds_empty_object_suffix_and_whitespace_objects() {
+    let cost = |spaces: usize, suffix: usize, tab: bool| {
+        let mut d = doc(&["", ""]);
+        let props = CharProps::default();
+        let mut p = Paragraph::with_text(&" ".repeat(spaces), props.clone());
+        let object = if tab {
+            InlineObject::PositionalTab { align: Default::default(), relative_to: Default::default(), leader: Default::default() }
+        } else {
+            InlineObject::FieldEnd
+        };
+        p.insert_object(p.len(), object, &props).unwrap();
+        let end = Pos::body(0, p.len());
+        for _ in 0..suffix {
+            p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        }
+        d.body[0] = para_block(p);
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let from = Pos::body(0, 0);
+        let full = d.copy_range(&from, &end).plain_text();
+        let want = (full.chars().take(2000).collect(), full.chars().count() > 2000);
+        let steps = crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some(want.clone())));
+        assert_eq!(want, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(cost(3000, 1024, false), cost(3000, 128, false));
+    assert_eq!(cost(24_000, 0, true), cost(3000, 0, true));
+}
+
+#[test]
+fn range_text_does_not_index_objects_before_an_object_free_range() {
+    let cost = |prefix: usize| {
+        let mut d = doc(&[&format!("{}{}", "x".repeat(prefix), " ".repeat(3000))]);
+        text_box(&mut d, &Pos::body(0, 0), "Outside");
+        let from = Pos::body(0, OBJ.len_utf8() + prefix);
+        let end = Pos::body(0, from.off + 3000);
+        assert_eq!(d.copy_range(&from, &end).plain_text(), " ".repeat(3000));
+        crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some((" ".repeat(2000), true))))
+    };
+    assert_eq!(cost(24_000), cost(3000));
+}
+
+#[test]
+fn range_text_probes_a_shared_empty_box_once_without_hints() {
+    let cost = |references: usize, blocks: usize| {
+        let mut d = doc(&[""]);
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0].blocks = (0..blocks).map(|_| para_block(Paragraph::new())).collect();
+        let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
+        let props = CharProps::default();
+        let mut p = Paragraph::new();
+        for _ in 0..references {
+            p.insert_object(p.len(), box_shape(Some(id)), &props).unwrap();
+        }
+        let end = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        assert_eq!(d.copy_range(&Pos::body(0, 0), &end).plain_text(), "");
+        crate::work::count(|| assert_eq!(d.range_text(&Pos::body(0, 0), &end, 2000), Some((String::new(), false))))
+    };
+    let small = cost(8, 128);
+    let large = cost(64, 1024);
+    assert!(large <= small * 10, "{small} -> {large}");
 }
 
 #[test]

@@ -702,16 +702,17 @@ fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<Valu
 /// cut: a bibliography or a long TOC). False when a limit cut the list short.
 /// Empty or whitespace-only text between the markers gives the range's nonempty text-box
 /// content instead, with the same character limit.
-/// `text_boxes` is whether the document has any text-box part.
-fn range_fields(doc: &Document, story: StoryRef, text_boxes: bool, out: &mut Vec<Value>) -> bool {
+/// `nonempty_boxes` maps text-box part IDs to whether their plain text is nonempty.
+fn range_fields(doc: &Document, story: StoryRef, nonempty_boxes: &std::collections::BTreeMap<u32, bool>, out: &mut Vec<Value>) -> bool {
     for r in doc.field_ranges(story) {
         if out.len() >= MAX_STORY_FIELDS {
             return false;
         }
         let from = wordcraft_doc::Pos { off: r.start.off.saturating_add(wordcraft_doc::para::OBJ.len_utf8()), ..r.start.clone() };
         // The two markers of a range field are always in one block list.
-        let (result, cut) =
-            doc.range_text_with_hints(&from, &r.end, MAX_RANGE_RESULT, Some(r.start_object + 1), Some(text_boxes)).unwrap_or_default();
+        let (result, cut) = doc
+            .range_text_with_hints(&from, &r.end, MAX_RANGE_RESULT, Some(r.start_object + 1), Some(!nonempty_boxes.is_empty()), Some(nonempty_boxes))
+            .unwrap_or_default();
         let mut field = field_json(&r.instr, &result);
         if cut {
             field["resultTruncated"] = json!(true);
@@ -783,15 +784,17 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     let l = s.layout();
-    let text_boxes = s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox);
+    let part_texts: std::collections::BTreeMap<_, _> = s.doc.parts.keys().map(|id| (*id, s.doc.plain_text(StoryRef::Part(*id)))).collect();
+    let nonempty_boxes: std::collections::BTreeMap<_, _> =
+        s.doc.parts.iter().filter(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(id, _)| (*id, !part_texts[id].is_empty())).collect();
     let parts: Vec<Value> = s
         .doc
         .parts
         .iter()
         .map(|(id, p)| {
-            let mut o = json!({"id": id, "kind": p.kind, "text": s.doc.plain_text(StoryRef::Part(*id))});
+            let mut o = json!({"id": id, "kind": p.kind, "text": part_texts[id]});
             let mut fields = Vec::new();
-            let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), text_boxes, &mut fields);
+            let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), &nonempty_boxes, &mut fields);
             if !fields.is_empty() {
                 o["fields"] = json!(fields);
             }

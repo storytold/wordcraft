@@ -1134,12 +1134,14 @@ impl Document {
     /// the two are in different stories or block lists. A body with no real text past leading
     /// whitespace is read to its end to tell whether the copy gives its text boxes' text instead.
     pub fn range_text(&self, a: &Pos, b: &Pos, max_chars: usize) -> Option<(String, bool)> {
-        self.range_text_with_hints(a, b, max_chars, None, None)
+        self.range_text_with_hints(a, b, max_chars, None, None, None)
     }
 
-    /// [`Self::range_text`] with two values a caller reading many ranges already has:
+    /// [`Self::range_text`] with values a caller reading many ranges already has:
     /// `start_object`, the number of inline objects before `a` in its paragraph, and
     /// `text_boxes`, whether the document has any text-box part. `None` computes each one.
+    /// `nonempty_boxes` maps text-box part IDs to whether their plain text is nonempty.
+    /// Missing entries are computed once per part during this call.
     /// A `start_object` larger than the paragraph's object count, or given with an `a` that is
     /// not on a character boundary, is ignored.
     pub fn range_text_with_hints(
@@ -1149,6 +1151,7 @@ impl Document {
         max_chars: usize,
         start_object: Option<usize>,
         text_boxes: Option<bool>,
+        nonempty_boxes: Option<&BTreeMap<u32, bool>>,
     ) -> Option<(String, bool)> {
         let start_object = if a <= b { start_object } else { None };
         let start_object = start_object.filter(|k| self.para(a.story, &a.path).is_some_and(|p| *k <= p.objects.len() && p.clamp(a.off) == a.off));
@@ -1221,12 +1224,16 @@ impl Document {
                     }
                     return true;
                 }
+                let count = span.matches(OBJ).count();
+                if count == 0 {
+                    return true;
+                }
                 let start = hint.unwrap_or_else(|| crate::text_walk::object_index_before(p, from));
                 let mut offsets = span.chars();
                 let mut next_object = start;
-                for (k, o) in p.objects.iter().enumerate().skip(start) {
+                for (k, o) in p.objects.iter().enumerate().skip(start).take(count) {
                     let boxed = is_box(o);
-                    if !boxed && o.plain_text().is_empty() {
+                    if !boxed && !o.plain_text().chars().any(|c| c != OBJ && !c.is_whitespace()) {
                         continue;
                     }
                     while next_object <= k {
@@ -1298,6 +1305,7 @@ impl Document {
         // same cap; with none, it is the body's.
         let mut t = crate::text_walk::CappedText::new(max_chars);
         let mut any = false;
+        let mut probed_boxes = BTreeMap::new();
         let mut first_object = start_object;
         self.each_para_in_range(&a, &b, &mut |p, from, to, _| {
             for o in crate::text_walk::objects_in_range(p, from, to, first_object.take()) {
@@ -1310,14 +1318,19 @@ impl Document {
                     }
                     let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox) else { continue };
                     // A part whose plain text is empty is left out.
-                    let mut probe = crate::text_walk::CappedText::probe();
-                    for blk in &part.blocks {
-                        if probe.cut {
-                            break;
-                        }
-                        probe.block(blk, 0);
-                    }
-                    if !probe.cut {
+                    let nonempty = nonempty_boxes.and_then(|hints| hints.get(&id)).copied().unwrap_or_else(|| {
+                        *probed_boxes.entry(id).or_insert_with(|| {
+                            let mut probe = crate::text_walk::CappedText::probe();
+                            for blk in &part.blocks {
+                                if probe.cut {
+                                    break;
+                                }
+                                probe.block(blk, 0);
+                            }
+                            probe.cut
+                        })
+                    });
+                    if !nonempty {
                         continue;
                     }
                     any = true;
