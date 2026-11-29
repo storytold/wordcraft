@@ -553,6 +553,8 @@ impl ObjectGesture {
         // header or footer picture keeps its plain double-click (the second press reselects it).
         if p.clicks >= 2
             && hit
+            && !mods.shift
+            && !mods.cmd
             && object.member.is_none()
             && object.story == StoryRef::Body
             && matches!(hit_object(app, &object), Some(InlineObject::Image { .. }))
