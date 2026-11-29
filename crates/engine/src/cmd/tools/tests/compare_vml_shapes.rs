@@ -447,16 +447,35 @@ fn collect_linear_chain_texts(doc: &Document, max_steps: usize) -> Vec<String> {
 }
 
 #[test]
-fn deep_nested_vml_textbox_beyond_old_cap_survives_adoption_and_resolves_cleanly() {
-    // #6257 fix2: revised textbox stories nested deeper than the old depth-8 adoption cap (and
-    // even beyond MAX_OBJ_KEY_DEPTH = 32) must survive adoption and diff cleanly so Accept All
-    // matches revised and Reject All matches original.
+fn deep_nested_vml_textbox_follows_shared_story_depth_policy_with_exact_endpoints() {
+    // #6257 closeout: a single shared `MAX_STORY_DEPTH` constant governs adoption, keying, and
+    // pairing with no stray depth-8 split or depth-32 key fallback inside the limit.
+    // - At or below `MAX_STORY_DEPTH` (including > 8 and exact `MAX_STORY_DEPTH`): diffed in place
+    //   all the way to the leaf, and identical deep shapes report 0 changes.
+    // - Beyond `MAX_STORY_DEPTH`: decided up front at the root shape as atomic whole-shape
+    //   delete+insert (zero mid-tree splitting, zero extra merged parts), with exact Accept/Reject
+    //   endpoints.
     let template = vml_shape_template();
-    for depth in [12u32, 40u32] {
+    let max_depth = wordcraft_doc::MAX_STORY_DEPTH as u32;
+
+    // Identical shape at exact `MAX_STORY_DEPTH` must expand cleanly and report 0 changes.
+    {
+        let same_base = build_deep_vml_doc(&template, max_depth, "Unchanged leaf");
+        let same_rev = build_deep_vml_doc(&template, max_depth, "Unchanged leaf");
+        let tmp = TempTestDir::new("wc-6257-deep-same-max");
+        let rev_path = tmp.path("revised.json");
+        std::fs::write(&rev_path, serde_json::to_vec(&same_rev).unwrap()).unwrap();
+        let mut s = Session::new(same_base);
+        let r = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "showIn": "new" })).unwrap();
+        assert_eq!(r["changes"].as_u64().unwrap(), 0, "identical shape at MAX_STORY_DEPTH must have 0 changes: {r}");
+    }
+
+    // Within limit (12 > old cap 8, and exact MAX_STORY_DEPTH): in-place all the way to the leaf.
+    for depth in [12u32, max_depth] {
         let base_doc = build_deep_vml_doc(&template, depth, "Deep status pending");
         let rev_doc = build_deep_vml_doc(&template, depth, "Deep status approved");
 
-        let tmp = TempTestDir::new(&format!("wc-6257-deep-{depth}"));
+        let tmp = TempTestDir::new(&format!("wc-6257-deep-within-{depth}"));
         let rev_path = tmp.path("revised.json");
         std::fs::write(&rev_path, serde_json::to_vec(&rev_doc).unwrap()).unwrap();
 
@@ -476,9 +495,25 @@ fn deep_nested_vml_textbox_beyond_old_cap_survives_adoption_and_resolves_cleanly
             .unwrap();
         assert!(r["changes"].as_u64().unwrap() > 0, "depth {depth}: expected deep edit to be detected: {r}");
 
+        // Every level 1..depth has a single unmarked in-place shape (no mid-tree split at depth 8).
+        let top_shapes = body_shapes(&s.doc);
+        assert_eq!(top_shapes.len(), 1, "depth {depth}: root must stay in place: {top_shapes:?}");
+        assert!(!top_shapes[0].0 && !top_shapes[0].1, "depth {depth}: root anchor unmarked");
+        let mut cur_id = top_shapes[0].2.expect("root story");
+        for level in 1..depth {
+            let p = s.doc.parts[&cur_id].blocks[0].as_para().unwrap();
+            assert_eq!(p.objects.len(), 1, "depth {depth} level {level}: no mid-tree split: {:?}", p.objects);
+            let (off, obj) = p.objects_with_offsets().next().unwrap();
+            let props = p.props_of_char(off);
+            assert!(props.del.is_none() && props.ins.is_none(), "depth {depth} level {level}: anchor unmarked");
+            cur_id = obj.text_box().expect("nested story");
+        }
+        let leaf_runs = shape_story_runs(&s.doc, cur_id);
+        assert!(leaf_runs.iter().any(|(t, _, del)| t == "pending" && *del), "depth {depth}: leaf del missing: {leaf_runs:?}");
+        assert!(leaf_runs.iter().any(|(t, ins, _)| t == "approved" && *ins), "depth {depth}: leaf ins missing: {leaf_runs:?}");
+
         let marked_bytes = serde_json::to_vec(&s.doc).unwrap();
         let expected_prefix: Vec<String> = (1..depth).map(|l| format!("Level {l}")).collect();
-
         for (cmd, want_leaf) in [("review.acceptAll", "Deep status approved"), ("review.rejectAll", "Deep status pending")] {
             let mut resolved = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
             resolved.run(cmd, &json!({})).unwrap();
@@ -486,6 +521,52 @@ fn deep_nested_vml_textbox_beyond_old_cap_survives_adoption_and_resolves_cleanly
             want.push(want_leaf.to_string());
             let got = collect_linear_chain_texts(&resolved.doc, (depth as usize) + 5);
             assert_eq!(got, want, "depth {depth} {cmd}: chain mismatch");
+        }
+    }
+
+    // Beyond limit (MAX_STORY_DEPTH + 1 and 40): atomic whole-shape replacement at root,
+    // zero extra merged stories allocated, exact Accept/Reject endpoints.
+    for depth in [max_depth + 1, 40u32] {
+        let base_doc = build_deep_vml_doc(&template, depth, "Deep status pending");
+        let rev_doc = build_deep_vml_doc(&template, depth, "Deep status approved");
+        let base_parts = base_doc.parts.len();
+        let rev_parts = rev_doc.parts.len();
+
+        let tmp = TempTestDir::new(&format!("wc-6257-deep-beyond-{depth}"));
+        let rev_path = tmp.path("revised.json");
+        std::fs::write(&rev_path, serde_json::to_vec(&rev_doc).unwrap()).unwrap();
+
+        let mut s = Session::new(base_doc);
+        let r = s
+            .run(
+                "review.compare",
+                &json!({
+                    "path": rev_path.to_string_lossy(),
+                    "caseChanges": true,
+                    "whiteSpace": true,
+                    "formatting": true,
+                    "level": "word",
+                    "showIn": "new",
+                }),
+            )
+            .unwrap();
+        assert!(r["changes"].as_u64().unwrap() > 0, "depth {depth}: expected change: {r}");
+
+        let top_shapes = body_shapes(&s.doc);
+        assert_eq!(top_shapes.len(), 2, "depth {depth}: beyond-limit root must replace atomically: {top_shapes:?}");
+        assert!(top_shapes[0].0 && !top_shapes[0].1, "depth {depth}: first root is deleted original");
+        assert!(!top_shapes[1].0 && top_shapes[1].1, "depth {depth}: second root is inserted revised");
+        assert_eq!(s.doc.parts.len(), base_parts + rev_parts, "depth {depth}: root pre-flight must decline before allocating any merged stories");
+
+        let marked_bytes = serde_json::to_vec(&s.doc).unwrap();
+        let expected_prefix: Vec<String> = (1..depth).map(|l| format!("Level {l}")).collect();
+        for (cmd, want_leaf) in [("review.acceptAll", "Deep status approved"), ("review.rejectAll", "Deep status pending")] {
+            let mut resolved = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
+            resolved.run(cmd, &json!({})).unwrap();
+            let mut want = expected_prefix.clone();
+            want.push(want_leaf.to_string());
+            let got = collect_linear_chain_texts(&resolved.doc, (depth as usize) + 5);
+            assert_eq!(got, want, "depth {depth} {cmd}: beyond-limit endpoints must be exact");
         }
     }
 }
@@ -507,67 +588,187 @@ fn build_cyclic_vml_doc(template: &InlineObject, outer_text: &str, inner_text: &
 }
 
 #[test]
-fn cyclic_vml_textbox_compare_terminates_preserves_cycle_and_resolves_both_sides() {
-    // #6257 fix2: genuine cyclic stories (1 -> 2 -> 1) must terminate safely without silently
-    // dropping the cyclic back-edge or content.
+fn cyclic_vml_textbox_compare_is_rejected_at_door_without_partial_output() {
+    // #6257 closeout: cyclic textbox story graphs (1 -> 2 -> 1) are invalid OOXML containment and
+    // must be rejected at the door with a clear error, leaving the session document untouched.
     let template = vml_shape_template();
 
-    // Unchanged 2-cycle reports zero changes.
-    let same_base = build_cyclic_vml_doc(&template, "Outer", "Inner");
-    let same_rev = build_cyclic_vml_doc(&template, "Outer", "Inner");
-    let tmp_same = TempTestDir::new("wc-6257-cycle-same");
-    let same_rev_path = tmp_same.path("rev.json");
-    std::fs::write(&same_rev_path, serde_json::to_vec(&same_rev).unwrap()).unwrap();
-    let mut s_same = Session::new(same_base);
-    let r_same = s_same.run("review.compare", &json!({ "path": same_rev_path.to_string_lossy(), "showIn": "new" })).unwrap();
-    assert_eq!(r_same["changes"].as_u64().unwrap(), 0, "identical cycles should have no changes: {r_same}");
+    let cases: [(&str, Document, Document, &str); 4] = [
+        ("same-cycle", build_cyclic_vml_doc(&template, "Outer", "Inner"), build_cyclic_vml_doc(&template, "Outer", "Inner"), "original"),
+        (
+            "edited-cycle",
+            build_cyclic_vml_doc(&template, "Outer", "Inner pending"),
+            build_cyclic_vml_doc(&template, "Outer", "Inner approved"),
+            "original",
+        ),
+        (
+            "cyclic-orig-finite-rev",
+            build_cyclic_vml_doc(&template, "Outer", "Inner cyclic"),
+            build_deep_vml_doc(&template, 2, "Inner finite"),
+            "original",
+        ),
+        (
+            "finite-orig-cyclic-rev",
+            build_deep_vml_doc(&template, 2, "Inner finite"),
+            build_cyclic_vml_doc(&template, "Outer", "Inner cyclic"),
+            "revised",
+        ),
+    ];
 
-    // Edited 2-cycle marks the inner edit in place while preserving the back-edge.
-    let edit_base = build_cyclic_vml_doc(&template, "Outer", "Inner pending");
-    let edit_rev = build_cyclic_vml_doc(&template, "Outer", "Inner approved");
-    let tmp_edit = TempTestDir::new("wc-6257-cycle-edit");
-    let edit_rev_path = tmp_edit.path("rev.json");
-    std::fs::write(&edit_rev_path, serde_json::to_vec(&edit_rev).unwrap()).unwrap();
-    let mut s_edit = Session::new(edit_base);
-    let r_edit = s_edit.run("review.compare", &json!({ "path": edit_rev_path.to_string_lossy(), "showIn": "new" })).unwrap();
-    assert!(r_edit["changes"].as_u64().unwrap() > 0, "edited cycle must record changes: {r_edit}");
+    for (label, base_doc, rev_doc, expected_side) in cases {
+        let before_snapshot = serde_json::to_vec(&base_doc).unwrap();
+        let tmp = TempTestDir::new(&format!("wc-6257-cycle-{label}"));
+        let rev_path = tmp.path("rev.json");
+        std::fs::write(&rev_path, serde_json::to_vec(&rev_doc).unwrap()).unwrap();
 
-    let marked_bytes = serde_json::to_vec(&s_edit.doc).unwrap();
-    for (cmd, want_inner) in [("review.acceptAll", "Inner approved"), ("review.rejectAll", "Inner pending")] {
-        let mut resolved = Session::new(serde_json::from_slice(&marked_bytes).unwrap());
-        resolved.run(cmd, &json!({})).unwrap();
-        let outer_id = resolved.doc.body[0].as_para().unwrap().objects[0].text_box().expect("outer story");
-        let p_outer = resolved.doc.parts[&outer_id].blocks[0].as_para().unwrap();
-        assert_eq!(p_outer.plain_text(), "Outer", "{cmd}");
-        let inner_id = p_outer.objects[0].text_box().expect("inner story");
-        assert_ne!(inner_id, outer_id);
-        let p_inner = resolved.doc.parts[&inner_id].blocks[0].as_para().unwrap();
-        assert_eq!(p_inner.plain_text(), want_inner, "{cmd}");
-        assert_eq!(p_inner.objects[0].text_box(), Some(outer_id), "{cmd}: cycle back-edge must stay intact");
+        let mut s = Session::new(base_doc.clone());
+        let err = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "showIn": "new" })).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cyclic") && msg.contains(expected_side), "{label}: unexpected error: {msg}");
+        assert_eq!(serde_json::to_vec(&s.doc).unwrap(), before_snapshot, "{label}: session doc must stay untouched on rejection");
+
+        let mut budget = wordcraft_doc::AdoptBudget::default();
+        let typed = compare_docs_with_budget_for_test(base_doc, rev_doc, &mut budget).unwrap_err();
+        assert!(
+            matches!(typed, CompareError::CyclicStoryGraph { side, .. } if side == expected_side),
+            "{label}: expected typed CyclicStoryGraph for {expected_side}, got {typed:?}"
+        );
+    }
+}
+
+#[test]
+fn compare_budget_exhaustion_fails_closed_with_typed_error_and_leaves_session_untouched() {
+    // #6257 closeout: exhausting the story-count or byte adoption budget during compare must
+    // surface a typed BudgetExceeded error out of `review.compare`, leave the session document
+    // completely untouched, and never silently truncate stories.
+    let template = vml_shape_template();
+
+    // 1. Real command path: story-count budget (4097 boxes > MAX_PASTED_BOXES = 4096).
+    {
+        let base_doc = Document::from_text("Base body");
+        let before_snapshot = serde_json::to_vec(&base_doc).unwrap();
+        let mut rev_doc = Document::new();
+        rev_doc.parts.insert(
+            1,
+            wordcraft_doc::Part {
+                kind: wordcraft_doc::PartKind::TextBox,
+                blocks: vec![para_block(Paragraph::with_text("x", CharProps::default()))],
+                body: Default::default(),
+            },
+        );
+        let mut p = Paragraph::new();
+        for _ in 0..4097 {
+            p.insert_object(p.len(), shape_with_story(&template, 1), &CharProps::default()).unwrap();
+        }
+        rev_doc.body = vec![para_block(p)];
+
+        let tmp = TempTestDir::new("wc-6257-story-budget");
+        let rev_path = tmp.path("rev.json");
+        std::fs::write(&rev_path, serde_json::to_vec(&rev_doc).unwrap()).unwrap();
+
+        let mut s = Session::new(base_doc);
+        let err = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "showIn": "new" })).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("budget exceeded"), "expected budget exceeded error, got: {msg}");
+        assert_eq!(serde_json::to_vec(&s.doc).unwrap(), before_snapshot, "story-budget error must leave session untouched");
     }
 
-    // Mismatched topology: 2-cycle original vs finite depth-2 revised.
-    let mis_base = build_cyclic_vml_doc(&template, "Outer", "Inner cyclic");
-    let mis_rev = build_deep_vml_doc(&template, 2, "Inner finite");
-    let tmp_mis = TempTestDir::new("wc-6257-cycle-mismatch");
-    let mis_rev_path = tmp_mis.path("rev.json");
-    std::fs::write(&mis_rev_path, serde_json::to_vec(&mis_rev).unwrap()).unwrap();
-    let mut s_mis = Session::new(mis_base);
-    let r_mis = s_mis.run("review.compare", &json!({ "path": mis_rev_path.to_string_lossy(), "showIn": "new" })).unwrap();
-    assert!(r_mis["changes"].as_u64().unwrap() > 0, "{r_mis}");
-    let mis_bytes = serde_json::to_vec(&s_mis.doc).unwrap();
+    // 2. Real command path: byte budget (34 boxes sharing a 1 MiB story that contains a nested box
+    //    forces 34 deep copies > 32 MiB).
+    {
+        let base_doc = Document::from_text("Base body");
+        let before_snapshot = serde_json::to_vec(&base_doc).unwrap();
+        let mut rev_doc = Document::new();
+        let mut big = Paragraph::with_text(&"x".repeat(1 << 20), CharProps::default());
+        big.insert_object(0, shape_with_story(&template, 2), &CharProps::default()).unwrap();
+        rev_doc
+            .parts
+            .insert(1, wordcraft_doc::Part { kind: wordcraft_doc::PartKind::TextBox, blocks: vec![para_block(big)], body: Default::default() });
+        rev_doc.parts.insert(
+            2,
+            wordcraft_doc::Part {
+                kind: wordcraft_doc::PartKind::TextBox,
+                blocks: vec![para_block(Paragraph::with_text("leaf", CharProps::default()))],
+                body: Default::default(),
+            },
+        );
+        let mut p = Paragraph::new();
+        for _ in 0..34 {
+            p.insert_object(p.len(), shape_with_story(&template, 1), &CharProps::default()).unwrap();
+        }
+        rev_doc.body = vec![para_block(p)];
 
-    let mut acc = Session::new(serde_json::from_slice(&mis_bytes).unwrap());
-    acc.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(collect_linear_chain_texts(&acc.doc, 10), vec!["Level 1".to_string(), "Inner finite".to_string()]);
+        let tmp = TempTestDir::new("wc-6257-byte-budget");
+        let rev_path = tmp.path("rev.json");
+        std::fs::write(&rev_path, serde_json::to_vec(&rev_doc).unwrap()).unwrap();
 
-    let mut rej = Session::new(serde_json::from_slice(&mis_bytes).unwrap());
-    rej.run("review.rejectAll", &json!({})).unwrap();
-    let r_outer = rej.doc.body[0].as_para().unwrap().objects[0].text_box().unwrap();
-    let r_p1 = rej.doc.parts[&r_outer].blocks[0].as_para().unwrap();
-    assert_eq!(r_p1.plain_text(), "Outer");
-    let r_inner = r_p1.objects[0].text_box().unwrap();
-    let r_p2 = rej.doc.parts[&r_inner].blocks[0].as_para().unwrap();
-    assert_eq!(r_p2.plain_text(), "Inner cyclic");
-    assert!(r_p2.objects[0].text_box().is_some(), "reject must preserve cyclic tail");
+        let mut s = Session::new(base_doc);
+        let err = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "showIn": "new" })).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("budget exceeded"), "expected byte budget exceeded error, got: {msg}");
+        assert_eq!(serde_json::to_vec(&s.doc).unwrap(), before_snapshot, "byte-budget error must leave session untouched");
+    }
+
+    // 3. Direct typed error checks for both story and byte limits.
+    let base_doc = Document::from_text("Base");
+    let rev_doc = build_deep_vml_doc(&template, 3, "Leaf");
+    let mut small_stories = wordcraft_doc::AdoptBudget::new(2, 32 << 20);
+    let err = compare_docs_with_budget_for_test(base_doc.clone(), rev_doc.clone(), &mut small_stories).unwrap_err();
+    assert!(matches!(err, CompareError::BudgetExceeded { .. }), "expected CompareError::BudgetExceeded, got {err:?}");
+
+    let mut small_bytes = wordcraft_doc::AdoptBudget::new(4096, 1);
+    let err = compare_docs_with_budget_for_test(base_doc, rev_doc, &mut small_bytes).unwrap_err();
+    assert!(matches!(err, CompareError::BudgetExceeded { .. }), "expected CompareError::BudgetExceeded, got {err:?}");
+}
+
+#[test]
+fn transactional_root_vml_merge_rolls_back_cleanly_on_inner_abort() {
+    // #6257 closeout: if an inner nested VML shape cannot merge in place after outer stories were
+    // already allocated, the root transaction rolls back every allocated part and revision and
+    // returns `None` so the caller emits atomic whole-shape delete+insert at the root.
+    let template = vml_shape_template();
+    let mut tpl_wide = template.clone();
+    if let InlineObject::Shape { w, .. } = &mut tpl_wide {
+        *w += 20.0;
+    }
+    let mut doc = Document::new();
+
+    // Inner layout [template, tpl_wide] vs [tpl_wide, template] has no common prefix/suffix, so
+    // an exhausted LCS budget (0) forces inner pairing to abort AFTER the outer story has already
+    // been allocated.
+    let inner_a1 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("A old", CharProps::default()))]);
+    let inner_a2 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("B old", CharProps::default()))]);
+    let mut p_old = Paragraph::new();
+    p_old.insert_object(p_old.len(), shape_with_story(&template, inner_a1), &CharProps::default()).unwrap();
+    p_old.insert_object(p_old.len(), shape_with_story(&tpl_wide, inner_a2), &CharProps::default()).unwrap();
+    let outer_a = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p_old)]);
+
+    let inner_b1 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("A new", CharProps::default()))]);
+    let inner_b2 = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("B new", CharProps::default()))]);
+    let mut p_new = Paragraph::new();
+    p_new.insert_object(p_new.len(), shape_with_story(&tpl_wide, inner_b2), &CharProps::default()).unwrap();
+    p_new.insert_object(p_new.len(), shape_with_story(&template, inner_b1), &CharProps::default()).unwrap();
+    let outer_b = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(p_new)]);
+
+    doc.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Test".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+    });
+    doc.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Delete,
+        author: "Test".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+    });
+
+    let parts_before = doc.parts.len();
+    let revs_before = doc.revisions.len();
+    let mut zero_budget = 0u64;
+    let res =
+        diff_vml_shape_in_place_for_test(&mut doc, &shape_with_story(&template, outer_a), &shape_with_story(&template, outer_b), &mut zero_budget);
+    assert!(res.is_none(), "inner pairing abort must roll back root merge");
+    assert_eq!(doc.parts.len(), parts_before, "rolled-back root merge must leak zero parts");
+    assert_eq!(doc.revisions.len(), revs_before, "rolled-back root merge must restore revisions");
 }
