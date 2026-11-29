@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use wordcraft_engine::cmd::objects::fit_size;
 
 use super::{DialogId, WordApp, length_field, percent_field, points};
-use crate::dialogs::host::{Asks, FormHost, WordForm};
+use crate::dialogs::host::{Asks, FormHost, WordForm, captioned, labelled};
 
 // ---------------------------------------------------------------------------------------------
 // Size
@@ -357,13 +357,21 @@ impl WordForm for PageNumbersForm {
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         let formats: Vec<Entry<String>> =
             crate::dialogs_notes::FORMATS.iter().map(|(v, l)| Entry::new((*v).to_string(), tl!(l).to_string())).collect();
-        Select::new(tl!("Number format").to_string(), Bind::bound(&mut self.format), &formats).show(ui);
+        labelled(ui, tl!("Number format").to_string(), |name, ui| Select::new(name, Bind::bound(&mut self.format), &formats).show(ui));
         let cont_before_radio = self.cont;
-        RadioGroup::new(tl!("Page numbering").to_string(), Bind::bound(&mut self.cont)).show(ui, |ui, _| {
-            Stack::new().show(ui, |ui, cx| {
-                cx.labelled(ui, 0, Label::from(tl!("Continue from previous section")), SideLabel::new().layout(FieldLayout::After), Radio::new(true));
-                cx.labelled(ui, 1, Label::from(tl!("Start at:")), SideLabel::new().layout(FieldLayout::After), Radio::new(false));
-            });
+        captioned(ui, tl!("Page numbering").to_string(), |name, ui| {
+            RadioGroup::new(name, Bind::bound(&mut self.cont)).show(ui, |ui, _| {
+                Stack::new().show(ui, |ui, cx| {
+                    cx.labelled(
+                        ui,
+                        0,
+                        Label::from(tl!("Continue from previous section")),
+                        SideLabel::new().layout(FieldLayout::After),
+                        Radio::new(true),
+                    );
+                    cx.labelled(ui, 1, Label::from(tl!("Start at:")), SideLabel::new().layout(FieldLayout::After), Radio::new(false));
+                });
+            })
         });
         let radio_changed = self.cont != cont_before_radio;
         if radio_changed {

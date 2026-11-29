@@ -8,7 +8,7 @@ use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, clicked,
 };
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
-use craft::ui::display::{Picture, Shade, Text};
+use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::list::{List, ListRow};
 use craft::ui::pickers::Select;
@@ -94,15 +94,19 @@ fn flag(v: &Value, k: &str, default: bool) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(default)
 }
 
-/// Opens Manage Styles with `params["style"]` selected (the first style when none); `None` for another name.
+/// Opens Manage Styles with `params["style"]` (or the caret's current style when omitted, falling back to the first style) selected; `None` for another name.
 pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     if name != KEY {
         return None;
     }
+    let selected =
+        params.get("style").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| {
+            wordcraft_engine::cmd::format::state(&app.session).get("style").and_then(Value::as_str).unwrap_or_default().to_string()
+        });
     let dialog = ManageStylesDialog {
         id: dialog_id(KEY),
         alphabetical: false,
-        selected: params.get("style").and_then(Value::as_str).unwrap_or_default().to_string(),
+        selected,
         styles: Vec::new(),
         preview: None,
         made: 0,
@@ -183,7 +187,7 @@ impl ManageStylesDialog {
         if let Some((key, image)) = &self.preview {
             let image = image.clone();
             let make = move || image.clone();
-            Picture::new(label(tl!("Preview")), self.made, &make).revision(key.styles).show(ui);
+            Picture::new(label(tl!("Preview")), self.made, &make).revision(key.styles).extent(PictureSize::DevicePixels).show(ui);
         }
         Text::new(label(describe(&cur))).shade(Shade::Muted).show(ui);
         let style = self.selected.clone();
