@@ -25,28 +25,25 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
-/// Removes a resolved empty paragraph when no paragraph follows it (`!has_next_para`):
-/// - before a table (unless preceded by another table, so adjacent tables stay separated), or
-/// - at the end of a container when preceded by a paragraph (so the container stays non-empty and
-///   never ends with a table or a surviving section break whose final section would become empty).
-fn remove_resolved_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
+/// Removes a resolved empty trailing paragraph at the end of a container when preceded by a
+/// paragraph (so the container stays non-empty and never ends with a table or a surviving section
+/// break whose final section would become empty).
+fn remove_trailing_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
     if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
         return Ok(false);
     }
     let idx = path.last();
-    let next = s.doc.block(story, &path.with_last(idx.saturating_add(1)));
+    if s.doc.block(story, &path.with_last(idx.saturating_add(1))).is_some() {
+        return Ok(false);
+    }
     let prev = idx.checked_sub(1).and_then(|i| s.doc.block(story, &path.with_last(i)));
-    let can_remove = match next {
-        Some(wordcraft_doc::Block::Table(_)) => !matches!(prev, Some(wordcraft_doc::Block::Table(_))),
-        None => matches!(
-            prev,
-            Some(wordcraft_doc::Block::Para(prev_p))
-                if !(story == StoryRef::Body && path.0.len() == 1 && prev_p.section.is_some())
-                    || (prev_p.mark.del.is_some() && accept)
-                    || (prev_p.mark.ins.is_some() && !accept)
-        ),
-        Some(wordcraft_doc::Block::Para(_)) => true,
-    };
+    let can_remove = matches!(
+        prev,
+        Some(wordcraft_doc::Block::Para(prev_p))
+            if !(story == StoryRef::Body && path.0.len() == 1 && prev_p.section.is_some())
+                || (prev_p.mark.del.is_some() && accept)
+                || (prev_p.mark.ins.is_some() && !accept)
+    );
     if !can_remove {
         return Ok(false);
     }
@@ -96,7 +93,7 @@ fn resolve_para(
         }
         if crate::cmd::remove_empty_para(s, story, path)?
             || crate::cmd::join_next_para(s, story, path)?
-            || remove_resolved_empty_para(s, story, path, accept)?
+            || remove_trailing_empty_para(s, story, path, accept)?
         {
             return Ok(());
         }
