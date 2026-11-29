@@ -784,7 +784,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     let l = s.layout();
-    let part_texts: std::collections::BTreeMap<_, _> = s.doc.parts.keys().map(|id| (*id, s.doc.plain_text(StoryRef::Part(*id)))).collect();
+    let mut part_texts: std::collections::BTreeMap<_, _> = s.doc.parts.keys().map(|id| (*id, s.doc.plain_text(StoryRef::Part(*id)))).collect();
     let nonempty_boxes: std::collections::BTreeMap<_, _> =
         s.doc.parts.iter().filter(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(id, _)| (*id, !part_texts[id].is_empty())).collect();
     let parts: Vec<Value> = s
@@ -792,7 +792,8 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         .parts
         .iter()
         .map(|(id, p)| {
-            let mut o = json!({"id": id, "kind": p.kind, "text": part_texts[id]});
+            let mut o = json!({"id": id, "kind": p.kind});
+            o["text"] = Value::String(part_texts.remove(id).unwrap_or_default());
             let mut fields = Vec::new();
             let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), &nonempty_boxes, &mut fields);
             if !fields.is_empty() {
