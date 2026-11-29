@@ -3266,3 +3266,62 @@ fn compare_falls_back_to_whole_table_when_cell_nested_table_topology_differs() {
     assert!(inner_p.runs.iter().any(|run| run.props.del.is_some()));
     assert!(inner_p.runs.iter().any(|run| run.props.ins.is_some()));
 }
+
+/// Nested tables whose cell paragraphs have identical collapsed `block_text` keys (e.g. `["A", "B"]`
+/// vs `["A\tB"]`) must not take the media-equality shortcut; their paragraph differences are tracked
+/// cell by cell so Reject All restores the original paragraph structure.
+#[test]
+fn compare_tracks_nested_table_paragraph_split_despite_matching_block_text_key() {
+    let tmp = TempTestDir::new("wc-compare-6291-nested-key");
+    let build_outer = |label: &str, inner_cell_xml: &str| {
+        format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>{label}</w:t></w:r></w:p></w:tc><w:tc><w:tbl><w:tblGrid><w:gridCol w:w="2500"/></w:tblGrid><w:tr><w:tc>{inner_cell_xml}</w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr></w:tbl>"#
+        )
+    };
+
+    // Two paragraphs ["A", "B"] vs one paragraph ["A\tB"] (matching collapsed block_text key).
+    let base_body = build_outer("Before", "<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>");
+    let rev_body = build_outer("After", "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t></w:r></w:p>");
+    let base_path = tmp.path("nested-key-base.docx");
+    let rev_path = tmp.path("nested-key-rev.docx");
+    std::fs::write(&base_path, build_raw_docx(&base_body)).unwrap();
+    std::fs::write(&rev_path, build_raw_docx(&rev_body)).unwrap();
+
+    let orig_doc = crate::io::open_path(&base_path).unwrap();
+    let mut s = Session::new(orig_doc.clone());
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert!(r["changes"].as_u64().unwrap_or(0) >= 2, "must track both outer edit and nested paragraph edit, got {r}");
+
+    let mut rej = Session::new(s.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let rej_outer = rej.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let rej_inner = rej_outer.rows[0].cells[1].blocks[0].as_table().unwrap();
+    let rej_paras: Vec<String> = rej_inner.rows[0].cells[0].blocks.iter().map(|b| b.as_para().unwrap().plain_text()).collect();
+    assert_eq!(rej_paras, vec!["A", "B"], "Reject All must restore the original two paragraphs");
+
+    // With a trailing paragraph ["A", "B", "C"] vs ["A\tB", "C"], both Accept All and Reject All match block-for-block.
+    let base_3 = build_outer("Before", "<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p><w:p><w:r><w:t>C</w:t></w:r></w:p>");
+    let rev_2 = build_outer("After", "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t></w:r></w:p><w:p><w:r><w:t>C</w:t></w:r></w:p>");
+    let b3_path = tmp.path("nested-key-3-base.docx");
+    let r2_path = tmp.path("nested-key-3-rev.docx");
+    std::fs::write(&b3_path, build_raw_docx(&base_3)).unwrap();
+    std::fs::write(&r2_path, build_raw_docx(&rev_2)).unwrap();
+    let orig_3 = crate::io::open_path(&b3_path).unwrap();
+    let rev_3 = crate::io::open_path(&r2_path).unwrap();
+    let mut s3 = Session::new(orig_3.clone());
+    let res3 = s3.run("review.compare", &json!({"path": r2_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert!(res3["changes"].as_u64().unwrap_or(0) >= 2, "must track outer and nested changes, got {res3}");
+    let cmp3_path = tmp.path("nested-key-3-cmp.docx");
+    crate::io::save_path(&cmp3_path, &s3.doc).unwrap();
+    let reopened3 = crate::io::open_path(&cmp3_path).unwrap();
+
+    let mut acc3 = Session::new(reopened3.clone());
+    acc3.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(acc3.doc.plain_text(StoryRef::Body), rev_3.plain_text(StoryRef::Body));
+    assert_eq!(block_structure_summary(&acc3.doc.body), block_structure_summary(&rev_3.body));
+
+    let mut rej3 = Session::new(reopened3);
+    rej3.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rej3.doc.plain_text(StoryRef::Body), orig_3.plain_text(StoryRef::Body));
+    assert_eq!(block_structure_summary(&rej3.doc.body), block_structure_summary(&orig_3.body));
+}

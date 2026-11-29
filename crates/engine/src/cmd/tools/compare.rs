@@ -1480,14 +1480,17 @@ fn diff_cell_blocks_with_tables(doc: &mut Document, old: &[Arc<Block>], new: &[A
             if seg_start < idx {
                 out.extend(diff_blocks(doc, old.get(seg_start..idx).unwrap_or_default(), new.get(seg_start..idx).unwrap_or_default(), ctx, depth));
             }
-            if ctx.opts.key(&block_text(ba, depth)) == ctx.opts.key(&block_text(bb, depth)) {
-                diff_matched_table(doc, (Some(ba), ta), (Some(bb), tb), ctx, depth, &mut out);
-            } else {
+            if ta == tb {
+                out.push(bb.clone());
+            } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx, depth) {
+                let keys_differ = ctx.opts.key(&block_text(ba, depth)) != ctx.opts.key(&block_text(bb, depth));
                 let before = ctx.changes;
                 out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
-                if ctx.changes == before {
+                if keys_differ && ctx.changes == before {
                     ctx.changes = ctx.changes.saturating_add(1);
                 }
+            } else {
+                diff_matched_table(doc, (Some(ba), ta), (Some(bb), tb), ctx, depth, &mut out);
             }
             seg_start = idx + 1;
         }
