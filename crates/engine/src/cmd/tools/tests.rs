@@ -1,5 +1,6 @@
 use super::*;
 
+mod compare_sections;
 mod compare_stage0;
 
 #[test]
