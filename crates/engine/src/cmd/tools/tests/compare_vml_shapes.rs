@@ -623,6 +623,10 @@ fn cyclic_vml_textbox_compare_is_rejected_at_door_without_partial_output() {
 
         let mut s = Session::new(base_doc.clone());
         let err = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "showIn": "new" })).unwrap_err();
+        assert!(
+            matches!(err, CmdError::Compare(CompareError::CyclicStoryGraph { side, .. }) if side == expected_side),
+            "{label}: expected CmdError::Compare(CyclicStoryGraph) for {expected_side}, got {err:?}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("cyclic") && msg.contains(expected_side), "{label}: unexpected error: {msg}");
         assert_eq!(serde_json::to_vec(&s.doc).unwrap(), before_snapshot, "{label}: session doc must stay untouched on rejection");
@@ -668,6 +672,10 @@ fn compare_budget_exhaustion_fails_closed_with_typed_error_and_leaves_session_un
 
         let mut s = Session::new(base_doc);
         let err = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "showIn": "new" })).unwrap_err();
+        assert!(
+            matches!(err, CmdError::Compare(CompareError::BudgetExceeded { ref detail }) if detail.contains("story limit")),
+            "expected CmdError::Compare(BudgetExceeded) for story limit, got: {err:?}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("budget exceeded"), "expected budget exceeded error, got: {msg}");
         assert_eq!(serde_json::to_vec(&s.doc).unwrap(), before_snapshot, "story-budget error must leave session untouched");
@@ -704,6 +712,10 @@ fn compare_budget_exhaustion_fails_closed_with_typed_error_and_leaves_session_un
 
         let mut s = Session::new(base_doc);
         let err = s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "showIn": "new" })).unwrap_err();
+        assert!(
+            matches!(err, CmdError::Compare(CompareError::BudgetExceeded { ref detail }) if detail.contains("byte limit")),
+            "expected CmdError::Compare(BudgetExceeded) for byte limit, got: {err:?}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("budget exceeded"), "expected byte budget exceeded error, got: {msg}");
         assert_eq!(serde_json::to_vec(&s.doc).unwrap(), before_snapshot, "byte-budget error must leave session untouched");

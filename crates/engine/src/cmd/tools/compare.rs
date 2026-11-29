@@ -53,12 +53,6 @@ impl CompareError {
     }
 }
 
-impl From<CompareError> for CmdError {
-    fn from(e: CompareError) -> Self {
-        CmdError::Failed(e.to_string())
-    }
-}
-
 /// Context and tracking counters for diffing document blocks and paragraph contents.
 struct DiffCtx<'a> {
     ins: u32,

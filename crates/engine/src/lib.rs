@@ -33,6 +33,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+pub use cmd::tools::CompareError;
 pub use io::Password;
 pub use locale::{set_bookmark_error, set_reference_error, system_locale};
 pub use ribbon::RibbonLayout;
@@ -85,6 +86,8 @@ pub enum CmdError {
     Disabled(String),
     #[error("{0}")]
     Failed(String),
+    #[error(transparent)]
+    Compare(#[from] CompareError),
 }
 
 impl From<wordcraft_doc::DocError> for CmdError {
