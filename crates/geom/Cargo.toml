@@ -3,6 +3,8 @@ name = "wordcraft-geom"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "WordCraft geometry and units: points, twips, EMU, inches, centimetres; rectangles; measurement parsing"
 
 [lints]
