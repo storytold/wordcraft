@@ -567,3 +567,198 @@ fn large_rpr_with_many_wrapped_pieces_falls_back_to_base_reader() {
     let d2 = read(&package(&wide_body)).expect("byte-budget fallback must still read with base behaviour");
     assert_eq!(d2.plain_text(StoryRef::Body), "b".repeat(500));
 }
+
+/// Flat OPC repair selects only WordprocessingML story parts and never rewrites `/customXml/*`
+/// passthrough payloads, whether the main story is clean or itself needs repair.
+#[test]
+fn flat_opc_repair_preserves_custom_xml_payloads() {
+    let custom_payload = format!(r#"<root {NS}><w:r><w:t><w:p><w:r><w:t>AppPayload</w:t></w:r></w:p></w:t></w:r></root>"#);
+    let build_flat = |doc_body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+      </Relationships>
+    </pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/_rels/document.xml.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>
+      </Relationships>
+    </pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:xmlData><w:document {NS}><w:body>{doc_body}</w:body></w:document></pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/customXml/item1.xml" pkg:contentType="application/xml">
+    <pkg:xmlData>{custom_payload}</pkg:xmlData>
+  </pkg:part>
+</pkg:package>"#
+        )
+    };
+
+    // Clean main story + customXml using w:r/w:t as application data: customXml stays byte-for-byte intact.
+    let clean = build_flat(&p(&t("Clean body")));
+    let d_clean = wordcraft_docx::read_xml(clean.as_bytes()).unwrap();
+    assert_eq!(d_clean.plain_text(StoryRef::Body), "Clean body");
+    let kept_clean = String::from_utf8(d_clean.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
+    assert!(kept_clean.contains("<w:t><w:p><w:r><w:t>AppPayload</w:t></w:r></w:p></w:t>"), "customXml was rewritten: {kept_clean}");
+
+    // Wrapped main story + customXml: main story recovers while customXml still stays intact.
+    let wrapped = build_flat(&format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("Recovered body"))));
+    let d_wrapped = wordcraft_docx::read_xml(wrapped.as_bytes()).unwrap();
+    assert_eq!(d_wrapped.plain_text(StoryRef::Body), "Recovered body");
+    let kept_wrapped = String::from_utf8(d_wrapped.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
+    assert!(kept_wrapped.contains("<w:t><w:p><w:r><w:t>AppPayload</w:t></w:r></w:p></w:t>"), "customXml was rewritten: {kept_wrapped}");
+}
+
+/// Undefined entities in a wrapped story part still produce an XML error instead of being dropped,
+/// while predefined XML entities (`&amp;`) continue to allow recovery.
+#[test]
+fn wrapped_story_with_undefined_entity_preserves_parse_error() {
+    let bad = format!(r#"<w:p><w:r><w:t>{}</w:t></w:r></w:p><w:p><w:r><w:t>before &missing; after</w:t></w:r></w:p>"#, p(&t("Wrapped")));
+    assert!(matches!(read(&package(&bad)), Err(wordcraft_docx::DocxError::Xml(_))));
+
+    let ok = format!(r#"<w:p><w:r><w:t>{}</w:t></w:r></w:p><w:p><w:r><w:t>A &amp; B</w:t></w:r></w:p>"#, p(&t("Wrapped")));
+    let doc = read(&package(&ok)).unwrap();
+    assert_eq!(doc.plain_text(StoryRef::Body), "Wrapped\nA & B");
+}
+
+/// OPC relationship-selected story parts (even with non-`.xml` suffixes like `.wml`) are repaired,
+/// while unrelated `customXml/` parts remain untouched.
+#[test]
+fn relationship_selected_non_xml_story_part_is_repaired() {
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.wml"/></Relationships>"#;
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/></Relationships>"#;
+    let body = format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("From WML story")));
+    let doc_xml = format!(r#"<w:document {NS}><w:body>{body}</w:body></w:document>"#);
+    let custom_xml = format!(r#"<root {NS}><w:r><w:t><w:p><w:r><w:t>Opaque</w:t></w:r></w:p></w:t></w:r></root>"#);
+    let mut zw = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("_rels/.rels", rels.as_bytes()),
+        ("word/_rels/document.wml.rels", doc_rels.as_bytes()),
+        ("word/document.wml", doc_xml.as_bytes()),
+        ("customXml/item1.xml", custom_xml.as_bytes()),
+    ] {
+        zw.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    let d = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "From WML story");
+    let kept = String::from_utf8(d.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
+    assert!(kept.contains("<w:t><w:p><w:r><w:t>Opaque</w:t></w:r></w:p></w:t>"), "{kept}");
+}
+
+/// BOM-less UTF-16LE story XML is detected by the pre-scan and repaired.
+#[test]
+fn bomless_utf16le_wrapped_document_is_repaired() {
+    let body = format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("UTF-16LE wrapped")));
+    let doc = format!(r#"<w:document {NS}><w:body>{body}</w:body></w:document>"#);
+    let mut utf16le = Vec::with_capacity(doc.len() * 2);
+    for unit in doc.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", &utf16le, craft_zip::Compression::Deflated).unwrap();
+    let d = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "UTF-16LE wrapped");
+}
+
+/// Default-namespace `AlternateContent` / `Fallback` inside a table cell preserves block context
+/// so wrapped paragraphs stay separate paragraphs instead of collapsing with a line break.
+#[test]
+fn default_namespace_alternate_content_preserves_block_context() {
+    let cell_xml = format!(
+        r#"<w:tc><AlternateContent xmlns="http://schemas.openxmlformats.org/markup-compatibility/2006"><Fallback><w:p><w:r><w:t>{}{}</w:t></w:r></w:p></Fallback></AlternateContent></w:tc>"#,
+        p(&t("First")),
+        p(&t("Second")),
+    );
+    let tbl = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr>{cell_xml}</w:tr></w:tbl>"#);
+    let d = read(&package(&tbl)).unwrap();
+    let table = d.body[0].as_table().expect("table");
+    let cell_paras: Vec<String> = table.rows[0].cells[0].blocks.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(cell_paras, vec!["First", "Second"]);
+}
+
+/// Synthesized line breaks in inline flattening derive their prefix from the enclosing run's own
+/// name so a shadowed root alias never hides the break from the reader.
+#[test]
+fn inline_flatten_break_ignores_shadowed_root_wml_alias() {
+    let doc = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:hyperlink xmlns:q="urn:foreign"><w:r><w:t>{}{}</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#,
+        p(&t("A")),
+        p(&t("B")),
+    );
+    let mut zw = craft_zip::Writer::new();
+    zw.add("_rels/.rels", ROOT_RELS.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    zw.add("word/document.xml", doc.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    let d = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "A\nB");
+}
+
+/// Paragraph-level markers (like `bookmarkStart`) buffered before a wrapped run are classified in
+/// their paragraph namespace scope even when `<w:t>` rebinds the marker's prefix.
+#[test]
+fn buffered_marker_is_classified_in_paragraph_scope() {
+    let body = format!(
+        r#"<w:p xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><q:bookmarkStart w:id="0" w:name="bm"/><w:r><w:t xmlns:q="urn:foreign">{}</w:t></w:r><q:bookmarkEnd w:id="0"/></w:p>"#,
+        p(&t("Marked")),
+    );
+    let d = read(&package(&body)).unwrap();
+    let paras: Vec<String> = d.body.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(paras, vec!["Marked"], "marker-only prefix must not create an empty paragraph");
+    assert!(d.bookmarks().iter().any(|(name, _)| name == "bm"), "bookmark must survive");
+}
+
+/// Non-breaking spaces (U+00A0) are content, not XML indentation, and are preserved even when
+/// `xml:space="preserve"` is absent.
+#[test]
+fn non_breaking_space_is_not_discarded_as_xml_indentation() {
+    let block_body = format!(r#"<w:p><w:r><w:t>{}{}</w:t></w:r></w:p>"#, "\u{00A0}", p(&t("After")));
+    let d_block = read(&package(&block_body)).unwrap();
+    let paras: Vec<String> = d_block.body.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(paras, vec!["\u{00A0}", "After"]);
+
+    let inline_body = format!(r#"<w:p><w:hyperlink><w:r><w:t><w:p>{}{}</w:p></w:t></w:r></w:hyperlink></w:p>"#, "\u{00A0}", t("Inline"));
+    let d_inline = read(&package(&inline_body)).unwrap();
+    assert_eq!(d_inline.plain_text(StoryRef::Body), "\u{00A0}Inline");
+}
+
+/// Splitting a paragraph with `w:sectPr` keeps exactly one section boundary on the last resulting
+/// paragraph while still copying ordinary paragraph formatting.
+#[test]
+fn split_paragraph_keeps_single_section_boundary_on_last_paragraph() {
+    let body = format!(
+        r#"<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t xml:space="preserve">Before{}After</w:t></w:r></w:p>{}"#,
+        p(&t("Middle")),
+        p(&t("Next")),
+    );
+    let d = read(&package(&body)).unwrap();
+    let paras: Vec<_> = d.body.iter().map(|b| b.as_para().expect("para")).collect();
+    let texts: Vec<String> = paras.iter().map(|p| p.plain_text()).collect();
+    assert_eq!(texts, vec!["Before", "Middle", "After", "Next"]);
+    let section_indices: Vec<usize> = paras.iter().enumerate().filter(|(_, p)| p.section.is_some()).map(|(i, _)| i).collect();
+    assert_eq!(section_indices, vec![2], "only the last split paragraph may carry w:sectPr");
+    for (idx, para) in paras.iter().enumerate().take(3) {
+        assert_eq!(para.props.align, Some(wordcraft_doc::props::Align::Center), "para {idx} keeps ordinary pPr formatting");
+    }
+
+    // Without trailing text, the lifted paragraph itself is the last resulting paragraph and keeps
+    // both its own explicit pPr formatting and the single original section boundary.
+    let no_after = format!(
+        r#"<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t xml:space="preserve">Before<w:p><w:pPr><w:jc w:val="right"/></w:pPr>{}</w:p></w:t></w:r></w:p>{}"#,
+        t("Last"),
+        p(&t("Next")),
+    );
+    let d2 = read(&package(&no_after)).unwrap();
+    let paras2: Vec<_> = d2.body.iter().map(|b| b.as_para().expect("para")).collect();
+    assert_eq!(paras2.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), vec!["Before", "Last", "Next"]);
+    let sec2: Vec<usize> = paras2.iter().enumerate().filter(|(_, p)| p.section.is_some()).map(|(i, _)| i).collect();
+    assert_eq!(sec2, vec![1], "lifted last paragraph carries the single section boundary");
+    assert_eq!(paras2[0].props.align, Some(wordcraft_doc::props::Align::Center));
+    assert_eq!(paras2[1].props.align, Some(wordcraft_doc::props::Align::Right));
+}

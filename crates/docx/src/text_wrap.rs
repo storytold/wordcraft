@@ -7,8 +7,7 @@
 //! nested inside text tags and, only when found, normalize the XML tree into schema-valid
 //! WordprocessingML structure.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, Writer};
 use craft_zip::{Archive, Compression, Limits as ZipLimits, Writer as ZipWriter};
@@ -17,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const W_NS_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const PKG_NS: &str = "http://schemas.microsoft.com/office/2006/xmlPackage";
 
 /// Package limits matching `craft-docx`.
 const MAX_ENTRIES: u64 = 20_000;
@@ -192,7 +192,7 @@ fn normalize_package_inner(bytes: &[u8], wipe: bool) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut replacements: HashMap<usize, MaybeWipe> = HashMap::new();
+    let mut by_lower: HashMap<String, usize> = HashMap::new();
     for i in 0..scan.len() {
         if scan.entry_is_dir(i).ok()? == Some(true) {
             continue;
@@ -200,9 +200,18 @@ fn normalize_package_inner(bytes: &[u8], wipe: bool) -> Option<Vec<u8>> {
         let Some(name) = scan.virtual_entry_name(i).ok()? else {
             continue;
         };
-        if !is_candidate_xml_part(&name) {
-            continue;
+        let norm = normalize_opc_path(&name).to_ascii_lowercase();
+        if !norm.is_empty() {
+            by_lower.entry(norm).or_insert(i);
         }
+    }
+
+    let story_parts = select_zip_story_parts(&mut scan, &by_lower, wipe);
+    let mut replacements: HashMap<usize, MaybeWipe> = HashMap::new();
+    for key in &story_parts {
+        let Some(&i) = by_lower.get(key) else {
+            continue;
+        };
         let Ok(Some(raw)) = scan.read_virtual_index(i, MAX_PART) else {
             continue;
         };
@@ -234,19 +243,8 @@ fn normalize_package_inner(bytes: &[u8], wipe: bool) -> Option<Vec<u8>> {
     dst.finish().ok()
 }
 
-/// Normalize a single WordprocessingML XML document (either a package part or Flat OPC XML)
-/// if any WordprocessingML `<w:t>` or `<w:delText>` contains element children.
-/// Returns `None` when nothing changed, when the XML is malformed, or if namespace validity
-/// cannot be guaranteed (so `craft-docx` still reads or reports errors on the original bytes).
-pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
-    normalize_xml_with_budget(bytes, MAX_ADDED_NODES, MAX_ADDED_BYTES)
-}
-
-fn normalize_xml_with_budget(bytes: &[u8], max_nodes: usize, max_bytes: usize) -> Option<Vec<u8>> {
-    if bytes.len() as u64 > MAX_PART || !might_have_element_inside_text_tag(bytes) {
-        return None;
-    }
-    let opts = Options {
+fn parse_options() -> Options<'static> {
+    Options {
         limits: Limits {
             max_input: MAX_PART as usize,
             max_depth: MAX_DEPTH,
@@ -259,15 +257,30 @@ fn normalize_xml_with_budget(bytes: &[u8], max_nodes: usize, max_bytes: usize) -
         ns_decls: true,
         strict: true,
         strict_end_tags: true,
-        unknown_entity: UnknownEntity::Drop,
+        unknown_entity: UnknownEntity::Error,
         doctype: Doctype::RejectInternalSubset,
         cdata: true,
         pis: true,
         comments: true,
         drop_blank_text: false,
         split_depth: 2,
-    };
-    let mut root = opts.parse(bytes).ok()?;
+    }
+}
+
+/// Normalize a single WordprocessingML XML story part if any WordprocessingML `<w:t>` or
+/// `<w:delText>` contains element children.
+/// Returns `None` when nothing changed, when the XML is malformed, when the output budget is
+/// exceeded, or if namespace validity cannot be guaranteed (so `craft-docx` still reads or
+/// reports errors on the original bytes).
+pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
+    normalize_xml_with_budget(bytes, MAX_ADDED_NODES, MAX_ADDED_BYTES)
+}
+
+fn normalize_xml_with_budget(bytes: &[u8], max_nodes: usize, max_bytes: usize) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > MAX_PART || !might_have_element_inside_text_tag(bytes) {
+        return None;
+    }
+    let mut root = parse_options().parse(bytes).ok()?;
     let mut ctx = NormCtx::new(max_nodes, max_bytes);
     normalize_el(&mut root, &mut ctx, false, 0);
     if ctx.budget.exhausted || !ctx.changed || !is_tree_ns_well_formed(&root) {
@@ -278,15 +291,305 @@ fn normalize_xml_with_budget(bytes: &[u8], max_nodes: usize, max_bytes: usize) -
     Some(w.finish().into_bytes())
 }
 
-/// XML parts that can hold WordprocessingML stories (excluding package metadata and rels).
-fn is_candidate_xml_part(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".xml")
-        && lower != "[content_types].xml"
-        && !lower.starts_with("_rels/")
-        && !lower.contains("/_rels/")
-        && !lower.starts_with("docprops/")
-        && !lower.starts_with("customxml/")
+/// Normalize only the WordprocessingML story parts inside a Flat OPC (`pkg:package`) XML file,
+/// leaving non-story parts such as `/customXml/*` untouched as passthrough data.
+pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > MAX_PART || !might_have_element_inside_text_tag(bytes) {
+        return None;
+    }
+    let mut root = parse_options().parse(bytes).ok()?;
+    let mut probe_ns = NsScope::default();
+    if !is_pkg_el(&probe_ns, &root, "package") {
+        return None;
+    }
+    probe_ns.push(&root);
+    let story_parts = select_flat_opc_story_parts(&root, &mut probe_ns);
+    probe_ns.pop();
+
+    let mut ctx = NormCtx::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+    ctx.ns.push(&root);
+    let mut seen: HashSet<String> = HashSet::new();
+    for child in &mut root.children {
+        if ctx.budget.exhausted {
+            break;
+        }
+        let Node::El(part) = child else {
+            continue;
+        };
+        if !is_pkg_el(&ctx.ns, part, "part") {
+            continue;
+        }
+        let Some(name) = pkg_attr(part, "name").map(|n| normalize_opc_path(n).to_ascii_lowercase()).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        // First part with a given name wins, matching `craft_docx::flat::store`.
+        if !seen.insert(name.clone()) || !story_parts.contains(&name) {
+            continue;
+        }
+        ctx.ns.push(part);
+        for pchild in &mut part.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            let Node::El(data) = pchild else {
+                continue;
+            };
+            if !is_pkg_el(&ctx.ns, data, "xmlData") {
+                continue;
+            }
+            ctx.ns.push(data);
+            for story_node in &mut data.children {
+                if ctx.budget.exhausted {
+                    break;
+                }
+                if let Node::El(story_root) = story_node {
+                    normalize_el(story_root, &mut ctx, false, 0);
+                }
+            }
+            ctx.ns.pop();
+            break;
+        }
+        ctx.ns.pop();
+    }
+    ctx.ns.pop();
+
+    if ctx.budget.exhausted || !ctx.changed || !is_tree_ns_well_formed(&root) {
+        return None;
+    }
+    let mut w = Writer::document();
+    w.tree(&root);
+    Some(w.finish().into_bytes())
+}
+
+struct RelEntry {
+    kind_tail: String,
+    target: String,
+}
+
+fn normalize_opc_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn resolve_rel_target(source_part: &str, target: &str) -> String {
+    let target = target.trim();
+    if target.starts_with('/') || target.starts_with('\\') {
+        return normalize_opc_path(target);
+    }
+    let base_dir = match source_part.rfind('/') {
+        Some(slash) => &source_part[..slash],
+        None => "",
+    };
+    if base_dir.is_empty() { normalize_opc_path(target) } else { normalize_opc_path(&format!("{base_dir}/{target}")) }
+}
+
+fn rels_path_for(part: &str) -> String {
+    if part.is_empty() {
+        return "_rels/.rels".to_string();
+    }
+    match part.rfind('/') {
+        Some(slash) => format!("{}/_rels/{}.rels", &part[..slash], &part[slash + 1..]),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+fn rel_tail(kind: &str) -> &str {
+    kind.rsplit('/').next().unwrap_or(kind)
+}
+
+fn is_story_rel_tail(tail: &str) -> bool {
+    matches!(tail, "header" | "footer" | "footnotes" | "endnotes" | "comments" | "glossaryDocument")
+}
+
+fn is_story_content_type(ct: &str) -> bool {
+    let lower = ct.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+            | "application/vnd.ms-word.document.macroenabled.main+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"
+            | "application/vnd.ms-word.template.macroenabledtemplate.main+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml"
+    )
+}
+
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn attr_local<'a>(el: &'a El, local: &str) -> Option<&'a str> {
+    el.attrs.iter().find(|(k, _)| local_name(k) == local).map(|(_, v)| v.as_str())
+}
+
+fn parse_rels_from_el(root: &El) -> Vec<RelEntry> {
+    let mut out = Vec::new();
+    for child in &root.children {
+        let Node::El(c) = child else {
+            continue;
+        };
+        if local_name(&c.name) != "Relationship" {
+            continue;
+        }
+        if attr_local(c, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("external")) {
+            continue;
+        }
+        let (Some(ty), Some(target)) = (attr_local(c, "Type"), attr_local(c, "Target")) else {
+            continue;
+        };
+        if !ty.is_empty() && !target.is_empty() {
+            out.push(RelEntry { kind_tail: rel_tail(ty).to_string(), target: target.to_string() });
+        }
+    }
+    out
+}
+
+fn metadata_parse_options() -> Options<'static> {
+    Options::local().with_limits(Limits {
+        max_input: MAX_PART as usize,
+        max_depth: 16,
+        max_nodes: 200_000,
+        max_elements: 200_000,
+        max_attrs: 1024,
+        max_attrs_total: 400_000,
+    })
+}
+
+fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usize>, wipe: bool) -> HashSet<String> {
+    let mut ct_stories: Vec<String> = Vec::new();
+    if let Some(&ct_idx) = by_lower.get("[content_types].xml")
+        && let Ok(Some(raw)) = scan.read_virtual_index(ct_idx, MAX_PART)
+    {
+        let buf = MaybeWipe::new(raw, wipe);
+        if let Ok(root) = metadata_parse_options().parse(&buf.bytes) {
+            for child in &root.children {
+                if let Node::El(c) = child
+                    && c.name == "Override"
+                    && let (Some(part), Some(ct)) = (attr_local(c, "PartName"), attr_local(c, "ContentType"))
+                    && is_story_content_type(ct)
+                {
+                    let norm = normalize_opc_path(part);
+                    if !norm.is_empty() {
+                        ct_stories.push(norm);
+                    }
+                }
+            }
+        }
+    }
+
+    discover_story_parts(
+        |part| {
+            let rels_key = rels_path_for(part).to_ascii_lowercase();
+            let Some(&idx) = by_lower.get(&rels_key) else {
+                return Vec::new();
+            };
+            let Ok(Some(raw)) = scan.read_virtual_index(idx, MAX_PART) else {
+                return Vec::new();
+            };
+            let buf = MaybeWipe::new(raw, wipe);
+            metadata_parse_options().parse(&buf.bytes).map(|root| parse_rels_from_el(&root)).unwrap_or_default()
+        },
+        &ct_stories,
+    )
+}
+
+fn is_pkg_el(ns: &NsScope, el: &El, local: &str) -> bool {
+    let (prefix, el_local) = el.name.split_once(':').unwrap_or(("", el.name.as_str()));
+    el_local == local && ns.uri_of_with(el, prefix) == Some(PKG_NS)
+}
+
+fn pkg_attr<'a>(el: &'a El, local: &str) -> Option<&'a str> {
+    attr_local(el, local)
+}
+
+fn select_flat_opc_story_parts(pkg_root: &El, ns: &mut NsScope) -> HashSet<String> {
+    let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
+    let mut ct_stories: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for child in &pkg_root.children {
+        let Node::El(part) = child else {
+            continue;
+        };
+        if !is_pkg_el(ns, part, "part") {
+            continue;
+        }
+        let Some(norm) = pkg_attr(part, "name").map(normalize_opc_path).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let key = norm.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if pkg_attr(part, "contentType").is_some_and(is_story_content_type) {
+            ct_stories.push(norm);
+        }
+        if key.ends_with(".rels") {
+            ns.push(part);
+            if let Some(Node::El(data)) = part.children.iter().find(|n| matches!(n, Node::El(e) if is_pkg_el(ns, e, "xmlData")))
+                && let Some(Node::El(rels_root)) = data.children.iter().find(|n| matches!(n, Node::El(_)))
+            {
+                rels_map.insert(key, parse_rels_from_el(rels_root));
+            }
+            ns.pop();
+        }
+    }
+
+    discover_story_parts(|part| rels_map.remove(&rels_path_for(part).to_ascii_lowercase()).unwrap_or_default(), &ct_stories)
+}
+
+fn discover_story_parts(mut get_rels: impl FnMut(&str) -> Vec<RelEntry>, content_type_stories: &[String]) -> HashSet<String> {
+    let mut stories: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let enqueue = |path: String, stories: &mut HashSet<String>, queue: &mut VecDeque<String>| {
+        if stories.len() >= MAX_ENTRIES as usize || path.is_empty() {
+            return;
+        }
+        let key = path.to_ascii_lowercase();
+        if stories.insert(key) {
+            queue.push_back(path);
+        }
+    };
+
+    let root_rels = get_rels("");
+    let main = root_rels
+        .iter()
+        .find(|r| r.kind_tail == "officeDocument")
+        .map(|r| resolve_rel_target("", &r.target))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "word/document.xml".to_string());
+    let main_is_default = main.eq_ignore_ascii_case("word/document.xml");
+    enqueue(main, &mut stories, &mut queue);
+    if main_is_default {
+        enqueue("word/footnotes.xml".to_string(), &mut stories, &mut queue);
+        enqueue("word/endnotes.xml".to_string(), &mut stories, &mut queue);
+    }
+    for p in content_type_stories {
+        enqueue(p.clone(), &mut stories, &mut queue);
+    }
+
+    while let Some(part) = queue.pop_front() {
+        for rel in get_rels(&part) {
+            if is_story_rel_tail(&rel.kind_tail) {
+                enqueue(resolve_rel_target(&part, &rel.target), &mut stories, &mut queue);
+            }
+        }
+    }
+    stories
 }
 
 /// Fast byte pre-scan: returns `true` only when some `<t>` / `<*:t>` / `<delText>` / `<*:delText>`
@@ -294,8 +597,7 @@ fn is_candidate_xml_part(name: &str) -> bool {
 /// CDATA, or a processing instruction. Comments, CDATA sections, and processing instructions are
 /// skipped as lexical units so literal `<` or quotes inside them never disrupt the scan.
 fn might_have_element_inside_text_tag(raw: &[u8]) -> bool {
-    let utf8: Cow<'_, [u8]> =
-        if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) { craft_xml::to_utf8(raw) } else { Cow::Borrowed(raw) };
+    let utf8 = craft_xml::to_utf8(raw);
     let b = utf8.as_ref();
     let mut i = 0;
     while let Some(rel) = find_byte(b, i, b'<') {
@@ -489,6 +791,10 @@ impl NsScope {
     }
 
     fn uri_of_with<'a>(&'a self, el: &'a El, prefix: &str) -> Option<&'a str> {
+        self.uri_of_with_at_depth(el, prefix, self.frames.len())
+    }
+
+    fn uri_of_with_at_depth<'a>(&'a self, el: &'a El, prefix: &str, depth: usize) -> Option<&'a str> {
         for (k, v) in el.attrs.iter().rev() {
             let p = if k == "xmlns" {
                 ""
@@ -501,7 +807,7 @@ impl NsScope {
                 return (!v.is_empty()).then_some(v.as_str());
             }
         }
-        self.uri_of(prefix)
+        self.uri_of_at_depth(prefix, depth)
     }
 
     /// Local name if `name` is in the WordprocessingML namespace (Transitional or Strict)
@@ -515,30 +821,29 @@ impl NsScope {
     /// Local name if `el` is in the WordprocessingML namespace, taking any `xmlns` declarations
     /// on `el` itself into account.
     fn w_local_el<'a>(&self, el: &'a El) -> Option<&'a str> {
+        self.w_local_el_at_depth(el, self.frames.len())
+    }
+
+    /// Local name if `el` is in the WordprocessingML namespace at namespace scope `depth`,
+    /// taking any `xmlns` declarations on `el` itself into account.
+    fn w_local_el_at_depth<'a>(&self, el: &'a El, depth: usize) -> Option<&'a str> {
         let (prefix, local) = el.name.split_once(':').unwrap_or(("", el.name.as_str()));
-        let uri = self.uri_of_with(el, prefix)?;
+        let uri = self.uri_of_with_at_depth(el, prefix, depth)?;
         (uri == W_NS || uri == W_NS_STRICT).then_some(local)
     }
 
-    /// Whether `name` is an `mc:AlternateContent`, `mc:Choice`, or `mc:Fallback` element.
+    /// Whether `name` is an `mc:AlternateContent`, `mc:Choice`, or `mc:Fallback` element
+    /// (prefixed or in the default namespace).
     fn is_mc_transparent(&self, name: &str) -> bool {
-        let Some((prefix, local)) = name.split_once(':') else {
-            return false;
-        };
+        let (prefix, local) = name.split_once(':').unwrap_or(("", name));
         matches!(local, "AlternateContent" | "Choice" | "Fallback") && self.uri_of(prefix) == Some(MC_NS)
     }
+}
 
-    /// Build a qualified WordprocessingML element name matching the active prefix at `depth`.
-    fn w_qname_at_depth(&self, local: &str, depth: usize) -> String {
-        for frame in self.frames.get(..depth).unwrap_or(&self.frames).iter().rev() {
-            for (p, u) in frame.iter().rev() {
-                if u == W_NS || u == W_NS_STRICT {
-                    return if p.is_empty() { local.to_string() } else { format!("{p}:{local}") };
-                }
-            }
-        }
-        format!("w:{local}")
-    }
+/// XML 1.0 §2.3 whitespace (`S`): space, tab, carriage return, line feed only.
+/// Non-breaking spaces (U+00A0) and other Unicode spaces are content, not XML indentation.
+fn is_xml_blank(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 fn is_ns_decl_attr(k: &str) -> bool {
@@ -677,9 +982,9 @@ fn is_block_element(ns: &mut NsScope, el: &El) -> bool {
     res
 }
 
-fn is_marker_element(ns: &NsScope, el: &El) -> bool {
+fn is_marker_element_at_depth(ns: &NsScope, el: &El, depth: usize) -> bool {
     matches!(
-        ns.w_local_el(el),
+        ns.w_local_el_at_depth(el, depth),
         Some(
             "bookmarkStart"
                 | "bookmarkEnd"
@@ -914,6 +1219,93 @@ fn extract_first_prop(children: Vec<Node>, ns: &NsScope, prop_local: &str) -> (O
     (prop, rest)
 }
 
+struct PprShell {
+    name: String,
+    attrs: Vec<(String, String)>,
+}
+
+fn split_sect_pr(ppr: Option<El>, ctx: &mut NormCtx) -> (Option<El>, Option<(El, PprShell)>) {
+    let Some(mut pr) = ppr else {
+        return (None, None);
+    };
+    ctx.ns.push(&pr);
+    let ppr_ns_decls = collect_ns_decls(&pr.attrs);
+    let mut sect_pr: Option<El> = None;
+    let mut kept = Vec::with_capacity(pr.children.len());
+    for child in pr.children {
+        match child {
+            Node::El(mut s) if ctx.ns.w_local_el(&s) == Some("sectPr") => {
+                if sect_pr.is_none() {
+                    if !apply_ns_decls(&mut s, &ppr_ns_decls, &mut ctx.budget) {
+                        ctx.ns.pop();
+                        return (None, None);
+                    }
+                    sect_pr = Some(s);
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    ctx.ns.pop();
+    pr.children = kept;
+    let Some(sect) = sect_pr else {
+        return (Some(pr), None);
+    };
+    let shell = PprShell { name: pr.name.clone(), attrs: pr.attrs.clone() };
+    let has_other_props = !pr.children.is_empty() || pr.attrs.iter().any(|(k, _)| !is_ns_decl_attr(k));
+    (has_other_props.then_some(pr), Some((sect, shell)))
+}
+
+fn attach_sect_pr(out: &mut Vec<Node>, mut sect_pr: El, ppr_shell: PprShell, ptpl: &ParaTemplate, ctx: &mut NormCtx) {
+    if ctx.budget.exhausted {
+        return;
+    }
+    let last_idx = out.iter().rposition(|n| match n {
+        Node::El(e) => !is_marker_element_at_depth(&ctx.ns, e, ptpl.ns_depth),
+        _ => false,
+    });
+    if let Some(idx) = last_idx
+        && let Some(Node::El(last_p)) = out.get_mut(idx)
+        && ctx.ns.w_local_el_at_depth(last_p, ptpl.ns_depth) == Some("p")
+    {
+        ctx.ns.push(last_p);
+        let last_p_ns_decls = collect_ns_decls(&last_p.attrs);
+        let existing_ppr_idx = last_p.children.iter().position(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("pPr")));
+        if let Some(ppr_idx) = existing_ppr_idx {
+            if let Some(Node::El(existing_ppr)) = last_p.children.get_mut(ppr_idx) {
+                ctx.ns.push(existing_ppr);
+                let already_has_sect = existing_ppr.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("sectPr")));
+                if !already_has_sect {
+                    let shadow = merge_ns_decls(&last_p_ns_decls, &collect_ns_decls(&existing_ppr.attrs));
+                    if restore_shadowed_ns(&mut sect_pr, &ctx.ns, ptpl.ns_depth, &shadow, &mut ctx.budget) {
+                        existing_ppr.children.push(Node::El(sect_pr));
+                    }
+                }
+                ctx.ns.pop();
+            }
+        } else {
+            let ppr_cost = el_shell_cost(&ppr_shell.name, &ppr_shell.attrs);
+            if ctx.budget.charge(ppr_cost) {
+                let mut new_ppr = El { name: ppr_shell.name, attrs: ppr_shell.attrs, children: vec![Node::El(sect_pr)] };
+                if restore_shadowed_ns(&mut new_ppr, &ctx.ns, ptpl.ns_depth, &last_p_ns_decls, &mut ctx.budget) {
+                    last_p.children.insert(0, Node::El(new_ppr));
+                }
+            }
+        }
+        ctx.ns.pop();
+        return;
+    }
+
+    let cost = ptpl.shell_cost.add(el_shell_cost(&ppr_shell.name, &ppr_shell.attrs));
+    if !ctx.budget.charge(cost) {
+        return;
+    }
+    let ppr_el = El { name: ppr_shell.name, attrs: ppr_shell.attrs, children: vec![Node::El(sect_pr)] };
+    let trailing = El { name: ptpl.name.clone(), attrs: ptpl.attrs.clone(), children: vec![Node::El(ppr_el)] };
+    let insert_at = last_idx.map_or(0, |i| i + 1);
+    out.insert(insert_at, Node::El(trailing));
+}
+
 /// Split a `<w:p>` whose direct `<w:r>/<w:t>` contains block elements (`w:p`, `w:tbl`, `w:sdt`)
 /// into sibling block elements, keeping leading/trailing inline content in its own `<w:p>` only
 /// when non-empty.
@@ -922,7 +1314,12 @@ fn lift_blocks_from_para(para: El, ctx: &mut NormCtx) -> Vec<Node> {
     let para_ns_depth = ctx.ns.depth();
     let para_ns_decls = collect_ns_decls(&para.attrs);
     let shell_cost = el_shell_cost(&para.name, &para.attrs);
-    let (ppr, children) = extract_first_prop(para.children, &ctx.ns, "pPr");
+    let (raw_ppr, children) = extract_first_prop(para.children, &ctx.ns, "pPr");
+    let (ppr, sect_pr) = split_sect_pr(raw_ppr, ctx);
+    if ctx.budget.exhausted {
+        ctx.ns.pop();
+        return Vec::new();
+    }
     let ppr_cost = match ppr.as_ref() {
         Some(pr) => match subtree_cost(pr) {
             Some(c) => c,
@@ -952,6 +1349,9 @@ fn lift_blocks_from_para(para: El, ctx: &mut NormCtx) -> Vec<Node> {
     }
     if !ctx.budget.exhausted {
         flush_inline_to_blocks(&mut cur_inline, &ptpl, ctx, &mut out);
+        if let Some((sect, shell)) = sect_pr {
+            attach_sect_pr(&mut out, sect, shell, &ptpl, ctx);
+        }
     }
     ctx.ns.pop();
     out
@@ -1043,7 +1443,7 @@ fn lift_blocks_from_text_tag(
             }
             Node::Text(s) | Node::CData(s) => {
                 if !s.is_empty()
-                    && (preserve_space || !s.trim().is_empty())
+                    && (preserve_space || !is_xml_blank(&s))
                     && let Some(run_el) = make_text_run(rtpl, &tag, s, &mut ctx.budget)
                 {
                     cur_inline.push(Node::El(run_el));
@@ -1061,14 +1461,14 @@ fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ctx: 
         return;
     }
     let has_content = cur_inline.iter().any(|n| match n {
-        Node::El(e) => !is_marker_element(&ctx.ns, e),
-        Node::Text(s) | Node::CData(s) => !s.trim().is_empty(),
+        Node::El(e) => !is_marker_element_at_depth(&ctx.ns, e, ptpl.ns_depth),
+        Node::Text(s) | Node::CData(s) => !is_xml_blank(s),
         _ => false,
     });
     if !has_content {
         for n in cur_inline.drain(..) {
             if let Node::El(mut e) = n
-                && is_marker_element(&ctx.ns, &e)
+                && is_marker_element_at_depth(&ctx.ns, &e, ptpl.ns_depth)
             {
                 if !apply_ns_decls(&mut e, &ptpl.ns_decls, &mut ctx.budget) {
                     return;
@@ -1148,7 +1548,10 @@ fn flatten_text_children(
             }
             Node::El(p) if ctx.ns.w_local_el(&p) == Some("p") => {
                 if seen_para {
-                    let br_name = ctx.ns.w_qname_at_depth("br", rtpl.ns_depth);
+                    let br_name = match rtpl.name.split_once(':') {
+                        Some((prefix, _)) => format!("{prefix}:br"),
+                        None => "br".to_string(),
+                    };
                     let br_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(br_name.len()) };
                     if !ctx.budget.charge(br_cost) {
                         break;
@@ -1187,7 +1590,7 @@ fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &
                     out.push(Node::El(c));
                 }
             }
-            Node::Text(s) | Node::CData(s) if !s.is_empty() && (preserve_space || !s.trim().is_empty()) => {
+            Node::Text(s) | Node::CData(s) if !s.is_empty() && (preserve_space || !is_xml_blank(&s)) => {
                 if let Some(run_el) = make_text_run(rtpl, tag, s, &mut ctx.budget) {
                     out.push(Node::El(run_el));
                 }

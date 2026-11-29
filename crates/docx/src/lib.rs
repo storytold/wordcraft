@@ -81,7 +81,7 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
 
 /// Read a Word XML file (`.xml`).
 pub fn read_xml(bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
-    let normalized = text_wrap::normalize_xml(bytes);
+    let normalized = if craft_docx::sniff_xml(bytes) == craft_docx::XmlKind::FlatOpc { text_wrap::normalize_flat_opc(bytes) } else { None };
     let shared = craft_docx::read_xml(normalized.as_deref().unwrap_or(bytes))?;
     from_shared_model(shared)
 }
