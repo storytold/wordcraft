@@ -17,14 +17,7 @@ impl WordApp {
     }
 
     pub(crate) fn wingman_pane(&mut self, ui: &mut egui::Ui) {
-        if !self.ui.show_wingman {
-            if self.wingman_open {
-                self.wingman.close();
-                self.wingman_open = false;
-            }
-            return;
-        }
-        if !self.wingman_open || !self.has_document() {
+        if !self.ui.show_wingman || !self.wingman_open {
             return;
         }
         let mut wingman = std::mem::take(&mut self.wingman);
