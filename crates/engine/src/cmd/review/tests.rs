@@ -350,6 +350,23 @@ fn typing_at_a_comment_end_keeps_the_marked_range_fixed() {
     assert_eq!(s.doc.body.iter().filter(|b| b.as_para().is_some()).count(), 2, "a new paragraph follows the comment");
 }
 
+/// Alternating end markers must all be skipped: each helper stops at the other kind's marker,
+/// so applying each once would leave the caret inside the second comment's range.
+#[test]
+fn typing_skips_alternating_comment_and_field_end_markers() {
+    let mut s = Session::new(Document::from_text("abc"));
+    let para = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let props = wordcraft_doc::CharProps::default();
+    para.insert_object(0, InlineObject::CommentEnd { id: 2 }, &props).unwrap();
+    para.insert_object(0, InlineObject::FieldEnd, &props).unwrap();
+    para.insert_object(0, InlineObject::CommentEnd { id: 1 }, &props).unwrap();
+    s.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).unwrap();
+    s.run("text.insert", &json!({"text": "X"})).unwrap();
+    assert_eq!(s.sel.focus.off, 10, "the caret is past all three markers and the typed letter");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.text.ends_with("Xabc"), "typed text follows the markers: {:?}", p.text);
+}
+
 /// #1055: the caret's own comment is the one whose range holds it, not any in its paragraph.
 #[test]
 fn comment_range_at_caret_needs_the_caret_inside_the_range() {

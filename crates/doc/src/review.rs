@@ -17,6 +17,20 @@ impl Document {
         }
         Pos { off, ..p.clone() }
     }
+
+    /// `p` moved past any run of range-field and comment end markers, alternating kinds included.
+    /// Each helper stops at the other kind's marker, so one pass is not enough for `CommentEnd`,
+    /// `FieldEnd`, `CommentEnd`; every pass advances or we are done.
+    pub fn past_end_markers(&self, p: &Pos) -> Pos {
+        let mut at = p.clone();
+        loop {
+            let next = self.past_comment_ends(&self.past_field_ends(&at));
+            if next.off == at.off {
+                return at;
+            }
+            at = next;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

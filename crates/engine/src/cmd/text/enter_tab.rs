@@ -106,7 +106,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
     crate::cmd::controls::prepare_edit(s)?;
     // Breaking the paragraph at a comment's end marker must not extend its marked range.
     if s.sel.is_collapsed() {
-        s.sel = Selection::caret(s.doc.past_comment_ends(&s.sel.focus));
+        s.sel = Selection::caret(s.doc.past_end_markers(&s.sel.focus));
     }
     if let Some(text) = sample_text(s) {
         let end = s.sel.focus.clone();
