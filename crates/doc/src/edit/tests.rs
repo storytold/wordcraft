@@ -1234,7 +1234,7 @@ fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes()
     });
     let frag = Fragment { blocks: vec![Block::Para(top_para)], parts, media: frag_media };
 
-    let adopted = d.adopt_fragment(&frag);
+    let adopted = d.adopt_fragment(&frag).unwrap();
     assert_eq!(d.media["image1.png"].as_slice(), &[1, 1, 1]);
     assert_eq!(d.media["missing.png"].as_slice(), &[3, 3, 3]);
     let remapped_key = d.media.keys().find(|k| k.as_str() != "image1.png" && k.as_str() != "missing.png").unwrap();
@@ -1272,7 +1272,7 @@ fn adopt_fragment_preserves_deep_finite_textbox_nesting() {
 
     let mut d = doc(&["base"]);
     let existing = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("existing", CharProps::default()))]);
-    let adopted = d.adopt_fragment(&frag);
+    let adopted = d.adopt_fragment(&frag).unwrap();
 
     let mut cur = adopted[0].as_para().unwrap().objects[0].text_box();
     let mut visited = std::collections::BTreeSet::new();
@@ -1290,9 +1290,9 @@ fn adopt_fragment_preserves_deep_finite_textbox_nesting() {
 }
 
 #[test]
-fn adopt_fragment_preserves_cyclic_textbox_stories_safely() {
-    // #6257: a genuine cycle (A -> B -> A) must terminate without dropping the cyclic edge or
-    // losing content, remapping the back-edge onto the newly adopted ancestor story id.
+fn adopt_fragment_rejects_cyclic_textbox_stories_at_door() {
+    // #6257 closeout: a textbox story cycle (A -> B -> A) is invalid OOXML containment and must
+    // be rejected at the door with a typed error, leaving the target document completely untouched.
     let mut pa = Paragraph::with_text("Outer", CharProps::default());
     pa.insert_object(pa.len(), box_shape(Some(2)), &CharProps::default()).unwrap();
     let mut pb = Paragraph::with_text("Inner", CharProps::default());
@@ -1302,29 +1302,98 @@ fn adopt_fragment_preserves_cyclic_textbox_stories_safely() {
     parts.insert(2, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(pb)], body: Default::default() });
     let mut top = Paragraph::new();
     top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
-    let frag = Fragment { blocks: vec![Block::Para(top)], parts, ..Default::default() };
+    let mut media = BTreeMap::new();
+    media.insert("should_not_land.png".into(), Arc::new(vec![9, 9, 9]));
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media };
 
     let mut d = doc(&["base"]);
     let orig_a = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("orig-a", CharProps::default()))]);
     let orig_b = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("orig-b", CharProps::default()))]);
-    let before = d.parts.len();
+    let before_parts = d.parts.len();
+    let before_media = d.media.len();
 
-    let adopted = d.adopt_fragment(&frag);
-    assert_eq!(d.parts.len() - before, 2, "2-cycle allocates exactly two adopted stories");
+    let err = d.adopt_fragment(&frag).unwrap_err();
+    assert!(matches!(err, AdoptError::CyclicStoryGraph(1 | 2)), "expected cycle error, got {err:?}");
+    assert_eq!(d.parts.len(), before_parts, "rejected cycle must not allocate parts");
+    assert_eq!(d.media.len(), before_media, "rejected cycle must not adopt media");
+    assert_eq!(d.plain_text(StoryRef::Part(orig_a)), "orig-a");
+    assert_eq!(d.plain_text(StoryRef::Part(orig_b)), "orig-b");
+}
 
-    let new_a = adopted[0].as_para().unwrap().objects[0].text_box().expect("adopted outer story");
-    assert_ne!(new_a, orig_a);
-    assert_ne!(new_a, orig_b);
-    let para_a = d.parts[&new_a].blocks[0].as_para().unwrap();
-    assert_eq!(para_a.plain_text(), "Outer");
+#[test]
+fn adopt_fragment_fails_closed_on_story_and_byte_budget_and_rolls_back() {
+    // #6257 closeout: exhausting story-count or byte budget during strict adoption returns a typed
+    // error, logs no partial-truncation warning, and rolls back every part and media entry.
+    let mut parts = BTreeMap::new();
+    for id in 1..=3u32 {
+        parts.insert(
+            id,
+            crate::Part {
+                kind: PartKind::TextBox,
+                blocks: vec![para_block(Paragraph::with_text(&format!("Box {id}"), CharProps::default()))],
+                body: Default::default(),
+            },
+        );
+    }
+    let mut top = Paragraph::new();
+    for id in 1..=3u32 {
+        top.insert_object(top.len(), box_shape(Some(id)), &CharProps::default()).unwrap();
+    }
+    let mut media = BTreeMap::new();
+    media.insert("new_media.png".into(), Arc::new(vec![4, 5, 6]));
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media };
 
-    let new_b = para_a.objects[0].text_box().expect("adopted inner story");
-    assert_ne!(new_b, new_a);
-    assert_ne!(new_b, orig_a);
-    assert_ne!(new_b, orig_b);
-    let para_b = d.parts[&new_b].blocks[0].as_para().unwrap();
-    assert_eq!(para_b.plain_text(), "Inner");
-    assert_eq!(para_b.objects[0].text_box(), Some(new_a), "cyclic back-edge points to adopted ancestor");
+    let mut d = doc(&["base"]);
+    let before_parts = d.parts.len();
+    let before_media = d.media.len();
+    let mut story_budget = AdoptBudget::new(2, MAX_PASTED_BOX_BYTES);
+    let (res, warned) = crate::test_log::warnings(|| d.adopt_fragment_with_budget(&frag, &mut story_budget));
+    assert_eq!(res.unwrap_err(), AdoptError::StoryBudgetExceeded { limit: 2 });
+    assert!(warned.is_empty(), "strict budget failure must not warn-and-truncate: {warned:?}");
+    assert_eq!(d.parts.len(), before_parts, "story-budget failure must roll back allocated parts");
+    assert_eq!(d.media.len(), before_media, "story-budget failure must roll back adopted media");
+    assert_eq!(story_budget.stories, 2, "story-budget failure must restore remaining budget");
+
+    // Byte budget fail-closed (a story containing a nested box charges its deep-copied block bytes).
+    let mut big_p = Paragraph::with_text(&"z".repeat(4096), CharProps::default());
+    big_p.insert_object(big_p.len(), box_shape(Some(2)), &CharProps::default()).unwrap();
+    let mut byte_parts = BTreeMap::new();
+    byte_parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(big_p)], body: Default::default() });
+    byte_parts.insert(
+        2,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("leaf", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut byte_top = Paragraph::new();
+    byte_top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let byte_frag = Fragment { blocks: vec![Block::Para(byte_top)], parts: byte_parts, media: BTreeMap::new() };
+    let mut byte_budget = AdoptBudget::new(MAX_PASTED_BOXES, 512);
+    let (res, warned) = crate::test_log::warnings(|| d.adopt_fragment_with_budget(&byte_frag, &mut byte_budget));
+    assert_eq!(res.unwrap_err(), AdoptError::ByteBudgetExceeded { limit: 512 });
+    assert!(warned.is_empty(), "strict byte-budget failure must not warn-and-truncate: {warned:?}");
+    assert_eq!(d.parts.len(), before_parts, "byte-budget failure must roll back allocated parts");
+    assert_eq!(byte_budget.bytes, 512, "byte-budget failure must restore remaining byte budget");
+}
+
+#[test]
+fn validate_textbox_stories_accepts_dag_and_rejects_cycles() {
+    // Shared acyclic DAG (two shapes referencing the same story) is valid and reports exact depth.
+    let mut d = doc(&["base"]);
+    let leaf = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("leaf", CharProps::default()))]);
+    let mut p = Paragraph::new();
+    p.insert_object(0, box_shape(Some(leaf)), &CharProps::default()).unwrap();
+    p.insert_object(p.len(), box_shape(Some(leaf)), &CharProps::default()).unwrap();
+    d.body = vec![para_block(p)];
+    assert_eq!(d.validate_textbox_stories().unwrap(), 1);
+
+    // Self-loop in a disconnected TextBox part is still rejected at the door.
+    let mut self_p = Paragraph::new();
+    self_p.insert_object(0, box_shape(Some(99)), &CharProps::default()).unwrap();
+    d.parts.insert(99, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(self_p)], body: Default::default() });
+    assert_eq!(d.validate_textbox_stories().unwrap_err(), AdoptError::CyclicStoryGraph(99));
 }
 
 /// #6788: splitting a paragraph after its first letters leaves the drop cap on the first
