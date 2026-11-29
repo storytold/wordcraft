@@ -1271,13 +1271,17 @@ fn entry_payload_span(
     (data_end <= cd_start && data_end <= bytes.len()).then_some((data_start, data_end))
 }
 
-/// Verified payload interval of the final record in a complete central directory.
-/// Only the last central record may shield a competing earlier footer.
+/// Verified payload interval of the final record in a complete central directory, provided it is
+/// also physically last: every preceding central record must have a verified local-header payload
+/// ending at or before this entry's local header (so no other entry extends past its payload end
+/// or overlaps it). Only that central-and-physically-last record may shield a competing earlier
+/// footer.
 fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usize, usize)> {
     if dir.total == 0 {
         return None;
     }
     let mut i = usize::try_from(dir.start).ok()?;
+    let mut max_other_end = 0usize;
     for idx in 0..dir.total {
         if u32_at(bytes, i)? != 0x0201_4B50 {
             return None;
@@ -1291,10 +1295,13 @@ fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usi
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
         let next = i.checked_add(46 + name_len + extra_len + comment_len)?;
         bytes.get(..next)?;
+        let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
+        let (data_start, data_end) = entry_payload_span(bytes, local, compressed, header, name, dir.start)?;
         if idx + 1 == dir.total {
-            let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
-            return entry_payload_span(bytes, local, compressed, header, name, dir.start);
+            let local_start = usize::try_from(local).ok()?;
+            return (max_other_end <= local_start).then_some((data_start, data_end));
         }
+        max_other_end = max_other_end.max(data_end);
         i = next;
     }
     None
@@ -1303,7 +1310,8 @@ fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usi
 /// Whether every competing earlier EOCD candidate is provably unreachable: the first (latest)
 /// candidate already ends at EOF and matched the reader across its full central directory, and
 /// every disagreeing earlier candidate ends before EOF and lies entirely within the verified
-/// local-header payload of the final central-directory entry (e.g. a trailing stored nested ZIP).
+/// local-header payload of the central-and-physically-last entry (e.g. a trailing stored nested
+/// ZIP).
 fn competing_footers_unreachable(bytes: &[u8], selected: &EocdSelection, dir: &CentralDirectory) -> bool {
     const SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
