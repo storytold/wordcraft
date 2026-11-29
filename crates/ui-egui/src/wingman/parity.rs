@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 #[test]
 fn ribbon_opens_a_writable_composer_and_sends_without_editing_the_document() {
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     app.ui.language = "en".into();
     app.ui.show_wingman = true;
@@ -27,7 +27,13 @@ fn ribbon_opens_a_writable_composer_and_sends_without_editing_the_document() {
     assert_eq!(h.get_by_label("Wingman message").value().as_deref(), Some("/help"));
     h.get_by_label("Send").click();
     h.run_steps(3);
-    assert!(h.query_by_label_contains("References:").is_some(), "local command reached Wingman");
+    assert_eq!(h.get_by_label("Wingman message").value().unwrap_or_default(), "");
+    assert!(
+        h.root()
+            .children_recursive()
+            .any(|node| { [node.accesskit_node().label(), node.value()].into_iter().flatten().any(|text| text.starts_with("References:")) }),
+        "the transcript contains the local command's reply"
+    );
     assert_eq!(h.state().target(), before, "typing into the dock never edits the document");
     h.get_by_label("Close Wingman").click();
     h.run_steps(2);
