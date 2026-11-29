@@ -76,8 +76,8 @@ pub(crate) fn normalize_package(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Normalize a single WordprocessingML XML document (either a package part or Flat OPC XML)
 /// if any WordprocessingML `<w:t>` or `<w:delText>` contains element children.
-/// Returns `None` when nothing changed or when the XML is malformed (so `craft-docx` still
-/// reports its exact parse error).
+/// Returns `None` when nothing changed, when the XML is malformed, or if namespace validity
+/// cannot be guaranteed (so `craft-docx` still reads or reports errors on the original bytes).
 pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() as u64 > MAX_PART || !might_have_element_inside_text_tag(bytes) {
         return None;
@@ -107,7 +107,7 @@ pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut ns = NsScope::default();
     let mut changed = false;
     normalize_el(&mut root, &mut ns, false, 0, &mut changed);
-    if !changed {
+    if !changed || !is_tree_ns_well_formed(&root) {
         return None;
     }
     let mut w = Writer::document();
@@ -128,13 +128,42 @@ fn is_candidate_xml_part(name: &str) -> bool {
 
 /// Fast byte pre-scan: returns `true` only when some `<t>` / `<*:t>` / `<delText>` / `<*:delText>`
 /// open tag is followed by a nested `<...>` markup construct other than its closing tag, a comment,
-/// CDATA, or a processing instruction.
+/// CDATA, or a processing instruction. Comments, CDATA sections, and processing instructions are
+/// skipped as lexical units so literal `<` or quotes inside them never disrupt the scan.
 fn might_have_element_inside_text_tag(raw: &[u8]) -> bool {
     let utf8: Cow<'_, [u8]> =
         if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) { craft_xml::to_utf8(raw) } else { Cow::Borrowed(raw) };
     let b = utf8.as_ref();
     let mut i = 0;
     while let Some(rel) = find_byte(b, i, b'<') {
+        let Some(&next) = b.get(rel + 1) else {
+            return false;
+        };
+        if next == b'!' {
+            if b.get(rel..).is_some_and(|s| s.starts_with(b"<!--")) {
+                let Some(end) = find_slice(b, rel + 4, b"-->") else {
+                    return false;
+                };
+                i = end + 3;
+                continue;
+            }
+            if b.get(rel..).is_some_and(|s| s.starts_with(b"<![CDATA[")) {
+                let Some(end) = find_slice(b, rel + 9, b"]]>") else {
+                    return false;
+                };
+                i = end + 3;
+                continue;
+            }
+            i = rel + 2;
+            continue;
+        }
+        if next == b'?' {
+            let Some(end) = find_slice(b, rel + 2, b"?>") else {
+                return false;
+            };
+            i = end + 2;
+            continue;
+        }
         let start = rel + 1;
         let Some(after_name) = match_text_tag_name(b, start) else {
             i = start;
@@ -240,31 +269,53 @@ fn find_slice(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle).map(|o| from + o)
 }
 
-/// Active XML namespace declarations as we walk the element tree.
+/// Active XML namespace declarations and `xml:space` state as we walk the element tree.
 #[derive(Default)]
 struct NsScope {
     frames: Vec<Vec<(String, String)>>,
+    preserve_space: Vec<bool>,
 }
 
 impl NsScope {
     fn push(&mut self, el: &El) {
         let mut bindings = Vec::new();
+        let mut space = self.preserve_space.last().copied().unwrap_or(false);
         for (k, v) in &el.attrs {
             if k == "xmlns" {
                 bindings.push((String::new(), v.clone()));
             } else if let Some(prefix) = k.strip_prefix("xmlns:") {
                 bindings.push((prefix.to_string(), v.clone()));
+            } else if k == "xml:space" {
+                if v == "preserve" {
+                    space = true;
+                } else if v == "default" {
+                    space = false;
+                }
             }
         }
         self.frames.push(bindings);
+        self.preserve_space.push(space);
     }
 
     fn pop(&mut self) {
         let _ = self.frames.pop();
+        let _ = self.preserve_space.pop();
+    }
+
+    fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn preserve_space(&self) -> bool {
+        self.preserve_space.last().copied().unwrap_or(false)
     }
 
     fn uri_of(&self, prefix: &str) -> Option<&str> {
-        for frame in self.frames.iter().rev() {
+        self.uri_of_at_depth(prefix, self.frames.len())
+    }
+
+    fn uri_of_at_depth(&self, prefix: &str, depth: usize) -> Option<&str> {
+        for frame in self.frames.get(..depth).unwrap_or(&self.frames).iter().rev() {
             for (p, u) in frame.iter().rev() {
                 if p == prefix {
                     return (!u.is_empty()).then_some(u.as_str());
@@ -274,10 +325,35 @@ impl NsScope {
         None
     }
 
-    /// Local name if `name` is in the WordprocessingML namespace (Transitional or Strict).
+    fn uri_of_with<'a>(&'a self, el: &'a El, prefix: &str) -> Option<&'a str> {
+        for (k, v) in el.attrs.iter().rev() {
+            let p = if k == "xmlns" {
+                ""
+            } else if let Some(p) = k.strip_prefix("xmlns:") {
+                p
+            } else {
+                continue;
+            };
+            if p == prefix {
+                return (!v.is_empty()).then_some(v.as_str());
+            }
+        }
+        self.uri_of(prefix)
+    }
+
+    /// Local name if `name` is in the WordprocessingML namespace (Transitional or Strict)
+    /// within the currently pushed scope.
     fn w_local<'a>(&self, name: &'a str) -> Option<&'a str> {
         let (prefix, local) = name.split_once(':').unwrap_or(("", name));
         let uri = self.uri_of(prefix)?;
+        (uri == W_NS || uri == W_NS_STRICT).then_some(local)
+    }
+
+    /// Local name if `el` is in the WordprocessingML namespace, taking any `xmlns` declarations
+    /// on `el` itself into account.
+    fn w_local_el<'a>(&self, el: &'a El) -> Option<&'a str> {
+        let (prefix, local) = el.name.split_once(':').unwrap_or(("", el.name.as_str()));
+        let uri = self.uri_of_with(el, prefix)?;
         (uri == W_NS || uri == W_NS_STRICT).then_some(local)
     }
 
@@ -289,9 +365,9 @@ impl NsScope {
         matches!(local, "AlternateContent" | "Choice" | "Fallback") && self.uri_of(prefix) == Some(MC_NS)
     }
 
-    /// Build a qualified WordprocessingML element name matching the active prefix.
-    fn w_qname(&self, local: &str) -> String {
-        for frame in self.frames.iter().rev() {
+    /// Build a qualified WordprocessingML element name matching the active prefix at `depth`.
+    fn w_qname_at_depth(&self, local: &str, depth: usize) -> String {
+        for frame in self.frames.get(..depth).unwrap_or(&self.frames).iter().rev() {
             for (p, u) in frame.iter().rev() {
                 if u == W_NS || u == W_NS_STRICT {
                     return if p.is_empty() { local.to_string() } else { format!("{p}:{local}") };
@@ -300,6 +376,97 @@ impl NsScope {
         }
         format!("w:{local}")
     }
+}
+
+fn is_ns_decl_attr(k: &str) -> bool {
+    k == "xmlns" || k.starts_with("xmlns:")
+}
+
+fn collect_ns_decls(attrs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in attrs {
+        if is_ns_decl_attr(k) {
+            if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1.clone_from(v);
+            } else {
+                out.push((k.clone(), v.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn merge_ns_decls(outer: &[(String, String)], inner: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = outer.to_vec();
+    for (k, v) in inner {
+        if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == k) {
+            existing.1.clone_from(v);
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+fn apply_ns_decls(el: &mut El, decls: &[(String, String)]) {
+    for (k, v) in decls {
+        if !el.attrs.iter().any(|(ek, _)| ek == k) {
+            el.attrs.push((k.clone(), v.clone()));
+        }
+    }
+}
+
+/// Restore any namespace binding active in `ns` at `orig_depth` that `shadowing_attrs` overrides
+/// with a different URI, so a cloned property element (`pPr`/`rPr`) keeps its original bindings.
+fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowing_attrs: &[(String, String)]) {
+    for (k, new_uri) in shadowing_attrs {
+        let prefix = if k == "xmlns" {
+            ""
+        } else if let Some(p) = k.strip_prefix("xmlns:") {
+            p
+        } else {
+            continue;
+        };
+        let orig_uri = ns.uri_of_at_depth(prefix, orig_depth).unwrap_or("");
+        if orig_uri != new_uri.as_str() && !target.attrs.iter().any(|(ek, _)| ek == k) && (k == "xmlns" || !orig_uri.is_empty()) {
+            target.attrs.push((k.clone(), orig_uri.to_string()));
+        }
+    }
+}
+
+/// Verify that every prefixed element and attribute name in `root` resolves to an in-scope
+/// namespace declaration and that no element carries duplicate attribute names.
+fn is_tree_ns_well_formed(root: &El) -> bool {
+    fn check(el: &El, ns: &mut NsScope, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        for (i, (k, _)) in el.attrs.iter().enumerate() {
+            if el.attrs.get(i + 1..).is_some_and(|rest| rest.iter().any(|(ok, _)| ok == k)) {
+                return false;
+            }
+        }
+        ns.push(el);
+        let name_ok = match el.name.split_once(':') {
+            Some((prefix, local)) => !prefix.is_empty() && !local.is_empty() && (prefix == "xml" || ns.uri_of(prefix).is_some()),
+            None => !el.name.is_empty(),
+        };
+        let attrs_ok = name_ok
+            && el.attrs.iter().all(|(k, _)| match k.split_once(':') {
+                Some(("xmlns" | "xml", local)) => !local.is_empty(),
+                Some((prefix, local)) => !prefix.is_empty() && !local.is_empty() && ns.uri_of(prefix).is_some(),
+                None => !k.is_empty(),
+            });
+        let children_ok = attrs_ok
+            && el.children.iter().all(|n| match n {
+                Node::El(c) => check(c, ns, depth + 1),
+                _ => true,
+            });
+        ns.pop();
+        children_ok
+    }
+    let mut ns = NsScope::default();
+    check(root, &mut ns, 0)
 }
 
 fn is_block_root(local: &str) -> bool {
@@ -311,36 +478,35 @@ fn is_transparent_container(local: &str) -> bool {
 }
 
 fn is_text_tag(ns: &NsScope, el: &El) -> bool {
-    matches!(ns.w_local(&el.name), Some("t" | "delText"))
+    matches!(ns.w_local_el(el), Some("t" | "delText"))
 }
 
 fn has_element_child(el: &El) -> bool {
     el.children.iter().any(|n| matches!(n, Node::El(_)))
 }
 
-fn is_block_element(ns: &NsScope, el: &El) -> bool {
-    match ns.w_local(&el.name) {
+fn is_block_element(ns: &mut NsScope, el: &El) -> bool {
+    ns.push(el);
+    let res = match ns.w_local(&el.name) {
         Some("p" | "tbl") => true,
-        Some("sdt") => el
-            .children
-            .iter()
-            .filter_map(|n| match n {
-                Node::El(c) if ns.w_local(&c.name) == Some("sdtContent") => Some(c),
-                _ => None,
-            })
-            .any(|content| {
-                content.children.iter().any(|n| match n {
-                    Node::El(c) => matches!(ns.w_local(&c.name), Some("p" | "tbl" | "sdt")),
-                    _ => false,
-                })
-            }),
+        Some("sdt") => el.children.iter().any(|n| match n {
+            Node::El(c) if ns.w_local_el(c) == Some("sdtContent") => {
+                ns.push(c);
+                let has_blk = c.children.iter().any(|cn| matches!(cn, Node::El(b) if matches!(ns.w_local_el(b), Some("p" | "tbl" | "sdt"))));
+                ns.pop();
+                has_blk
+            }
+            _ => false,
+        }),
         _ => false,
-    }
+    };
+    ns.pop();
+    res
 }
 
 fn is_marker_element(ns: &NsScope, el: &El) -> bool {
     matches!(
-        ns.w_local(&el.name),
+        ns.w_local_el(el),
         Some(
             "bookmarkStart"
                 | "bookmarkEnd"
@@ -358,7 +524,7 @@ fn is_marker_element(ns: &NsScope, el: &El) -> bool {
 
 fn is_run_child_element(ns: &NsScope, el: &El) -> bool {
     matches!(
-        ns.w_local(&el.name),
+        ns.w_local_el(el),
         Some(
             "t" | "delText"
                 | "instrText"
@@ -391,7 +557,7 @@ fn is_run_child_element(ns: &NsScope, el: &El) -> bool {
 
 fn is_inline_element(ns: &NsScope, el: &El) -> bool {
     matches!(
-        ns.w_local(&el.name),
+        ns.w_local_el(el),
         Some(
             "r" | "hyperlink"
                 | "ins"
@@ -418,28 +584,42 @@ fn is_inline_element(ns: &NsScope, el: &El) -> bool {
     )
 }
 
-fn run_has_block_in_text(ns: &NsScope, run: &El) -> bool {
-    if ns.w_local(&run.name) != Some("r") {
+fn run_has_block_in_text(ns: &mut NsScope, run: &El) -> bool {
+    if ns.w_local_el(run) != Some("r") {
         return false;
     }
-    run.children.iter().any(|n| match n {
-        Node::El(t) if is_text_tag(ns, t) => t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(ns, b))),
+    ns.push(run);
+    let found = run.children.iter().any(|n| match n {
+        Node::El(t) if is_text_tag(ns, t) => {
+            ns.push(t);
+            let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(ns, b)));
+            ns.pop();
+            has_blk
+        }
         _ => false,
-    })
+    });
+    ns.pop();
+    found
 }
 
-fn para_has_block_in_text(ns: &NsScope, para: &El) -> bool {
-    if ns.w_local(&para.name) != Some("p") {
+fn para_has_block_in_text(ns: &mut NsScope, para: &El) -> bool {
+    if ns.w_local_el(para) != Some("p") {
         return false;
     }
-    para.children.iter().any(|n| matches!(n, Node::El(r) if run_has_block_in_text(ns, r)))
+    ns.push(para);
+    let found = para.children.iter().any(|n| matches!(n, Node::El(r) if run_has_block_in_text(ns, r)));
+    ns.pop();
+    found
 }
 
-fn run_has_element_in_text(ns: &NsScope, run: &El) -> bool {
-    if ns.w_local(&run.name) != Some("r") {
+fn run_has_element_in_text(ns: &mut NsScope, run: &El) -> bool {
+    if ns.w_local_el(run) != Some("r") {
         return false;
     }
-    run.children.iter().any(|n| matches!(n, Node::El(t) if is_text_tag(ns, t) && has_element_child(t)))
+    ns.push(run);
+    let found = run.children.iter().any(|n| matches!(n, Node::El(t) if is_text_tag(ns, t) && has_element_child(t)));
+    ns.pop();
+    found
 }
 
 fn normalize_el(el: &mut El, ns: &mut NsScope, in_block_container: bool, depth: usize, changed: &mut bool) {
@@ -498,36 +678,44 @@ fn normalize_el(el: &mut El, ns: &mut NsScope, in_block_container: bool, depth: 
 struct ParaTemplate {
     name: String,
     attrs: Vec<(String, String)>,
+    ns_decls: Vec<(String, String)>,
+    ns_depth: usize,
     ppr: Option<El>,
 }
 
 struct RunTemplate {
     name: String,
     attrs: Vec<(String, String)>,
+    ns_decls: Vec<(String, String)>,
+    ns_depth: usize,
     rpr: Option<El>,
 }
 
 struct TextTag<'a> {
     name: &'a str,
     attrs: &'a [(String, String)],
+    ns_decls: Vec<(String, String)>,
 }
 
 /// Split a `<w:p>` whose direct `<w:r>/<w:t>` contains block elements (`w:p`, `w:tbl`, `w:sdt`)
 /// into sibling block elements, keeping leading/trailing inline content in its own `<w:p>` only
 /// when non-empty.
-fn lift_blocks_from_para(para: El, ns: &NsScope) -> Vec<Node> {
+fn lift_blocks_from_para(para: El, ns: &mut NsScope) -> Vec<Node> {
+    ns.push(&para);
+    let para_ns_depth = ns.depth();
+    let para_ns_decls = collect_ns_decls(&para.attrs);
     let ppr = para.children.iter().find_map(|n| match n {
-        Node::El(c) if ns.w_local(&c.name) == Some("pPr") => Some(c.clone()),
+        Node::El(c) if ns.w_local_el(c) == Some("pPr") => Some(c.clone()),
         _ => None,
     });
-    let ptpl = ParaTemplate { name: para.name, attrs: para.attrs, ppr };
+    let ptpl = ParaTemplate { name: para.name, attrs: para.attrs, ns_decls: para_ns_decls, ns_depth: para_ns_depth, ppr };
 
     let mut out: Vec<Node> = Vec::new();
     let mut cur_inline: Vec<Node> = Vec::new();
 
     for node in para.children {
         match node {
-            Node::El(c) if ns.w_local(&c.name) == Some("pPr") => {}
+            Node::El(c) if ns.w_local_el(&c) == Some("pPr") => {}
             Node::El(r) if run_has_block_in_text(ns, &r) => {
                 lift_blocks_from_run(r, &ptpl, ns, &mut cur_inline, &mut out);
             }
@@ -535,42 +723,61 @@ fn lift_blocks_from_para(para: El, ns: &NsScope) -> Vec<Node> {
         }
     }
     flush_inline_to_blocks(&mut cur_inline, &ptpl, ns, &mut out);
+    ns.pop();
     out
 }
 
-fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ns: &NsScope, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
+fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ns: &mut NsScope, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
+    ns.push(&run);
+    let run_ns_depth = ns.depth();
+    let run_ns_decls = collect_ns_decls(&run.attrs);
+    let para_run_ns = merge_ns_decls(&ptpl.ns_decls, &run_ns_decls);
     let rpr = run.children.iter().find_map(|n| match n {
-        Node::El(c) if ns.w_local(&c.name) == Some("rPr") => Some(c.clone()),
+        Node::El(c) if ns.w_local_el(c) == Some("rPr") => Some(c.clone()),
         _ => None,
     });
-    let rtpl = RunTemplate { name: run.name, attrs: run.attrs, rpr };
+    let rtpl = RunTemplate { name: run.name, attrs: run.attrs, ns_decls: run_ns_decls, ns_depth: run_ns_depth, rpr };
 
     for child in run.children {
         match child {
-            Node::El(c) if ns.w_local(&c.name) == Some("rPr") => {}
-            Node::El(t) if is_text_tag(ns, &t) && t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(ns, b))) => {
-                let tag = TextTag { name: &t.name, attrs: &t.attrs };
-                for item in t.children {
-                    match item {
-                        Node::El(mut blk) if is_block_element(ns, &blk) => {
-                            flush_inline_to_blocks(cur_inline, ptpl, ns, out);
-                            inherit_para_and_run_props(&mut blk, &ptpl.ppr, &rtpl.rpr, ns);
-                            out.push(Node::El(blk));
-                        }
-                        Node::Text(s) | Node::CData(s) => {
-                            if !s.trim().is_empty() {
-                                cur_inline.push(Node::El(make_text_run(&rtpl, &tag, s)));
+            Node::El(c) if ns.w_local_el(&c) == Some("rPr") => {}
+            Node::El(t) if is_text_tag(ns, &t) => {
+                ns.push(&t);
+                let has_blk = t.children.iter().any(|cn| matches!(cn, Node::El(b) if is_block_element(ns, b)));
+                if has_blk {
+                    let t_ns_decls = collect_ns_decls(&t.attrs);
+                    let run_t_ns = merge_ns_decls(&rtpl.ns_decls, &t_ns_decls);
+                    let para_run_t_ns = merge_ns_decls(&para_run_ns, &t_ns_decls);
+                    let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls };
+                    let preserve_space = ns.preserve_space();
+                    for item in t.children {
+                        match item {
+                            Node::El(mut blk) if is_block_element(ns, &blk) => {
+                                flush_inline_to_blocks(cur_inline, ptpl, ns, out);
+                                apply_ns_decls(&mut blk, &para_run_t_ns);
+                                inherit_para_and_run_props(&mut blk, ptpl, &rtpl, ns);
+                                out.push(Node::El(blk));
                             }
+                            Node::Text(s) | Node::CData(s) => {
+                                if !s.is_empty() && (preserve_space || !s.trim().is_empty()) {
+                                    cur_inline.push(Node::El(make_text_run(&rtpl, &tag, s)));
+                                }
+                            }
+                            Node::El(inner) => push_nested_inline_node(inner, &rtpl, &tag, &run_t_ns, ns, cur_inline),
+                            Node::Pi { .. } | Node::Comment(_) => {}
                         }
-                        Node::El(inner) => push_nested_inline_node(inner, &rtpl, &tag, ns, cur_inline),
-                        Node::Pi { .. } | Node::Comment(_) => {}
                     }
+                    ns.pop();
+                } else {
+                    ns.pop();
+                    cur_inline.push(Node::El(wrap_in_run(&rtpl, t)));
                 }
             }
             Node::El(other) => cur_inline.push(Node::El(wrap_in_run(&rtpl, other))),
             _ => {}
         }
     }
+    ns.pop();
 }
 
 fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ns: &NsScope, out: &mut Vec<Node>) {
@@ -584,8 +791,11 @@ fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ns: &
     });
     if !has_content {
         for n in cur_inline.drain(..) {
-            if matches!(&n, Node::El(e) if is_marker_element(ns, e)) {
-                out.push(n);
+            if let Node::El(mut e) = n
+                && is_marker_element(ns, &e)
+            {
+                apply_ns_decls(&mut e, &ptpl.ns_decls);
+                out.push(Node::El(e));
             }
         }
         return;
@@ -600,29 +810,44 @@ fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ns: &
 
 /// Flatten a `<w:r>` whose `<w:t>` or `<w:delText>` contains element children in an inline
 /// context (where lifting block elements is not possible or only inline elements were nested).
-fn flatten_inline_run(run: El, ns: &NsScope) -> Vec<Node> {
+fn flatten_inline_run(run: El, ns: &mut NsScope) -> Vec<Node> {
+    ns.push(&run);
+    let run_ns_depth = ns.depth();
+    let run_ns_decls = collect_ns_decls(&run.attrs);
     let rpr = run.children.iter().find_map(|n| match n {
-        Node::El(c) if ns.w_local(&c.name) == Some("rPr") => Some(c.clone()),
+        Node::El(c) if ns.w_local_el(c) == Some("rPr") => Some(c.clone()),
         _ => None,
     });
-    let rtpl = RunTemplate { name: run.name, attrs: run.attrs, rpr };
+    let rtpl = RunTemplate { name: run.name, attrs: run.attrs, ns_decls: run_ns_decls, ns_depth: run_ns_depth, rpr };
 
     let mut out: Vec<Node> = Vec::new();
     for child in run.children {
         match child {
-            Node::El(c) if ns.w_local(&c.name) == Some("rPr") => {}
+            Node::El(c) if ns.w_local_el(&c) == Some("rPr") => {}
             Node::El(t) if is_text_tag(ns, &t) && has_element_child(&t) => {
-                let tag = TextTag { name: &t.name, attrs: &t.attrs };
-                flatten_text_children(t.children, &rtpl, &tag, ns, &mut out);
+                ns.push(&t);
+                let t_ns_decls = collect_ns_decls(&t.attrs);
+                let run_t_ns = merge_ns_decls(&rtpl.ns_decls, &t_ns_decls);
+                let tag = TextTag { name: &t.name, attrs: &t.attrs, ns_decls: t_ns_decls };
+                flatten_text_children(t.children, &rtpl, &tag, &run_t_ns, ns, &mut out);
+                ns.pop();
             }
             Node::El(other) => out.push(Node::El(wrap_in_run(&rtpl, other))),
             _ => {}
         }
     }
+    ns.pop();
     out
 }
 
-fn flatten_text_children(children: Vec<Node>, rtpl: &RunTemplate, tag: &TextTag<'_>, ns: &NsScope, out: &mut Vec<Node>) {
+fn flatten_text_children(
+    children: Vec<Node>,
+    rtpl: &RunTemplate,
+    tag: &TextTag<'_>,
+    run_t_ns: &[(String, String)],
+    ns: &mut NsScope,
+    out: &mut Vec<Node>,
+) {
     let mut seen_para = false;
     for item in children {
         match item {
@@ -631,37 +856,45 @@ fn flatten_text_children(children: Vec<Node>, rtpl: &RunTemplate, tag: &TextTag<
                     out.push(Node::El(make_text_run(rtpl, tag, s)));
                 }
             }
-            Node::El(p) if ns.w_local(&p.name) == Some("p") => {
+            Node::El(p) if ns.w_local_el(&p) == Some("p") => {
                 if seen_para {
-                    let br = El::new(ns.w_qname("br"));
+                    let br = El::new(ns.w_qname_at_depth("br", rtpl.ns_depth));
                     out.push(Node::El(wrap_in_run(rtpl, br)));
                 }
                 seen_para = true;
+                ns.push(&p);
+                let p_ns_decls = collect_ns_decls(&p.attrs);
+                let run_t_p_ns = merge_ns_decls(run_t_ns, &p_ns_decls);
+                let preserve_space = ns.preserve_space();
                 for pc in p.children {
                     match pc {
-                        Node::El(c) if ns.w_local(&c.name) == Some("pPr") => {}
+                        Node::El(c) if ns.w_local_el(&c) == Some("pPr") => {}
                         Node::El(mut c) => {
-                            inherit_run_props(&mut c, &rtpl.rpr, ns);
+                            apply_ns_decls(&mut c, &run_t_p_ns);
+                            inherit_run_props(&mut c, rtpl, ns, &[]);
                             out.push(Node::El(c));
                         }
-                        Node::Text(s) | Node::CData(s) if !s.trim().is_empty() => {
+                        Node::Text(s) | Node::CData(s) if !s.is_empty() && (preserve_space || !s.trim().is_empty()) => {
                             out.push(Node::El(make_text_run(rtpl, tag, s)));
                         }
                         _ => {}
                     }
                 }
+                ns.pop();
             }
-            Node::El(inner) => push_nested_inline_node(inner, rtpl, tag, ns, out),
+            Node::El(inner) => push_nested_inline_node(inner, rtpl, tag, run_t_ns, ns, out),
             Node::Pi { .. } | Node::Comment(_) => {}
         }
     }
 }
 
-fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>, ns: &NsScope, out: &mut Vec<Node>) {
+fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &[(String, String)], ns: &NsScope, out: &mut Vec<Node>) {
     if is_run_child_element(ns, &inner) {
+        apply_ns_decls(&mut inner, &tag.ns_decls);
         out.push(Node::El(wrap_in_run(rtpl, inner)));
     } else if is_inline_element(ns, &inner) {
-        inherit_run_props(&mut inner, &rtpl.rpr, ns);
+        apply_ns_decls(&mut inner, run_t_ns);
+        inherit_run_props(&mut inner, rtpl, ns, &[]);
         out.push(Node::El(inner));
     } else {
         let fallback = inner.deep_text();
@@ -671,30 +904,38 @@ fn push_nested_inline_node(mut inner: El, rtpl: &RunTemplate, tag: &TextTag<'_>,
     }
 }
 
-fn inherit_para_and_run_props(blk: &mut El, ppr: &Option<El>, rpr: &Option<El>, ns: &NsScope) {
-    if ns.w_local(&blk.name) != Some("p") {
+fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ns: &mut NsScope) {
+    if ns.w_local_el(blk) != Some("p") {
         return;
     }
-    if let Some(pr) = ppr
-        && !blk.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local(&c.name) == Some("pPr")))
+    ns.push(blk);
+    let blk_ns_decls = collect_ns_decls(&blk.attrs);
+    if let Some(pr) = &ptpl.ppr
+        && !blk.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("pPr")))
     {
-        blk.children.insert(0, Node::El(pr.clone()));
+        let mut pr = pr.clone();
+        restore_shadowed_ns(&mut pr, ns, ptpl.ns_depth, &blk_ns_decls);
+        blk.children.insert(0, Node::El(pr));
     }
-    if rpr.is_some() {
+    if rtpl.rpr.is_some() {
         for child in &mut blk.children {
             if let Node::El(r) = child {
-                inherit_run_props(r, rpr, ns);
+                inherit_run_props(r, rtpl, ns, &blk_ns_decls);
             }
         }
     }
+    ns.pop();
 }
 
-fn inherit_run_props(el: &mut El, rpr: &Option<El>, ns: &NsScope) {
-    if let Some(pr) = rpr
-        && ns.w_local(&el.name) == Some("r")
-        && !el.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local(&c.name) == Some("rPr")))
+fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ns: &NsScope, parent_ns_decls: &[(String, String)]) {
+    if let Some(pr) = &rtpl.rpr
+        && ns.w_local_el(el) == Some("r")
+        && !el.children.iter().any(|n| matches!(n, Node::El(c) if ns.w_local_el(c) == Some("rPr")))
     {
-        el.children.insert(0, Node::El(pr.clone()));
+        let mut pr = pr.clone();
+        let combined = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
+        restore_shadowed_ns(&mut pr, ns, rtpl.ns_depth, &combined);
+        el.children.insert(0, Node::El(pr));
     }
 }
 
@@ -714,4 +955,118 @@ fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String) -> El {
     }
     let t = El { name: tag.name.to_string(), attrs, children: vec![Node::Text(text)] };
     wrap_in_run(rtpl, t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOC_OPEN: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#;
+    const DOC_CLOSE: &str = r#"</w:body></w:document>"#;
+
+    fn parse_strict_ns(bytes: &[u8]) -> El {
+        let opts = Options {
+            names: Names::AsWritten,
+            ns_decls: true,
+            strict: true,
+            strict_end_tags: true,
+            cdata: true,
+            pis: true,
+            comments: true,
+            drop_blank_text: false,
+            ..Options::default()
+        };
+        let root = opts.parse(bytes).unwrap_or_else(|e| panic!("XML parse failed: {e}"));
+        assert!(is_tree_ns_well_formed(&root), "normalized XML has unbound prefix or duplicate attr: {}", String::from_utf8_lossy(bytes));
+        root
+    }
+
+    #[test]
+    fn lift_carries_xmlns_declared_on_enclosing_text_run_and_para() {
+        let input = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r><q:t>X</q:t></q:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let out = normalize_xml(input.as_bytes()).expect("should normalize");
+        let root = parse_strict_ns(&out);
+        let body = root.children.iter().find_map(|n| match n {
+            Node::El(e) if e.name == "w:body" => Some(e),
+            _ => None,
+        });
+        let p = body.and_then(|b| {
+            b.children.iter().find_map(|n| match n {
+                Node::El(e) if e.name == "w:p" => Some(e),
+                _ => None,
+            })
+        });
+        let p = p.unwrap_or_else(|| panic!("expected lifted w:p: {}", String::from_utf8_lossy(&out)));
+        assert!(p.attrs.iter().any(|(k, v)| k == "xmlns:q" && v == W_NS), "lifted w:p must carry xmlns:q: {}", String::from_utf8_lossy(&out));
+
+        // Inline flattening with namespace declared on outer w:t, including synthesized <w:br/>.
+        let inline_input = format!(
+            r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><q:p><q:r><q:t>A</q:t></q:r></q:p><q:p><q:r><q:t>B</q:t></q:r></q:p></w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+        );
+        let inline_out = normalize_xml(inline_input.as_bytes()).expect("should normalize inline");
+        let _ = parse_strict_ns(&inline_out);
+    }
+
+    #[test]
+    fn scanner_skips_comments_cdata_and_pis_before_wrapped_text() {
+        let wrapped = r#"<w:p><w:r><w:t xml:space="preserve"><w:p><w:r><w:t>OK</w:t></w:r></w:p></w:t></w:r></w:p>"#;
+        for prefix in [r#"<!-- <w:t a=' -->"#, r#"<?pi <w:t a=' ?>"#, r#"<w:p><w:r><w:t><![CDATA[<w:t a=']]></w:t></w:r></w:p>"#] {
+            let input = format!("{DOC_OPEN}{prefix}{wrapped}{DOC_CLOSE}");
+            let out = normalize_xml(input.as_bytes()).unwrap_or_else(|| panic!("prefix `{prefix}` disabled normalization"));
+            let _ = parse_strict_ns(&out);
+            let out_str = String::from_utf8(out).unwrap_or_default();
+            assert!(out_str.contains(">OK</w:t>"), "{prefix}: {out_str}");
+        }
+
+        // Fake wrapped sequence inside a comment alone does not trigger normalization.
+        let comment_only = format!(r#"{DOC_OPEN}<!-- <w:t><w:p/></w:t> --><w:p><w:r><w:t>Plain</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert!(!might_have_element_inside_text_tag(comment_only.as_bytes()));
+        assert!(normalize_xml(comment_only.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn lift_preserves_explicit_whitespace_only_fragments_when_xml_space_preserve() {
+        let input = format!(r#"{DOC_OPEN}<w:p><w:r><w:t xml:space="preserve"> <w:p><w:r><w:t>X</w:t></w:r></w:p> </w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let out = normalize_xml(input.as_bytes()).expect("should normalize");
+        let root = parse_strict_ns(&out);
+        let body = root.children.iter().find_map(|n| match n {
+            Node::El(e) if e.name == "w:body" => Some(e),
+            _ => None,
+        });
+        let paras: Vec<String> = body
+            .map(|b| {
+                b.children
+                    .iter()
+                    .filter_map(|n| match n {
+                        Node::El(e) if e.name == "w:p" => Some(e.deep_text()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(paras, vec![" ", "X", " "]);
+
+        // Without xml:space="preserve", indentation whitespace around the nested block does not create extra paragraphs.
+        let pretty = format!("{DOC_OPEN}<w:p><w:r><w:t>\n  <w:p><w:r><w:t>X</w:t></w:r></w:p>\n</w:t></w:r></w:p>{DOC_CLOSE}");
+        let pretty_out = normalize_xml(pretty.as_bytes()).expect("should normalize pretty");
+        let pretty_root = parse_strict_ns(&pretty_out);
+        let pretty_body = pretty_root.children.iter().find_map(|n| match n {
+            Node::El(e) if e.name == "w:body" => Some(e),
+            _ => None,
+        });
+        let pretty_paras: Vec<String> = pretty_body
+            .map(|b| {
+                b.children
+                    .iter()
+                    .filter_map(|n| match n {
+                        Node::El(e) if e.name == "w:p" => Some(e.deep_text()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(pretty_paras, vec!["X"]);
+    }
 }

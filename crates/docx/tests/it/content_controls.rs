@@ -455,3 +455,49 @@ fn deeply_nested_wrapped_text_runs_stay_bounded() {
         let _ = write(&d).unwrap();
     }
 }
+
+/// Finding 1 (#6291): lifting a block out of `<w:p>/<w:r>/<w:t>` preserves namespace declarations
+/// scoped on the enclosing text, run, or paragraph so the lifted XML stays namespace-valid.
+#[test]
+fn wrapped_paragraph_lift_preserves_enclosing_namespace_declarations() {
+    let on_t = r#"<w:p><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><q:r><q:t>X</q:t></q:r></w:p></w:t></w:r></w:p>"#;
+    let d1 = read(&package(on_t)).expect("lifted block with xmlns:q on w:t must parse cleanly");
+    assert_eq!(d1.plain_text(wordcraft_doc::StoryRef::Body), "X");
+
+    let q_para = r#"<w:p><w:r><w:t xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><q:p><q:r><q:t>Y</q:t></q:r></q:p></w:t></w:r></w:p>"#;
+    let d2 = read(&package(q_para)).expect("lifted q:p declared on w:t must parse cleanly");
+    assert_eq!(d2.plain_text(wordcraft_doc::StoryRef::Body), "Y");
+
+    let on_run_and_p = r#"<w:p xmlns:pns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r xmlns:rns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:t><w:p><pns:r><rns:t>Z</rns:t></pns:r></w:p></w:t></w:r></w:p>"#;
+    let d3 = read(&package(on_run_and_p)).expect("lifted block with xmlns on w:p and w:r must parse cleanly");
+    assert_eq!(d3.plain_text(wordcraft_doc::StoryRef::Body), "Z");
+}
+
+/// Finding 2 (#6291): legal XML comments, CDATA sections, and processing instructions containing
+/// quote-bearing `<w:t ...` fragments must not disable recovery for the rest of the part.
+#[test]
+fn wrapped_paragraph_recovers_after_comment_pi_or_cdata_with_text_tag_fragment() {
+    let wrapped = r#"<w:p><w:r><w:t xml:space="preserve"><w:p><w:r><w:t>Recovered</w:t></w:r></w:p></w:t></w:r></w:p>"#;
+
+    let with_comment = format!(r#"<!-- <w:t a=' -->{wrapped}"#);
+    let d_comment = read(&package(&with_comment)).unwrap();
+    assert_eq!(d_comment.plain_text(wordcraft_doc::StoryRef::Body), "Recovered");
+
+    let with_pi = format!(r#"<?probe <w:t a=' ?>{wrapped}"#);
+    let d_pi = read(&package(&with_pi)).unwrap();
+    assert_eq!(d_pi.plain_text(wordcraft_doc::StoryRef::Body), "Recovered");
+
+    let with_cdata = format!(r#"<w:p><w:r><w:t><![CDATA[<w:t a=']]></w:t></w:r></w:p>{wrapped}"#);
+    let d_cdata = read(&package(&with_cdata)).unwrap();
+    assert!(d_cdata.plain_text(wordcraft_doc::StoryRef::Body).contains("Recovered"), "{}", d_cdata.plain_text(wordcraft_doc::StoryRef::Body));
+}
+
+/// Finding 3 (#6291): whitespace-only direct text fragments around a nested block are preserved
+/// in order when `xml:space="preserve"` is in effect.
+#[test]
+fn wrapped_paragraph_preserves_explicit_spaces_around_nested_block() {
+    let body = r#"<w:p><w:r><w:t xml:space="preserve"> <w:p><w:r><w:t>X</w:t></w:r></w:p> </w:t></w:r></w:p>"#;
+    let d = read(&package(body)).unwrap();
+    let paras: Vec<String> = d.body.iter().map(|b| b.as_para().expect("para").plain_text()).collect();
+    assert_eq!(paras, vec![" ", "X", " "]);
+}
