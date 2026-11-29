@@ -2544,3 +2544,38 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     h.app_frame();
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
 }
+
+/// Typing into the focused page updates the document and settles the new layout in the same step
+/// without leaving a discarded layout on screen.
+#[test]
+fn typing_on_canvas_updates_layout_within_a_single_step() {
+    let doc = wordcraft_doc::Document::from_text("Initial");
+    let app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 768.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| app);
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.run_steps(1);
+    let rendered_len = |layout: &DocLayout| -> usize {
+        layout
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .map(|item| match item {
+                Placed::Lines { para, .. } => para.text_len,
+                _ => 0,
+            })
+            .sum()
+    };
+    let rev_before = h.state().session.rev();
+    let rendered_before = h.state().canvas.page_keys.layout.clone().expect("initial frame rendered page layout");
+    assert_eq!(rendered_len(&rendered_before), "Initial".len());
+
+    h.event(egui::Event::Text("!".into()));
+    h.run_steps(1);
+
+    assert_ne!(h.state().session.rev(), rev_before, "typed character committed on focused page");
+    let rendered_after = h.state().canvas.page_keys.layout.clone().expect("post-edit frame rendered page layout");
+    assert!(!std::sync::Arc::ptr_eq(&rendered_before, &rendered_after), "completed frame rendered the updated layout");
+    assert_eq!(rendered_len(&rendered_after), "Initial".len() + 1, "completed frame rendered the typed character without calling session.layout()");
+}
