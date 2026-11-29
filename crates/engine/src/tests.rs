@@ -817,6 +817,23 @@ fn redo_to_rejects_bad_counts_and_leaves_the_document_alone() {
     assert_eq!(text(&s), "Hello");
 }
 
+/// #7847: a step that would lift the protection stops `edit.redoTo` partway, and the result says why.
+#[test]
+fn redo_to_says_why_it_stopped_short() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Hello"}));
+    run(&mut s, "review.restrict", json!({"mode": "trackedChanges"}));
+    run(&mut s, "text.insert", json!({"text": " world"}));
+    run(&mut s, "review.restrict", json!({"stop": true}));
+    run(&mut s, "edit.undoTo", json!({"count": 2}));
+    let r = run(&mut s, "edit.redoTo", json!({"count": 2}));
+    assert!(r["redone"].as_u64() < Some(2), "{r}");
+    assert!(r["stopped"].as_str().is_some_and(|w| w.contains("Stop Protection")), "{r}");
+    assert!(s.doc.settings.protection.is_some());
+    run(&mut s, "edit.undoTo", json!({"count": 1}));
+    assert!(run(&mut s, "edit.redoTo", json!({"count": 1})).get("stopped").is_none(), "a full redo has no reason");
+}
+
 #[test]
 fn redo_history_is_capped() {
     let mut s = s();

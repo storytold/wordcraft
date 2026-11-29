@@ -195,6 +195,28 @@ impl History {
         }
     }
 
+    /// The key of the command's result that counts the steps it took.
+    fn done_key(self) -> &'static str {
+        match self {
+            History::Undo => "undone",
+            History::Redo => "redone",
+        }
+    }
+
+    /// The status line when a step that would lift the document's protection stopped a pick of `asked` steps after
+    /// `done`: only Stop Protection lifts it.
+    fn stopped(self, asked: usize, done: usize) -> String {
+        let text = match self {
+            History::Undo => {
+                tl!("Undid {done} of {asked} actions: the next one would lift the document's protection, which only Stop Protection does.")
+            }
+            History::Redo => {
+                tl!("Redid {done} of {asked} actions: the next one would lift the document's protection, which only Stop Protection does.")
+            }
+        };
+        crate::i18n::fmt(text, &[("done", &done.to_string()), ("asked", &asked.to_string())])
+    }
+
     /// The footer that names how many steps a pick takes; none while no row is marked.
     fn footer(self, words: &UndoWords, format: &craft::i18n::Format, mark: &UndoMark) -> Option<String> {
         match self {
@@ -259,7 +281,20 @@ fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool
     *open_state = open;
     *mark_state = if open { mark } else { UndoMark::default() };
     if let Some(count) = picked {
-        let _ = app.run(history.command(), json!({"count": count}));
+        let redo = history == History::Redo;
+        let done = match app.run(history.command(), json!({"count": count})) {
+            Ok(r) => r.get(history.done_key()).and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(count),
+            Err(e) => {
+                if !app.session.step_lifts_protection(redo) {
+                    app.status(e);
+                }
+                0
+            }
+        };
+        // A step that would lift the protection stops the pick partway: say how far it got and why (AGENTS.md §15).
+        if done < count && app.session.step_lifts_protection(redo) {
+            app.status(history.stopped(count, done));
+        }
         // Picking a row closes the popover on its foreground layer; return keyboard focus to the document both now
         // and after the pass's overlay-close focus hook (#3040).
         app.canvas.focus_page(ui.ctx());

@@ -50,6 +50,9 @@ fn redo_to(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(m) = r.as_object_mut() {
         m.insert("redone".into(), json!(redone));
         m.insert("redoDepth".into(), json!(s.redo_depth()));
+        if redone < n {
+            m.insert("stopped".into(), json!("the next step would lift the document's protection; use Stop Protection"));
+        }
     }
     Ok(r)
 }
@@ -100,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .key("Mod+Y / Mod+Shift+Z")
         .pure(),
         CommandSpec::new("edit.redoTo", "Redo Actions", "Quick Access Toolbar", redo_to)
-            .params(r#"{"count": n (1 = the next undone step, like edit.redo; n redoes the next n steps at once; at most the redo depth)}"#)
+            .params(r#"{"count": n (1 = the next undone step, like edit.redo; n redoes the next n steps at once; at most the redo depth)} → redone, redoDepth, stopped? (why fewer than count were redone)"#)
             .when(|s| if s.can_redo() { None } else { Some("there is nothing to redo") })
             .pure(),
         CommandSpec::new("edit.cut", "Cut", "Home › Clipboard", cut).key("Mod+X").when(has_sel),

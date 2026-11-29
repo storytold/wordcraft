@@ -217,6 +217,32 @@ fn redo_list_matches_the_session_and_redoes_up_to_the_clicked_row() {
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello");
     assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "the list closes");
     assert!(h.state().canvas.focused(&h.ctx), "the row click returns focus to the document");
+    assert!(h.state().status_message().is_none(), "a redo that went the whole way needs no word");
+}
+
+/// #7847: a step that would lift the document's protection stops a Redo pick partway (as Redo stops there); the
+/// status line, which the status bar announces, says how many actions were redone and why the rest weren't.
+#[test]
+fn redo_list_says_when_protection_stops_it_partway() {
+    use egui::accesskit::Role;
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Hello"})).unwrap();
+    a.run("review.restrict", json!({"mode": "trackedChanges"})).unwrap();
+    a.run("text.insert", json!({"text": " world"})).unwrap();
+    a.run("review.restrict", json!({"stop": true})).unwrap();
+    a.run("edit.undoTo", json!({"count": 2})).unwrap();
+    let rows = redo_list_rows(&a);
+    assert_eq!(rows.len(), 2, "the typing, then Stop Protection");
+
+    let mut h = harness(a);
+    let arrow = h.get_by_label("Redo History").rect().center();
+    click_at(&mut h, arrow, egui::PointerButton::Primary);
+    let row = h.get_by_role_and_label(Role::ListBoxOption, &rows[1]).rect().center();
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.state().session.redo_depth(), 1, "the typing is redone; Stop Protection isn't");
+    assert!(h.state().session.doc.settings.protection.is_some(), "the protection stays");
+    let status = h.state().status_message().map(|m| m.text.as_str().to_string()).unwrap_or_default();
+    assert!(status.contains('1') && status.contains('2') && status.contains("Stop Protection"), "{status:?}");
 }
 
 /// #7847: with nothing undone the Redo list's arrow is disabled, as Redo is.
