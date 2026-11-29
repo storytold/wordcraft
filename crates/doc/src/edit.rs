@@ -1224,31 +1224,39 @@ impl Document {
                     }
                     return true;
                 }
-                let count = span.matches(OBJ).count();
-                if count == 0 {
-                    return true;
-                }
-                let start = hint.unwrap_or_else(|| crate::text_walk::object_index_before(p, from));
-                let mut offsets = span.chars();
-                let mut next_object = start;
-                for (k, o) in p.objects.iter().enumerate().skip(start).take(count) {
-                    let boxed = is_box(o);
-                    if !boxed && !o.plain_text().chars().any(|c| c != OBJ && !c.is_whitespace()) {
-                        continue;
-                    }
-                    while next_object <= k {
-                        let Some(c) = offsets.next() else { return true };
-                        crate::work::steps(1);
-                        if c == OBJ {
-                            next_object += 1;
-                        } else if depth <= 16 && !c.is_whitespace() {
+                // Read the span one character at a time and stop at the first character
+                // that settles the result. Alongside, the paragraph's objects are checked one
+                // per character read; when no object at or after the scan position is a text
+                // box, the rest of the span cannot supply one. The scan pauses at a text box
+                // until the span reaches or passes it.
+                let mut k = hint;
+                let mut scan = hint.unwrap_or(0);
+                let mut paused = false;
+                for c in span.chars() {
+                    crate::work::steps(1);
+                    if c != OBJ {
+                        if depth <= 16 && !c.is_whitespace() {
                             body_text = true;
                             return false;
                         }
+                    } else {
+                        let i = *k.get_or_insert_with(|| crate::text_walk::object_index_before(p, from));
+                        k = Some(i + 1);
+                        if p.objects.get(i).is_some_and(&is_box) {
+                            possible_box = true;
+                            return false;
+                        }
+                        if i >= scan {
+                            scan = i + 1;
+                            paused = false;
+                        }
                     }
-                    if boxed {
-                        possible_box = true;
-                        return false;
+                    if !paused {
+                        match p.objects.get(scan) {
+                            None => return true,
+                            Some(o) if is_box(o) => paused = true,
+                            Some(_) => scan += 1,
+                        }
                     }
                 }
                 true

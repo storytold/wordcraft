@@ -517,7 +517,7 @@ fn range_text_work_does_not_grow_with_objects_outside_fields() {
         })
     };
     for inside_box in [false, true] {
-        assert_eq!(cost(1024, inside_box), cost(128, inside_box));
+        assert_eq!(cost(8192, inside_box), cost(4096, inside_box));
     }
 }
 
@@ -571,8 +571,46 @@ fn range_text_bounds_empty_object_suffix_and_whitespace_objects() {
         assert_eq!(want, (" ".repeat(2000), true));
         steps
     };
-    assert_eq!(cost(3000, 1024, false), cost(3000, 128, false));
+    assert_eq!(cost(3000, 8192, false), cost(3000, 4096, false));
     assert_eq!(cost(24_000, 0, true), cost(3000, 0, true));
+}
+
+/// Body text before a run of objects settles the result, so objects after it are not read,
+/// whether they are fields with blank results or empty field ends.
+#[test]
+fn range_text_stops_at_body_text_before_objects() {
+    let cost = |objects: usize, result: usize, blank_fields: bool| {
+        let mut d = doc(&["", ""]);
+        let props = CharProps::default();
+        let mut p = Paragraph::with_text(&" ".repeat(3000), props.clone());
+        p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        p.insert_text(p.len(), "x", &props).unwrap();
+        for _ in 0..objects {
+            let object = if blank_fields {
+                InlineObject::Field {
+                    instr: "AUTHOR".into(),
+                    result: " ".repeat(result),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                }
+            } else {
+                InlineObject::FieldEnd
+            };
+            p.insert_object(p.len(), object, &props).unwrap();
+        }
+        let end = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        text_box(&mut d, &Pos::body(1, 0), "Elsewhere");
+        let from = Pos::body(0, 0);
+        let full = d.copy_range(&from, &end).plain_text();
+        let want: (String, bool) = (full.chars().take(2000).collect(), full.chars().count() > 2000);
+        assert_eq!(want, (" ".repeat(2000), true));
+        crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some(want.clone())))
+    };
+    assert_eq!(cost(8192, 0, false), cost(4096, 0, false));
+    assert_eq!(cost(8192, 64, true), cost(4096, 8, true));
 }
 
 #[test]
