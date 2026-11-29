@@ -366,13 +366,7 @@ fn stored_nested_case(nested: bool) {
     assert_eq!(a.offset(), 0);
     assert_eq!(a.central_directory_start(), 4044);
     let r = run(&format!("stored nested={nested}"), &z);
-    if nested {
-        // The measured ambiguity-retirement run breaks frozen round21/22
-        // outcomes. Keep this disclosed section-5 residual while it still binds.
-        disputed("stored nested residual", &r).unwrap();
-    } else {
-        assert_clean(&r);
-    }
+    assert_clean(&r);
 }
 #[test]
 fn stored_nested_zip() {
@@ -381,6 +375,59 @@ fn stored_nested_zip() {
 #[test]
 fn stored_no_signature_control() {
     stored_nested_case(false);
+}
+#[test]
+fn stored_nested_zip_preserves_outer_defects() {
+    let inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs[2] = rec(b"word/document.xml", doc(&fnref("5")));
+    recs.push(rec(b"word/embeddings/pkg.bin", inner));
+    let z = plain(&recs);
+    let r = run("stored nested outer defect", &z);
+    assert_eq!(r.verdict, Verdict::Fail);
+    assert_eq!(rules(&r), ["REF-NOTE@word/document.xml"]);
+    assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
+}
+#[test]
+fn stored_payload_forged_eof_eocd_stays_disputed() {
+    // An inner EOCD whose comment length is forged to reach the outer EOF extends beyond
+    // the entry's verified payload span and remains reachable by an exact-EOF reader.
+    let mut inner = plain(&clean_recs(false));
+    let mut recs = clean_recs(false);
+    recs[0] = rec(
+        b"[Content_Types].xml",
+        ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+    );
+    recs.push(rec(b"word/embeddings/pkg.bin", inner.clone()));
+    let outer = plain(&recs);
+    let inner_eocd_in_outer = 4044 - 22;
+    let forged_comment = u16::try_from(outer.len() - inner_eocd_in_outer - 22).unwrap();
+    let inner_eocd = inner.len() - 22;
+    inner[inner_eocd + 20..inner_eocd + 22].copy_from_slice(&forged_comment.to_le_bytes());
+    recs.pop();
+    recs.push(rec(b"word/embeddings/pkg.bin", inner));
+    let z = plain(&recs);
+    let r = run("stored payload forged eof eocd", &z);
+    disputed("forged eof eocd inside stored payload", &r).unwrap();
+}
+#[test]
+fn gap_eocd_outside_payload_stays_disputed() {
+    // A competing EOCD placed in an unreferenced gap after the central directory is not inside
+    // any entry's verified payload span, so it must keep disputing the outer footer.
+    let recs = clean_recs(false);
+    let mut z = Vec::new();
+    let offs = write_locals(&mut z, &recs);
+    let start = z.len() as u32;
+    write_cd(&mut z, &recs, &offs, &all(recs.len()), 0);
+    let size = z.len() as u32 - start;
+    write_eocd(&mut z, (recs.len() - 1) as u16, size, start);
+    write_eocd(&mut z, recs.len() as u16, size, start);
+    let r = run("gap eocd outside payload", &z);
+    disputed("gap eocd outside payload", &r).unwrap();
 }
 fn untyped_case(reverse: bool) {
     let mut p = with_footnotes(&["1"], &fnref("5"));
