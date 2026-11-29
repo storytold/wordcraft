@@ -613,6 +613,26 @@ fn range_text_stops_at_body_text_before_objects() {
     assert_eq!(cost(8192, 64, true), cost(4096, 8, true));
 }
 
+/// A text box the caller reports as empty is not a candidate, so the spaces after it are not read.
+#[test]
+fn range_text_skips_text_boxes_known_to_be_empty() {
+    let cost = |n: usize| {
+        let mut d = doc(&[""]);
+        let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::new())]);
+        let props = CharProps::default();
+        let mut p = Paragraph::new();
+        p.insert_object(0, box_shape(Some(id)), &props).unwrap();
+        p.insert_text(p.len(), &" ".repeat(n), &props).unwrap();
+        let end = Pos::body(0, p.len());
+        d.body[0] = para_block(p);
+        let hints = BTreeMap::from([(id, false)]);
+        crate::work::count(|| {
+            assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, None, Some(true), Some(&hints)), Some((" ".repeat(2000), true)))
+        })
+    };
+    assert_eq!(cost(24_000), cost(3000));
+}
+
 #[test]
 fn range_text_does_not_index_objects_before_an_object_free_range() {
     let cost = |prefix: usize| {

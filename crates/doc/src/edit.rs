@@ -1199,11 +1199,13 @@ impl Document {
             }
             let mut possible_box = false;
             let mut first_object = start_object;
+            // A text box that the caller already knows to be empty cannot supply text.
+            let known_empty = |id: u32| nonempty_boxes.and_then(|hints| hints.get(&id)) == Some(&false);
             let is_box = |o: &crate::para::InlineObject| {
                 crate::work::steps(1);
                 o.text_boxes().into_iter().any(|id| {
                     crate::work::steps(1);
-                    self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
+                    !known_empty(id) && self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
                 })
             };
             let mut body_text = false;
@@ -1287,7 +1289,7 @@ impl Document {
                     *k += 1;
                     if o.text_boxes().into_iter().any(|id| {
                         crate::work::steps(1);
-                        self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
+                        !known_empty(id) && self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
                     }) {
                         has_box = true;
                         return false;
