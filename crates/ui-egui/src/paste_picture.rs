@@ -55,13 +55,23 @@ fn probe_fits(bytes: &[u8]) -> bool {
 }
 
 /// An encoded picture the host read from the clipboard (the Windows "PNG" format), refused from
-/// its header when a paste can't take its size, before anything decodes it (#3623).
+/// its header when a paste can't take its size, then decoded within the budget so a PNG with a
+/// valid header but unusable pixels cannot hide a good DIB beside it (#3623).
 pub fn encoded_picture(bytes: Vec<u8>) -> ClipboardPicture {
-    match wordcraft_geom::picture::probe(&bytes).map(|p| (p.width, p.height)) {
-        Ok((w, h)) if pastes(w, h) && probe_fits(&bytes) => ClipboardPicture::Encoded(bytes),
-        Ok((w, h)) => too_large_to_paste(w, h),
-        Err(e) => ClipboardPicture::Unreadable(e.to_string()),
+    let probe = match wordcraft_geom::picture::probe(&bytes) {
+        Ok(probe) => probe,
+        Err(e) => return ClipboardPicture::Unreadable(e.to_string()),
+    };
+    if !pastes(probe.width, probe.height) {
+        return too_large_to_paste(probe.width, probe.height);
     }
+    if !probe_fits(&bytes) {
+        return ClipboardPicture::Unreadable("the clipboard picture is damaged".into());
+    }
+    if let Err(e) = probe.decode(wordcraft_geom::MAX_DECODED_BYTES) {
+        return ClipboardPicture::Unreadable(e.to_string());
+    }
+    ClipboardPicture::Encoded(bytes)
 }
 
 /// A DIB from the Windows clipboard (`CF_DIBV5`, `CF_DIB`) as pixels: its size is checked from
