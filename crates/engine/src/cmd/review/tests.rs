@@ -1361,9 +1361,15 @@ fn accept_removes_consecutive_deleted_paras_before_table() {
     assert_eq!(block_shapes(&s_lead.doc.body), ["T:2x2", "P:After"]);
 }
 
-/// #8093: The same resolver path removes a deleted paragraph before a table inside part stories
-/// (headers, footers, footnotes, endnotes, text boxes), inside an outer table cell before a nested
-/// table, and when the deleted paragraph before a body table carries a section break.
+/// #8093 (resolver-only): `resolve_all` removes a pre-existing tracked-deleted paragraph before
+/// a table inside part stories (headers, footers, footnotes, endnotes, text boxes), inside an
+/// outer table cell before a nested table, and when the deleted paragraph before a body table
+/// carries a section break.
+///
+/// Note on scope: this test constructs the tracked document directly to verify resolver removal
+/// behaviour only. End-to-end `review.compare` endpoints for section-break/header diffs (#8146)
+/// and edited cells before nested tables (#8147) have pre-existing Compare-side defects not
+/// addressed by #8093.
 #[test]
 fn accept_removes_deleted_para_before_table_in_parts_nested_tables_and_sections() {
     use std::sync::Arc;
@@ -1427,7 +1433,13 @@ fn accept_removes_deleted_para_before_table_in_parts_nested_tables_and_sections(
     assert_eq!(s_acc.doc.body.len(), 3);
     assert!(s_acc.doc.body[1].as_table().is_some());
     assert_eq!(s_acc.doc.body[2].as_para().unwrap().plain_text(), "Outro");
-    assert_eq!(s_acc.doc.sections().len(), 1, "section break on deleted para before table absorbed");
+    // Resolver drops the deleted section break before the table; the surviving section keeps its
+    // own setup and shared header/footer references (end-to-end Compare section diffs: #8146).
+    assert_eq!(s_acc.doc.sections().len(), 1, "section break on deleted para before table discarded");
+    assert_eq!(s_acc.doc.last_section.margin_left, 72.0, "surviving section keeps its own margin");
+    assert_eq!(s_acc.doc.last_section.headers.default, Some(header), "surviving section keeps its own header");
+    assert_eq!(s_acc.doc.last_section.footers.default, Some(footer), "surviving section keeps its own footer");
+    // Resolver removes the deleted paragraph before the nested table (Compare cell diffs: #8147).
     let cell_blocks = &s_acc.doc.body[1].as_table().unwrap().rows[0].cells[0].blocks;
     assert_eq!(block_shapes(cell_blocks), ["P:Cell keep", "T:1x1", "P:Cell tail"]);
     for &(label, id) in &part_ids {
@@ -1442,6 +1454,8 @@ fn accept_removes_deleted_para_before_table_in_parts_nested_tables_and_sections(
     assert!(s_rej.doc.body[2].as_table().is_some());
     assert_eq!(s_rej.doc.body[3].as_para().unwrap().plain_text(), "Outro");
     assert_eq!(s_rej.doc.sections().len(), 2);
+    assert_eq!(s_rej.doc.sections()[0].1.margin_left, 108.0);
+    assert_eq!(s_rej.doc.sections()[1].1.margin_left, 72.0);
     let cell_blocks = &s_rej.doc.body[2].as_table().unwrap().rows[0].cells[0].blocks;
     assert_eq!(block_shapes(cell_blocks), ["P:Cell keep", "P:Cell gone", "T:1x1", "P:Cell tail"]);
     for &(label, id) in &part_ids {
@@ -1533,4 +1547,145 @@ fn compare_and_accept_all_removes_deleted_para_before_table() {
     rejected.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(block_shapes(&rejected.doc.body), ["P:Before", "P:Middle to delete", "T:2x2", "P:After"]);
     assert!(rejected.doc.revisions.is_empty());
+}
+
+/// #8093 fix round 1: When a deleted paragraph before a table owns a section carrying a header
+/// ("A header") and the surviving section leaves its header unspecified (matching a headerless
+/// one-section revised document), Accept All must NOT absorb "A header" into the surviving
+/// section or ship a header part in the saved DOCX package, while Reject All restores the two
+/// sections with "A header" intact. Symmetric for rejecting an inserted sectioned paragraph before
+/// a table; the established before-paragraph path (#5667 / #2127) keeps its `absorb` behaviour.
+#[test]
+fn accept_deleted_sectioned_para_before_table_does_not_resurrect_header() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind, section::HeaderSet};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-compare-8093-hdr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let table = sample_table_2x2();
+
+    // Original: [Before, Middle (owns section 0 with header "A header"), Table, After],
+    // with `last_section` leaving headers unspecified.
+    let mut orig = Document::new();
+    let hdr_id = orig.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+    let mut sec0 = orig.last_section.clone();
+    sec0.headers.default = Some(hdr_id);
+    sec0.margin_left = 108.0;
+    let mut middle = Paragraph::with_text("Middle", CharProps::default());
+    middle.section = Some(Box::new(sec0));
+    orig.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(middle)),
+        Arc::new(Block::Table(table.clone())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    // Revised: omits Middle and has one headerless section (no header parts at all).
+    let mut rev = Document::new();
+    rev.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Table(table.clone())),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    let rev_path = dir.join("revised.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    let mut compared = Session::new(orig);
+    compared.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+    assert_eq!(block_shapes(&compared.doc.body), ["P:Before", "P:Middle", "T:2x2", "P:After"]);
+    assert_eq!(compared.doc.sections().len(), 2);
+
+    // Accept All: blocks and sections match the headerless revised endpoint, and no header part
+    // ships in the saved DOCX package.
+    let mut accepted = Session::new(compared.doc.clone());
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&accepted.doc.body), ["P:Before", "T:2x2", "P:After"]);
+    assert_eq!(accepted.doc.sections().len(), 1);
+    assert_eq!(accepted.doc.last_section.headers, HeaderSet::default(), "final sectPr must not resurrect deleted section's header");
+    assert_eq!(accepted.doc.last_section.footers, HeaderSet::default());
+    assert_eq!(accepted.doc.last_section.margin_left, 72.0);
+    assert!(accepted.doc.parts.values().all(|p| p.kind != PartKind::Header), "unreferenced header part must not remain");
+
+    let acc_bytes = crate::io::save_bytes("accepted.docx", &accepted.doc).unwrap();
+    let mut acc_zip = craft_zip::Archive::open(&acc_bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let acc_names: Vec<String> = acc_zip.names().map(|n| n.into_owned()).collect();
+    assert!(acc_names.iter().all(|n| !n.starts_with("word/header")), "accepted DOCX package must not ship any header part: {acc_names:?}");
+    let acc_doc_xml = String::from_utf8(acc_zip.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(!acc_doc_xml.contains("headerReference"), "accepted document.xml must not carry a headerReference: {acc_doc_xml}");
+    let acc_reopened = crate::io::open_bytes("accepted.docx", &acc_bytes).unwrap();
+    assert_eq!(acc_reopened.sections().len(), 1);
+    assert_eq!(acc_reopened.last_section.headers, HeaderSet::default());
+    assert!(acc_reopened.parts.values().all(|p| p.kind != PartKind::Header));
+
+    // Reject All: restores the original two sections with "A header" intact in model and DOCX.
+    let mut rejected = Session::new(compared.doc);
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&rejected.doc.body), ["P:Before", "P:Middle", "T:2x2", "P:After"]);
+    let rej_sections = rejected.doc.sections();
+    assert_eq!(rej_sections.len(), 2);
+    let rej_hdr_id = rej_sections[0].1.headers.default.expect("original section 0 keeps its default header");
+    assert_eq!(rej_sections[0].1.margin_left, 108.0);
+    assert_eq!(rej_sections[1].1.headers, HeaderSet::default());
+    assert_eq!(rej_sections[1].1.margin_left, 72.0);
+    let rej_hdr_text = rejected.doc.parts[&rej_hdr_id].blocks[0].as_para().unwrap().plain_text();
+    assert_eq!(rej_hdr_text, "A header");
+
+    let rej_bytes = crate::io::save_bytes("rejected.docx", &rejected.doc).unwrap();
+    let mut rej_zip = craft_zip::Archive::open(&rej_bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let rej_hdr_name = rej_zip.names().map(|n| n.into_owned()).find(|n| n.starts_with("word/header")).expect("rejected DOCX ships header part");
+    let rej_hdr_xml = String::from_utf8(rej_zip.read(&rej_hdr_name, 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(rej_hdr_xml.contains("A header"), "rejected header part preserves text: {rej_hdr_xml}");
+    let rej_doc_xml = String::from_utf8(rej_zip.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(rej_doc_xml.contains("headerReference"), "rejected document.xml carries headerReference");
+
+    // Symmetric case: rejecting an inserted sectioned paragraph before a table also discards its
+    // header without absorbing it into the headerless surviving section.
+    let mut ins_doc = Document::new();
+    ins_doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+    let ins_hdr = ins_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Inserted header", CharProps::default())))]);
+    let mut ins_sec = ins_doc.last_section.clone();
+    ins_sec.headers.default = Some(ins_hdr);
+    let mut ins_middle = tracked_para("Inserted middle", 0, false);
+    ins_middle.section = Some(Box::new(ins_sec));
+    ins_doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(ins_middle)),
+        Arc::new(Block::Table(table)),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+    let mut s_ins_rej = Session::new(ins_doc);
+    s_ins_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_ins_rej.doc.body), ["P:Before", "T:2x2", "P:After"]);
+    assert_eq!(s_ins_rej.doc.sections().len(), 1);
+    assert_eq!(s_ins_rej.doc.last_section.headers, HeaderSet::default());
+    assert!(s_ins_rej.doc.parts.values().all(|p| p.kind != PartKind::Header));
+
+    // Non-regression pin (#5667 / #2127): the ordinary before-paragraph path keeps its
+    // `remove_section_break` (`SectionProps::absorb`) semantics.
+    let mut before_para = Document::new();
+    before_para.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let bp_hdr = before_para.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+    let mut bp_sec = before_para.last_section.clone();
+    bp_sec.headers.default = Some(bp_hdr);
+    let mut bp_middle = tracked_para("Middle", 0, true);
+    bp_middle.section = Some(Box::new(bp_sec));
+    before_para.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+        Arc::new(Block::Para(bp_middle)),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+    let mut s_bp = Session::new(before_para);
+    s_bp.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s_bp.doc.body), ["P:Before", "P:After"]);
+    assert_eq!(s_bp.doc.sections().len(), 1);
+    assert_eq!(s_bp.doc.last_section.headers.default, Some(bp_hdr), "before-paragraph path keeps established absorb semantics");
 }
