@@ -568,17 +568,13 @@ pub(crate) fn highlight_button_appearance(name: &str) -> (&'static str, Option<C
 /// removes highlighting (#2105).
 fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (ColorPick, bool) {
     use wordcraft_doc::props::Highlight;
-    let in_effect = wordcraft_engine::cmd::format::cached_state(&app.session)
-        .get("highlight")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| "none".into());
+    let in_effect = wordcraft_engine::cmd::format::uniform_highlight(&app.session);
     let shown: Vec<(&Highlight, Rgb)> = Highlight::ALL.iter().skip(1).filter_map(|h| h.rgb().map(|c| (h, c))).collect();
     let swatches: Vec<(Label, Srgba)> = shown.iter().map(|(h, c)| (Label::from(tl!(h.name()).to_string()), srgba(*c))).collect();
     let out = SwatchTable::new("Highlight Colors".to_string(), &swatches)
         .per_row(5)
         .tips(true)
-        .marks(|i: &usize| CellMarks::default().edge(shown.get(*i).is_some_and(|(h, _)| h.ooxml() == in_effect)))
+        .marks(|i: &usize| CellMarks::default().edge(shown.get(*i).is_some_and(|(_, c)| in_effect == Some(Some(*c)))))
         .show_all(ui);
     let mut picked = None;
     if let Some((h, c)) = out.selected.and_then(|i| shown.get(i)) {
@@ -595,7 +591,7 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
         _ => craft::behavior::Preview::Unchanged,
     };
     let none = CommandRef::with_params("format.highlight", json!({"color": "none"}));
-    let no_color = MenuItem::new(tl!("No Color").to_string()).command(none).check(in_effect == "none").show(ui);
+    let no_color = MenuItem::new(tl!("No Color").to_string()).command(none).check(in_effect == Some(None)).show(ui);
     if no_color.ran {
         app.canvas.last_highlight = "none".into();
         cx.request_close();
