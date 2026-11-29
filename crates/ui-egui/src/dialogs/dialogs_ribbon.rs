@@ -25,6 +25,7 @@ use craft::ui::list::{List, ListRow, ToggleCell, ToggleState};
 use craft::ui::notices::Notice;
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::SurfaceKind;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
 use egui::{Context, Ui};
@@ -260,6 +261,7 @@ impl RibbonDialog {
         let rows = &self.tree;
         let out = List::new(word("Ribbon tabs"))
             .id(self.tree_id(ui))
+            .surface(SurfaceKind::Frame)
             .tree(true)
             .select(SelectMode::Single)
             .columns(columns)
@@ -403,6 +405,7 @@ fn pick(ui: &mut Ui, salt: &'static str, label: &str, rows: &[(String, String)],
     let mut selection = at.map_or_else(Selection::default, Selection::single);
     List::new(word(label))
         .id(ui.scope_id().with(salt))
+        .surface(SurfaceKind::Frame)
         .select(SelectMode::Single)
         // The list scrolls its own rows, as main's fixed-height boxes did, so the dialog's body does not scroll it too.
         .max_rows(12)
