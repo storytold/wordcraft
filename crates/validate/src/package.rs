@@ -1116,7 +1116,8 @@ impl DirectoryView {
 }
 
 struct EocdCandidate {
-    /// Start of the footer record (20 bytes before the EOCD when a ZIP64 locator is attached).
+    /// Start of the footer span (the adjacent ZIP64 EOCD record when present, else the ZIP64
+    /// locator 20 bytes before the EOCD when attached, else the EOCD itself).
     span_start: usize,
     /// Exclusive end of the EOCD comment (`eocd + 22 + comment_len`).
     comment_end: usize,
@@ -1130,9 +1131,8 @@ struct EocdSelection {
     disputed: bool,
 }
 
-/// The locator-targeted ZIP64 record only; never follow the reader's forward scan.
-fn zip64_directory(bytes: &[u8], eocd: usize) -> Option<DirectoryView> {
-    let locator = eocd.checked_sub(20)?;
+/// Outer-file offset of an adjacent ZIP64 EOCD record referenced by `locator`.
+fn zip64_adjacent_record_start(bytes: &[u8], locator: usize) -> Option<usize> {
     if u32_at(bytes, locator)? != 0x0706_4B50 {
         return None;
     }
@@ -1142,13 +1142,16 @@ fn zip64_directory(bytes: &[u8], eocd: usize) -> Option<DirectoryView> {
         return None;
     }
     let size = u64_at(bytes, off + 4)?;
-    let count = u64_at(bytes, off + 32)?;
-    let cd_off = u64_at(bytes, off + 48)?;
     // The locator is only a hint to the reader. A non-adjacent record can steer this
     // parser to a decoy; reject it rather than following the reader's forward scan.
-    if size < 44
-        || size.checked_add(12)? != expected
-        || u32_at(bytes, locator + 16)? > 1
+    (size >= 44 && size.checked_add(12)? == expected).then_some(off)
+}
+
+/// The locator-targeted ZIP64 record only; never follow the reader's forward scan.
+fn zip64_directory(bytes: &[u8], locator: usize, off: usize) -> Option<DirectoryView> {
+    let count = u64_at(bytes, off + 32)?;
+    let cd_off = u64_at(bytes, off + 48)?;
+    if u32_at(bytes, locator + 16)? > 1
         || u32_at(bytes, off + 20)? != u32_at(bytes, locator + 4)?
         || u32_at(bytes, off + 16)? != u32_at(bytes, off + 20)?
         || u64_at(bytes, off + 24)? > count
@@ -1173,11 +1176,15 @@ fn eocd_candidate_at(bytes: &[u8], i: usize, last_header: &mut Option<usize>) ->
     }
     let total = u64::from(u16_at(bytes, i + 10)?);
     let offset = u64::from(u32_at(bytes, i + 16)?);
-    let zip64 = (total == 0xFFFF || offset == 0xFFFF_FFFF) && i.checked_sub(20).and_then(|locator| u32_at(bytes, locator)) == Some(0x0706_4B50);
-    let directory = if zip64 {
+    let locator =
+        (total == 0xFFFF || offset == 0xFFFF_FFFF).then(|| i.checked_sub(20)).flatten().filter(|&loc| u32_at(bytes, loc) == Some(0x0706_4B50));
+    let (directory, span_start) = if let Some(loc) = locator {
         // An unsupported locator target is not permission to choose an earlier
         // footer: the reader may accept it by scanning. Keep identity unknown.
-        zip64_directory(bytes, i)
+        match zip64_adjacent_record_start(bytes, loc) {
+            Some(record_off) => (zip64_directory(bytes, loc, record_off), record_off),
+            None => (None, loc),
+        }
     } else {
         if total != 0
             && (offset >= u64::try_from(i).ok()? || !last_header.is_some_and(|header| u64::try_from(header).is_ok_and(|header| header >= offset)))
@@ -1186,16 +1193,16 @@ fn eocd_candidate_at(bytes: &[u8], i: usize, last_header: &mut Option<usize>) ->
         }
         // read.rs uses files-on-this-disk for ZIP32, not the total field.
         let count = u64::from(u16_at(bytes, i + 8)?);
-        Some(DirectoryView {
+        let dir = DirectoryView {
             start: offset,
             count,
             zip64: false,
             // Disk mismatch is rejected only after spec.rs selects this footer.
             // Reject its identities rather than silently selecting an earlier one.
             footer_consistent: count == total && u16_at(bytes, i + 4)? == u16_at(bytes, i + 6)?,
-        })
+        };
+        (Some(dir), i)
     };
-    let span_start = if zip64 { i.saturating_sub(20) } else { i };
     Some(EocdCandidate { span_start, comment_end, directory })
 }
 
