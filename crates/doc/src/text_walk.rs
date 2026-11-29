@@ -217,6 +217,9 @@ impl CappedText {
             self.push(c);
         }
         if cut {
+            if std::mem::take(&mut self.newline) {
+                self.keep('\n');
+            }
             self.cut = true;
         } else {
             self.push('\n');
@@ -402,6 +405,30 @@ pub(crate) fn story_word_count_of(
 mod tests {
     use super::*;
     use crate::{Paragraph, Table, para_block};
+
+    #[test]
+    fn capped_text_append_keeps_a_truncated_paragraph_break() {
+        let blocks =
+            [para_block(Paragraph::with_text(&"x".repeat(1999), Default::default())), para_block(Paragraph::with_text("y", Default::default()))];
+        let mut cached = CappedText::new(2000);
+        for block in &blocks {
+            cached.block(block, 0);
+        }
+        let (prefix, cut) = cached.finish();
+        assert_eq!((prefix.clone(), cut), (format!("{}\n", "x".repeat(1999)), true));
+        for cap in [0, 1, 1999, 2000] {
+            let mut direct = CappedText::new(cap);
+            for block in &blocks {
+                if direct.cut {
+                    break;
+                }
+                direct.block(block, 0);
+            }
+            let mut appended = CappedText::new(cap);
+            appended.append(&prefix, cut);
+            assert_eq!(appended.finish(), direct.finish());
+        }
+    }
 
     #[test]
     fn capped_text_stops_before_empty_rows_after_truncation() {

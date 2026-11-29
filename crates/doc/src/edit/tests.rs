@@ -286,7 +286,7 @@ fn range_text_reads_no_further_than_its_limit() {
         assert_eq!(got, (" ".repeat(2000), true));
         steps
     };
-    assert_eq!(box_free_para_cost(80_000), box_free_para_cost(10));
+    assert_eq!(box_free_para_cost(80_000), box_free_para_cost(3000));
 
     // A caller that already knows whether the document has text boxes does not have every part
     // visited again for each range; with no text boxes, nothing past the cap is walked.
@@ -339,17 +339,22 @@ fn range_text_reads_no_further_than_its_limit() {
     };
     assert_eq!(text_after_cap_cost(80_000), text_after_cap_cost(10_000));
 
-    let text_before_object_cost = |len: usize| {
-        let mut d = doc(&[&" ".repeat(2000), "x", &" ".repeat(len), ""]);
+    let text_before_object_cost = |len: usize, paragraphs: usize, text: &str| {
+        let mut lines = vec![" ".repeat(3000), text.into(), " ".repeat(len)];
+        lines.extend((0..paragraphs).map(|_| String::new()));
+        lines.push(String::new());
+        let mut d = doc(&lines.iter().map(String::as_str).collect::<Vec<_>>());
         let field = InlineObject::Field { instr: "AUTHOR".into(), result: " ".into(), locked: false, dirty: false, code: false, form: String::new() };
         d.insert_object(&Pos::body(2, len), field, &CharProps::default()).unwrap();
-        text_box(&mut d, &Pos::body(3, 0), "Box");
+        text_box(&mut d, &Pos::body(3 + paragraphs, 0), "Box");
         let mut got = (String::new(), false);
-        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(3, 3), 2000).unwrap_or_default());
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(3 + paragraphs, 3), 2000).unwrap_or_default());
         assert_eq!(got, (" ".repeat(2000), true));
         steps
     };
-    assert_eq!(text_before_object_cost(80_000), text_before_object_cost(10_000));
+    for text in ["x", " x"] {
+        assert_eq!(text_before_object_cost(80_000, 8192, text), text_before_object_cost(10_000, 1024, text));
+    }
 
     let short = doc(&["abc"]);
     assert_eq!(short.range_text(&Pos::body(0, 0), &Pos::body(0, 10), 2000), Some(("abc".into(), false)));

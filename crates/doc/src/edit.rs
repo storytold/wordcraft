@@ -1236,7 +1236,7 @@ impl Document {
                 // settles the result before later paragraphs are read.
                 if p.objects.is_empty() {
                     if depth <= 16
-                        && span.starts_with(|c: char| {
+                        && span.chars().take(max_chars.saturating_add(1)).any(|c| {
                             crate::work::steps(1);
                             c != OBJ && !c.is_whitespace()
                         })
