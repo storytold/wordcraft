@@ -12,6 +12,16 @@ use crate::props::{CharProps, ParaProps};
 use crate::{Block, Blocks, DocError, Document, Paragraph, Part, PartKind, Path, Pos, Result, para_block};
 use crate::{Table, table::MAX_TABLE_DEPTH};
 
+/// Object indices and text-box results reused while reading ranges from one unchanged document.
+#[derive(Default)]
+pub struct RangeTextHints<'a> {
+    pub start_object: Option<usize>,
+    pub end_object: Option<usize>,
+    pub text_boxes: Option<bool>,
+    pub nonempty_boxes: Option<&'a BTreeMap<u32, bool>>,
+    box_text: BTreeMap<(u32, usize), (String, bool)>,
+}
+
 /// A copied piece of a document: blocks, where the first and last paragraphs may be partial.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Fragment {
@@ -1153,7 +1163,17 @@ impl Document {
         text_boxes: Option<bool>,
         nonempty_boxes: Option<&BTreeMap<u32, bool>>,
     ) -> Option<(String, bool)> {
+        let mut hints = RangeTextHints { start_object, text_boxes, nonempty_boxes, ..Default::default() };
+        self.range_text_with_cache(a, b, max_chars, &mut hints)
+    }
+
+    /// Read a capped range with shared text-box prefixes and marker indices in `hints`.
+    pub fn range_text_with_cache(&self, a: &Pos, b: &Pos, max_chars: usize, hints: &mut RangeTextHints<'_>) -> Option<(String, bool)> {
+        let RangeTextHints { start_object, end_object, text_boxes, nonempty_boxes, box_text } = hints;
+        let (start_object, end_object, text_boxes, nonempty_boxes) = (*start_object, *end_object, *text_boxes, *nonempty_boxes);
         let start_object = if a <= b { start_object } else { None };
+        let end_object = if a <= b { end_object } else { None };
+        let end_object = end_object.filter(|k| self.para(b.story, &b.path).is_some_and(|p| *k <= p.objects.len() && p.clamp(b.off) == b.off));
         let start_object = start_object.filter(|k| self.para(a.story, &a.path).is_some_and(|p| *k <= p.objects.len() && p.clamp(a.off) == a.off));
         let (mut a, mut b) = order(a, b);
         if a.story != b.story || a.path.parent() != b.path.parent() {
@@ -1209,7 +1229,7 @@ impl Document {
                 })
             };
             let mut body_text = false;
-            self.each_para_in_range(&a, &b, &mut |p, from, to, depth| {
+            self.each_para_in_range(&a, &b, &mut |p, from, to, depth, last| {
                 let hint = first_object.take();
                 let span = p.text.get(from..to.min(p.text.len())).unwrap_or_default();
                 // A paragraph without objects cannot supply a text box. Leading real text
@@ -1233,6 +1253,7 @@ impl Document {
                 // until the span reaches or passes it.
                 let mut k = hint;
                 let mut scan = hint.unwrap_or(0);
+                let end = if last { end_object.unwrap_or(p.objects.len()) } else { p.objects.len() };
                 let mut paused = false;
                 for c in span.chars() {
                     crate::work::steps(1);
@@ -1254,6 +1275,9 @@ impl Document {
                         }
                     }
                     if !paused {
+                        if scan >= end {
+                            return true;
+                        }
                         match p.objects.get(scan) {
                             None => return true,
                             Some(o) if is_box(o) => paused = true,
@@ -1270,7 +1294,7 @@ impl Document {
             let mut has_box = false;
             let mut has_text = false;
             let mut first_object = start_object;
-            self.each_para_in_range(&a, &b, &mut |p, from, to, depth| {
+            self.each_para_in_range(&a, &b, &mut |p, from, to, depth, _| {
                 let mut k = first_object.take();
                 if depth > 16 && p.objects.is_empty() {
                     return true;
@@ -1317,7 +1341,7 @@ impl Document {
         let mut any = false;
         let mut probed_boxes = BTreeMap::new();
         let mut first_object = start_object;
-        self.each_para_in_range(&a, &b, &mut |p, from, to, _| {
+        self.each_para_in_range(&a, &b, &mut |p, from, to, _, _| {
             for o in crate::text_walk::objects_in_range(p, from, to, first_object.take()) {
                 if t.cut {
                     break;
@@ -1344,12 +1368,17 @@ impl Document {
                         continue;
                     }
                     any = true;
-                    for blk in &part.blocks {
-                        if t.cut {
-                            break;
+                    let (prefix, cut) = box_text.entry((id, max_chars)).or_insert_with(|| {
+                        let mut cached = crate::text_walk::CappedText::new(max_chars);
+                        for blk in &part.blocks {
+                            if cached.cut {
+                                break;
+                            }
+                            cached.block(blk, 0);
                         }
-                        t.block(blk, 0);
-                    }
+                        cached.finish()
+                    });
+                    t.append(prefix, *cut);
                 }
                 if t.cut {
                     break;
@@ -1365,7 +1394,7 @@ impl Document {
 
     /// For ordered `a` and `b` in one block list, each paragraph `a..b` covers with the byte range
     /// of it that lies inside, tables' paragraphs whole.
-    fn each_para_in_range(&self, a: &Pos, b: &Pos, f: &mut dyn FnMut(&Paragraph, usize, usize, usize) -> bool) {
+    fn each_para_in_range(&self, a: &Pos, b: &Pos, f: &mut dyn FnMut(&Paragraph, usize, usize, usize, bool) -> bool) {
         let Some(bl) = self.container(a.story, &a.path) else { return };
         for i in a.path.last()..=b.path.last() {
             let Some(blk) = bl.get(i) else { break };
@@ -1374,7 +1403,7 @@ impl Document {
                 Block::Para(p) => {
                     let to = if i == b.path.last() { b.off } else { p.len() };
                     let from = if i == a.path.last() { a.off } else { 0 };
-                    if !f(p, from, to, 0) {
+                    if !f(p, from, to, 0, i == b.path.last()) {
                         return;
                     }
                 }
@@ -1391,7 +1420,7 @@ impl Document {
                         crate::work::steps(1);
                         match block {
                             Block::Para(p) => {
-                                if !f(p, 0, p.len(), todo.len()) {
+                                if !f(p, 0, p.len(), todo.len(), false) {
                                     return;
                                 }
                             }

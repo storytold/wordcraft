@@ -14769,11 +14769,14 @@ fn inspect_gives_a_range_field_its_text_box_text() {
 #[test]
 fn inspect_range_fields_share_empty_text_box_hints() {
     use wordcraft_doc::{Block, CharProps, InlineObject, Paragraph, PartKind, Pos, StoryRef, Table, para_block};
-    let cost = |fields: usize, paragraphs: usize| {
+    let cost = |fields: usize, paragraphs: usize, nonempty: bool| {
         let mut s = s();
         let header = s.doc.add_part(PartKind::Header, Vec::new());
         let mut table = Table::new(1, 1, 100.0);
         table.rows[0].cells[0].blocks = (0..paragraphs).map(|_| para_block(Paragraph::new())).collect();
+        if nonempty {
+            table.rows[0].cells[0].blocks.push(para_block(Paragraph::with_text("Result", CharProps::default())));
+        }
         let boxed = s.doc.add_part(PartKind::TextBox, vec![std::sync::Arc::new(Block::Table(table))]);
         let props = CharProps::default();
         let mut p = Paragraph::new();
@@ -14801,19 +14804,22 @@ fn inspect_range_fields_share_empty_text_box_hints() {
         s.doc.parts.get_mut(&header).unwrap().blocks = vec![block; fields];
         let from = Pos { story: StoryRef::Part(header), path: wordcraft_doc::Path::top(0), off: wordcraft_doc::para::OBJ.len_utf8() };
         let end = Pos { off: from.off * 2, ..from.clone() };
-        assert_eq!(s.doc.copy_range(&from, &end).plain_text(), "");
+        let expected = if nonempty { format!("{}Result", " ".repeat(paragraphs)) } else { String::new() };
+        assert_eq!(s.doc.copy_range(&from, &end).plain_text(), expected);
         s.layout();
         let mut inspected = serde_json::Value::Null;
         let steps = wordcraft_doc::work::count(|| inspected = run(&mut s, "document.inspect", json!({"text": false})));
         let part = inspected["parts"].as_array().unwrap().iter().find(|p| p["id"] == header).unwrap();
         let results = part["fields"].as_array().unwrap();
         assert_eq!(results.len(), fields);
-        assert!(results.iter().all(|f| f["result"] == "" && f.get("resultTruncated").is_none()));
+        assert!(results.iter().all(|f| f["result"] == expected && f.get("resultTruncated").is_none()));
         steps
     };
-    let small = cost(8, 128);
-    let large = cost(64, 1024);
-    assert!(large <= small * 10, "{small} -> {large}");
+    for nonempty in [false, true] {
+        let small = cost(8, 128, nonempty);
+        let large = cost(64, 1024, nonempty);
+        assert!(large <= small * 10, "{nonempty}: {small} -> {large}");
+    }
 }
 
 /// #4467 review: a field name in lower case is a page field all the same, and a field in a table

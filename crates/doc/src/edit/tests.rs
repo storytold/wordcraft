@@ -449,7 +449,7 @@ fn range_text_reads_no_further_than_its_limit() {
         assert_eq!(got, ("x".repeat(2000), true));
         let mut visited = 0;
         let steps = crate::work::count(|| {
-            d.each_para_in_range(&Pos::body(0, 0), &end, &mut |_, _, _, _| {
+            d.each_para_in_range(&Pos::body(0, 0), &end, &mut |_, _, _, _, _| {
                 visited += 1;
                 false
             });
@@ -475,6 +475,48 @@ fn range_text_reads_no_further_than_its_limit() {
         steps
     };
     assert_eq!(box_trailing_table_cost(true), box_trailing_table_cost(false));
+}
+
+#[test]
+fn range_text_bounds_box_probes_at_field_end_objects() {
+    let cost = |spaces: usize, multiple_paragraphs: bool| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let mut p = Paragraph::new();
+        for _ in 0..8 {
+            p.insert_object(p.len(), InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &props).unwrap();
+        }
+        if multiple_paragraphs {
+            d.body[0] = para_block(p);
+            p = Paragraph::new();
+        }
+        p.insert_text(p.len(), &" ".repeat(spaces), &props).unwrap();
+        for _ in 0..8 {
+            p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        }
+        let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Outside", props.clone()))]);
+        p.insert_object(p.len(), box_shape(Some(id)), &props).unwrap();
+        if multiple_paragraphs {
+            d.body.push(para_block(p));
+        } else {
+            d.body[0] = para_block(p);
+        }
+        let mut hints = RangeTextHints { text_boxes: Some(true), ..Default::default() };
+        let ranges = d.field_ranges(StoryRef::Body);
+        assert_eq!(ranges.len(), 8);
+        crate::work::count(|| {
+            for range in &ranges {
+                let from = Pos { off: range.start.off + OBJ.len_utf8(), ..range.start.clone() };
+                hints.start_object = Some(range.start_object + 1);
+                hints.end_object = Some(range.end_object);
+                let prefix = if multiple_paragraphs { format!("\n{}", " ".repeat(1999)) } else { " ".repeat(2000) };
+                assert_eq!(d.range_text_with_cache(&from, &range.end, 2000, &mut hints), Some((prefix, true)));
+            }
+        })
+    };
+    for multiple_paragraphs in [false, true] {
+        assert_eq!(cost(24_000, multiple_paragraphs), cost(3000, multiple_paragraphs));
+    }
 }
 
 #[test]
@@ -644,6 +686,41 @@ fn range_text_does_not_index_objects_before_an_object_free_range() {
         crate::work::count(|| assert_eq!(d.range_text(&from, &end, 2000), Some((" ".repeat(2000), true))))
     };
     assert_eq!(cost(24_000), cost(3000));
+}
+
+#[test]
+fn range_text_reuses_shared_nonempty_box_prefixes() {
+    let cost = |fields: usize, paragraphs: usize, max_chars: usize| {
+        let mut d = doc(&[""]);
+        let props = CharProps::default();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0].blocks = (0..paragraphs).map(|_| para_block(Paragraph::new())).collect();
+        table.rows[0].cells[0].blocks.push(para_block(Paragraph::with_text("Result", props.clone())));
+        let id = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Table(table))]);
+        let mut p = Paragraph::new();
+        p.insert_object(0, InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &props).unwrap();
+        p.insert_object(p.len(), box_shape(Some(id)), &props).unwrap();
+        p.insert_object(p.len(), InlineObject::FieldEnd, &props).unwrap();
+        d.body = vec![para_block(p); fields];
+        let nonempty = BTreeMap::from([(id, true)]);
+        let mut hints = RangeTextHints { text_boxes: Some(true), nonempty_boxes: Some(&nonempty), ..Default::default() };
+        let ranges = d.field_ranges(StoryRef::Body);
+        let full = format!("{}Result", " ".repeat(paragraphs));
+        let want = (full.chars().take(max_chars).collect(), full.chars().count() > max_chars);
+        crate::work::count(|| {
+            for range in &ranges {
+                let from = Pos { off: range.start.off + OBJ.len_utf8(), ..range.start.clone() };
+                hints.start_object = Some(range.start_object + 1);
+                hints.end_object = Some(range.end_object);
+                assert_eq!(d.range_text_with_cache(&from, &range.end, max_chars, &mut hints), Some(want.clone()));
+            }
+        })
+    };
+    for max_chars in [512, 2000] {
+        let small = cost(8, 128, max_chars);
+        let large = cost(64, 1024, max_chars);
+        assert!(large <= small * 10, "{max_chars}: {small} -> {large}");
+    }
 }
 
 #[test]

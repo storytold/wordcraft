@@ -209,6 +209,20 @@ impl CappedText {
         (self.out, self.cut)
     }
 
+    pub(crate) fn append(&mut self, text: &str, cut: bool) {
+        for c in text.chars() {
+            if self.cut {
+                return;
+            }
+            self.push(c);
+        }
+        if cut {
+            self.cut = true;
+        } else {
+            self.push('\n');
+        }
+    }
+
     fn push(&mut self, c: char) {
         self.push_at(self.held.len(), c);
     }
@@ -305,6 +319,10 @@ impl CappedText {
             Block::Para(p) => self.para(p, 0, p.len()),
             Block::Table(t) => {
                 for row in &t.rows {
+                    if self.cut {
+                        return;
+                    }
+                    crate::work::steps(1);
                     for (j, c) in row.cells.iter().enumerate() {
                         if self.cut {
                             return;
@@ -378,4 +396,32 @@ pub(crate) fn story_word_count_of(
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Paragraph, Table, para_block};
+
+    #[test]
+    fn capped_text_stops_before_empty_rows_after_truncation() {
+        let cost = |rows: usize, nested: bool| {
+            let mut table = Table::new(1, 1, 100.0);
+            table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Result", Default::default()))];
+            table.rows.extend((0..rows).map(|_| crate::table::Row::default()));
+            let mut block = Block::Table(table);
+            if nested {
+                let mut outer = Table::new(1, 1, 100.0);
+                outer.rows[0].cells[0].blocks = vec![std::sync::Arc::new(block)];
+                block = Block::Table(outer);
+            }
+            let mut text = CappedText::new(3);
+            let steps = crate::work::count(|| text.block(&block, 0));
+            assert_eq!(text.finish(), ("Res".into(), true));
+            steps
+        };
+        for nested in [false, true] {
+            assert_eq!(cost(8192, nested), cost(0, nested));
+        }
+    }
 }

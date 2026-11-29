@@ -24,6 +24,8 @@ pub struct FieldRange {
     pub start_object: usize,
     /// Where the `FieldEnd` marker is (the result is everything between the two).
     pub end: Pos,
+    /// The end marker's index in its paragraph's inline objects.
+    pub end_object: usize,
     /// Number of enclosing range fields.
     pub depth: usize,
 }
@@ -53,7 +55,15 @@ fn scan(story: StoryRef, bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: 
                         InlineObject::FieldEnd => match open.pop() {
                             Some((instr, locked, start, start_object)) => {
                                 let depth = open.len();
-                                out.ranges.push(FieldRange { instr, locked, start, start_object, end: Pos::new(story, path.clone(), off), depth });
+                                out.ranges.push(FieldRange {
+                                    instr,
+                                    locked,
+                                    start,
+                                    start_object,
+                                    end: Pos::new(story, path.clone(), off),
+                                    end_object: object,
+                                    depth,
+                                });
                             }
                             None => out.orphans.push((path.clone(), off)),
                         },
