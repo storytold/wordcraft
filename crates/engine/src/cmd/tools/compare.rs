@@ -611,6 +611,31 @@ fn diff_blocks(
 /// greedy in-order matching so hostile inputs cannot allocate unbounded tables.
 const MAX_SECTION_ALIGN_CELLS: usize = 10_000;
 
+/// Structural and formatting-aware signature of a header or footer part so section alignment and
+/// inheritance checks distinguish formatting, paragraph properties, hyperlinks, objects, and
+/// tables even when plain text matches.
+#[derive(PartialEq)]
+struct HfPartSig {
+    blocks: Vec<HfBlockSig>,
+}
+
+#[derive(PartialEq)]
+struct HfTableSig {
+    props: wordcraft_doc::props::TableProps,
+    rows: Vec<(wordcraft_doc::props::RowProps, Vec<(wordcraft_doc::props::CellProps, Vec<HfBlockSig>)>)>,
+}
+
+#[derive(PartialEq)]
+enum HfBlockSig {
+    Para {
+        props: wordcraft_doc::props::ParaProps,
+        mark: CharProps,
+        runs: Vec<(String, CharProps)>,
+        objects: Vec<Key>,
+    },
+    Table(Box<HfTableSig>),
+}
+
 /// Metadata for one section extracted from a document's body blocks and `last_section`.
 struct SectionInfo {
     /// Body block index carrying this section's break (`None` for `last_section`).
@@ -622,8 +647,8 @@ struct SectionInfo {
     /// Effective `(owner_section_idx, part_id)` for each of the 6 header/footer slots after
     /// resolving link-to-previous (`None` = inherit) chains.
     eff_slots: [Option<(usize, u32)>; 6],
-    /// Normalized content signature for each of the 6 effective slots (`None` when absent).
-    eff_sig: [Option<String>; 6],
+    /// Structural/formatting content signature for each of the 6 effective slots (`None` when absent).
+    eff_sig: [Option<HfPartSig>; 6],
 }
 
 impl SectionInfo {
@@ -641,29 +666,60 @@ impl SectionInfo {
     }
 }
 
-/// Content signature for a header or footer part so section alignment distinguishes empty,
-/// text-bearing, and object-bearing parts while honouring case/whitespace options.
-fn hf_part_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, id: u32, opts: &CompareOptions) -> Option<String> {
-    let part = parts.get(&id)?;
-    let text = opts.key(&part_text(part));
-    if !text.is_empty() {
-        return Some(text);
-    }
-    let mut objects = 0usize;
-    let mut stack: Vec<&Block> = part.blocks.iter().map(|b| &**b).collect();
-    while let Some(b) = stack.pop() {
-        match b {
-            Block::Para(p) => objects = objects.saturating_add(p.objects.len()),
-            Block::Table(t) => {
-                for r in &t.rows {
-                    for c in &r.cells {
-                        stack.extend(c.blocks.iter().map(|cb| &**cb));
+/// Strip revision IDs from character properties while preserving formatting and hyperlinks.
+fn strip_char_revisions(c: &CharProps) -> CharProps {
+    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+}
+
+/// Builds a structural and formatting-aware signature for a slice of blocks in a header/footer.
+fn hf_blocks_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, blocks: &[Arc<Block>], opts: &CompareOptions, depth: usize) -> Vec<HfBlockSig> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        match &**b {
+            Block::Para(p) => {
+                let mut runs: Vec<(String, CharProps)> = Vec::new();
+                for (range, cp) in p.run_ranges() {
+                    let text = opts.key(p.text.get(range).unwrap_or_default());
+                    let fmt = strip_char_revisions(cp);
+                    if let Some((last_text, last_fmt)) = runs.last_mut()
+                        && *last_fmt == fmt
+                    {
+                        last_text.push_str(&text);
+                    } else {
+                        runs.push((text, fmt));
                     }
                 }
+                let objects = p.objects.iter().map(|o| obj_key(parts, o)).collect();
+                out.push(HfBlockSig::Para { props: p.props.formatting(), mark: strip_char_revisions(&p.mark), runs, objects });
             }
+            Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => {
+                let rows = t
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        let cells = r
+                            .cells
+                            .iter()
+                            .map(|c| {
+                                let cell_props = wordcraft_doc::props::CellProps { fmt_change: None, ..c.props.clone() };
+                                (cell_props, hf_blocks_signature(parts, &c.blocks, opts, depth + 1))
+                            })
+                            .collect();
+                        (strip_row_props(&r.props), cells)
+                    })
+                    .collect();
+                out.push(HfBlockSig::Table(Box::new(HfTableSig { props: strip_table_props(&t.props), rows })));
+            }
+            Block::Table(_) => {}
         }
     }
-    if objects > 0 { Some(format!("\u{0}obj:{objects}")) } else { Some(String::new()) }
+    out
+}
+
+/// Structural and formatting-aware signature for a header or footer part.
+fn hf_part_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, id: u32, opts: &CompareOptions) -> Option<HfPartSig> {
+    let part = parts.get(&id)?;
+    Some(HfPartSig { blocks: hf_blocks_signature(parts, &part.blocks, opts, 0) })
 }
 
 /// Collects section bounds, link-to-previous effective header/footer slots, and content signatures.
@@ -899,14 +955,21 @@ fn mark_deleted_section_parts(
     for &(u, v) in surviving {
         let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { continue };
         let own = o.own_slots();
+        let rev_own = r.own_slots();
         for slot in 0..6 {
             if let Some(id) = own.get(slot).copied().flatten() {
                 surviving_parts.insert(id);
             } else if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
-                // Linked to an earlier section: keep if the defining section survived, or if the
-                // revised section still carries that inherited content after the defining section
-                // was removed (e.g. deleted section 1 whose header surviving section 2 inherited).
-                if is_surviving.get(owner_u).copied().unwrap_or(false) || o.eff_sig.get(slot) == r.eff_sig.get(slot) {
+                // Linked to an earlier section: keep if the defining section survived; otherwise
+                // keep the deleted owner's part only when this section is the first surviving
+                // section after `owner_u`, explicitly owns that slot in `revised` (not still
+                // inheriting from an earlier surviving owner), and matches in content and
+                // formatting (e.g. deleted section 1 whose header surviving section 2 now owns).
+                let owner_survived = is_surviving.get(owner_u).copied().unwrap_or(false);
+                let first_survivor_after_owner =
+                    !is_surviving.get(owner_u.saturating_add(1)..u).is_some_and(|slice| slice.iter().any(|&s| s));
+                let rev_explicit = rev_own.get(slot).copied().flatten().is_some();
+                if owner_survived || (first_survivor_after_owner && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot)) {
                     surviving_parts.insert(id);
                 }
             }
