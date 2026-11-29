@@ -579,3 +579,236 @@ fn surviving_final_section_keeps_original_headers_untouched_control() {
         assert_part_live(doc, doc.last_section.footers.default.unwrap(), "Sec 1 Original Footer", label);
     }
 }
+
+/// Adds a single-paragraph header or footer story with explicit run formatting `props`.
+fn add_hf_with_props(doc: &mut Document, footer: bool, text: &str, props: &CharProps) -> u32 {
+    let kind = if footer { PartKind::Footer } else { PartKind::Header };
+    let mut p = Paragraph::new();
+    let _ = p.insert_text(0, text, props);
+    doc.add_part(kind, vec![Arc::new(Block::Para(p))])
+}
+
+/// #6276 finding 1: deleting a middle owner whose header has the same words as the preceding
+/// surviving owner (both with distinct formatting like bold vs plain, and with identical
+/// formatting) must mark the deleted owner's header deleted and never promote it onto a following
+/// inheriting survivor; Accept All keeps the survivor linked (`None`) to the surviving owner.
+#[test]
+fn deleted_middle_owner_with_same_header_text_keeps_inheriting_survivor_linked_to_preceding_owner() {
+    let tmp = TempTestDir::new("wc-cmp-6276-middle-format");
+
+    for (tag, middle_bold) in [("bold-vs-plain", true), ("same-format", false)] {
+        let mut base = Document::new();
+        let plain = CharProps::default();
+        let middle_props = CharProps { bold: middle_bold.then_some(true), ..Default::default() };
+        let hx = add_hf_with_props(&mut base, false, "Twin", &plain);
+        let hy = add_hf_with_props(&mut base, false, "Twin", &middle_props);
+        let sx = SectionProps { headers: HeaderSet { default: Some(hx), ..Default::default() }, ..SectionProps::default() };
+        let sy = SectionProps { headers: HeaderSet { default: Some(hy), ..Default::default() }, ..SectionProps::default() };
+        // Z has `headers.default == None` (inherits from Y in base, from X in revised).
+        base.body = vec![text_para("Body X"), break_para(sx), text_para("Body Y"), break_para(sy), text_para("Body Z")];
+
+        let mut rev = Document::new();
+        let rhx = add_hf_with_props(&mut rev, false, "Twin", &plain);
+        let rsx = SectionProps { headers: HeaderSet { default: Some(rhx), ..Default::default() }, ..SectionProps::default() };
+        rev.body = vec![text_para("Body X"), break_para(rsx), text_para("Body Z")];
+
+        let (_, reopened) = compare_and_roundtrip(&tmp, tag, base.clone(), &rev);
+        assert_no_dangling_or_orphaned_hf(&reopened, tag);
+        let secs = reopened.sections();
+        assert_eq!(secs.len(), 3, "{tag}: compared keeps 3 sections");
+        assert_part_live(&reopened, secs[0].1.headers.default.unwrap(), "Twin", tag);
+        assert_part_wholly_deleted(&reopened, secs[1].1.headers.default.unwrap(), tag);
+        assert_eq!(secs[2].1.headers.default, None, "{tag}: Z stays linked-to-previous in compared");
+
+        let accepted = resolve_and_roundtrip(&tmp, tag, reopened.clone(), true);
+        assert_eq!(accepted.body.len(), rev.body.len(), "{tag}: Accept All body paragraph count");
+        assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body), "{tag}: Accept All body text");
+        assert_eq!(accepted.sections().len(), 2, "{tag}: Accept All has 2 sections");
+        assert_no_dangling_or_orphaned_hf(&accepted, tag);
+        assert_eq!(stored_hf_ids(&accepted).len(), 1, "{tag}: Accept All retains only X's header part");
+        let acc_hx = accepted.sections()[0].1.headers.default.expect("X owns header after Accept All");
+        assert_part_live(&accepted, acc_hx, "Twin", tag);
+        let acc_run_bold = accepted.parts.get(&acc_hx).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold;
+        assert_eq!(acc_run_bold, None, "{tag}: surviving header must stay plain (not bold)");
+        assert_eq!(accepted.last_section.headers.default, None, "{tag}: Z must stay linked to X (no promoted ref)");
+
+        let rejected = resolve_and_roundtrip(&tmp, tag, reopened, false);
+        assert_eq!(rejected.body.len(), base.body.len(), "{tag}: Reject All body paragraph count");
+        assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body), "{tag}: Reject All body text");
+        assert_eq!(rejected.sections().len(), 3, "{tag}: Reject All restores 3 sections");
+        assert_no_dangling_or_orphaned_hf(&rejected, tag);
+        assert_eq!(stored_hf_ids(&rejected).len(), 2, "{tag}: Reject All restores both header parts");
+        let rej_hy = rejected.sections()[1].1.headers.default.expect("Y owns header after Reject All");
+        assert_part_live(&rejected, rej_hy, "Twin", tag);
+        let rej_y_bold = rejected.parts.get(&rej_hy).unwrap().blocks[0].as_para().unwrap().runs[0].props.bold;
+        assert_eq!(rej_y_bold, middle_bold.then_some(true), "{tag}: Reject All restores Y's formatting");
+        assert_eq!(rejected.last_section.headers.default, None, "{tag}: Reject All restores Z inheritance");
+    }
+}
+
+/// #6276 finding 3: when a section break sits directly on a non-empty body paragraph (inline
+/// break), Reject All must restore the break on that exact paragraph without inserting a new empty
+/// paragraph, and Accept All must absorb surviving headers while matching revised body structure
+/// (both when the following section's body is deleted and when it survives).
+#[test]
+fn inline_section_break_deletion_restores_exact_break_placement_on_reject_and_body_on_accept() {
+    let tmp = TempTestDir::new("wc-cmp-6276-inline-break");
+
+    // Case A: inline break on "Body C" + deleted final section and its body "Body B".
+    let mut base = Document::new();
+    base.settings.even_odd_headers = true;
+    let c_hd = add_hf(&mut base, false, "C header default");
+    let c_hf = add_hf(&mut base, false, "C header first");
+    let c_he = add_hf(&mut base, false, "C header even");
+    let c_fd = add_hf(&mut base, true, "C footer default");
+    let c_ff = add_hf(&mut base, true, "C footer first");
+    let c_fe = add_hf(&mut base, true, "C footer even");
+    let b_ff = add_hf(&mut base, true, "B first");
+    let b_fe = add_hf(&mut base, true, "B even");
+    let sec_c = SectionProps {
+        title_page: true,
+        headers: HeaderSet { default: Some(c_hd), first: Some(c_hf), even: Some(c_he) },
+        footers: HeaderSet { default: Some(c_fd), first: Some(c_ff), even: Some(c_fe) },
+        ..SectionProps::default()
+    };
+    let mut para_c = Paragraph::with_text("Body C", CharProps::default());
+    para_c.section = Some(Box::new(sec_c));
+    base.body = vec![Arc::new(Block::Para(para_c)), text_para("Body B")];
+    base.last_section = SectionProps {
+        title_page: true,
+        footers: HeaderSet { first: Some(b_ff), even: Some(b_fe), ..Default::default() },
+        ..SectionProps::default()
+    };
+
+    let mut rev = Document::new();
+    rev.settings.even_odd_headers = true;
+    let rc_hd = add_hf(&mut rev, false, "C header default");
+    let rc_hf = add_hf(&mut rev, false, "C header first");
+    let rc_he = add_hf(&mut rev, false, "C header even");
+    let rc_fd = add_hf(&mut rev, true, "C footer default");
+    let rc_ff = add_hf(&mut rev, true, "C footer first");
+    let rc_fe = add_hf(&mut rev, true, "C footer even");
+    rev.body = vec![text_para("Body C")];
+    rev.last_section = SectionProps {
+        title_page: true,
+        headers: HeaderSet { default: Some(rc_hd), first: Some(rc_hf), even: Some(rc_he) },
+        footers: HeaderSet { default: Some(rc_fd), first: Some(rc_ff), even: Some(rc_fe) },
+        ..SectionProps::default()
+    };
+
+    let (_, reopened) = compare_and_roundtrip(&tmp, "inline-del-body", base.clone(), &rev);
+    assert_no_dangling_or_orphaned_hf(&reopened, "inline-reopened");
+    assert_part_wholly_deleted(&reopened, reopened.last_section.footers.first.unwrap(), "inline-b-ff");
+    assert_part_wholly_deleted(&reopened, reopened.last_section.footers.even.unwrap(), "inline-b-fe");
+
+    let accepted = resolve_and_roundtrip(&tmp, "inline-del-body", reopened.clone(), true);
+    assert_eq!(accepted.body.len(), 1, "Accept All must not manufacture a trailing empty paragraph");
+    assert_eq!(accepted.body[0].as_para().unwrap().plain_text(), "Body C");
+    assert!(accepted.body[0].as_para().unwrap().section.is_none());
+    assert_eq!(accepted.sections().len(), 1);
+    assert_no_dangling_or_orphaned_hf(&accepted, "inline-accept");
+    assert_eq!(stored_hf_ids(&accepted).len(), 6);
+    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "C header default", "inline-acc-hd");
+    assert_part_live(&accepted, accepted.last_section.footers.even.unwrap(), "C footer even", "inline-acc-fe");
+
+    let rejected = resolve_and_roundtrip(&tmp, "inline-del-body", reopened, false);
+    assert_eq!(rejected.body.len(), 2, "Reject All must restore exact 2-paragraph body without extra empty paragraph");
+    let rej_p0 = rejected.body[0].as_para().unwrap();
+    let rej_p1 = rejected.body[1].as_para().unwrap();
+    assert_eq!(rej_p0.plain_text(), "Body C");
+    assert!(rej_p0.section.is_some(), "Reject All must keep the section break directly on 'Body C'");
+    assert_eq!(rej_p1.plain_text(), "Body B");
+    assert!(rej_p1.section.is_none());
+    assert_no_dangling_or_orphaned_hf(&rejected, "inline-reject");
+    assert_eq!(stored_hf_ids(&rejected).len(), 8);
+    assert_part_live(&rejected, rejected.last_section.footers.first.unwrap(), "B first", "inline-rej-bf");
+    assert_part_live(&rejected, rejected.last_section.footers.even.unwrap(), "B even", "inline-rej-be");
+
+    // Case B: inline break removed while BOTH "Body C" and "Body B" survive as separate paragraphs.
+    let mut rev_keep = rev;
+    rev_keep.body = vec![text_para("Body C"), text_para("Body B")];
+    let (_, reopened_keep) = compare_and_roundtrip(&tmp, "inline-keep-body", base, &rev_keep);
+    let accepted_keep = resolve_and_roundtrip(&tmp, "inline-keep-body", reopened_keep.clone(), true);
+    assert_eq!(accepted_keep.body.len(), 2, "Accept All keeps both surviving paragraphs separate");
+    assert_eq!(accepted_keep.body[0].as_para().unwrap().plain_text(), "Body C");
+    assert_eq!(accepted_keep.body[1].as_para().unwrap().plain_text(), "Body B");
+    assert!(accepted_keep.body[0].as_para().unwrap().section.is_none());
+    assert_eq!(accepted_keep.sections().len(), 1);
+    assert_eq!(stored_hf_ids(&accepted_keep).len(), 6);
+
+    let rejected_keep = resolve_and_roundtrip(&tmp, "inline-keep-body", reopened_keep, false);
+    assert_eq!(rejected_keep.body.len(), 2, "Reject All restores 2 paragraphs with inline break");
+    assert_eq!(rejected_keep.body[0].as_para().unwrap().plain_text(), "Body C");
+    assert!(rejected_keep.body[0].as_para().unwrap().section.is_some());
+    assert_eq!(rejected_keep.body[1].as_para().unwrap().plain_text(), "Body B");
+}
+
+/// #6276 finding 4: when the final section and its body paragraph(s) are deleted (separate break
+/// paragraph), Accept All must match the revised body exactly with no trailing empty paragraph,
+/// while Reject All restores the original three-paragraph structure and deleted footers.
+#[test]
+fn deleted_final_section_and_body_leaves_no_trailing_empty_paragraph_on_accept() {
+    let tmp = TempTestDir::new("wc-cmp-6276-trailing-del");
+
+    let mut base = Document::new();
+    base.settings.even_odd_headers = true;
+    let c_hd = add_hf(&mut base, false, "C header default");
+    let c_hf = add_hf(&mut base, false, "C header first");
+    let c_he = add_hf(&mut base, false, "C header even");
+    let c_fd = add_hf(&mut base, true, "C footer default");
+    let c_ff = add_hf(&mut base, true, "C footer first");
+    let c_fe = add_hf(&mut base, true, "C footer even");
+    let b_ff = add_hf(&mut base, true, "B first");
+    let b_fe = add_hf(&mut base, true, "B even");
+    let sec_c = SectionProps {
+        title_page: true,
+        headers: HeaderSet { default: Some(c_hd), first: Some(c_hf), even: Some(c_he) },
+        footers: HeaderSet { default: Some(c_fd), first: Some(c_ff), even: Some(c_fe) },
+        ..SectionProps::default()
+    };
+    base.body = vec![text_para("Body C"), break_para(sec_c), text_para("Body B")];
+    base.last_section = SectionProps {
+        title_page: true,
+        footers: HeaderSet { first: Some(b_ff), even: Some(b_fe), ..Default::default() },
+        ..SectionProps::default()
+    };
+
+    let mut rev = Document::new();
+    rev.settings.even_odd_headers = true;
+    let rc_hd = add_hf(&mut rev, false, "C header default");
+    let rc_hf = add_hf(&mut rev, false, "C header first");
+    let rc_he = add_hf(&mut rev, false, "C header even");
+    let rc_fd = add_hf(&mut rev, true, "C footer default");
+    let rc_ff = add_hf(&mut rev, true, "C footer first");
+    let rc_fe = add_hf(&mut rev, true, "C footer even");
+    rev.body = vec![text_para("Body C")];
+    rev.last_section = SectionProps {
+        title_page: true,
+        headers: HeaderSet { default: Some(rc_hd), first: Some(rc_hf), even: Some(rc_he) },
+        footers: HeaderSet { default: Some(rc_fd), first: Some(rc_ff), even: Some(rc_fe) },
+        ..SectionProps::default()
+    };
+
+    let (_, reopened) = compare_and_roundtrip(&tmp, "trailing-variants", base, &rev);
+    assert_no_dangling_or_orphaned_hf(&reopened, "trailing-reopened");
+    assert_part_wholly_deleted(&reopened, reopened.last_section.footers.first.unwrap(), "trailing-b-ff");
+    assert_part_wholly_deleted(&reopened, reopened.last_section.footers.even.unwrap(), "trailing-b-fe");
+
+    let accepted = resolve_and_roundtrip(&tmp, "trailing-variants", reopened.clone(), true);
+    assert_eq!(accepted.body.len(), 1, "Accept All must match revised body with no trailing empty paragraph");
+    assert_eq!(accepted.body[0].as_para().unwrap().plain_text(), "Body C");
+    assert_eq!(accepted.sections().len(), 1);
+    assert_no_dangling_or_orphaned_hf(&accepted, "trailing-accept");
+    assert_eq!(stored_hf_ids(&accepted).len(), 6);
+
+    let rejected = resolve_and_roundtrip(&tmp, "trailing-variants", reopened, false);
+    assert_eq!(rejected.body.len(), 3, "Reject All restores original 3-paragraph body");
+    assert_eq!(rejected.body[0].as_para().unwrap().plain_text(), "Body C");
+    assert!(rejected.body[1].as_para().unwrap().is_empty() && rejected.body[1].as_para().unwrap().section.is_some());
+    assert_eq!(rejected.body[2].as_para().unwrap().plain_text(), "Body B");
+    assert_eq!(rejected.sections().len(), 2);
+    assert_no_dangling_or_orphaned_hf(&rejected, "trailing-reject");
+    assert_eq!(stored_hf_ids(&rejected).len(), 8);
+    assert_part_live(&rejected, rejected.last_section.footers.first.unwrap(), "B first", "trailing-rej-bf");
+    assert_part_live(&rejected, rejected.last_section.footers.even.unwrap(), "B even", "trailing-rej-be");
+}

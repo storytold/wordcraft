@@ -1206,3 +1206,58 @@ fn preexisting_table_with_redlined_cell_content_preserves_table_shell() {
         assert!(s_rt.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
     }
 }
+
+/// #6276 finding 2: plain `review.acceptAll` (without Compare) must never strip a surviving
+/// section's explicit header/footer override merely because its text and paragraph mark carry a
+/// tracked deletion; accepting the deletion must leave the surviving section with its own explicit
+/// empty story instead of falling back to inherit the preceding section's header.
+#[test]
+fn accept_all_preserves_surviving_section_explicit_header_with_tracked_deletion() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-6276-tracked-hf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", ""));
+    let h_a = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let mut tracked_p = Paragraph::with_text("tracked", del_props.clone());
+    tracked_p.mark = del_props;
+    let h_b = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(tracked_p))]);
+
+    let mut brk = Paragraph::new();
+    brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..SectionProps::default() }));
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body A", CharProps::default()))),
+        Arc::new(Block::Para(brk)),
+        Arc::new(Block::Para(Paragraph::with_text("Body B", CharProps::default()))),
+    ];
+    doc.last_section.headers.default = Some(h_b);
+
+    let path = dir.join("tracked-original.docx");
+    crate::io::save_path(&path, &doc).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+
+    for (label, input) in [("in-memory", doc), ("reopened", reopened)] {
+        let mut s = Session::new(input);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 2, "{label}: both sections survive");
+        let s0_hdr = s.doc.sections()[0].1.headers.default.expect("section A keeps its header");
+        let s1_hdr = s.doc.last_section.headers.default.expect("section B must keep its explicit header override");
+        assert_ne!(s0_hdr, s1_hdr, "{label}: section B must not inherit section A's header");
+        assert_eq!(s.doc.parts.get(&s0_hdr).unwrap().blocks[0].as_para().unwrap().plain_text(), "A header", "{label}: section A header text");
+        let b_para = s.doc.parts.get(&s1_hdr).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(b_para.plain_text(), "", "{label}: section B explicit header is now empty");
+        assert!(b_para.mark.del.is_none(), "{label}: section B header mark revision resolved");
+    }
+}
