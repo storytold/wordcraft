@@ -409,6 +409,45 @@ fn stored_nested_zip_non_final_entry_stays_disputed() {
     }
 }
 #[test]
+fn stored_nested_zip_cd_last_not_physically_last_stays_disputed() {
+    // Central directory lists the embedded-zip entry last while another entry's data sits
+    // physically after it in the file. Clearance requires the central-last entry to also be
+    // physically last, so the dispute must stay standing.
+    let inner = plain(&clean_recs(false));
+    for (nested, label) in [(false, "cd-last non-physical control"), (true, "cd-last not physically last stored nested zip")] {
+        let body = if nested { inner.clone() } else { vec![b'z'; inner.len()] };
+        let mut recs = clean_recs(false);
+        recs[0] = rec(
+            b"[Content_Types].xml",
+            ct(&[("/word/document.xml", CT_MAIN), ("/word/footnotes.xml", CT_FN), ("/word/embeddings/pkg.bin", "application/octet-stream")]),
+        );
+        recs.push(rec(b"word/embeddings/pkg.bin", body));
+        recs.push(rec(b"word/extra.xml", r#"<?xml version="1.0" encoding="UTF-8"?><x/>"#));
+        let mut z = Vec::new();
+        let offs = write_locals(&mut z, &recs);
+        assert!(offs[6] > offs[5]);
+        let cd = z.len() as u64;
+        write_cd(&mut z, &recs, &offs, &[0, 1, 2, 3, 4, 6, 5], 0);
+        let size = z.len() as u64 - cd;
+        write_eocd(&mut z, recs.len() as u16, size as u32, cd as u32);
+        let mut a = zip::ZipArchive::new(Cursor::new(z.as_slice())).unwrap();
+        assert_eq!(a.len(), 7, "{label}");
+        assert_eq!(a.offset(), 0, "{label}");
+        for i in 0..a.len() {
+            let mut f = a.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+        }
+        let r = run(label, &z);
+        if nested {
+            disputed(label, &r).unwrap();
+            assert!(r.coverage_notes.iter().any(|n| n.contains("selection or decoded names disagree")), "{label}");
+        } else {
+            assert_clean(&r);
+        }
+    }
+}
+#[test]
 fn stored_nested_zip_inconsistent_local_header_stays_disputed() {
     // High 2: stored_nested_zip shape with the final containing entry's local header made
     // inconsistent with its central record must keep the dispute standing (Incomplete).
