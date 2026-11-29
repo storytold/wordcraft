@@ -22,8 +22,14 @@ use wordcraft_doc::{Block, Document, InlineObject, PartKind, TextBody};
 /// Maximum serialized byte size of one preserved VML shape shell (`before_txbx + after_txbx`).
 const MAX_VML_SHELL_BYTES: usize = 64 * 1024;
 
-/// Maximum XML element recursion depth when walking story elements.
+/// Maximum XML element recursion depth when walking story elements during attach.
 const MAX_WALK_DEPTH: usize = 128;
+
+/// Maximum XML element depth during write-time VML splicing and ID deduplication.
+/// Up to `MAX_STORY_DEPTH` (32) nested VML textboxes expand temporarily to ~11 XML elements per
+/// level when serialized by `craft-docx` as DrawingML before splicing back to VML, so the rewrite
+/// pass needs a deeper budget than `MAX_WALK_DEPTH`.
+const MAX_REWRITE_DEPTH: usize = 512;
 
 /// Maximum ZIP entry size copied when rewriting a DOCX archive (bounded by `zip_limits`).
 const MAX_ZIP_ENTRY: u64 = 512 * 1024 * 1024;
@@ -70,6 +76,12 @@ const KNOWN_MC_REQUIRES: &[&str] =
 /// XML limits matching `craft-docx`.
 fn xml_limits() -> Limits {
     Limits { max_input: craft_docx::MAX_XML_FILE, max_depth: 256, max_elements: 8_000_000, max_attrs: 1024, ..Limits::default() }
+}
+
+/// XML limits for the write-time VML rewrite pass, covering deep nested textboxes whose temporary
+/// DrawingML wrapper adds ~11 elements per nesting level.
+fn rewrite_xml_limits() -> Limits {
+    Limits { max_depth: MAX_REWRITE_DEPTH, ..xml_limits() }
 }
 
 /// ZIP archive limits for reading/rewriting DOCX packages.
@@ -157,6 +169,28 @@ fn blocks_have_intact_vml(blocks: &[Arc<Block>], parts: &std::collections::BTree
 
 fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Whether `haystack` contains a sentinel token of the form `{prefix}<digits>__`.
+fn bytes_contain_sentinel(haystack: &[u8], prefix: &[u8]) -> bool {
+    if prefix.is_empty() || haystack.len() < prefix.len() + 3 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + prefix.len() + 3 <= haystack.len() {
+        if &haystack[i..i + prefix.len()] == prefix {
+            let mut j = i + prefix.len();
+            let digits_start = j;
+            while j < haystack.len() && haystack[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start && haystack.get(j..j + 2) == Some(b"__") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -923,7 +957,14 @@ pub(crate) fn write_docx_preserving_vml(doc: &Document, flavor: Flavor) -> Resul
     if table.is_empty() {
         return Ok(out_bytes);
     }
-    rewrite_zip_vml(&out_bytes, &prefix, &table)
+    if let Some(rewritten) = rewrite_zip_vml(&out_bytes, &prefix, &table)? {
+        return Ok(rewritten);
+    }
+    // At least one sentinel could not be rewritten (e.g. nesting beyond `MAX_REWRITE_DEPTH` or an
+    // unparseable preserved shell). Fall back cleanly to ordinary untagged writer output so no
+    // internal sentinel ever leaks into a saved package and original alt text/title are preserved.
+    let untagged = crate::to_shared_model(doc)?;
+    craft_docx::write_as(&untagged, flavor)
 }
 
 fn pick_sentinel_prefix(doc: &Document) -> String {
@@ -946,7 +987,20 @@ fn blocks_contain_str(blocks: &[Arc<Block>], needle: &str) -> bool {
     while let Some(b) = stack.pop() {
         match b {
             Block::Para(p) => {
-                if p.text.contains(needle) || p.objects.iter().any(|o| o.alt_text().contains(needle)) {
+                if p.text.contains(needle)
+                    || p.objects.iter().any(|o| {
+                        o.alt_text().contains(needle)
+                            || o.frame().is_some_and(|(_, _, f)| f.alt.title.contains(needle))
+                            || matches!(
+                                o,
+                                InlineObject::Shape { extra, .. }
+                                    if extra.vml.as_ref().is_some_and(|v| {
+                                        v.before_txbx.contains(needle)
+                                            || v.after_txbx.as_deref().is_some_and(|a| a.contains(needle))
+                                    })
+                            )
+                    })
+                {
                     return true;
                 }
             }
@@ -995,7 +1049,7 @@ fn tag_blocks(
     }
 }
 
-fn rewrite_zip_vml(docx_bytes: &[u8], prefix: &str, table: &[VmlShape]) -> Result<Vec<u8>, DocxError> {
+fn rewrite_zip_vml(docx_bytes: &[u8], prefix: &str, table: &[VmlShape]) -> Result<Option<Vec<u8>>, DocxError> {
     let mut archive = craft_zip::Archive::open(docx_bytes, zip_limits()).map_err(|e| DocxError::Xml(format!("vml zip open: {e}")))?;
     let mut writer = craft_zip::Writer::new();
     let count = archive.len();
@@ -1012,7 +1066,7 @@ fn rewrite_zip_vml(docx_bytes: &[u8], prefix: &str, table: &[VmlShape]) -> Resul
             continue;
         };
         if name.ends_with(".xml") && bytes_contain(&data, prefix.as_bytes()) {
-            let opts = Options::default().with_limits(xml_limits());
+            let opts = Options::default().with_limits(rewrite_xml_limits());
             if let Ok(mut root) = opts.parse(&data)
                 && rewrite_el(&mut root, prefix, table, 0)
             {
@@ -1023,10 +1077,13 @@ fn rewrite_zip_vml(docx_bytes: &[u8], prefix: &str, table: &[VmlShape]) -> Resul
                 out.push_str(&root.to_xml());
                 data = out.into_bytes();
             }
+            if bytes_contain_sentinel(&data, prefix.as_bytes()) {
+                return Ok(None);
+            }
         }
         writer.add(&name, &data, compression).map_err(|e| DocxError::Xml(format!("vml zip write: {e}")))?;
     }
-    writer.finish().map_err(|e| DocxError::Xml(format!("vml zip finish: {e}")))
+    writer.finish().map(Some).map_err(|e| DocxError::Xml(format!("vml zip finish: {e}")))
 }
 
 fn ensure_vml_namespaces(root: &mut El) {
@@ -1044,7 +1101,7 @@ fn ensure_vml_namespaces(root: &mut El) {
 /// Bottom-up rewrite: rewrite nested VML shapes inside `<w:txbxContent>` before splicing outer
 /// shapes' `<w:txbxContent>` into their preserved `<w:pict>` templates.
 fn rewrite_el(el: &mut El, prefix: &str, table: &[VmlShape], depth: usize) -> bool {
-    if depth > MAX_WALK_DEPTH {
+    if depth > MAX_REWRITE_DEPTH {
         return false;
     }
     let mut changed = false;
@@ -1078,8 +1135,10 @@ fn rewrite_el(el: &mut El, prefix: &str, table: &[VmlShape], depth: usize) -> bo
             } else {
                 vml.before_txbx.clone()
             };
-            let opts = Options::default().with_limits(xml_limits());
-            if let Ok(pict_el) = opts.parse(pict_xml.as_bytes()) {
+            let opts = Options::default().with_limits(rewrite_xml_limits());
+            if let Ok(pict_el) = opts.parse(pict_xml.as_bytes())
+                && pict_el.name == "w:pict"
+            {
                 *child = pict_el;
                 changed = true;
             }
@@ -1158,7 +1217,7 @@ fn deduplicate_vml_ids(root: &mut El) {
 }
 
 fn collect_vml_id_usage(el: &El, in_del: bool, usage: &mut VmlIdUsage, depth: usize) {
-    if depth > MAX_WALK_DEPTH {
+    if depth > MAX_REWRITE_DEPTH {
         return;
     }
     let in_del = in_del || matches!(el.name.as_str(), "w:del" | "w:moveFrom");
@@ -1184,7 +1243,7 @@ fn collect_vml_id_usage(el: &El, in_del: bool, usage: &mut VmlIdUsage, depth: us
 }
 
 fn dedup_vml_el(el: &mut El, in_del: bool, state: &mut VmlIdDedup, depth: usize) {
-    if depth > MAX_WALK_DEPTH {
+    if depth > MAX_REWRITE_DEPTH {
         return;
     }
     let in_del = in_del || matches!(el.name.as_str(), "w:del" | "w:moveFrom");
@@ -1258,7 +1317,7 @@ fn set_attr(el: &mut El, key: &str, val: String) {
 }
 
 fn mint_unique_id(base: &str, in_del: bool, used: &mut HashSet<String>) -> String {
-    let mut n = if in_del { 1u32 } else { 2u32 };
+    let mut n = if in_del { 1u64 } else { 2u64 };
     loop {
         let candidate = if in_del { format!("{base}_del{n}") } else { format!("{base}_{n}") };
         if used.insert(candidate.clone()) {
@@ -1272,8 +1331,8 @@ fn mint_unique_spid(base: &str, in_del: bool, used: &mut HashSet<String>) -> Str
     if let Some(rest) = base.strip_prefix("_x0000_s")
         && let Ok(mut num) = rest.parse::<u64>()
     {
-        loop {
-            num = num.saturating_add(1);
+        while let Some(next) = num.checked_add(1) {
+            num = next;
             let candidate = format!("_x0000_s{num}");
             if used.insert(candidate.clone()) {
                 return candidate;
@@ -1281,4 +1340,64 @@ fn mint_unique_spid(base: &str, in_del: bool, used: &mut HashSet<String>) -> Str
         }
     }
     mint_unique_id(base, in_del, used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::{Paragraph, para::ShapeKind};
+
+    #[test]
+    fn mint_unique_spid_handles_u64_max_without_looping() {
+        let max = format!("_x0000_s{}", u64::MAX);
+        let mut used = HashSet::from([max.clone()]);
+        let next = mint_unique_spid(&max, false, &mut used);
+        assert_ne!(next, max);
+        assert_eq!(next, format!("{max}_2"));
+        let del = mint_unique_spid(&max, true, &mut used);
+        assert_eq!(del, format!("{max}_del1"));
+    }
+
+    #[test]
+    fn sentinel_fallback_preserves_original_alt_and_title() {
+        let mut d = Document::new();
+        let story = d.add_part(PartKind::TextBox, vec![Arc::new(Block::Para(Paragraph::with_text("Inner", Default::default())))]);
+        let mut shape = InlineObject::Shape {
+            kind: ShapeKind::Rectangle,
+            w: 80.0,
+            h: 30.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.75,
+            freeform: None,
+            effects: Default::default(),
+            story: Some(story),
+            float: Default::default(),
+            extra: Default::default(),
+        };
+        if let InlineObject::Shape { float, .. } = &mut shape {
+            float.alt.text = "Original alt".into();
+            float.alt.title = "Original title".into();
+        }
+        let body = d.parts.get(&story).map(|p| p.body);
+        let baseline = shape_baseline(&shape, body).unwrap();
+        if let InlineObject::Shape { extra, .. } = &mut shape {
+            extra.vml = Some(Arc::new(VmlShape {
+                before_txbx: "<<<invalid xml".into(),
+                after_txbx: Some("</v:textbox></v:rect></w:pict>".into()),
+                baseline,
+                canonical_shell: String::new(),
+            }));
+        }
+        let mut p = Paragraph::new();
+        p.insert_object(0, shape, &Default::default()).unwrap();
+        d.body = vec![Arc::new(Block::Para(p))];
+
+        let saved = write_docx_preserving_vml(&d, Flavor::Document).unwrap();
+        let mut z = craft_zip::Archive::open(&saved, zip_limits()).unwrap();
+        let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+        assert!(!xml.contains("__wc_vml_slot_"), "sentinel must not leak: {xml}");
+        assert!(xml.contains(r#"descr="Original alt""#), "original alt text must survive fallback: {xml}");
+        assert!(xml.contains(r#"title="Original title""#), "original alt title must survive fallback: {xml}");
+    }
 }
