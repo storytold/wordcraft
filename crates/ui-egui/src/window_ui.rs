@@ -22,6 +22,8 @@ pub(crate) struct WindowUi {
     pub(crate) wingman: craft_wingman::Wingman,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) wingman_open: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) writing: crate::wingman::Writing,
     pub(crate) canvas: canvas::CanvasState,
     pub(crate) restrict: crate::restrict_pane::RestrictPane,
     pub(crate) spelling_review: Option<crate::proofing_pane::SpellingForm>,
@@ -81,6 +83,8 @@ impl WindowUi {
             wingman: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             wingman_open: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            writing: Default::default(),
             canvas: Default::default(),
             restrict: Default::default(),
             spelling_review: None,
@@ -198,6 +202,8 @@ impl WordApp {
             wingman,
             #[cfg(not(target_arch = "wasm32"))]
             wingman_open,
+            #[cfg(not(target_arch = "wasm32"))]
+            writing,
             ui,
             canvas,
             restrict,
@@ -303,6 +309,8 @@ impl WordApp {
             wingman,
             #[cfg(not(target_arch = "wasm32"))]
             wingman_open,
+            #[cfg(not(target_arch = "wasm32"))]
+            writing,
             canvas,
             restrict,
             spelling_review,

@@ -4,6 +4,9 @@ use craft_wingman::{Host, Tool, commands::Action};
 use serde_json::{Value, json};
 use wordcraft_doc::{Block, Blocks};
 
+mod writing;
+pub(crate) use writing::Writing;
+
 impl WordApp {
     pub(crate) fn wingman_launcher(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let button = craft_wingman::commands::launcher(ui, self.wingman_open, "Wingman");
@@ -22,6 +25,7 @@ impl WordApp {
         }
         let mut wingman = std::mem::take(&mut self.wingman);
         egui::Panel::right("wingman-pane").resizable(true).default_size(350.0).size_range(230.0..=720.0).show(ui, |ui| {
+            self.attachment_row(ui);
             wingman.show(ui, self);
         });
         self.wingman = wingman;
@@ -29,12 +33,96 @@ impl WordApp {
 }
 
 const COMMANDS: &[Action] = &[
+    Action::new("document.wordOccurrence", "Document", false, "pointer:string matchCase?:boolean"),
+    Action::new("text.insertAtWord", "Edit", true, "pointer:string matchCase?:boolean side:string text:text paragraphs?:boolean"),
+    Action::new("text.newParagraph", "Edit", true, ""),
+    Action::new("text.lineBreak", "Edit", true, ""),
+    Action::new("text.pageBreak", "Edit", true, ""),
+    Action::new("review.thesaurus", "Review", false, "word?:string"),
+    Action::new("picture.useAttachment", "Pictures", true, "use:string width?:number alt?:text fill?:string"),
+    Action::new("picture.size", "Pictures", true, "width?:number height?:number lockAspect?:boolean scale?:number original?:boolean"),
+    Action::new("picture.crop", "Pictures", true, "left?:number right?:number top?:number bottom?:number width?:number height?:number"),
+    Action::new("picture.corrections", "Pictures", true, "brightness?:number contrast?:number sharpen?:number"),
+    Action::new("picture.color", "Pictures", true, "mode:string saturation?:number"),
+    Action::new("picture.iconColor", "Pictures", true, "color:string"),
+    Action::new("picture.effects", "Pictures", true, "effect:string"),
+    Action::new("picture.removeBackground", "Pictures", true, "tolerance?:index"),
+    Action::new("picture.compress", "Pictures", true, "maxPixels?:index"),
+    Action::new("picture.reset", "Pictures", true, ""),
+    Action::new("picture.style", "Pictures", true, "style:string"),
+    Action::new("picture.transparency", "Pictures", true, "percent:number"),
+    Action::new("picture.border", "Pictures", true, "color?:string width?:number"),
+    Action::new("object.altText", "Pictures", true, "text?:text title?:text decorative?:boolean"),
+    Action::new("arrange.rotate", "Arrange", true, "direction:string"),
+    Action::new("arrange.rotation", "Arrange", true, "degrees:number flipH?:boolean flipV?:boolean"),
+    Action::new("arrange.wrap", "Arrange", true, "wrap:string"),
+    Action::new("arrange.wrapText", "Arrange", true, "side:string"),
+    Action::new("arrange.moveWithText", "Arrange", true, "value:boolean"),
+    Action::new("arrange.position", "Arrange", true, "preset?:string x?:number y?:number"),
+    Action::new("arrange.bounds", "Arrange", true, "width?:number height?:number x?:number y?:number page?:index to?:object"),
+    Action::new("arrange.nudge", "Arrange", true, "dx?:number dy?:number"),
+    Action::new("arrange.align", "Arrange", true, "value:string"),
+    Action::new("arrange.bringForward", "Arrange", true, ""),
+    Action::new("arrange.sendBackward", "Arrange", true, ""),
+    Action::new("arrange.group", "Arrange", true, ""),
+    Action::new("arrange.ungroup", "Arrange", true, ""),
+    Action::new("arrange.copyTo", "Arrange", true, "x:number y:number page?:index"),
+    Action::new("arrange.selectionPane", "Arrange", false, ""),
+    Action::new("select.addObject", "Arrange", true, "index?:index pos?:object"),
+    Action::new("select.objects", "Arrange", true, "index?:index"),
+    Action::new("design.theme", "Design", true, "name:string"),
+    Action::new("design.pageColor", "Design", true, "color:string"),
+    Action::new("design.themes", "Design", false, ""),
+    Action::new("format.underline", "Font", true, "value?:boolean"),
+    Action::new("format.doubleUnderline", "Font", true, "value?:boolean"),
+    Action::new("format.wordUnderline", "Font", true, "value?:boolean"),
+    Action::new("format.strikethrough", "Font", true, "value?:boolean"),
+    Action::new("format.doubleStrikethrough", "Font", true, "value?:boolean"),
+    Action::new("format.subscript", "Font", true, "value?:boolean"),
+    Action::new("format.superscript", "Font", true, "value?:boolean"),
+    Action::new("format.allCaps", "Font", true, "value?:boolean"),
+    Action::new("format.smallCaps", "Font", true, "value?:boolean"),
+    Action::new("format.hidden", "Font", true, "value?:boolean"),
+    Action::new("format.outline", "Font", true, "value?:boolean"),
+    Action::new("format.shadow", "Font", true, "value?:boolean"),
+    Action::new("format.emboss", "Font", true, "value?:boolean"),
+    Action::new("format.engrave", "Font", true, "value?:boolean"),
+    Action::new("format.growFont", "Font", true, ""),
+    Action::new("format.shrinkFont", "Font", true, ""),
+    Action::new("format.clear", "Font", true, ""),
+    Action::new("format.resetChar", "Font", true, ""),
+    Action::new("para.alignLeft", "Paragraph", true, ""),
+    Action::new("para.alignCenter", "Paragraph", true, ""),
+    Action::new("para.alignRight", "Paragraph", true, ""),
+    Action::new("para.justify", "Paragraph", true, ""),
+    Action::new("para.indent", "Paragraph", true, ""),
+    Action::new("para.outdent", "Paragraph", true, ""),
+    Action::new("para.single", "Paragraph", true, ""),
+    Action::new("para.double", "Paragraph", true, ""),
+    Action::new("para.oneAndHalf", "Paragraph", true, ""),
+    Action::new("para.normal", "Paragraph", true, ""),
+    Action::new("para.heading1", "Paragraph", true, ""),
+    Action::new("para.heading2", "Paragraph", true, ""),
+    Action::new("para.heading3", "Paragraph", true, ""),
+    Action::new("para.moveUp", "Paragraph", true, ""),
+    Action::new("para.moveDown", "Paragraph", true, ""),
+    Action::new("table.distributeColumns", "Tables", true, ""),
+    Action::new("table.distributeRows", "Tables", true, ""),
+    Action::new("table.insertRowAbove", "Tables", true, ""),
+    Action::new("table.insertColumnLeft", "Tables", true, ""),
+    Action::new("table.deleteRow", "Tables", true, ""),
+    Action::new("table.deleteColumn", "Tables", true, ""),
+    Action::new("table.splitTable", "Tables", true, ""),
+    Action::new("table.selectTable", "Tables", true, ""),
+    Action::new("table.selectCell", "Tables", true, ""),
+    Action::new("table.selectColumn", "Tables", true, ""),
+    Action::new("table.selectRow", "Tables", true, ""),
     Action::new("document.readBlocks", "Document", false, "start?:index limit?:index"),
     Action::new("document.searchBody", "Document", false, "text:text start?:index"),
     Action::new("document.comments", "Review", false, "start?:index"),
     Action::new("edit.find", "Navigation", true, "text:text"),
     Action::new("select.range", "Navigation", true, "anchor:object focus:object"),
-    Action::new("text.insert", "Edit", true, "text:text"),
+    Action::new("text.insert", "Edit", true, "text:text paragraphs?:boolean"),
     Action::new("edit.replaceAll", "Edit", true, "text:text with:text"),
     Action::new("para.style", "Paragraph", true, "style:string"),
     Action::new("para.align", "Paragraph", true, "value:string"),
@@ -54,6 +142,15 @@ const COMMANDS: &[Action] = &[
 
 fn custom_description(id: &str) -> Option<&'static str> {
     match id {
+        "document.wordOccurrence" => {
+            Some("Resolve word:N, one-based whole-word occurrence in body paragraphs and nested tables. Returns exact start/end positions.")
+        }
+        "text.insertAtWord" => Some(
+            "Insert immediately before or after word:N. side is before or after. Include desired punctuation/space; paragraphs:true makes newlines real paragraphs. One undo.",
+        ),
+        "picture.useAttachment" => Some(
+            "Use the attached picture: insert at selection, replace selected picture, or background (fill: frame or tile); insert optionally accepts width in points and alt text.",
+        ),
         "document.readBlocks" => Some("Read body paragraphs or table rows at zero-based block indices. Up to 32 blocks; use next to page."),
         "document.searchBody" => {
             Some("Find literal text in paragraphs or nested table cells, ignoring case. Results include body block indices. Resume at next.")
@@ -168,7 +265,17 @@ impl Host for WordApp {
     }
 
     fn target(&self) -> String {
-        format!("{}:{}:{:?}", self.session.document_id(), self.session.rev(), self.session.sel)
+        format!(
+            "{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{}",
+            self.session.document_id(),
+            self.session.rev(),
+            self.session.sel,
+            self.session.also_selected,
+            self.session.member,
+            self.session.cell_range(),
+            self.session.column,
+            self.picture_token()
+        )
     }
 
     fn tools(&self) -> Vec<Tool> {
@@ -189,6 +296,7 @@ impl Host for WordApp {
             return None;
         }
         match name {
+            "attachment" => Some(self.image_info()),
             "document" | "editor" => {
                 Some(json!({"title":self.title_stem(),"blocks":self.session.doc.body.len(),"comments": self.session.doc.comments.len()}))
             }
@@ -198,7 +306,7 @@ impl Host for WordApp {
     }
 
     fn references(&self) -> &'static [&'static str] {
-        &["document", "editor", "selection"]
+        &["document", "editor", "selection", "attachment"]
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
@@ -209,6 +317,26 @@ impl Host for WordApp {
         a.validate(args)?;
         let start = args["start"].as_u64().unwrap_or(0) as usize;
         match a.id {
+            "picture.useAttachment" => self.use_word_picture(args),
+            "document.wordOccurrence" => {
+                let (start, end) = self.occurrence(args)?;
+                Ok(json!({"start":start,"end":end}))
+            }
+            "text.insertAtWord" => {
+                let (start, end) = self.occurrence(args)?;
+                let at = match args["side"].as_str() {
+                    Some("after") => end,
+                    Some("before") => start,
+                    _ => return Err("Use before or after.".into()),
+                };
+                self.session.close_typing();
+                let r = self.execute(
+                    "text.insertAtPosition",
+                    json!({"at":at,"text":args["text"],"paragraphs":args["paragraphs"].as_bool().unwrap_or(false),"raw":true}),
+                );
+                self.session.close_typing();
+                r
+            }
             "document.readBlocks" => Ok(block_page(&self.session.doc.body, start, args["limit"].as_u64().unwrap_or(12).clamp(1, 32) as usize, None)),
             "document.searchBody" => {
                 let q = args["text"].as_str().unwrap_or("");
@@ -234,6 +362,9 @@ impl Host for WordApp {
                 Ok(json!({"comments":rows,"total":comments.len()}))
             }
             _ => {
+                if a.id == "design.pageColor" && args["color"].as_str().and_then(wordcraft_doc::props::Rgb::parse).is_none() {
+                    return Err("Use an RGB hex color".into());
+                }
                 if a.id == "insert.table" && (!matches!(args["rows"].as_u64(), Some(1..=100)) || !matches!(args["cols"].as_u64(), Some(1..=63))) {
                     return Err("Use 1–100 rows and 1–63 columns".into());
                 }

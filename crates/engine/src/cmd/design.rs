@@ -48,6 +48,27 @@ pub const THEMES: &[(&str, &str, &str, [Rgb; 6])] = &[
     ),
 ];
 
+fn page_picture(s: &mut Session, v: &Value) -> CmdResult {
+    let data = p::req_str(v, "data")?;
+    if data.len() > 24 * 1024 * 1024 {
+        return Err(CmdError::Params("Background picture is too large".into()));
+    }
+    let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("Invalid picture data".into()))?;
+    let probe = wordcraft_geom::picture::probe(&bytes).map_err(|_| CmdError::Params("Invalid picture".into()))?;
+    if u64::from(probe.width) * u64::from(probe.height) > 32_000_000 {
+        return Err(CmdError::Params("Background exceeds 32 megapixels".into()));
+    }
+    let fill = match p::str(v, "fill").unwrap_or("frame") {
+        "tile" => "tile",
+        "frame" => "frame",
+        _ => return Err(CmdError::Params("Use tile or frame".into())),
+    };
+    let ext = super::insert::image_ext(&bytes);
+    let media = s.doc.add_media(bytes, ext);
+    s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type: fill.into(), title: String::new() });
+    sel_result(s)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("design.theme", "Themes", "Design › Document Formatting", theme).params(r#"{"name": string}"#),
@@ -73,6 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"delta": pt (-1638..1638, not 0) | "percent": number (-99..1000, not 0; 10 = +10%)} (exactly one)"#),
         CommandSpec::new("design.watermark", "Watermark", "Design › Page Background", watermark)
             .params(r#"{"text"?: string, "remove"?: bool, "diagonal"?: bool, "color"?: "RRGGBB"}"#),
+        CommandSpec::new("design.pagePicture","Page Picture","Design › Page Background", page_picture).params(r#"{"data":base64, "fill"?: "tile|frame"}"#),
         CommandSpec::new("design.pageColor", "Page Color", "Design › Page Background", |s, v| {
             s.doc.settings.page_color = p::str(v, "color").and_then(Rgb::parse);
             s.doc.settings.page_picture = None;

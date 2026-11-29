@@ -1,7 +1,7 @@
 //! Native Wingman UI and agent runtime, shared by the ArtCraft document editors.
 pub mod commands;
 mod wingman;
-pub use wingman::{Host, Tool, Wingman, set_config_dir};
+pub use wingman::{Host, Suggestions, Tool, Wingman, set_config_dir};
 
 /// Idempotently enable decoding of embedded image assets in the host context.
 pub fn install(ctx: &egui::Context) {

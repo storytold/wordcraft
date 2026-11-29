@@ -117,6 +117,8 @@ fn rule(ui: &mut Ui) {
 
 /// The text menu's rows.
 fn rows(app: &mut WordApp, ui: &mut Ui) {
+    #[cfg(not(target_arch = "wasm32"))]
+    app.rewrite_menu(ui);
     if let Some(issue) = app.canvas.context_issue.clone() {
         let sugg: Vec<String> = issue
             .get("suggestions")

@@ -14,6 +14,8 @@ mod session;
 mod snap;
 mod transcript;
 
+mod suggestions;
+pub use suggestions::Suggestions;
 pub use provider::set_config_dir;
 use provider::{Agent, ToolCall};
 use serde_json::{Value, json};

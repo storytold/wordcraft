@@ -387,6 +387,8 @@ pub struct WordApp {
     wingman: craft_wingman::Wingman,
     #[cfg(not(target_arch = "wasm32"))]
     wingman_open: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    writing: crate::wingman::Writing,
     pub session: Session,
     pub ui: prefs::Prefs,
     pub services: Services,
