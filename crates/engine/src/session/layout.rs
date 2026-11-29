@@ -80,8 +80,12 @@ impl Session {
         };
         let l = Arc::new(wordcraft_layout::layout(&self.doc, &mut self.cache, &opts));
         let [newest, _] = std::mem::take(&mut self.layout);
+        // Only preserve the alternate layout slot for the current document revision (e.g. Print vs
+        // Web/Draft toggling); a superseded revision can never hit `fits()` again and would keep an
+        // obsolete DocLayout live in memory.
+        let prev = newest.filter(|e| e.0 == rev);
         self.layout =
-            [Some((rev, width, height, mode, spacing, l.clone(), self.view.proofing, outline, deleted, self.view.numeral, typing, shown)), newest];
+            [Some((rev, width, height, mode, spacing, l.clone(), self.view.proofing, outline, deleted, self.view.numeral, typing, shown)), prev];
         l
     }
 
@@ -273,5 +277,33 @@ impl Session {
             }
             self.relayout();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_drops_stale_revision_slot_but_keeps_same_revision_mode() {
+        let mut session = Session::new(Document::new());
+        let first = session.layout();
+        let first_weak = Arc::downgrade(&first);
+        drop(first);
+
+        // Switching view mode at the same revision keeps the prior layout in `layout[1]`.
+        session.view.mode = ViewMode::Draft;
+        let same_rev_other_mode = session.layout();
+        assert!(first_weak.upgrade().is_some(), "same-revision alternate view mode stays cached");
+
+        let draft_weak = Arc::downgrade(&same_rev_other_mode);
+        drop(same_rev_other_mode);
+
+        // Advancing `rev` makes earlier layouts unreachable: building the new layout must drop them.
+        session.run("text.insert", &serde_json::json!({"text": "hello"})).expect("insert");
+        let after_edit = session.layout();
+        assert!(draft_weak.upgrade().is_none(), "superseded revision layout must be dropped");
+        assert!(first_weak.upgrade().is_none(), "older revision layout must not remain live");
+        drop(after_edit);
     }
 }
