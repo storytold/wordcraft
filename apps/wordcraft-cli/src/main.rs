@@ -17,7 +17,7 @@ const USAGE: &str = "\
 wordcraft-cli — WordCraft from the command line
 
 USAGE:
-  wordcraft-cli convert <in> <out> [--markup] [--update-fields] [--strict] [--format wordml2003|flatopc]
+  wordcraft-cli convert <in> <out> [--markup] [--update-fields] [--strict] [--format wordml2003|flatopc] [--pdfua 1]
                                               convert between formats (docx, doc [read], pdf, odt, rtf, html, md, tex, txt, json, png,
                                               xml); --update-fields refreshes unlocked fields before saving
                                               (if protection blocks updates, they are skipped with a warning);
@@ -27,7 +27,9 @@ USAGE:
                                               tracked changes in pdf/png, a comment list in html/md/txt;
                                               --strict (pdf or png output only) writes nothing and exits 3
                                               if a character can't be drawn or a picture is missing or
-                                              undecodable; the report is on stderr, with one JSON line
+                                              undecodable; the report is on stderr, with one JSON line;
+                                              --pdfua 1 (pdf output only) writes an accessible PDF/UA-1 file,
+                                              or nothing, with the reason, if the document can't conform
   wordcraft-cli info <file>                   pages, words, paragraphs, properties (JSON)
   wordcraft-cli text <file>                   plain text
   wordcraft-cli inspect <file>                document structure (JSON)
@@ -343,6 +345,7 @@ const CONVERT_OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--format", takes_value: true },
     OptionSpec { name: "--update-fields", takes_value: false },
     OptionSpec { name: "--strict", takes_value: false },
+    OptionSpec { name: "--pdfua", takes_value: true },
     OptionSpec { name: "--password", takes_value: true },
     OptionSpec { name: "--password-file", takes_value: true },
 ];
@@ -510,10 +513,20 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         OptionArg::MissingValue => return Err("convert: --format requires a value".into()),
         OptionArg::Value(value) => Some(value),
     };
+    // `--pdfua 1` asks for an accessible PDF; an accessible copy asked for must never quietly be a plain one.
+    let pdfua = match find_option_arg(rest, "--pdfua") {
+        OptionArg::Absent => None,
+        OptionArg::Duplicate => return Err("convert: duplicate --pdfua option".into()),
+        OptionArg::MissingValue => return Err("convert: --pdfua requires a part (1)".into()),
+        OptionArg::Value(value) => Some(value),
+    };
     let paths = positionals(rest, CONVERT_OPTIONS);
     let (i, o) = (paths.first().ok_or_else(missing_argument)?.to_string(), paths.get(1).ok_or_else(missing_argument)?.to_string());
     let markup = rest.iter().any(|a| a == "--markup");
     let strict = rest.iter().any(|a| a == "--strict");
+    if pdfua.is_some() && !o.to_ascii_lowercase().ends_with(".pdf") {
+        return Err("convert: --pdfua needs a .pdf output".into());
+    }
     // Before the input is opened: a wrong output type is a usage error, not a file error.
     let to_png = o.to_ascii_lowercase().ends_with(".png");
     if strict && !(to_png || o.to_ascii_lowercase().ends_with(".pdf")) {
@@ -530,6 +543,9 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
         let mut params = json!({"path": o, "markup": markup, "strict": strict});
         if let Some(f) = format {
             params["format"] = json!(f);
+        }
+        if let Some(part) = pdfua {
+            params["pdfua"] = json!(part);
         }
         s.run("file.save", &params)
     };

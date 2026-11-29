@@ -6,6 +6,7 @@ mod help;
 mod mcp_roots;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod non_utf8_args;
+mod pdfua;
 mod picture_then_typing;
 mod strict;
 mod text_tracked;

@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
-            .params(r#"{"path"?: string, "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport)}"#)
+            .params(r#"{"path"?: string, "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "pdfua"?: "1" (a .pdf only: PDF/UA-1, as file.exportPdf)}"#)
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
@@ -110,11 +110,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Ok(json!({"exported": false}));
             };
             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
-            let opts = export_options(s, v);
+            let mut opts = export_options(s, v);
+            pdfua_options(v, std::path::Path::new(&path), &mut opts)?;
             crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
-            Ok(json!({"path": path, "markup": opts.markup}))
+            Ok(json!({"path": path, "markup": opts.markup, "pdfua": opts.pdfua.map(wordcraft_pdf::PdfUa::id)}))
         })
-        .params(r#"{"path": string, "markup"?: bool (Print Markup: tracked changes marked up and each page scaled down beside the comments in balloons; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport)}"#)
+        .params(r#"{"path": string, "markup"?: bool (Print Markup: tracked changes marked up and each page scaled down beside the comments in balloons; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "pdfua"?: "1" (PDF/UA-1, accessible PDF: checked as it is written, the file name as title when the document has none; a document that can't conform fails with the reason)} → {"path", "markup", "pdfua"}"#)
         .pure(),
         CommandSpec::new("file.exportPng", "Export Page as PNG", "File › Export", export_png)
             .params(r#"{"path": string, "page"?: n (1-based), "scale"?: px per pt, "markup"?: bool (the page with its comments in balloons beside it; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character on the page can't be drawn or a picture is missing; see file.strictReport)}"#)
@@ -416,6 +417,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut opts = export_options(s, v);
+    pdfua_options(v, &path, &mut opts)?;
     match v.get("format").filter(|f| !f.is_null()) {
         None => {
             // Saving over a Word 2003 XML file (one opened as such, say) keeps its format.
@@ -496,7 +498,30 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
         numeral: s.view.numeral.resolve(crate::session::system_locale()),
         revisions: s.prefs.markup.clone(),
         strict: p::bool(v, "strict").unwrap_or(false),
+        pdfua: None,
+        fallback_title: None,
     }
+}
+
+/// `pdfua` (absent or null: a plain PDF) on a save to `path`: a PDF/UA part for a `.pdf` only,
+/// and the file name as the title a document without one is given.
+fn pdfua_options(v: &Value, path: &std::path::Path, opts: &mut crate::io::ExportOptions) -> Result<(), CmdError> {
+    let Some(part) = v.get("pdfua").filter(|p| !p.is_null()) else { return Ok(()) };
+    let id = match part {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let Some(part) = id.as_deref().and_then(wordcraft_pdf::PdfUa::parse) else {
+        let ids: Vec<String> = wordcraft_pdf::PdfUa::ALL.iter().map(|p| format!("\"{}\"", p.id())).collect();
+        return Err(CmdError::Params(format!("`pdfua` is one of {}", ids.join(", "))));
+    };
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return Err(CmdError::Params("`pdfua` applies to a .pdf output only".into()));
+    }
+    opts.pdfua = Some(part);
+    opts.fallback_title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty());
+    Ok(())
 }
 
 /// `strict: true` is for a PDF or a page image only: any other output is a parameter error.

@@ -15651,3 +15651,26 @@ fn a_range_paste_formatting_keeps_the_targets_link_and_tracked_marks() {
     assert!(c.ins.is_some(), "Paste Formatting kept the insertion mark");
     assert_eq!(c.bold, Some(true));
 }
+
+/// `pdfua` on the PDF commands: an accessible PDF titled after its file when the document has no
+/// title, refused for other outputs and for parts that don't exist, never quietly a plain PDF.
+#[test]
+fn export_pdf_pdfua_writes_an_accessible_pdf_or_refuses() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Minutes of the meeting."}));
+    let dir = std::env::temp_dir().join(format!("wordcraft-pdfua-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("board-minutes.pdf");
+    let r = s.run("file.exportPdf", &json!({"path": path.to_string_lossy(), "pdfua": "1"})).unwrap();
+    assert_eq!(r["pdfua"], "1");
+    let raw = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+    assert!(raw.contains("board-minutes"), "the file name is the title of an untitled document");
+    // file.save to a .pdf takes it too; any other output, or an unknown part, is a parameter error.
+    let saved = dir.join("saved.pdf");
+    assert!(s.run("file.save", &json!({"path": saved.to_string_lossy(), "pdfua": 1})).is_ok());
+    let docx = dir.join("copy.docx");
+    assert!(matches!(s.run("file.save", &json!({"path": docx.to_string_lossy(), "pdfua": "1"})), Err(crate::CmdError::Params(_))));
+    assert!(matches!(s.run("file.exportPdf", &json!({"path": path.to_string_lossy(), "pdfua": "2"})), Err(crate::CmdError::Params(_))));
+    assert!(!docx.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

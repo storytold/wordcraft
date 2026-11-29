@@ -1,3 +1,4 @@
+use super::conformance::{self, refusal};
 use super::exporter::Exporter;
 use super::metadata::metadata;
 use super::options::{PdfError, PdfOptions};
@@ -26,6 +27,13 @@ pub fn export_layout(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Resu
 /// Validate selected pages and retry embedding failures with outlined fonts.
 fn export_layout_inner(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
     let mut adjusted = opts.clone();
+    if let Some(part) = adjusted.pdfua {
+        // PDF/UA is a tagged document read once: repeated sheet copies can't carry one structure tree.
+        if adjusted.sheet_copies > 1 {
+            return Err(refusal(part, ["repeated copies can't be tagged".to_string()]));
+        }
+        adjusted.tagged = true;
+    }
     adjusted.tagged &= adjusted.sheet_copies <= 1;
     let opts = &adjusted;
     let pages: Vec<usize> = match &opts.pages {
@@ -86,7 +94,12 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             destinations.entry(slot.page).or_insert((output, Fit::in_slot(page, *slot)));
         }
     }
-    let settings = krilla::SerializeSettings { compress_content_streams: opts.compress, enable_tagging: opts.tagged, ..Default::default() };
+    let configuration = match opts.pdfua {
+        Some(part) => conformance::configuration(part)?,
+        None => Default::default(),
+    };
+    let settings =
+        krilla::SerializeSettings { compress_content_streams: opts.compress, enable_tagging: opts.tagged, configuration, ..Default::default() };
     let language = doc.styles.default_chr.lang.clone().filter(|l| !l.is_empty() && l.is_ascii());
     let mut writer = Writer::new_with_language(settings, metadata(doc, opts), language);
     let pdf = writer.document_mut();
@@ -108,9 +121,13 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
-    if let Some(o) = ex.outline(pages) {
-        pdf.set_outline(o);
+    match ex.outline(pages) {
+        Some(o) => pdf.set_outline(o),
+        // PDF/UA asks for an outline: a document without headings gets an empty one.
+        None if opts.pdfua.is_some() => pdf.set_outline(krilla::outline::Outline::new()),
+        None => {}
     }
+    let mut linked = false;
     for sheet in sheets {
         let size = Size::from_wh(clamp_side(sheet.width), clamp_side(sheet.height)).ok_or(PdfError::NoPages)?;
         let mut kp = pdf.start_page_with(PageSettings::new(size));
@@ -135,6 +152,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             }
         }
         surface.finish();
+        linked |= !annotations.is_empty();
         for annotation in annotations {
             kp.add_annotation(annotation);
         }
@@ -146,6 +164,11 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
     if let Some(error) = ex.font_error {
         return Err(error);
     }
+    // PDF/UA nests every link annotation in a Link structure element, which isn't written yet:
+    // refuse rather than claim a conformance the file doesn't have.
+    if let (Some(part), true) = (opts.pdfua, linked) {
+        return Err(refusal(part, ["links can't be tagged yet, so a document with links can't be accessible PDF".to_string()]));
+    }
     match writer.finish() {
         Ok(bytes) => Ok(Attempt::Done(bytes)),
         Err(WriteError::Serialization(error)) => match *error {
@@ -156,6 +179,10 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
                     None => Err(PdfError::Write(format!("a font could not be embedded ({msg})"))),
                 }
             }
+            KrillaError::Validation(errors) => match opts.pdfua {
+                Some(part) => Err(refusal(part, errors.iter().map(|(e, _)| ex.describe(e)))),
+                None => Err(PdfError::Write(format!("{:?}", KrillaError::Validation(errors)))),
+            },
             error => Err(PdfError::Write(format!("{error:?}"))),
         },
         Err(error) => Err(error.into()),
