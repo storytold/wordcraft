@@ -295,9 +295,20 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
     let t = s.doc.table(range.story, &range.table).ok_or_else(|| CmdError::Disabled("the selection isn't in a table".into()))?;
     let (g0, g1) = range.cols;
     let picked = range.cells(t);
-    let spans: Vec<(usize, (usize, usize))> = picked.iter().map(|&(r, c)| (r, super::grid_cols(t, r, c))).collect();
+    // The selected cells' grid columns, row by row from the block's first row.
+    let r0 = range.rows.0;
+    let mut spans: Vec<Vec<(usize, usize)>> = Vec::new();
+    for &(r, c) in &picked {
+        let i = r.saturating_sub(r0);
+        if spans.len() <= i {
+            spans.resize_with(i + 1, Vec::new);
+        }
+        spans[i].push(super::grid_cols(t, r, c));
+    }
     // Whether a selected cell in row `r` covers any of grid columns `a..=z`.
-    let picked_in = |r: Option<usize>, (a, z): (usize, usize)| r.is_some_and(|r| spans.iter().any(|&(sr, (sa, sz))| sr == r && sa <= z && sz >= a));
+    let picked_in = |r: Option<usize>, (a, z): (usize, usize)| {
+        r.and_then(|r| r.checked_sub(r0)).and_then(|i| spans.get(i)).is_some_and(|row| row.iter().any(|&(sa, sz)| sa <= z && sz >= a))
+    };
     // Each selected cell, and which of its sides (top, left, bottom, right) are on the block's edge:
     // above and below, where no selected cell lies across that side (a row that skips the selected
     // grid columns with `w:gridBefore` leaves a gap in the block). A row's first and last cells are
@@ -314,12 +325,12 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
     // Whether cell (`r`, `c`) draws a line on side `i`, its own or one the table or its style gives it.
     let draws = |r: usize, c: usize, i: usize| side(&wordcraft_layout::cell_borders(&s.doc, t, r, c), i).is_some_and(|x| x.is_visible());
     // One side is taken off when a line already shows all along that edge, drawn by the cells
-    // there or the ones beyond, as the button toggles.
+    // there or by every cell beyond them, as the button toggles.
     let shown = one_side.is_some_and(|i| {
-        cells
-            .iter()
-            .filter(|(_, _, edge)| edge[i])
-            .all(|&(r, c, _)| draws(r, c, i) || beside(t, r, c, i, (g0, g1)).into_iter().any(|(nr, nc)| draws(nr, nc, (i + 2) % 4)))
+        cells.iter().filter(|(_, _, edge)| edge[i]).all(|&(r, c, _)| {
+            let across = beside(t, r, c, i, (g0, g1));
+            draws(r, c, i) || (!across.is_empty() && across.into_iter().all(|(nr, nc)| draws(nr, nc, (i + 2) % 4)))
+        })
     });
     // The sides to set: (row, cell, side, border).
     let mut writes: Vec<(usize, usize, usize, Border)> = Vec::new();

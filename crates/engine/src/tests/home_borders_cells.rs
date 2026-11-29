@@ -199,3 +199,23 @@ fn a_column_with_a_skipped_middle_cell_has_outer_edges_at_the_gap() {
     assert_eq!(shown(&s, 0, 0), [false; 4], "Inside has no line between cells that don't meet");
     assert_eq!(shown(&s, 2, 0), [false; 4]);
 }
+
+/// A line drawn along only part of an edge isn't shown along it: the press completes it. Here
+/// the selected cell spans the three cells below it, and only the first of them draws its top.
+#[test]
+fn one_side_completes_a_line_drawn_along_part_of_the_edge() {
+    let mut s = doc();
+    let nil = Border { style: wordcraft_doc::props::BorderStyle::None, width: 0.0, color: None, space: 0.0 };
+    let line = Border { style: wordcraft_doc::props::BorderStyle::Single, width: 0.5, color: None, space: 0.0 };
+    let tb = s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap();
+    tb.rows[0].cells.truncate(1);
+    tb.rows[0].cells[0].props.span = 3;
+    tb.rows[0].cells[0].props.borders = Some(Borders { bottom: Some(nil), ..Default::default() });
+    for (c, cell) in tb.rows[1].cells.iter_mut().enumerate() {
+        cell.props.borders = Some(Borders { top: Some(if c == 0 { line } else { nil }), ..Default::default() });
+    }
+    select(&mut s, (0, 0), (0, 2));
+    borders(&mut s, "bottom");
+    assert!(drawn(&s, 0, 0)[2], "the line goes all along the selected cell's bottom");
+    assert!((0..3).all(|c| drawn(&s, 1, c)[0]), "and along the tops of the cells below");
+}
