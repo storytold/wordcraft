@@ -489,11 +489,11 @@ fn push_matched_para(
     (pa, pb): (&Paragraph, &Paragraph),
     mut p: Paragraph,
     (old_idx, count_change): (usize, bool),
-    (out, mut body_trace): (&mut Vec<Arc<Block>>, Option<&mut BodySectionTrace>),
+    (out, body_trace): (&mut Vec<Arc<Block>>, Option<&mut BodySectionTrace>),
     ctx: &mut DiffCtx<'_>,
 ) {
     let extra_sep = if body_trace.is_some() { apply_matched_section(doc, pa, pb, &mut p, ctx, count_change) } else { None };
-    if let Some(trace) = body_trace.as_deref_mut()
+    if let Some(trace) = body_trace
         && pa.section.is_some()
     {
         trace.out_breaks.push((out.len(), old_idx));
@@ -622,6 +622,14 @@ struct HfPartSig {
 }
 
 #[derive(PartialEq)]
+struct HfParaSig {
+    props: wordcraft_doc::props::ParaProps,
+    mark: CharProps,
+    runs: Vec<(String, CharProps)>,
+    objects: Vec<Key>,
+}
+
+#[derive(PartialEq)]
 struct HfTableSig {
     props: wordcraft_doc::props::TableProps,
     rows: Vec<(wordcraft_doc::props::RowProps, Vec<(wordcraft_doc::props::CellProps, Vec<HfBlockSig>)>)>,
@@ -629,12 +637,7 @@ struct HfTableSig {
 
 #[derive(PartialEq)]
 enum HfBlockSig {
-    Para {
-        props: wordcraft_doc::props::ParaProps,
-        mark: CharProps,
-        runs: Vec<(String, CharProps)>,
-        objects: Vec<Key>,
-    },
+    Para(Box<HfParaSig>),
     Table(Box<HfTableSig>),
 }
 
@@ -692,7 +695,7 @@ fn hf_blocks_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, blocks: &[Arc
                     }
                 }
                 let objects = p.objects.iter().map(|o| obj_key(parts, o)).collect();
-                out.push(HfBlockSig::Para { props: p.props.formatting(), mark: strip_char_revisions(&p.mark), runs, objects });
+                out.push(HfBlockSig::Para(Box::new(HfParaSig { props: p.props.formatting(), mark: strip_char_revisions(&p.mark), runs, objects })));
             }
             Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => {
                 let rows = t
@@ -968,8 +971,7 @@ fn mark_deleted_section_parts(
                 // inheriting from an earlier surviving owner), and matches in content and
                 // formatting (e.g. deleted section 1 whose header surviving section 2 now owns).
                 let owner_survived = is_surviving.get(owner_u).copied().unwrap_or(false);
-                let first_survivor_after_owner =
-                    !is_surviving.get(owner_u.saturating_add(1)..u).is_some_and(|slice| slice.iter().any(|&s| s));
+                let first_survivor_after_owner = !is_surviving.get(owner_u.saturating_add(1)..u).is_some_and(|slice| slice.iter().any(|&s| s));
                 let rev_explicit = rev_own.get(slot).copied().flatten().is_some();
                 if owner_survived || (first_survivor_after_owner && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot)) {
                     surviving_parts.insert(id);
