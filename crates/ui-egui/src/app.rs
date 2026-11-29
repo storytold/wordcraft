@@ -161,6 +161,7 @@ impl WordApp {
             parked: Default::default(),
             windows: windows::Windows::new(shown_document),
             print_document: None,
+            status_words: None,
             canvas,
             controls,
             dialog,

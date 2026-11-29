@@ -24,6 +24,7 @@ pub struct Previews {
     /// The Chinese, Japanese and Korean fonts of the font list (the Asian text font box).
     east_asian: Option<Vec<String>>,
     styles_hash: (u64, u64),
+    style_gallery: Option<(u64, &'static str, Arc<Vec<(String, String)>>)>,
     /// Previews rendered this frame (rendering is spread over frames).
     budget: std::cell::Cell<u32>,
     frame: u64,
@@ -339,6 +340,7 @@ impl Previews {
     /// Another document is shown: its revisions count apart from the last one's.
     pub(crate) fn document_changed(&mut self) {
         self.styles_hash = (u64::MAX, 0);
+        self.style_gallery = None;
     }
 
     /// Hash of the style sheet (recomputed only when the document revision changes).
@@ -351,6 +353,22 @@ impl Previews {
             self.styles_hash = (rev, h.finish());
         }
         self.styles_hash.1
+    }
+
+    /// Localized `(id, name)` entries for the Home › Styles gallery, cached by style-sheet key
+    /// and interface language.
+    pub(crate) fn style_gallery_entries(&mut self, doc: &Document, rev: u64) -> Arc<Vec<(String, String)>> {
+        let key = self.styles_key(doc, rev);
+        let lang = crate::i18n::current().code();
+        if let Some((cached_key, cached_lang, entries)) = &self.style_gallery
+            && *cached_key == key
+            && *cached_lang == lang
+        {
+            return Arc::clone(entries);
+        }
+        let entries = Arc::new(doc.styles.gallery().iter().map(|s| (s.id.clone(), crate::i18n::style_name(s))).collect());
+        self.style_gallery = Some((key, lang, Arc::clone(&entries)));
+        entries
     }
 }
 
@@ -639,8 +657,8 @@ const STYLE_TILES_COMPACT: usize = 3;
 pub fn style_gallery(app: &mut WordApp, ui: &mut Ui, state: &Value) {
     let t = Tokens::get(ui.ctx());
     let current = state.get("style").and_then(Value::as_str).unwrap_or("Normal").to_string();
-    let styles: Vec<(String, String)> = app.session.doc.styles.gallery().iter().map(|s| (s.id.clone(), crate::i18n::style_name(s))).collect();
     let rev = app.session.rev();
+    let styles = app.previews.style_gallery_entries(&app.session.doc, rev);
     let skey = app.previews.styles_key(&app.session.doc, rev);
     let ppp = ui.ctx().pixels_per_point();
     let start_id = app.window_id("gallery_start");

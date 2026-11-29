@@ -872,13 +872,13 @@ pub fn status_bar(app: &mut WordApp, ui: &mut Ui) {
                     // The live count: words (the default, as Word's status bar counts), characters
                     // with spaces, or characters without spaces — whichever the person chose (#2797).
                     let unit = app.ui.status_count;
-                    let counts = app.cached_status_counts();
+                    let total = app.cached_status_count(unit);
                     // A selected picture/shape/text box isn't a text selection: show the total.
                     let wtxt = if app.session.sel.is_collapsed() || crate::objects::selected(app).is_some() {
-                        status_count_text(unit, counts.in_unit(unit), None)
+                        status_count_text(unit, total, None)
                     } else {
                         let selected = crate::count_in_unit(&app.session.selected_text(), unit);
-                        status_count_text(unit, counts.in_unit(unit), Some(selected))
+                        status_count_text(unit, total, Some(selected))
                     };
                     let counted = st(ui, &wtxt);
                     if let Some(counted) = &counted {
@@ -1179,6 +1179,28 @@ impl WordApp {
         wordcraft_engine::cmd::font::warns(font, &shown).then_some(shown)
     }
 
+    /// The count in `unit` for the status bar, computing only word count when `unit` is
+    /// [`StatusCount::Words`] and the full [`StatusCounts`] has not already been cached.
+    pub fn cached_status_count(&mut self, unit: StatusCount) -> usize {
+        let key = self.session.rev().wrapping_mul(2) | u64::from(self.session.prefs.count_notes);
+        if self.status_counts.0 == key {
+            return self.status_counts.1.in_unit(unit);
+        }
+        if unit == StatusCount::Words {
+            let doc_id = self.session.document_id();
+            if let Some((cached_doc, cached_key, words)) = self.status_words
+                && cached_doc == doc_id
+                && cached_key == key
+            {
+                return words;
+            }
+            let words = self.session.word_count();
+            self.status_words = Some((doc_id, key, words));
+            return words;
+        }
+        self.cached_status_counts().in_unit(unit)
+    }
+
     /// The document's counts, recomputed only when the document (or the count option) changes:
     /// words as the status bar and the Word Count dialog count them, and characters with and
     /// without spaces as the dialog does (#2797).
@@ -1187,14 +1209,10 @@ impl WordApp {
         let key = self.session.rev().wrapping_mul(2) | u64::from(self.session.prefs.count_notes);
         if self.status_counts.0 != key {
             let text = self.session.counted_text();
-            self.status_counts = (
-                key,
-                StatusCounts {
-                    words: self.session.word_count(),
-                    chars: wordcraft_doc::count_chars(&text),
-                    chars_no_spaces: wordcraft_doc::count_chars_no_spaces(&text),
-                },
-            );
+            let words = self.session.word_count();
+            self.status_words = Some((self.session.document_id(), key, words));
+            self.status_counts =
+                (key, StatusCounts { words, chars: wordcraft_doc::count_chars(&text), chars_no_spaces: wordcraft_doc::count_chars_no_spaces(&text) });
         }
         self.status_counts.1
     }

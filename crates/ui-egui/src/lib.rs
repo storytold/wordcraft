@@ -801,6 +801,9 @@ pub struct WordApp {
     pub export_error: String,
     /// The document's [`StatusCounts`] and the key they were computed for; see [`WordApp::cached_status_counts`].
     pub status_counts: (u64, StatusCounts),
+    /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
+    /// avoids full-document text extraction and character scans.
+    pub(crate) status_words: Option<(u64, u64, usize)>,
     /// What this window's Print page knows of the last job's message (the viewport and pass it was
     /// last drawn in, and the generations of the result it said and holds back); per window.
     print_memo: crate::print_page::Memo,

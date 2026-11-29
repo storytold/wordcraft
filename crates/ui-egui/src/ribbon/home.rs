@@ -43,8 +43,17 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
     mi(ui, app, "Define New Bullet…", "ui.dialog", json!({"name": "defineBullet"}));
 }
 
+fn format_font_size(s: f64) -> String {
+    if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") }
+}
+
+fn font_size_entries() -> &'static [String] {
+    static ENTRIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| wordcraft_engine::cmd::format::SIZES.iter().map(|s| format_font_size(f64::from(*s))).collect())
+}
+
 pub(super) fn home(app: &mut WordApp, ui: &mut Ui) {
-    let st = app.session.run("format.state", &json!({})).unwrap_or_default();
+    let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| st.get(k).and_then(Value::as_bool).unwrap_or(false);
     group(ui, "Clipboard", Some("edit.clipboardPane"), app, |ui, app| {
         // The hint adds the platform's key ("Paste (Ctrl+V)"); the name screen readers read is "Paste".
@@ -91,14 +100,8 @@ pub(super) fn home(app: &mut WordApp, ui: &mut Ui) {
                         app.run("format.font", json!({"name": f}))
                     };
                 }
-                let size = st
-                    .get("size")
-                    .and_then(Value::as_f64)
-                    .map(|s| if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") })
-                    .unwrap_or_default();
-                let sizes: Vec<String> =
-                    wordcraft_engine::cmd::format::SIZES.iter().map(|s| if s.fract() == 0.0 { format!("{s:.0}") } else { s.to_string() }).collect();
-                if let Some(v) = crate::widgets::combo_hint(ui, "size", 52.0, &size, &sizes, None, tl!("Font Size"))
+                let size = st.get("size").and_then(Value::as_f64).map(format_font_size).unwrap_or_default();
+                if let Some(v) = crate::widgets::combo_hint(ui, "size", 52.0, &size, font_size_entries(), None, tl!("Font Size"))
                     && let Ok(x) = v.trim().parse::<f64>()
                 {
                     let _ = app.run("format.size", json!({"size": x}));

@@ -130,6 +130,18 @@ fn the_status_bar_totals_are_the_word_count_dialogs_numbers() {
     assert_eq!(line(StatusCount::CharactersNoSpaces), "6 of 21 characters (no spaces)");
 }
 
+#[test]
+fn cached_status_count_words_matches_full_counts_across_edits() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("text.insert", json!({"text": "one two"})).unwrap();
+    assert_eq!(a.cached_status_count(StatusCount::Words), 2);
+
+    a.run("text.insert", json!({"text": " three four"})).unwrap();
+    assert_eq!(a.cached_status_count(StatusCount::Words), 4);
+    assert_eq!(a.cached_status_count(StatusCount::Words), a.cached_status_counts().words);
+    assert_eq!(a.cached_status_count(StatusCount::Characters), a.cached_status_counts().chars);
+}
+
 /// #2797: the status bar draws the unit the person chose, and right-clicking the count offers
 /// the three units, the choice taking effect at once and kept between runs.
 #[test]
