@@ -11,9 +11,9 @@ permissions: {}
 
 jobs:
   dispatch:
-    # SOURCE PREPARATION: literal off until immutable shared tooling and policy qualification.
+    # Automatic Stage 2 signer dispatch for completed scheduled nightly producer runs.
     if: >-
-      false && github.repository == 'storytold/wordcraft' &&
+      github.repository == 'storytold/wordcraft' &&
       github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 5
