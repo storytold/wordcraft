@@ -131,6 +131,29 @@ fn undo_list_matches_the_session_and_undoes_up_to_the_clicked_row() {
     assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "the list closes");
 }
 
+/// #8141: while the Undo History popover fades out, its list keeps its rows instead of emptying.
+#[test]
+fn undo_list_keeps_its_rows_while_the_popover_fades_out() {
+    // The step the list names, drawn anywhere in the last pass.
+    fn drawn(h: &egui_kittest::Harness<'static, WordApp>) -> bool {
+        let text = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Typing"));
+        h.output().shapes.iter().any(text)
+    }
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Hello"})).unwrap();
+    // Motion on and short frames, so a pass is a sliver of the exit fade (the harness runs with motion off).
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(0.005).build_ui_state(app_frame, a);
+    h.ctx.global_style_mut(|s| s.animation_time = 0.3);
+    crate::test_harness::frames(&mut h, 6);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Undo History").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(drawn(&h), "the open list names the step");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Undo History").click();
+    crate::test_harness::frames(&mut h, 1);
+    assert!(!h.state().chrome.undo, "the arrow closed the list");
+    assert!(drawn(&h), "the fading list keeps its rows");
+}
+
 /// #3040: clicking a row in the Undo History popover undoes the step and returns keyboard focus
 /// to the document so typing continues immediately.
 #[test]

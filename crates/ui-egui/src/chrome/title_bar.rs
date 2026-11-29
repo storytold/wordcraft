@@ -167,11 +167,11 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
     if out.response.clicked() {
         open = !open;
     }
-    // Build the history rows only when the popover is about to show; idle frames skip allocating/localizing them.
-    let labels = if open { undo_list_rows(app) } else { Vec::new() };
     let mut mark = app.chrome.undo_mark;
     let mut picked = None;
     Popover::new(tl!("Undo History").to_string(), Bind::bound(&mut open)).opened_by(&out.response).show(ui, |ui, cx| {
+        // Built inside the body: it only runs while the popover shows, including its exit fade, which keeps its rows.
+        let labels = undo_list_rows(app);
         let rows = UndoRows::new(&labels);
         // A collection owns its scroll: the popover's body scrolls, so the list caps its rows and scrolls the rest.
         let events = UndoList::new(tl!("Undo History").to_string())
