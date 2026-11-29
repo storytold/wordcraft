@@ -213,7 +213,7 @@ pub(crate) fn attach_vml_shapes(bytes: &[u8], password: Option<&str>, doc: &mut 
     }
 
     let mut depth = 0usize;
-    while !nested_stories.is_empty() && depth < 8 {
+    while !nested_stories.is_empty() && depth < wordcraft_doc::MAX_STORY_DEPTH {
         let batch = std::mem::take(&mut nested_stories);
         for (txbx_el, story_id) in batch {
             let Some(mut part) = doc.parts.remove(&story_id) else { continue };
