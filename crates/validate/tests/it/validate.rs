@@ -682,7 +682,7 @@ fn xml_doctype_batch2b_diagram_data_grades_error_observed_while_definitions_warn
         assert_eq!((finding.severity, finding.evidence), (severity, evidence), "{data_part} ({declaration})");
     }
 
-    // Batch 2b measured external form tolerated on Windows and web for all three diagram definitions.
+    // Batch 2b measured external SYSTEM form tolerated on Windows and web for all three diagram definitions (external PUBLIC is unmeasured and remains Warning/ByConstruction).
     for (part, root, kind) in [
         ("word/diagrams/layout1.xml", "layoutDef", "diagramLayout"),
         ("word/diagrams/colors1.xml", "colorsDef", "diagramColors"),
