@@ -1,13 +1,23 @@
-//! Preserves legacy VML (`w:pict`) shapes across DOCX read and write so text-only edits
-//! (including in-place tracked revisions from Compare) do not convert VML shapes to DrawingML
-//! or introduce attributes absent from the input.
+//! Preserves relationship-free legacy VML (`w:pict`) shapes across DOCX read and write (main
+//! body, headers, footers, and nested textboxes) so text-only edits — including in-place tracked
+//! revisions from Compare — do not convert VML shapes to DrawingML or introduce attributes absent
+//! from the input.
+//!
+//! Scope limits:
+//! - Shapes whose outer VML shell carries relationship attributes (e.g. `<v:fill r:id="…"/>`
+//!   image fills) are deliberately excluded from template splicing and fall back to the ordinary
+//!   `craft-docx` writer, matching upstream behaviour with no dangling relationships.
+//! - Textbox content (`<w:txbxContent>`) is freshly serialized by `craft-docx` on every save so
+//!   edits, tracked changes, hyperlinks and nested shapes remain valid; consequently paragraph/run
+//!   `w:rsid*` provenance and `xml:space` attributes inside textboxes follow `craft-docx`.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_docx::{DocxError, Flavor};
 use craft_xml::{Canonical, El, Limits, Node, Options};
 use wordcraft_doc::connector::VmlShape;
-use wordcraft_doc::{Block, Document, InlineObject, TextBody};
+use wordcraft_doc::{Block, Document, InlineObject, PartKind, TextBody};
 
 /// Maximum serialized byte size of one preserved VML shape shell (`before_txbx + after_txbx`).
 const MAX_VML_SHELL_BYTES: usize = 64 * 1024;
@@ -153,8 +163,9 @@ fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
 // READ: attach preserved VML templates from the original DOCX package
 // ---------------------------------------------------------------------------
 
-/// Inspect the source DOCX package and attach preserved `<w:pict>` templates to legacy VML shapes
-/// in `doc` so saving writes them back as VML rather than DrawingML.
+/// Inspect the source DOCX package and attach preserved `<w:pict>` templates to relationship-free
+/// legacy VML shapes in `doc` (main body, headers, footers, and nested textboxes) so saving writes
+/// them back as VML rather than DrawingML.
 pub(crate) fn attach_vml_shapes(bytes: &[u8], password: Option<&str>, doc: &mut Document) {
     if !doc_has_shapes(doc) {
         return;
@@ -178,7 +189,9 @@ pub(crate) fn attach_vml_shapes(bytes: &[u8], password: Option<&str>, doc: &mut 
     let Ok(Some(xml_bytes)) = archive.read(&main_part, craft_docx::MAX_XML_FILE as u64) else {
         return;
     };
-    if !bytes_contain(&xml_bytes, b"pict") {
+    let has_hf_shapes = doc.parts.values().any(|p| matches!(p.kind, PartKind::Header | PartKind::Footer) && blocks_have_shape(&p.blocks));
+    let body_has_pict = bytes_contain(&xml_bytes, b"pict");
+    if !body_has_pict && !has_hf_shapes {
         return;
     }
     let canonical = Canonical::new(CANONICAL_NS);
@@ -190,9 +203,14 @@ pub(crate) fn attach_vml_shapes(bytes: &[u8], password: Option<&str>, doc: &mut 
         return;
     };
     let mut nested_stories: Vec<(El, u32)> = Vec::new();
-    let mut body = std::mem::take(&mut doc.body);
-    attach_blocks(body_el, &mut body, &doc.parts, &mut nested_stories, 0);
-    doc.body = body;
+    if body_has_pict {
+        let mut body = std::mem::take(&mut doc.body);
+        attach_blocks(body_el, &mut body, &doc.parts, &mut nested_stories, 0);
+        doc.body = body;
+    }
+    if has_hf_shapes {
+        attach_header_footer_shapes(&mut archive, &main_part, body_el, &opts, doc, &mut nested_stories);
+    }
 
     let mut depth = 0usize;
     while !nested_stories.is_empty() && depth < 8 {
@@ -204,6 +222,138 @@ pub(crate) fn attach_vml_shapes(bytes: &[u8], password: Option<&str>, doc: &mut 
         }
         depth += 1;
     }
+}
+
+/// Attach preserved VML templates to header and footer parts referenced by `<w:sectPr>` elements.
+fn attach_header_footer_shapes(
+    archive: &mut craft_zip::Archive<'_>,
+    main_part: &str,
+    body_el: &El,
+    opts: &Options<'_>,
+    doc: &mut Document,
+    nested_stories: &mut Vec<(El, u32)>,
+) {
+    let rels = read_part_rels(archive, main_part);
+    if rels.is_empty() {
+        return;
+    }
+    let mut targets: Vec<(String, u32)> = Vec::new();
+    let mut seen_parts: HashSet<u32> = HashSet::new();
+
+    // Collect non-last section breaks paired with their model paragraphs.
+    let mut xml_blocks = Vec::new();
+    collect_block_els(body_el, &mut xml_blocks, 0);
+    if xml_blocks.len() == doc.body.len() {
+        for (xml_b, model_b) in xml_blocks.into_iter().zip(&doc.body) {
+            if xml_b.name == "w:p"
+                && let Block::Para(p) = &**model_b
+                && let Some(sec) = &p.section
+                && let Some(sect_pr) = xml_b.child("w:pPr").and_then(|pr| pr.child("w:sectPr"))
+            {
+                collect_sect_hf_targets(sect_pr, sec, &rels, &mut seen_parts, &mut targets);
+            }
+        }
+    }
+    if let Some(sect_pr) = body_el.child("w:sectPr") {
+        collect_sect_hf_targets(sect_pr, &doc.last_section, &rels, &mut seen_parts, &mut targets);
+    }
+
+    for (part_path, part_id) in targets {
+        let Ok(Some(hf_bytes)) = archive.read(&part_path, craft_docx::MAX_XML_FILE as u64) else {
+            continue;
+        };
+        if !bytes_contain(&hf_bytes, b"pict") {
+            continue;
+        }
+        let Ok(hf_root) = opts.parse(&hf_bytes) else {
+            continue;
+        };
+        let Some(mut part) = doc.parts.remove(&part_id) else {
+            continue;
+        };
+        attach_blocks(&hf_root, &mut part.blocks, &doc.parts, nested_stories, 0);
+        doc.parts.insert(part_id, part);
+    }
+}
+
+fn collect_sect_hf_targets(
+    sect_pr: &El,
+    sec: &wordcraft_doc::section::SectionProps,
+    rels: &HashMap<String, String>,
+    seen_parts: &mut HashSet<u32>,
+    targets: &mut Vec<(String, u32)>,
+) {
+    for child in sect_pr.elements() {
+        let set = match child.name.as_str() {
+            "w:headerReference" => &sec.headers,
+            "w:footerReference" => &sec.footers,
+            _ => continue,
+        };
+        let part_id = match child.attr("w:type").unwrap_or("default") {
+            "first" => set.first,
+            "even" => set.even,
+            _ => set.default,
+        };
+        let Some(part_id) = part_id else { continue };
+        let Some(rid) = child.attr("r:id") else { continue };
+        let Some(path) = rels.get(rid) else { continue };
+        if seen_parts.insert(part_id) {
+            targets.push((path.clone(), part_id));
+        }
+    }
+}
+
+/// Read internal relationships for `part_path` (e.g. `word/document.xml` ->
+/// `word/_rels/document.xml.rels`), resolving targets to normalized archive paths.
+fn read_part_rels(archive: &mut craft_zip::Archive<'_>, part_path: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let (dir, file) = match part_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", part_path),
+    };
+    let rels_path = if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") };
+    let Ok(Some(rels_bytes)) = archive.read(&rels_path, craft_docx::MAX_XML_FILE as u64) else {
+        return out;
+    };
+    let Ok(root) = Options::local().with_limits(xml_limits()).parse(&rels_bytes) else {
+        return out;
+    };
+    for rel in root.children("Relationship") {
+        if rel.attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("external")) {
+            continue;
+        }
+        let (Some(id), Some(target)) = (rel.attr("Id"), rel.attr("Target")) else {
+            continue;
+        };
+        if let Some(resolved) = resolve_rel_target(dir, target) {
+            out.insert(id.to_string(), resolved);
+        }
+    }
+    out
+}
+
+/// Resolve an OOXML relationship `target` relative to `base_dir`, rejecting paths that escape the
+/// archive root.
+fn resolve_rel_target(base_dir: &str, target: &str) -> Option<String> {
+    let clean = target.replace('\\', "/");
+    let raw = if let Some(abs) = clean.strip_prefix('/') {
+        abs.to_string()
+    } else if base_dir.is_empty() {
+        clean
+    } else {
+        format!("{base_dir}/{clean}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Resolve the main document part path from `_rels/.rels`.
@@ -325,6 +475,7 @@ fn attach_blocks(
 struct VmlCandidate {
     before_txbx: String,
     after_txbx: Option<String>,
+    canonical_shell: String,
     txbx_el: Option<El>,
 }
 
@@ -356,7 +507,12 @@ fn attach_para(
         let body = story_id.and_then(|id| parts.get(&id)).map(|p| p.body);
         let Some(baseline) = shape_baseline(obj, body) else { continue };
         if let InlineObject::Shape { extra, .. } = obj {
-            extra.vml = Some(Arc::new(VmlShape { before_txbx: cand.before_txbx, after_txbx: cand.after_txbx, baseline }));
+            extra.vml = Some(Arc::new(VmlShape {
+                before_txbx: cand.before_txbx,
+                after_txbx: cand.after_txbx,
+                baseline,
+                canonical_shell: cand.canonical_shell,
+            }));
         }
         if let (Some(txbx_el), Some(id)) = (cand.txbx_el, story_id) {
             nested_stories.push((txbx_el, id));
@@ -591,12 +747,155 @@ fn build_vml_candidate(pict: &El, shape: &El, multi: bool, txbx_el: Option<El>) 
     if xml.len() > MAX_VML_SHELL_BYTES {
         return None;
     }
+    let canonical_shell = canonicalize_vml_el(&cloned_pict, 0).to_xml();
     if let Some(txbx_el) = txbx_el {
         let (before, after) = xml.split_once(TXBX_SLOT_XML)?;
-        Some(VmlCandidate { before_txbx: before.to_string(), after_txbx: Some(after.to_string()), txbx_el: Some(txbx_el) })
+        Some(VmlCandidate { before_txbx: before.to_string(), after_txbx: Some(after.to_string()), canonical_shell, txbx_el: Some(txbx_el) })
     } else {
-        Some(VmlCandidate { before_txbx: xml, after_txbx: None, txbx_el: None })
+        Some(VmlCandidate { before_txbx: xml, after_txbx: None, canonical_shell, txbx_el: None })
     }
+}
+
+/// Produce a canonicalized clone of a namespace-canonicalized VML `<w:pict>` shell so semantically
+/// equivalent markup (reordered attributes, reordered/spaced CSS `style` declarations, equivalent
+/// numeric literals like `80pt` vs `80.0pt`, or equivalent VML booleans like `f` vs `false`) yields
+/// the exact same string while preserving every real attribute/property distinction.
+fn canonicalize_vml_el(el: &El, depth: usize) -> El {
+    let mut out = El::new(&el.name);
+    if depth > MAX_WALK_DEPTH {
+        return out;
+    }
+    let mut attrs: Vec<(String, String)> =
+        el.attrs.iter().filter(|(k, _)| k != "xmlns" && !k.starts_with("xmlns:")).map(|(k, v)| (k.clone(), canonicalize_vml_attr(k, v))).collect();
+    attrs.sort();
+    out.attrs = attrs;
+    let preserve_ws = matches!(el.name.as_str(), "w:t" | "w:delText");
+    for child in &el.children {
+        match child {
+            Node::El(c) => out.children.push(Node::El(canonicalize_vml_el(c, depth + 1))),
+            Node::Text(t) => {
+                if preserve_ws || !t.trim().is_empty() {
+                    out.children.push(Node::Text(t.clone()));
+                }
+            }
+            Node::CData(t) => out.children.push(Node::CData(t.clone())),
+            Node::Pi { .. } => out.children.push(child.clone()),
+            Node::Comment(_) => {}
+        }
+    }
+    out
+}
+
+fn canonicalize_vml_attr(key: &str, val: &str) -> String {
+    match key {
+        "style" => canonicalize_vml_style(val),
+        "filled" | "stroked" | "insetpen" | "on" | "shadowed" | "o:allowincell" | "o:allowoverlap" | "o:hr" | "o:preferrelative" => {
+            canonicalize_vml_bool(val)
+        }
+        "strokeweight" | "arcsize" | "opacity" | "o:opacity2" | "miterlimit" | "inset" | "coordsize" | "coordorigin" => canonicalize_css_value(val),
+        "fillcolor" | "strokecolor" | "color" | "color2" => canonicalize_color_token(val.trim()),
+        _ => val.to_string(),
+    }
+}
+
+fn canonicalize_vml_bool(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("t") || trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+        "t".to_string()
+    } else if trimmed.eq_ignore_ascii_case("f") || trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+        "f".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn canonicalize_vml_style(style: &str) -> String {
+    let mut decls: BTreeMap<String, String> = BTreeMap::new();
+    for raw in style.split(';') {
+        let Some((prop, val)) = raw.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim().to_ascii_lowercase();
+        let val = canonicalize_css_value(val);
+        if !prop.is_empty() && !val.is_empty() {
+            decls.insert(prop, val);
+        }
+    }
+    let mut out = String::new();
+    for (idx, (k, v)) in decls.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(';');
+        }
+        out.push_str(&k);
+        out.push(':');
+        out.push_str(&v);
+    }
+    out
+}
+
+fn canonicalize_css_value(val: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in val.split(',') {
+        let tokens: Vec<String> = seg.split_ascii_whitespace().map(canonicalize_css_token).collect();
+        parts.push(tokens.join(" "));
+    }
+    parts.join(",")
+}
+
+fn canonicalize_css_token(tok: &str) -> String {
+    if tok.starts_with('#') {
+        return canonicalize_color_token(tok);
+    }
+    if let Some(norm) = canonicalize_number_unit(tok) {
+        return norm;
+    }
+    tok.to_string()
+}
+
+fn canonicalize_color_token(tok: &str) -> String {
+    if let Some(hex) = tok.strip_prefix('#')
+        && (hex.len() == 3 || hex.len() == 6)
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("#{}", hex.to_ascii_lowercase());
+    }
+    tok.to_string()
+}
+
+fn canonicalize_number_unit(tok: &str) -> Option<String> {
+    let bytes = tok.as_bytes();
+    let mut pos = 0usize;
+    if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+        pos += 1;
+    }
+    let int_start = pos;
+    while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+        pos += 1;
+    }
+    let int_digits = pos - int_start;
+    let mut frac_digits = 0usize;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+            pos += 1;
+        }
+        frac_digits = pos - frac_start;
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    let num_str = tok.get(..pos)?;
+    let unit = tok.get(pos..)?;
+    if !unit.bytes().all(|b| b.is_ascii_alphabetic() || b == b'%') {
+        return None;
+    }
+    let n: f64 = num_str.parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let n = if n == 0.0 { 0.0 } else { n };
+    if unit.is_empty() { Some(format!("{n}")) } else { Some(format!("{n}{}", unit.to_ascii_lowercase())) }
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +1016,7 @@ fn rewrite_zip_vml(docx_bytes: &[u8], prefix: &str, table: &[VmlShape]) -> Resul
             if let Ok(mut root) = opts.parse(&data)
                 && rewrite_el(&mut root, prefix, table, 0)
             {
+                deduplicate_vml_ids(&mut root);
                 ensure_vml_namespaces(&mut root);
                 let mut out = String::with_capacity(data.len());
                 out.push_str(craft_xml::DECL_STANDALONE);
@@ -815,4 +1115,170 @@ fn find_outer_txbx_content(el: &El, depth: usize) -> Option<&El> {
         return Some(el);
     }
     el.elements().find_map(|c| find_outer_txbx_content(c, depth + 1))
+}
+
+#[derive(Default)]
+struct VmlIdUsage {
+    id_counts: HashMap<String, usize>,
+    spid_counts: HashMap<String, usize>,
+    used_ids: HashSet<String>,
+    used_spids: HashSet<String>,
+    live_ids: HashSet<String>,
+    live_spids: HashSet<String>,
+}
+
+struct VmlIdDedup {
+    used_ids: HashSet<String>,
+    used_spids: HashSet<String>,
+    live_ids: HashSet<String>,
+    live_spids: HashSet<String>,
+    claimed_ids: HashSet<String>,
+    claimed_spids: HashSet<String>,
+}
+
+/// Ensure every VML element (`v:*`) in one XML part has a unique `id` and `o:spid` so wholesale
+/// compare replacements (or pasted copies) never emit duplicate shape IDs in the same part. When a
+/// deleted copy (`<w:del>`) collides with a live or inserted copy, the live/inserted copy keeps the
+/// original identifier and the deleted copy receives a unique suffix.
+fn deduplicate_vml_ids(root: &mut El) {
+    let mut usage = VmlIdUsage::default();
+    collect_vml_id_usage(root, false, &mut usage, 0);
+    if !usage.id_counts.values().any(|&c| c > 1) && !usage.spid_counts.values().any(|&c| c > 1) {
+        return;
+    }
+    let mut state = VmlIdDedup {
+        used_ids: usage.used_ids,
+        used_spids: usage.used_spids,
+        live_ids: usage.live_ids,
+        live_spids: usage.live_spids,
+        claimed_ids: HashSet::new(),
+        claimed_spids: HashSet::new(),
+    };
+    dedup_vml_el(root, false, &mut state, 0);
+}
+
+fn collect_vml_id_usage(el: &El, in_del: bool, usage: &mut VmlIdUsage, depth: usize) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
+    let in_del = in_del || matches!(el.name.as_str(), "w:del" | "w:moveFrom");
+    if el.name.starts_with("v:") {
+        if let Some(id) = el.attr("id").filter(|s| !s.is_empty()) {
+            *usage.id_counts.entry(id.to_string()).or_insert(0) += 1;
+            usage.used_ids.insert(id.to_string());
+            if !in_del {
+                usage.live_ids.insert(id.to_string());
+            }
+        }
+        if let Some(spid) = el.attr("o:spid").filter(|s| !s.is_empty()) {
+            *usage.spid_counts.entry(spid.to_string()).or_insert(0) += 1;
+            usage.used_spids.insert(spid.to_string());
+            if !in_del {
+                usage.live_spids.insert(spid.to_string());
+            }
+        }
+    }
+    for child in el.elements() {
+        collect_vml_id_usage(child, in_del, usage, depth + 1);
+    }
+}
+
+fn dedup_vml_el(el: &mut El, in_del: bool, state: &mut VmlIdDedup, depth: usize) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
+    let in_del = in_del || matches!(el.name.as_str(), "w:del" | "w:moveFrom");
+    if el.name == "w:pict" {
+        let mut type_renames: HashMap<String, String> = HashMap::new();
+        for child in el.elements_mut() {
+            if child.name == "v:shapetype"
+                && let Some(old_id) = child.attr("id").filter(|s| !s.is_empty()).map(str::to_string)
+            {
+                let collides = (in_del && state.live_ids.contains(&old_id)) || !state.claimed_ids.insert(old_id.clone());
+                if collides {
+                    let new_id = mint_unique_id(&old_id, in_del, &mut state.used_ids);
+                    set_attr(child, "id", new_id.clone());
+                    type_renames.insert(old_id, new_id);
+                }
+            }
+        }
+        if !type_renames.is_empty() {
+            rewrite_local_shapetype_refs(el, &type_renames, 0);
+        }
+    } else if el.name.starts_with("v:") && el.name != "v:shapetype" {
+        if let Some(old_id) = el.attr("id").filter(|s| !s.is_empty()).map(str::to_string) {
+            let collides = (in_del && state.live_ids.contains(&old_id)) || !state.claimed_ids.insert(old_id.clone());
+            if collides {
+                let new_id = mint_unique_id(&old_id, in_del, &mut state.used_ids);
+                set_attr(el, "id", new_id);
+            }
+        }
+        if let Some(old_spid) = el.attr("o:spid").filter(|s| !s.is_empty()).map(str::to_string) {
+            let collides = (in_del && state.live_spids.contains(&old_spid)) || !state.claimed_spids.insert(old_spid.clone());
+            if collides {
+                let new_spid = mint_unique_spid(&old_spid, in_del, &mut state.used_spids);
+                set_attr(el, "o:spid", new_spid);
+            }
+        }
+    }
+    for child in el.elements_mut() {
+        dedup_vml_el(child, in_del, state, depth + 1);
+    }
+}
+
+fn rewrite_local_shapetype_refs(el: &mut El, renames: &HashMap<String, String>, depth: usize) {
+    if depth > MAX_WALK_DEPTH || el.name == "w:txbxContent" {
+        return;
+    }
+    if el.name.starts_with("v:")
+        && el.name != "v:shapetype"
+        && let Some(ty) = el.attr("type").map(str::to_string)
+    {
+        let trimmed = ty.trim();
+        let (has_hash, key) = match trimmed.strip_prefix('#') {
+            Some(rest) => (true, rest),
+            None => (false, trimmed),
+        };
+        if let Some(new_id) = renames.get(key) {
+            let updated = if has_hash { format!("#{new_id}") } else { new_id.clone() };
+            set_attr(el, "type", updated);
+        }
+    }
+    for child in el.elements_mut() {
+        rewrite_local_shapetype_refs(child, renames, depth + 1);
+    }
+}
+
+fn set_attr(el: &mut El, key: &str, val: String) {
+    if let Some((_, existing)) = el.attrs.iter_mut().find(|(k, _)| k == key) {
+        *existing = val;
+    } else {
+        el.attrs.push((key.to_string(), val));
+    }
+}
+
+fn mint_unique_id(base: &str, in_del: bool, used: &mut HashSet<String>) -> String {
+    let mut n = if in_del { 1u32 } else { 2u32 };
+    loop {
+        let candidate = if in_del { format!("{base}_del{n}") } else { format!("{base}_{n}") };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn mint_unique_spid(base: &str, in_del: bool, used: &mut HashSet<String>) -> String {
+    if let Some(rest) = base.strip_prefix("_x0000_s")
+        && let Ok(mut num) = rest.parse::<u64>()
+    {
+        loop {
+            num = num.saturating_add(1);
+            let candidate = format!("_x0000_s{num}");
+            if used.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+    mint_unique_id(base, in_del, used)
 }

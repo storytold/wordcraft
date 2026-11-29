@@ -2884,7 +2884,7 @@ fn vml_preset_shape_survives_saving() {
         "{:?}",
         paras(&again)[0].objects
     );
-    // Once a non-text property is edited, saving falls back to the DrawingML preset.
+    // Once a non-text property is edited, saving falls back to the DrawingML preset with full fidelity.
     let mut edited = doc;
     if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut edited.body[0])
         && let InlineObject::Shape { w, .. } = &mut p.objects[0]
@@ -2895,6 +2895,22 @@ fn vml_preset_shape_survives_saving() {
     let mut z = craft_zip::Archive::open(&edited_saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
     let edited_xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
     assert!(edited_xml.contains(r#"prst="rightArrow""#), "{edited_xml}");
+    let edited_again = wordcraft_docx::read(&edited_saved).unwrap();
+    assert!(
+        matches!(
+            &paras(&edited_again)[0].objects[..],
+            [InlineObject::Shape {
+                kind: ShapeKind::Arrow,
+                w: 140.0,
+                h: 40.0,
+                fill: Some(Fill::Solid { color: Rgb(0xFF, 0xA5, 0x00), .. }),
+                stroke: Some(Rgb::BLACK),
+                ..
+            }]
+        ),
+        "{:?}",
+        paras(&edited_again)[0].objects
+    );
 }
 
 /// #1377 / #6257: a VML preset drawn as its nearest shape (a left arrow, `o:spt` 66) stays VML
@@ -2926,6 +2942,15 @@ fn vml_nearest_preset_shape_survives_saving() {
     let mut z = craft_zip::Archive::open(&edited_saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
     let edited_xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
     assert!(edited_xml.contains(r#"prst="leftArrow""#), "{edited_xml}");
+    let edited_again = wordcraft_docx::read(&edited_saved).unwrap();
+    assert!(
+        matches!(
+            &paras(&edited_again)[0].objects[..],
+            [InlineObject::Shape { kind: ShapeKind::ArrowLeft, w: 80.0, h: 20.0, fill: Some(Fill::Solid { color: Rgb(0xFF, 0xA5, 0x00), .. }), .. }]
+        ),
+        "{:?}",
+        paras(&edited_again)[0].objects
+    );
 }
 
 /// #743: a cover page from Word: a group holding a rectangle filled through its style, a
