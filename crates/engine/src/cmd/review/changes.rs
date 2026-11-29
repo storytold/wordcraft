@@ -25,6 +25,35 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
+/// Removes a resolved empty paragraph when no paragraph follows it (`!has_next_para`):
+/// - before a table (unless preceded by another table, so adjacent tables stay separated), or
+/// - at the end of a container when preceded by a paragraph (so the container stays non-empty and
+///   never ends with a table or a surviving section break whose final section would become empty).
+fn remove_resolved_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
+    if !s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none()) {
+        return Ok(false);
+    }
+    let idx = path.last();
+    let next = s.doc.block(story, &path.with_last(idx.saturating_add(1)));
+    let prev = idx.checked_sub(1).and_then(|i| s.doc.block(story, &path.with_last(i)));
+    let can_remove = match next {
+        Some(wordcraft_doc::Block::Table(_)) => !matches!(prev, Some(wordcraft_doc::Block::Table(_))),
+        None => matches!(
+            prev,
+            Some(wordcraft_doc::Block::Para(prev_p))
+                if !(story == StoryRef::Body && path.0.len() == 1 && prev_p.section.is_some())
+                    || (prev_p.mark.del.is_some() && accept)
+                    || (prev_p.mark.ins.is_some() && !accept)
+        ),
+        Some(wordcraft_doc::Block::Para(_)) => true,
+    };
+    if !can_remove {
+        return Ok(false);
+    }
+    s.doc.remove_block(story, path)?;
+    Ok(true)
+}
+
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change.
 fn resolve_para(
@@ -53,19 +82,22 @@ fn resolve_para(
     }
     // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
     // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
-    // whole, so the next one keeps its own style and numbering, as in Word. The mark at the end
-    // of a story or cell can't go, so it just stops being a revision. An empty paragraph whose
-    // mark carries a section break goes whole too: its section joins the following one, as when
-    // the break is deleted (#5667). Joining instead gave the next paragraph its properties.
+    // whole, so the next one keeps its own style and numbering, as in Word. The sole paragraph of
+    // a story or cell can't go, so it just stops being a revision. An empty paragraph (or a final
+    // paragraph with no following paragraph to join) whose mark carries a section break drops its
+    // break first so its section joins the following one (#5667).
     if (del.is_some() && accept) || (ins.is_some() && !accept) {
-        let sectioned = story == StoryRef::Body
+        let has_next = crate::cmd::has_next_para(s, story, path);
+        let drop_section = story == StoryRef::Body
             && path.0.len() == 1
-            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
-        if sectioned {
+            && s.doc.para(story, path).is_some_and(|p| p.section.is_some() && (p.is_empty() || !has_next));
+        if drop_section {
             s.doc.remove_section_break(path.last());
         }
-        if crate::cmd::remove_empty_para(s, story, path)? || crate::cmd::join_next_para(s, story, path)? {
+        if crate::cmd::remove_empty_para(s, story, path)?
+            || crate::cmd::join_next_para(s, story, path)?
+            || remove_resolved_empty_para(s, story, path, accept)?
+        {
             return Ok(());
         }
     }

@@ -430,9 +430,11 @@ fn merge_matched_section(doc: &mut Document, sa: &SectionProps, sb: &SectionProp
 
 /// Reconciles `p.section` for a matched top-level paragraph pair `(pa, pb)`.
 ///
-/// Returns an optional trailing empty deleted section-break paragraph when `pa` carried a section
-/// break that `pb` removed, so Accept All absorbs `pa`'s surviving headers and Reject All restores
-/// the break.
+/// When `pa` carried an inline section break that `pb` removed, keeps `sa` on `p` with a deleted
+/// paragraph mark and returns a trailing empty separator paragraph with an inserted paragraph mark:
+/// Reject All drops the separator and restores the break on `p` itself, while Accept All joins `p`
+/// with the separator (absorbing `sa` into the following section without merging the next
+/// surviving paragraph into `p`).
 fn apply_matched_section(
     doc: &mut Document,
     pa: &Paragraph,
@@ -451,14 +453,17 @@ fn apply_matched_section(
             None
         }
         (Some(sa), None) => {
-            p.section = None;
-            let mut brk = Paragraph::new();
-            brk.mark.del = Some(ctx.del);
-            brk.section = Some(Box::new(SectionProps { fmt_change: None, ..sa.clone() }));
+            p.section = Some(Box::new(SectionProps { fmt_change: None, ..sa.clone() }));
+            p.mark.ins = None;
+            p.mark.del = Some(ctx.del);
+            let mut sep = Paragraph::new();
+            let src = if ctx.plain_revised { pa } else { pb };
+            sep.props = src.props.formatting();
+            sep.mark = CharProps { ins: Some(ctx.ins), ..strip_char_revisions(&src.mark) };
             if count_change {
                 ctx.changes = ctx.changes.saturating_add(1);
             }
-            Some(brk)
+            Some(sep)
         }
         (None, Some(sb)) => {
             p.section = Some(Box::new(sanitize_inserted_section(sb)));
@@ -477,7 +482,8 @@ fn is_empty_section_break(b: Option<&Block>) -> bool {
 }
 
 /// Applies section reconciliation for a matched paragraph pair `(pa, pb)` onto `p`, pushes `p`
-/// (and any split-out deleted section break) into `out`, and records break indices in `body_trace`.
+/// (and any inserted paragraph-mark separator for a removed inline break) into `out`, and records
+/// break indices in `body_trace`.
 fn push_matched_para(
     doc: &mut Document,
     (pa, pb): (&Paragraph, &Paragraph),
@@ -486,19 +492,15 @@ fn push_matched_para(
     (out, mut body_trace): (&mut Vec<Arc<Block>>, Option<&mut BodySectionTrace>),
     ctx: &mut DiffCtx<'_>,
 ) {
-    let extra_brk = if body_trace.is_some() { apply_matched_section(doc, pa, pb, &mut p, ctx, count_change) } else { None };
+    let extra_sep = if body_trace.is_some() { apply_matched_section(doc, pa, pb, &mut p, ctx, count_change) } else { None };
     if let Some(trace) = body_trace.as_deref_mut()
         && pa.section.is_some()
-        && extra_brk.is_none()
     {
         trace.out_breaks.push((out.len(), old_idx));
     }
     out.push(para_block(p));
-    if let Some(brk) = extra_brk {
-        if let Some(trace) = body_trace {
-            trace.out_breaks.push((out.len(), old_idx));
-        }
-        out.push(para_block(brk));
+    if let Some(sep) = extra_sep {
+        out.push(para_block(sep));
     }
 }
 
