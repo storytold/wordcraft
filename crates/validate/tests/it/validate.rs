@@ -866,6 +866,123 @@ fn xml_doctype_ambiguous_rels_owner_grades_warning_by_construction() {
 }
 
 #[test]
+fn xml_doctype_classificationlabels_external_public_warns_while_system_errors() {
+    let part = "docMetadata/LabelInfo.xml";
+    let content_type = "application/vnd.ms-office.classificationlabels+xml";
+    let xml = r#"<clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>"#;
+
+    // Batch 3 (#7735, 2026-11-28): PUBLIC is tolerated on both Windows and web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(
+            part,
+            content_type,
+            format!(r#"<!DOCTYPE clbl:labelList PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">{xml}"#),
+        );
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{part} PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    // Batch 2a (#7735, 2026-11-28): SYSTEM is refused on Word for the web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(part, content_type, format!(r#"<!DOCTYPE clbl:labelList SYSTEM "wordcraft-test.dtd">{xml}"#));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{part} SYSTEM: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+}
+
+#[test]
+fn xml_doctype_webextension_external_public_warns_while_system_errors() {
+    let part = "word/webextensions/webextension1.xml";
+    let content_type = "application/vnd.ms-office.webextension+xml";
+    let xml = r#"<we:webextension xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11"/>"#;
+
+    // Batch 3 (#7735, 2026-11-28): PUBLIC is tolerated on both Windows and web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(
+            part,
+            content_type,
+            format!(r#"<!DOCTYPE we:webextension PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">{xml}"#),
+        );
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{part} PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    // Batch 2a (#7735, 2026-11-28): SYSTEM is refused on Word for the web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(part, content_type, format!(r#"<!DOCTYPE we:webextension SYSTEM "wordcraft-test.dtd">{xml}"#));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{part} SYSTEM: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+}
+
+#[test]
+fn xml_doctype_other_promoted_external_public_cells_grade_error_observed() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let rels_public = r#"<!DOCTYPE Relationships PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">"#;
+
+    // Other promoted part roles retain Error/Observed under PUBLIC syntax (batch 3).
+    for (part, content_type, root, xml) in [
+        ("word/header1.xml", CT_HEADER, "w:hdr", format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#)),
+        ("word/commentsExtended.xml", CT_COMMENTS_EXT, "w15:commentsEx", format!(r#"<w15:commentsEx xmlns:w15="{W15_NS}"/>"#)),
+        (
+            "word/diagrams/data1.xml",
+            "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+            "dgm:dataModel",
+            r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>"#.into(),
+        ),
+    ] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(part, content_type, format!(r#"<!DOCTYPE {root} PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">{xml}"#));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{part} PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{part} PUBLIC");
+    }
+
+    // Promoted relationships External PUBLIC cases retain Error/Observed (batch 3).
+    {
+        let mut doc = Doc::minimal();
+        let original = doc.get("_rels/.rels").to_vec();
+        doc.set("_rels/.rels", with_doctype(original, rels_public));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "_rels/.rels PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("_rels/.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("word/header1.xml", CT_HEADER, format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#));
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), rels_public));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "header rels PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+    {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rFn" Type="{REL_NS}/footnotes" Target="footnotes.xml"/>"#));
+        doc.add_with_override("word/footnotes.xml", CT_FOOTNOTES, format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
+        doc.set("word/_rels/footnotes.xml.rels", with_doctype(rels_xml(""), rels_public));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "footnotes rels PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/footnotes.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+}
+
+#[test]
 fn xml_doctype_evidence_survives_a_document_profile_gate_or_encoding_error() {
     let mut doc = Doc::minimal();
     let strict = document_xml("<w:p/>");

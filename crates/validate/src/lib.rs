@@ -841,7 +841,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
         collections: "field.bytes*1,field.content_types*3,field.entries*1";
         scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 102 part-role and declaration-form combinations, 90 with an adverse outcome and 12 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external identifier forms (Mac leg still owed for external), and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix contains 126 part-role and declaration-form combinations (102 from the earlier series and #7735 batches 1–2b, plus 24 External PUBLIC variants in batch 3), 112 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external identifier forms (Mac leg still owed for external), XHTML altChunk in external identifier form without an internal subset, and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -867,7 +867,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     || rels_owner
                         .as_ref()
                         .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
-                || (form == ExternalOnly
+                || (matches!(form, ExternalOnly(_))
                     && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
                     && alt_chunk_targets
                         .get_or_insert_with(|| relationship_targets(pkg, "aFChunk"))
@@ -898,7 +898,8 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                                     | package::COMMENTS_CONTENT_TYPE
                             )
                         )
-                        || (form == ExternalOnly && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
+                        || (matches!(form, ExternalOnly(_))
+                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
                 }
                 (_, Some(_)) => false,
                 (_, None) => {
@@ -951,37 +952,42 @@ fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
 
 /// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
 fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
-    if form == scan::DoctypeForm::Other {
+    use scan::{DoctypeForm, ExternalIdSyntax};
+
+    if form == DoctypeForm::Other {
         return false;
     }
     // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
     if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
         return true;
     }
-    matches!(
-        content_type,
+    match content_type {
         Some(
             package::STYLES_CONTENT_TYPE
-                | package::FONT_TABLE_CONTENT_TYPE
-                | package::THEME_CONTENT_TYPE
-                | package::NUMBERING_CONTENT_TYPE
-                | "application/vnd.ms-word.stylesWithEffects+xml"
-                | package::HEADER_CONTENT_TYPE
-                | package::FOOTER_CONTENT_TYPE
-                | package::FOOTNOTES_CONTENT_TYPE
-                | package::ENDNOTES_CONTENT_TYPE
-                | package::COMMENTS_CONTENT_TYPE
-                | package::GLOSSARY_CONTENT_TYPE
-                | package::CHART_CONTENT_TYPE
-                | package::COMMENTS_EXTENDED_CONTENT_TYPE
-                | package::COMMENTS_IDS_CONTENT_TYPE
-                | package::PEOPLE_CONTENT_TYPE
-                | "application/vnd.openxmlformats-package.core-properties+xml"
-                | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
-                | "application/vnd.ms-office.classificationlabels+xml"
-                | "application/vnd.ms-office.webextension+xml"
-        )
-    )
+            | package::FONT_TABLE_CONTENT_TYPE
+            | package::THEME_CONTENT_TYPE
+            | package::NUMBERING_CONTENT_TYPE
+            | "application/vnd.ms-word.stylesWithEffects+xml"
+            | package::HEADER_CONTENT_TYPE
+            | package::FOOTER_CONTENT_TYPE
+            | package::FOOTNOTES_CONTENT_TYPE
+            | package::ENDNOTES_CONTENT_TYPE
+            | package::COMMENTS_CONTENT_TYPE
+            | package::GLOSSARY_CONTENT_TYPE
+            | package::CHART_CONTENT_TYPE
+            | package::COMMENTS_EXTENDED_CONTENT_TYPE
+            | package::COMMENTS_IDS_CONTENT_TYPE
+            | package::PEOPLE_CONTENT_TYPE
+            | "application/vnd.openxmlformats-package.core-properties+xml"
+            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+        ) => true,
+        // Batch 3 (#7735, 2026-11-28): external PUBLIC is tolerated on both Windows and web for
+        // classification labels and web extensions, while external SYSTEM is refused on web.
+        Some("application/vnd.ms-office.classificationlabels+xml" | "application/vnd.ms-office.webextension+xml") => {
+            matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::ExternalOnly(ExternalIdSyntax::System))
+        }
+        _ => false,
+    }
 }
 
 fn is_diagram_definition_path(path: &str) -> bool {
