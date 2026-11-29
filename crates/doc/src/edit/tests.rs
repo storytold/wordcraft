@@ -1396,6 +1396,140 @@ fn validate_textbox_stories_accepts_dag_and_rejects_cycles() {
     assert_eq!(d.validate_textbox_stories().unwrap_err(), AdoptError::CyclicStoryGraph(99));
 }
 
+#[test]
+fn adopt_fragment_rollback_preserves_deduplicated_preexisting_media() {
+    // Destination already has image1.png = Y and image2.png = X; fragment has image1.png = X
+    // (conflicting key whose bytes deduplicate to pre-existing image2.png) plus a new image3.png = Z.
+    // When strict adoption fails on story budget, rollback must remove image3.png while preserving
+    // both pre-existing image1.png and image2.png.
+    let bytes_y = vec![0xAA, 0xBB, 0xCC];
+    let bytes_x = vec![0x11, 0x22, 0x33];
+    let bytes_z = vec![0x77, 0x88, 0x99];
+
+    let mut d = doc(&["base"]);
+    d.media.insert("image1.png".into(), Arc::new(bytes_y.clone()));
+    d.media.insert("image2.png".into(), Arc::new(bytes_x.clone()));
+
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        1,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("Box", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let mut media = BTreeMap::new();
+    media.insert("image1.png".into(), Arc::new(bytes_x.clone()));
+    media.insert("image3.png".into(), Arc::new(bytes_z));
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media };
+
+    let mut budget = AdoptBudget::new(0, MAX_PASTED_BOX_BYTES);
+    let err = d.adopt_fragment_with_budget(&frag, &mut budget).unwrap_err();
+    assert_eq!(err, AdoptError::StoryBudgetExceeded { limit: 0 });
+    assert_eq!(d.media.get("image1.png").map(|v| v.as_slice()), Some(bytes_y.as_slice()));
+    assert_eq!(d.media.get("image2.png").map(|v| v.as_slice()), Some(bytes_x.as_slice()));
+    assert!(!d.media.contains_key("image3.png"), "rollback must remove newly inserted media");
+    assert_eq!(d.media.len(), 2);
+}
+
+#[test]
+fn validate_textbox_stories_includes_unreferenced_part_depth() {
+    // Body references a leaf textbox (depth 1), while parts also holds an unreferenced 2-story
+    // chain (depth 2). Document::validate_textbox_stories reports the max depth across all parts
+    // (2), while validate_story_graph stays reachable-only (1).
+    let mut d = doc(&["base"]);
+    let leaf = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("leaf", CharProps::default()))]);
+    let mut body_p = Paragraph::new();
+    body_p.insert_object(0, box_shape(Some(leaf)), &CharProps::default()).unwrap();
+    d.body = vec![para_block(body_p)];
+
+    let orphan_inner = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("inner", CharProps::default()))]);
+    let mut orphan_outer_p = Paragraph::new();
+    orphan_outer_p.insert_object(0, box_shape(Some(orphan_inner)), &CharProps::default()).unwrap();
+    let _orphan_outer = d.add_part(PartKind::TextBox, vec![para_block(orphan_outer_p)]);
+
+    assert_eq!(d.validate_textbox_stories().unwrap(), 2);
+    let body_blocks: Vec<Block> = d.body.iter().map(|b| (**b).clone()).collect();
+    assert_eq!(validate_story_graph(&body_blocks, &d.parts).unwrap(), 1);
+}
+
+#[test]
+fn insert_fragment_missing_child_does_not_alias_newly_reserved_part() {
+    // Empty destination: first two newly reserved TextBox parts receive ids 1 and 2.
+    // Fragment has sibling 1 (story 10 -> becomes part 1) and sibling 2 (story 20 -> becomes part 2)
+    // whose nested boxes reference missing ids 1 and 2 (absent from frag.parts). Neither missing
+    // child may fall back to parts reserved during this same paste.
+    let mut d = doc(&[""]);
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        10,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("sibling-one", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut s20_p = Paragraph::with_text("sibling-two", CharProps::default());
+    s20_p.insert_object(s20_p.len(), box_shape(Some(1)), &CharProps::default()).unwrap();
+    s20_p.insert_object(s20_p.len(), box_shape(Some(2)), &CharProps::default()).unwrap();
+    parts.insert(20, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(s20_p)], body: Default::default() });
+
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(10)), &CharProps::default()).unwrap();
+    top.insert_object(top.len(), box_shape(Some(20)), &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media: BTreeMap::new() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+    let body_p = d.body[0].as_para().unwrap();
+    let pasted_ids: Vec<Option<u32>> = body_p.objects.iter().flat_map(|o| o.text_boxes().into_iter().map(Some)).collect();
+    assert_eq!(pasted_ids, vec![Some(1), Some(2)]);
+
+    let part2 = d.parts.get(&2).unwrap();
+    let part2_p = part2.blocks[0].as_para().unwrap();
+    assert!(part2_p.objects.len() == 2, "expected two nested shapes in sibling two");
+    for obj in &part2_p.objects {
+        assert!(obj.text_boxes().is_empty(), "missing child story must stay unset, not alias newly reserved part");
+    }
+}
+
+#[test]
+fn adopt_fragment_does_not_charge_shared_vml_arc_bytes() {
+    // A nested shape carrying a large Arc<VmlShape> shares that payload on clone; strict adoption
+    // must not charge those shared Arc bytes against the copy byte budget.
+    let mut nested = box_shape(Some(2));
+    if let InlineObject::Shape { extra, .. } = &mut nested {
+        extra.vml = Some(Arc::new(crate::connector::VmlShape {
+            before_txbx: "x".repeat(16 * 1024),
+            after_txbx: Some("y".repeat(16 * 1024)),
+            baseline: "b".repeat(4 * 1024),
+            canonical_shell: "c".repeat(16 * 1024),
+        }));
+    }
+    let mut outer_p = Paragraph::with_text("outer", CharProps::default());
+    outer_p.insert_object(outer_p.len(), nested, &CharProps::default()).unwrap();
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(outer_p)], body: Default::default() });
+    parts.insert(
+        2,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("inner", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media: BTreeMap::new() };
+
+    let mut d = doc(&["base"]);
+    let mut budget = AdoptBudget::new(MAX_PASTED_BOXES, 4 * 1024);
+    let adopted = d.adopt_fragment_with_budget(&frag, &mut budget).expect("shared Arc<VmlShape> must not exhaust 4 KiB budget");
+    assert_eq!(adopted.len(), 1);
+}
+
 /// #6788: splitting a paragraph after its first letters leaves the drop cap on the first
 /// paragraph only; the new one (also when it is empty) is plain. A split at offset 0 is unchanged.
 #[test]

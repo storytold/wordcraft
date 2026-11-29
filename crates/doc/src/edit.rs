@@ -2,7 +2,7 @@
 //! paragraphs and tables, apply character/paragraph formatting, copy a range to a fragment and
 //! paste a fragment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -296,6 +296,9 @@ struct BoxBudget {
     /// fragment copied from this document without its parts). Off for another document's
     /// fragment, whose ids mean nothing here.
     local: bool,
+    /// Part ids created during this paste; excluded from the `local` fallback so a missing child
+    /// story id that collides with a newly reserved part never aliases a sibling or ancestor.
+    created: BTreeSet<u32>,
 }
 
 enum AdoptedBlock {
@@ -314,7 +317,15 @@ struct AdoptFrame {
 
 impl BoxBudget {
     fn new() -> BoxBudget {
-        BoxBudget { stories: MAX_PASTED_BOXES, bytes: MAX_PASTED_BOX_BYTES, active: Vec::new(), costs: BTreeMap::new(), skipped: 0, local: true }
+        BoxBudget {
+            stories: MAX_PASTED_BOXES,
+            bytes: MAX_PASTED_BOX_BYTES,
+            active: Vec::new(),
+            costs: BTreeMap::new(),
+            skipped: 0,
+            local: true,
+            created: BTreeSet::new(),
+        }
     }
 }
 
@@ -341,7 +352,7 @@ fn block_cost(b: &Block) -> (usize, bool) {
 
 /// Rough heap bytes a clone of `o` copies beyond its own storage: its strings and lists, and its
 /// group members however deep. What it shares through `Arc` (pictures' embedded objects, charts,
-/// freeforms, wrap polygons, gradients) is not copied, so not counted.
+/// freeforms, wrap polygons, gradients, preserved VML templates) is not copied, so not counted.
 fn object_cost(o: &InlineObject) -> usize {
     let float = |f: &crate::para::Float| f.alt.text.len().saturating_add(f.alt.title.len());
     let mut cost = 0usize;
@@ -355,8 +366,7 @@ fn object_cost(o: &InlineObject) -> usize {
                     let adj = w.adj.iter().map(|(name, _)| std::mem::size_of::<(String, i64)>().saturating_add(name.len()));
                     adj.fold(w.preset.len(), usize::saturating_add)
                 });
-                let vml = extra.vml.as_ref().map_or(0, |v| v.heap_bytes());
-                float(f).saturating_add(warp).saturating_add(vml)
+                float(f).saturating_add(warp)
             }
             InlineObject::Group { float: f, children, .. } => {
                 todo.extend(children.iter().map(|c| &c.obj));
@@ -1743,12 +1753,12 @@ impl Document {
                 }
             }
         }
-        let reachable_depth = story_graph_depth_from_roots(&roots, &self.parts)?;
+        let mut max_depth = story_graph_depth_from_roots(&roots, &self.parts)?;
         let all_tb: Vec<u32> = self.parts.iter().filter(|(_, p)| p.kind == PartKind::TextBox).map(|(&id, _)| id).collect();
         if !all_tb.is_empty() {
-            let _ = story_graph_depth_from_roots(&all_tb, &self.parts)?;
+            max_depth = max_depth.max(story_graph_depth_from_roots(&all_tb, &self.parts)?);
         }
-        Ok(reachable_depth)
+        Ok(max_depth)
     }
 }
 
@@ -1820,7 +1830,7 @@ impl Document {
         let src = parts
             .get(&old)
             .filter(|p| p.kind == PartKind::TextBox)
-            .or_else(|| self.parts.get(&old).filter(|p| budget.local && p.kind == PartKind::TextBox))?;
+            .or_else(|| self.parts.get(&old).filter(|p| budget.local && !budget.created.contains(&old) && p.kind == PartKind::TextBox))?;
         // Charge what the copy really allocates before making any of it: the block slots, and the
         // blocks holding text boxes (deep-copied below). The rest are shared `Arc`s, however many
         // boxes show them, so they cost nothing more. Worked out once per paste.
@@ -1831,6 +1841,7 @@ impl Document {
         };
         let src_clone = src.clone();
         let new_id = self.try_add_part(PartKind::TextBox, Vec::new()).ok()?;
+        budget.created.insert(new_id);
         budget.bytes = left;
         budget.stories -= 1;
         Some(build_adopt_frame(new_id, &src_clone))
@@ -2056,8 +2067,11 @@ impl Document {
             if let Some(existing) = self.media.get(k) {
                 if existing.as_slice() != v.as_slice() {
                     let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
+                    let before = self.media.len();
                     let new_key = self.add_media((**v).clone(), ext);
-                    if let Some(log) = added_media.as_deref_mut() {
+                    if self.media.len() > before
+                        && let Some(log) = added_media.as_deref_mut()
+                    {
                         log.push(new_key.clone());
                     }
                     media_remap.insert(k.clone(), new_key);

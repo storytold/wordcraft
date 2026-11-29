@@ -272,15 +272,6 @@ impl VmlShape {
     pub fn shell_key(&self) -> (&str, Option<&str>) {
         if !self.canonical_shell.is_empty() { (self.canonical_shell.as_str(), None) } else { (self.before_txbx.as_str(), self.after_txbx.as_deref()) }
     }
-
-    /// Heap bytes owned by this template's strings (for paste budget accounting).
-    pub fn heap_bytes(&self) -> usize {
-        self.before_txbx
-            .len()
-            .saturating_add(self.after_txbx.as_ref().map_or(0, String::len))
-            .saturating_add(self.baseline.len())
-            .saturating_add(self.canonical_shell.len())
-    }
 }
 
 /// How a horizontal rule sits on its line (VML `o:hrpct`, `o:hralign`), as Word draws one:
