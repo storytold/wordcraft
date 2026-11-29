@@ -6,6 +6,7 @@
 
 mod fit;
 mod model_bridge;
+mod text_wrap;
 
 pub use craft_docx::{
     DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
@@ -60,16 +61,27 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
         to_shared_model(&doc).ok()
     };
 
+    if is_encrypted(bytes) {
+        let decrypted = decrypt(bytes, opts.password)?;
+        let normalized = text_wrap::normalize_package(&decrypted);
+        let shared_opts =
+            craft_docx::ReadOptions { password: None, chunks: opts.chunks.as_ref().map(|_| &bridge_importer as craft_docx::ChunkImporter) };
+        let shared = craft_docx::read_with(normalized.as_deref().unwrap_or(&decrypted), &shared_opts)?;
+        return from_shared_model(shared);
+    }
+
+    let normalized = text_wrap::normalize_package(bytes);
     let shared_opts =
         craft_docx::ReadOptions { password: opts.password, chunks: opts.chunks.as_ref().map(|_| &bridge_importer as craft_docx::ChunkImporter) };
 
-    let shared = craft_docx::read_with(bytes, &shared_opts)?;
+    let shared = craft_docx::read_with(normalized.as_deref().unwrap_or(bytes), &shared_opts)?;
     from_shared_model(shared)
 }
 
 /// Read a Word XML file (`.xml`).
 pub fn read_xml(bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
-    let shared = craft_docx::read_xml(bytes)?;
+    let normalized = text_wrap::normalize_xml(bytes);
+    let shared = craft_docx::read_xml(normalized.as_deref().unwrap_or(bytes))?;
     from_shared_model(shared)
 }
 
