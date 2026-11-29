@@ -104,6 +104,10 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
 /// (typed paragraphs, one undo step for all) no extra snapshot is taken.
 fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
     crate::cmd::controls::prepare_edit(s)?;
+    // Breaking the paragraph at a comment's end marker must not extend its marked range.
+    if s.sel.is_collapsed() {
+        s.sel = Selection::caret(s.doc.past_comment_ends(&s.sel.focus));
+    }
     if let Some(text) = sample_text(s) {
         let end = s.sel.focus.clone();
         s.sel = Selection { anchor: Pos { off: 0, ..end.clone() }, focus: end };
