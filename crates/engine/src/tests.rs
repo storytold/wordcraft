@@ -9223,6 +9223,22 @@ fn border_sides_apply_exactly() {
     assert!(s.doc.last_section.page_borders.is_none());
 }
 
+/// A save refused for its `pdfua` (a PDF/UA request on a non-.pdf output) changes nothing:
+/// the new `password` it also carried isn't taken on, and the old one still holds.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_pdfua_save_leaves_the_password_as_it_was() {
+    let dir = scratch_dir("pdfua-password");
+    let path = dir.join("secret.docx");
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Quarterly numbers"}));
+    run(&mut a, "file.encrypt", json!({"password": "hunter2"}));
+    let r = a.run("file.save", &json!({"path": path.to_string_lossy(), "pdfua": "1", "password": "changed"}));
+    assert!(matches!(r, Err(crate::CmdError::Params(_))), "{r:?}");
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("hunter2"));
+    assert!(!path.exists());
+}
+
 /// Encrypt with Password (#55): a document saved with a password opens only with it, keeps it
 /// for the next save, and saves unencrypted once the password is removed.
 #[cfg(not(target_arch = "wasm32"))]
