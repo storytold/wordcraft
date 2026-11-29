@@ -158,15 +158,17 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
 /// Read the picture through the host's clipboard service when there is one, falling back to the
 /// framework's clipboard read (web, tests, and platforms where arboard reads pictures well).
 fn host_picture(app: &WordApp) -> Option<ClipboardPicture> {
+    // A copied file list is a separate clipboard flavour from a bitmap. Read it first so a host
+    // bitmap reader that finds no PNG/DIB cannot swallow file-only clipboard content.
+    let clip = system_clipboard::handle(app);
+    if let Some(files) = clip.as_ref().and_then(|c| c.read_files().ok().flatten()).filter(|f| !f.is_empty()) {
+        return Some(ClipboardPicture::Files(files));
+    }
     if let Some(read) = app.services.clipboard_picture.as_ref() {
         return read();
     }
-    // The framework's clipboard, used when the host has no picture service. A copied file list
-    // reaches us as paths; else the bitmap arboard decodes.
-    let clip = system_clipboard::handle(app)?;
-    if let Some(files) = clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
-        return Some(ClipboardPicture::Files(files));
-    }
+    // The framework's clipboard, used when the host has no picture service: the bitmap arboard decodes.
+    let clip = clip?;
     match clip.read_image() {
         Ok(Some(image)) => {
             let (w, h) = (image.width as usize, image.height as usize);

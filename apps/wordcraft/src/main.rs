@@ -244,7 +244,12 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     let make_default_app: Option<MakeDefault> = None;
     Services {
         print: Some(spool),
+        #[cfg(windows)]
         clipboard_picture: Some(Box::new(clipboard::picture)),
+        // Other platforms keep the framework's clipboard: a service that always returns None
+        // would be treated as an exclusive reader and suppress bitmap paste and Paste Special.
+        #[cfg(not(windows))]
+        clipboard_picture: None,
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
