@@ -200,7 +200,9 @@ mod tests {
             std::fs::create_dir(private.join(name)).unwrap();
         }
         assert_eq!(validate_and_prepare_root(&private, &spec).unwrap(), private);
-        assert_eq!(std::fs::read(private.join("config.toml")).unwrap(), b"saved profile data");
+        for name in ["config.toml", "window.json", "nightly-session.lock", "nightly-session.json"] {
+            assert_eq!(std::fs::read(private.join(name)).unwrap(), b"saved profile data", "{name} remains intact after reopen");
+        }
 
         for name in FOLDER_ONLY_ENTRIES {
             let path = private.join(name);
