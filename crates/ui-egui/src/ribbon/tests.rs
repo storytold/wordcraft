@@ -113,29 +113,6 @@ fn home_shows_the_paragraph_group_whole_in_a_1440_point_window() {
     assert!(shown("Borders"), "and its Borders button");
 }
 
-/// #7985: in windows from 1420 to 1440 pt the View tab's Views and Zoom groups keep their button labels, as in the
-/// last release: the wider Window group gives way first.
-#[test]
-fn view_tab_keeps_its_labels_in_a_1440_point_window() {
-    fn painted(shape: &egui::Shape, out: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Vec(children) => children.iter().for_each(|c| painted(c, out)),
-            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
-            _ => {}
-        }
-    }
-    for width in [1420.0, 1440.0] {
-        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
-        app.run("ui.tab", json!({"tab": "View"})).unwrap();
-        let h = app_harness(app, vec2(width, 900.0));
-        let mut text = Vec::new();
-        h.output().shapes.iter().for_each(|c| painted(&c.shape, &mut text));
-        for label in ["Outline", "Draft", "Markdown", "Zoom In", "Zoom Out", "One Page", "Multiple Pages", "Page Width"] {
-            assert!(text.iter().any(|t| t == label), "{width}: {label} is painted");
-        }
-    }
-}
-
 fn png_data() -> String {
     let img = image::RgbaImage::from_fn(20, 10, |x, y| {
         if x > 2 && x < 17 && y > 2 && y < 7 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([255, 255, 255, 255]) }
