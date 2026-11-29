@@ -3,12 +3,14 @@ use std::ops::RangeInclusive;
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button};
-use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, Sizing, TooltipSpec, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Divider;
+use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, MenuOutput};
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{FacePaint, IconSpec};
 use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 
@@ -36,6 +38,9 @@ pub(crate) fn menu_button(
         face = face.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint));
     }
     let opener = face.trailing_icon(IconSpec::glyph(&MENU_ARROW)).enabled(enabled).show(ui);
+    if !ui.is_sizing_pass() {
+        crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    }
     Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output
 }
 
@@ -85,11 +90,17 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: 
 /// Esc cancels. A value outside `range` (points) is shown and writes nothing. `lock_aspect` false
 /// resizes the one side only.
 pub(super) fn size_field(ui: &mut Ui, app: &mut WordApp, label: &str, key: &str, pt: f32, lock_aspect: bool, range: RangeInclusive<f32>) {
-    let field = NumberField::length(tl!(label).to_string(), Bind::given(Some(f64::from(pt))), crate::options::lengths(app.session.units()))
-        .range(f64::from(*range.start())..=f64::from(*range.end()))
-        .id_salt(("size_field", key));
-    let events = field.show(ui).edit.events;
+    let lengths = crate::options::lengths(app.session.units());
+    let mut events = None;
+    // The label shows beside the field, as the old ribbon drew `H: 252 pt`; the Field makes it the control's one accessible name.
+    Field::new(tl!(label).to_string()).id_salt(("size_field_label", key)).sizing(Sizing::Content).show(ui, |ui, _| {
+        let field = NumberField::length(tl!(label).to_string(), Bind::given(Some(f64::from(pt))), lengths)
+            .range(f64::from(*range.start())..=f64::from(*range.end()))
+            .id_salt(("size_field", key));
+        events = Some(field.show(ui).edit.events);
+    });
     let key = key.to_string();
+    let Some(events) = events else { return };
     apply_edits(app, events, move |app, v: Option<f64>| {
         let Some(v) = v.map(|v| v as f32).filter(|v| range.contains(v)) else { return };
         let params = if lock_aspect { json!({ key.as_str(): v }) } else { json!({ key.as_str(): v, "lockAspect": false }) };
@@ -130,10 +141,13 @@ pub(crate) fn weight_menu(ui: &mut Ui, _app: &mut WordApp, id: &str, current: Op
         MenuItem::command(CommandRef::with_params(id, params(w)))
             .label(label)
             .check(checked)
-            .sample(move |cx, rect| {
-                let y = rect.center().y;
-                cx.painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(w.max(pixel), cx.ink()));
-            })
+            .sample(
+                ThumbAspect::new(3, 1),
+                FacePaint::new(u64::from(w.to_bits()), move |cx, rect| {
+                    let y = rect.center().y;
+                    cx.painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(w.max(pixel), cx.ink()));
+                }),
+            )
             .show(ui);
     }
 }

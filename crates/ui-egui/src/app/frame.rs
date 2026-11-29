@@ -87,26 +87,34 @@ impl WordApp {
             .screen_mode(Bind::given(mode))
             .dropped(Bind::given(dropped))
             .window_title(self.window_title())
-            .page(self.ui.backstage, crate::backstage::scope(), crate::backstage::show)
-            .title_bar(chrome::title_bar::show)
-            .top(Slot::new("screenBar").screen_bar(), chrome::screen_bar::show)
+            .page(self.ui.backstage, crate::backstage::scope(), |_| None, crate::backstage::show)
+            .title_bar(|_| None, chrome::title_bar::show)
+            .top(Slot::new("screenBar").screen_bar(), |_| None, chrome::screen_bar::show)
             // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
             // default size is one options bar high and lays its content in one line, which put the groups beside the
             // tabs and collapsed every one of them.
-            .top(Slot::new("ribbonDrop").drops().size(SlotSize::Content), |ui, _cx, app: &mut WordApp| {
-                if !stale(app) {
-                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
-                }
-            })
-            .top(Slot::new("ribbon").size(SlotSize::Content), |ui, _cx, app: &mut WordApp| {
-                if !stale(app) {
-                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
-                }
-            })
+            .top(
+                Slot::new("ribbonDrop").drops().size(SlotSize::Content),
+                |_| None,
+                |ui, _cx, app: &mut WordApp| {
+                    if !stale(app) {
+                        *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                    }
+                },
+            )
+            .top(
+                Slot::new("ribbon").size(SlotSize::Content),
+                |_| None,
+                |ui, _cx, app: &mut WordApp| {
+                    if !stale(app) {
+                        *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                    }
+                },
+            )
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
-            .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), language_packs::pack_bar)
-            .status(true, chrome::status_bar::show)
+            .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
+            .status(true, |_| None, chrome::status_bar::show)
             .body(|ui, _cx, app: &mut WordApp| {
                 if !app.has_document() || stale(app) {
                     return;
@@ -151,10 +159,18 @@ impl WordApp {
         // PLAN: assumed `updates_ui::run(app: &mut WordApp)` (shell-w13, sh.A20) opens the updater's dialogs on the host.
         updates_ui::run(self);
         crate::dialogs::host::prepare(self);
+        let had_dialogs = !self.dialog_host.is_empty();
         self.dialog_host.run(ui);
         crate::dialogs::host::settle(self, ctx);
+        crate::dialogs::chrome::apply_modal_nudge(self, ui);
         if moved(self) {
             return;
+        }
+        if had_dialogs && self.dialog_host.is_empty() && !self.file_dialog_open() && !self.ui.backstage {
+            self.canvas.focus_page(ctx);
+            self.canvas.focus_pending = true;
+            self.canvas.focus_page_after_pass();
+            ctx.request_repaint();
         }
         self.refocus_after_chrome_click(ctx, regions);
         if let Some(url) = self.canvas.open_url.take() {
