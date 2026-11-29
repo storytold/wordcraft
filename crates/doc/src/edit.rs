@@ -1134,6 +1134,24 @@ impl Document {
     /// the two are in different stories or block lists. A body with no real text past leading
     /// whitespace is read to its end to tell whether the copy gives its text boxes' text instead.
     pub fn range_text(&self, a: &Pos, b: &Pos, max_chars: usize) -> Option<(String, bool)> {
+        self.range_text_with_hints(a, b, max_chars, None, None)
+    }
+
+    /// [`Self::range_text`] with two values a caller reading many ranges already has:
+    /// `start_object`, the number of inline objects before `a` in its paragraph, and
+    /// `text_boxes`, whether the document has any text-box part. `None` computes each one.
+    /// A `start_object` larger than the paragraph's object count, or given with an `a` that is
+    /// not on a character boundary, is ignored.
+    pub fn range_text_with_hints(
+        &self,
+        a: &Pos,
+        b: &Pos,
+        max_chars: usize,
+        start_object: Option<usize>,
+        text_boxes: Option<bool>,
+    ) -> Option<(String, bool)> {
+        let start_object = if a <= b { start_object } else { None };
+        let start_object = start_object.filter(|k| self.para(a.story, &a.path).is_some_and(|p| *k <= p.objects.len() && p.clamp(a.off) == a.off));
         let (mut a, mut b) = order(a, b);
         if a.story != b.story || a.path.parent() != b.path.parent() {
             return None;
@@ -1155,7 +1173,7 @@ impl Document {
                         crate::work::steps(1);
                         let to = if i == b.path.last() { b.off } else { p.len() };
                         let from = if i == a.path.last() { a.off } else { 0 };
-                        t.para(p, from, to);
+                        t.para_from_object(p, from, to, if i == a.path.last() { start_object } else { None });
                     }
                     Block::Table(_) => t.block(blk, 0),
                 }
@@ -1168,7 +1186,12 @@ impl Document {
             return Some((text, more));
         }
         if more {
-            if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
+            if !text_boxes.unwrap_or_else(|| {
+                self.parts.values().any(|p| {
+                    crate::work::steps(1);
+                    p.kind == PartKind::TextBox
+                })
+            }) {
                 return Some((text, more));
             }
             let mut possible_box = false;
@@ -1186,11 +1209,12 @@ impl Document {
             }
             let mut has_box = false;
             let mut has_text = false;
+            let mut first_object = start_object;
             self.each_para_in_range(&a, &b, &mut |p, from, to, depth| {
+                let mut k = first_object.take();
                 if depth > 16 && p.objects.is_empty() {
                     return true;
                 }
-                let mut k = None;
                 for c in p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars() {
                     crate::work::steps(1);
                     if c != OBJ {
@@ -1231,8 +1255,9 @@ impl Document {
         // same cap; with none, it is the body's.
         let mut t = crate::text_walk::CappedText::new(max_chars);
         let mut any = false;
+        let mut first_object = start_object;
         self.each_para_in_range(&a, &b, &mut |p, from, to, _| {
-            for o in crate::text_walk::objects_in_range(p, from, to) {
+            for o in crate::text_walk::objects_in_range(p, from, to, first_object.take()) {
                 if t.cut {
                     break;
                 }

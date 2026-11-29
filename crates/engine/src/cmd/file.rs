@@ -700,14 +700,16 @@ fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<Valu
 /// listed as [`story_fields`] lists inline ones, after them; the result is the text between the
 /// markers as it is, at most [`MAX_RANGE_RESULT`] characters of it (`resultTruncated` when it is
 /// cut: a bibliography or a long TOC). False when a limit cut the list short.
-fn range_fields(doc: &Document, story: StoryRef, out: &mut Vec<Value>) -> bool {
+/// `text_boxes` is whether the document has any text-box part.
+fn range_fields(doc: &Document, story: StoryRef, text_boxes: bool, out: &mut Vec<Value>) -> bool {
     for r in doc.field_ranges(story) {
         if out.len() >= MAX_STORY_FIELDS {
             return false;
         }
         let from = wordcraft_doc::Pos { off: r.start.off.saturating_add(wordcraft_doc::para::OBJ.len_utf8()), ..r.start.clone() };
         // The two markers of a range field are always in one block list.
-        let (result, cut) = doc.range_text(&from, &r.end, MAX_RANGE_RESULT).unwrap_or_default();
+        let (result, cut) =
+            doc.range_text_with_hints(&from, &r.end, MAX_RANGE_RESULT, Some(r.start_object + 1), Some(text_boxes)).unwrap_or_default();
         let mut field = field_json(&r.instr, &result);
         if cut {
             field["resultTruncated"] = json!(true);
@@ -779,6 +781,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     let l = s.layout();
+    let text_boxes = s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox);
     let parts: Vec<Value> = s
         .doc
         .parts
@@ -786,7 +789,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         .map(|(id, p)| {
             let mut o = json!({"id": id, "kind": p.kind, "text": s.doc.plain_text(StoryRef::Part(*id))});
             let mut fields = Vec::new();
-            let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), &mut fields);
+            let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), text_boxes, &mut fields);
             if !fields.is_empty() {
                 o["fields"] = json!(fields);
             }

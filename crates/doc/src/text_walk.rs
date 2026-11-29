@@ -268,7 +268,10 @@ impl CappedText {
 
     /// Bytes `from..to` of `p` as [`para::Paragraph::plain_text`] writes them, then a line break.
     pub(crate) fn para(&mut self, p: &para::Paragraph, from: usize, to: usize) {
-        let mut k = None;
+        self.para_from_object(p, from, to, None);
+    }
+
+    pub(crate) fn para_from_object(&mut self, p: &para::Paragraph, from: usize, to: usize, mut k: Option<usize>) {
         for c in p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars() {
             if self.cut {
                 break;
@@ -329,8 +332,7 @@ pub(crate) fn object_index_before(p: &para::Paragraph, from: usize) -> usize {
     p.text.get(..from).unwrap_or_default().chars().inspect(|_| crate::work::steps(1)).filter(|c| *c == para::OBJ).count()
 }
 
-pub(crate) fn objects_in_range(p: &para::Paragraph, from: usize, to: usize) -> impl Iterator<Item = &InlineObject> {
-    let mut k = None;
+pub(crate) fn objects_in_range(p: &para::Paragraph, from: usize, to: usize, mut k: Option<usize>) -> impl Iterator<Item = &InlineObject> {
     p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars().filter_map(move |c| {
         crate::work::steps(1);
         if c != para::OBJ {

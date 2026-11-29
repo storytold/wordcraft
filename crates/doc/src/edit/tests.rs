@@ -249,6 +249,43 @@ fn range_text_reads_no_further_than_its_limit() {
     };
     assert_eq!(unrelated_box_cost(80_000), unrelated_box_cost(10_000));
 
+    // A caller that already knows whether the document has text boxes does not have every part
+    // visited again for each range; with no text boxes, nothing past the cap is walked.
+    let unrelated_parts_cost = |parts: u32, paras: usize| {
+        let mut lines = vec![" ".repeat(10_000)];
+        lines.extend((0..paras).map(|_| " ".to_string()));
+        let mut d = doc(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        for id in 0..parts {
+            d.parts.insert(id, Part { kind: PartKind::Header, ..Part::default() });
+        }
+        let end = if paras == 0 { Pos::body(0, 10_000) } else { Pos::body(paras, 1) };
+        crate::work::count(|| {
+            for _ in 0..8 {
+                assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, None, Some(false)), Some((" ".repeat(2000), true)));
+            }
+            assert_eq!(d.range_text(&Pos::body(0, 0), &end, 2000), Some((" ".repeat(2000), true)));
+        })
+    };
+    assert_eq!(unrelated_parts_cost(10_000, 0), unrelated_parts_cost(0, 0) + 10_000);
+    assert_eq!(unrelated_parts_cost(0, 10_000), unrelated_parts_cost(0, 10));
+
+    // An object index hint past the paragraph's objects is ignored.
+    let mut d = doc(&["ab"]);
+    text_box(&mut d, &Pos::body(0, 1), "Box");
+    let end = Pos::body(0, 100);
+    assert_eq!(d.range_text_with_hints(&Pos::body(0, 0), &end, 2000, Some(usize::MAX), None), d.range_text(&Pos::body(0, 0), &end, 2000));
+    // So is one given for a start inside an object marker, which moves back to the marker.
+    let mut d = doc(&[""]);
+    let props = CharProps::default();
+    for (at, result) in [(0, "First"), (OBJ.len_utf8(), "Second")] {
+        let field =
+            InlineObject::Field { instr: "AUTHOR".into(), result: result.into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.insert_object(&Pos::body(0, at), field, &props).unwrap();
+    }
+    let end = Pos::body(0, OBJ.len_utf8());
+    assert!(d.range_text(&Pos::body(0, 1), &end, 2000).is_some_and(|(t, _)| t.contains("First") && !t.contains("Second")));
+    assert_eq!(d.range_text_with_hints(&Pos::body(0, 1), &end, 2000, Some(1), None), d.range_text(&Pos::body(0, 1), &end, 2000));
+
     let text_after_cap_cost = |tail: usize| {
         let body = format!("{}x{}", " ".repeat(2000), "y".repeat(tail));
         let mut d = doc(&[&body, ""]);
@@ -303,6 +340,48 @@ fn range_text_reads_no_further_than_its_limit() {
     };
     for text in ["\u{e9}".repeat(4000), " ".repeat(32)] {
         assert_eq!(late_cost(80_000, &text), late_cost(0, &text));
+    }
+
+    let late_object_cost = |prefix_len: usize, tail_len: usize, result: &str| {
+        let prefix = "\u{e9}".repeat(prefix_len);
+        let mut d = doc(&[&prefix]);
+        let props = CharProps::default();
+        let field = |result: &str| InlineObject::Field {
+            instr: "AUTHOR".into(),
+            result: result.into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.insert_object(&Pos::body(0, 0), field("Before"), &props).unwrap();
+        let marker = prefix.len() + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, marker), InlineObject::FieldStart { instr: "AUTHOR".into(), locked: false, dirty: false }, &props).unwrap();
+        let start = marker + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, start), field(result), &props).unwrap();
+        let end = start + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, end), InlineObject::FieldEnd, &props).unwrap();
+        let after = end + OBJ.len_utf8();
+        d.insert_object(&Pos::body(0, after), field("After"), &props).unwrap();
+        d.insert_text(&Pos::body(0, after + OBJ.len_utf8()), &"x".repeat(tail_len), &props).unwrap();
+        let ranges = d.field_ranges(StoryRef::Body);
+        let range = &ranges[0];
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(range.start.off, marker);
+        assert_eq!(range.end.off, end);
+        assert_eq!(range.start_object, 1);
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| {
+            got = d.range_text_with_hints(&Pos::body(0, start), &range.end, 2000, Some(range.start_object + 1), None).unwrap_or_default();
+        });
+        assert_eq!(got, (result.chars().take(2000).collect(), result.chars().count() > 2000));
+        assert_eq!(Some(got), d.range_text(&Pos::body(0, start), &range.end, 2000));
+        steps
+    };
+    for result in ["\u{e9}".repeat(4000), " ".repeat(32)] {
+        let cost = late_object_cost(0, 0, &result);
+        assert_eq!(late_object_cost(80_000, 0, &result), cost);
+        assert_eq!(late_object_cost(80_000, 80_000, &result), cost);
     }
 
     let trailing_table_cost = |with_table: bool, in_table: bool| {
