@@ -511,9 +511,7 @@ fn solid(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], color: Rgb, transparency
     let picked = color_field(ui, &label, &mut hex, &ColorFieldEmpty::NoColor, &palette);
     if picked.more_colors {
         colors::open_for(app, &Target::cmd("shape.fill"), Some(color), craft::color_ui::ui::ColorPickerTab::Standard);
-        return;
-    }
-    if picked.changed
+    } else if picked.changed
         && let Some(n) = Rgb::parse(&hex)
     {
         let _ = app.run("shape.fill", json!({"color": n.hex()}));
