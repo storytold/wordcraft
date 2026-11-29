@@ -247,6 +247,11 @@ fn agree(mut colors: impl Iterator<Item = Option<Rgb>>) -> Option<Rgb> {
     colors.all(|c| c == Some(first)).then_some(first)
 }
 
+/// The shading the given cells share; cells a ragged table lacks are skipped, not read as unshaded.
+fn cell_shading(table: &wordcraft_doc::Table, cells: impl IntoIterator<Item = (usize, usize)>) -> Option<Rgb> {
+    agree(cells.into_iter().filter_map(|(r, c)| table.rows.get(r)?.cells.get(c).map(|cell| cell.props.shading)))
+}
+
 /// The colour a target has now (the dialog's Current swatch); `None` when it has none, is Automatic,
 /// differs across the selection, or cannot be read (a picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
@@ -269,7 +274,7 @@ fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
         "table.shading" => {
             let (tp, _, _) = s.sel.focus.path.cell()?;
             let table = s.doc.table(s.sel.focus.story, &tp)?;
-            agree(wordcraft_engine::cmd::table::selected_cells(s).into_iter().map(|(r, c)| table.rows.get(r)?.cells.get(c)?.props.shading))
+            cell_shading(table, wordcraft_engine::cmd::table::selected_cells(s))
         }
         "design.pageColor" => s.doc.settings.page_color,
         "shape.fill" => agree(objects().map(|o| {
@@ -828,6 +833,20 @@ mod tests {
         let at = app.session.sel.focus.clone();
         app.session.doc.para_mut(at.story, &at.path).unwrap().props.shading = Some(c(0xAA));
         assert_eq!(current_of(&mut app, &shading), Some(c(0xAA)), "a collapsed caret reads its paragraph");
+    }
+
+    /// A ragged table's missing cells do not blank Current when the real cells agree (#7984).
+    #[test]
+    fn table_shading_skips_missing_cells() {
+        let mut t = wordcraft_doc::Table::new(2, 2, 100.0);
+        t.rows[1].cells.pop();
+        for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+            cell.props.shading = Some(Rgb(1, 2, 3));
+        }
+        let all = [(0, 0), (0, 1), (1, 0), (1, 1)];
+        assert_eq!(cell_shading(&t, all), Some(Rgb(1, 2, 3)), "the missing (1,1) is skipped");
+        t.rows[0].cells[1].props.shading = None;
+        assert_eq!(cell_shading(&t, all), None, "a real unshaded cell still blanks it");
     }
 
     /// A target with no colour opens with no Current colour, not black (#7984).
