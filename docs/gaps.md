@@ -57,6 +57,8 @@ Proofing robustness (security audit, #3613 part, #3661, #3657, #3625): installed
 
 Font-menu reliability: clearing a query with no matches now shows the recent section from its first row, including its heading, in a scrollable list. Fixed synthetic-family widget and full-ribbon tests cover this case and matching-query controls (#2068).
 
+Numbering-tab destination (gap #4, PR #5317): a usable level `w:tab w:val="num"` carries text after the label even past default stops; the ordinary next-tab rule applies when the stop is blocked, passed, or outside the first line’s span with 1 pt to spare. A patent-list position was compared with a Word PDF; float and boundary tests are synthetic, and the ordinary fallback itself is not span-guarded. Broader pagination/float parity and readiness estimates remain open; see [layout parity](layout-parity.md).
+
 Additive paragraph spacing retains the full before-space after a section page break; ordinary overlapping spacing is unchanged. Other pagination gaps remain open.
 
 Exact line spacing keeps the run font baseline around tall equations; automatic and minimum spacing still grow for math. Other pagination gaps remain open.
