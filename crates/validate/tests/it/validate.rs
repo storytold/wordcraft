@@ -798,6 +798,74 @@ fn xml_doctype_batch2a_external_rels_grade_error_observed_and_unmoved_cells_hold
 }
 
 #[test]
+fn xml_doctype_ownerless_rels_grade_warning_by_construction() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
+    let external = r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#;
+
+    // Orphan header Override without a `word/header1.xml` entry must not supply observed owner evidence.
+    for declaration in [attlist, external] {
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{declaration}");
+    }
+
+    // Orphan chart Override without a `word/charts/chart1.xml` entry must not supply observed owner evidence.
+    {
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", content_types_xml(&[], &[("/word/charts/chart1.xml", CT_CHART)]));
+        doc.set("word/charts/_rels/chart1.xml.rels", with_doctype(rels_xml(""), external));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/charts/_rels/chart1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    // Dangling customXml relationship target without a `customXml/item1.xml` entry must not supply observed owner evidence.
+    {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rCx" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+        doc.set("customXml/_rels/item1.xml.rels", with_doctype(rels_xml(""), external));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("customXml/_rels/item1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+}
+
+#[test]
+fn xml_doctype_ambiguous_rels_owner_grades_warning_by_construction() {
+    let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
+    let external = r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#;
+    let header_xml = format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#);
+
+    // Case-colliding header owner entries are not uniquely resolved.
+    for declaration in [attlist, external] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
+        doc.set("word/Header1.xml", header_xml.clone());
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "case collision: {declaration}");
+    }
+
+    // Duplicate ZIP archive records for the header owner collapse its identity and are not uniquely resolved.
+    for declaration in [attlist, external] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
+        doc.set("word/header2.xml", header_xml.clone());
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
+        let zip = replace_all(&doc.build(), b"word/header2.xml", b"word/header1.xml");
+        let report = validate_bytes(&zip);
+        assert_finding(&report, "PKG-DUP-ENTRY", None);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "duplicate entry: {declaration}");
+    }
+}
+
+#[test]
 fn xml_doctype_evidence_survives_a_document_profile_gate_or_encoding_error() {
     let mut doc = Doc::minimal();
     let strict = document_xml("<w:p/>");

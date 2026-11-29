@@ -839,7 +839,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.content_types*3,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
+        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
         fallback: "The probed matrix contains 102 part-role and declaration-form combinations, 90 with an adverse outcome and 12 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external identifier forms (Mac leg still owed for external), and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
@@ -884,7 +884,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
                 (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
-                (_, Some(owner)) => {
+                (_, Some(owner)) if has_unique_rels_owner(pkg, owner) => {
                     let content_type = pkg.content_types.of(owner);
                     (form != InternalAttlist && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
@@ -900,6 +900,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                         )
                         || (form == ExternalOnly && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
                 }
+                (_, Some(_)) => false,
                 (_, None) => {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
@@ -916,6 +917,36 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             }
         }
     }
+}
+
+/// Whether `owner` resolves uniquely to an existing non-directory package entry.
+fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
+        scope: "relationships owner part identity; requires an observed entry with no duplicate or case-colliding archive record";
+        loss: "archive entry cap or unreadable entry with unrecoverable identity";
+        fallback: "absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
+        package_loss: "independent";
+    }
+
+    let owner = owner.trim_start_matches('/');
+    let Resolution::One(_) = canonical_entry(pkg, owner) else {
+        return false;
+    };
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(owner)) {
+        return false;
+    }
+    let mut matched = 0usize;
+    for entry in &pkg.entries {
+        if !entry.is_dir && entry.name.eq_ignore_ascii_case(owner) {
+            matched += 1;
+            if matched > 1 {
+                return false;
+            }
+        }
+    }
+    matched == 1
 }
 
 /// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
