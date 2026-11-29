@@ -105,6 +105,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         tags: Vec::new(),
         tag_index: HashMap::new(),
         objects: crate::exporter::ObjectLookup::new(doc),
+        at: (0, 0),
         links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
