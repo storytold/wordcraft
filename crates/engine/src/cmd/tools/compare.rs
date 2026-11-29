@@ -470,7 +470,74 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
             None => break,
         }
     }
+    shift_terminal_para_marks(&mut out, ctx.ins, ctx.del);
     out
+}
+
+/// Shifts a trailing run of inserted or deleted paragraph marks in each contiguous paragraph
+/// segment one paragraph earlier, onto the preceding unmarked paragraph.
+///
+/// The final paragraph of a story or table cell (or the paragraph immediately preceding a table)
+/// cannot be removed or joined forward during review resolution, so leaving `mark.ins` / `mark.del`
+/// on that terminal mark leaves a stray empty paragraph when rejecting appended paragraphs or
+/// accepting removed trailing paragraphs. Moving the break revision onto the preceding paragraph
+/// marks the actual inserted/deleted break while keeping the terminal mark plain.
+fn shift_terminal_para_marks(blocks: &mut [Arc<Block>], ins: u32, del: u32) {
+    let mut seg_start = 0usize;
+    while seg_start < blocks.len() {
+        while blocks.get(seg_start).is_some_and(|b| b.as_para().is_none()) {
+            seg_start += 1;
+        }
+        let mut seg_end = seg_start;
+        while blocks.get(seg_end).is_some_and(|b| b.as_para().is_some()) {
+            seg_end += 1;
+        }
+        if seg_end.saturating_sub(seg_start) >= 2 {
+            let last_idx = seg_end - 1;
+            let trailing = match blocks.get(last_idx).and_then(|b| b.as_para()).map(|p| (p.mark.ins, p.mark.del)) {
+                Some((Some(id), None)) if id == ins => Some(true),
+                Some((None, Some(id))) if id == del => Some(false),
+                _ => None,
+            };
+            if let Some(is_ins) = trailing {
+                let mut run_start = last_idx;
+                while run_start > seg_start {
+                    let prev_matches = blocks.get(run_start - 1).and_then(|b| b.as_para()).is_some_and(|p| {
+                        if is_ins { p.mark.ins == Some(ins) && p.mark.del.is_none() } else { p.mark.del == Some(del) && p.mark.ins.is_none() }
+                    });
+                    if prev_matches {
+                        run_start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if run_start > seg_start {
+                    let target_idx = run_start - 1;
+                    let target_unmarked =
+                        blocks.get(target_idx).and_then(|b| b.as_para()).is_some_and(|p| p.mark.ins.is_none() && p.mark.del.is_none());
+                    if target_unmarked {
+                        if let Some(Block::Para(p)) = blocks.get_mut(target_idx).map(Arc::make_mut) {
+                            if is_ins {
+                                p.mark.ins = Some(ins);
+                            } else {
+                                p.mark.del = Some(del);
+                            }
+                            p.touch();
+                        }
+                        if let Some(Block::Para(p)) = blocks.get_mut(last_idx).map(Arc::make_mut) {
+                            if is_ins {
+                                p.mark.ins = None;
+                            } else {
+                                p.mark.del = None;
+                            }
+                            p.touch();
+                        }
+                    }
+                }
+            }
+        }
+        seg_start = seg_end;
+    }
 }
 
 /// Collects the IDs of footnote or endnote parts in reading order: first walking all inline note

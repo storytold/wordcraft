@@ -3266,3 +3266,56 @@ fn compare_falls_back_to_whole_table_when_cell_nested_table_topology_differs() {
     assert!(inner_p.runs.iter().any(|run| run.props.del.is_some()));
     assert!(inner_p.runs.iter().any(|run| run.props.ins.is_some()));
 }
+
+/// Finding 2 (round 2, #6291): rejecting appended paragraphs (or accepting removed paragraphs) at
+/// the end of a paired table cell must reproduce the original (or revised) cell block-for-block
+/// with no leftover empty trailing paragraph.
+#[test]
+fn compare_paired_cell_appended_and_removed_trailing_paragraphs_round_trip() {
+    let tmp = TempTestDir::new("wc-compare-6291-f2");
+    let cell_table = |paras: &[&str]| -> String {
+        let ps: String = paras.iter().map(|t| format!(r#"<w:p><w:r><w:t xml:space="preserve">{t}</w:t></w:r></w:p>"#)).collect();
+        format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc>{ps}</w:tc></w:tr></w:tbl>"#)
+    };
+
+    for (label, base_paras, rev_paras) in [
+        ("append-after-edit", &["A"][..], &["B", "C"][..]),
+        ("append-after-same", &["A"][..], &["A", "C"][..]),
+        ("append-multiple", &["A"][..], &["B", "C", "D"][..]),
+        ("append-empty-tail", &["A"][..], &["A", ""][..]),
+        ("append-to-empty-cell", &[""][..], &["B", "C"][..]),
+        ("remove-after-edit", &["A", "B"][..], &["C"][..]),
+        ("remove-after-same", &["A", "B"][..], &["A"][..]),
+        ("remove-multiple", &["A", "B", "C"][..], &["X"][..]),
+        ("remove-empty-tail", &["A", ""][..], &["A"][..]),
+        ("remove-to-empty-cell", &["A", "B"][..], &[""][..]),
+        ("prepend-and-remove-tail", &["A", "B"][..], &["X", "A"][..]),
+        ("remove-head-and-append-tail", &["A", "B"][..], &["B", "C"][..]),
+        ("prepend-and-append", &["X"][..], &[" ", "X", " "][..]),
+    ] {
+        let base_path = tmp.path(&format!("{label}-base.docx"));
+        let rev_path = tmp.path(&format!("{label}-rev.docx"));
+        std::fs::write(&base_path, build_raw_docx(&cell_table(base_paras))).unwrap();
+        std::fs::write(&rev_path, build_raw_docx(&cell_table(rev_paras))).unwrap();
+
+        let orig_doc = crate::io::open_path(&base_path).unwrap();
+        let rev_doc = crate::io::open_path(&rev_path).unwrap();
+
+        let mut s = Session::new(orig_doc.clone());
+        let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "showIn": "new"})).unwrap();
+        assert!(r["changes"].as_u64().unwrap_or(0) >= 1, "{label}: expected tracked changes, got {r}");
+        assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 1, "{label}: paired table count");
+
+        let cmp_path = tmp.path(&format!("{label}-cmp.docx"));
+        crate::io::save_path(&cmp_path, &s.doc).unwrap();
+        let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+        let mut acc = Session::new(reopened.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(block_structure_summary(&acc.doc.body), block_structure_summary(&rev_doc.body), "{label}: acceptAll block structure");
+
+        let mut rej = Session::new(reopened);
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(block_structure_summary(&rej.doc.body), block_structure_summary(&orig_doc.body), "{label}: rejectAll block structure");
+    }
+}
