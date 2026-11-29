@@ -403,6 +403,14 @@ pub(super) fn cached_toc_tabs(s: &Session) -> CachedTocTabs {
     };
     let no_pages = field.has('n').then(|| field.arg('n').and_then(level_range).unwrap_or((1, 9)));
     let separator = field.arg('p').unwrap_or("\t");
+    // With a custom separator, the literal page number can contain that separator too.
+    // Match against the actual heading texts instead of guessing where the page starts.
+    let mut known = std::collections::HashMap::<String, std::collections::HashSet<String>>::new();
+    if separator != "\t" {
+        for e in toc_entries(s, &field) {
+            known.entry(format!("TOC{}", e.level + 1)).or_default().insert(e.text);
+        }
+    }
     let mut tabs = CachedTocTabs::default();
     for p in blocks.iter().filter_map(|b| b.as_para()) {
         let Some(style) = &p.props.style else { continue };
@@ -414,9 +422,22 @@ pub(super) fn cached_toc_tabs(s: &Session) -> CachedTocTabs {
         // Strip the page-number segment only when this level actually shows page numbers.
         let level = style.strip_prefix("TOC").and_then(|n| n.parse::<u8>().ok());
         let show_page = no_pages.is_none_or(|(a, b)| level.is_none_or(|n| !(a..=b).contains(&n)));
-        let text =
-            if show_page && !separator.is_empty() { plain.rsplit_once(separator).map_or(plain.as_str(), |(text, _)| text) } else { plain.as_str() };
-        if !text.is_empty() {
+        let text = if !show_page {
+            Some(plain.as_str())
+        } else if separator == "\t" {
+            Some(plain.rsplit_once(separator).map_or(plain.as_str(), |(text, _)| text))
+        } else {
+            let mut matches = plain.char_indices().filter_map(|(i, _)| {
+                let (prefix, suffix) = plain.split_at(i);
+                let page = suffix.strip_prefix(separator)?;
+                (!page.is_empty() && known.get(style).is_some_and(|texts| texts.contains(prefix))).then_some(prefix)
+            });
+            // A literal suffix is inherently ambiguous if two heading texts fit. Do not
+            // create an exact per-entry cache key when the match is not unique.
+            let first = matches.next();
+            first.filter(|_| matches.next().is_none())
+        };
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
             tabs.entries.entry((style.clone(), text.to_string())).or_default().push_back(direct.clone());
         }
         // A correction for one entry must never become the template for other entries.
@@ -425,7 +446,7 @@ pub(super) fn cached_toc_tabs(s: &Session) -> CachedTocTabs {
             continue;
         }
         let number_stops = direct.iter().filter(|t| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal));
-        let generated = text.split_once('\t').and_then(|(number, _)| {
+        let generated = text.unwrap_or(plain.as_str()).split_once('\t').and_then(|(number, _)| {
             let right = direct.iter().find(|t| t.align == TabAlign::Right)?;
             Some(number_tab_bounds(s, &p.props, number, right.pos).1)
         });

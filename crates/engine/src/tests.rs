@@ -14228,6 +14228,48 @@ fn toc_number_tabs_do_not_bleed_between_entries_of_the_same_level() {
 }
 
 #[test]
+fn toc_custom_separator_in_page_number_preserves_direct_tabs() {
+    use wordcraft_doc::props::{CharProps, NumRef, TabAlign, TabLeader, TabStop};
+    let mut d = wordcraft_doc::Document::from_text("Contents\n1.\tFirst11\n2.\tSecond11\nFirst\nSecond");
+    let right = TabStop { pos: d.last_section.text_width() - 0.5, align: TabAlign::Right, leader: TabLeader::Dot };
+    let left = |pos| TabStop { pos, align: TabAlign::Left, leader: TabLeader::None };
+    let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.props.style = Some("TOCHeading".into());
+    p.insert_object(
+        p.len(),
+        wordcraft_doc::InlineObject::Field {
+            instr: r#"TOC \o "1-1" \p "1""#.into(),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        },
+        &CharProps::default(),
+    )
+    .unwrap();
+    for (i, pos) in [(1, 36.0), (2, 72.0)] {
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        p.props.style = Some("TOC1".into());
+        p.props.tabs = Some(vec![left(pos), right]);
+    }
+    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for i in [3, 4] {
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.props.numbering = Some(NumRef { num, level: 0 });
+    }
+    let mut s = Session::new(d);
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        for (i, pos) in [(1, 36.0), (2, 72.0)] {
+            let p = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+            assert!(p.props.tabs.as_ref().is_some_and(|tabs| tabs.contains(&left(pos))), "{} lost its own tab stop", p.text);
+        }
+    }
+}
+
+#[test]
 fn toc_keeps_direct_number_tabs() {
     use wordcraft_doc::props::{CharProps, NumRef, TabAlign, TabLeader, TabStop};
     let left = TabStop { pos: 24.0, align: TabAlign::Left, leader: TabLeader::None };
