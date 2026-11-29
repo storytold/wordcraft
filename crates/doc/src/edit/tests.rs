@@ -249,6 +249,41 @@ fn range_text_reads_no_further_than_its_limit() {
     };
     assert_eq!(unrelated_box_cost(80_000), unrelated_box_cost(10_000));
 
+    let box_after_range_cost = |tail: usize| {
+        let mut d = doc(&[&format!("{}{}", " ".repeat(10_000), "x".repeat(tail)), ""]);
+        text_box(&mut d, &Pos::body(0, 10_000 + tail), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 10_000), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    // A text box after the range in the same paragraph has the range read once more, and
+    // nothing after it.
+    assert_eq!(box_after_range_cost(80_000), box_after_range_cost(10_000));
+    assert!(box_after_range_cost(10_000) <= unrelated_box_cost(10_000) + 10_100);
+
+    // Real text in that paragraph ends the look for a text box: the text after it is not read.
+    let text_then_box_cost = |tail: usize| {
+        let mut d = doc(&[&format!("{}x{}", " ".repeat(10_000), "y".repeat(tail)), ""]);
+        text_box(&mut d, &Pos::body(0, 10_001 + tail), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(0, 10_001 + tail), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(text_then_box_cost(80_000), text_then_box_cost(10_000));
+
+    // A paragraph in the range with no text box is not read while looking for one.
+    let box_free_para_cost = |len: usize| {
+        let mut d = doc(&[&" ".repeat(10_000), &" ".repeat(len), ""]);
+        text_box(&mut d, &Pos::body(2, 0), "Elsewhere");
+        let mut got = (String::new(), false);
+        let steps = crate::work::count(|| got = d.range_text(&Pos::body(0, 0), &Pos::body(2, 0), 2000).unwrap_or_default());
+        assert_eq!(got, (" ".repeat(2000), true));
+        steps
+    };
+    assert_eq!(box_free_para_cost(80_000), box_free_para_cost(10));
+
     // A caller that already knows whether the document has text boxes does not have every part
     // visited again for each range; with no text boxes, nothing past the cap is walked.
     let unrelated_parts_cost = |parts: u32, paras: usize| {

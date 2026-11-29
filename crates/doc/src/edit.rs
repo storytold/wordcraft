@@ -1195,15 +1195,42 @@ impl Document {
                 return Some((text, more));
             }
             let mut possible_box = false;
-            self.each_para_in_range(&a, &b, &mut |p, _, _, _| {
-                possible_box = p.objects.iter().any(|o| {
-                    o.text_boxes().into_iter().any(|id| {
-                        crate::work::steps(1);
-                        self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
-                    })
-                });
-                !possible_box
+            let mut first_object = start_object;
+            let is_box = |o: &crate::para::InlineObject| {
+                o.text_boxes().into_iter().any(|id| {
+                    crate::work::steps(1);
+                    self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox)
+                })
+            };
+            let mut body_text = false;
+            self.each_para_in_range(&a, &b, &mut |p, from, to, depth| {
+                let mut k = first_object.take();
+                // A paragraph with no text box anywhere is passed over without reading its text;
+                // in one with a text box, only the objects between `from` and `to` count, and
+                // real text before them settles the result as the body's.
+                if !p.objects.iter().any(&is_box) {
+                    return true;
+                }
+                for c in p.text.get(from..to.min(p.text.len())).unwrap_or_default().chars() {
+                    crate::work::steps(1);
+                    if c != OBJ {
+                        if depth <= 16 && !c.is_whitespace() {
+                            body_text = true;
+                            return false;
+                        }
+                        continue;
+                    }
+                    let k = k.get_or_insert_with(|| crate::text_walk::object_index_before(p, from));
+                    let o = p.objects.get(*k);
+                    *k += 1;
+                    if o.is_some_and(&is_box) {
+                        possible_box = true;
+                        return false;
+                    }
+                }
+                true
             });
+            let possible_box = possible_box && !body_text;
             if !possible_box {
                 return Some((text, more));
             }
