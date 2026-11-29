@@ -57,15 +57,25 @@ fn resolve_para(
     // own style and numbering, as in Word, and a following table is an independent block so no
     // empty paragraph stays before it. The mark at the end of a story or cell can't go, so it
     // just stops being a revision. An empty paragraph whose mark carries a section break goes
-    // whole too: its section joins the following one, as when the break is deleted (#5667).
-    // Joining instead gave the next paragraph its properties.
+    // whole too: before a paragraph its section joins the following one via `remove_section_break`
+    // (`SectionProps::absorb`), as when the break is deleted (#5667); before a table the removed
+    // section is discarded outright instead of absorbing its headers/footers into the surviving
+    // section (#8093), so accepting a deleted section (or rejecting an inserted one) does not
+    // resurrect references the surviving section leaves unspecified.
     if (del.is_some() && accept) || (ins.is_some() && !accept) {
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
             && crate::cmd::has_next_block(s, story, path);
         if sectioned {
-            s.doc.remove_section_break(path.last());
+            if crate::cmd::has_next_para(s, story, path) {
+                s.doc.remove_section_break(path.last());
+            } else {
+                let dropped = s.doc.para_mut(story, path).ok().and_then(|p| p.section.take());
+                if let Some(dropped) = dropped {
+                    prune_unreferenced_hf_parts(&mut s.doc, &dropped);
+                }
+            }
         }
         if crate::cmd::remove_empty_para(s, story, path)? || crate::cmd::join_next_para(s, story, path)? {
             return Ok(());
@@ -76,6 +86,32 @@ fn resolve_para(
     para.mark.del = None;
     para.touch();
     Ok(())
+}
+
+/// Remove header/footer parts that belonged to `dropped` when no remaining section in `doc`
+/// references them, so discarding a tracked section break before a table does not leave orphan
+/// header/footer parts behind.
+fn prune_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, dropped: &wordcraft_doc::SectionProps) {
+    let mut candidates = Vec::new();
+    for set in [&dropped.headers, &dropped.footers] {
+        candidates.extend([set.default, set.first, set.even].into_iter().flatten());
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let mut live = std::collections::HashSet::new();
+    for (_, sec) in doc.sections() {
+        for set in [&sec.headers, &sec.footers] {
+            live.extend([set.default, set.first, set.even].into_iter().flatten());
+        }
+    }
+    for id in candidates {
+        if !live.contains(&id)
+            && doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        {
+            doc.parts.remove(&id);
+        }
+    }
 }
 
 /// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
