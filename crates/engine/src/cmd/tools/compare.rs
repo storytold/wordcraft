@@ -476,6 +476,32 @@ fn is_empty_section_break(b: Option<&Block>) -> bool {
     matches!(b, Some(Block::Para(p)) if p.is_empty() && p.section.is_some())
 }
 
+/// Applies section reconciliation for a matched paragraph pair `(pa, pb)` onto `p`, pushes `p`
+/// (and any split-out deleted section break) into `out`, and records break indices in `body_trace`.
+fn push_matched_para(
+    doc: &mut Document,
+    (pa, pb): (&Paragraph, &Paragraph),
+    mut p: Paragraph,
+    (old_idx, count_change): (usize, bool),
+    (out, mut body_trace): (&mut Vec<Arc<Block>>, Option<&mut BodySectionTrace>),
+    ctx: &mut DiffCtx<'_>,
+) {
+    let extra_brk = if body_trace.is_some() { apply_matched_section(doc, pa, pb, &mut p, ctx, count_change) } else { None };
+    if let Some(trace) = body_trace.as_deref_mut()
+        && pa.section.is_some()
+        && extra_brk.is_none()
+    {
+        trace.out_breaks.push((out.len(), old_idx));
+    }
+    out.push(para_block(p));
+    if let Some(brk) = extra_brk {
+        if let Some(trace) = body_trace {
+            trace.out_breaks.push((out.len(), old_idx));
+        }
+        out.push(para_block(brk));
+    }
+}
+
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
 fn diff_blocks(
     doc: &mut Document,
@@ -507,21 +533,8 @@ fn diff_blocks(
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        let mut p = word_diff(doc, pa, pb, ctx);
-                        let extra_brk = if track_sections { apply_matched_section(doc, pa, pb, &mut p, ctx, false) } else { None };
-                        if let Some(trace) = body_trace.as_deref_mut()
-                            && pa.section.is_some()
-                            && extra_brk.is_none()
-                        {
-                            trace.out_breaks.push((out.len(), i));
-                        }
-                        out.push(para_block(p));
-                        if let Some(brk) = extra_brk {
-                            if let Some(trace) = body_trace.as_deref_mut() {
-                                trace.out_breaks.push((out.len(), i));
-                            }
-                            out.push(para_block(brk));
-                        }
+                        let p = word_diff(doc, pa, pb, ctx);
+                        push_matched_para(doc, (pa, pb), p, (i, false), (&mut out, body_trace.as_deref_mut()), ctx);
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
@@ -532,20 +545,7 @@ fn diff_blocks(
                                 ctx.changes = ctx.changes.saturating_add(1);
                             }
                         }
-                        let extra_brk = if track_sections { apply_matched_section(doc, pa, pb, &mut p, ctx, true) } else { None };
-                        if let Some(trace) = body_trace.as_deref_mut()
-                            && pa.section.is_some()
-                            && extra_brk.is_none()
-                        {
-                            trace.out_breaks.push((out.len(), i));
-                        }
-                        out.push(para_block(p));
-                        if let Some(brk) = extra_brk {
-                            if let Some(trace) = body_trace.as_deref_mut() {
-                                trace.out_breaks.push((out.len(), i));
-                            }
-                            out.push(para_block(brk));
-                        }
+                        push_matched_para(doc, (pa, pb), p, (i, true), (&mut out, body_trace.as_deref_mut()), ctx);
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
@@ -571,21 +571,8 @@ fn diff_blocks(
                             if let Some(trace) = body_trace.as_deref_mut() {
                                 trace.block_matches.push((i + x, j + x));
                             }
-                            let mut p = word_diff(doc, pa, pb, ctx);
-                            let extra_brk = if track_sections { apply_matched_section(doc, pa, pb, &mut p, ctx, false) } else { None };
-                            if let Some(trace) = body_trace.as_deref_mut()
-                                && pa.section.is_some()
-                                && extra_brk.is_none()
-                            {
-                                trace.out_breaks.push((out.len(), i + x));
-                            }
-                            out.push(para_block(p));
-                            if let Some(brk) = extra_brk {
-                                if let Some(trace) = body_trace.as_deref_mut() {
-                                    trace.out_breaks.push((out.len(), i + x));
-                                }
-                                out.push(para_block(brk));
-                            }
+                            let p = word_diff(doc, pa, pb, ctx);
+                            push_matched_para(doc, (pa, pb), p, (i + x, false), (&mut out, body_trace.as_deref_mut()), ctx);
                         }
                         _ => {
                             if let Some(blk) = a {
@@ -837,6 +824,114 @@ fn align_sections(orig_secs: &[SectionInfo], rev_secs: &[SectionInfo], old: &[Ar
     pairs
 }
 
+/// Reconciles degenerate adjacent empty section breaks where LCS matched a deleted section's
+/// empty break paragraph instead of a surviving non-final section's empty break paragraph.
+fn reconcile_mismatched_empty_breaks(
+    doc: &mut Document,
+    (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
+    surv_to_rev: &BTreeMap<usize, usize>,
+    out_breaks: &[(usize, usize)],
+    out: &mut [Arc<Block>],
+    ctx: &mut DiffCtx<'_>,
+) {
+    let mut break_block_to_sec: BTreeMap<usize, usize> = BTreeMap::new();
+    for (u, s) in orig_secs.iter().enumerate() {
+        if let Some(bi) = s.break_block {
+            break_block_to_sec.insert(bi, u);
+        }
+    }
+    let last_rev = rev_secs.len().saturating_sub(1);
+    let mut wrong_live: Vec<(usize, usize)> = Vec::new();
+    let mut wrong_del: Vec<(usize, usize, usize)> = Vec::new();
+    for &(out_idx, old_idx) in out_breaks {
+        let Some(&orig_u) = break_block_to_sec.get(&old_idx) else { continue };
+        let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { continue };
+        if !p.is_empty() || p.section.is_none() {
+            continue;
+        }
+        let rev_v = surv_to_rev.get(&orig_u).copied();
+        let want_live = rev_v.is_some_and(|v| v < last_rev);
+        if want_live && p.mark.del.is_some() {
+            if let Some(v) = rev_v {
+                wrong_del.push((out_idx, orig_u, v));
+            }
+        } else if !want_live && p.mark.del.is_none() {
+            wrong_live.push((out_idx, orig_u));
+        }
+    }
+    if wrong_live.is_empty() || wrong_live.len() != wrong_del.len() {
+        return;
+    }
+    for (out_idx, orig_u) in wrong_live {
+        if let Some(sec) = orig_secs.get(orig_u)
+            && let Some(blk) = out.get_mut(out_idx)
+            && let Block::Para(p) = Arc::make_mut(blk)
+        {
+            p.mark.del = Some(ctx.del);
+            p.section = Some(Box::new(SectionProps { fmt_change: None, ..sec.props.clone() }));
+            p.touch();
+        }
+    }
+    for (out_idx, orig_u, rev_v) in wrong_del {
+        if let (Some(os), Some(rs)) = (orig_secs.get(orig_u), rev_secs.get(rev_v)) {
+            let (merged, _) = merge_matched_section(doc, &os.props, &rs.props, ctx);
+            if let Some(blk) = out.get_mut(out_idx)
+                && let Block::Para(p) = Arc::make_mut(blk)
+            {
+                p.mark.del = None;
+                p.section = Some(Box::new(merged));
+                p.touch();
+            }
+        }
+    }
+}
+
+/// Marks header/footer story parts owned exclusively by deleted sections as tracked deletions,
+/// keeping any part owned or still inherited by a surviving section untouched.
+fn mark_deleted_section_parts(
+    doc: &mut Document,
+    (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
+    surviving: &[(usize, usize)],
+    is_surviving: &[bool],
+    del: u32,
+) {
+    let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
+    for &(u, v) in surviving {
+        let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { continue };
+        let own = o.own_slots();
+        for slot in 0..6 {
+            if let Some(id) = own.get(slot).copied().flatten() {
+                surviving_parts.insert(id);
+            } else if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
+                // Linked to an earlier section: keep if the defining section survived, or if the
+                // revised section still carries that inherited content after the defining section
+                // was removed (e.g. deleted section 1 whose header surviving section 2 inherited).
+                if is_surviving.get(owner_u).copied().unwrap_or(false) || o.eff_sig.get(slot) == r.eff_sig.get(slot) {
+                    surviving_parts.insert(id);
+                }
+            }
+        }
+    }
+
+    let mut deleted_parts: BTreeSet<u32> = BTreeSet::new();
+    for (u, o) in orig_secs.iter().enumerate() {
+        if is_surviving.get(u).copied().unwrap_or(false) {
+            continue;
+        }
+        for id in o.own_slots().into_iter().flatten() {
+            if !surviving_parts.contains(&id) {
+                deleted_parts.insert(id);
+            }
+        }
+    }
+
+    for id in &deleted_parts {
+        if let Some(part) = doc.parts.get_mut(id) {
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(del)))).collect();
+        }
+    }
+}
+
 /// Ensures deleted sections do not leave their header/footer parts live and referenced in the
 /// compare result (#6276), while keeping surviving sections — including a surviving final section
 /// — untouched.
@@ -874,96 +969,8 @@ fn reconcile_deleted_sections(
         surv_to_rev.insert(u, v);
     }
 
-    // Reconcile degenerate adjacent empty section breaks where LCS matched a deleted section's
-    // empty break paragraph instead of a surviving non-final section's empty break paragraph.
-    let mut break_block_to_sec: BTreeMap<usize, usize> = BTreeMap::new();
-    for (u, s) in orig_secs.iter().enumerate() {
-        if let Some(bi) = s.break_block {
-            break_block_to_sec.insert(bi, u);
-        }
-    }
-    let last_rev = rev_secs.len().saturating_sub(1);
-    let mut wrong_live: Vec<(usize, usize)> = Vec::new();
-    let mut wrong_del: Vec<(usize, usize, usize)> = Vec::new();
-    for &(out_idx, old_idx) in &trace.out_breaks {
-        let Some(&orig_u) = break_block_to_sec.get(&old_idx) else { continue };
-        let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { continue };
-        if !p.is_empty() || p.section.is_none() {
-            continue;
-        }
-        let rev_v = surv_to_rev.get(&orig_u).copied();
-        let want_live = rev_v.is_some_and(|v| v < last_rev);
-        if want_live && p.mark.del.is_some() {
-            if let Some(v) = rev_v {
-                wrong_del.push((out_idx, orig_u, v));
-            }
-        } else if !want_live && p.mark.del.is_none() {
-            wrong_live.push((out_idx, orig_u));
-        }
-    }
-    if !wrong_live.is_empty() && wrong_live.len() == wrong_del.len() {
-        for (out_idx, orig_u) in wrong_live {
-            if let Some(sec) = orig_secs.get(orig_u)
-                && let Some(blk) = out.get_mut(out_idx)
-                && let Block::Para(p) = Arc::make_mut(blk)
-            {
-                p.mark.del = Some(ctx.del);
-                p.section = Some(Box::new(SectionProps { fmt_change: None, ..sec.props.clone() }));
-                p.touch();
-            }
-        }
-        for (out_idx, orig_u, rev_v) in wrong_del {
-            if let (Some(os), Some(rs)) = (orig_secs.get(orig_u), rev_secs.get(rev_v)) {
-                let (merged, _) = merge_matched_section(doc, &os.props, &rs.props, ctx);
-                if let Some(blk) = out.get_mut(out_idx)
-                    && let Block::Para(p) = Arc::make_mut(blk)
-                {
-                    p.mark.del = None;
-                    p.section = Some(Box::new(merged));
-                    p.touch();
-                }
-            }
-        }
-    }
-
-    // Collect every header/footer part ID that belongs to (or is still inherited by) a surviving
-    // section across all 6 slots (default/first/even headers and footers).
-    let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
-    for &(u, v) in &surviving {
-        let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { continue };
-        let own = o.own_slots();
-        for slot in 0..6 {
-            if let Some(id) = own.get(slot).copied().flatten() {
-                surviving_parts.insert(id);
-            } else if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
-                // Linked to an earlier section: keep if the defining section survived, or if the
-                // revised section still carries that inherited content after the defining section
-                // was removed (e.g. deleted section 1 whose header surviving section 2 inherited).
-                if is_surviving.get(owner_u).copied().unwrap_or(false) || o.eff_sig.get(slot) == r.eff_sig.get(slot) {
-                    surviving_parts.insert(id);
-                }
-            }
-        }
-    }
-
-    // Parts referenced only by deleted sections must not survive as live content.
-    let mut deleted_parts: BTreeSet<u32> = BTreeSet::new();
-    for (u, o) in orig_secs.iter().enumerate() {
-        if is_surviving.get(u).copied().unwrap_or(false) {
-            continue;
-        }
-        for id in o.own_slots().into_iter().flatten() {
-            if !surviving_parts.contains(&id) {
-                deleted_parts.insert(id);
-            }
-        }
-    }
-
-    for id in &deleted_parts {
-        if let Some(part) = doc.parts.get_mut(id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del)))).collect();
-        }
-    }
+    reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, &trace.out_breaks, out, ctx);
+    mark_deleted_section_parts(doc, (&orig_secs, &rev_secs), &surviving, &is_surviving, ctx.del);
 
     // When the original final section itself was deleted, `doc.last_section` will become the
     // surviving final section after Accept All removes the preceding break(s). Track any
