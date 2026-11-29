@@ -1190,3 +1190,127 @@ fn compare_treats_control_run_props_emptied_by_stripping_as_absent() {
     };
     assert!(out_t.controls.open[0].run_props.is_none());
 }
+
+/// #8049 fix round 2: `clean_control_xml` must match revision elements by WordprocessingML
+/// namespace + local name, never by local name alone. Extension XML inside a native rich-text
+/// control's `rpr_xml` or `end_pr_xml` whose local names collide with OOXML revision elements
+/// (such as `<ext:ins>`, `<ext:del>`, or unnamespaced `<ins>`) must survive compare untouched in
+/// output and at both endpoints, while genuine WordprocessingML revision elements are still pruned.
+#[test]
+fn compare_preserves_colliding_extension_xml_in_content_control_and_prunes_wml_revisions() {
+    let make_doc = |rpr_xml: &str, end_pr_xml: &str| {
+        let mut ctl = ContentControl::new(ControlKind::RichText);
+        ctl.tag = "ext-probe".into();
+        ctl.rpr_xml = rpr_xml.into();
+        ctl.end_pr_xml = end_pr_xml.into();
+        let mut p = Paragraph::new();
+        p.insert_object(0, InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_text(at, "Same body", &CharProps::default()).unwrap();
+        let at = p.len();
+        p.insert_object(at, InlineObject::ControlEnd, &CharProps::default()).unwrap();
+        let mut d = Document::new();
+        d.body = vec![para_block(p)];
+        d
+    };
+
+    // 1. A value change confined to `<ext:ins>` inside `rpr_xml` is tracked, never deleted, and
+    //    both endpoints retain their respective extension values.
+    let rpr_v1 = r#"<w:rPr xmlns:ext="urn:example:ext"><ext:ins>v1</ext:ins></w:rPr>"#;
+    let rpr_v2 = r#"<w:rPr xmlns:ext="urn:example:ext"><ext:ins>v2</ext:ins></w:rPr>"#;
+    let orig = make_doc(rpr_v1, "");
+    let rev = make_doc(rpr_v2, "");
+    let rev_path = save_temp_json("round2-ext-ins-rpr-change", &rev);
+    let mut s = Session::new(orig);
+    let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+
+    assert!(r["changes"].as_u64().unwrap_or(0) > 0, "change confined to <ext:ins> value must be reported: {r}");
+    assert_all_revision_indices_valid(&s.doc);
+    let out_rprs: Vec<&str> = s.doc.body[0]
+        .as_para()
+        .unwrap()
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::ControlStart { control } => Some(control.rpr_xml.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(out_rprs.contains(&rpr_v1), "compare output keeps original <ext:ins> value: {out_rprs:?}");
+    assert!(out_rprs.contains(&rpr_v2), "compare output keeps revised <ext:ins> value: {out_rprs:?}");
+
+    let mut rej = Session::new(s.doc.clone());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_all_revision_indices_valid(&rej.doc);
+    let rej_p = rej.doc.body[0].as_para().unwrap();
+    assert_eq!(rej_p.plain_text(), "Same body");
+    let InlineObject::ControlStart { control: rej_ctl } = &rej_p.objects[0] else {
+        panic!("rejectAll: expected ControlStart, got {:?}", rej_p.objects);
+    };
+    assert_eq!(rej_ctl.rpr_xml, rpr_v1, "rejectAll must preserve original <ext:ins> value");
+
+    let mut acc = Session::new(s.doc.clone());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    assert_all_revision_indices_valid(&acc.doc);
+    let acc_p = acc.doc.body[0].as_para().unwrap();
+    assert_eq!(acc_p.plain_text(), "Same body");
+    let InlineObject::ControlStart { control: acc_ctl } = &acc_p.objects[0] else {
+        panic!("acceptAll: expected ControlStart, got {:?}", acc_p.objects);
+    };
+    assert_eq!(acc_ctl.rpr_xml, rpr_v2, "acceptAll must preserve revised <ext:ins> value");
+
+    // 2. Same check for `<ext:ins>` inside `end_pr_xml`.
+    let end_v1 = r#"<w:sdtEndPr xmlns:ext="urn:example:ext"><w:rPr><ext:ins>e1</ext:ins></w:rPr></w:sdtEndPr>"#;
+    let end_v2 = r#"<w:sdtEndPr xmlns:ext="urn:example:ext"><w:rPr><ext:ins>e2</ext:ins></w:rPr></w:sdtEndPr>"#;
+    let orig_end = make_doc("", end_v1);
+    let rev_end = make_doc("", end_v2);
+    let rev_end_path = save_temp_json("round2-ext-ins-endpr-change", &rev_end);
+    let mut s_end = Session::new(orig_end);
+    let r_end = s_end.run("review.compare", &json!({"path": rev_end_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_end_path);
+    assert!(r_end["changes"].as_u64().unwrap_or(0) > 0, "change confined to end_pr_xml <ext:ins> must be reported");
+    assert_all_revision_indices_valid(&s_end.doc);
+    for (cmd, expected) in [("review.rejectAll", end_v1), ("review.acceptAll", end_v2)] {
+        let mut ep = Session::new(s_end.doc.clone());
+        ep.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&ep.doc);
+        let InlineObject::ControlStart { control } = &ep.doc.body[0].as_para().unwrap().objects[0] else {
+            panic!("{cmd}: expected ControlStart");
+        };
+        assert_eq!(control.end_pr_xml, expected, "{cmd}: end_pr_xml <ext:ins> must survive");
+    }
+
+    // 3. Guard against overcorrection: identical non-WML extensions (both `<ext:ins>` and
+    //    unnamespaced `<ins>`) survive untouched in output and both endpoints while genuine
+    //    WordprocessingML-namespaced revision elements with the same local names are pruned.
+    let ext_rpr = r#"<w:rPr><ext:ins>keep-rpr</ext:ins><ins>plain</ins></w:rPr>"#;
+    let ext_rpr_with_wml_revs = r#"<w:rPr><ext:ins>keep-rpr</ext:ins><ins>plain</ins><w:ins w:id="1" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"/><w:del w:id="2" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"/><w:moveFrom w:id="3" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"/><w:moveTo w:id="4" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"/><w:rPrChange w:id="5" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#;
+    let ext_end = r#"<w:sdtEndPr><w:rPr><ext:del>keep-end</ext:del></w:rPr></w:sdtEndPr>"#;
+    let ext_end_with_wml_rev = r#"<w:sdtEndPr><w:rPr><ext:del>keep-end</ext:del><w:rPrChange w:id="6" w:author="SourceAuthor" w:date="2026-01-01T00:00:00Z"><w:rPr><w:b/></w:rPr></w:rPrChange></w:rPr></w:sdtEndPr>"#;
+
+    let orig_mix = make_doc(ext_rpr, ext_end);
+    let rev_mix = make_doc(ext_rpr_with_wml_revs, ext_end_with_wml_rev);
+    let rev_mix_path = save_temp_json("round2-ext-plus-wml-rev", &rev_mix);
+    let mut s_mix = Session::new(orig_mix);
+    let r_mix = s_mix.run("review.compare", &json!({"path": rev_mix_path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&rev_mix_path);
+
+    assert_eq!(r_mix["changes"], 0, "genuine WML revisions pruned while matching extensions compare equal");
+    assert_all_revision_indices_valid(&s_mix.doc);
+    let check_clean_and_preserved = |doc: &Document, label: &str| {
+        let InlineObject::ControlStart { control } = &doc.body[0].as_para().unwrap().objects[0] else {
+            panic!("{label}: expected ControlStart");
+        };
+        assert_eq!(control.rpr_xml, ext_rpr, "{label}: extensions preserved and WML revisions pruned in rpr_xml");
+        assert_eq!(control.end_pr_xml, ext_end, "{label}: extensions preserved and WML revisions pruned in end_pr_xml");
+        assert!(!control.rpr_xml.contains("SourceAuthor") && !control.end_pr_xml.contains("SourceAuthor"));
+    };
+    check_clean_and_preserved(&s_mix.doc, "output");
+    for cmd in ["review.acceptAll", "review.rejectAll"] {
+        let mut ep = Session::new(s_mix.doc.clone());
+        ep.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&ep.doc);
+        check_clean_and_preserved(&ep.doc, cmd);
+    }
+}
