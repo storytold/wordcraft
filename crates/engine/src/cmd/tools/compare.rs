@@ -100,11 +100,14 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
+            strip_block_annotation_revisions(b);
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+                let block = Arc::make_mut(b);
+                strip_block_annotation_revisions(block);
+                remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
             }
         }
         // The revised document's text boxes get stories of their own in the result, so its
@@ -112,7 +115,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
     } else {
         for b in &mut revised.body {
-            remap_block_media(Arc::make_mut(b), &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
+            let block = Arc::make_mut(b);
+            strip_block_annotation_revisions(block);
+            remap_block_media(block, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
         }
         std::mem::take(&mut revised.body)
     };
@@ -270,6 +275,104 @@ fn diff_notes(
     }
 }
 
+/// Clears source revision metadata (`ins`, `del`, `fmt_change`) from character properties while
+/// preserving current formatting, returning whether any slot was cleared.
+fn strip_char_revisions(c: &mut CharProps) -> bool {
+    let mut changed = false;
+    if c.ins.take().is_some() {
+        changed = true;
+    }
+    if c.del.take().is_some() {
+        changed = true;
+    }
+    if c.fmt_change.take().is_some() {
+        changed = true;
+    }
+    changed
+}
+
+/// Clears source revision metadata from every inline-object variant that carries property records
+/// (iteratively walking grouped children), preserving current formatting.
+fn strip_object_revisions(root: &mut InlineObject) -> bool {
+    let mut changed = false;
+    let mut stack = vec![root];
+    while let Some(o) = stack.pop() {
+        match o {
+            InlineObject::Ruby { props, .. } => {
+                changed |= strip_char_revisions(props);
+            }
+            InlineObject::ControlStart { control } => {
+                if let Some(props) = control.run_props.as_mut() {
+                    changed |= strip_char_revisions(props);
+                }
+            }
+            InlineObject::Group { children, .. } => {
+                for child in children {
+                    stack.push(&mut child.obj);
+                }
+            }
+            InlineObject::Image { .. }
+            | InlineObject::Graphic { .. }
+            | InlineObject::Shape { .. }
+            | InlineObject::Field { .. }
+            | InlineObject::FieldStart { .. }
+            | InlineObject::FieldEnd
+            | InlineObject::ControlEnd
+            | InlineObject::NoteRef { .. }
+            | InlineObject::BookmarkStart { .. }
+            | InlineObject::BookmarkEnd { .. }
+            | InlineObject::CommentStart { .. }
+            | InlineObject::CommentEnd { .. }
+            | InlineObject::PermStart { .. }
+            | InlineObject::PermEnd { .. }
+            | InlineObject::Equation { .. }
+            | InlineObject::PositionalTab { .. }
+            | InlineObject::Opaque { .. } => {}
+        }
+    }
+    changed
+}
+
+/// Clears source revision metadata from content controls wrapping a table, row, or cell.
+fn strip_control_wrap_revisions(wrap: &mut wordcraft_doc::control::ControlWrap) -> bool {
+    let mut changed = false;
+    for ctl in &mut wrap.open {
+        if let Some(props) = ctl.run_props.as_mut() {
+            changed |= strip_char_revisions(props);
+        }
+    }
+    changed
+}
+
+/// Clears source revision metadata from inline-object annotation properties and table/row/cell
+/// control wrappers across a block tree, preserving current formatting.
+fn strip_block_annotation_revisions(b: &mut Block) {
+    let mut stack = vec![b];
+    while let Some(block) = stack.pop() {
+        match block {
+            Block::Para(p) => {
+                let mut changed = false;
+                for o in &mut p.objects {
+                    changed |= strip_object_revisions(o);
+                }
+                if changed {
+                    p.touch();
+                }
+            }
+            Block::Table(t) => {
+                strip_control_wrap_revisions(&mut t.controls);
+                for row in &mut t.rows {
+                    strip_control_wrap_revisions(&mut row.controls);
+                    for cell in &mut row.cells {
+                        strip_control_wrap_revisions(&mut cell.controls);
+                        stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
 /// never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
@@ -279,19 +382,12 @@ fn strip_block_revisions(b: &mut Block) {
             Block::Para(p) => {
                 let mut changed = false;
                 for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
+                    changed |= strip_char_revisions(&mut r.props);
                 }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
+                changed |= strip_char_revisions(&mut p.mark);
+                for o in &mut p.objects {
+                    changed |= strip_object_revisions(o);
+                }
                 changed |= p.props.fmt_change.take().is_some();
                 changed |= p.props.num_change.take().is_some();
                 if let Some(sect) = p.section.as_deref_mut() {
@@ -304,13 +400,16 @@ fn strip_block_revisions(b: &mut Block) {
             }
             Block::Table(t) => {
                 t.props.fmt_change = None;
+                strip_control_wrap_revisions(&mut t.controls);
                 for row in &mut t.rows {
                     row.props.fmt_change = None;
                     if let Some(ex) = row.props.exceptions.as_deref_mut() {
                         ex.fmt_change = None;
                     }
+                    strip_control_wrap_revisions(&mut row.controls);
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
+                        strip_control_wrap_revisions(&mut cell.controls);
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -1333,16 +1432,40 @@ fn diff_matched_table(
     }
 }
 
+/// Whether two control wrappers match up to source revision metadata in `run_props`.
+fn same_control_wrap(a: &wordcraft_doc::control::ControlWrap, b: &wordcraft_doc::control::ControlWrap) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.close != b.close || a.open.len() != b.open.len() {
+        return false;
+    }
+    a.open.iter().zip(&b.open).all(|(x, y)| {
+        if x == y {
+            return true;
+        }
+        let mut x = x.clone();
+        let mut y = y.clone();
+        if let Some(p) = x.run_props.as_mut() {
+            strip_char_revisions(p);
+        }
+        if let Some(p) = y.run_props.as_mut() {
+            strip_char_revisions(p);
+        }
+        x == y
+    })
+}
+
 /// Whether two tables have compatible grid widths, content controls, row counts, cell counts,
 /// spans and vertical merges so their properties and cells can be diffed 1-to-1 without losing
 /// untrackable layout changes.
 fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table, ctx: &DiffCtx<'_>) -> bool {
     let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     (!track_fmt || a.grid == b.grid)
-        && a.controls == b.controls
+        && same_control_wrap(&a.controls, &b.controls)
         && a.rows.len() == b.rows.len()
         && a.rows.iter().zip(&b.rows).all(|(ra, rb)| {
-            ra.controls == rb.controls
+            same_control_wrap(&ra.controls, &rb.controls)
                 && ra.props.grid_before == rb.props.grid_before
                 && ra.props.grid_after == rb.props.grid_after
                 && ra.cells.len() == rb.cells.len()
@@ -1350,7 +1473,7 @@ fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::T
                     .cells
                     .iter()
                     .zip(&rb.cells)
-                    .all(|(ca, cb)| ca.controls == cb.controls && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
+                    .all(|(ca, cb)| same_control_wrap(&ca.controls, &cb.controls) && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
         })
 }
 
@@ -1820,13 +1943,15 @@ enum Key {
     Obj(Box<InlineObject>, Vec<String>),
 }
 
-/// Computes a comparison key for an inline object, taking text box content from `parts` into account.
+/// Computes a comparison key for an inline object, taking text box content from `parts` into
+/// account and ignoring source-only revision metadata carried in annotation properties.
 fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
     }
+    strip_object_revisions(&mut o);
     Key::Obj(Box::new(o), texts)
 }
 
@@ -1989,7 +2114,9 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
             let _ = p.insert_text(at, t, props);
         }
         Some(Tok::Obj(o, _)) => {
-            let _ = p.insert_object(at, (*o).clone(), props);
+            let mut obj = (*o).clone();
+            strip_object_revisions(&mut obj);
+            let _ = p.insert_object(at, obj, props);
         }
         None => {}
     }
