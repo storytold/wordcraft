@@ -233,7 +233,7 @@ fn fit_tables(b: Block, room: usize, out: &mut Vec<Block>) {
     }
 }
 
-/// Nesting limit when following text boxes inside text boxes.
+/// Nesting limit when walking grouped inline objects.
 const MAX_BOX_DEPTH: usize = 8;
 /// Most text box stories one paste may create (hostile documents can fan out).
 const MAX_PASTED_BOXES: usize = 4096;
@@ -246,9 +246,10 @@ const MAX_PASTED_BOX_BYTES: usize = 32 << 20;
 struct BoxBudget {
     stories: usize,
     bytes: usize,
-    /// The source stories being copied, innermost last: a box inside one of them showing it
-    /// again is a cycle.
-    active: Vec<u32>,
+    /// The source stories currently being copied as `(source_id, adopted_id)` pairs, innermost
+    /// last: a box inside one of them showing it again is a cycle and reuses its adopted
+    /// ancestor's id.
+    active: Vec<(u32, u32)>,
     /// Each source story's cost ([`block_cost`]), worked out once per paste: a story too big for
     /// what is left is not walked again for every box that shows it.
     costs: BTreeMap<u32, usize>,
@@ -258,6 +259,20 @@ struct BoxBudget {
     /// fragment copied from this document without its parts). Off for another document's
     /// fragment, whose ids mean nothing here.
     local: bool,
+}
+
+enum AdoptedBlock {
+    Shared(Arc<Block>),
+    Owned(Box<Block>),
+}
+
+struct AdoptFrame {
+    new_id: u32,
+    body: crate::TextBody,
+    blocks: Vec<AdoptedBlock>,
+    slots_old: Vec<u32>,
+    slots_new: Vec<Option<u32>>,
+    next_slot: usize,
 }
 
 impl BoxBudget {
@@ -1346,7 +1361,7 @@ impl Document {
             let Some(part) = src.parts.get(old) else { continue };
             let mut blocks: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
             blocks.iter_mut().for_each(|b| link.block(b));
-            self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+            self.adopt_text_boxes(&mut blocks, &parts, &mut budget);
             if let Some(p) = self.parts.get_mut(new) {
                 p.blocks = blocks.into_iter().map(Arc::new).collect();
             }
@@ -1370,7 +1385,7 @@ impl Document {
     pub fn adopt_blocks(&mut self, src: Document, keep_styles: bool, perms: &mut u32) -> Vec<Block> {
         let Fragment { mut blocks, parts, .. } = self.adopt_in(src, keep_styles, perms);
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        self.adopt_text_boxes(&mut blocks, &parts, &mut budget);
         blocks
     }
 
@@ -1578,7 +1593,7 @@ impl Document {
     /// Give every text box in `blocks` a new story of its own, copied from `parts` (or, for a
     /// fragment without them, from this document's text box of that id). A box whose story can't
     /// be found keeps no story rather than showing an unrelated one.
-    fn adopt_text_boxes(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) {
+    fn adopt_text_boxes(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, budget: &mut BoxBudget) {
         let mut any = false;
         for b in blocks.iter() {
             each_para(b, 0, &mut |p| any |= box_ids(p).next().is_some());
@@ -1592,7 +1607,7 @@ impl Document {
                 for o in p.objects.iter_mut() {
                     for story in o.text_box_slots() {
                         if let Some(old) = *story {
-                            *story = self.adopt_text_box(old, parts, depth, budget);
+                            *story = self.adopt_text_box(old, parts, budget);
                             changed = true;
                         }
                     }
@@ -1604,14 +1619,9 @@ impl Document {
         }
     }
 
-    /// A new text box story copied from `old`; its own boxes get new stories too. Blocks without
-    /// text boxes are shared with the source (copy-on-write), the others copied. A box showing a
-    /// story it is inside, or whose story the paste's budget can't hold, gets none (CWE-400);
-    /// only that box: a later box with a smaller story is still copied while the budget lasts.
-    fn adopt_text_box(&mut self, old: u32, parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) -> Option<u32> {
-        if depth >= MAX_BOX_DEPTH || budget.active.contains(&old) {
-            return None;
-        }
+    /// Reserve a new story for `old` and build its iterative adoption frame, charging `budget`
+    /// before allocating the copied blocks.
+    fn start_adopt_frame(&mut self, old: u32, parts: &BTreeMap<u32, Part>, budget: &mut BoxBudget) -> Option<AdoptFrame> {
         if budget.stories == 0 {
             budget.skipped = budget.skipped.saturating_add(1);
             return None;
@@ -1631,30 +1641,111 @@ impl Document {
             budget.skipped = budget.skipped.saturating_add(1);
             return None;
         };
-        budget.bytes = left;
-        budget.stories -= 1;
         let src_blocks = src.blocks.clone();
         // The copy keeps its text direction and alignment, not its link (a copy stands alone).
         let body = crate::TextBody { next: None, ..src.body };
-        budget.active.push(old);
-        let mut blocks: Blocks = Vec::with_capacity(src_blocks.len());
+        let new_id = self.try_add_part(PartKind::TextBox, Vec::new()).ok()?;
+        budget.bytes = left;
+        budget.stories -= 1;
+
+        let mut blocks = Vec::with_capacity(src_blocks.len());
+        let mut slots_old = Vec::new();
         for b in src_blocks {
-            let mut boxes = false;
-            each_para(&b, 0, &mut |p| boxes |= box_ids(p).next().is_some());
-            if boxes {
-                let mut copy = (*b).clone();
-                self.adopt_text_boxes(std::slice::from_mut(&mut copy), parts, depth + 1, budget);
-                blocks.push(Arc::new(copy));
+            let before = slots_old.len();
+            each_para(&b, 0, &mut |p| slots_old.extend(box_ids(p)));
+            if slots_old.len() > before {
+                blocks.push(AdoptedBlock::Owned(Box::new((*b).clone())));
             } else {
-                blocks.push(b);
+                blocks.push(AdoptedBlock::Shared(b));
             }
         }
-        budget.active.pop();
-        let id = self.try_add_part(PartKind::TextBox, blocks).ok()?;
-        if let Some(p) = self.parts.get_mut(&id) {
-            p.body = body;
+        let slots_new = Vec::with_capacity(slots_old.len());
+        Some(AdoptFrame { new_id, body, blocks, slots_old, slots_new, next_slot: 0 })
+    }
+
+    /// Write a completed adoption frame's remapped blocks and body into its reserved part slot.
+    fn finish_adopt_frame(&mut self, frame: AdoptFrame) {
+        let mut repl = frame.slots_new.into_iter();
+        let mut blocks: Blocks = Vec::with_capacity(frame.blocks.len());
+        for slot in frame.blocks {
+            match slot {
+                AdoptedBlock::Shared(b) => blocks.push(b),
+                AdoptedBlock::Owned(mut b) => {
+                    each_para_mut(&mut b, 0, &mut |p| {
+                        let mut changed = false;
+                        for o in p.objects.iter_mut() {
+                            for story in o.text_box_slots() {
+                                if story.is_some() {
+                                    *story = repl.next().flatten();
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            p.touch();
+                        }
+                    });
+                    blocks.push(Arc::from(b));
+                }
+            }
         }
-        Some(id)
+        if blocks.is_empty() {
+            blocks.push(para_block(Paragraph::new()));
+        }
+        if let Some(p) = self.parts.get_mut(&frame.new_id) {
+            p.blocks = blocks;
+            p.body = frame.body;
+        }
+    }
+
+    /// A new text box story copied from `old`; its own boxes get new stories too, iteratively with
+    /// an explicit heap stack so finite nesting of arbitrary depth is preserved losslessly. Blocks
+    /// without text boxes are shared with the source (copy-on-write), the others copied. A box
+    /// showing an active ancestor story (a genuine cycle) reuses that ancestor's newly adopted
+    /// story id so termination is guaranteed without silently dropping the cyclic edge or content.
+    /// A box whose story the copy's budget can't hold gets none (CWE-400); only that box: a later
+    /// box with a smaller story is still copied while the budget lasts.
+    fn adopt_text_box(&mut self, old: u32, parts: &BTreeMap<u32, Part>, budget: &mut BoxBudget) -> Option<u32> {
+        if let Some(&(_, ancestor_new)) = budget.active.iter().rev().find(|&&(src_id, _)| src_id == old) {
+            return Some(ancestor_new);
+        }
+        let root = self.start_adopt_frame(old, parts, budget)?;
+        let root_id = root.new_id;
+        budget.active.push((old, root_id));
+        let mut stack = vec![root];
+        while !stack.is_empty() {
+            let next_child = {
+                let Some(top) = stack.last_mut() else { break };
+                if let Some(&child_old) = top.slots_old.get(top.next_slot) {
+                    top.next_slot += 1;
+                    Some(child_old)
+                } else {
+                    None
+                }
+            };
+            if let Some(child_old) = next_child {
+                let adopted = if let Some(&(_, ancestor_new)) = budget.active.iter().rev().find(|&&(src_id, _)| src_id == child_old) {
+                    Some(ancestor_new)
+                } else if let Some(child_frame) = self.start_adopt_frame(child_old, parts, budget) {
+                    let child_new = child_frame.new_id;
+                    if let Some(parent) = stack.last_mut() {
+                        parent.slots_new.push(Some(child_new));
+                    }
+                    budget.active.push((child_old, child_new));
+                    stack.push(child_frame);
+                    continue;
+                } else {
+                    None
+                };
+                if let Some(parent) = stack.last_mut() {
+                    parent.slots_new.push(adopted);
+                }
+            } else if let Some(done) = stack.pop() {
+                budget.active.pop();
+                self.finish_adopt_frame(done);
+            }
+        }
+        Some(root_id)
     }
 
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
@@ -1691,7 +1782,7 @@ impl Document {
             &remapped_parts
         };
         let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
-        self.adopt_text_boxes(&mut blocks, parts, 0, &mut budget);
+        self.adopt_text_boxes(&mut blocks, parts, &mut budget);
         if budget.skipped > 0 {
             log::warn!(
                 "{} text boxes are left empty; their stories are past what one copy brings ({MAX_PASTED_BOXES} stories, {MAX_PASTED_BOX_BYTES} bytes)",
@@ -1723,7 +1814,7 @@ impl Document {
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        self.adopt_text_boxes(&mut blocks, &parts, &mut budget);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
             log::warn!(

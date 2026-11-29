@@ -568,7 +568,7 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
     let mut blocks = vec![Block::Para(p)];
     let mut d = doc(&["x"]);
     let mut budget = BoxBudget { bytes: 50_000, ..BoxBudget::new() };
-    d.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+    d.adopt_text_boxes(&mut blocks, &parts, &mut budget);
     let Some(Block::Para(p)) = blocks.first() else { panic!() };
     let got: Vec<Option<u32>> = p.objects.iter().map(|o| if let InlineObject::Shape { story, .. } = o { *story } else { None }).collect();
     assert_eq!(got.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, false, true], "{got:?}");
@@ -1245,6 +1245,86 @@ fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes()
     let adopted_tb_id = adopted_para.objects[1].text_box().unwrap();
     let adopted_tb_para = d.parts[&adopted_tb_id].blocks[0].as_para().unwrap();
     assert!(matches!(&adopted_tb_para.objects[0], InlineObject::Image { media, .. } if media == remapped_key));
+}
+
+#[test]
+fn adopt_fragment_preserves_deep_finite_textbox_nesting() {
+    // #6257: adopting a fragment with finite textbox nesting deeper than the old depth-8 cap must
+    // preserve every nested story losslessly.
+    let depth = 20u32;
+    let mut parts = BTreeMap::new();
+    for level in 1..depth {
+        let mut p = Paragraph::with_text(&format!("L{level}"), CharProps::default());
+        p.insert_object(p.len(), box_shape(Some(level + 1)), &CharProps::default()).unwrap();
+        parts.insert(level, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(p)], body: Default::default() });
+    }
+    parts.insert(
+        depth,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("Deep leaf", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, ..Default::default() };
+
+    let mut d = doc(&["base"]);
+    let existing = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("existing", CharProps::default()))]);
+    let adopted = d.adopt_fragment(&frag);
+
+    let mut cur = adopted[0].as_para().unwrap().objects[0].text_box();
+    let mut visited = std::collections::BTreeSet::new();
+    for level in 1..depth {
+        let id = cur.expect("nested textbox story must survive adoption");
+        assert_ne!(id, existing);
+        assert!(visited.insert(id), "each finite level gets a distinct story id");
+        let p = d.parts[&id].blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), format!("L{level}"));
+        cur = p.objects[0].text_box();
+    }
+    let leaf_id = cur.expect("leaf textbox story must survive adoption");
+    assert!(visited.insert(leaf_id));
+    assert_eq!(d.parts[&leaf_id].blocks[0].as_para().unwrap().plain_text(), "Deep leaf");
+}
+
+#[test]
+fn adopt_fragment_preserves_cyclic_textbox_stories_safely() {
+    // #6257: a genuine cycle (A -> B -> A) must terminate without dropping the cyclic edge or
+    // losing content, remapping the back-edge onto the newly adopted ancestor story id.
+    let mut pa = Paragraph::with_text("Outer", CharProps::default());
+    pa.insert_object(pa.len(), box_shape(Some(2)), &CharProps::default()).unwrap();
+    let mut pb = Paragraph::with_text("Inner", CharProps::default());
+    pb.insert_object(pb.len(), box_shape(Some(1)), &CharProps::default()).unwrap();
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(pa)], body: Default::default() });
+    parts.insert(2, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(pb)], body: Default::default() });
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, ..Default::default() };
+
+    let mut d = doc(&["base"]);
+    let orig_a = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("orig-a", CharProps::default()))]);
+    let orig_b = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("orig-b", CharProps::default()))]);
+    let before = d.parts.len();
+
+    let adopted = d.adopt_fragment(&frag);
+    assert_eq!(d.parts.len() - before, 2, "2-cycle allocates exactly two adopted stories");
+
+    let new_a = adopted[0].as_para().unwrap().objects[0].text_box().expect("adopted outer story");
+    assert_ne!(new_a, orig_a);
+    assert_ne!(new_a, orig_b);
+    let para_a = d.parts[&new_a].blocks[0].as_para().unwrap();
+    assert_eq!(para_a.plain_text(), "Outer");
+
+    let new_b = para_a.objects[0].text_box().expect("adopted inner story");
+    assert_ne!(new_b, new_a);
+    assert_ne!(new_b, orig_a);
+    assert_ne!(new_b, orig_b);
+    let para_b = d.parts[&new_b].blocks[0].as_para().unwrap();
+    assert_eq!(para_b.plain_text(), "Inner");
+    assert_eq!(para_b.objects[0].text_box(), Some(new_a), "cyclic back-edge points to adopted ancestor");
 }
 
 /// #6788: splitting a paragraph after its first letters leaves the drop cap on the first
