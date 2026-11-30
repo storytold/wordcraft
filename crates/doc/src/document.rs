@@ -708,9 +708,12 @@ impl Document {
         let mut see = |o: &InlineObject| match o {
             InlineObject::Shape { extra, .. } => max = max.max(extra.id),
             InlineObject::Group { children, .. } => {
-                for c in children {
-                    if let InlineObject::Shape { extra, .. } = &c.obj {
-                        max = max.max(extra.id);
+                let mut todo: Vec<&InlineObject> = children.iter().map(|c| &c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { extra, .. } => max = max.max(extra.id),
+                        InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                        _ => {}
                     }
                 }
             }
