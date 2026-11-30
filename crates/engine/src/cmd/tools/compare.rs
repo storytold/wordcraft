@@ -438,47 +438,63 @@ fn strip_section(s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps
     wordcraft_doc::SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
 }
 
-/// Matches header and footer parts between the original document and the revised document by
-/// `(PartKind, plain_text)` so unchanged headers/footers survive section-break relocation without
-/// leaking foreign part IDs or creating new header/footer parts.
+/// Matches header and footer parts between the original document and the revised document by full
+/// part content (`kind`, blocks, runs, paragraph/table/mark formatting) so unchanged
+/// headers/footers survive section-break relocation without collapsing same-text differently
+/// formatted parts, leaking foreign part IDs, or creating new header/footer parts.
+///
+/// Each header/footer part is serialized and matched once in [`Self::new`]; per-section remapping
+/// and slot equality use cached integer maps in O(1) time per reference.
 struct HeaderFooterMap {
-    orig_by_text: std::collections::HashMap<(wordcraft_doc::PartKind, String), u32>,
-    orig_texts: std::collections::HashMap<u32, (wordcraft_doc::PartKind, String)>,
-    rev_texts: std::collections::HashMap<u32, (wordcraft_doc::PartKind, String)>,
+    rev_to_orig: std::collections::HashMap<(wordcraft_doc::PartKind, u32), u32>,
+    orig_class: std::collections::HashMap<(wordcraft_doc::PartKind, u32), u32>,
+    rev_class: std::collections::HashMap<(wordcraft_doc::PartKind, u32), u32>,
 }
 
 impl HeaderFooterMap {
     fn new(orig_parts: &BTreeMap<u32, wordcraft_doc::Part>, rev_parts: &BTreeMap<u32, wordcraft_doc::Part>) -> Self {
-        let mut orig_by_text = std::collections::HashMap::new();
-        let mut orig_texts = std::collections::HashMap::new();
-        let mut rev_texts = std::collections::HashMap::new();
+        let mut by_content: std::collections::HashMap<Vec<u8>, (u32, u32)> = std::collections::HashMap::new();
+        let mut rev_to_orig = std::collections::HashMap::new();
+        let mut orig_class = std::collections::HashMap::new();
+        let mut rev_class = std::collections::HashMap::new();
+        let mut next_class = 0u32;
+
         for (&id, part) in orig_parts {
-            if matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
-                let text = part_text(part);
-                orig_by_text.entry((part.kind, text.clone())).or_insert(id);
-                orig_texts.insert(id, (part.kind, text));
+            if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
+                continue;
             }
+            let Ok(key) = serde_json::to_vec(part) else { continue };
+            let (class_id, _) = *by_content.entry(key).or_insert_with(|| {
+                let cid = next_class;
+                next_class = next_class.saturating_add(1);
+                (cid, id)
+            });
+            orig_class.insert((part.kind, id), class_id);
         }
         for (&id, part) in rev_parts {
-            if matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
-                rev_texts.insert(id, (part.kind, part_text(part)));
+            if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
+                continue;
+            }
+            let Ok(key) = serde_json::to_vec(part) else { continue };
+            if let Some(&(class_id, orig_id)) = by_content.get(&key) {
+                rev_to_orig.insert((part.kind, id), orig_id);
+                rev_class.insert((part.kind, id), class_id);
             }
         }
-        Self { orig_by_text, orig_texts, rev_texts }
+        Self { rev_to_orig, orig_class, rev_class }
     }
 
     fn map_rev_set(&self, set: wordcraft_doc::section::HeaderSet, kind: wordcraft_doc::PartKind) -> wordcraft_doc::section::HeaderSet {
         let map_id = |id: Option<u32>| -> Option<u32> {
             let rid = id?;
-            let key = self.rev_texts.get(&rid).filter(|(k, _)| *k == kind)?;
-            self.orig_by_text.get(key).copied()
+            self.rev_to_orig.get(&(kind, rid)).copied()
         };
         wordcraft_doc::section::HeaderSet { default: map_id(set.default), first: map_id(set.first), even: map_id(set.even) }
     }
 
     /// Strip foreign revision bookkeeping from a revised section and remap any header/footer part
-    /// whose content already exists in `doc.parts` onto the original part ID (dropping parts that
-    /// only exist in `revised`).
+    /// whose full content already exists in `doc.parts` onto the original part ID (dropping parts
+    /// that only exist in `revised`).
     fn strip_revised_section(&self, s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps {
         wordcraft_doc::SectionProps {
             fmt_change: None,
@@ -491,7 +507,10 @@ impl HeaderFooterMap {
     fn slot_eq(&self, orig_id: Option<u32>, rev_id: Option<u32>, kind: wordcraft_doc::PartKind) -> bool {
         match (orig_id, rev_id) {
             (None, None) => true,
-            (Some(oid), Some(rid)) => self.orig_texts.get(&oid).filter(|(k, _)| *k == kind) == self.rev_texts.get(&rid).filter(|(k, _)| *k == kind),
+            (Some(oid), Some(rid)) => {
+                let Some(oc) = self.orig_class.get(&(kind, oid)) else { return false };
+                self.rev_class.get(&(kind, rid)) == Some(oc)
+            }
             _ => false,
         }
     }
