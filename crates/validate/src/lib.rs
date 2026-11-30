@@ -1110,7 +1110,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         if l == "[content_types].xml" || l.ends_with(".rels") {
             continue;
         }
-        if !pkg.content_types.incomplete && pkg.content_types.of(&e.name).is_none() {
+        if !pkg.content_types.incomplete && !pkg.collapsed_names_incomplete && pkg.content_types.of(&e.name).is_none() {
             let message = format!("part {} has no effective content type", e.name);
             if is_tombstone_name(&e.name)
                 && e.bytes.as_deref().is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
@@ -2539,7 +2539,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
     let Some(owner) = rels_owner_name(&rp.name) else { return Observed::complete(HashSet::new()) };
     if let Some(part) = xml.parts.get(&PartId::new(&owner)) {
         let mut observed = part.content.project(|ids| ids.iter().chain(part.exemptions.prefix()).cloned().collect());
-        if !part.exemptions.is_complete() {
+        if !part.exemptions.is_complete() || pkg.collapsed_names_incomplete {
             observed.invalidate("contentPart exemptions incomplete");
         }
         return observed;
@@ -2867,7 +2867,7 @@ fn check_owned_ids(
 ) -> JoinCompletion {
     observation_contract! {
         rules: "ID-COMMENT-REF,REF-NOTE";
-        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.collapsed_names*2,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
+        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -2898,7 +2898,7 @@ fn check_owned_ids(
         let source = supporting_part(pkg, owner.root(), kind, ct, acc);
         let observed = match source {
             Resolution::One(entry) => {
-                if pkg.collapsed_names.contains(&entry.name) || discovery_unavailable(pkg, owner.root()) {
+                if package::entry_possibly_collapsed(pkg, &entry.name) || discovery_unavailable(pkg, owner.root()) {
                     completion.skipped = true;
                     continue;
                 }
@@ -2926,7 +2926,7 @@ fn check_owned_ids(
                 refs.append(references(&facts.facts));
                 // The retained copy cannot establish all references from a competing record.
                 // Keep its positive facts, but decide join completeness from the duplicate group.
-                if pkg.collapsed_names.contains(&facts.name) {
+                if package::entry_possibly_collapsed(pkg, &facts.name) {
                     refs.invalidate("duplicate story reference source");
                 }
             }
@@ -3187,6 +3187,9 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
     if pkg.entries_truncated || pkg.identity_incomplete {
         return true;
     }
+    if pkg.collapsed_names_incomplete {
+        return true;
+    }
     match owner {
         Some(owner) => package::relationships_incomplete(pkg, owner),
         None => {
@@ -3217,6 +3220,9 @@ fn ownership_discovery_complete(pkg: &Package) -> bool {
         package_loss: "independent";
     }
 
+    if pkg.collapsed_names_incomplete {
+        return false;
+    }
     !pkg.entries_truncated
         && !pkg.identity_incomplete
         && !pkg.content_types.incomplete

@@ -257,9 +257,10 @@ pub(crate) struct Package {
     /// examined entry list is a prefix, so a part absent from
     /// `entries` is not proven absent from the archive.
     pub entries_truncated: bool,
-    /// The raw zip central directory held more records than the entry budget, so
-    /// `collapsed_names` is a prefix and any entry may have an unexamined competing record.
-    pub directory_truncated: bool,
+    /// The raw zip central directory held more records than the entry budget and has unexamined
+    /// duplicate or unaccounted records past the prefix (`dir.total != unique_count + excess`), so
+    /// `collapsed_names` is incomplete and any entry may have an unexamined competing record.
+    pub collapsed_names_incomplete: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
 }
@@ -386,7 +387,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
-    let (collapsed_names, unexplained, directory_truncated) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained, collapsed_names_incomplete) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -430,7 +431,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
     // role.
     let (xml_parts, xml_parts_complete) = classified_xml_parts(&entries, &content_types, &rels, !entries_truncated && !unknown_unreadable);
-    let xml_parts_complete = xml_parts_complete && !directory_truncated;
+    let xml_parts_complete = xml_parts_complete && !collapsed_names_incomplete;
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -460,7 +461,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
-    let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
+    let mut discovery_complete =
+        !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
+    discovery_complete &= !collapsed_names_incomplete;
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
     if matches!(main, Resolution::Absent) {
         acc.add("PKG-NO-MAIN", None, no_main_message(package_rels));
@@ -487,7 +490,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
     let reachable_complete = !entries_truncated && !unknown_unreadable;
-    let reachable_complete = reachable_complete && !directory_truncated;
+    let reachable_complete = reachable_complete && !collapsed_names_incomplete;
     Some(Package {
         entries,
         collapsed_names,
@@ -502,7 +505,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         xml_parts,
         xml_parts_complete,
         entries_truncated,
-        directory_truncated,
+        collapsed_names_incomplete,
         identity_incomplete: unknown_unreadable,
     })
 }
@@ -784,18 +787,18 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
 }
 
 /// Whether `name` has an observed competing archive record, or raw central-directory truncation
-/// prevented checking whether a later record duplicates it.
+/// left unexamined duplicate records past the entry budget.
 pub(crate) fn entry_possibly_collapsed(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.collapsed_names*1";
         scope: "package duplicate-entry tracking from the bounded raw central directory";
-        loss: "raw central directory exceeded the entry budget";
-        fallback: "withhold negative non-duplication conclusions whenever the directory scan stopped early";
+        loss: "raw central directory exceeded the entry budget with unexamined duplicate or unaccounted records";
+        fallback: "withhold negative non-duplication conclusions whenever unexamined duplicates remain past the directory cap";
         package_loss: "independent";
     }
 
-    pkg.directory_truncated || pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(name))
+    pkg.collapsed_names_incomplete || pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
@@ -852,7 +855,8 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         ));
         acc.set_incomplete();
     }
-    (collapsed_names, unexplained, dir.truncated)
+    let collapsed_names_incomplete = dir.truncated && i128::from(dir.total) != unique_count as i128 + i128::from(excess);
+    (collapsed_names, unexplained, collapsed_names_incomplete)
 }
 
 /// A complete directory must account for every reader entry and decoded duplicate.
