@@ -4519,6 +4519,17 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
             return Ok(AlternateAssessment::Unusable);
         }
     }
+    // `tiff` 0.11 splices `JPEGTables` (tag 347) onto every `ModernJPEG` chunk before handing the
+    // concatenation to `zune-jpeg`, hiding a frame header placed in `JPEGTables` or missing from
+    // the strip. Per TIFF Technical Note #2, `JPEGTables` is a tables-only abbreviated stream and
+    // each strip or tile must carry its own frame header.
+    if let Some(page) = tiff_page.as_ref() {
+        match media_workspace::tiff_jpeg_tables_conforming(bytes, page) {
+            Some(true) => {}
+            Some(false) => return Ok(AlternateAssessment::Unusable),
+            None => return Err(CodecError::LimitExceeded("alternate image header inspection limit".into())),
+        }
+    }
     Ok(AlternateAssessment::Usable)
 }
 
@@ -5446,6 +5457,107 @@ mod budget_tests {
         let valid_tiff = tiff_with_tables(&valid_tables, &valid_strip);
         let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &valid_tiff)], DRAWN, "png"));
         assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
+    }
+
+    #[test]
+    fn media_magic_tiff_jpegtables_requires_frame_header_in_strip_not_only_in_tables() {
+        // Per TIFF Technical Note #2, JPEGTables (tag 347) is an abbreviated tables-only stream
+        // and each strip or tile must carry its own frame header (SOF). Because `tiff` 0.11
+        // splices tag 347 onto each chunk before handing the concatenation to `zune-jpeg`, an
+        // image whose sole SOF lives in tag 347 decodes unless each stream is checked
+        // independently.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        assert_eq!(&full_jpeg[..2], b"\xff\xd8");
+        assert_eq!(&full_jpeg[full_jpeg.len() - 2..], b"\xff\xd9");
+
+        // Parse JPEG segments by length up to SOS, placing every DQT and DHT in shared tables
+        // and isolating the SOF segment and the SOS..EOI scan tail.
+        let mut tables_body = Vec::new();
+        let mut sof_seg = Vec::new();
+        let mut at = 2usize;
+        let sos_start = loop {
+            assert_eq!(full_jpeg[at], 0xff);
+            let seg_start = at;
+            while full_jpeg[at] == 0xff {
+                at += 1;
+            }
+            let code = full_jpeg[at];
+            at += 1;
+            if code == 0xda {
+                break seg_start;
+            }
+            let len = usize::from(u16::from_be_bytes([full_jpeg[at], full_jpeg[at + 1]]));
+            let end = at + len;
+            match code {
+                0xdb | 0xc4 => tables_body.extend_from_slice(&full_jpeg[seg_start..end]),
+                0xc0..=0xcf if !matches!(code, 0xc4 | 0xc8 | 0xcc) => sof_seg.extend_from_slice(&full_jpeg[seg_start..end]),
+                _ => {}
+            }
+            at = end;
+        };
+        assert!(!tables_body.is_empty(), "encoded JPEG must have DQT/DHT segments");
+        assert!(!sof_seg.is_empty(), "encoded JPEG must have an SOF segment");
+        let scan_to_eoi = &full_jpeg[sos_start..];
+
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(tables);
+            bytes.extend(strip);
+            bytes
+        };
+        let grade = |tables: &[u8], strip: &[u8]| {
+            let tiff = tiff_with_tables(tables, strip);
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &tiff)], DRAWN, "png"));
+            (report.verdict, report.findings.first().map(|f| (f.rule, f.severity)))
+        };
+
+        // 1. Shared tables only (all DQT/DHT in tag 347), frame and scan in strip -> Pass / Warning.
+        let shared_tables = [&[0xff, 0xd8][..], &tables_body, &[0xff, 0xd9]].concat();
+        let frame_and_scan_strip = [&[0xff, 0xd8][..], &sof_seg, scan_to_eoi].concat();
+        assert_eq!(
+            grade(&shared_tables, &frame_and_scan_strip),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "proper Tech Note #2 split must pass with MEDIA-MAGIC Warning"
+        );
+
+        // 2. Shared tables plus sole SOF in tag 347, scan only in strip -> must NOT earn Warning.
+        let tables_with_sof = [&[0xff, 0xd8][..], &tables_body, &sof_seg, &[0xff, 0xd9]].concat();
+        let scan_only_strip = [&[0xff, 0xd8][..], scan_to_eoi].concat();
+        assert_eq!(
+            grade(&tables_with_sof, &scan_only_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "sole SOF in JPEGTables must not satisfy the structural check"
+        );
+
+        // 3. Shared tables only, strip with no frame or scan -> Fail / Error.
+        let empty_strip = [0xff, 0xd8, 0xff, 0xd9];
+        assert_eq!(
+            grade(&shared_tables, &empty_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "strip with no frame or scan must fail with MEDIA-MAGIC Error"
+        );
     }
 
     #[test]

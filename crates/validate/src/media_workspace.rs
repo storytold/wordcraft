@@ -6,6 +6,7 @@ use craft_image_codecs::{Format, TiffPage};
 
 const KIB: u64 = 1024;
 const JPEG_FIXED: u64 = 96 * KIB;
+const JPEG_CHUNKS_LIMIT: usize = 1 << 16;
 
 /// The workspace debit, or `None` when the inspection that sets it hit a limit of its own (more chunks than are
 /// examined): the assessment is then not made, never graded from a guess.
@@ -93,7 +94,6 @@ fn tiff_workspace(bytes: &[u8], page: &TiffPage) -> Option<u64> {
 /// does the directory's geometry stand in, as a bound over every layout kind; more chunks than are examined is a
 /// limit of the inspection, so no charge is made (`None`: not assessed).
 fn jpeg_strip_decoder(bytes: &[u8], page: &TiffPage, directory: (u64, u64), samples: u64, scratch: u64) -> Option<u64> {
-    const CHUNKS: usize = 1 << 16;
     let state =
         |width: u64| JPEG_FIXED.saturating_add(width.div_ceil(32).saturating_mul(256 * 32)).saturating_add((bytes.len() as u64).saturating_mul(2));
     let (width, height) = directory;
@@ -101,9 +101,9 @@ fn jpeg_strip_decoder(bytes: &[u8], page: &TiffPage, directory: (u64, u64), samp
     let declared = state(width)
         .saturating_add(width.saturating_mul(height).saturating_mul(samples))
         .saturating_add(padded(width).saturating_mul(padded(height)).saturating_mul(samples).saturating_mul(2));
-    let chunks = crate::tiff_admission::chunks(bytes, page, CHUNKS);
+    let chunks = crate::tiff_admission::chunks(bytes, page, JPEG_CHUNKS_LIMIT);
     let mut most = 0u64;
-    if chunks.len() >= CHUNKS {
+    if chunks.len() >= JPEG_CHUNKS_LIMIT {
         return None;
     }
     let tables_prefix = crate::tiff_admission::jpeg_tables(bytes, page).and_then(|t| t.get(..t.len().checked_sub(2)?));
@@ -130,6 +130,167 @@ fn jpeg_strip_decoder(bytes: &[u8], page: &TiffPage, directory: (u64, u64), samp
         most = most.max(state(frame_width).saturating_add(output.saturating_sub(scratch)).saturating_add(coefficients));
     }
     Some(if unread { most.max(declared) } else { most })
+}
+
+/// Per TIFF Technical Note #2, when a `ModernJPEG` (compression 7) page carries `JPEGTables`
+/// (tag 347), `JPEGTables` must be an abbreviated tables-only stream (ITU-T T.81 Annex B.5:
+/// `SOI`, tables/misc markers only, `EOI` — no frame or scan header) and each strip or tile must
+/// independently begin with `SOI` and carry its own frame header (`SOF`) before `SOS`.
+///
+/// `tiff` 0.11 splices `JPEGTables` onto each chunk before passing the concatenation to
+/// `zune-jpeg`, which loses that per-stream distinction. Returns `Some(true)` when compression is
+/// not 7, when tag 347 is absent, or when both `JPEGTables` and every chunk satisfy the split;
+/// `Some(false)` when they do not; and `None` when the chunk count hits the inspection bound.
+pub(crate) fn tiff_jpeg_tables_conforming(bytes: &[u8], page: &TiffPage) -> Option<bool> {
+    if page.compression != 7 {
+        return Some(true);
+    }
+    let Some(tables) = crate::tiff_admission::jpeg_tables(bytes, page) else {
+        return Some(true);
+    };
+    if !is_tables_only_jpeg_stream(tables) {
+        return Some(false);
+    }
+    let chunks = crate::tiff_admission::chunks(bytes, page, JPEG_CHUNKS_LIMIT);
+    if chunks.len() >= JPEG_CHUNKS_LIMIT {
+        return None;
+    }
+    if chunks.is_empty() {
+        return Some(false);
+    }
+    for (start, length) in chunks {
+        let Some(chunk) = bytes.get(start..start.saturating_add(length).min(bytes.len())) else {
+            return Some(false);
+        };
+        if !strip_has_frame_header(chunk) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn be16_slice(bytes: &[u8], at: usize) -> Option<usize> {
+    let hi = *bytes.get(at)?;
+    let lo = *bytes.get(at.checked_add(1)?)?;
+    Some(usize::from(u16::from_be_bytes([hi, lo])))
+}
+
+/// ITU-T T.81 Annex B.5 abbreviated table-specification datastream (`SOI`, zero or more
+/// tables/misc segments, `EOI` at the end of the slice, with no `SOF`, `SOS`, or straddling
+/// segment).
+fn is_tables_only_jpeg_stream(tables: &[u8]) -> bool {
+    if tables.get(..2) != Some(b"\xff\xd8") {
+        return false;
+    }
+    let mut at = 2usize;
+    loop {
+        if tables.get(at) != Some(&0xFF) {
+            return false;
+        }
+        while tables.get(at) == Some(&0xFF) {
+            at += 1;
+        }
+        let Some(&code) = tables.get(at) else {
+            return false;
+        };
+        at += 1;
+        match code {
+            0xD9 => return at == tables.len(),
+            // Tables/miscellaneous markers per ITU-T T.81 Table B.1 / Figure B.2:
+            // DHT (0xC4), DAC (0xCC), DQT (0xDB), DRI (0xDD), APP0..APP15 (0xE0..=0xEF), COM (0xFE).
+            0xC4 | 0xCC | 0xDB | 0xDD | 0xE0..=0xEF | 0xFE => {
+                let Some(len) = be16_slice(tables, at) else {
+                    return false;
+                };
+                if len < 2 {
+                    return false;
+                }
+                let Some(end) = at.checked_add(len) else {
+                    return false;
+                };
+                if end > tables.len() {
+                    return false;
+                }
+                at = end;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a single JPEG strip or tile independently starts with `SOI` and carries a complete
+/// frame header (`SOF`) before `SOS`.
+fn strip_has_frame_header(chunk: &[u8]) -> bool {
+    if chunk.get(..2) != Some(b"\xff\xd8") {
+        return false;
+    }
+    let mut at = 2usize;
+    let mut has_sof = false;
+    loop {
+        if chunk.get(at) != Some(&0xFF) {
+            return false;
+        }
+        while chunk.get(at) == Some(&0xFF) {
+            at += 1;
+        }
+        let Some(&code) = chunk.get(at) else {
+            return false;
+        };
+        at += 1;
+        match code {
+            0x01 | 0xD0..=0xD8 => continue,
+            0x00 | 0xD9 => return false,
+            0xDA => {
+                let Some(len) = be16_slice(chunk, at) else {
+                    return false;
+                };
+                if len < 2 {
+                    return false;
+                }
+                let Some(end) = at.checked_add(len) else {
+                    return false;
+                };
+                return has_sof && end <= chunk.len();
+            }
+            0xC0..=0xCF if !matches!(code, 0xC4 | 0xC8 | 0xCC) => {
+                let Some(len) = be16_slice(chunk, at) else {
+                    return false;
+                };
+                let Some(end) = at.checked_add(len) else {
+                    return false;
+                };
+                if len < 8 || end > chunk.len() {
+                    return false;
+                }
+                let Some(&components) = chunk.get(at + 7) else {
+                    return false;
+                };
+                let Some(needed) = usize::from(components).checked_mul(3).and_then(|n| n.checked_add(8)) else {
+                    return false;
+                };
+                if components == 0 || len < needed {
+                    return false;
+                }
+                has_sof = true;
+                at = end;
+            }
+            _ => {
+                let Some(len) = be16_slice(chunk, at) else {
+                    return false;
+                };
+                if len < 2 {
+                    return false;
+                }
+                let Some(end) = at.checked_add(len) else {
+                    return false;
+                };
+                if end > chunk.len() {
+                    return false;
+                }
+                at = end;
+            }
+        }
+    }
 }
 
 /// First SOF header seen in a spliced `JPEGTables` + chunk stream.
