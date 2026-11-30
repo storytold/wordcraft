@@ -58,6 +58,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let text = p::str(v, "text").unwrap_or(&label).to_string();
         let mut props = s.typing_props();
         props.link = Some(url.clone());
+        props.link_history = None;
         props.style = style;
         let at = s.sel.focus.clone();
         let end = s.doc.insert_text(&at, &text, &props)?;
@@ -70,6 +71,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let start = Pos { off: end.off.saturating_sub(text.len()), ..end.clone() };
         s.doc.format_range(&start, &end, &|c| {
             c.link = Some(url.clone());
+            c.link_history = None;
             c.style = style.clone();
         })?;
         s.sel = Selection::caret(end);
@@ -78,6 +80,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let (a, b) = s.sel.ordered();
         s.doc.format_range(&a, &b, &|c| {
             c.link = Some(url.clone());
+            c.link_history = None;
             c.style = style.clone();
         })?;
     }
