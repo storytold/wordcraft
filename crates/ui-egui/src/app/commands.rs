@@ -887,8 +887,9 @@ impl WordApp {
                 let Some(path) = p.get("path").and_then(Value::as_str) else {
                     return Some(Err("`path` must name a document on the recent list".into()));
                 };
+                let resolved = crate::prefs::expand_recent_path(path);
                 let before = self.ui.recent.len();
-                self.ui.recent.retain(|r| r != path);
+                self.ui.recent.retain(|r| r != path && r != &resolved);
                 if self.ui.recent.len() == before {
                     return Some(Err(format!("`{path}` is not on the recent list")));
                 }
