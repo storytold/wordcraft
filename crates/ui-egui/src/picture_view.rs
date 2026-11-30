@@ -4,8 +4,8 @@
 //! the viewer, Escape or the Close button closes it — Word's second double-click goes back. The
 //! dialog opens over the whole window, as a maximized window. The
 //! pane is the framework's [`PreviewPane`]: it fits the picture, pans by drag and the arrow keys,
-//! and zooms by Ctrl/⌘+wheel, the zoom row's buttons and its percent field, so everything it does
-//! also works from the keyboard.
+//! and zooms by the wheel about the pointer, the zoom row's buttons and its percent field, so
+//! everything it does also works from the keyboard.
 //!
 //! The picture is the object drawn alone as the canvas draws it — its crop, turn, flips and
 //! brightness — rendered once, at twice the density the viewer first shows it at, within the
@@ -189,9 +189,10 @@ fn raster(
     Some(ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.to_straight()))
 }
 
-/// The picture viewer: the picture alone in a resizable dialog over a [`PreviewPane`], with the
-/// preview's zoom row and a Fit to window button beside it. Closing is Escape, the Close button
-/// or a double-click on the picture, Word's second double-click going back.
+/// The picture viewer: the picture alone in a dialog over nine tenths of the window, over a
+/// [`PreviewPane`], with the preview's zoom row and a Fit to window button beside it. The wheel zooms
+/// the picture about the pointer. Closing is Escape, the Close button or a double-click on the picture,
+/// Word's second double-click going back.
 pub(crate) struct PictureViewer {
     /// The picture's pixels, until the first pass that shows the dialog uploads them.
     raster: Option<ColorImage>,
@@ -228,12 +229,11 @@ impl StackDialog for PictureViewer {
         let (label, note, range) = (self.label.clone(), self.note.clone(), self.view.range.clone());
         let mut view = self.view.clone();
         let mut close = false;
-        // The viewer opens over the whole window, as a maximized window, and follows it while it is
-        // open. The size a resizable dialog opens at is also the least the framework lets the user
-        // resize it to, so the resizes the user makes on it change nothing until the window does.
-        let size = window_rect(ui.ctx()).size();
+        // The viewer opens at nine tenths of the window, centred, and cannot be dragged larger or smaller. The
+        // picture pane takes the wheel for zoom, so a wheel over it never scrolls the dialog.
+        let size = window_rect(ui.ctx()).size() * 0.9;
         let mut dialog = Dialog::new(tl!("Picture"))
-            .resizable(true)
+            .resizable(false)
             .initial_focus(Initial::First)
             .overlay(move |overlay| overlay.fit(OverlayFit::Resizable).min_size(MIN_SIZE).size(size).body_scroll(false));
         if let Some(note) = note {
@@ -241,7 +241,7 @@ impl StackDialog for PictureViewer {
         }
         let shown = dialog.buttons([FooterButton::new(tl!("Close").to_string(), DialogRole::Cancel)]).show(ui, |ui, cx| {
             Stack::new().fill().show(ui, |ui, _| {
-                let pane = PreviewPane::state(label.clone(), state.clone(), &view).sizing(Sizing::Fill).show(ui);
+                let pane = PreviewPane::state(label.clone(), state.clone(), &view).sizing(Sizing::Fill).wheel_zooms(true).show(ui);
                 view = pane.view.clone().unwrap_or_else(|| pane.shown.clone());
                 close |= pane.double_clicked;
                 Row::new().show(ui, |ui, _| {
@@ -405,9 +405,9 @@ mod tests {
         assert!(!open(&h));
     }
 
-    /// The viewer opens over the whole window, as a maximized window.
+    /// The viewer opens at nine tenths of the window, centred, with no resize grips.
     #[test]
-    fn the_viewer_opens_over_the_whole_window() {
+    fn the_viewer_opens_at_ninety_percent_of_the_window() {
         use egui::accesskit::Role;
         let mut a = app_with_picture("A red rectangle");
         select_picture(&mut a);
@@ -416,8 +416,39 @@ mod tests {
         assert!(open(&h));
         let window = h.ctx.viewport_rect();
         let viewer = h.get_by_role_and_label(Role::Dialog, "Picture").rect();
-        assert!(viewer.width() > window.width() * 0.9, "the viewer spans the window's width: {viewer:?} in {window:?}");
-        assert!(viewer.height() > window.height() * 0.9, "the viewer spans the window's height: {viewer:?} in {window:?}");
+        assert!((viewer.width() - window.width() * 0.9).abs() <= 2.0, "the viewer spans 90% of the window's width: {viewer:?} in {window:?}");
+        assert!((viewer.height() - window.height() * 0.9).abs() <= 2.0, "the viewer spans 90% of the window's height: {viewer:?} in {window:?}");
+        assert!((viewer.center() - window.center()).length() <= 2.0, "the viewer is centred: {viewer:?} in {window:?}");
+    }
+
+    /// A plain wheel over the picture zooms about the pointer; the zoom row is still there for the keyboard.
+    #[test]
+    fn the_wheel_zooms_the_picture_in_the_viewer() {
+        use egui::accesskit::Role;
+        let mut a = app_with_picture("A red rectangle");
+        select_picture(&mut a);
+        a.run("ui.viewPicture", json!({})).unwrap();
+        let mut h = harness(a);
+        let pane = h.get_by_role_and_label(Role::Group, "A red rectangle").rect().center();
+        h.event(Event::PointerMoved(pane));
+        steps(&mut h, 2);
+        let (fit, fitting) = shown_zoom(&h);
+        assert!(fitting, "the viewer opens fitted");
+        let wheel = |dy: f32| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+            source: egui::MouseWheelSource::Wheel,
+        };
+        h.event(wheel(1.0));
+        steps(&mut h, 4);
+        let (zoomed, still_fitting) = shown_zoom(&h);
+        assert!(zoomed > fit && !still_fitting, "wheel up zooms in: {fit} -> {zoomed}");
+        h.event(wheel(-1.0));
+        steps(&mut h, 4);
+        let (back, _) = shown_zoom(&h);
+        assert!(back < zoomed, "wheel down zooms out: {zoomed} -> {back}");
     }
 
     /// A double-click on the picture inside the viewer closes it, as Word's second double-click
