@@ -858,14 +858,15 @@ fn count_sections(body: &[Arc<Block>]) -> usize {
 }
 
 /// Collects section bounds, link-to-previous effective header/footer slots, and interned content
-/// signature IDs. Each unique part ID referenced by this document is hashed and built at most once
-/// in `interner`.
+/// signature IDs. When `interner` is `Some`, each unique part ID referenced by this document is
+/// hashed and built at most once; when `None` (plain-text revised comparison), signature building
+/// is skipped.
 fn collect_section_info(
     body: &[Arc<Block>],
     last_section: &SectionProps,
     parts: &BTreeMap<u32, wordcraft_doc::Part>,
     opts: &CompareOptions,
-    interner: &mut HfSigInterner,
+    mut interner: Option<&mut HfSigInterner>,
 ) -> Vec<SectionInfo> {
     let mut raw: Vec<(Option<usize>, usize, SectionProps)> = Vec::new();
     for (idx, b) in body.iter().enumerate() {
@@ -887,7 +888,7 @@ fn collect_section_info(
         for ((slot, sig_slot), own_id) in eff.iter_mut().zip(eff_sig.iter_mut()).zip(own) {
             if let Some(id) = own_id {
                 *slot = Some((sec_idx, id));
-                *sig_slot = interner.intern_part(parts, &mut part_cache, id, opts);
+                *sig_slot = interner.as_deref_mut().and_then(|int| int.intern_part(parts, &mut part_cache, id, opts));
             }
         }
         out.push(SectionInfo { break_block, end_block, props, eff_slots: eff, eff_sig });
@@ -910,8 +911,8 @@ pub(super) struct SectionSigStats {
 pub(super) fn test_section_sig_stats(orig: &Document, rev: &Document, verify_direct: bool) -> SectionSigStats {
     let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
     let mut interner = HfSigInterner::default();
-    let orig_secs = collect_section_info(&orig.body, &orig.last_section, &orig.parts, &opts, &mut interner);
-    let rev_secs = collect_section_info(&rev.body, &rev.last_section, &rev.parts, &opts, &mut interner);
+    let orig_secs = collect_section_info(&orig.body, &orig.last_section, &orig.parts, &opts, Some(&mut interner));
+    let rev_secs = collect_section_info(&rev.body, &rev.last_section, &rev.parts, &opts, Some(&mut interner));
     let built_parts = interner.built_parts;
     let unique_sigs = interner.sigs.len();
 
@@ -947,24 +948,132 @@ fn section_index_for_block(secs: &[SectionInfo], block_idx: usize) -> usize {
     secs.iter().position(|s| block_idx <= s.end_block).unwrap_or_else(|| secs.len().saturating_sub(1))
 }
 
-/// Scores pairing original section `o` with revised section `r` using effective header/footer
-/// signatures, `title_page`, matched body blocks, and matched section breaks.
-fn section_pair_score(o: &SectionInfo, r: &SectionInfo, shared_blocks: usize, matched_break: bool) -> i64 {
-    let mut score: i64 = 0;
-    if o.eff_sig == r.eff_sig {
-        score += 1000;
-    } else {
-        for (os, rs) in o.eff_sig.iter().zip(&r.eff_sig) {
-            match (os, rs) {
-                (Some(a), Some(b)) if a == b => score += 150,
-                (None, None) => score += 50,
-                (Some(_), Some(_)) => score -= 50,
-                (Some(_), None) | (None, Some(_)) => score -= 100,
+/// Whether `b` is a content block (non-empty/non-wholly-deleted paragraph or table) that survives
+/// Accept All, so a live section break must never be swapped across it.
+fn is_surviving_content_block(b: &Block) -> bool {
+    match b {
+        Block::Para(p) => {
+            if p.is_empty() && p.section.is_some() {
+                return false;
+            }
+            !(p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()))
+        }
+        Block::Table(_) => true,
+    }
+}
+
+/// Position of a section break in `out` relative to surviving content blocks.
+#[derive(Clone, Copy)]
+struct BreakPos {
+    out_idx: usize,
+    gap: usize,
+    is_empty: bool,
+}
+
+/// Gap-indexed topology of section breaks in `out`, preventing section alignment and empty-break
+/// repair from moving a live section break across any surviving content block.
+struct OutBreakTopology {
+    block_gaps: Vec<usize>,
+    orig_breaks: Vec<Option<BreakPos>>,
+    rev_breaks: Vec<BreakPos>,
+}
+
+impl OutBreakTopology {
+    fn build(orig_secs: &[SectionInfo], rev_count: usize, out_breaks: &[(usize, usize)], out: &[Arc<Block>]) -> Self {
+        let mut block_gaps = Vec::with_capacity(out.len());
+        let mut gap = 0usize;
+        for blk in out {
+            block_gaps.push(gap);
+            if is_surviving_content_block(blk) {
+                gap = gap.saturating_add(1);
             }
         }
+
+        let mut break_block_to_sec: BTreeMap<usize, usize> = BTreeMap::new();
+        for (u, s) in orig_secs.iter().enumerate() {
+            if let Some(bi) = s.break_block {
+                break_block_to_sec.insert(bi, u);
+            }
+        }
+        let mut orig_breaks = vec![None; orig_secs.len()];
+        let mut old_out_indices: BTreeSet<usize> = BTreeSet::new();
+        for &(out_idx, old_idx) in out_breaks {
+            let Some(&orig_u) = break_block_to_sec.get(&old_idx) else { continue };
+            let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { continue };
+            if p.section.is_some()
+                && let Some(&g) = block_gaps.get(out_idx)
+                && let Some(slot) = orig_breaks.get_mut(orig_u)
+            {
+                *slot = Some(BreakPos { out_idx, gap: g, is_empty: p.is_empty() });
+                old_out_indices.insert(out_idx);
+            }
+        }
+
+        let mut live_breaks: Vec<BreakPos> = Vec::new();
+        let mut all_from_old = true;
+        for (out_idx, blk) in out.iter().enumerate() {
+            if let Block::Para(p) = &**blk
+                && p.section.is_some()
+                && p.mark.del.is_none()
+            {
+                if !old_out_indices.contains(&out_idx) {
+                    all_from_old = false;
+                }
+                let g = block_gaps.get(out_idx).copied().unwrap_or(0);
+                live_breaks.push(BreakPos { out_idx, gap: g, is_empty: p.is_empty() });
+            }
+        }
+        let rev_breaks = if all_from_old && live_breaks.len().saturating_add(1) == rev_count { live_breaks } else { Vec::new() };
+        Self { block_gaps, orig_breaks, rev_breaks }
     }
-    if o.props.title_page == r.props.title_page {
-        score += 100;
+
+    /// Whether pairing original section `u` with revised section `v` keeps every live break on
+    /// the same side of all surviving content blocks.
+    fn allows(&self, u: usize, v: usize) -> bool {
+        let Some(rev_brk) = self.rev_breaks.get(v) else {
+            return true;
+        };
+        let Some(orig_brk) = self.orig_breaks.get(u).copied().flatten() else {
+            return false;
+        };
+        orig_brk.out_idx == rev_brk.out_idx || (orig_brk.is_empty && rev_brk.is_empty && orig_brk.gap == rev_brk.gap)
+    }
+
+    /// Upper bound on `u` in the greedy fallback so later revised breaks sharing the same gap
+    /// still have enough original breaks left in that gap.
+    fn greedy_max_u(&self, v: usize, default_max: usize) -> usize {
+        let Some(rev_brk) = self.rev_breaks.get(v) else {
+            return default_max;
+        };
+        let later_same_gap =
+            self.rev_breaks.get(v.saturating_add(1)..).unwrap_or_default().iter().take_while(|b| b.gap == rev_brk.gap && b.is_empty).count();
+        let last_allowed = (0..self.orig_breaks.len()).rev().find(|&u| self.allows(u, v)).unwrap_or(default_max);
+        default_max.min(last_allowed.saturating_sub(later_same_gap))
+    }
+}
+
+/// Scores pairing original section `o` with revised section `r` using effective header/footer
+/// signatures, `title_page`, matched body blocks, and matched section breaks. For plain-text
+/// revised input (`plain_revised == true`), excludes revised section formatting (`eff_sig` and
+/// `title_page`) because plain text carries no headers, footers, or section properties.
+fn section_pair_score(o: &SectionInfo, r: &SectionInfo, shared_blocks: usize, matched_break: bool, plain_revised: bool) -> i64 {
+    let mut score: i64 = 0;
+    if !plain_revised {
+        if o.eff_sig == r.eff_sig {
+            score += 1000;
+        } else {
+            for (os, rs) in o.eff_sig.iter().zip(&r.eff_sig) {
+                match (os, rs) {
+                    (Some(a), Some(b)) if a == b => score += 150,
+                    (None, None) => score += 50,
+                    (Some(_), Some(_)) => score -= 50,
+                    (Some(_), None) | (None, Some(_)) => score -= 100,
+                }
+            }
+        }
+        if o.props.title_page == r.props.title_page {
+            score += 100;
+        }
     }
     if shared_blocks > 0 {
         score += 400 + (shared_blocks.min(50) as i64) * 10;
@@ -975,9 +1084,41 @@ fn section_pair_score(o: &SectionInfo, r: &SectionInfo, shared_blocks: usize, ma
     score
 }
 
+/// Greedy order-preserving section alignment fallback used when `n * m > MAX_SECTION_ALIGN_CELLS`.
+fn align_sections_greedy(n: usize, m: usize, topo: &OutBreakTopology, score_of: &impl Fn(usize, usize) -> i64) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(m);
+    let mut next_u = 0usize;
+    for v in 0..m {
+        let max_u = topo.greedy_max_u(v, n.saturating_sub(m.saturating_sub(v)));
+        let mut best_u = next_u;
+        let mut best_score = i64::MIN;
+        let mut found = false;
+        for u in next_u..=max_u {
+            if !topo.allows(u, v) {
+                continue;
+            }
+            let sc = score_of(u, v);
+            if !found || sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
+                best_score = sc;
+                best_u = u;
+                found = true;
+            }
+        }
+        out.push((best_u, v));
+        next_u = best_u.saturating_add(1);
+    }
+    out
+}
+
 /// Finds the maximum-weight order-preserving matching of all `m` revised sections onto `m` of the
 /// `n` original sections (`n > m >= 1`). Returns `(orig_sec_idx, rev_sec_idx)` pairs in order.
-fn align_sections(orig_secs: &[SectionInfo], rev_secs: &[SectionInfo], old: &[Arc<Block>], matches: &[(usize, usize)]) -> Vec<(usize, usize)> {
+fn align_sections(
+    (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
+    old: &[Arc<Block>],
+    matches: &[(usize, usize)],
+    topo: &OutBreakTopology,
+    plain_revised: bool,
+) -> Vec<(usize, usize)> {
     let n = orig_secs.len();
     let m = rev_secs.len();
     if m == 0 || n <= m {
@@ -1002,28 +1143,11 @@ fn align_sections(orig_secs: &[SectionInfo], rev_secs: &[SectionInfo], old: &[Ar
         let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { return i64::MIN / 4 };
         let shared = shared_body.get(&(u, v)).copied().unwrap_or(0);
         let brk = matched_breaks.contains(&(u, v));
-        section_pair_score(o, r, shared, brk)
+        section_pair_score(o, r, shared, brk, plain_revised)
     };
 
     if n.saturating_mul(m) > MAX_SECTION_ALIGN_CELLS {
-        // Greedy fallback preserving document order without allocating a large DP table.
-        let mut out = Vec::with_capacity(m);
-        let mut next_u = 0usize;
-        for v in 0..m {
-            let max_u = n.saturating_sub(m.saturating_sub(v));
-            let mut best_u = next_u;
-            let mut best_score = i64::MIN;
-            for u in next_u..=max_u {
-                let sc = score_of(u, v);
-                if sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
-                    best_score = sc;
-                    best_u = u;
-                }
-            }
-            out.push((best_u, v));
-            next_u = best_u.saturating_add(1);
-        }
-        return out;
+        return align_sections_greedy(n, m, topo, &score_of);
     }
 
     const NEG_INF: i64 = i64::MIN / 4;
@@ -1040,9 +1164,9 @@ fn align_sections(orig_secs: &[SectionInfo], rev_secs: &[SectionInfo], old: &[Ar
         for v in 1..=v_max {
             let skip = dp.get(u - 1).and_then(|r| r.get(v)).copied().unwrap_or(NEG_INF);
             let prev = dp.get(u - 1).and_then(|r| r.get(v - 1)).copied().unwrap_or(NEG_INF);
-            let matched = if prev == NEG_INF { NEG_INF } else { prev.saturating_add(score_of(u - 1, v - 1)) };
+            let matched = if prev == NEG_INF || !topo.allows(u - 1, v - 1) { NEG_INF } else { prev.saturating_add(score_of(u - 1, v - 1)) };
             // On exact ties, prefer keeping the final section matched to avoid touching `last_section`.
-            let pick_match = matched > skip || (matched == skip && u == n && v == m);
+            let pick_match = matched > NEG_INF && (matched > skip || (matched == skip && u == n && v == m));
             if let Some(cell) = dp.get_mut(u).and_then(|r| r.get_mut(v)) {
                 *cell = if pick_match { matched } else { skip };
             }
@@ -1067,13 +1191,15 @@ fn align_sections(orig_secs: &[SectionInfo], rev_secs: &[SectionInfo], old: &[Ar
     pairs
 }
 
-/// Reconciles degenerate adjacent empty section breaks where LCS matched a deleted section's
-/// empty break paragraph instead of a surviving non-final section's empty break paragraph.
+/// Reconciles degenerate adjacent empty section breaks within the same surviving-block gap where
+/// LCS matched a deleted section's empty break paragraph instead of a surviving non-final
+/// section's empty break paragraph. Swaps are strictly restricted to breaks within the same gap so
+/// a live break never moves across any surviving content block.
 fn reconcile_mismatched_empty_breaks(
     doc: &mut Document,
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
     surv_to_rev: &BTreeMap<usize, usize>,
-    out_breaks: &[(usize, usize)],
+    (out_breaks, block_gaps): (&[(usize, usize)], &[usize]),
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
 ) {
@@ -1084,10 +1210,10 @@ fn reconcile_mismatched_empty_breaks(
         }
     }
     let last_rev = rev_secs.len().saturating_sub(1);
-    let mut wrong_live: Vec<(usize, usize)> = Vec::new();
-    let mut wrong_del: Vec<(usize, usize, usize)> = Vec::new();
+    let mut by_gap: BTreeMap<usize, (Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> = BTreeMap::new();
     for &(out_idx, old_idx) in out_breaks {
         let Some(&orig_u) = break_block_to_sec.get(&old_idx) else { continue };
+        let Some(&gap) = block_gaps.get(out_idx) else { continue };
         let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { continue };
         if !p.is_empty() || p.section.is_none() {
             continue;
@@ -1096,34 +1222,36 @@ fn reconcile_mismatched_empty_breaks(
         let want_live = rev_v.is_some_and(|v| v < last_rev);
         if want_live && p.mark.del.is_some() {
             if let Some(v) = rev_v {
-                wrong_del.push((out_idx, orig_u, v));
+                by_gap.entry(gap).or_default().1.push((out_idx, orig_u, v));
             }
         } else if !want_live && p.mark.del.is_none() {
-            wrong_live.push((out_idx, orig_u));
+            by_gap.entry(gap).or_default().0.push((out_idx, orig_u));
         }
     }
-    if wrong_live.is_empty() || wrong_live.len() != wrong_del.len() {
-        return;
-    }
-    for (out_idx, orig_u) in wrong_live {
-        if let Some(sec) = orig_secs.get(orig_u)
-            && let Some(blk) = out.get_mut(out_idx)
-            && let Block::Para(p) = Arc::make_mut(blk)
-        {
-            p.mark.del = Some(ctx.del);
-            p.section = Some(Box::new(SectionProps { fmt_change: None, ..sec.props.clone() }));
-            p.touch();
+    for (wrong_live, wrong_del) in by_gap.into_values() {
+        if wrong_live.is_empty() || wrong_live.len() != wrong_del.len() {
+            continue;
         }
-    }
-    for (out_idx, orig_u, rev_v) in wrong_del {
-        if let (Some(os), Some(rs)) = (orig_secs.get(orig_u), rev_secs.get(rev_v)) {
-            let (merged, _) = merge_matched_section(doc, &os.props, &rs.props, ctx);
-            if let Some(blk) = out.get_mut(out_idx)
+        for (out_idx, orig_u) in wrong_live {
+            if let Some(sec) = orig_secs.get(orig_u)
+                && let Some(blk) = out.get_mut(out_idx)
                 && let Block::Para(p) = Arc::make_mut(blk)
             {
-                p.mark.del = None;
-                p.section = Some(Box::new(merged));
+                p.mark.del = Some(ctx.del);
+                p.section = Some(Box::new(SectionProps { fmt_change: None, ..sec.props.clone() }));
                 p.touch();
+            }
+        }
+        for (out_idx, orig_u, rev_v) in wrong_del {
+            if let (Some(os), Some(rs)) = (orig_secs.get(orig_u), rev_secs.get(rev_v)) {
+                let (merged, _) = merge_matched_section(doc, &os.props, &rs.props, ctx);
+                if let Some(blk) = out.get_mut(out_idx)
+                    && let Block::Para(p) = Arc::make_mut(blk)
+                {
+                    p.mark.del = None;
+                    p.section = Some(Box::new(merged));
+                    p.touch();
+                }
             }
         }
     }
@@ -1309,12 +1437,13 @@ fn reconcile_deleted_sections(
 
     let (orig_secs, rev_secs) = {
         let mut interner = HfSigInterner::default();
-        let orig = collect_section_info(old, &doc.last_section, &doc.parts, ctx.opts, &mut interner);
-        let rev = collect_section_info(new, &revised.last_section, &revised.parts, ctx.opts, &mut interner);
+        let orig = collect_section_info(old, &doc.last_section, &doc.parts, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
+        let rev = collect_section_info(new, &revised.last_section, &revised.parts, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
         (orig, rev)
     };
 
-    let surviving = align_sections(&orig_secs, &rev_secs, old, &trace.block_matches);
+    let topo = OutBreakTopology::build(&orig_secs, rev_secs.len(), &trace.out_breaks, out);
+    let surviving = align_sections((&orig_secs, &rev_secs), old, &trace.block_matches, &topo, ctx.plain_revised);
     let mut is_surviving = vec![false; orig_secs.len()];
     let mut surv_to_rev: BTreeMap<usize, usize> = BTreeMap::new();
     for &(u, v) in &surviving {
@@ -1324,7 +1453,7 @@ fn reconcile_deleted_sections(
         surv_to_rev.insert(u, v);
     }
 
-    reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, &trace.out_breaks, out, ctx);
+    reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo.block_gaps), out, ctx);
     let gained_slots = mark_deleted_section_parts(doc, (&orig_secs, &rev_secs), &surviving, &is_surviving, ctx.del, ctx.plain_revised);
     adopt_gained_section_parts(doc, revised, media, (&orig_secs, &trace.out_breaks), out, &gained_slots, ctx);
 

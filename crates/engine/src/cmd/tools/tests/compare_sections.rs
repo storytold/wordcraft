@@ -1214,3 +1214,142 @@ fn deleted_final_section_respects_formatting_option_for_sect_pr_change() {
     let rej_on = resolve_and_roundtrip(&tmp, "fmt-on", reopened_on, false);
     assert!(!rej_on.last_section.title_page);
 }
+
+/// #6276: Empty-break reconciliation must never move a live break across a surviving content
+/// block (e.g. `A / break(H0) / B / break(H1) / C` vs `A / break(H1) / B / C` keeps the live break
+/// before `B` on Accept All), while still swapping adjacent empty breaks within the same
+/// surviving-block gap when only deleted text sits between them.
+#[test]
+fn empty_break_repair_preserves_live_break_position_relative_to_surviving_blocks() {
+    let tmp = TempTestDir::new("wc-cmp-6276-empty-break-pos");
+
+    // Case A: surviving paragraph B sits between break(H0) and break(H1).
+    let mut base = Document::new();
+    let h0 = add_hf(&mut base, false, "Header Zero");
+    let h1 = add_hf(&mut base, false, "Header One");
+    let h2 = add_hf(&mut base, false, "Header Two");
+    let s0 = SectionProps { headers: HeaderSet { default: Some(h0), ..Default::default() }, ..SectionProps::default() };
+    let s1 = SectionProps { headers: HeaderSet { default: Some(h1), ..Default::default() }, ..SectionProps::default() };
+    base.body = vec![text_para("A"), break_para(s0), text_para("B"), break_para(s1), text_para("C")];
+    base.last_section.headers.default = Some(h2);
+
+    let mut rev = Document::new();
+    let rh1 = add_hf(&mut rev, false, "Header One");
+    let rh2 = add_hf(&mut rev, false, "Header Two");
+    let r0 = SectionProps { headers: HeaderSet { default: Some(rh1), ..Default::default() }, ..SectionProps::default() };
+    rev.body = vec![text_para("A"), break_para(r0), text_para("B"), text_para("C")];
+    rev.last_section.headers.default = Some(rh2);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "keep-pos", base.clone(), &rev);
+    for (label, doc) in [("pos-mem", &compared), ("pos-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_eq!(doc.body.len(), 5);
+        assert!(doc.body[1].as_para().unwrap().mark.del.is_none(), "{label}: break before B must remain live");
+        assert!(doc.body[3].as_para().unwrap().mark.del.is_some(), "{label}: break after B must remain deleted");
+        assert_part_live(doc, doc.sections()[0].1.headers.default.unwrap(), "Header Zero", label);
+        assert_part_wholly_deleted(doc, doc.sections()[1].1.headers.default.unwrap(), label);
+        assert_part_live(doc, doc.last_section.headers.default.unwrap(), "Header Two", label);
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "keep-pos", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&accepted, "pos-acc");
+    assert_eq!(accepted.sections().len(), 2, "Accept All has 2 sections");
+    assert_eq!(accepted.body.len(), 4, "Accept All body is [A, break, B, C]");
+    assert_eq!(accepted.body[0].as_para().unwrap().plain_text(), "A");
+    assert!(
+        accepted.body[1].as_para().unwrap().is_empty() && accepted.body[1].as_para().unwrap().section.is_some(),
+        "Accept All must end the first section before B"
+    );
+    assert_eq!(accepted.body[2].as_para().unwrap().plain_text(), "B");
+    assert!(accepted.body[2].as_para().unwrap().section.is_none());
+    assert_eq!(accepted.body[3].as_para().unwrap().plain_text(), "C");
+
+    let rejected = resolve_and_roundtrip(&tmp, "keep-pos", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rejected, "pos-rej");
+    assert_eq!(rejected.sections().len(), 3, "Reject All restores all 3 sections");
+    assert_eq!(rejected.body.len(), 5);
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_part_live(&rejected, rejected.sections()[0].1.headers.default.unwrap(), "Header Zero", "pos-rej-h0");
+    assert_part_live(&rejected, rejected.sections()[1].1.headers.default.unwrap(), "Header One", "pos-rej-h1");
+    assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "Header Two", "pos-rej-h2");
+
+    // Case B: only deleted text ("Middle") sits between break(H0) and break(H1), so swapping
+    // within that gap preserves exact live break position and keeps H1 live.
+    let mut base_gap = Document::new();
+    let gh0 = add_hf(&mut base_gap, false, "Header Zero");
+    let gh1 = add_hf(&mut base_gap, false, "Header One");
+    let gh2 = add_hf(&mut base_gap, false, "Header Two");
+    let gs0 = SectionProps { headers: HeaderSet { default: Some(gh0), ..Default::default() }, ..SectionProps::default() };
+    let gs1 = SectionProps { headers: HeaderSet { default: Some(gh1), ..Default::default() }, ..SectionProps::default() };
+    base_gap.body = vec![text_para("Intro"), break_para(gs0), text_para("Middle"), break_para(gs1), text_para("End")];
+    base_gap.last_section.headers.default = Some(gh2);
+
+    let mut rev_gap = Document::new();
+    let rgh1 = add_hf(&mut rev_gap, false, "Header One");
+    let rgh2 = add_hf(&mut rev_gap, false, "Header Two");
+    let gr0 = SectionProps { headers: HeaderSet { default: Some(rgh1), ..Default::default() }, ..SectionProps::default() };
+    rev_gap.body = vec![text_para("New"), break_para(gr0), text_para("End")];
+    rev_gap.last_section.headers.default = Some(rgh2);
+
+    let (_, reopened_gap) = compare_and_roundtrip(&tmp, "same-gap", base_gap.clone(), &rev_gap);
+    assert_no_dangling_or_orphaned_hf(&reopened_gap, "same-gap-rt");
+    assert_part_wholly_deleted(&reopened_gap, reopened_gap.sections()[0].1.headers.default.unwrap(), "same-gap-h0");
+    assert_part_live(&reopened_gap, reopened_gap.sections()[1].1.headers.default.unwrap(), "Header One", "same-gap-h1");
+    assert_part_live(&reopened_gap, reopened_gap.last_section.headers.default.unwrap(), "Header Two", "same-gap-h2");
+
+    let acc_gap = resolve_and_roundtrip(&tmp, "same-gap", reopened_gap.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_gap, "same-gap-acc");
+    assert_eq!(acc_gap.sections().len(), 2);
+    assert_eq!(acc_gap.body.len(), 3);
+    assert_eq!(acc_gap.body[0].as_para().unwrap().plain_text(), "New");
+    assert!(acc_gap.body[1].as_para().unwrap().is_empty() && acc_gap.body[1].as_para().unwrap().section.is_some());
+    assert_eq!(acc_gap.body[2].as_para().unwrap().plain_text(), "End");
+    assert_part_live(&acc_gap, acc_gap.sections()[0].1.headers.default.unwrap(), "Header One", "same-gap-acc-h1");
+    assert_part_live(&acc_gap, acc_gap.last_section.headers.default.unwrap(), "Header Two", "same-gap-acc-h2");
+
+    let rej_gap = resolve_and_roundtrip(&tmp, "same-gap", reopened_gap, false);
+    assert_no_dangling_or_orphaned_hf(&rej_gap, "same-gap-rej");
+    assert_eq!(rej_gap.sections().len(), 3);
+    assert_eq!(rej_gap.plain_text(StoryRef::Body), base_gap.plain_text(StoryRef::Body));
+    assert_part_live(&rej_gap, rej_gap.sections()[0].1.headers.default.unwrap(), "Header Zero", "same-gap-rej-h0");
+}
+
+/// #6276: Comparing `Cover / empty break / Keep` (where only the original final section owns a
+/// header) against plain text `"Keep"` must ignore revised section formatting during alignment so
+/// `"Keep"` matches the final section and keeps its header live through Accept All and Reject All.
+#[test]
+fn plain_text_compare_preserves_surviving_final_section_header_over_headerless_cover() {
+    let tmp = TempTestDir::new("wc-cmp-6276-plain-text");
+
+    let mut base = Document::new();
+    let keep_hdr = add_hf(&mut base, false, "Keep Section Header");
+    base.body = vec![text_para("Cover"), break_para(SectionProps::default()), text_para("Keep")];
+    base.last_section.headers.default = Some(keep_hdr);
+
+    let mut s = Session::new(base.clone());
+    s.run("review.compare", &json!({"text": "Keep", "showIn": "new"})).unwrap();
+    let cmp_path = tmp.path("plain-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+    for (label, doc) in [("plain-mem", &s.doc), ("plain-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let h_id = doc.last_section.headers.default.expect("surviving final section keeps its header");
+        assert_part_live(doc, h_id, "Keep Section Header", label);
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "plain", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&accepted, "plain-acc");
+    assert_eq!(accepted.sections().len(), 1);
+    assert_eq!(accepted.plain_text(StoryRef::Body), "Keep");
+    let acc_h = accepted.last_section.headers.default.expect("Accept All retains surviving final section header");
+    assert_part_live(&accepted, acc_h, "Keep Section Header", "plain-acc");
+
+    let rejected = resolve_and_roundtrip(&tmp, "plain", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rejected, "plain-rej");
+    assert_eq!(rejected.sections().len(), 2);
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_eq!(rejected.sections()[0].1.headers, HeaderSet::default());
+    let rej_h = rejected.last_section.headers.default.expect("Reject All restores final section header");
+    assert_part_live(&rejected, rej_h, "Keep Section Header", "plain-rej");
+}
