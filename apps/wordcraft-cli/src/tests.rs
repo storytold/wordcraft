@@ -565,6 +565,64 @@ fn script_builds_a_document_and_saves_docx_and_pdf_relative_to_the_script() {
 }
 
 #[test]
+fn run_saves_each_cli_output_and_still_accepts_a_single_save() {
+    let dir = script_dir("cli-saves");
+    let input = dir.join("in.docx");
+    let docx = dir.join("out.docx");
+    let pdf = dir.join("out.pdf");
+    run(&args(&["run", "--template", "sample", "--save", &input.to_string_lossy()])).unwrap();
+    run(&args(&["run", "--file", &input.to_string_lossy(), "--save", &docx.to_string_lossy(), "--save", &pdf.to_string_lossy()])).unwrap();
+    assert_eq!(listed_text(&open(&docx, None).unwrap().doc).unwrap(), listed_text(&open(&input, None).unwrap().doc).unwrap());
+    assert!(std::fs::read(pdf).unwrap().starts_with(b"%PDF"));
+}
+
+#[test]
+fn run_saves_script_and_cli_outputs() {
+    let dir = script_dir("mixed-saves");
+    let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.txt","script.docx"]}"#);
+    let first = dir.join("cli.txt");
+    let second = dir.join("cli.docx");
+    run(&args(&["run", "--save", &first.to_string_lossy(), "--script", &script, "--save", &second.to_string_lossy()])).unwrap();
+    for path in [dir.join("script.txt"), dir.join("script.docx"), first, second] {
+        assert!(path.is_file(), "{} was not written", path.display());
+    }
+}
+
+#[test]
+fn run_rejects_a_missing_second_save_path_before_writing() {
+    let dir = script_dir("missing-save");
+    let first = dir.join("first.docx");
+    let first_path = first.to_string_lossy();
+    for tail in [vec!["--save"], vec!["--save", "--print"], vec!["--save", ""]] {
+        let mut argv: Vec<&str> = vec!["run", "--save", &first_path];
+        argv.extend(tail);
+        assert_eq!(run(&args(&argv)), Err("run: --save requires a path".into()));
+        assert!(!first.exists());
+    }
+}
+
+#[test]
+fn run_preflights_script_and_cli_outputs_in_order_before_writing() {
+    let dir = script_dir("preflight-saves");
+    let first = dir.join("first.docx");
+    let invalid = dir.join("missing/later.docx");
+    let last = dir.join("missing-too/last.docx");
+    let mut script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["missing-script/script.docx"]}"#);
+    let first_path = first.to_string_lossy();
+    let invalid_path = invalid.to_string_lossy();
+    let last_path = last.to_string_lossy();
+    let argv = |script: &str| args(&["run", "--save", &first_path, "--save", &invalid_path, "--script", script, "--save", &last_path]);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("script.docx"), "{err}");
+    assert!(!first.exists());
+
+    script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.docx"]}"#);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("later.docx"), "{err}");
+    assert!(!first.exists() && !dir.join("script.docx").exists());
+}
+
+#[test]
 fn script_with_a_bad_output_writes_no_output() {
     let dir = script_dir("badout");
     let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["a.docx","b.xyz"]}"#);
