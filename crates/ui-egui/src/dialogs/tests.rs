@@ -2989,3 +2989,60 @@ fn modify_style_character_indents_survive_font_only_edit() {
     assert_eq!(st_left_edit.para.indent_left_chars, Some(0.0), "editing Left must cancel indent_left_chars");
     assert_eq!(st_left_edit.para.indent_first_chars, Some(2.0), "untouched indent_first_chars must stay");
 }
+
+/// #5833 / AGENTS 21: Modify Style's Paragraph tab exposes labelled AccessKit controls and supports
+/// Tab keyboard traversal without focus traps for both RTL and non-multiple line-spacing styles.
+#[test]
+fn modify_style_paragraph_tab_accessibility_and_keyboard_navigation() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("نص عربي");
+    app.run("styles.create", json!({"name": "RtlStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "RtlStyle",
+            "para": {"bidi": true, "indentLeft": 18.0, "indentRight": 36.0, "align": "left"}
+        }),
+    )
+    .unwrap();
+    app.run("styles.modify", json!({"style": "FootnoteText", "para": {"lineSpacing": {"rule": "exactly", "value": 24.0}}})).unwrap();
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+
+    for (style, expected_align) in [("RtlStyle", "Right"), ("FootnoteText", "Left")] {
+        open_named(&mut h, "modifyStyle", json!({"style": style}));
+        h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+        crate::test_harness::frames(&mut h, 2);
+
+        let align = h.get_by_role_and_label(Role::ComboBox, "Alignment:");
+        assert!(!align.accesskit_node().is_hidden(), "{style}: Alignment combo must be visible");
+        assert_eq!(align.accesskit_node().value().as_deref(), Some(expected_align), "{style}: Alignment value");
+
+        for field_label in ["Left:", "Right:", "First line:", "Before:", "After:", "Line spacing:"] {
+            let node = h.get_by_role_and_label(Role::SpinButton, field_label);
+            assert!(!node.accesskit_node().is_hidden(), "{style}: {field_label} must be visible");
+        }
+        assert!(!h.get_by_role_and_label(Role::Button, "OK").accesskit_node().is_hidden());
+        assert!(!h.get_by_role_and_label(Role::Button, "Cancel").accesskit_node().is_hidden());
+
+        // Keyboard Tab traversal from Left: moves focus forward across controls without trapping.
+        h.get_by_role_and_label(Role::SpinButton, "Left:").click();
+        crate::test_harness::frames(&mut h, 1);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            if let Some(id) = h.ctx.memory(|m| m.focused())
+                && !seen.contains(&id)
+            {
+                seen.push(id);
+            }
+            h.key_press(egui::Key::Tab);
+            crate::test_harness::frames(&mut h, 1);
+        }
+        assert!(seen.len() >= 5, "{style}: Tab should advance focus through multiple controls, saw {seen:?}");
+
+        press(&mut h, "Cancel");
+        assert!(!is_open(h.state(), "modifyStyle"));
+    }
+}
