@@ -229,9 +229,15 @@ pub fn shape_run_lang(
     run_glyphs(face, text, features, &map, rtl, language(lang).as_ref())
 }
 
-/// The shaper's language for a BCP 47 tag; `None` for no tag or a blank one.
+/// The shaper's language for a BCP 47 tag; `None` for no tag, a blank one or one that isn't shaped
+/// like a tag: subtags of 1–8 ASCII letters or digits, separated by `-` or `_` (read as `-`).
 fn language(tag: Option<&str>) -> Option<Language> {
-    tag.map(str::trim).filter(|t| !t.is_empty()).and_then(|t| t.parse().ok())
+    let tag = tag?.trim();
+    let well_formed = !tag.is_empty() && tag.split(['-', '_']).all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !well_formed {
+        return None;
+    }
+    tag.replace('_', "-").parse().ok()
 }
 
 /// [`shape_run_lang`] with the language already read.
@@ -487,7 +493,7 @@ mod tests {
 
     /// The text's language reaches the shaper, which then uses the font's forms for it (`locl`,
     /// #5068). Source Serif 4 has Serbian and Macedonian forms: in italic for б, г, д, п, т, upright
-    /// for б. Russian, a blank tag and no language get the default forms. Shaping alternates
+    /// for б. Russian, a blank or malformed tag and no language get the default forms. Shaping alternates
     /// between languages, so a plan kept for one language must not serve another.
     #[test]
     fn language_picks_the_fonts_local_forms() {
@@ -504,7 +510,11 @@ mod tests {
             for lang in [None, Some("ru-RU"), Some(""), Some("  ")] {
                 assert_eq!(gids(&italic, lang), default, "{lang:?}");
             }
-            for lang in ["sr-Cyrl-RS", "sr", "mk-MK"] {
+            // Malformed tags are no language, even when they start with a known one.
+            for lang in ["sr-!", "--", "sr-Cyrl-", "sr--RS", "sr-toolongtag"] {
+                assert_eq!(gids(&italic, Some(lang)), default, "{lang}");
+            }
+            for lang in ["sr-Cyrl-RS", "sr_Latn_RS", "sr", "mk-MK"] {
                 assert_eq!(gids(&italic, Some(lang)), serbian, "{lang}");
             }
         }
