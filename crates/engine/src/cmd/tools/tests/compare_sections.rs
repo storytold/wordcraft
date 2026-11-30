@@ -1685,3 +1685,231 @@ fn greedy_alignment_handles_large_break_count_without_quadratic_rescan() {
     }
     assert!(evals.get() < rev_count * 2, "greedy alignment must stay linear in break count, not quadratic (saw {} score evaluations)", evals.get());
 }
+
+/// Builds a paragraph from `(text, props)` run pieces.
+fn runs_para(pieces: &[(&str, &CharProps)]) -> Arc<Block> {
+    let mut p = Paragraph::new();
+    for &(txt, props) in pieces {
+        let at = p.len();
+        let _ = p.insert_text(at, txt, props);
+    }
+    Arc::new(Block::Para(p))
+}
+
+/// #6276 (PR #8096 thread 3): With `whiteSpace: false`, header/footer signatures must normalize
+/// whitespace across formatting-run boundaries so significant word separators (e.g. bold `"A "` +
+/// regular `"B"` vs bold `"A"` + regular `"B"`) are preserved with their formatting association
+/// while redundant and leading/trailing spaces still collapse.
+#[test]
+fn whitespace_false_preserves_word_separators_at_formatting_run_boundaries() {
+    let tmp = TempTestDir::new("wc-cmp-6276-ws-run-boundary");
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    // Signature-level verification with `whiteSpace: false`.
+    let mut orig_sig = Document::new();
+    let h_bold_sp = orig_sig.add_part(PartKind::Header, vec![runs_para(&[("A ", &bold), ("B", &plain)])]);
+    let h_no_sp = orig_sig.add_part(PartKind::Header, vec![runs_para(&[("A", &bold), ("B", &plain)])]);
+    let h_plain_sp = orig_sig.add_part(PartKind::Header, vec![runs_para(&[("A", &bold), (" B", &plain)])]);
+    orig_sig.body = vec![
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_bold_sp), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_no_sp), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_plain_sp), ..Default::default() }, ..Default::default() }),
+        text_para("End"),
+    ];
+
+    let mut rev_sig = Document::new();
+    let rh_redundant = rev_sig.add_part(PartKind::Header, vec![runs_para(&[("  A  ", &bold), ("  B  ", &plain)])]);
+    let rh_no_sp = rev_sig.add_part(PartKind::Header, vec![runs_para(&[("A", &bold), ("B", &plain)])]);
+    let rh_plain_redundant = rev_sig.add_part(PartKind::Header, vec![runs_para(&[("A", &bold), ("   B", &plain)])]);
+    rev_sig.body = vec![
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_redundant), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_no_sp), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_plain_redundant), ..Default::default() }, ..Default::default() }),
+        text_para("End"),
+    ];
+
+    let stats = super::super::compare::test_section_sig_stats_with_ws(&orig_sig, &rev_sig, false, true);
+    assert!(stats.direct_eq_matches_interned, "interned equality must match direct signature equality");
+    assert_ne!(stats.orig_eff_sigs[0][0], stats.orig_eff_sigs[1][0], "bold 'A ' + 'B' must differ from bold 'A' + 'B'");
+    assert_ne!(stats.orig_eff_sigs[2][0], stats.orig_eff_sigs[1][0], "bold 'A' + ' B' must differ from bold 'A' + 'B'");
+    assert_ne!(stats.orig_eff_sigs[0][0], stats.orig_eff_sigs[2][0], "separator formatting association must be retained");
+    assert_eq!(stats.orig_eff_sigs[0][0], stats.rev_eff_sigs[0][0], "redundant boundary spaces and outer spaces must collapse");
+    assert_eq!(stats.orig_eff_sigs[1][0], stats.rev_eff_sigs[1][0], "'AB' matches 'AB'");
+    assert_eq!(stats.orig_eff_sigs[2][0], stats.rev_eff_sigs[2][0], "redundant leading spaces on second run collapse");
+
+    // End-to-end Compare with `whiteSpace: false`: deleted cover owns bold "A " + regular "B",
+    // surviving section inherits in original and has explicit bold "A" + regular "B" in revised.
+    // The revised "AB" header must be adopted instead of reusing the deleted cover's "A B" header.
+    let mut base = Document::new();
+    let cover_h = base.add_part(PartKind::Header, vec![runs_para(&[("A ", &bold), ("B", &plain)])]);
+    base.body = vec![
+        text_para("Removed cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(cover_h), ..Default::default() }, ..Default::default() }),
+        text_para("Surviving body"),
+    ];
+
+    let mut rev = Document::new();
+    let rev_h = rev.add_part(PartKind::Header, vec![runs_para(&[("A", &bold), ("B", &plain)])]);
+    rev.body = vec![text_para("Surviving body")];
+    rev.last_section.headers.default = Some(rev_h);
+
+    let rev_path = tmp.path("ws-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+    let mut s = Session::new(base.clone());
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "whiteSpace": false, "showIn": "new"})).unwrap();
+    let cmp_path = tmp.path("ws-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+    for (label, doc) in [("ws-mem", &s.doc), ("ws-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_part_wholly_deleted(doc, doc.sections()[0].1.headers.default.unwrap(), label);
+        let adopted_id = doc.last_section.headers.default.expect("surviving section adopts revised 'AB' header");
+        assert_part_wholly_inserted(doc, adopted_id, "AB", label);
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "ws", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&accepted, "ws-acc");
+    assert_eq!(accepted.sections().len(), 1);
+    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "AB", "ws-acc");
+
+    let rejected = resolve_and_roundtrip(&tmp, "ws", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rejected, "ws-rej");
+    assert_eq!(rejected.sections().len(), 2);
+    assert_eq!(rejected.last_section.headers.default, None);
+    assert_part_live(&rejected, rejected.sections()[0].1.headers.default.unwrap(), "A B", "ws-rej");
+}
+
+/// Builds a paragraph containing a single inline image backed by media key `media`.
+fn image_para(media: String) -> Arc<Block> {
+    let mut p = Paragraph::new();
+    let img = wordcraft_doc::para::InlineObject::Image {
+        media,
+        w: 100.0,
+        h: 50.0,
+        alt: "logo".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(0, img, &CharProps::default()).unwrap();
+    Arc::new(Block::Para(p))
+}
+
+/// Returns the bytes of the first inline image inside header/footer part `part_id`.
+fn header_image_bytes(doc: &Document, part_id: u32) -> Vec<u8> {
+    let part = doc.parts.get(&part_id).expect("header part exists");
+    let media_key = part
+        .blocks
+        .iter()
+        .filter_map(|b| b.as_para())
+        .flat_map(|p| p.objects.iter())
+        .find_map(|o| match o {
+            wordcraft_doc::para::InlineObject::Image { media, .. } => Some(media.as_str()),
+            _ => None,
+        })
+        .expect("header contains inline image");
+    doc.media.get(media_key).expect("image media bytes exist").as_ref().clone()
+}
+
+/// #6276 (PR #8096 thread 4): Header/footer signatures must compare pictures by byte content
+/// rather than raw media key: a changed picture under the same key (`image1.png`) must be adopted
+/// (both when header-only and when also referenced in the revised body), while equal picture bytes
+/// under different keys (`image1.png` vs `image2.png`) must keep equal-content reuse working.
+#[test]
+fn header_picture_identity_compares_by_content_for_adoption_and_reuse() {
+    let tmp = TempTestDir::new("wc-cmp-6276-hf-picture-id");
+    let png_a = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let png_b = vec![0x89, b'P', b'N', b'G', 9, 8, 7, 6];
+    let png_body = vec![0x89, b'P', b'N', b'G', 5, 5, 5, 5];
+
+    // Case A: changed picture under the same key ("image1.png") -> revised header must be adopted.
+    let mut base_a = Document::new();
+    let ka = base_a.add_media(png_a.clone(), "png");
+    let ha = base_a.add_part(PartKind::Header, vec![image_para(ka)]);
+    base_a.body = vec![
+        text_para("Cover A"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(ha), ..Default::default() }, ..Default::default() }),
+        text_para("Body A"),
+    ];
+
+    let mut rev_a = Document::new();
+    let rka = rev_a.add_media(png_b.clone(), "png");
+    let rha = rev_a.add_part(PartKind::Header, vec![image_para(rka)]);
+    rev_a.body = vec![text_para("Body A")];
+    rev_a.last_section.headers.default = Some(rha);
+
+    let (cmp_a, rt_a) = compare_and_roundtrip(&tmp, "pic-same-key", base_a.clone(), &rev_a);
+    for (label, doc) in [("pic-a-mem", &cmp_a), ("pic-a-rt", &rt_a)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let old_id = doc.sections()[0].1.headers.default.expect("cover retains old header");
+        let new_id = doc.last_section.headers.default.expect("survivor adopts changed-picture header");
+        assert_ne!(old_id, new_id, "{label}: changed picture must be adopted as a distinct part");
+        assert_eq!(header_image_bytes(doc, old_id), png_a, "{label}: deleted cover retains original picture");
+        assert_eq!(header_image_bytes(doc, new_id), png_b, "{label}: adopted header carries revised picture");
+    }
+
+    let acc_a = resolve_and_roundtrip(&tmp, "pic-same-key", rt_a.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_a, "pic-a-acc");
+    assert_eq!(acc_a.sections().len(), 1);
+    assert_eq!(header_image_bytes(&acc_a, acc_a.last_section.headers.default.unwrap()), png_b, "Accept All keeps revised header picture");
+
+    let rej_a = resolve_and_roundtrip(&tmp, "pic-same-key", rt_a, false);
+    assert_no_dangling_or_orphaned_hf(&rej_a, "pic-a-rej");
+    assert_eq!(rej_a.sections().len(), 2);
+    assert_eq!(rej_a.last_section.headers.default, None);
+    assert_eq!(header_image_bytes(&rej_a, rej_a.sections()[0].1.headers.default.unwrap()), png_a, "Reject All restores original header picture");
+
+    // Case B: changed picture under the same key ("image1.png") is ALSO referenced in the revised
+    // body (so `raw_media` already moved it into `doc.media` via `media_map` before section diff).
+    let mut rev_b = Document::new();
+    let rkb = rev_b.add_media(png_b.clone(), "png");
+    let rhb = rev_b.add_part(PartKind::Header, vec![image_para(rkb.clone())]);
+    rev_b.body = vec![text_para("Body A"), image_para(rkb)];
+    rev_b.last_section.headers.default = Some(rhb);
+
+    let (_, rt_b) = compare_and_roundtrip(&tmp, "pic-shared-body", base_a.clone(), &rev_b);
+    assert_no_dangling_or_orphaned_hf(&rt_b, "pic-b-rt");
+    let new_b = rt_b.last_section.headers.default.expect("survivor adopts changed-picture header even when key was remapped by body");
+    assert_eq!(header_image_bytes(&rt_b, new_b), png_b);
+    let acc_b = resolve_and_roundtrip(&tmp, "pic-shared-body", rt_b.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_b, "pic-b-acc");
+    assert_eq!(header_image_bytes(&acc_b, acc_b.last_section.headers.default.unwrap()), png_b);
+    let rej_b = resolve_and_roundtrip(&tmp, "pic-shared-body", rt_b, false);
+    assert_no_dangling_or_orphaned_hf(&rej_b, "pic-b-rej");
+    assert_eq!(rej_b.last_section.headers.default, None);
+    assert_eq!(header_image_bytes(&rej_b, rej_b.sections()[0].1.headers.default.unwrap()), png_a);
+
+    // Case C: equal-content picture under DIFFERENT keys ("image1.png" in base vs "image2.png" in
+    // revised because revised has another body image first) must reuse the cover's header cleanly.
+    let mut rev_c = Document::new();
+    let rk_other = rev_c.add_media(png_body, "png"); // takes image1.png
+    let rk_same = rev_c.add_media(png_a.clone(), "png"); // takes image2.png
+    assert_ne!(rk_other, rk_same);
+    let rhc = rev_c.add_part(PartKind::Header, vec![image_para(rk_same)]);
+    rev_c.body = vec![text_para("Body A"), image_para(rk_other)];
+    rev_c.last_section.headers.default = Some(rhc);
+
+    let (cmp_c, rt_c) = compare_and_roundtrip(&tmp, "pic-equal-diff-key", base_a, &rev_c);
+    for (label, doc) in [("pic-c-mem", &cmp_c), ("pic-c-rt", &rt_c)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_eq!(doc.last_section.headers.default, None, "{label}: equal-content header must be reused via link-to-previous, not duplicated");
+        let kept_id = doc.sections()[0].1.headers.default.expect("cover header stays live for reuse");
+        let part = doc.parts.get(&kept_id).unwrap();
+        assert!(part.blocks[0].as_para().unwrap().mark.del.is_none(), "{label}: reused picture header must stay live");
+        assert_eq!(header_image_bytes(doc, kept_id), png_a);
+    }
+
+    let acc_c = resolve_and_roundtrip(&tmp, "pic-equal-diff-key", rt_c.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_c, "pic-c-acc");
+    assert_eq!(acc_c.sections().len(), 1);
+    assert_eq!(header_image_bytes(&acc_c, acc_c.last_section.headers.default.unwrap()), png_a);
+
+    let rej_c = resolve_and_roundtrip(&tmp, "pic-equal-diff-key", rt_c, false);
+    assert_no_dangling_or_orphaned_hf(&rej_c, "pic-c-rej");
+    assert_eq!(rej_c.sections().len(), 2);
+    assert_eq!(rej_c.last_section.headers.default, None);
+    assert_eq!(header_image_bytes(&rej_c, rej_c.sections()[0].1.headers.default.unwrap()), png_a);
+}

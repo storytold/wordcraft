@@ -659,6 +659,63 @@ enum HfBlockSig {
 /// Compact interned identifier for a deduplicated [`HfPartSig`].
 type HfSigId = u32;
 
+/// Read-only view of one document's media table for content-based header/footer picture signing.
+#[derive(Clone, Copy)]
+struct HfMediaLookup<'a> {
+    primary: &'a BTreeMap<String, Arc<Vec<u8>>>,
+    mapped: Option<(&'a BTreeMap<String, String>, &'a BTreeMap<String, Arc<Vec<u8>>>)>,
+    fallback: Option<&'a BTreeMap<String, Arc<Vec<u8>>>>,
+}
+
+impl<'a> HfMediaLookup<'a> {
+    fn from_map(media: &'a BTreeMap<String, Arc<Vec<u8>>>) -> Self {
+        Self { primary: media, mapped: None, fallback: None }
+    }
+
+    fn get(&self, key: &str) -> Option<&'a Arc<Vec<u8>>> {
+        if let Some((map, doc_media)) = self.mapped
+            && let Some(mapped_key) = map.get(key)
+            && let Some(bytes) = doc_media.get(mapped_key)
+        {
+            return Some(bytes);
+        }
+        self.primary.get(key).or_else(|| self.fallback.and_then(|f| f.get(key)))
+    }
+}
+
+/// Deduplicates referenced header/footer media blobs by exact byte content so signatures compare
+/// pictures by content across documents (detecting a changed picture under the same key while
+/// preserving equal-content reuse across different keys) without mutating `doc.media`.
+#[derive(Default)]
+struct HfMediaInterner {
+    blobs: Vec<Arc<Vec<u8>>>,
+    buckets: std::collections::HashMap<u64, Vec<u32>>,
+}
+
+impl HfMediaInterner {
+    /// Returns a canonical content key for `key` resolved through `lookup`.
+    fn canonical_key(&mut self, key: &str, lookup: HfMediaLookup<'_>) -> String {
+        let Some(bytes) = lookup.get(key) else {
+            return format!("\u{0}missing:{key}");
+        };
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.as_slice().hash(&mut h);
+        let hash = h.finish();
+        if let Some(ids) = self.buckets.get(&hash) {
+            for &id in ids {
+                if self.blobs.get(id as usize).is_some_and(|existing| existing.as_slice() == bytes.as_slice()) {
+                    return format!("\u{0}media:{id}");
+                }
+            }
+        }
+        let id = u32::try_from(self.blobs.len()).unwrap_or(u32::MAX);
+        self.blobs.push(Arc::clone(bytes));
+        self.buckets.entry(hash).or_default().push(id);
+        format!("\u{0}media:{id}")
+    }
+}
+
 /// Deduplicates header/footer signatures across both sides of a comparison into compact
 /// [`HfSigId`] values so inherited or repeated parts are built once per part ID and section
 /// alignment compares integer IDs in O(1) instead of cloning and re-comparing full part trees.
@@ -666,6 +723,7 @@ type HfSigId = u32;
 struct HfSigInterner {
     sigs: Vec<HfPartSig>,
     buckets: std::collections::HashMap<u64, Vec<HfSigId>>,
+    media: HfMediaInterner,
     built_parts: usize,
 }
 
@@ -691,6 +749,7 @@ impl HfSigInterner {
     fn intern_part(
         &mut self,
         parts: &BTreeMap<u32, wordcraft_doc::Part>,
+        media_lookup: HfMediaLookup<'_>,
         part_cache: &mut BTreeMap<u32, Option<HfSigId>>,
         id: u32,
         opts: &CompareOptions,
@@ -698,7 +757,7 @@ impl HfSigInterner {
         if let Some(&cached) = part_cache.get(&id) {
             return cached;
         }
-        let sig = hf_part_signature(parts, id, opts).map(|s| {
+        let sig = hf_part_signature(parts, id, opts, &mut self.media, media_lookup).map(|s| {
             self.built_parts = self.built_parts.saturating_add(1);
             self.intern(s)
         });
@@ -739,6 +798,15 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
                     }
                 }
                 p.objects.len().hash(h);
+                let mut media_keys = Vec::new();
+                for obj_key in &p.objects {
+                    if let Key::Obj(obj, texts) = obj_key {
+                        texts.hash(h);
+                        media_keys.clear();
+                        collect_object_media(obj, &mut media_keys);
+                        media_keys.hash(h);
+                    }
+                }
             }
             HfBlockSig::Table(t) => {
                 1u8.hash(h);
@@ -749,7 +817,10 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
                 t.rows.len().hash(h);
                 for (_, cells) in &t.rows {
                     cells.len().hash(h);
-                    for (_, cell_blocks) in cells {
+                    for (cell_props, cell_blocks) in cells {
+                        if let Some(pic) = &cell_props.picture {
+                            pic.media.hash(h);
+                        }
                         hash_hf_blocks(h, cell_blocks);
                     }
                 }
@@ -801,25 +872,106 @@ fn strip_char_revisions(c: &CharProps) -> CharProps {
     CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
 }
 
+/// Normalizes a paragraph's runs for header/footer signatures.
+///
+/// When `opts.white_space` is false, collapses whitespace across formatting-run boundaries while
+/// retaining each word separator's formatting association: leading/trailing whitespace and
+/// redundant spaces collapse, while a significant separator between words (e.g. bold `"A "` +
+/// regular `"B"` vs bold `"A"` + regular `"B"`) is preserved.
+fn hf_para_runs_signature(p: &Paragraph, opts: &CompareOptions) -> Vec<(String, CharProps)> {
+    let push_chunk = |runs: &mut Vec<(String, CharProps)>, text: &str, fmt: &CharProps| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some((last_text, last_fmt)) = runs.last_mut()
+            && last_fmt == fmt
+        {
+            last_text.push_str(text);
+        } else {
+            runs.push((text.to_string(), fmt.clone()));
+        }
+    };
+
+    let mut runs: Vec<(String, CharProps)> = Vec::new();
+    if opts.white_space {
+        for (range, cp) in p.run_ranges() {
+            let raw = p.text.get(range).unwrap_or_default();
+            let fmt = strip_char_revisions(cp);
+            if opts.case {
+                push_chunk(&mut runs, raw, &fmt);
+            } else {
+                let folded = raw.to_lowercase();
+                push_chunk(&mut runs, &folded, &fmt);
+            }
+        }
+        return runs;
+    }
+
+    let mut seen_non_ws = false;
+    let mut pending_ws: Option<CharProps> = None;
+    for (range, cp) in p.run_ranges() {
+        let raw = p.text.get(range).unwrap_or_default();
+        let fmt = strip_char_revisions(cp);
+        let mut word = String::new();
+        for ch in raw.chars() {
+            if ch.is_whitespace() {
+                if !word.is_empty() {
+                    if let Some(ws_fmt) = pending_ws.take() {
+                        push_chunk(&mut runs, " ", &ws_fmt);
+                    }
+                    let out_word = if opts.case { std::mem::take(&mut word) } else { std::mem::take(&mut word).to_lowercase() };
+                    push_chunk(&mut runs, &out_word, &fmt);
+                    seen_non_ws = true;
+                }
+                if seen_non_ws && pending_ws.is_none() {
+                    pending_ws = Some(fmt.clone());
+                }
+            } else {
+                word.push(ch);
+            }
+        }
+        if !word.is_empty() {
+            if let Some(ws_fmt) = pending_ws.take() {
+                push_chunk(&mut runs, " ", &ws_fmt);
+            }
+            let out_word = if opts.case { word } else { word.to_lowercase() };
+            push_chunk(&mut runs, &out_word, &fmt);
+            seen_non_ws = true;
+        }
+    }
+    runs
+}
+
+/// Computes a header/footer comparison key for an inline object with referenced media keys
+/// canonicalized by exact byte content via `media_interner`.
+fn hf_obj_key(
+    parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    o: &InlineObject,
+    media_interner: &mut HfMediaInterner,
+    media_lookup: HfMediaLookup<'_>,
+) -> Key {
+    let mut key = obj_key(parts, o);
+    if let Key::Obj(ref mut obj, _) = key {
+        remap_object_media(obj, &mut |k| Some(media_interner.canonical_key(k, media_lookup)));
+    }
+    key
+}
+
 /// Builds a structural and formatting-aware signature for a slice of blocks in a header/footer.
-fn hf_blocks_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, blocks: &[Arc<Block>], opts: &CompareOptions, depth: usize) -> Vec<HfBlockSig> {
+fn hf_blocks_signature(
+    parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    blocks: &[Arc<Block>],
+    opts: &CompareOptions,
+    media_interner: &mut HfMediaInterner,
+    media_lookup: HfMediaLookup<'_>,
+    depth: usize,
+) -> Vec<HfBlockSig> {
     let mut out = Vec::with_capacity(blocks.len());
     for b in blocks {
         match &**b {
             Block::Para(p) => {
-                let mut runs: Vec<(String, CharProps)> = Vec::new();
-                for (range, cp) in p.run_ranges() {
-                    let text = opts.key(p.text.get(range).unwrap_or_default());
-                    let fmt = strip_char_revisions(cp);
-                    if let Some((last_text, last_fmt)) = runs.last_mut()
-                        && *last_fmt == fmt
-                    {
-                        last_text.push_str(&text);
-                    } else {
-                        runs.push((text, fmt));
-                    }
-                }
-                let objects = p.objects.iter().map(|o| obj_key(parts, o)).collect();
+                let runs = hf_para_runs_signature(p, opts);
+                let objects = p.objects.iter().map(|o| hf_obj_key(parts, o, media_interner, media_lookup)).collect();
                 out.push(HfBlockSig::Para(Box::new(HfParaSig { props: p.props.formatting(), mark: strip_char_revisions(&p.mark), runs, objects })));
             }
             Block::Table(t) if depth < wordcraft_doc::table::MAX_TABLE_DEPTH => {
@@ -831,8 +983,11 @@ fn hf_blocks_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, blocks: &[Arc
                             .cells
                             .iter()
                             .map(|c| {
-                                let cell_props = wordcraft_doc::props::CellProps { fmt_change: None, ..c.props.clone() };
-                                (cell_props, hf_blocks_signature(parts, &c.blocks, opts, depth + 1))
+                                let mut cell_props = wordcraft_doc::props::CellProps { fmt_change: None, ..c.props.clone() };
+                                if let Some(pic) = &mut cell_props.picture {
+                                    pic.media = media_interner.canonical_key(&pic.media, media_lookup);
+                                }
+                                (cell_props, hf_blocks_signature(parts, &c.blocks, opts, media_interner, media_lookup, depth + 1))
                             })
                             .collect();
                         (strip_row_props(&r.props), cells)
@@ -847,9 +1002,15 @@ fn hf_blocks_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, blocks: &[Arc
 }
 
 /// Structural and formatting-aware signature for a header or footer part.
-fn hf_part_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, id: u32, opts: &CompareOptions) -> Option<HfPartSig> {
+fn hf_part_signature(
+    parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    id: u32,
+    opts: &CompareOptions,
+    media_interner: &mut HfMediaInterner,
+    media_lookup: HfMediaLookup<'_>,
+) -> Option<HfPartSig> {
     let part = parts.get(&id)?;
-    Some(HfPartSig { blocks: hf_blocks_signature(parts, &part.blocks, opts, 0) })
+    Some(HfPartSig { blocks: hf_blocks_signature(parts, &part.blocks, opts, media_interner, media_lookup, 0) })
 }
 
 /// Counts the sections in a document body (`body` section breaks plus `last_section`).
@@ -865,6 +1026,7 @@ fn collect_section_info(
     body: &[Arc<Block>],
     last_section: &SectionProps,
     parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    media_lookup: HfMediaLookup<'_>,
     opts: &CompareOptions,
     mut interner: Option<&mut HfSigInterner>,
 ) -> Vec<SectionInfo> {
@@ -888,7 +1050,7 @@ fn collect_section_info(
         for ((slot, sig_slot), own_id) in eff.iter_mut().zip(eff_sig.iter_mut()).zip(own) {
             if let Some(id) = own_id {
                 *slot = Some((sec_idx, id));
-                *sig_slot = interner.as_deref_mut().and_then(|int| int.intern_part(parts, &mut part_cache, id, opts));
+                *sig_slot = interner.as_deref_mut().and_then(|int| int.intern_part(parts, media_lookup, &mut part_cache, id, opts));
             }
         }
         out.push(SectionInfo { break_block, end_block, props, eff_slots: eff, eff_sig });
@@ -908,20 +1070,23 @@ pub(super) struct SectionSigStats {
 }
 
 #[cfg(test)]
-pub(super) fn test_section_sig_stats(orig: &Document, rev: &Document, verify_direct: bool) -> SectionSigStats {
-    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+pub(super) fn test_section_sig_stats_with_ws(orig: &Document, rev: &Document, white_space: bool, verify_direct: bool) -> SectionSigStats {
+    let opts = CompareOptions { case: true, white_space, formatting: true, characters: false };
     let mut interner = HfSigInterner::default();
-    let orig_secs = collect_section_info(&orig.body, &orig.last_section, &orig.parts, &opts, Some(&mut interner));
-    let rev_secs = collect_section_info(&rev.body, &rev.last_section, &rev.parts, &opts, Some(&mut interner));
+    let orig_media = HfMediaLookup::from_map(&orig.media);
+    let rev_media = HfMediaLookup::from_map(&rev.media);
+    let orig_secs = collect_section_info(&orig.body, &orig.last_section, &orig.parts, orig_media, &opts, Some(&mut interner));
+    let rev_secs = collect_section_info(&rev.body, &rev.last_section, &rev.parts, rev_media, &opts, Some(&mut interner));
     let built_parts = interner.built_parts;
     let unique_sigs = interner.sigs.len();
 
     let mut direct_ok = true;
     if verify_direct {
+        let mut direct_media = HfMediaInterner::default();
         for o in &orig_secs {
-            let o_direct = o.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&orig.parts, id, &opts)));
+            let o_direct = o.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&orig.parts, id, &opts, &mut direct_media, orig_media)));
             for r in &rev_secs {
-                let r_direct = r.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&rev.parts, id, &opts)));
+                let r_direct = r.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&rev.parts, id, &opts, &mut direct_media, rev_media)));
                 if (o.eff_sig == r.eff_sig) != (o_direct == r_direct) {
                     direct_ok = false;
                 }
@@ -943,6 +1108,11 @@ pub(super) fn test_section_sig_stats(orig: &Document, rev: &Document, verify_dir
     }
 }
 
+#[cfg(test)]
+pub(super) fn test_section_sig_stats(orig: &Document, rev: &Document, verify_direct: bool) -> SectionSigStats {
+    test_section_sig_stats_with_ws(orig, rev, true, verify_direct)
+}
+
 /// Test-only entry point exercising [`OutBreakTopology::build`] + [`align_sections_greedy`] on a
 /// synthetic `out` block slice, returning the matched `(orig_sec_idx, rev_sec_idx)` pairs and
 /// whether every emitted pair satisfies [`OutBreakTopology::allows`].
@@ -956,7 +1126,8 @@ pub(super) fn test_align_sections_greedy(
 ) -> (Vec<(usize, usize)>, bool) {
     let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
     let empty_parts = BTreeMap::new();
-    let orig_secs = collect_section_info(orig_body, &SectionProps::default(), &empty_parts, &opts, None);
+    let empty_media = BTreeMap::new();
+    let orig_secs = collect_section_info(orig_body, &SectionProps::default(), &empty_parts, HfMediaLookup::from_map(&empty_media), &opts, None);
     let topo = OutBreakTopology::build(&orig_secs, rev_count, out_breaks, out);
     let pairs = align_sections_greedy(orig_secs.len(), rev_count, &topo, score_of);
     let all_legal = pairs.iter().all(|&(u, v)| topo.allows(u, v));
@@ -1725,8 +1896,11 @@ fn reconcile_deleted_sections(
 
     let (orig_secs, rev_secs) = {
         let mut interner = HfSigInterner::default();
-        let orig = collect_section_info(old, &doc.last_section, &doc.parts, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
-        let rev = collect_section_info(new, &revised.last_section, &revised.parts, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
+        let orig_media = HfMediaLookup::from_map(&doc.media);
+        let rev_media = HfMediaLookup { primary: media.0, mapped: Some((media.1, &doc.media)), fallback: Some(&revised.media) };
+        let orig = collect_section_info(old, &doc.last_section, &doc.parts, orig_media, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
+        let rev =
+            collect_section_info(new, &revised.last_section, &revised.parts, rev_media, ctx.opts, (!ctx.plain_revised).then_some(&mut interner));
         (orig, rev)
     };
 
