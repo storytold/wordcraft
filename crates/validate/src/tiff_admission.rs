@@ -43,6 +43,7 @@ pub(crate) struct PausedWalk<'a> {
     visited: HashSet<(u64, bool)>,
     nearest: HashMap<u64, usize>,
     children_of: HashMap<u64, Vec<u64>>,
+    chain_members: HashSet<u64>,
     chain_next: HashMap<u64, u64>,
     malformed: bool,
     bound_hit: Option<String>,
@@ -90,7 +91,7 @@ pub(crate) fn start<'a>(bytes: &'a [u8], reserve: &mut impl FnMut(u64) -> Result
 fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, CodecError> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashMap*6,type.HashSet*2";
+        collections: "type.HashMap*6,type.HashSet*3";
         scope: "the TIFF directory graph within the part byte and metadata limits";
         loss: "header failure, malformed directory or metadata budget";
         fallback: "leave the image unassessed";
@@ -123,6 +124,7 @@ fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, Codec
         visited: HashSet::new(),
         nearest: HashMap::new(),
         children_of: HashMap::new(),
+        chain_members: HashSet::from([root_offset]),
         chain_next: HashMap::new(),
         malformed: false,
         bound_hit: None,
@@ -141,13 +143,38 @@ impl<'a> PausedWalk<'a> {
         Ok(self.finish_phase2())
     }
 
+    /// Record that a decoded pointer has established `offset` as a chain member, and immediately
+    /// install `chain_next` edges across any already-examined directories reachable through its
+    /// cached `next` links so a later global stop cannot drop an already-established cycle.
+    fn establish_chain_role(&mut self, mut offset: u64) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.chain_members*1,field.chain_next*1,field.parsed*1";
+            scope: "chain edges of already-examined TIFF directories whose chain role is established";
+            loss: "unexamined targets remain outside the established subgraph";
+            fallback: "leave unexamined targets pending for bounded examination";
+            package_loss: "independent";
+        }
+
+        loop {
+            self.chain_members.insert(offset);
+            let Some(&(_, next)) = self.walk.parsed.get(&offset) else {
+                break;
+            };
+            if next == 0 || self.chain_next.insert(offset, next).is_some() {
+                break;
+            }
+            offset = next;
+        }
+    }
+
     /// Phase 1: reach every directory once per role (chain member or single), nearest first.
     /// `next` keeps the depth (a chain is one level); a pointer to a child adds one.
     /// Returns `Ok(true)` when paused at a continuation point with queued work remaining.
     fn run_phase1(&mut self, reserve: &mut impl FnMut(u64) -> Result<(), CodecError>, pause_on_continuation: bool) -> Result<bool, CodecError> {
         observation_contract! {
             rules: "-";
-            collections: "field.chain_next*1,field.children_of*1,field.nearest*1,field.queue*7,field.visited*1";
+            collections: "field.chain_members*1,field.children_of*1,field.nearest*1,field.queue*7,field.visited*1";
             scope: "the TIFF directory graph within the directory, entry, depth and work bounds";
             loss: "directory cycle, malformed directory or metadata budget";
             fallback: "leave the image unassessed";
@@ -186,9 +213,11 @@ impl<'a> PausedWalk<'a> {
                     break;
                 }
             };
-            // Preserve the decoded chain edge immediately so a later budget stop cannot erase it.
+            // Preserve any established chain edge immediately so a later budget stop cannot erase it.
+            if chain || self.chain_members.get(&offset).is_some() {
+                self.establish_chain_role(offset);
+            }
             if chain && next != 0 {
-                self.chain_next.insert(offset, next);
                 self.queue.push_front((next, true, depth));
             }
             if let Entry::Vacant(slot) = self.children_of.entry(offset) {
@@ -202,6 +231,14 @@ impl<'a> PausedWalk<'a> {
                 }
                 let (children, status) = self.walk.children(&tags, reserve)?;
                 slot.insert(children.iter().map(|&(child, _)| child).collect());
+                // A decoded SubIFD pointer establishes its target's chain role immediately; install
+                // the cached `next` edge for any already-examined target before queue order or a
+                // later global stop can exit the walk.
+                for &(child, child_chain) in &children {
+                    if child_chain {
+                        self.establish_chain_role(child);
+                    }
+                }
                 match status {
                     ChildrenStatus::Complete => {
                         self.queue.extend(children.into_iter().map(|(child, chain)| (child, chain, depth + 1)));
