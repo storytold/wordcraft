@@ -2092,21 +2092,22 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "field.reachable*1,type.Observed*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        scope: "source-local bounded extraction; no implicit document owner; unreferenced Warning downgrade requires complete archive reachability discovery";
+        loss: "archive entry, raw directory, or entry-identity truncation leaves main/reachability incomplete";
+        fallback: "preserve Corrupt for a main-typed part when main discovery is truncated, and preserve Error rather than downgrading to Warning when reachability discovery is truncated";
         package_loss: "independent";
     }
 
     let lower = name.to_ascii_lowercase();
-    let is_main = (match &pkg.main {
-        Resolution::One(name) => Some(name.as_str()),
-        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
-    })
-    .is_some_and(|m| m.eq_ignore_ascii_case(name));
+    let is_main = match &pkg.main {
+        Resolution::One(main) => main.eq_ignore_ascii_case(name),
+        Resolution::Absent => false,
+        Resolution::Ambiguous(_) => false,
+        Resolution::Unknown(_) => !pkg.reachable_complete && is_main_typed(pkg, name),
+    };
     let (severity, evidence) = if is_main {
         (Severity::Corrupt, Evidence::ByConstruction)
-    } else if pkg.reachable.contains(&lower) {
+    } else if pkg.reachable.contains(&lower) || !pkg.reachable_complete {
         (Severity::Error, Evidence::Inferred)
     } else {
         (Severity::Warning, Evidence::Observed)

@@ -244,6 +244,9 @@ pub(crate) struct Package {
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
+    /// Whether archive entry and central-directory discovery was complete when `reachable` and
+    /// `main` were computed; false under entry, raw-directory, or entry-identity truncation.
+    pub reachable_complete: bool,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -483,6 +486,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
+    let reachable_complete = !entries_truncated && !unknown_unreadable;
+    let reachable_complete = reachable_complete && !directory_truncated;
     Some(Package {
         entries,
         collapsed_names,
@@ -493,6 +498,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         glossary,
         roots_ambiguous,
         reachable,
+        reachable_complete,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
