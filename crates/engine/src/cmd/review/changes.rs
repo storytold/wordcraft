@@ -423,7 +423,16 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
-    s.sel = Selection::caret(a);
+    // If removing an empty paragraph before a table replaced the selection's start path with that
+    // table, start from the first paragraph inside the table rather than letting `clamp` move
+    // backward into the preceding paragraph.
+    let mut after = a;
+    if matches!(s.doc.block(after.story, &after.path), Some(wordcraft_doc::Block::Table(_)))
+        && let Some(first) = s.doc.para_paths(after.story).into_iter().find(|p| p.0.starts_with(&after.path.0))
+    {
+        after = Pos { story: after.story, path: first, off: 0 };
+    }
+    s.sel = Selection::caret(after);
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }

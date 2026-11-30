@@ -1689,3 +1689,90 @@ fn accept_deleted_sectioned_para_before_table_does_not_resurrect_header() {
     assert_eq!(s_bp.doc.sections().len(), 1);
     assert_eq!(s_bp.doc.last_section.headers.default, Some(bp_hdr), "before-paragraph path keeps established absorb semantics");
 }
+
+/// #8093 (review thread 4733406809): `review.accept` / `review.reject` with `next: true` removing
+/// an empty tracked paragraph before a table must advance to the table-side pending change rather
+/// than letting `clamp` jump backward to an earlier change in the preceding paragraph. When the
+/// selection's start paragraph survives, existing behaviour is unchanged.
+#[test]
+fn accept_and_move_next_on_deleted_para_before_table_advances_into_table() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let make_doc = |middle_del: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+        doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+
+        let mut before = Paragraph::with_text("Before ", CharProps::default());
+        before.insert_text(before.len(), "earlier", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+
+        let mut middle = Paragraph::new();
+        if middle_del {
+            middle.mark.del = Some(0);
+        } else {
+            middle.mark.ins = Some(1);
+        }
+
+        let mut table = sample_table_2x2();
+        let mut cell0 = Paragraph::with_text("A1 ", CharProps::default());
+        cell0.insert_text(cell0.len(), "later", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+        table.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(cell0))];
+
+        doc.body = vec![
+            Arc::new(Block::Para(before)),
+            Arc::new(Block::Para(middle)),
+            Arc::new(Block::Table(table)),
+            Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+        ];
+        doc
+    };
+
+    // Accept and Move to Next on the empty deleted paragraph before the table: lands on "later" in
+    // the table (which moved to index 1), NOT "earlier" in paragraph 0.
+    let mut s_acc = Session::new(make_doc(true));
+    s_acc.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1]), off: 0 });
+    s_acc.run("review.accept", &json!({"next": true})).unwrap();
+    assert_eq!(block_shapes(&s_acc.doc.body), ["P:Before earlier", "T:2x2", "P:After"]);
+    let (a, b) = s_acc.sel.ordered();
+    assert_eq!(a, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 3 });
+    assert_eq!(b, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 8 });
+
+    // Symmetric Reject and Move to Next on an empty inserted paragraph before the table.
+    let mut s_rej = Session::new(make_doc(false));
+    s_rej.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1]), off: 0 });
+    s_rej.run("review.reject", &json!({"next": true})).unwrap();
+    assert_eq!(block_shapes(&s_rej.doc.body), ["P:Before earlier", "T:2x2", "P:After"]);
+    let (a, b) = s_rej.sel.ordered();
+    assert_eq!(a, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 3 });
+    assert_eq!(b, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 8 });
+
+    // Surviving-start case: when paragraph 1 is only partially deleted (so paragraph 1 survives at
+    // index 1), accepting the deleted run with `next: true` preserves existing behaviour and lands
+    // on the table-side change at index 2.
+    let mut surviving = Document::new();
+    surviving.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    surviving.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+    let mut before = Paragraph::with_text("Before ", CharProps::default());
+    before.insert_text(before.len(), "earlier", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    let mut partial = Paragraph::with_text("Keep ", CharProps::default());
+    partial.insert_text(partial.len(), "gone", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    let mut table = sample_table_2x2();
+    let mut cell0 = Paragraph::with_text("A1 ", CharProps::default());
+    cell0.insert_text(cell0.len(), "later", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    table.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(cell0))];
+    surviving.body = vec![
+        Arc::new(Block::Para(before)),
+        Arc::new(Block::Para(partial)),
+        Arc::new(Block::Table(table)),
+        Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+    ];
+
+    let mut s_surv = Session::new(surviving);
+    s_surv.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1]), off: 6 });
+    s_surv.run("review.accept", &json!({"next": true})).unwrap();
+    assert_eq!(block_shapes(&s_surv.doc.body), ["P:Before earlier", "P:Keep ", "T:2x2", "P:After"]);
+    let (a, b) = s_surv.sel.ordered();
+    assert_eq!(a, Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 3 });
+    assert_eq!(b, Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 8 });
+}
