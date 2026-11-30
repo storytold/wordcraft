@@ -130,8 +130,21 @@ mod tests {
         (info, buf, dims)
     }
 
-    /// Drawn in bands and tiles, the page has exactly the pixels it has drawn whole: seams between
-    /// pieces don't show.
+    /// Whether two rasters of the same size have the same pixels, to the rounding of anti-aliased
+    /// edges: a piece drawn with its own origin can put an edge pixel one level off (seen on Linux
+    /// CI), where a seam or a dropped glyph leaves whole pixels blank.
+    fn same_pixels(a: &[u8], b: &[u8]) -> Result<(), String> {
+        if a.len() != b.len() {
+            return Err(format!("{} bytes against {}", a.len(), b.len()));
+        }
+        match a.iter().zip(b).position(|(x, y)| x.abs_diff(*y) > 1) {
+            Some(i) => Err(format!("byte {i} (pixel {}) is {} against {}", i / 4, a[i], b[i])),
+            None => Ok(()),
+        }
+    }
+
+    /// Drawn in bands and tiles, the page has the pixels it has drawn whole: seams between pieces
+    /// don't show.
     #[test]
     fn banded_page_has_the_pixels_of_the_whole_page() {
         let (doc, page) = sample();
@@ -139,14 +152,12 @@ mod tests {
         let whole = crate::render_page(&doc, &page, 1.5, &opts);
         let (info, pixels, _) = decode(&page_png_in(&doc, &page, 1.5, &opts, 7, 33).unwrap());
         assert_eq!((info.width, info.height), (whole.width, whole.height));
-        assert_eq!(pixels, whole.to_straight());
+        same_pixels(&pixels, &whole.to_straight()).unwrap();
     }
 
-    /// Large type whose ink reaches far from its glyphs' origins (descenders below the baseline,
-    /// letters stretched by `w:w`) is drawn whole across band and tile seams: a band holding only
-    /// a descender or the right of a stretched letter still draws it.
-    #[test]
-    fn large_type_crosses_band_seams_whole() {
+    /// Two paragraphs of large type whose ink reaches far from its glyphs' origins: descenders
+    /// below the baseline, letters stretched by `w:w`.
+    fn large_type() -> (Document, Page) {
         let props = wordcraft_doc::props::CharProps { size: Some(260.0), ..Default::default() };
         let stretched = wordcraft_doc::Paragraph::with_text("gjW", wordcraft_doc::props::CharProps { scale: Some(300.0), ..props.clone() });
         let mut doc = Document::from_text("");
@@ -155,10 +166,42 @@ mod tests {
         doc.last_section.page_h = 800.0;
         let l = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
         let page = l.pages.first().cloned().unwrap();
+        (doc, page)
+    }
+
+    /// Large type is drawn whole across band and tile seams: a band holding only a descender or
+    /// the right of a stretched letter still draws it.
+    #[test]
+    fn large_type_crosses_band_seams_whole() {
+        let (doc, page) = large_type();
         let opts = RenderOptions::default();
         let whole = crate::render_page(&doc, &page, 0.5, &opts);
         let (_, pixels, _) = decode(&page_png_in(&doc, &page, 0.5, &opts, 5, 41).unwrap());
-        assert!(pixels == whole.to_straight(), "banded large type differs from the whole page");
+        same_pixels(&pixels, &whole.to_straight()).unwrap();
+    }
+
+    /// The page view, zoomed in past the texture side, redraws the part of the page in view with
+    /// [`crate::render_area`]. A part below large type's baseline, which its descenders reach
+    /// into, has them drawn: the glyph cull used to drop a glyph whose origin was more than 40 pt
+    /// above the part (#7760 review).
+    #[test]
+    fn a_page_view_area_below_large_type_draws_its_descenders() {
+        let (doc, page) = large_type();
+        let opts = RenderOptions::default();
+        let scale = 0.5;
+        let whole = crate::render_page(&doc, &page, scale, &opts);
+        let (row_bytes, whole) = (whole.width as usize * 4, whole.to_straight());
+        // Thin areas down the page, so one starts in every stretch of a descender.
+        let step = 8.0;
+        for i in 0..(page.h / step) as usize {
+            let y = i as f32 * step;
+            let part = crate::render_area(&doc, &page, wordcraft_geom::Rect::new(0.0, y, page.w, step), scale, &opts);
+            let top = (y * scale) as usize * row_bytes;
+            let Some(want) = whole.get(top..top + part.height as usize * row_bytes) else { continue };
+            if let Err(e) = same_pixels(&part.to_straight(), want) {
+                panic!("the area at {y} pt differs from the whole page: {e}");
+            }
+        }
     }
 
     /// The PNG says its resolution, so it prints at the page's size.
