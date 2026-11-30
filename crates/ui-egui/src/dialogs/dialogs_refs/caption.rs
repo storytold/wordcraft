@@ -116,12 +116,15 @@ impl WordForm for CaptionForm {
         let caption = Label::from(tl!("Caption:").to_string());
         if let Some(text) = Field::new(caption.clone())
             .show(ui, |ui, _| {
-                TextField::new(caption.clone(), Bind::given(self.text.clone()))
-                    .prefix(Label::from(self.preview()))
-                    .placeholder(Label::from(tl!("Caption text").to_string()))
-                    .show(ui)
-                    .value()
-                    .cloned()
+                ui.horizontal(|ui| {
+                    Text::new(Label::from(self.preview())).show(ui);
+                    TextField::new(caption.clone(), Bind::given(self.text.clone()))
+                        .placeholder(Label::from(tl!("Caption text").to_string()))
+                        .show(ui)
+                        .value()
+                        .cloned()
+                })
+                .inner
             })
             .inner
             .flatten()
