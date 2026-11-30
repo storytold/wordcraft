@@ -712,4 +712,202 @@ mod tests {
         assert!(matches!(run(&malformed_third, 3), Admission::MalformedOrCyclic(Some(_))));
         assert!(matches!(run(&clean_third, 3), Admission::Limited(_)));
     }
+
+    /// Round-2 Item 1 (Astra's Exif-to-SubIFD graph under global stops): when a decoded SubIFD
+    /// pointer establishes a chain role for an already-examined Exif directory, its cached `next`
+    /// edge must be installed immediately so a subsequent global stop (directory count or byte
+    /// reservation) on an independent sibling cannot drop the established cycle in either sibling
+    /// order — while an unexamined malformed sibling still stays outside the allowance.
+    #[test]
+    fn cached_chain_role_installs_edge_before_global_stop_in_both_sibling_orders() {
+        // Build classic little-endian TIFF from `(subifds, exif, next, duplicate_tag)`.
+        let build_graph = |nodes: &[(Vec<usize>, Option<usize>, Option<usize>, bool)]| -> Vec<u8> {
+            let mut offsets = Vec::with_capacity(nodes.len());
+            let mut cursor = 8u32;
+            for (subs, exif, _, dup) in nodes {
+                offsets.push(cursor);
+                let mut count = 1u32 + u32::from(*dup); // dummy tag (40000) + optional duplicate
+                if !subs.is_empty() {
+                    count += 1;
+                }
+                if exif.is_some() {
+                    count += 1;
+                }
+                cursor += 2 + count * 12 + 4;
+            }
+            let mut sub_arrays = Vec::with_capacity(nodes.len());
+            for (subs, _, _, _) in nodes {
+                if subs.len() > 1 {
+                    sub_arrays.push(Some(cursor));
+                    cursor += (subs.len() as u32) * 4;
+                } else {
+                    sub_arrays.push(None);
+                }
+            }
+            let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+            for (idx, (subs, exif, next, dup)) in nodes.iter().enumerate() {
+                let mut entries: Vec<(u16, u16, u32, u32)> = Vec::new();
+                if !subs.is_empty() {
+                    let val = if subs.len() == 1 { offsets[subs[0]] } else { sub_arrays[idx].unwrap() };
+                    entries.push((tags::SUB_IFDS, 4, subs.len() as u32, val));
+                }
+                if let Some(ex) = *exif {
+                    entries.push((tags::EXIF_IFD, 4, 1, offsets[ex]));
+                }
+                entries.push((40000, 4, 1, idx as u32));
+                if *dup {
+                    entries.push((40000, 4, 1, idx as u32 + 1));
+                }
+                entries.sort_by_key(|e| e.0);
+                bytes.extend((entries.len() as u16).to_le_bytes());
+                for (tag, ty, cnt, val) in entries {
+                    bytes.extend(tag.to_le_bytes());
+                    bytes.extend(ty.to_le_bytes());
+                    bytes.extend(cnt.to_le_bytes());
+                    bytes.extend(val.to_le_bytes());
+                }
+                let next_off = next.map_or(0u32, |n| offsets[n]);
+                bytes.extend(next_off.to_le_bytes());
+            }
+            for (subs, _, _, _) in nodes {
+                if subs.len() > 1 {
+                    for &child in subs {
+                        bytes.extend(offsets[child].to_le_bytes());
+                    }
+                }
+            }
+            assert_eq!(bytes.len() as u32, cursor);
+            bytes
+        };
+
+        // Astra's exact Exif/SubIFD graph:
+        //   0 = D0: SubIFD [B1], Exif X
+        //   1 = X:  next -> D0 (when cyclic) or None (acyclic control)
+        //   2..=11 = B1..B10 (chain of SubIFDs); B10 has SubIFD [X, B11] or [B11, X]
+        //   12 = B11: independent sibling (duplicate tag in acyclic control to prove it stays unexamined)
+        let build_astra_graph = |x_first: bool, cyclic: bool, b11_malformed: bool| -> Vec<u8> {
+            let mut nodes = vec![(vec![2], Some(1), None, false), (vec![], None, cyclic.then_some(0), false)];
+            for step in 0..10 {
+                let subs = if step < 9 {
+                    vec![3 + step]
+                } else if x_first {
+                    vec![1, 12]
+                } else {
+                    vec![12, 1]
+                };
+                nodes.push((subs, None, None, false));
+            }
+            nodes.push((vec![], None, None, b11_malformed));
+            build_graph(&nodes)
+        };
+
+        // Measure the exact byte reservation right before B11's examination begins (12 tables cached).
+        let probe_bytes = build_astra_graph(false, false, false);
+        let mut reservations = Vec::new();
+        {
+            let limits = ParseOptions { max_depth: 11, max_ifds: 12, ..ParseOptions::default() };
+            let mut state = init_walk(&probe_bytes, limits).unwrap();
+            let mut reserve = |cost: u64| {
+                reservations.push(cost);
+                Ok(())
+            };
+            state.run_phase1(&mut reserve, false).unwrap();
+            assert_eq!(state.walk.parsed.len(), 12);
+            assert!(matches!(state.finish_phase2(), Admission::Limited(_)));
+        }
+        let exact_12_tables_budget: u64 = reservations.iter().sum();
+
+        for x_first in [false, true] {
+            let cyclic = build_astra_graph(x_first, true, false);
+            let acyclic_malformed_sibling = build_astra_graph(x_first, false, true);
+
+            // 1. Directory-count stop at max_ifds = 12 (with max_depth = 11):
+            //    12 tables examined; B11 is the 13th table. Both sibling orders must grade
+            //    MalformedOrCyclic(count bound), while the acyclic control keeps malformed B11
+            //    unexamined and grades Limited(count bound).
+            fn run_count(bytes: &[u8]) -> (usize, Admission<'_>) {
+                let limits = ParseOptions { max_depth: 11, max_ifds: 12, ..ParseOptions::default() };
+                let mut state = init_walk(bytes, limits).unwrap();
+                let mut reserve = |_: u64| Ok(());
+                state.run_phase1(&mut reserve, false).unwrap();
+                let cached = state.walk.parsed.len();
+                (cached, state.finish_phase2())
+            }
+            let (cached, outcome) = run_count(&cyclic);
+            assert_eq!(cached, 12, "x_first={x_first}");
+            assert!(
+                matches!(outcome, Admission::MalformedOrCyclic(Some(ref r)) if r.contains("TIFF directory count bound")),
+                "count stop cyclic x_first={x_first}"
+            );
+            let (cached, outcome) = run_count(&acyclic_malformed_sibling);
+            assert_eq!(cached, 12, "x_first={x_first}");
+            assert!(
+                matches!(outcome, Admission::Limited(ref r) if r.contains("TIFF directory count bound")),
+                "count stop acyclic x_first={x_first}: B11 must stay unexamined"
+            );
+
+            // 2. Byte-reservation stop right after the 12 examined tables (before B11's reserve(512)):
+            fn run_bytes(bytes: &[u8], budget: u64) -> (usize, Admission<'_>) {
+                let limits = ParseOptions { max_depth: 11, ..ParseOptions::default() };
+                let mut state = init_walk(bytes, limits).unwrap();
+                let mut rem = budget;
+                let mut reserve = |cost: u64| {
+                    if cost > rem {
+                        return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
+                    }
+                    rem -= cost;
+                    Ok(())
+                };
+                state.run_phase1(&mut reserve, false).unwrap();
+                let cached = state.walk.parsed.len();
+                (cached, state.finish_phase2())
+            }
+            let (cached, outcome) = run_bytes(&cyclic, exact_12_tables_budget);
+            assert_eq!(cached, 12, "x_first={x_first}");
+            assert!(
+                matches!(outcome, Admission::MalformedOrCyclic(Some(ref r)) if r.contains("alternate image decode budget")),
+                "byte stop cyclic x_first={x_first}"
+            );
+            let (cached, outcome) = run_bytes(&acyclic_malformed_sibling, exact_12_tables_budget);
+            assert_eq!(cached, 12, "x_first={x_first}");
+            assert!(
+                matches!(outcome, Admission::Limited(ref r) if r.contains("alternate image decode budget")),
+                "byte stop acyclic x_first={x_first}: B11 must stay unexamined"
+            );
+        }
+
+        // 3. Reversed discovery order: SubIFD pointer to X is decoded (from A at depth 1) BEFORE
+        //    X is examined as Exif (depth 1), and sibling B hits max_ifds = 3 before (X, true, 2)
+        //    is popped. Both sibling orders [X, B] and [B, X] must grade MalformedOrCyclic.
+        for x_first in [false, true] {
+            let subs_a = if x_first { vec![2, 3] } else { vec![3, 2] };
+            // 0 = D0 (SubIFD A, Exif X), 1 = A (SubIFD [X, B] or [B, X]), 2 = X (next D0), 3 = B
+            let cyclic = build_graph(&[
+                (vec![1], Some(2), None, false),
+                (subs_a.clone(), None, None, false),
+                (vec![], None, Some(0), false),
+                (vec![], None, None, false),
+            ]);
+            let acyclic =
+                build_graph(&[(vec![1], Some(2), None, false), (subs_a, None, None, false), (vec![], None, None, false), (vec![], None, None, true)]);
+            for (is_cyclic, bytes) in [(true, &cyclic), (false, &acyclic)] {
+                let limits = ParseOptions { max_ifds: 3, ..ParseOptions::default() };
+                let mut state = init_walk(bytes, limits).unwrap();
+                let mut reserve = |_: u64| Ok(());
+                state.run_phase1(&mut reserve, false).unwrap();
+                let outcome = state.finish_phase2();
+                if is_cyclic {
+                    assert!(
+                        matches!(outcome, Admission::MalformedOrCyclic(Some(ref r)) if r.contains("TIFF directory count bound")),
+                        "reversed discovery cyclic x_first={x_first}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, Admission::Limited(ref r) if r.contains("TIFF directory count bound")),
+                        "reversed discovery acyclic x_first={x_first}"
+                    );
+                }
+            }
+        }
+    }
 }
