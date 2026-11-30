@@ -1485,7 +1485,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut content_part_exemptions_total = 0usize;
     let mut content_part_incomplete_owners: HashSet<String> = HashSet::new();
     let mut compat_on = false;
-    let mut compat_unknown = false;
+    let mut compat_unknown = !pkg.reachable_complete;
     let mut note_listings = (Vec::new(), Vec::new());
     let mut special_notes: Vec<(String, DecimalId, bool, String)> = Vec::new();
     let mut note_incomplete_parts: HashMap<String, u8> = HashMap::new();

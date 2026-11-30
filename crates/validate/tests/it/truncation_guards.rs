@@ -238,3 +238,39 @@ fn hazard4_xml_doctype_does_not_downgrade_when_main_or_relationship_targets_trun
     let f = above_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!(f.severity, Severity::Error, "customXml DOCTYPE must not downgrade to Warning: {f:?}");
 }
+
+/// Hazard 5: `Compat` flag defaults to `Off` instead of `Unknown` when `word/settings.xml` lies
+/// past entry 20,000.
+fn hazard5_compat_settings_past_limit_fixture(filler_count: usize) -> Vec<u8> {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/settings.xml", common::CT_SETTINGS)]);
+    let settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
+    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>"#));
+    let mut entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels),
+    ];
+    push_bin_fillers(&mut entries, filler_count);
+    entries.push(("word/settings.xml".to_string(), settings));
+    stored_zip(&entries)
+}
+
+#[test]
+fn hazard5_compat_flag_is_unknown_under_archive_truncation() {
+    let below = validate_bytes(&hazard5_compat_settings_past_limit_fixture(0));
+    assert_eq!(below.verdict, Verdict::Pass, "below compat: {below:?}");
+    assert!(
+        !below.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+        "below should not report unknown compat: {:?}",
+        below.coverage_notes
+    );
+
+    let above = validate_bytes(&hazard5_compat_settings_past_limit_fixture(ENTRY_LIMIT));
+    assert_eq!(above.verdict, Verdict::Incomplete, "above compat: {above:?}");
+    assert!(
+        above.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+        "truncated archive must treat unobserved compat flag as Unknown: {:?}",
+        above.coverage_notes
+    );
+}
