@@ -274,7 +274,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 st.quick = on;
             }
             sel_result(s)
-        }),
+        })
+        .params(r#"{"style": string (name or id), "value"?: bool (default true)}"#),
         // Advanced paragraph tools (#5043, as in WPS Office): conversions and cleanup over the
         // selection, or the whole document with `scope: "all"`. One undo step per command.
         CommandSpec::new("para.convertBreaks", "Convert Line Breaks to Paragraphs", "Home › Paragraph › Paragraph Tools", convert_breaks)
@@ -303,7 +304,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// start, so all of a paragraph's text is still text, except in the last paragraph of its story,
 /// cell or box, where it stands for the paragraph with its mark. A selected picture, shape or text
 /// box is its object character, not text (a field's object character is).
-fn shades_text(s: &Session) -> bool {
+pub fn shades_text(s: &Session) -> bool {
     let (a, b) = s.sel.ordered();
     if a == b || a.story != b.story || a.path != b.path {
         return false;
