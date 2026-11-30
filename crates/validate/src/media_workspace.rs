@@ -309,7 +309,7 @@ struct FirstSof {
 
 /// Where a prefix marker walk stopped at the `JPEGTables` / strip splice boundary so each strip
 /// can resume without rescanning any consumed prefix bytes (including `0xFF` fill runs).
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 enum PrefixResume {
     /// Expect a marker (leading `0xFF`) at `at` (possibly past `prefix.len()` after skipping a
     /// straddling non-SOF segment).
