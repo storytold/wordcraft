@@ -4127,16 +4127,22 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         if unused || usable_alternate {
             // Save one extra Warning to exercise the existing overflow path. Emit Errors first
             // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
-            // Only unused PNG (`probe-mediamagic-bin`/`text`) and drawn valid JPEG in a PNG-declared
-            // part (`probe-media-drawn-jpeg`) are backed by oracle probes in corpus/EVIDENCE.md.
-            let grade =
-                if kind == "png" && (unused || detected == Some(Format::Jpeg)) { &MEDIA_MAGIC_PROBED_WARN } else { &MEDIA_MAGIC_UNPROBED_WARN };
+            // Only drawn complete usable JPEGs in PNG-declared parts (`probe-media-drawn-jpeg`,
+            // corpus/EVIDENCE.md) have a verified clean-control Warning observation; unused
+            // mismatches and unprobed alternate codecs keep Warning severity with Inferred evidence.
+            let grade = if !unused && usable_alternate && kind == "png" && detected == Some(Format::Jpeg) {
+                &MEDIA_MAGIC_PROBED_WARN
+            } else {
+                &MEDIA_MAGIC_UNPROBED_WARN
+            };
             if warnings.len() <= acc.limits.findings_per_rule {
                 warnings.push((e, kind, grade));
             }
-        } else if kind == "png" && (detected.is_none() || detected == Some(Format::Jpeg)) {
-            // Probed: PNG-declared JPEG stub (`26-media-magic`, `probe-media-drawn-stub`) and text
-            // payload (`probe-media-drawn-text`) lost the drawn picture on Word for the web.
+        } else if kind == "png" && (is_jpeg_signature_stub(bytes) || is_plain_text_media_payload(bytes, detected)) {
+            // Probed: drawn PNG-declared JPEG signature stub (`26-media-magic`,
+            // `probe-media-drawn-stub`) and plain-text payload (`probe-media-drawn-text`) lost the
+            // drawn picture on Word for the web. Arbitrary opaque binary and fall-through non-stub
+            // JPEGs fall into the unprobed Error branch below.
             acc.add(&MEDIA_MAGIC, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
         } else {
             acc.add_graded(&MEDIA_MAGIC_UNPROBED_ERROR, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
@@ -4158,6 +4164,20 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     for (e, kind, grade) in warnings {
         acc.add_graded(grade, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
     }
+}
+
+/// Whether `bytes` is a bare JPEG signature stub (`FF D8 FF [marker] [zero padding...]`, matching
+/// `26-media-magic` and `probe-media-drawn-stub`) rather than a full or malformed JPEG stream.
+fn is_jpeg_signature_stub(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] && (bytes.len() <= 4 || bytes[4..].iter().all(|&b| b == 0))
+}
+
+/// Whether `bytes` is an unrecognized plain-text payload (matching `probe-media-drawn-text`),
+/// excluding arbitrary binary data and recognized raster signatures.
+fn is_plain_text_media_payload(bytes: &[u8], detected: Option<Format>) -> bool {
+    detected.is_none()
+        && !bytes.is_empty()
+        && std::str::from_utf8(bytes).is_ok_and(|s| !s.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
 }
 
 /// Use only complete, unambiguous story-source reference sets for negative conclusions.

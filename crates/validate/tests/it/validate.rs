@@ -3711,7 +3711,7 @@ fn unused_media_magic_warns() {
     assert_eq!(report.verdict, Verdict::Pass);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!(f.severity, Severity::Warning);
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
 }
 
 #[test]
@@ -3755,7 +3755,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.jpg"));
     assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
 
-    // Unused JPEG keeps Warning severity with an Inferred stamp (only PNG unused was probed).
+    // Unused JPEG keeps Warning severity with an Inferred stamp.
     let mut unused_jpg = Doc::minimal();
     unused_jpg.set("[Content_Types].xml", content_types_xml(&[("jpg", "image/jpeg")], &[]));
     unused_jpg.set("word/media/pic.jpg", b"not a jpeg file".to_vec());
@@ -3765,6 +3765,63 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     let report = validate(&unused_jpg);
     assert_eq!(report.verdict, Verdict::Pass);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.jpg"));
+    assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
+
+    // Drawn PNG-declared arbitrary opaque binary (Astra review fixture) keeps Error severity with
+    // Inferred evidence — only JPEG signature stubs and plain-text payloads are Observed.
+    let mut drawn_opaque = Doc::minimal();
+    drawn_opaque.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    drawn_opaque.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_opaque.set("word/media/pic.png", vec![0x00, 0xfe, 0x00, 0x7f, 0x01, 0x02, 0x03, 0x04, 0x80, 0x81, 0x00, 0x05]);
+    drawn_opaque.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&drawn_opaque);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
+
+    // Drawn PNG-declared fall-through non-stub JPEG (JFIF header + malformed scan data, not a bare
+    // signature stub) keeps Error severity with Inferred evidence.
+    let mut drawn_bad_jpeg = Doc::minimal();
+    drawn_bad_jpeg.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    drawn_bad_jpeg.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_bad_jpeg.set(
+        "word/media/pic.png",
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9],
+    );
+    drawn_bad_jpeg.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&drawn_bad_jpeg);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
+
+    // Drawn PNG-declared plain-text payload retains Error/Observed (`probe-media-drawn-text`).
+    let mut drawn_text_png = Doc::minimal();
+    drawn_text_png.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    drawn_text_png.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_text_png.set("word/media/pic.png", b"plain text payload".to_vec());
+    drawn_text_png.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&drawn_text_png);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Observed));
+
+    // Unused PNG-declared complete valid GIF keeps Warning severity with Inferred evidence.
+    let valid_gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    let mut unused_gif_png = Doc::minimal();
+    unused_gif_png.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    unused_gif_png.set("word/media/pic.png", valid_gif.to_vec());
+    unused_gif_png.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
+    );
+    let report = validate(&unused_gif_png);
+    assert_eq!(report.verdict, Verdict::Pass);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
 }
 
