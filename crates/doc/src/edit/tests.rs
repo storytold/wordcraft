@@ -92,6 +92,26 @@ fn delete_over_two_section_breaks_keeps_the_linked_headers() {
     assert_eq!(*sections[0].1, crate::section::SectionProps { headers: set(2), footers: set(5), ..s3 });
 }
 
+/// Deleting a section break whose header matches the preceding remaining section keeps the
+/// following section linked to previous (`None`) instead of stamping a redundant explicit header.
+#[test]
+fn remove_section_break_preserves_link_to_previous_when_earlier_section_supplies_same_header() {
+    let mut d = doc(&["A", "B", "C"]);
+    let set = |default| crate::section::HeaderSet { default: Some(default), ..Default::default() };
+    let s1 = crate::section::SectionProps { headers: set(7), margin_left: 54.0, ..Default::default() };
+    let s2 = crate::section::SectionProps { headers: set(7), margin_left: 90.0, ..Default::default() };
+    for (i, s) in [(0, s1), (1, s2)] {
+        if let Some(Block::Para(p)) = d.body.get_mut(i).map(Arc::make_mut) {
+            p.section = Some(Box::new(s));
+        }
+    }
+    assert_eq!(d.last_section.headers.default, None);
+    assert!(d.remove_section_break(1));
+    assert_eq!(d.sections().len(), 2);
+    assert_eq!(d.sections()[0].1.headers.default, Some(7));
+    assert_eq!(d.last_section.headers.default, None, "still linked to section 0's identical header");
+}
+
 #[test]
 fn format_across() {
     let mut d = doc(&["abc", "def"]);
