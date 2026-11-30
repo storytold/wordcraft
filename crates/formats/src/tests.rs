@@ -1258,3 +1258,16 @@ fn html_container_shading_is_paragraph_shading_while_inline_highlight_stays_on_r
         assert_eq!(p2.runs.first().and_then(|r| r.props.shading), Some(wordcraft_doc::Rgb(0xff, 0xff, 0x00)), "{exported}");
     }
 }
+
+#[test]
+fn odt_list_item_later_paragraphs_stay_in_the_item() {
+    // "One" has two paragraphs. The second must stay inside item 1, so HTML's "Two" is item 2.
+    let fodt = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text"><office:automatic-styles><text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1"/></text:list-style></office:automatic-styles><office:body><office:text><text:list text:style-name="L1"><text:list-item><text:p>One</text:p><text:p>Still one</text:p></text:list-item><text:list-item><text:p>Two</text:p></text:list-item></text:list></office:text></office:body></office:document>"#;
+    let doc = crate::odt::import_flat(fodt.as_bytes()).unwrap();
+    let html = crate::html::export(&doc);
+    assert_eq!(html.matches("<ol").count(), 1, "one list, not restarted: {html}");
+    let (one, still, two) = (html.find("One").unwrap(), html.find("Still one").unwrap(), html.find("Two").unwrap());
+    assert!(one < still && still < two, "{html}");
+    assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
+}

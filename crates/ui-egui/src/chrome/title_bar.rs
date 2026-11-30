@@ -228,11 +228,12 @@ impl History {
         }
     }
 
-    /// Whether the list is open, and the rows marked in it, kept across passes.
-    fn state(self, chrome: &mut super::ChromeOpen) -> (&mut bool, &mut UndoMark) {
+    /// Whether the list is open, the rows marked in it, and the rows and mark it had when it closed (drawn through
+    /// its exit fade, #8141), kept across passes.
+    fn state(self, chrome: &mut super::ChromeOpen) -> (&mut bool, &mut UndoMark, &mut Option<(Vec<String>, UndoMark)>) {
         match self {
-            History::Undo => (&mut chrome.undo, &mut chrome.undo_mark),
-            History::Redo => (&mut chrome.redo, &mut chrome.redo_mark),
+            History::Undo => (&mut chrome.undo, &mut chrome.undo_mark, &mut chrome.undo_closing),
+            History::Redo => (&mut chrome.redo, &mut chrome.redo_mark, &mut chrome.redo_closing),
         }
     }
 }
@@ -243,15 +244,20 @@ fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool
     let name = history.name();
     // The small filled triangle of the old toolbar.
     let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW)).label(name.clone()).enabled(enabled).show(ui);
-    let labels = history.rows(app);
-    let (open_state, mark_state) = history.state(&mut app.chrome);
-    let mut open = *open_state;
+    let (open_state, mark_state, closing_state) = history.state(&mut app.chrome);
+    let was_open = *open_state;
+    let mut open = was_open;
     if out.response.clicked() {
         open = !open;
     }
-    let mut mark = *mark_state;
+    // Through the exit fade the list draws what it had when it closed.
+    let closing = if open { None } else { closing_state.take() };
+    let mut mark = closing.as_ref().map_or(*mark_state, |(_, m)| *m);
     let mut picked = None;
+    let mut drawn = None;
     Popover::new(name.clone(), Bind::bound(&mut open)).opened_by(&out.response).show(ui, |ui, cx| {
+        // Built inside the body, which runs only while the popover shows or fades.
+        let labels = closing.as_ref().map_or_else(|| history.rows(app), |(l, _)| l.clone());
         let rows = UndoRows::new(&labels);
         // A collection owns its scroll: the popover's body scrolls, so the list caps its rows and scrolls the rest.
         let events = UndoList::new(name.clone())
@@ -259,6 +265,7 @@ fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool
             .selection(Bind::bound(&mut mark))
             .show_items(ui, &rows, &mut |key, _| rows.row(*key))
             .events;
+        drawn = Some(labels.clone());
         if let Some(count) = undo_count(&events) {
             picked = Some(count);
             cx.request_close();
@@ -277,9 +284,14 @@ fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool
             }
         }
     });
-    let (open_state, mark_state) = history.state(&mut app.chrome);
+    let (open_state, mark_state, closing_state) = history.state(&mut app.chrome);
     *open_state = open;
     *mark_state = if open { mark } else { UndoMark::default() };
+    *closing_state = match (open, was_open) {
+        (true, _) => None,
+        (false, true) => drawn.map(|l| (l, mark)),
+        (false, false) => closing,
+    };
     if let Some(count) = picked {
         let redo = history == History::Redo;
         let done = match app.run(history.command(), json!({"count": count})) {
@@ -308,19 +320,17 @@ fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool
 fn qat_menu(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
     let out =
         IconButton::new(IconId::new("wordcraft.more")).label(tl!("Customize Quick Access Toolbar").to_string()).glyphs(GlyphRole::Tool).show(ui);
-    let shown: Vec<(&'static str, String, bool)> = QAT_MENU
-        .iter()
-        .filter_map(|id| {
-            let label = app.session.registry.get(id).map(|s| tl!(s.label).to_string())?;
-            Some((*id, label, app.session.ribbon.qat().contains(id)))
-        })
-        .collect();
     // No `open` binding: with one the framework leaves the opening to the app, without it the opener opens the menu.
     Menu::new(tl!("Customize Quick Access Toolbar").to_string()).opened_by(&out.response, Trigger::Click).show(ui, |ui, _| {
         MenuItem::heading(tl!("Customize Quick Access Toolbar").to_string()).show(ui);
-        for (id, label, on) in &shown {
-            let key = if *on { "qatRemove" } else { "qatAdd" };
-            MenuItem::command(CommandRef::with_params("tools.customizeRibbon", json!({ key: *id }))).label(label.clone()).check(*on).show(ui);
+        for &id in &QAT_MENU {
+            let Some(spec) = app.session.registry.get(id) else { continue };
+            let on = app.session.ribbon.qat().contains(&id);
+            let key = if on { "qatRemove" } else { "qatAdd" };
+            MenuItem::command(CommandRef::with_params("tools.customizeRibbon", json!({ key: id })))
+                .label(tl!(spec.label).to_string())
+                .check(on)
+                .show(ui);
         }
         Divider::horizontal().show(ui);
         MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "customizeQuickAccess"})))
