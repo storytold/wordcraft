@@ -946,3 +946,37 @@ fn next_shape_id_terminates_on_cyclic_nested_group_stories() {
 
     assert_eq!(d.next_shape_id(), 26);
 }
+
+#[test]
+fn next_shape_id_accounts_for_shapes_in_note_separators() {
+    let blocks_with = |obj: InlineObject| -> Blocks {
+        let mut p = Paragraph::with_text("sep", CharProps::default());
+        p.insert_object(0, obj, &CharProps::default()).unwrap();
+        vec![para_block(p)]
+    };
+
+    // A shape ID used only in a footnote separator story must not be reissued.
+    let mut d = Document::from_text("body");
+    d.footnote_separators.separator = Some(blocks_with(shape_with_id(1, None)));
+    assert_eq!(d.next_shape_id(), 2);
+
+    // Every footnote and endnote separator slot is walked, including nested groups and tables.
+    d.footnote_separators.continuation_separator = Some(blocks_with(nested_group_of(2, shape_with_id(2, None))));
+    d.footnote_separators.continuation_notice = Some(nested_tables(1, blocks_with(shape_with_id(5, None))));
+    assert_eq!(d.next_shape_id(), 6);
+
+    d.endnote_separators.separator = Some(blocks_with(shape_with_id(9, None)));
+    assert_eq!(d.next_shape_id(), 10);
+
+    d.endnote_separators.continuation_separator = Some(blocks_with(nested_group_of(3, shape_with_id(14, None))));
+    assert_eq!(d.next_shape_id(), 15);
+
+    // Overflow fallback also respects IDs held exclusively in note-separator stories.
+    d.endnote_separators.continuation_notice = Some(blocks_with(nested_group_of(2, shape_with_id(u32::MAX, None))));
+    let allocated = d.next_shape_id();
+    assert_ne!(allocated, 0);
+    for used in [1, 2, 5, 9, 14, u32::MAX] {
+        assert_ne!(allocated, used);
+    }
+    assert_eq!(allocated, 3);
+}

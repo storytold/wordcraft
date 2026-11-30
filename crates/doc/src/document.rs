@@ -704,9 +704,10 @@ impl Document {
 
     /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
     ///
-    /// Returns one past the largest in-use shape id; if `u32::MAX` is already in use, falls back
-    /// via [`free_id`] to the smallest unused non-zero id (or `0` only if every non-zero `u32` id
-    /// is taken).
+    /// Returns one past the largest in-use shape id across the body, all secondary parts, and
+    /// footnote/endnote separator stories (walking nested groups and tables); if `u32::MAX` is
+    /// already in use, falls back via [`free_id`] to the smallest unused non-zero id (or `0` only
+    /// if every non-zero `u32` id is taken).
     pub fn next_shape_id(&self) -> u32 {
         let mut largest: Option<u32> = None;
         let mut used: Vec<u32> = Vec::new();
@@ -730,7 +731,11 @@ impl Document {
             }
             _ => {}
         };
-        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)) {
+        let sep_stories = [&self.footnote_separators, &self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&s.separator, &s.continuation_separator, &s.continuation_notice])
+            .flatten();
+        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)).chain(sep_stories) {
             for b in blocks {
                 edit::each_para(b, 0, &mut |p| p.objects.iter().for_each(&mut see));
             }
