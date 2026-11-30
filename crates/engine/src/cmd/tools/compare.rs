@@ -33,6 +33,9 @@ impl CompareOptions {
 struct DiffCtx<'a> {
     ins: u32,
     del: u32,
+    /// Cached formatting revision index for `(author, date)`, populated lazily on first use so
+    /// repeated formatting/section changes never re-scan `doc.revisions`.
+    fmt: Option<u32>,
     opts: &'a CompareOptions,
     author: &'a str,
     date: &'a str,
@@ -41,6 +44,19 @@ struct DiffCtx<'a> {
     table_fallbacks: &'a mut usize,
     changes: usize,
     plain_revised: bool,
+}
+
+impl DiffCtx<'_> {
+    /// Return the formatting revision entry for `(self.author, self.date)`, caching the lookup
+    /// for the rest of this comparison.
+    fn format_revision(&mut self, doc: &mut Document) -> u32 {
+        if let Some(id) = self.fmt {
+            return id;
+        }
+        let id = format_revision(doc, self.author, self.date);
+        self.fmt = Some(id);
+        id
+    }
 }
 
 /// Changed paragraphs longer than this (in characters) are compared word by word even at
@@ -126,6 +142,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         let mut ctx = DiffCtx {
             ins,
             del,
+            fmt: None,
             opts: &opts,
             author: &author,
             date: &date,
@@ -135,7 +152,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             changes: 0,
             plain_revised,
         };
-        let out = diff_body_blocks(&mut s.doc, &old, &new, &mut ctx);
+        let out = diff_body_blocks(&mut s.doc, &old, &new, &revised.parts, &mut ctx);
         compare_last_section(&mut s.doc, &revised.last_section, &mut ctx);
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
@@ -396,7 +413,7 @@ fn adopt_revised_blocks(
 #[derive(Clone, Copy)]
 enum BlockOrigin<'a> {
     /// A matched paragraph (`Op::Same` or paired `word_diff`).
-    Matched { orig_sec: Option<&'a wordcraft_doc::SectionProps>, rev_sec: Option<&'a wordcraft_doc::SectionProps>, orig_empty: bool, rev_empty: bool },
+    Matched { orig_para: &'a Paragraph, rev_para: &'a Paragraph },
     /// A whole deleted paragraph (`mark_block(_, del)`).
     DeletedPara { orig_sec: Option<&'a wordcraft_doc::SectionProps> },
     /// A whole inserted paragraph (`mark_block(_, ins)`).
@@ -409,11 +426,8 @@ impl BlockOrigin<'_> {
     fn has_section(&self) -> bool {
         matches!(
             self,
-            BlockOrigin::Matched { orig_sec: Some(_), .. }
-                | BlockOrigin::Matched { rev_sec: Some(_), .. }
-                | BlockOrigin::DeletedPara { orig_sec: Some(_) }
-                | BlockOrigin::InsertedPara { rev_sec: Some(_) }
-        )
+            BlockOrigin::Matched { orig_para, rev_para } if orig_para.section.is_some() || rev_para.section.is_some()
+        ) || matches!(self, BlockOrigin::DeletedPara { orig_sec: Some(_) } | BlockOrigin::InsertedPara { rev_sec: Some(_) })
     }
 }
 
@@ -424,39 +438,110 @@ fn strip_section(s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps
     wordcraft_doc::SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
 }
 
+/// Matches header and footer parts between the original document and the revised document by
+/// `(PartKind, plain_text)` so unchanged headers/footers survive section-break relocation without
+/// leaking foreign part IDs or creating new header/footer parts.
+struct HeaderFooterMap {
+    orig_by_text: std::collections::HashMap<(wordcraft_doc::PartKind, String), u32>,
+    orig_texts: std::collections::HashMap<u32, (wordcraft_doc::PartKind, String)>,
+    rev_texts: std::collections::HashMap<u32, (wordcraft_doc::PartKind, String)>,
+}
+
+impl HeaderFooterMap {
+    fn new(orig_parts: &BTreeMap<u32, wordcraft_doc::Part>, rev_parts: &BTreeMap<u32, wordcraft_doc::Part>) -> Self {
+        let mut orig_by_text = std::collections::HashMap::new();
+        let mut orig_texts = std::collections::HashMap::new();
+        let mut rev_texts = std::collections::HashMap::new();
+        for (&id, part) in orig_parts {
+            if matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
+                let text = part_text(part);
+                orig_by_text.entry((part.kind, text.clone())).or_insert(id);
+                orig_texts.insert(id, (part.kind, text));
+            }
+        }
+        for (&id, part) in rev_parts {
+            if matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
+                rev_texts.insert(id, (part.kind, part_text(part)));
+            }
+        }
+        Self { orig_by_text, orig_texts, rev_texts }
+    }
+
+    fn map_rev_set(&self, set: wordcraft_doc::section::HeaderSet, kind: wordcraft_doc::PartKind) -> wordcraft_doc::section::HeaderSet {
+        let map_id = |id: Option<u32>| -> Option<u32> {
+            let rid = id?;
+            let key = self.rev_texts.get(&rid).filter(|(k, _)| *k == kind)?;
+            self.orig_by_text.get(key).copied()
+        };
+        wordcraft_doc::section::HeaderSet { default: map_id(set.default), first: map_id(set.first), even: map_id(set.even) }
+    }
+
+    /// Strip foreign revision bookkeeping from a revised section and remap any header/footer part
+    /// whose content already exists in `doc.parts` onto the original part ID (dropping parts that
+    /// only exist in `revised`).
+    fn strip_revised_section(&self, s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps {
+        wordcraft_doc::SectionProps {
+            fmt_change: None,
+            headers: self.map_rev_set(s.headers, wordcraft_doc::PartKind::Header),
+            footers: self.map_rev_set(s.footers, wordcraft_doc::PartKind::Footer),
+            ..s.clone()
+        }
+    }
+
+    fn slot_eq(&self, orig_id: Option<u32>, rev_id: Option<u32>, kind: wordcraft_doc::PartKind) -> bool {
+        match (orig_id, rev_id) {
+            (None, None) => true,
+            (Some(oid), Some(rid)) => {
+                self.orig_texts.get(&oid).filter(|(k, _)| *k == kind) == self.rev_texts.get(&rid).filter(|(k, _)| *k == kind)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `orig` and `rev` reference identical header and footer content across all six slots.
+    fn section_headers_match(&self, orig: &wordcraft_doc::SectionProps, rev: &wordcraft_doc::SectionProps) -> bool {
+        use wordcraft_doc::PartKind::{Footer, Header};
+        self.slot_eq(orig.headers.default, rev.headers.default, Header)
+            && self.slot_eq(orig.headers.first, rev.headers.first, Header)
+            && self.slot_eq(orig.headers.even, rev.headers.even, Header)
+            && self.slot_eq(orig.footers.default, rev.footers.default, Footer)
+            && self.slot_eq(orig.footers.first, rev.footers.first, Footer)
+            && self.slot_eq(orig.footers.even, rev.footers.even, Footer)
+    }
+}
+
 /// Merge an original section break's properties with a revised section break's properties for the
 /// same section boundary. Header and footer part references stay on the original document's valid
 /// part IDs (headers/footers are not compared yet); page-setup differences are tracked via
 /// `fmt_change` (`w:sectPrChange`) so Accept All gets the revised setup and Reject All restores the
-/// original setup.
+/// original setup. When formatting comparison is disabled, the revised input is plain text, or the
+/// page setups are equal, the original section (including any pre-existing `fmt_change`) is kept
+/// unchanged.
 fn merge_section(
     doc: &mut Document,
     ctx: &mut DiffCtx<'_>,
     orig: &wordcraft_doc::SectionProps,
     rev: &wordcraft_doc::SectionProps,
 ) -> wordcraft_doc::SectionProps {
-    if ctx.plain_revised {
-        return wordcraft_doc::SectionProps { fmt_change: None, ..orig.clone() };
+    if ctx.plain_revised || !ctx.opts.formatting {
+        return orig.clone();
     }
     let orig_clean = strip_section(orig);
     let rev_clean = strip_section(rev);
     if orig_clean == rev_clean {
-        return wordcraft_doc::SectionProps { fmt_change: None, ..orig.clone() };
+        return orig.clone();
     }
-    let fmt_change = if ctx.opts.formatting {
-        let fmt_rev = format_revision(doc, ctx.author, ctx.date);
-        ctx.changes = ctx.changes.saturating_add(1);
-        wordcraft_doc::props::PropChange::boxed(fmt_rev, orig_clean)
-    } else {
-        None
-    };
+    let fmt_rev = ctx.format_revision(doc);
+    ctx.changes = ctx.changes.saturating_add(1);
+    let fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, orig_clean);
     wordcraft_doc::SectionProps { headers: orig.headers, footers: orig.footers, fmt_change, ..rev_clean }
 }
 
 /// Compare the trailing section's page setup (`doc.last_section` vs `revised_last`) so both Accept
-/// All and Reject All reproduce each side's final section properties.
+/// All and Reject All reproduce each side's final section properties. No-op when formatting
+/// comparison is disabled, revised is plain text, or the setups match.
 fn compare_last_section(doc: &mut Document, revised_last: &wordcraft_doc::SectionProps, ctx: &mut DiffCtx<'_>) {
-    if ctx.plain_revised {
+    if ctx.plain_revised || !ctx.opts.formatting {
         return;
     }
     let orig_clean = strip_section(&doc.last_section);
@@ -464,13 +549,9 @@ fn compare_last_section(doc: &mut Document, revised_last: &wordcraft_doc::Sectio
     if orig_clean == rev_clean {
         return;
     }
-    let fmt_change = if ctx.opts.formatting {
-        let fmt_rev = format_revision(doc, ctx.author, ctx.date);
-        ctx.changes = ctx.changes.saturating_add(1);
-        wordcraft_doc::props::PropChange::boxed(fmt_rev, orig_clean)
-    } else {
-        None
-    };
+    let fmt_rev = ctx.format_revision(doc);
+    ctx.changes = ctx.changes.saturating_add(1);
+    let fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, orig_clean);
     let headers = std::mem::take(&mut doc.last_section.headers);
     let footers = std::mem::take(&mut doc.last_section.footers);
     doc.last_section = wordcraft_doc::SectionProps { headers, footers, fmt_change, ..rev_clean };
@@ -482,11 +563,15 @@ struct SectionReconcile<'a> {
     origins: &'a [BlockOrigin<'a>],
     handled: Vec<bool>,
     sentinels: Vec<Option<Arc<Block>>>,
+    hf_map: HeaderFooterMap,
 }
 
 impl<'a> SectionReconcile<'a> {
-    fn find_relocated_deleted(&self, after: usize) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
-        let mut target = None;
+    /// Find the best break-carrying deleted paragraph in the contiguous deleted run right after
+    /// `after`: prefers the first candidate whose headers/footers match `rev_s`, else the first
+    /// break-carrying deleted paragraph (the section `after` originally belonged to).
+    fn find_relocated_deleted(&self, after: usize, rev_s: &wordcraft_doc::SectionProps) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
+        let mut first = None;
         for (q, orig_q) in self.origins.iter().enumerate().skip(after + 1) {
             if self.handled.get(q).copied().unwrap_or(true) {
                 break;
@@ -494,17 +579,22 @@ impl<'a> SectionReconcile<'a> {
             match *orig_q {
                 BlockOrigin::DeletedPara { orig_sec } => {
                     if let Some(os) = orig_sec {
-                        target = Some((q, os));
+                        if self.hf_map.section_headers_match(os, rev_s) {
+                            return Some((q, os));
+                        }
+                        first.get_or_insert((q, os));
                     }
                 }
                 _ => break,
             }
         }
-        target
+        first
     }
 
-    fn find_relocated_inserted(&self, after: usize) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
-        let mut target = None;
+    /// Dual of [`Self::find_relocated_deleted`] for a break relocated forward onto following
+    /// inserted paragraph(s).
+    fn find_relocated_inserted(&self, after: usize, orig_s: &wordcraft_doc::SectionProps) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
+        let mut first = None;
         for (q, orig_q) in self.origins.iter().enumerate().skip(after + 1) {
             if self.handled.get(q).copied().unwrap_or(true) {
                 break;
@@ -512,19 +602,29 @@ impl<'a> SectionReconcile<'a> {
             match *orig_q {
                 BlockOrigin::InsertedPara { rev_sec } => {
                     if let Some(rs) = rev_sec {
-                        target = Some((q, rs));
+                        if self.hf_map.section_headers_match(orig_s, rs) {
+                            return Some((q, rs));
+                        }
+                        first.get_or_insert((q, rs));
                     }
                 }
                 _ => break,
             }
         }
-        target
+        first
     }
 
-    fn reconcile_rev_only(&mut self, doc: &mut Document, ctx: &mut DiffCtx<'_>, idx: usize, rev_s: &wordcraft_doc::SectionProps, rev_empty: bool) {
-        if let Some((t_idx, orig_s)) = self.find_relocated_deleted(idx) {
+    fn reconcile_rev_only(
+        &mut self,
+        doc: &mut Document,
+        ctx: &mut DiffCtx<'_>,
+        idx: usize,
+        orig_para: &Paragraph,
+        rev_para: &Paragraph,
+        rev_s: &wordcraft_doc::SectionProps,
+    ) {
+        if let Some((t_idx, orig_s)) = self.find_relocated_deleted(idx, rev_s) {
             let merged = merge_section(doc, ctx, orig_s, rev_s);
-            let empty_rev_props = if rev_empty { self.out.get(idx).and_then(|b| b.as_para()).map(|p| p.props.formatting()) } else { None };
             if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
                 p.section = None;
                 p.mark.ins = None;
@@ -534,26 +634,43 @@ impl<'a> SectionReconcile<'a> {
             if let Some(Block::Para(tp)) = self.out.get_mut(t_idx).map(Arc::make_mut) {
                 tp.mark.del = None;
                 tp.section = Some(Box::new(merged));
-                if let Some(new_props) = empty_rev_props {
+                if rev_para.is_empty() && ctx.opts.formatting {
                     let old_props = tp.props.formatting();
-                    tp.props = new_props;
+                    tp.props = rev_para.props.formatting();
                     tp.props.fmt_change = fmt_prop_change(doc, ctx, old_props, &tp.props);
+                    let old_mark = tp.mark.formatting();
+                    let mut new_mark = rev_para.mark.formatting();
+                    new_mark.fmt_change = fmt_prop_change(doc, ctx, old_mark, &new_mark);
+                    tp.mark = new_mark;
                 }
                 tp.touch();
             }
             if let Some(flag) = self.handled.get_mut(t_idx) {
                 *flag = true;
             }
+        } else if ctx.plain_revised || !ctx.opts.formatting {
+            // Formatting comparison is disabled (or revised is plain text): keep original's
+            // break-free state without structural marks or change count bumps.
+            if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut)
+                && p.section.is_some()
+            {
+                p.section = None;
+                p.touch();
+            }
         } else {
             // Genuinely added section break on a matched paragraph.
+            let mapped = self.hf_map.strip_revised_section(rev_s);
             if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
-                p.section = Some(Box::new(strip_section(rev_s)));
+                p.section = Some(Box::new(mapped));
                 p.mark.del = None;
                 p.mark.ins = Some(ctx.ins);
                 p.touch();
             }
+            // If the carrier is empty, this sentinel becomes the surviving paragraph on Reject All,
+            // so copy the original paragraph and mark formatting onto it.
             let mut sentinel = Paragraph::new();
-            sentinel.mark.del = Some(ctx.del);
+            sentinel.props = orig_para.props.formatting();
+            sentinel.mark = CharProps { del: Some(ctx.del), ..orig_para.mark.formatting() };
             if let Some(slot) = self.sentinels.get_mut(idx) {
                 *slot = Some(para_block(sentinel));
             }
@@ -561,24 +678,17 @@ impl<'a> SectionReconcile<'a> {
         }
     }
 
-    fn reconcile_orig_only(&mut self, doc: &mut Document, ctx: &mut DiffCtx<'_>, idx: usize, orig_s: &wordcraft_doc::SectionProps, orig_empty: bool) {
-        if ctx.plain_revised {
-            if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
-                p.section = Some(Box::new(wordcraft_doc::SectionProps { fmt_change: None, ..orig_s.clone() }));
-                p.touch();
-            }
-            return;
-        }
-        if let Some((t_idx, rev_s)) = self.find_relocated_inserted(idx) {
+    fn reconcile_orig_only(
+        &mut self,
+        doc: &mut Document,
+        ctx: &mut DiffCtx<'_>,
+        idx: usize,
+        orig_para: &Paragraph,
+        rev_para: &Paragraph,
+        orig_s: &wordcraft_doc::SectionProps,
+    ) {
+        if let Some((t_idx, rev_s)) = (!ctx.plain_revised).then(|| self.find_relocated_inserted(idx, orig_s)).flatten() {
             let merged = merge_section(doc, ctx, orig_s, rev_s);
-            let empty_orig_props = if orig_empty {
-                self.out
-                    .get(idx)
-                    .and_then(|b| b.as_para())
-                    .map(|p| p.props.fmt_change.as_ref().map(|c| c.old.formatting()).unwrap_or_else(|| p.props.formatting()))
-            } else {
-                None
-            };
             if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
                 p.section = None;
                 p.mark.del = None;
@@ -588,25 +698,38 @@ impl<'a> SectionReconcile<'a> {
             if let Some(Block::Para(tp)) = self.out.get_mut(t_idx).map(Arc::make_mut) {
                 tp.mark.ins = None;
                 tp.section = Some(Box::new(merged));
-                if let Some(old_props) = empty_orig_props {
+                if orig_para.is_empty() && ctx.opts.formatting {
+                    let old_props = orig_para.props.formatting();
                     let new_props = tp.props.formatting();
                     tp.props.fmt_change = fmt_prop_change(doc, ctx, old_props, &new_props);
+                    let old_mark = orig_para.mark.formatting();
+                    let new_mark = tp.mark.formatting();
+                    tp.mark.fmt_change = fmt_prop_change(doc, ctx, old_mark, &new_mark);
                 }
                 tp.touch();
             }
             if let Some(flag) = self.handled.get_mut(t_idx) {
                 *flag = true;
             }
+        } else if ctx.plain_revised || !ctx.opts.formatting {
+            // Keep the original section break untouched without structural marks or changes.
+            if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
+                p.section = Some(Box::new(orig_s.clone()));
+                p.touch();
+            }
         } else {
             // Genuinely removed section break from a matched paragraph.
             if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
-                p.section = Some(Box::new(wordcraft_doc::SectionProps { fmt_change: None, ..orig_s.clone() }));
+                p.section = Some(Box::new(orig_s.clone()));
                 p.mark.ins = None;
                 p.mark.del = Some(ctx.del);
                 p.touch();
             }
+            // If the carrier is empty, this sentinel becomes the surviving paragraph on Accept All,
+            // so copy the revised paragraph and mark formatting onto it.
             let mut sentinel = Paragraph::new();
-            sentinel.mark.ins = Some(ctx.ins);
+            sentinel.props = rev_para.props.formatting();
+            sentinel.mark = CharProps { ins: Some(ctx.ins), ..rev_para.mark.formatting() };
             if let Some(slot) = self.sentinels.get_mut(idx) {
                 *slot = Some(para_block(sentinel));
             }
@@ -637,23 +760,31 @@ impl<'a> SectionReconcile<'a> {
 ///
 /// - Break relocated backward from deleted paragraph(s) onto a preceding matched paragraph
 ///   (`#8146`): drop the cloned break from the matched paragraph, mark its paragraph mark deleted,
-///   and keep the single merged break on the last deleted break-carrying paragraph with an
-///   unmarked paragraph mark. Accept All deletes the intermediate text and joins the matched
-///   paragraph onto the surviving break (even before a table); Reject All keeps the matched
-///   paragraph break-free and restores the deleted paragraph with the original break.
+///   and keep the single merged break on the matching (or first) deleted break-carrying paragraph
+///   with an unmarked paragraph mark. Accept All deletes the intermediate text and joins the
+///   matched paragraph onto the surviving break (even before a table); Reject All keeps the
+///   matched paragraph break-free and restores the deleted paragraph(s) with their original breaks.
 /// - Break relocated forward from a matched paragraph onto following inserted paragraph(s): exact
 ///   dual using an inserted paragraph mark on the matched paragraph and an unmarked mark carrying
-///   the merged break on the last inserted break-carrying paragraph.
+///   the merged break on the matching (or first) inserted break-carrying paragraph.
 /// - Break kept on the same matched paragraph (unchanged or `word_diff`): merge section properties
 ///   with `fmt_change`.
 /// - Break genuinely added to or removed from a matched paragraph: track with a paired empty
-///   sentinel paragraph so Accept All and Reject All add/remove the break cleanly.
-fn reconcile_section_breaks(doc: &mut Document, out: Vec<Arc<Block>>, origins: &[BlockOrigin<'_>], ctx: &mut DiffCtx<'_>) -> Vec<Arc<Block>> {
+///   sentinel paragraph (carrying the surviving endpoint's paragraph and mark formatting) so
+///   Accept All and Reject All add/remove the break cleanly.
+fn reconcile_section_breaks(
+    doc: &mut Document,
+    out: Vec<Arc<Block>>,
+    origins: &[BlockOrigin<'_>],
+    rev_parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    ctx: &mut DiffCtx<'_>,
+) -> Vec<Arc<Block>> {
     if !origins.iter().any(BlockOrigin::has_section) {
         return out;
     }
     let len = out.len();
-    let mut state = SectionReconcile { out, origins, handled: vec![false; len], sentinels: vec![None; len] };
+    let hf_map = HeaderFooterMap::new(&doc.parts, rev_parts);
+    let mut state = SectionReconcile { out, origins, handled: vec![false; len], sentinels: vec![None; len], hf_map };
 
     for idx in 0..len {
         if state.handled.get(idx).copied().unwrap_or(true) {
@@ -661,30 +792,27 @@ fn reconcile_section_breaks(doc: &mut Document, out: Vec<Arc<Block>>, origins: &
         }
         let Some(origin) = state.origins.get(idx).copied() else { continue };
         match origin {
-            BlockOrigin::Matched { orig_sec: None, rev_sec: Some(rev_s), rev_empty, .. } => {
-                state.reconcile_rev_only(doc, ctx, idx, rev_s, rev_empty);
-            }
-            BlockOrigin::Matched { orig_sec: Some(orig_s), rev_sec: None, orig_empty, .. } => {
-                state.reconcile_orig_only(doc, ctx, idx, orig_s, orig_empty);
-            }
-            BlockOrigin::Matched { orig_sec: Some(orig_s), rev_sec: Some(rev_s), .. } => {
-                let merged = merge_section(doc, ctx, orig_s, rev_s);
-                if let Some(Block::Para(p)) = state.out.get_mut(idx).map(Arc::make_mut) {
-                    p.section = Some(Box::new(merged));
-                    p.touch();
+            BlockOrigin::Matched { orig_para, rev_para } => match (orig_para.section.as_deref(), rev_para.section.as_deref()) {
+                (None, Some(rev_s)) => state.reconcile_rev_only(doc, ctx, idx, orig_para, rev_para, rev_s),
+                (Some(orig_s), None) => state.reconcile_orig_only(doc, ctx, idx, orig_para, rev_para, orig_s),
+                (Some(orig_s), Some(rev_s)) => {
+                    let merged = merge_section(doc, ctx, orig_s, rev_s);
+                    if let Some(Block::Para(p)) = state.out.get_mut(idx).map(Arc::make_mut) {
+                        p.section = Some(Box::new(merged));
+                        p.touch();
+                    }
                 }
-            }
+                (None, None) => {}
+            },
             BlockOrigin::InsertedPara { rev_sec: Some(rev_s) } => {
-                // Strip foreign revision and part-table IDs from newly inserted section breaks.
+                // Strip foreign revision IDs and remap unchanged header/footer parts onto `doc.parts`.
+                let mapped = state.hf_map.strip_revised_section(rev_s);
                 if let Some(Block::Para(p)) = state.out.get_mut(idx).map(Arc::make_mut) {
-                    p.section = Some(Box::new(strip_section(rev_s)));
+                    p.section = Some(Box::new(mapped));
                     p.touch();
                 }
             }
-            BlockOrigin::Matched { orig_sec: None, rev_sec: None, .. }
-            | BlockOrigin::DeletedPara { .. }
-            | BlockOrigin::InsertedPara { rev_sec: None }
-            | BlockOrigin::Other => {}
+            BlockOrigin::DeletedPara { .. } | BlockOrigin::InsertedPara { rev_sec: None } | BlockOrigin::Other => {}
         }
     }
 
@@ -693,13 +821,19 @@ fn reconcile_section_breaks(doc: &mut Document, out: Vec<Arc<Block>>, origins: &
 
 /// Compare top-level body blocks (`old` vs `new`), reconciling section breaks across matched,
 /// deleted, and inserted paragraphs.
-fn diff_body_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>) -> Vec<Arc<Block>> {
-    diff_blocks_inner(doc, old, new, ctx, 0, true)
+fn diff_body_blocks(
+    doc: &mut Document,
+    old: &[Arc<Block>],
+    new: &[Arc<Block>],
+    rev_parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    ctx: &mut DiffCtx<'_>,
+) -> Vec<Arc<Block>> {
+    diff_blocks_inner(doc, old, new, ctx, 0, Some(rev_parts))
 }
 
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
 fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
-    diff_blocks_inner(doc, old, new, ctx, depth, false)
+    diff_blocks_inner(doc, old, new, ctx, depth, None)
 }
 
 /// Core block differ shared by body, note, and table-cell comparisons.
@@ -709,8 +843,9 @@ fn diff_blocks_inner(
     new: &[Arc<Block>],
     ctx: &mut DiffCtx<'_>,
     depth: usize,
-    reconcile_sections: bool,
+    rev_parts: Option<&BTreeMap<u32, wordcraft_doc::Part>>,
 ) -> Vec<Arc<Block>> {
+    let reconcile_sections = rev_parts.is_some();
     let key = |b: &Arc<Block>| match &**b {
         Block::Para(p) => ctx.opts.key(&p.plain_text()),
         // Tables match as a whole, by their text.
@@ -735,7 +870,7 @@ fn diff_blocks_inner(
                         let mut p = pb.clone();
                         if ctx.opts.formatting && pa.text == pb.text {
                             let before = doc.revisions.len();
-                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
+                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date, &mut ctx.fmt);
                             if doc.revisions.len() > before || p != *pb {
                                 ctx.changes = ctx.changes.saturating_add(1);
                             }
@@ -743,12 +878,7 @@ fn diff_blocks_inner(
                         out.push(para_block(p));
                     }
                     if reconcile_sections {
-                        origins.push(BlockOrigin::Matched {
-                            orig_sec: pa.section.as_deref(),
-                            rev_sec: pb.section.as_deref(),
-                            orig_empty: pa.is_empty(),
-                            rev_empty: pb.is_empty(),
-                        });
+                        origins.push(BlockOrigin::Matched { orig_para: pa, rev_para: pb });
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
@@ -777,12 +907,7 @@ fn diff_blocks_inner(
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
                             out.push(para_block(word_diff(doc, pa, pb, ctx)));
                             if reconcile_sections {
-                                origins.push(BlockOrigin::Matched {
-                                    orig_sec: pa.section.as_deref(),
-                                    rev_sec: pb.section.as_deref(),
-                                    orig_empty: pa.is_empty(),
-                                    rev_empty: pb.is_empty(),
-                                });
+                                origins.push(BlockOrigin::Matched { orig_para: pa, rev_para: pb });
                             }
                         }
                         _ => {
@@ -815,7 +940,7 @@ fn diff_blocks_inner(
             None => break,
         }
     }
-    if reconcile_sections { reconcile_section_breaks(doc, out, &origins, ctx) } else { out }
+    if let Some(rev_parts) = rev_parts { reconcile_section_breaks(doc, out, &origins, rev_parts, ctx) } else { out }
 }
 
 /// Collects the IDs of footnote or endnote parts in reading order: first walking all inline note
@@ -1727,11 +1852,11 @@ fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props
 
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
 /// `old` differs from `new`.
-fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
+fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &mut DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
     if !ctx.opts.formatting || ctx.plain_revised || old == *new {
         return None;
     }
-    let fmt_rev = format_revision(doc, ctx.author, ctx.date);
+    let fmt_rev = ctx.format_revision(doc);
     wordcraft_doc::props::PropChange::boxed(fmt_rev, old)
 }
 
@@ -1757,7 +1882,7 @@ fn record_cell_change(
     if ctx.plain_revised || (!ctx.opts.formatting && ca.picture == cb.picture) || old == new {
         return None;
     }
-    let fmt_rev = format_revision(doc, ctx.author, ctx.date);
+    let fmt_rev = ctx.format_revision(doc);
     ctx.changes = ctx.changes.saturating_add(1);
     wordcraft_doc::props::PropChange::boxed(fmt_rev, old)
 }
