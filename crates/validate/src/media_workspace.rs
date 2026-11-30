@@ -307,12 +307,29 @@ struct FirstSof {
     factor_len: usize,
 }
 
+/// Where a prefix marker walk stopped at the `JPEGTables` / strip splice boundary so each strip
+/// can resume without rescanning any consumed prefix bytes (including `0xFF` fill runs).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum PrefixResume {
+    /// Expect a marker (leading `0xFF`) at `at` (possibly past `prefix.len()` after skipping a
+    /// straddling non-SOF segment).
+    #[default]
+    AtMarker,
+    /// Already consumed one or more `0xFF` fill bytes up to `at == prefix.len()`; skip any
+    /// further `0xFF` bytes in the strip and read the marker code.
+    InFill,
+    /// Already read marker `code`; `at` points immediately after `code` (the segment length or
+    /// `SOS` header).
+    AfterCode(u8),
+}
+
 /// Incremental state of a JPEG marker walk up to `SOS` / `EOI`.
 #[derive(Clone, Copy, Default)]
 struct JpegHeaderScan {
     first_sof: Option<FirstSof>,
     most_prog_coeffs: u64,
     scan_components: Option<u8>,
+    resume: PrefixResume,
     done: bool,
     broken: bool,
 }
@@ -454,35 +471,64 @@ fn finish_spliced_jpeg(prefix: &[u8], suffix: &[u8], resume_at: usize, prefix_sc
     scan.finish()
 }
 
-/// Walk markers in `stream` from `at`. When `prefix_only` is true, any marker or segment that
-/// needs bytes past `stream.len()` returns the offset to resume from once a strip is spliced on.
+/// Walk markers in `stream` from `at`. When `prefix_only` is true, any marker, fill run, or
+/// segment that needs bytes past `stream.len()` records its resume state in `scan.resume` and
+/// returns the offset to resume from once a strip is spliced on, without rewinding over already
+/// consumed `0xFF` fill bytes.
 fn walk_jpeg_markers(stream: &Spliced<'_>, mut at: usize, scan: &mut JpegHeaderScan, prefix_only: bool) -> usize {
     let total = stream.len();
     while !scan.done {
-        let marker_start = at;
-        let Some(first) = stream.get(at) else {
-            if !prefix_only {
-                scan.broken = true;
-                scan.done = true;
+        let code = match scan.resume {
+            PrefixResume::AfterCode(code) => {
+                scan.resume = PrefixResume::AtMarker;
+                code
             }
-            return marker_start;
-        };
-        if first != 0xFF {
-            scan.broken = true;
-            scan.done = true;
-            return marker_start;
-        }
-        while stream.get(at) == Some(0xFF) {
-            at += 1;
-        }
-        let Some(code) = stream.get(at) else {
-            if !prefix_only {
-                scan.broken = true;
-                scan.done = true;
+            PrefixResume::AtMarker => {
+                let Some(first) = stream.get(at) else {
+                    if !prefix_only {
+                        scan.broken = true;
+                        scan.done = true;
+                    }
+                    return at;
+                };
+                if first != 0xFF {
+                    scan.broken = true;
+                    scan.done = true;
+                    return at;
+                }
+                while stream.get(at) == Some(0xFF) {
+                    at += 1;
+                }
+                let Some(code) = stream.get(at) else {
+                    if !prefix_only {
+                        scan.broken = true;
+                        scan.done = true;
+                    } else {
+                        scan.resume = PrefixResume::InFill;
+                    }
+                    return at;
+                };
+                at += 1;
+                code
             }
-            return marker_start;
+            PrefixResume::InFill => {
+                scan.resume = PrefixResume::AtMarker;
+                while stream.get(at) == Some(0xFF) {
+                    at += 1;
+                }
+                let Some(code) = stream.get(at) else {
+                    if !prefix_only {
+                        scan.broken = true;
+                        scan.done = true;
+                    } else {
+                        scan.resume = PrefixResume::InFill;
+                    }
+                    return at;
+                };
+                at += 1;
+                code
+            }
         };
-        at += 1;
         match code {
             0xD8 | 0x01 | 0xD0..=0xD7 => continue,
             0xD9 => {
@@ -492,7 +538,8 @@ fn walk_jpeg_markers(stream: &Spliced<'_>, mut at: usize, scan: &mut JpegHeaderS
             0xDA => {
                 let ns_at = at.saturating_add(2);
                 if prefix_only && ns_at >= total {
-                    return marker_start;
+                    scan.resume = PrefixResume::AfterCode(code);
+                    return at;
                 }
                 scan.scan_components = stream.get(ns_at);
                 scan.done = true;
@@ -504,29 +551,36 @@ fn walk_jpeg_markers(stream: &Spliced<'_>, mut at: usize, scan: &mut JpegHeaderS
             if !prefix_only {
                 scan.broken = true;
                 scan.done = true;
+            } else {
+                scan.resume = PrefixResume::AfterCode(code);
             }
-            return marker_start;
+            return at;
         };
         if len < 2 {
             scan.broken = true;
             scan.done = true;
-            return marker_start;
+            return at;
         }
         let Some(end) = at.checked_add(len) else {
             scan.broken = true;
             scan.done = true;
-            return marker_start;
+            return at;
         };
         let is_sof = matches!(code, 0xC0..=0xCF) && !matches!(code, 0xC4 | 0xC8 | 0xCC);
         if end > total {
             if prefix_only {
                 // A non-SOF segment whose length is already known can be skipped straight into the
-                // strip in O(1); a straddling SOF must be re-read once the strip supplies its tail.
-                return if is_sof { marker_start } else { end };
+                // strip in O(1); a straddling SOF resumes right after its marker code once the
+                // strip supplies its tail, without rescanning any preceding 0xFF fill bytes.
+                if is_sof {
+                    scan.resume = PrefixResume::AfterCode(code);
+                    return at;
+                }
+                return end;
             }
             scan.broken = true;
             scan.done = true;
-            return marker_start;
+            return at;
         }
         let seg_start = at + 2;
         let seg_len = len - 2;
@@ -539,7 +593,7 @@ fn walk_jpeg_markers(stream: &Spliced<'_>, mut at: usize, scan: &mut JpegHeaderS
                 None => {
                     scan.broken = true;
                     scan.done = true;
-                    return marker_start;
+                    return at;
                 }
             }
         }
@@ -555,4 +609,80 @@ fn webp(bytes: &[u8], width: u32, height: u32) -> u64 {
     // and predictor borders. VP8L/ALPH have a color cache, live Huffman/tree
     // and code-length tables, transform and entropy images, plus coded data.
     (128 * KIB).saturating_add(blocks.saturating_mul(512)).saturating_add((bytes.len() as u64).saturating_mul(8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn single_slice_scan(bytes: &[u8]) -> Option<(u64, u64, u64, u64)> {
+        let (resume_at, prefix_scan) = walk_jpeg_prefix(bytes);
+        finish_spliced_jpeg(bytes, &[], resume_at, &prefix_scan)
+    }
+
+    #[test]
+    fn jpeg_prefix_resume_preserves_fill_position_and_marker_state() {
+        let sof2_body: &[u8] = &[0, 11, 8, 0, 64, 0, 64, 1, 1, 0x11, 0];
+        let sos: &[u8] = &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0];
+        let fill = vec![0xffu8; 32];
+
+        // 1. A 0xFF fill run reaching the prefix boundary must save `resume_at == prefix.len()`
+        //    rather than rewinding before the fill run, and resuming must handle both an
+        //    immediate marker code in the strip and further 0xFF fill bytes in the strip.
+        let prefix_fill = [&[0xff, 0xd8][..], &fill].concat();
+        let (resume_at, prefix_scan) = walk_jpeg_prefix(&prefix_fill);
+        assert_eq!(resume_at, prefix_fill.len(), "resume must not rewind across the prefix 0xFF fill run");
+
+        let suffix_direct = [&[0xc2][..], sof2_body, sos].concat();
+        let expected_direct = single_slice_scan(&[prefix_fill.as_slice(), &suffix_direct].concat());
+        assert!(expected_direct.is_some());
+        assert_eq!(finish_spliced_jpeg(&prefix_fill, &suffix_direct, resume_at, &prefix_scan), expected_direct);
+
+        let suffix_more_fill = [&[0xff, 0xff, 0xc2][..], sof2_body, sos].concat();
+        let expected_more_fill = single_slice_scan(&[prefix_fill.as_slice(), &suffix_more_fill].concat());
+        assert_eq!(finish_spliced_jpeg(&prefix_fill, &suffix_more_fill, resume_at, &prefix_scan), expected_more_fill);
+        assert_eq!(finish_spliced_jpeg(&prefix_fill, &[], resume_at, &prefix_scan), None);
+
+        // 2. Marker code immediately after a long fill run, with 0 or 1 length bytes in prefix,
+        //    must resume after the fill run and parse the straddling SOF2 accurately.
+        let prefix_after_code = [&[0xff, 0xd8][..], &fill, &[0xc2]].concat();
+        let (resume_code, scan_code) = walk_jpeg_prefix(&prefix_after_code);
+        assert_eq!(resume_code, prefix_after_code.len());
+        let suffix_after_code = [sof2_body, sos].concat();
+        assert_eq!(
+            finish_spliced_jpeg(&prefix_after_code, &suffix_after_code, resume_code, &scan_code),
+            single_slice_scan(&[prefix_after_code.as_slice(), &suffix_after_code].concat())
+        );
+
+        let prefix_one_len_byte = [&[0xff, 0xd8][..], &fill, &[0xc2, 0x00]].concat();
+        let (resume_len, scan_len) = walk_jpeg_prefix(&prefix_one_len_byte);
+        assert_eq!(resume_len, prefix_one_len_byte.len() - 1);
+        let suffix_one_len_byte = [&sof2_body[1..], sos].concat();
+        assert_eq!(
+            finish_spliced_jpeg(&prefix_one_len_byte, &suffix_one_len_byte, resume_len, &scan_len),
+            single_slice_scan(&[prefix_one_len_byte.as_slice(), &suffix_one_len_byte].concat())
+        );
+
+        // 3. Straddling SOF2 body after a long fill run must resume at the SOF length, not before
+        //    the fill run.
+        let prefix_sof_straddle = [&[0xff, 0xd8][..], &fill, &[0xc2], &sof2_body[..5]].concat();
+        let (resume_sof, scan_sof) = walk_jpeg_prefix(&prefix_sof_straddle);
+        assert_eq!(resume_sof, 2 + fill.len() + 1);
+        let suffix_sof_straddle = [&sof2_body[5..], sos].concat();
+        assert_eq!(
+            finish_spliced_jpeg(&prefix_sof_straddle, &suffix_sof_straddle, resume_sof, &scan_sof),
+            single_slice_scan(&[prefix_sof_straddle.as_slice(), &suffix_sof_straddle].concat())
+        );
+
+        // 4. Straddling SOS after a long fill run must resume after the fill run and still read
+        //    scan_components (`Ns = 1 < 3`) for a multi-scan baseline frame.
+        let sof0_3comp: &[u8] = &[0xff, 0xc0, 0, 17, 8, 0, 64, 0, 64, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0];
+        let prefix_sos = [&[0xff, 0xd8][..], sof0_3comp, &fill, &[0xda, 0x00]].concat();
+        let (resume_sos, scan_sos) = walk_jpeg_prefix(&prefix_sos);
+        assert_eq!(resume_sos, 2 + sof0_3comp.len() + fill.len() + 1);
+        let suffix_sos: &[u8] = &[8, 1, 1, 0, 0, 63, 0];
+        let expected_sos = single_slice_scan(&[prefix_sos.as_slice(), suffix_sos].concat());
+        assert!(expected_sos.is_some_and(|(_, _, c, coeffs)| c == 3 && coeffs > 0));
+        assert_eq!(finish_spliced_jpeg(&prefix_sos, suffix_sos, resume_sos, &scan_sos), expected_sos);
+    }
 }
