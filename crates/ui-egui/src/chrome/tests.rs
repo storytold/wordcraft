@@ -1242,8 +1242,8 @@ fn slot_versions_stay_stable_while_idle_or_scrolling_and_invalidate_on_changes()
         let rb_pen = app.ribbon_slot_version().expect("ribbon memoizes after pen edit");
         assert_ne!(rb_pen, rb_bold);
     }
+    let rb_before_cmd = app.ribbon_slot_version();
     if let Some(group) = app.session.ribbon.tabs.first_mut().and_then(|t| t.groups.first_mut()) {
-        let rb_before_cmd = app.ribbon_slot_version();
         group.commands.push("edit.paste".into());
         assert_ne!(app.ribbon_slot_version(), rb_before_cmd);
     }
