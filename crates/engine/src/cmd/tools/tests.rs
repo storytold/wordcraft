@@ -5080,7 +5080,7 @@ fn compare_reject_all_with_hostile_compare_hf_flags_is_safe_and_bounded() {
     assert!(!s.doc.settings.even_odd_headers, "even_odd_headers is restored");
 }
 
-/// #6122 review: revised header with tracked deletion keeps its del revision pointing at a valid Delete revision (not ins).
+/// #6122 review: revised-only header excludes already-deleted tracked text so neither Accept All nor Reject All keeps or resurrects it.
 #[test]
 fn compare_revised_header_with_tracked_deletion_clears_stray_del_ids() {
     let orig = Session::new(Document::from_text("Section 1 body."));
@@ -5092,32 +5092,46 @@ fn compare_revised_header_with_tracked_deletion_clears_stray_del_ids() {
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
     });
+    let live_para = Paragraph::with_text("Live header text", CharProps::default());
     let mut del_para = Paragraph::with_text("Deleted text in revised header", CharProps::default());
     del_para.mark.del = Some(0);
     for r in &mut del_para.runs {
         r.props.del = Some(0);
     }
-    let h_rev = rev.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(del_para)]);
+    let h_rev = rev.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(live_para), para_block(del_para)]);
     rev.doc.last_section.headers.default = Some(h_rev);
 
     let rev_file = TempDocx::new("rev-header-tracked-del");
     rev_file.save(&rev.doc);
 
-    let mut s = orig;
-    s.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    // 1. Accept All keeps live header text and leaves already-deleted text absent.
+    let mut s_accept = Session::new(Document::from_text("Section 1 body."));
+    s_accept.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
 
-    let def_hdr = s.doc.last_section.headers.default.expect("default header was added");
-    let part = s.doc.parts.get(&def_hdr).expect("header part exists");
-    let p = part.blocks[0].as_para().expect("header paragraph");
-    assert_ne!(p.mark.del, Some(999), "stray del id 999 was remapped");
-    assert_eq!(p.mark.del.and_then(|id| s.doc.revisions.get(id as usize)).map(|r| r.kind), Some(wordcraft_doc::RevisionKind::Delete));
-    assert!(p.mark.ins.is_none(), "deleted paragraph is not turned into an insertion");
-    assert!(p.runs.iter().all(|r| r.props.ins.is_none()), "deleted runs are not turned into insertions");
-    assert!(p.runs.iter().all(|r| r.props.del == p.mark.del), "run del ids point at valid Delete revision");
+    let def_hdr = s_accept.doc.last_section.headers.default.expect("default header was added");
+    let part = s_accept.doc.parts.get(&def_hdr).expect("header part exists");
+    assert!(!part.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains("Deleted text")), "already-deleted text is excluded");
+    assert!(part.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains("Live header text")), "live text is marked inserted");
 
-    s.run("review.acceptAll", &json!({})).unwrap();
-    let accepted_part = s.doc.parts.get(&def_hdr).expect("header part exists");
-    assert!(!accepted_part.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains("Deleted text")), "Accept All removes deleted text");
+    s_accept.run("review.acceptAll", &json!({})).unwrap();
+    let accepted_part = s_accept.doc.parts.get(&def_hdr).expect("header part exists");
+    assert!(
+        !accepted_part.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains("Deleted text")),
+        "Accept All leaves deleted text absent"
+    );
+    assert!(
+        accepted_part.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.text.contains("Live header text")),
+        "Accept All keeps live header text"
+    );
+
+    // 2. Reject All also leaves already-deleted text absent (does not resurrect it).
+    let mut s_reject = orig;
+    s_reject.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    s_reject.run("review.rejectAll", &json!({})).unwrap();
+    let rejected_has_deleted = s_reject.doc.last_section.headers.default.and_then(|id| s_reject.doc.parts.get(&id)).is_some_and(|p| {
+        p.blocks.iter().filter_map(|b| b.as_para()).any(|para| para.text.contains("Deleted text") || para.text.contains("Live header text"))
+    });
+    assert!(!rejected_has_deleted, "Reject All must leave both deleted and newly inserted header text absent");
 }
 
 /// #6122 review: rejecting every listed change by selection restores compare_hf flags even when the flag change has no part revision.

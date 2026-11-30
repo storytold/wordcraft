@@ -800,25 +800,10 @@ fn compare_headers_and_footers(
                             existing_id
                         } else {
                             let rev_blocks_raw = revised.parts.get(&r).map(|p| p.blocks.as_slice()).unwrap_or(&[]);
-                            let rev_blocks = adopt_hf_blocks(&mut s.doc, revised, rev_blocks_raw, rev_has_text_boxes);
+                            let mut rev_blocks = adopt_hf_blocks(&mut s.doc, revised, rev_blocks_raw, rev_has_text_boxes);
+                            strip_deleted_and_mark_inserted(&mut rev_blocks, run.ins);
                             let kind = if footer { wordcraft_doc::PartKind::Footer } else { wordcraft_doc::PartKind::Header };
                             let new_id = s.doc.add_part(kind, rev_blocks);
-                            if let Some(part) = s.doc.parts.get_mut(&new_id) {
-                                part.blocks = part
-                                    .blocks
-                                    .iter()
-                                    .map(|b| {
-                                        Arc::new(mark_block(b, &|c| {
-                                            if c.del.is_some() {
-                                                c.del = Some(run.del);
-                                                c.ins = None;
-                                            } else {
-                                                c.ins = Some(run.ins);
-                                            }
-                                        }))
-                                    })
-                                    .collect();
-                            }
                             inserted_clones.insert(r, new_id);
                             if seen_inserted.insert(r) {
                                 changes += s.doc.parts.get(&new_id).map(|p| p.blocks.len().max(1)).unwrap_or(1);
@@ -2279,6 +2264,46 @@ fn block_text(b: &Block, depth: usize) -> String {
 
 /// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
 /// updated by `f` iteratively, without recursion or depth truncation.
+/// Excludes already-deleted tracked content from a revised-only header/footer story and marks
+/// the remaining content as inserted by Compare (`ins`), so neither Accept All nor Reject All can
+/// keep or resurrect text the revised document had already deleted.
+fn strip_deleted_and_mark_inserted(blocks: &mut Vec<Arc<Block>>, ins: u32) {
+    let mut out = Vec::with_capacity(blocks.len());
+    for mut b in blocks.drain(..) {
+        match Arc::make_mut(&mut b) {
+            Block::Para(p) => {
+                for range in p.deleted_ranges().into_iter().rev() {
+                    let _ = p.delete(range.start, range.end);
+                }
+                if p.mark.del.is_some() && p.text.is_empty() && p.objects.is_empty() {
+                    continue;
+                }
+                p.mark.del = None;
+                p.mark.ins = Some(ins);
+                let len = p.len();
+                let _ = p.format(0, len, &|c| {
+                    c.del = None;
+                    c.ins = Some(ins);
+                });
+                p.touch();
+                out.push(b);
+            }
+            Block::Table(t) => {
+                for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+                    strip_deleted_and_mark_inserted(&mut cell.blocks, ins);
+                }
+                out.push(b);
+            }
+        }
+    }
+    if out.is_empty() {
+        let mut empty = wordcraft_doc::Paragraph::with_text("", wordcraft_doc::CharProps::default());
+        empty.mark.ins = Some(ins);
+        out.push(Arc::new(Block::Para(empty)));
+    }
+    *blocks = out;
+}
+
 fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];
