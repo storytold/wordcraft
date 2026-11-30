@@ -4274,7 +4274,8 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let image_targets = relationship_targets(pkg, "image");
     let mut drawing_targets = None;
     let mut decode_bytes = acc.limits.total_bytes;
-    let mut decode_limited = Vec::new();
+    let mut decode_limited_at = None;
+    let mut tiff_decode_limited = Vec::new();
     let mut tiff_directory_incomplete = Vec::new();
     let mut tiff_directory_bound = Vec::new();
     let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
@@ -4317,7 +4318,11 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
                     // is made from it in either direction (neither the Error nor the Warning grade).
                     Err(CodecError::LimitExceeded(reason)) => {
-                        decode_limited.push((e.name.as_str(), reason));
+                        if format == Format::Tiff {
+                            tiff_decode_limited.push((e.name.as_str(), reason));
+                        } else {
+                            decode_limited_at.get_or_insert((e.name.as_str(), reason));
+                        }
                         continue;
                     }
                     // Compare variants without binding the external enum's named fields.
@@ -4375,16 +4380,22 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
             Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
-                decode_limited.push((part, reason));
+                tiff_decode_limited.push((part, reason));
             }
             Err(_) => {
                 acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
         }
     }
-    if !decode_limited.is_empty() {
-        decode_limited.sort();
-        for (part, reason) in decode_limited {
+    if let Some((part, reason)) = decode_limited_at {
+        acc.note(format!(
+            "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
+        ));
+        acc.set_incomplete();
+    }
+    if !tiff_decode_limited.is_empty() {
+        tiff_decode_limited.sort();
+        for (part, reason) in tiff_decode_limited {
             acc.note(format!(
                 "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
             ));
