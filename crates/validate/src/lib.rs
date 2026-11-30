@@ -23,6 +23,7 @@ macro_rules! observation_contract {
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
+mod cache;
 
 // Step 0 of the grammar work: the tables land before any check reads them. This allow is
 // removed when the first grammar rule uses the module.
@@ -62,6 +63,8 @@ use std::path::Path;
 use craft_image_codecs::{self as codecs, CodecError, DecodeOptions, DecodeWarning, Format, Limits as CodecLimits};
 use serde::Serialize;
 
+use cache::{CachedRoot, FragKey, Fragment, Lookup};
+pub use cache::{PartCache, PartCacheStats};
 #[cfg(test)]
 use package::relationship_kind;
 use package::{Package, RelsPart, canonical_entry, entry_by_name, rels_part_name};
@@ -564,6 +567,20 @@ fn rule_spec(id: &str) -> Option<&'static RuleSpec> {
     RULES.iter().find(|r| r.id == id)
 }
 
+/// One emission from a part scan, recorded in emission order so a cached fragment can be replayed
+/// through any package accumulator's budgets identically to a fresh scan.
+#[derive(Clone)]
+pub(crate) enum Emission {
+    /// A coverage note.
+    Note(String),
+    /// The note budget was exhausted; triggers the truncation marker on replay.
+    NoteOverflow,
+    /// A finding produced by the part scan.
+    Finding(Finding),
+    /// A finding past the per-rule cap; replays the `Acc::allow` overflow path.
+    Overflow(&'static str),
+}
+
 #[derive(Default)]
 pub(crate) struct Acc {
     findings: Vec<Finding>,
@@ -575,6 +592,15 @@ pub(crate) struct Acc {
     /// An entry was found whose identity could not be recovered. It could be any part, so no
     /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     unknown_unreadable: bool,
+    /// When `Some`, records emissions in order for fragment caching instead of mutating
+    /// `findings`/`coverage`.
+    journal: Option<Vec<Emission>>,
+    /// Number of `Emission::Note` items recorded in `journal`.
+    journal_notes: usize,
+    /// Whether `Emission::NoteOverflow` has already been recorded in `journal`.
+    journal_note_overflow: bool,
+    /// Number of `Emission::Overflow` items recorded in `journal`.
+    journal_overflows: usize,
 }
 
 impl Acc {
@@ -601,6 +627,30 @@ impl Acc {
     /// conclusions are suppressed from here on (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     pub(crate) fn set_unknown_unreadable(&mut self) {
         self.unknown_unreadable = true;
+    }
+
+    /// Snapshot the unknown-entry suppression flag for fragment cache keying (`FragKey`).
+    pub(crate) fn unknown_unreadable_seed(&self) -> bool {
+        self.unknown_unreadable
+    }
+
+    /// Construct a journaling fragment accumulator seeded with `seed_unknown` for [`PartCache`].
+    fn with_fragment_journal(limits: Limits, seed_unknown: bool) -> Acc {
+        observation_contract! {
+            rules: "-";
+            collections: "field.journal*1,type.Vec*1";
+            scope: "isolated journaling accumulator constructor for PartCache fragment scanning";
+            loss: "same per-part scan budgets as Acc::with_limits";
+            fallback: "replays all emissions into the package accumulator at merge time";
+            package_loss: "independent";
+        }
+
+        let mut acc = Acc::with_limits(limits);
+        if seed_unknown {
+            acc.set_unknown_unreadable();
+        }
+        acc.journal = Some(Vec::new());
+        acc
     }
 
     /// Whether an absence-class finding must be suppressed because an entry of unknown identity
@@ -639,11 +689,41 @@ impl Acc {
         true
     }
 
+    /// Record a finding into the fragment journal, bounding per-rule findings at `findings_per_rule`
+    /// and total overflow signals at `limits.notes.max(1)` so replay matches [`Acc::allow`] exactly.
+    fn record_journal_finding(&mut self, finding: Finding) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.journal*2,field.rule_counts*1";
+            scope: "fragment emission journal; bounded by findings_per_rule and notes";
+            loss: "per-rule finding cap or overflow-note budget";
+            fallback: "replays exact overflow signals through Acc::allow at merge time";
+            package_loss: "independent";
+        }
+
+        let cap = self.limits.findings_per_rule;
+        let count = self.rule_counts.entry(finding.rule).or_insert(0);
+        if *count >= cap {
+            let max_overflows = self.limits.notes.max(1);
+            if self.journal_overflows < max_overflows {
+                self.journal_overflows += 1;
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Emission::Overflow(finding.rule));
+                }
+            }
+            return;
+        }
+        *count += 1;
+        if let Some(journal) = &mut self.journal {
+            journal.push(Emission::Finding(finding));
+        }
+    }
+
     /// Record a finding, grading it from [`RULES`].
     pub(crate) fn add(&mut self, rule: &'static str, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -652,6 +732,10 @@ impl Acc {
 
         let (severity, evidence) = rule_spec(rule).map_or((Severity::Error, Evidence::Inferred), |r| (r.severity, r.evidence));
         if self.absence_suppressed(rule, severity) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(Finding { rule, severity, evidence, part, message });
             return;
         }
         if !self.allow(rule) {
@@ -665,7 +749,7 @@ impl Acc {
     pub(crate) fn add_graded(&mut self, rule: &'static str, severity: Severity, evidence: Evidence, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -673,6 +757,10 @@ impl Acc {
         }
 
         if self.absence_suppressed(rule, severity) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(Finding { rule, severity, evidence, part, message });
             return;
         }
         if !self.allow(rule) {
@@ -705,13 +793,27 @@ impl Acc {
     pub(crate) fn note(&mut self, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*5,field.incomplete*1";
+            collections: "field.coverage*5,field.incomplete*1,field.journal*3";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
             package_loss: "independent";
         }
 
+        if self.journal.is_some() {
+            if self.journal_notes < self.limits.notes {
+                self.journal_notes += 1;
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Emission::Note(message));
+                }
+            } else if !self.journal_note_overflow {
+                self.journal_note_overflow = true;
+                if let Some(journal) = &mut self.journal {
+                    journal.push(Emission::NoteOverflow);
+                }
+            }
+            return;
+        }
         const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
         if self.coverage.len() >= self.limits.notes {
             self.incomplete = true;
@@ -724,6 +826,69 @@ impl Acc {
             return;
         }
         self.coverage.push(message);
+    }
+
+    /// Apply the coverage-note overflow branch during fragment replay.
+    fn note_overflow(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.coverage*1,field.incomplete*1";
+            scope: "fragment replay helper for note-budget exhaustion";
+            loss: "coverage-note budget";
+            fallback: "marks Incomplete and sets truncation marker identically to Acc::note";
+            package_loss: "independent";
+        }
+
+        const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
+        self.incomplete = true;
+        if self.limits.notes > 0
+            && let Some(last) = self.coverage.last_mut()
+            && *last != MARKER
+        {
+            *last = MARKER.to_string();
+        }
+    }
+
+    /// Replay a cached fragment's ordered emission journal through this accumulator's budgets.
+    fn absorb_fragment(&mut self, frag: &Fragment) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,field.journal*1";
+            scope: "replays cached per-part emissions through the package accumulator";
+            loss: "per-rule finding cap or coverage-note budget";
+            fallback: "applies identical budget decisions as a fresh scan";
+            package_loss: "independent";
+        }
+
+        self.replay(frag.journal.iter().cloned(), frag.incomplete);
+    }
+
+    /// Replay one emission stream through this accumulator's budgets, then merge its incomplete bit.
+    fn replay(&mut self, journal: impl IntoIterator<Item = Emission>, incomplete: bool) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.findings*1,field.incomplete*1";
+            scope: "replays ordered emissions through Acc::allow and Acc::note";
+            loss: "per-rule finding cap or coverage-note budget";
+            fallback: "applies identical budget decisions as a fresh scan";
+            package_loss: "independent";
+        }
+
+        self.incomplete |= incomplete;
+        for emission in journal {
+            match emission {
+                Emission::Note(note) => self.note(note),
+                Emission::NoteOverflow => self.note_overflow(),
+                Emission::Finding(finding) => {
+                    if self.allow(finding.rule) {
+                        self.findings.push(finding);
+                    }
+                }
+                Emission::Overflow(rule) => {
+                    let _ = self.allow(rule);
+                }
+            }
+        }
     }
 
     /// Mark the validation outcome as incomplete due to an unreadable part or resource exhaustion.
@@ -775,22 +940,34 @@ pub fn validate_bytes(bytes: &[u8]) -> Report {
 
 /// [`validate_bytes`] with explicit [`Limits`] (used by the budget tests).
 pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
+    validate_bytes_cached(bytes, limits, None)
+}
+
+/// Validate a document held in memory through a shared [`PartCache`]. The report is identical to
+/// [`validate_bytes`]'s; parts the cache has seen before (same compressed bytes, name and role)
+/// are replayed rather than decompressed and scanned again.
+pub fn validate_bytes_with_cache(bytes: &[u8], cache: &PartCache) -> Report {
+    validate_bytes_cached(bytes, Limits::default(), Some(cache))
+}
+
+/// [`validate_bytes_limited`] through an optional part cache.
+pub(crate) fn validate_bytes_cached(bytes: &[u8], limits: Limits, cache: Option<&PartCache>) -> Report {
     let mut acc = Acc::with_limits(limits);
     if bytes.len() > limits.input_bytes {
         acc.note(format!("the input is {} bytes, over the {}-byte examination limit; it was not examined", bytes.len(), limits.input_bytes));
         acc.set_incomplete();
         return acc.finish();
     }
-    let Some(pkg) = package::load(bytes, &mut acc) else {
+    let Some(pkg) = package::load(bytes, &mut acc, cache) else {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
-    check_document(&pkg, &mut acc);
+    check_document(&pkg, &mut acc, cache);
     acc.finish()
 }
 
 /// Apply document checks after the package-wide prolog scan.
-fn check_document(pkg: &Package, acc: &mut Acc) {
+fn check_document(pkg: &Package, acc: &mut Acc, cache: Option<&PartCache>) {
     observation_contract! {
         rules: "-";
         collections: "field.content_parts*1";
@@ -824,7 +1001,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         }
     }
     check_content_types(pkg, acc);
-    let xml = check_xml(pkg, acc);
+    let xml = check_xml(pkg, acc, cache);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
     if !pkg.roots_ambiguous {
@@ -855,7 +1032,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             None if matches!(entry.decode_error, Some(DecodeError::Malformed(_))) => {
                 entry.bytes.as_deref().and_then(scan::decoded_prefix).and_then(|text| scan::doctype_in_prolog(&text))
             }
-            None => None,
+            None => entry.cached.as_ref().and_then(|frag| frag.doctype),
         };
         if let Some(form) = declared {
             use scan::DoctypeForm::{ExternalOnly, InternalAttlist, InternalEntity, Other};
@@ -960,19 +1137,53 @@ fn is_diagram_definition_path(path: &str) -> bool {
     name.ends_with(".xml") && (name.starts_with("layout") || name.starts_with("colors") || name.starts_with("quickstyle"))
 }
 
+/// Observe the first element's namespace and local name within `events` XML events.
+fn observe_root_element(text: &str, events: usize) -> Option<CachedRoot> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "root element observation for owner_roots_supported and PartCache fragments";
+        loss: "XML event budget or malformed XML";
+        fallback: "returns None when no root start/empty element is observed";
+        package_loss: "independent";
+    }
+
+    use quick_xml::{events::Event, name::ResolveResult};
+    let mut reader = xml::XmlReader::new(text);
+    let mut buf = Vec::new();
+    for _ in 0..events {
+        match reader.read_resolved_event_into(&mut buf) {
+            Ok((namespace, Event::Start(element) | Event::Empty(element))) => {
+                if matches!(namespace, ResolveResult::Unknown(_)) {
+                    return Some(CachedRoot::Unresolved);
+                }
+                let ns = match namespace {
+                    ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
+                    ResolveResult::Unbound | ResolveResult::Unknown(_) => String::new(),
+                };
+                let local = String::from_utf8_lossy(element.local_name().as_ref()).into_owned();
+                return Some(CachedRoot::Resolved(ns, local));
+            }
+            Ok((_, Event::Eof)) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
 /// Reject owner roots the Transitional scanner cannot interpret. Malformed or unavailable XML
 /// remains the ordinary XML check's responsibility; this gate checks only an observed root.
 fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "lookup.entry_by_name*1,type.Vec*1";
+        collections: "lookup.entry_by_name*1";
         scope: "every independently established main/glossary owner root; Transitional namespace and expected root element";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    use quick_xml::{events::Event, name::ResolveResult};
     let mut supported = true;
     for owner in owner_scopes(pkg) {
         let (name, expected) = match &owner {
@@ -981,40 +1192,31 @@ fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
             OwnerContext::Fallback => continue,
         };
         let Resolution::One(entry) = entry_by_name(pkg, name) else { continue };
-        let Some(text) = entry.decoded.as_deref() else { continue };
-        let mut reader = xml::XmlReader::new(text);
-        let mut buf = Vec::new();
-        for _ in 0..acc.limits.events {
-            match reader.read_resolved_event_into(&mut buf) {
-                Ok((namespace, Event::Start(element) | Event::Empty(element))) => {
-                    let unresolved = matches!(namespace, ResolveResult::Unknown(_));
-                    let ns = match namespace {
-                        ResolveResult::Bound(ns) => String::from_utf8_lossy(ns.as_ref()).into_owned(),
-                        ResolveResult::Unbound | ResolveResult::Unknown(_) => String::new(),
-                    };
-                    let local = element.local_name();
-                    if unresolved {
-                        // An unresolved namespace neither satisfies nor fails the owner check.
-                        acc.note(format!(
-                            "{} has a root in a namespace that is not resolved (an undeclared prefix or a declaration that cannot be expanded); its ownership is unknown and document checks were not run",
-                            entry.name
-                        ));
-                        acc.set_incomplete();
-                        supported = false;
-                    } else if ns != NS_W || local.as_ref() != expected.as_bytes() {
-                        let actual = format!("{{{ns}}}{}", String::from_utf8_lossy(local.as_ref()));
-                        let profile =
-                            if ns == "http://purl.oclc.org/ooxml/wordprocessingml/main" { "the Strict OOXML profile is unsupported; " } else { "" };
-                        acc.note(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
-                        acc.set_incomplete();
-                        supported = false;
-                    }
-                    break;
-                }
-                Ok((_, Event::Eof)) | Err(_) => break,
-                _ => {}
+        let observed = match entry.decoded.as_deref() {
+            Some(text) => observe_root_element(text, acc.limits.events),
+            None => entry.cached.as_ref().and_then(|frag| frag.root_element.clone()),
+        };
+        let Some(root) = observed else { continue };
+        match root {
+            CachedRoot::Unresolved => {
+                // An unresolved namespace neither satisfies nor fails the owner check.
+                acc.note(format!(
+                    "{} has a root in a namespace that is not resolved (an undeclared prefix or a declaration that cannot be expanded); its ownership is unknown and document checks were not run",
+                    entry.name
+                ));
+                acc.set_incomplete();
+                supported = false;
             }
-            buf.clear();
+            CachedRoot::Resolved(ns, local) => {
+                if ns != NS_W || local != expected {
+                    let actual = format!("{{{ns}}}{local}");
+                    let profile =
+                        if ns == "http://purl.oclc.org/ooxml/wordprocessingml/main" { "the Strict OOXML profile is unsupported; " } else { "" };
+                    acc.note(format!("{profile}{} has root {actual}; document checks require {{{NS_W}}}{expected}", entry.name));
+                    acc.set_incomplete();
+                    supported = false;
+                }
+            }
         }
     }
     supported
@@ -1024,6 +1226,18 @@ fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
 /// problem found inside the file is a finding. A file larger than the input budget is not read:
 /// it yields an `INCOMPLETE` report instead.
 pub fn validate_path(path: &Path) -> std::io::Result<Report> {
+    validate_path_cached(path, Limits::default(), None)
+}
+
+/// [`validate_path`] through a [`PartCache`] shared across a batch run. The report is identical
+/// to [`validate_path`]'s; parts the cache has seen before (same compressed bytes, name and role)
+/// are replayed rather than decompressed and scanned again.
+pub fn validate_path_with_cache(path: &Path, cache: &PartCache) -> std::io::Result<Report> {
+    validate_path_cached(path, Limits::default(), Some(cache))
+}
+
+/// [`validate_path`] with explicit limits and an optional part cache.
+fn validate_path_cached(path: &Path, limits: Limits, cache: Option<&PartCache>) -> std::io::Result<Report> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -1033,7 +1247,6 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         package_loss: "independent";
     }
 
-    let limits = Limits::default();
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.input_bytes as u64 {
         let mut acc = Acc::with_limits(limits);
@@ -1052,7 +1265,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
         acc.set_incomplete();
         return Ok(acc.finish());
     }
-    Ok(validate_bytes_limited(&bytes, limits))
+    Ok(validate_bytes_cached(&bytes, limits, cache))
 }
 
 /// Validate `[Content_Types].xml` integrity: undeclared parts, duplicate main parts, and duplicate overrides/defaults.
@@ -1424,8 +1637,187 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// Scan one part into a fresh journaling fragment accumulator so cached scans match fresh ones.
+fn scan_fragment(e: &package::Entry, text: &str, role: scan::PartRole, limits: Limits, seed_unknown: bool) -> (scan::PartScan, Acc) {
+    let mut frag = Acc::with_fragment_journal(limits, seed_unknown);
+    let scanned = scan::scan_part(&e.name, text, role, &mut frag);
+    (scanned, frag)
+}
+
+/// Package a journaled fragment accumulator and its scan observations as a compacted [`Fragment`].
+fn fragment_of(scan: scan::PartScan, mut frag: Acc, text: &str, events: usize) -> Fragment {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.journal*1";
+        scope: "builds a compacted replayable Fragment from one part scan";
+        loss: "none";
+        fallback: "compaction only releases spare heap capacity";
+        package_loss: "independent";
+    }
+
+    let mut fragment = Fragment {
+        scan,
+        journal: frag.journal.take().unwrap_or_default(),
+        incomplete: frag.incomplete,
+        invalid_char: scan::invalid_literal_char(text),
+        doctype: scan::doctype_in_prolog(text),
+        root_element: observe_root_element(text, events),
+    };
+    fragment.compact();
+    fragment
+}
+
+/// Content types of parts whose decoded text no cross-part check reads outside `check_doctypes`,
+/// `owner_roots_supported`, and `check_xml` (all of whose per-part observations are carried in
+/// [`Fragment`]). Together with [`SCAN_ONLY_KINDS`], this is the whitelist for skipping a cached
+/// part's decompression entirely (`package::resolve_deferred`).
+const SCAN_ONLY_TYPES: &[&str] = &[
+    package::MAIN_CONTENT_TYPE,
+    package::TEMPLATE_MAIN_CONTENT_TYPE,
+    package::MACRO_MAIN_CONTENT_TYPE,
+    package::MACRO_TEMPLATE_MAIN_CONTENT_TYPE,
+    package::HEADER_CONTENT_TYPE,
+    package::FOOTER_CONTENT_TYPE,
+    package::FOOTNOTES_CONTENT_TYPE,
+    package::ENDNOTES_CONTENT_TYPE,
+    package::GLOSSARY_CONTENT_TYPE,
+    package::THEME_CONTENT_TYPE,
+    package::CHART_CONTENT_TYPE,
+];
+
+/// Official relationship kinds that may target a part whose decompression a cache hit skips.
+const SCAN_ONLY_KINDS: &[&str] = &["officeDocument", "header", "footer", "footnotes", "endnotes", "glossaryDocument", "theme", "chart"];
+
+/// Whether `name`'s decoded text is read by nothing outside [`Fragment`]'s observations, so a
+/// cached fragment may stand in for decompressing it at all.
+pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.rels*2";
+        scope: "conservative whitelist for skipping decompression on a PartCache hit";
+        loss: "none";
+        fallback: "returns false for any unrecognised content type or relationship kind so the part is decompressed";
+        package_loss: "independent";
+    }
+
+    if !pkg.content_types.of(name).is_some_and(|ct| SCAN_ONLY_TYPES.iter().any(|allowed| *allowed == ct)) {
+        return false;
+    }
+    for rp in &pkg.rels {
+        for r in &rp.rels {
+            let allowed = r.role.kind().is_some_and(|kind| SCAN_ONLY_KINDS.iter().any(|k| *k == kind));
+            if !allowed && r.target_abs.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Prepare cached/claimed fragments for `check_xml` before the in-order merge.
+///
+/// Every claim this validation takes is scanned and fulfilled before it waits on any in-flight
+/// claim held by another worker, so no wait cycle can form between batch workers.
+fn prepare_scans<'c>(
+    pkg: &Package,
+    roles: &HashMap<String, scan::PartRole>,
+    limits: Limits,
+    seed: bool,
+    cache: Option<&'c PartCache>,
+) -> Vec<Option<std::sync::Arc<Fragment>>> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entries*4,type.HashMap*1,type.Vec*5";
+        scope: "deadlock-free single-flight fragment preparation for PartCache";
+        loss: "cache budget rejection or abandoned peer claim";
+        fallback: "leaves slot None so check_xml scans the part uncached at merge time";
+        package_loss: "independent";
+    }
+
+    let Some(cache) = cache else {
+        return Vec::new();
+    };
+    let mut plans: Vec<Option<Lookup<'c>>> = pkg
+        .entries
+        .iter()
+        .map(|e| {
+            if e.is_dir || !package::is_xml_part(pkg, &e.name) || e.decode_error.is_some() {
+                return None;
+            }
+            if let Some(fragment) = &e.cached {
+                return Some(Lookup::Hit(std::sync::Arc::clone(fragment)));
+            }
+            let (blob, _) = e.blob.as_ref()?;
+            let text = e.decoded.as_ref()?;
+            let role = roles.get(&e.name.to_ascii_lowercase()).copied().unwrap_or_default();
+            cache.lookup_or_claim(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed), text.len())
+        })
+        .collect();
+    let mut ready: Vec<Option<std::sync::Arc<Fragment>>> = Vec::new();
+    ready.resize_with(pkg.entries.len(), || None);
+    for (idx, plan) in plans.iter_mut().enumerate() {
+        let (Some(e), Some(slot)) = (pkg.entries.get(idx), ready.get_mut(idx)) else { continue };
+        match plan.take() {
+            Some(Lookup::Hit(fragment)) => *slot = Some(fragment),
+            Some(Lookup::Claimed(claim)) => {
+                let (Some(text), Some((_, len))) = (&e.decoded, &e.blob) else { continue };
+                let role = roles.get(&e.name.to_ascii_lowercase()).copied().unwrap_or_default();
+                let (scanned, frag) = scan_fragment(e, text, role, limits, seed);
+                let fragment = std::sync::Arc::new(fragment_of(scanned, frag, text, limits.events));
+                if claim.fulfil(*len, &fragment) {
+                    *slot = Some(fragment);
+                }
+            }
+            Some(Lookup::InFlight) => *plan = Some(Lookup::InFlight),
+            None => {}
+        }
+    }
+    for (idx, plan) in plans.iter().enumerate() {
+        if let (Some(Lookup::InFlight), Some(e), Some(slot)) = (plan, pkg.entries.get(idx), ready.get_mut(idx))
+            && let Some((blob, _)) = &e.blob
+        {
+            let role = roles.get(&e.name.to_ascii_lowercase()).copied().unwrap_or_default();
+            *slot = cache.wait_for(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed));
+        }
+    }
+    ready
+}
+
+/// Obtain one part's scan and literal-character finding for `check_xml`, replaying a cached
+/// fragment if prepared or scanning the decoded text directly otherwise.
+fn take_scan(
+    e: &package::Entry,
+    role: scan::PartRole,
+    fragment: Option<std::sync::Arc<Fragment>>,
+    acc: &mut Acc,
+) -> Option<(scan::PartScan, Option<String>)> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.journal*1";
+        scope: "replays a cached Fragment or runs scan_part directly into Acc";
+        loss: "none";
+        fallback: "uncached path runs scan_part directly";
+        package_loss: "independent";
+    }
+
+    if let Some(fragment) = fragment {
+        return Some(match std::sync::Arc::try_unwrap(fragment) {
+            Ok(owned) => {
+                acc.replay(owned.journal, owned.incomplete);
+                (owned.scan, owned.invalid_char)
+            }
+            Err(shared) => {
+                acc.absorb_fragment(&shared);
+                (shared.scan.clone(), shared.invalid_char.clone())
+            }
+        });
+    }
+    let text = e.decoded.as_ref()?;
+    Some((scan::scan_part(&e.name, text, role, acc), scan::invalid_literal_char(text)))
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
-fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
+fn check_xml(pkg: &Package, acc: &mut Acc, cache: Option<&PartCache>) -> XmlScan {
     observation_contract! {
         rules: "HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
         collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
@@ -1443,6 +1835,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    let mut ready = prepare_scans(pkg, &roles, acc.limits, acc.unknown_unreadable_seed(), cache);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
         acc.note(
@@ -1470,8 +1863,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut pooled_refs = 0usize;
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
-        if !package::is_xml_part(pkg, &e.name) {
+    for (entry_idx, e) in pkg.entries.iter().enumerate() {
+        if e.is_dir || !package::is_xml_part(pkg, &e.name) {
             continue;
         }
         let l = e.name.to_ascii_lowercase();
@@ -1499,8 +1892,9 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             }
             continue;
         }
-        let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let Some((mut scanned, invalid_char)) = take_scan(e, role, ready.get_mut(entry_idx).and_then(Option::take), acc) else {
+            continue;
+        };
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
         if append_note_items(&mut note_listings, &mut special_notes, &e.name, scanned.note_listings, scanned.special_notes, acc.limits.facts) {
@@ -1590,7 +1984,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                 refs.push((e.name.clone(), scanned.refs));
             }
         }
-        if let Some(desc) = scan::invalid_literal_char(text) {
+        if let Some(desc) = invalid_char {
             acc.add("XML-INVALID-CHAR", Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
@@ -2117,7 +2511,7 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
 /// Classify the story parts from their effective content type and the relationships that reach
 /// them, never from their file names or folder. A comments part stored under an unusual name is
 /// still found when a comments relationship or the comments content type names it.
-fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
+pub(crate) fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     observation_contract! {
         rules: "-";
         collections: "field.content_types*1,field.entries*1,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
@@ -4650,8 +5044,8 @@ mod budget_tests {
     /// Exercise document diagnostics on DTD fixtures independently of the prolog policy.
     fn document_check_report(bytes: &[u8]) -> Report {
         let mut acc = Acc::default();
-        let pkg = package::load(bytes, &mut acc).unwrap();
-        check_document(&pkg, &mut acc);
+        let pkg = package::load(bytes, &mut acc, None).unwrap();
+        check_document(&pkg, &mut acc, None);
         acc.finish()
     }
 
@@ -5762,7 +6156,7 @@ mod budget_tests {
             ("[trash]/beef.dat", vec![0xff; 4]),
         ];
         let zip = tiny_zip(&entries);
-        let pkg = package::load(&zip, &mut Acc::default()).unwrap();
+        let pkg = package::load(&zip, &mut Acc::default(), None).unwrap();
         let mut control = Acc::default();
         check_content_types(&pkg, &mut control);
         assert_eq!(control.coverage, ["CT-UNDECLARED: part [trash]/beef.dat has no effective content type"]);
@@ -6615,7 +7009,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
             ("word/extra.xml", document()),
         ]);
-        let mut pkg = package::load(&zip, &mut Acc::default()).unwrap();
+        let mut pkg = package::load(&zip, &mut Acc::default(), None).unwrap();
         let mut control = Acc::default();
         check_dup_main(&pkg, &mut control);
         assert_eq!(control.coverage.len(), 1);
@@ -6648,7 +7042,7 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
         ]);
         let mut acc = Acc::with_limits(Limits { part_bytes: 4096, ..Limits::default() });
-        let _ = package::load(&zip, &mut acc);
+        let _ = package::load(&zip, &mut acc, None);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(report.coverage_notes.iter().any(|n| n.contains("document.xml")), "{:?}", report.coverage_notes);
@@ -6659,7 +7053,7 @@ mod budget_tests {
     fn entry_cap_truncation_is_incomplete() {
         let zip = minimal_zip();
         let mut acc = Acc::with_limits(Limits { entries: 3, ..Limits::default() });
-        let _ = package::load(&zip, &mut acc);
+        let _ = package::load(&zip, &mut acc, None);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }
@@ -8178,8 +8572,8 @@ mod round5_completeness_tests {
             &(rel("settings", "settings.xml") + &rel("customXmlProps", "props.xml")),
         );
         let mut setup = Acc::default();
-        let pkg = package::load(&bytes, &mut setup).unwrap();
-        let xml = check_xml(&pkg, &mut setup);
+        let pkg = package::load(&bytes, &mut setup, None).unwrap();
+        let xml = check_xml(&pkg, &mut setup, None);
 
         let mut control = Acc::default();
         check_custom_xml(&pkg, &xml, &mut control);
@@ -8576,7 +8970,7 @@ mod round6_tests {
     fn round6_custom_glossary_does_not_create_owner_scope() {
         let bytes = fixture("urn:vendor/glossaryDocument", "application/octet-stream", b"payload");
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         eprintln!("custom glossary scope: {:?}", owner_scopes(&pkg));
         assert!(!matches!(pkg.glossary, Resolution::One(_)));
         assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Main("word/document.xml".into())]);
@@ -8592,7 +8986,7 @@ mod round6_tests {
             format!(r#"<w:glossaryDocument xmlns:w="{NS_W}"/>"#).as_bytes(),
         );
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         assert_eq!(
             (match &pkg.glossary {
                 Resolution::One(name) => Some(name.as_str()),
@@ -8609,7 +9003,7 @@ mod round6_tests {
         assert!(relationship_role(package::relationship_kind("urn:vendor/comments")).is_none());
         let bytes = fixture("urn:vendor/comments", "application/octet-stream", &[0xff]);
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         assert!(!pkg.xml_parts.contains("word/vendor.dat"));
         assert!(matches!(entry_by_name(&pkg, "word/vendor.dat"), Resolution::One(entry) if entry.decode_error.is_none()));
     }
@@ -8633,7 +9027,7 @@ mod round6_tests {
             for (namespace, expected) in [("urn:vendor", 1), (NS_R, 0)] {
                 let bytes = fixture(&format!("{namespace}/{kind}"), ct, b"payload");
                 let mut acc = Acc::default();
-                let pkg = package::load(&bytes, &mut acc).unwrap();
+                let pkg = package::load(&bytes, &mut acc, None).unwrap();
                 if kind == "image" {
                     check_typed_image_refs(
                         &pkg,
@@ -8658,7 +9052,7 @@ mod round6_tests {
         for (namespace, expected) in [("urn:vendor", false), (NS_R, true)] {
             let bytes = fixture(&format!("{namespace}/image"), "application/octet-stream", b"payload");
             let mut acc = Acc::default();
-            let pkg = package::load(&bytes, &mut acc).unwrap();
+            let pkg = package::load(&bytes, &mut acc, None).unwrap();
             assert_eq!(relationship_targets(&pkg, "image").contains("word/vendor.dat"), expected);
         }
     }
@@ -9085,7 +9479,7 @@ mod round7_owner_discovery_tests {
         }
         let bytes = zip.finish().unwrap().into_inner();
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         assert_eq!(owner_scopes(&pkg), vec![OwnerContext::Fallback]);
         validate_bytes(&bytes)
     }

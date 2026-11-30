@@ -9,6 +9,7 @@ use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
 use crate::Acc;
+use crate::cache::{BlobId, FragKey, PartCache, SliceTap, TapMode, VerifyState, capture_raw_span};
 use crate::resolution::Resolution;
 use crate::scan::ParseGuard;
 
@@ -84,6 +85,11 @@ pub(crate) struct Entry {
     /// that failed strict decoding). Cross-part checks that would conclude *absence* from this
     /// part's content must skip instead: absence is not established from unavailable content.
     pub content_unavailable: bool,
+    /// Content identity of the entry's stored data and its decompressed length, when read through
+    /// the part cache's verified span path.
+    pub blob: Option<(BlobId, u64)>,
+    /// A cached scan fragment replacing decompression and scanning for a scan-only part.
+    pub cached: Option<std::sync::Arc<crate::cache::Fragment>>,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -255,12 +261,13 @@ pub(crate) struct Package {
     pub identity_incomplete: bool,
 }
 
-/// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding): every other problem becomes a finding or a coverage note.
-pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
+/// Load a zip into the package model, optionally through a shared [`PartCache`]. Returns `None`
+/// only when the input is not a readable zip (after a `PKG-NOT-ZIP` finding): every other problem
+/// becomes a finding or a coverage note.
+pub(crate) fn load(bytes: &[u8], acc: &mut Acc, cache: Option<&PartCache>) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -268,7 +275,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
 
     acc.ran("PKG-NOT-ZIP");
-    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+    let (src, tap) = SliceTap::new(bytes);
+    let Ok(mut zip) = zip::ZipArchive::new(src) else {
         acc.add("PKG-NOT-ZIP", None, "the input is not a readable zip archive".to_string());
         return None;
     };
@@ -280,6 +288,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let limit = zip.len().min(limits.entries);
     let mut entries = Vec::new();
+    let mut deferred: Vec<Deferred> = Vec::new();
     let mut total: u64 = 0;
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
@@ -333,37 +342,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
             entries.push(blank_entry(name, false));
             continue;
         }
-        let remaining_total = limits.total_bytes.saturating_sub(total);
-        let read_cap = limits.part_bytes.min(remaining_total);
-        let mut buf = Vec::with_capacity(size.min(read_cap).min(1 << 20) as usize);
-        match (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
-            Ok(_) if buf.len() as u64 > limits.part_bytes => {
-                total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-            Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
-                total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-            Ok(_) => {
-                total = total.saturating_add(buf.len() as u64);
-                entries.push(text_entry(name, buf));
-            }
-            Err(_) => {
-                // Count partially decompressed bytes from corrupt streams against the package
-                // decompression budget so repeated failing entries cannot exceed total_bytes.
-                total = total.saturating_add(buf.len() as u64);
-                // Any part whose content could not be read leaves the run INCOMPLETE: a check that
-                // depended on it could not run. (This subsumes the old main-part special case.)
-                acc.note(format!("part {name} could not be decompressed and was not checked"));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-        }
+        let Some(cache) = cache.filter(|_| cacheable_name(&name)) else {
+            inflate_entry(&mut f, name, size, &limits, &mut total, &mut entries, acc);
+            continue;
+        };
+        let method = f.compression();
+        let crc32 = f.crc32();
+        drop(f);
+        let at = CachedRead { index: i, name, size, method, crc32 };
+        let mut ctx = CacheLoadCtx { limits, total: &mut total, entries: &mut entries, deferred: &mut deferred, acc };
+        load_through_cache(bytes, &mut zip, &tap, at, cache, &mut ctx);
     }
 
     let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
@@ -476,7 +464,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let reachable = reachability(&rels, main_name);
-    Some(Package {
+    let mut pkg = Package {
         entries,
         collapsed_names,
         content_types,
@@ -489,7 +477,245 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         xml_parts,
         entries_truncated,
         identity_incomplete: unknown_unreadable,
-    })
+    };
+    if let Some(cache) = cache
+        && !deferred.is_empty()
+    {
+        resolve_deferred(&mut zip, &tap, &mut pkg, deferred, cache, acc);
+    }
+    Some(pkg)
+}
+
+/// Archive metadata about one entry for the cache read path.
+struct CachedRead {
+    index: usize,
+    name: String,
+    size: u64,
+    method: zip::CompressionMethod,
+    crc32: u32,
+}
+
+/// Mutable state threaded through [`load_through_cache`].
+struct CacheLoadCtx<'a> {
+    limits: crate::Limits,
+    total: &'a mut u64,
+    entries: &'a mut Vec<Entry>,
+    deferred: &'a mut Vec<Deferred>,
+    acc: &'a mut Acc,
+}
+
+/// An entry whose decompression the load loop deferred because the cache holds a fragment for its
+/// exact bytes and name. Holds only the byte span in the borrowed input slice (no payload copy).
+struct Deferred {
+    pos: usize,
+    index: usize,
+    start: u64,
+    end: u64,
+    method: zip::CompressionMethod,
+    crc32: u32,
+    blob: BlobId,
+    len: u64,
+}
+
+/// Names eligible for the part cache: `*.xml` parts other than `[Content_Types].xml`, and never
+/// anything under `word/media/`. `.rels` and all media files (images, binaries, SVGs) bypass the
+/// cache completely.
+fn cacheable_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".xml") && l != "[content_types].xml" && !l.starts_with("word/media/")
+}
+
+/// Decompress one entry within the per-part and package-total byte limits and push it to `entries`.
+fn inflate_entry<R: Read>(
+    f: &mut R,
+    name: String,
+    size: u64,
+    limits: &crate::Limits,
+    total: &mut u64,
+    entries: &mut Vec<Entry>,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "bounded entry decompression into Package::entries; enforces part_bytes and total_bytes";
+        loss: "part_bytes, total_bytes, or corrupt deflate stream";
+        fallback: "marks run Incomplete and records a blank entry with unavailable content";
+        package_loss: "independent";
+    }
+
+    let remaining_total = limits.total_bytes.saturating_sub(*total);
+    let read_cap = limits.part_bytes.min(remaining_total);
+    let mut buf = Vec::with_capacity(size.min(read_cap).min(1 << 20) as usize);
+    match f.take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
+        Ok(_) if buf.len() as u64 > limits.part_bytes => {
+            *total = total.saturating_add(buf.len() as u64);
+            acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
+            acc.set_incomplete();
+            entries.push(blank_entry(name, false));
+        }
+        Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
+            *total = total.saturating_add(buf.len() as u64);
+            acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+            acc.set_incomplete();
+            entries.push(blank_entry(name, false));
+        }
+        Ok(_) => {
+            *total = total.saturating_add(buf.len() as u64);
+            entries.push(text_entry(name, buf));
+        }
+        Err(_) => {
+            *total = total.saturating_add(buf.len() as u64);
+            acc.note(format!("part {name} could not be decompressed and was not checked"));
+            acc.set_incomplete();
+            entries.push(blank_entry(name, false));
+        }
+    }
+}
+
+/// Fallback when an archive entry opened once fails to reopen on the cache path.
+fn unreopened(name: String, entries: &mut Vec<Entry>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "reopen error fallback during cached package load";
+        loss: "entry could not be reopened";
+        fallback: "marks run Incomplete and records a blank entry with unavailable content";
+        package_loss: "independent";
+    }
+
+    acc.note(format!("part {name} could not be decompressed and was not checked"));
+    acc.set_incomplete();
+    entries.push(blank_entry(name, false));
+}
+
+/// Observe one cacheable entry's compressed byte span once, hash it directly from `bytes`, and
+/// either defer decompression (when cached and within the package's `total_bytes` budget) or
+/// decompress while verifying every read stays inside the hashed span.
+fn load_through_cache(
+    bytes: &[u8],
+    zip: &mut zip::ZipArchive<SliceTap<'_>>,
+    tap: &std::rc::Rc<std::cell::Cell<TapMode>>,
+    at: CachedRead,
+    cache: &PartCache,
+    ctx: &mut CacheLoadCtx<'_>,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bytes*1,field.deferred*1,field.entries*9";
+        scope: "read-once hashed entry loading for PartCache; preserves exact byte limits";
+        loss: "span capture failure, cache miss, or verify-span violation";
+        fallback: "falls back to uncached inflation without attaching a blob identity";
+        package_loss: "independent";
+    }
+
+    let span = capture_raw_span(zip, at.index, tap).and_then(|(start, end)| {
+        let s = usize::try_from(start).ok()?;
+        let e = usize::try_from(end).ok()?;
+        Some((start, end, bytes.get(s..e)?))
+    });
+    if let Some((start, end, raw)) = span {
+        let blob = BlobId::of(raw, at.method, at.crc32);
+        if let Some(len) = cache.decompressed_len(&blob, &at.name, ctx.limits.part_bytes)
+            && len <= ctx.limits.part_bytes
+            && ctx.total.saturating_add(len) <= ctx.limits.total_bytes
+        {
+            *ctx.total = ctx.total.saturating_add(len);
+            ctx.deferred.push(Deferred {
+                pos: ctx.entries.len(),
+                index: at.index,
+                start,
+                end,
+                method: at.method,
+                crc32: at.crc32,
+                blob: blob.clone(),
+                len,
+            });
+            let mut e = blank_entry(at.name, false);
+            e.content_unavailable = false;
+            e.blob = Some((blob, len));
+            ctx.entries.push(e);
+            return;
+        }
+        let before = ctx.entries.len();
+        match zip.by_index(at.index) {
+            Ok(mut f) => {
+                let same_header = f.compression() == at.method && f.crc32() == at.crc32;
+                tap.set(TapMode::Verify(VerifyState { start, end, outside: !same_header }));
+                inflate_entry(&mut f, at.name, at.size, &ctx.limits, ctx.total, ctx.entries, ctx.acc);
+            }
+            Err(_) => unreopened(at.name, ctx.entries, ctx.acc),
+        }
+        let clean = matches!(tap.take(), TapMode::Verify(ver) if !ver.outside);
+        if clean
+            && ctx.entries.len() == before + 1
+            && let Some(e) = ctx.entries.last_mut()
+            && e.decoded.is_some()
+            && let Some(decompressed) = &e.bytes
+        {
+            e.blob = Some((blob, decompressed.len() as u64));
+        }
+    } else {
+        match zip.by_index(at.index) {
+            Ok(mut f) => inflate_entry(&mut f, at.name, at.size, &ctx.limits, ctx.total, ctx.entries, ctx.acc),
+            Err(_) => unreopened(at.name, ctx.entries, ctx.acc),
+        }
+    }
+}
+
+/// Resolve deferred entries once content types, relationships, and story roles are known: scan-only
+/// parts take their cached fragment without decompression; all other deferred parts decompress from
+/// their verified span exactly as the load loop would have.
+fn resolve_deferred(
+    zip: &mut zip::ZipArchive<SliceTap<'_>>,
+    tap: &std::rc::Rc<std::cell::Cell<TapMode>>,
+    pkg: &mut Package,
+    deferred: Vec<Deferred>,
+    cache: &PartCache,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entries*3,type.Vec*3";
+        scope: "post-classification deferred cache resolution; scan-only hits skip inflate, others decompress verbatim";
+        loss: "role mismatch or non-scan-only target";
+        fallback: "decompresses the entry from its verified span into Package::entries";
+        package_loss: "independent";
+    }
+
+    let limits = acc.limits;
+    let roles = crate::story_roles(pkg);
+    for d in deferred {
+        let Some(name) = pkg.entries.get(d.pos).map(|e| e.name.clone()) else { continue };
+        if is_xml_part(pkg, &name) && crate::scan_only_part(pkg, &name) {
+            let role = roles.get(&name.to_ascii_lowercase()).copied().unwrap_or_default();
+            let key = FragKey::new(role, &limits, acc.unknown_unreadable_seed());
+            if let Some(fragment) = cache.lookup(&d.blob, &name, limits.part_bytes, &key, true)
+                && let Some(e) = pkg.entries.get_mut(d.pos)
+            {
+                e.cached = Some(fragment);
+                continue;
+            }
+        }
+        let mut out: Vec<Entry> = Vec::with_capacity(1);
+        let mut local_total = 0u64;
+        match zip.by_index(d.index) {
+            Ok(mut f) => {
+                let same_header = f.compression() == d.method && f.crc32() == d.crc32;
+                tap.set(TapMode::Verify(VerifyState { start: d.start, end: d.end, outside: !same_header }));
+                inflate_entry(&mut f, name.clone(), d.len, &limits, &mut local_total, &mut out, acc);
+            }
+            Err(_) => unreopened(name.clone(), &mut out, acc),
+        }
+        let clean = matches!(tap.take(), TapMode::Verify(ver) if !ver.outside);
+        let Some(mut e) = out.pop() else { continue };
+        if clean && local_total == d.len && e.decoded.is_some() {
+            e.blob = Some((d.blob, d.len));
+        }
+        if let Some(slot) = pkg.entries.get_mut(d.pos) {
+            *slot = e;
+        }
+    }
 }
 
 fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambiguous: bool, discovery_complete: bool) -> Resolution<String> {
@@ -585,7 +811,7 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
 /// unavailable (a directory has no content to be unavailable).
 fn blank_entry(name: String, is_dir: bool) -> Entry {
-    Entry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
+    Entry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir, blob: None, cached: None }
 }
 
 /// A file entry whose bytes are held: text parts are decoded once, strictly. A decode failure means
@@ -609,7 +835,7 @@ fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
         (None, None)
     };
     let content_unavailable = decode_error.is_some();
-    Entry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
+    Entry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable, blob: None, cached: None }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).
@@ -978,9 +1204,9 @@ struct CentralDirectory<'a> {
 }
 
 /// Reject disputed directory identities before deriving duplicates or absence from them.
-fn reader_checked_directory<'a>(
+fn reader_checked_directory<'a, R: Read + std::io::Seek>(
     bytes: &'a [u8],
-    zip: &zip::ZipArchive<Cursor<&[u8]>>,
+    zip: &zip::ZipArchive<R>,
     limit: usize,
     acc: &mut Acc,
 ) -> (Option<CentralDirectory<'a>>, bool) {
@@ -1011,7 +1237,7 @@ fn reader_checked_directory<'a>(
 
 /// Compare the reader's exact decoded-name keys, before the package's slash trim.
 /// The reader retains one record per decoded name; collapse that same multiplicity here.
-fn directory_matches_reader(dir: &CentralDirectory, zip: &zip::ZipArchive<Cursor<&[u8]>>) -> bool {
+fn directory_matches_reader<R: Read + std::io::Seek>(dir: &CentralDirectory, zip: &zip::ZipArchive<R>) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.decoded_names*1,type.HashSet*1";
