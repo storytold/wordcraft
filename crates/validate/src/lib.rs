@@ -6307,7 +6307,10 @@ mod budget_tests {
         assert_eq!(cell(&format!("q:p {q}")).verdict, Verdict::Incomplete);
         let math = |wrapper: &str| story(&format!(r#"<w:p><{wrapper} xmlns:q="urn:&year;"><m:f/></{wrapper}></w:p>"#));
         assert_eq!(rules(&math("q:vendor")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:gc")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:wrap")), ["MATH-PLACEMENT"]);
         assert_eq!(math("q:num").verdict, Verdict::Incomplete);
+        assert_eq!(math("q:deg").verdict, Verdict::Incomplete);
         // The same holds where a block level or a deletion is decided by an ancestor: undecided, never silent.
         let deleted = |wrapper: &str| {
             let name = wrapper.split(' ').next().unwrap_or_default();

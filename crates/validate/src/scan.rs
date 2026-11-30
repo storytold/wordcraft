@@ -3028,134 +3028,138 @@ fn attr_unknown(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, local: 
     })
 }
 
-/// The local names of Office Math (ECMA-376 Part 1 §22.1.2) elements: an unresolved ancestor is a possible math
-/// ancestor of a stray `m:*` element only when it is named like one.
+/// The 124 local names of Office Math (ECMA-376 Part 1 §22.1.2, `shared-math.xsd`) elements,
+/// in ASCII-sorted order: an unresolved ancestor is a possible math ancestor of a stray `m:*`
+/// element only when it is named like one.
+const OMML_NAMES: &[&str] = &[
+    "acc",
+    "accPr",
+    "aln",
+    "alnScr",
+    "argPr",
+    "argSz",
+    "bar",
+    "barPr",
+    "baseJc",
+    "begChr",
+    "borderBox",
+    "borderBoxPr",
+    "box",
+    "boxPr",
+    "brk",
+    "brkBin",
+    "brkBinSub",
+    "cGp",
+    "cGpRule",
+    "cSp",
+    "chr",
+    "count",
+    "ctrlPr",
+    "d",
+    "dPr",
+    "defJc",
+    "deg",
+    "degHide",
+    "den",
+    "diff",
+    "dispDef",
+    "e",
+    "endChr",
+    "eqArr",
+    "eqArrPr",
+    "f",
+    "fName",
+    "fPr",
+    "func",
+    "funcPr",
+    "groupChr",
+    "groupChrPr",
+    "grow",
+    "hideBot",
+    "hideLeft",
+    "hideRight",
+    "hideTop",
+    "intLim",
+    "interSp",
+    "intraSp",
+    "jc",
+    "lMargin",
+    "lim",
+    "limLoc",
+    "limLow",
+    "limLowPr",
+    "limUpp",
+    "limUppPr",
+    "lit",
+    "m",
+    "mPr",
+    "mathFont",
+    "mathPr",
+    "maxDist",
+    "mc",
+    "mcJc",
+    "mcPr",
+    "mcs",
+    "mr",
+    "nary",
+    "naryLim",
+    "naryPr",
+    "noBreak",
+    "nor",
+    "num",
+    "oMath",
+    "oMathPara",
+    "oMathParaPr",
+    "objDist",
+    "opEmu",
+    "phant",
+    "phantPr",
+    "plcHide",
+    "pos",
+    "postSp",
+    "preSp",
+    "r",
+    "rMargin",
+    "rPr",
+    "rSp",
+    "rSpRule",
+    "rad",
+    "radPr",
+    "sPre",
+    "sPrePr",
+    "sSub",
+    "sSubPr",
+    "sSubSup",
+    "sSubSupPr",
+    "sSup",
+    "sSupPr",
+    "scr",
+    "sepChr",
+    "show",
+    "shp",
+    "smallFrac",
+    "strikeBLTR",
+    "strikeH",
+    "strikeTLBR",
+    "strikeV",
+    "sty",
+    "sub",
+    "subHide",
+    "sup",
+    "supHide",
+    "t",
+    "transp",
+    "type",
+    "vertJc",
+    "wrapIndent",
+    "wrapRight",
+    "zeroAsc",
+    "zeroDesc",
+    "zeroWid",
+];
+
 fn is_omml_name(local: &str) -> bool {
-    matches!(
-        local,
-        "acc"
-            | "accPr"
-            | "aln"
-            | "alnScr"
-            | "argPr"
-            | "argSz"
-            | "bar"
-            | "barPr"
-            | "baseJc"
-            | "begChr"
-            | "borderBox"
-            | "borderBoxPr"
-            | "box"
-            | "boxPr"
-            | "brk"
-            | "brkBin"
-            | "brkBinSub"
-            | "cGp"
-            | "cGpRule"
-            | "chr"
-            | "count"
-            | "cSp"
-            | "ctrlPr"
-            | "d"
-            | "degHide"
-            | "den"
-            | "diff"
-            | "dispDef"
-            | "dPr"
-            | "e"
-            | "endChr"
-            | "eqArr"
-            | "eqArrPr"
-            | "f"
-            | "fName"
-            | "fPr"
-            | "func"
-            | "funcPr"
-            | "gc"
-            | "groupChr"
-            | "groupChrPr"
-            | "grow"
-            | "hideBot"
-            | "hideLeft"
-            | "hideRight"
-            | "hideTop"
-            | "interSp"
-            | "intLim"
-            | "intraSp"
-            | "jc"
-            | "lim"
-            | "limLoc"
-            | "limLow"
-            | "limLowPr"
-            | "limUpp"
-            | "limUppPr"
-            | "lit"
-            | "lMargin"
-            | "m"
-            | "mathFont"
-            | "mathPr"
-            | "maxDist"
-            | "mc"
-            | "mcJc"
-            | "mcPr"
-            | "mcs"
-            | "mPr"
-            | "mr"
-            | "nary"
-            | "naryLim"
-            | "naryPr"
-            | "noBreak"
-            | "nor"
-            | "num"
-            | "objDist"
-            | "oMath"
-            | "oMathPara"
-            | "oMathParaPr"
-            | "opEmu"
-            | "phant"
-            | "phantPr"
-            | "plcHide"
-            | "pos"
-            | "postSp"
-            | "preSp"
-            | "r"
-            | "rad"
-            | "radPr"
-            | "rMargin"
-            | "rPr"
-            | "rSp"
-            | "rSpRule"
-            | "scr"
-            | "sepChr"
-            | "show"
-            | "shp"
-            | "smallFrac"
-            | "sPre"
-            | "sPrePr"
-            | "sSub"
-            | "sSubPr"
-            | "sSubSup"
-            | "sSubSupPr"
-            | "sSup"
-            | "sSupPr"
-            | "strikeBLTR"
-            | "strikeH"
-            | "strikeTLBR"
-            | "strikeV"
-            | "sty"
-            | "sub"
-            | "subHide"
-            | "sup"
-            | "supHide"
-            | "t"
-            | "transp"
-            | "type"
-            | "vertJc"
-            | "wrap"
-            | "zeroAsc"
-            | "zeroDesc"
-            | "zeroWid"
-    )
+    OMML_NAMES.binary_search(&local).is_ok()
 }
 
 fn unresolved_roles(id: &ElemId) -> u8 {
@@ -4975,5 +4979,21 @@ mod tests {
         let found = next_named_entity_ref(&text, 0);
         assert_eq!(found, Some(("target", text.len())));
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "scanning took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn omml_name_list_matches_ecma_376_shared_math_elements() {
+        // Strictly ascending so binary_search is valid and duplicates are impossible.
+        assert!(OMML_NAMES.windows(2).all(|w| w[0] < w[1]));
+        let mut expected: Vec<&str> = crate::model::ELEMENTS.iter().filter_map(|el| el.name.strip_prefix("m:")).collect();
+        expected.sort_unstable();
+        assert_eq!(expected.len(), 124, "ECMA-376 Part 1 §22.1.2 defines 124 OMML elements");
+        assert_eq!(OMML_NAMES, expected.as_slice());
+        for name in ["defJc", "deg", "wrapIndent", "wrapRight"] {
+            assert!(is_omml_name(name), "ECMA-376 OMML element {name} must be recognised");
+        }
+        for bogus in ["gc", "wrap"] {
+            assert!(!is_omml_name(bogus), "non-ECMA name {bogus} must not be recognised as OMML");
+        }
     }
 }
