@@ -577,12 +577,7 @@ fn compare_last_section(doc: &mut Document, revised_last: &wordcraft_doc::Sectio
 /// Build a whole-paragraph alternative for tracked section reconciliation: clones `para`,
 /// optionally strips foreign revision metadata (for revised paragraphs), installs `section`, and
 /// marks every run and the paragraph mark via `mark_fn`.
-fn make_para_alt(
-    para: &Paragraph,
-    section: Option<wordcraft_doc::SectionProps>,
-    strip_revs: bool,
-    mark_fn: &dyn Fn(&mut CharProps),
-) -> Arc<Block> {
+fn make_para_alt(para: &Paragraph, section: Option<wordcraft_doc::SectionProps>, strip_revs: bool, mark_fn: &dyn Fn(&mut CharProps)) -> Arc<Block> {
     let mut blk = Block::Para(para.clone());
     if strip_revs {
         strip_block_revisions(&mut blk);
