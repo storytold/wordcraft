@@ -703,15 +703,26 @@ impl Document {
     }
 
     /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
+    ///
+    /// Returns one past the largest in-use shape id; if `u32::MAX` is already in use, falls back
+    /// via [`free_id`] to the smallest unused non-zero id (or `0` only if every non-zero `u32` id
+    /// is taken).
     pub fn next_shape_id(&self) -> u32 {
-        let mut max = 0u32;
+        let mut largest: Option<u32> = None;
+        let mut used: Vec<u32> = Vec::new();
+        let mut record = |id: u32| {
+            if id != 0 {
+                largest = largest.max(Some(id));
+                used.push(id);
+            }
+        };
         let mut see = |o: &InlineObject| match o {
-            InlineObject::Shape { extra, .. } => max = max.max(extra.id),
+            InlineObject::Shape { extra, .. } => record(extra.id),
             InlineObject::Group { children, .. } => {
                 let mut todo: Vec<&InlineObject> = children.iter().map(|c| &c.obj).collect();
                 while let Some(obj) = todo.pop() {
                     match obj {
-                        InlineObject::Shape { extra, .. } => max = max.max(extra.id),
+                        InlineObject::Shape { extra, .. } => record(extra.id),
                         InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
                         _ => {}
                     }
@@ -724,7 +735,7 @@ impl Document {
                 edit::each_para(b, 0, &mut |p| p.objects.iter().for_each(&mut see));
             }
         }
-        max.saturating_add(1).max(1)
+        free_id(largest, used.into_iter(), 1).unwrap_or(0)
     }
 
     /// Change every inline object in every story (paragraphs inside tables too), copying only

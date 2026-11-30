@@ -890,9 +890,43 @@ fn next_shape_id_preserves_flat_group_and_ungrouped_allocation() {
     d.insert_object(&Pos::body(0, 0), group_of(vec![shape_with_id(12, None), shape_with_id(4, None)]), &CharProps::default()).unwrap();
     assert_eq!(d.next_shape_id(), 13);
 
-    // Saturating upper bound is preserved.
+    // At u32::MAX, overflow falls back to an unused non-zero id rather than reissuing u32::MAX.
     d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(u32::MAX, None)), &CharProps::default()).unwrap();
+    let id = d.next_shape_id();
+    assert_ne!(id, 0);
+    for used in [3, 4, 7, 12, u32::MAX] {
+        assert_ne!(id, used);
+    }
+    assert_eq!(id, 1);
+}
+
+#[test]
+fn next_shape_id_avoids_reissuing_u32_max_on_overflow() {
+    // Non-overflow boundary: u32::MAX - 1 still advances to u32::MAX.
+    let mut d = Document::from_text("body");
+    d.insert_object(&Pos::body(0, 0), shape_with_id(u32::MAX - 1, None), &CharProps::default()).unwrap();
     assert_eq!(d.next_shape_id(), u32::MAX);
+
+    // Once u32::MAX is in use inside a nested group, allocator must not reissue any in-use id.
+    let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("hdr", CharProps::default()))]);
+    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0 };
+    d.insert_object(&Pos::body(0, 0), shape_with_id(1, None), &CharProps::default()).unwrap();
+    d.insert_object(&at_hdr, nested_group_of(2, shape_with_id(2, None)), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group_of(3, shape_with_id(u32::MAX, None)), &CharProps::default()).unwrap();
+
+    let in_use = [1, 2, u32::MAX - 1, u32::MAX];
+    let first = d.next_shape_id();
+    assert_ne!(first, 0);
+    assert!(!in_use.contains(&first), "reissued in-use shape id {first}");
+    assert_eq!(first, 3);
+
+    // Using the returned id advances to the next unused id rather than repeating it.
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(first, None)), &CharProps::default()).unwrap();
+    let second = d.next_shape_id();
+    assert_ne!(second, 0);
+    assert_ne!(second, first);
+    assert!(!in_use.contains(&second), "reissued in-use shape id {second}");
+    assert_eq!(second, 4);
 }
 
 #[test]
