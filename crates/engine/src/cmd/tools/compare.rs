@@ -491,9 +491,7 @@ impl HeaderFooterMap {
     fn slot_eq(&self, orig_id: Option<u32>, rev_id: Option<u32>, kind: wordcraft_doc::PartKind) -> bool {
         match (orig_id, rev_id) {
             (None, None) => true,
-            (Some(oid), Some(rid)) => {
-                self.orig_texts.get(&oid).filter(|(k, _)| *k == kind) == self.rev_texts.get(&rid).filter(|(k, _)| *k == kind)
-            }
+            (Some(oid), Some(rid)) => self.orig_texts.get(&oid).filter(|(k, _)| *k == kind) == self.rev_texts.get(&rid).filter(|(k, _)| *k == kind),
             _ => false,
         }
     }

@@ -6,6 +6,10 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
         fmt_revisions::resolve_para(&mut para.props, accept);
         para.touch();
     }
+    // `Paragraph::delete` copies the deleted run's formatting onto `para.mark` when emptying a
+    // paragraph (for interactive typing), which must not overwrite the paragraph's own mark when
+    // accepting a deletion or rejecting an insertion.
+    let saved_mark = para.mark.clone();
     let ranges: Vec<(usize, usize, bool, bool, bool)> = para
         .run_ranges()
         .filter(|(r, _)| r.end > from && r.start < to)
@@ -21,6 +25,10 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
                 fmt_revisions::resolve_char(c, accept);
             })?;
         }
+    }
+    if para.is_empty() && para.mark != saved_mark {
+        para.mark = saved_mark;
+        para.touch();
     }
     Ok(())
 }
