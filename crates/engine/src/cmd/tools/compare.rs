@@ -553,50 +553,103 @@ fn make_carrier_alt(para: &Paragraph, section: wordcraft_doc::SectionProps, stri
     Arc::new(marked)
 }
 
-/// Whether header/footer part `id` exists in `parts` and contains only plain text paragraphs
-/// (no tables, pictures, text boxes, fields, or other inline objects).
-fn part_is_text_only(parts: &BTreeMap<u32, wordcraft_doc::Part>, id: u32) -> bool {
-    parts.get(&id).is_some_and(|part| {
-        matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)
-            && part.blocks.iter().all(|b| matches!(&**b, Block::Para(p) if p.objects.is_empty()))
-    })
+/// Collect every section's properties in document order: all intermediate paragraph breaks in
+/// `blocks`, followed by `last_section`.
+fn document_sections<'a>(blocks: &'a [Arc<Block>], last_section: &'a wordcraft_doc::SectionProps) -> Vec<&'a wordcraft_doc::SectionProps> {
+    blocks.iter().filter_map(|b| b.as_para().and_then(|p| p.section.as_deref())).chain(std::iter::once(last_section)).collect()
 }
 
-/// Whether every explicit header/footer part referenced by `s` is text-only.
-fn section_parts_are_text_only(parts: &BTreeMap<u32, wordcraft_doc::Part>, s: &wordcraft_doc::SectionProps) -> bool {
-    [s.headers.default, s.headers.first, s.headers.even, s.footers.default, s.footers.first, s.footers.even]
-        .into_iter()
-        .flatten()
-        .all(|id| part_is_text_only(parts, id))
+/// Whether a header/footer part contains only plain text paragraphs (no tables, pictures, text
+/// boxes, fields, or other inline objects).
+fn header_footer_part_is_text_only(part: &wordcraft_doc::Part) -> bool {
+    matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)
+        && part.blocks.iter().all(|b| matches!(&**b, Block::Para(p) if p.objects.is_empty()))
 }
 
-/// Whether every header/footer part directly owned by `relocated` or `following`, or inherited by
-/// `relocated` from `prior_secs` via link-to-previous, is text-only.
-fn side_affected_parts_text_only<'a>(
-    parts: &BTreeMap<u32, wordcraft_doc::Part>,
-    prior_secs: impl DoubleEndedIterator<Item = &'a wordcraft_doc::SectionProps>,
-    relocated: &wordcraft_doc::SectionProps,
-    following: &wordcraft_doc::SectionProps,
+/// Whether every header/footer part in a document — both every explicit slot referenced by any
+/// section and every `Header`/`Footer` part stored in `parts` — exists and is text-only.
+fn all_section_parts_text_only(parts: &BTreeMap<u32, wordcraft_doc::Part>, sections: &[&wordcraft_doc::SectionProps]) -> bool {
+    let referenced_ok = sections.iter().all(|s| {
+        [s.headers.default, s.headers.first, s.headers.even, s.footers.default, s.footers.first, s.footers.even]
+            .into_iter()
+            .flatten()
+            .all(|id| parts.get(&id).is_some_and(header_footer_part_is_text_only))
+    });
+    let stored_ok = parts
+        .values()
+        .filter(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        .all(header_footer_part_is_text_only);
+    referenced_ok && stored_ok
+}
+
+/// Whether header and footer assignments are identical across every section (including
+/// `last_section`) and every slot (`default`, `first`, `even`):
+/// - Linked (`None`) vs explicit (`Some`) matches per slot (catches removal, addition, tail
+///   removal, and link/unlink).
+/// - Explicit part IDs form a 1-to-1 bijection across the whole document (catches re-homing,
+///   selecting an already-existing shared part for the moved break, merging independent parts into
+///   a shared part, or splitting a shared part).
+/// - Each paired part exists with the expected kind and has identical content (`op == rp`,
+///   catches header/footer text or formatting edits).
+fn headers_and_footers_identical(
+    orig_parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    orig_sections: &[&wordcraft_doc::SectionProps],
+    rev_parts: &BTreeMap<u32, wordcraft_doc::Part>,
+    rev_sections: &[&wordcraft_doc::SectionProps],
 ) -> bool {
-    if !section_parts_are_text_only(parts, relocated) || !section_parts_are_text_only(parts, following) {
+    if orig_sections.len() != rev_sections.len() {
         return false;
     }
-    let mut prev_h = wordcraft_doc::section::HeaderSet::default();
-    let mut prev_f = wordcraft_doc::section::HeaderSet::default();
-    for s in prior_secs.rev() {
-        prev_h.default = prev_h.default.or(s.headers.default);
-        prev_h.first = prev_h.first.or(s.headers.first);
-        prev_h.even = prev_h.even.or(s.headers.even);
-        prev_f.default = prev_f.default.or(s.footers.default);
-        prev_f.first = prev_f.first.or(s.footers.first);
-        prev_f.even = prev_f.even.or(s.footers.even);
+    let mut orig_to_rev: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut rev_to_orig: BTreeMap<u32, u32> = BTreeMap::new();
+    for (os, rs) in orig_sections.iter().zip(rev_sections.iter()) {
+        let slots = [
+            (wordcraft_doc::PartKind::Header, os.headers.default, rs.headers.default),
+            (wordcraft_doc::PartKind::Header, os.headers.first, rs.headers.first),
+            (wordcraft_doc::PartKind::Header, os.headers.even, rs.headers.even),
+            (wordcraft_doc::PartKind::Footer, os.footers.default, rs.footers.default),
+            (wordcraft_doc::PartKind::Footer, os.footers.first, rs.footers.first),
+            (wordcraft_doc::PartKind::Footer, os.footers.even, rs.footers.even),
+        ];
+        for (kind, o_slot, r_slot) in slots {
+            match (o_slot, r_slot) {
+                (None, None) => {}
+                (Some(oid), Some(rid)) => {
+                    if let Some(&mapped) = orig_to_rev.get(&oid) {
+                        if mapped != rid {
+                            return false;
+                        }
+                    } else {
+                        if rev_to_orig.contains_key(&rid) {
+                            return false;
+                        }
+                        let (Some(op), Some(rp)) = (orig_parts.get(&oid), rev_parts.get(&rid)) else {
+                            return false;
+                        };
+                        if op.kind != kind || rp.kind != kind || op != rp {
+                            return false;
+                        }
+                        orig_to_rev.insert(oid, rid);
+                        rev_to_orig.insert(rid, oid);
+                    }
+                }
+                _ => return false,
+            }
+        }
     }
-    let check_set = |rel: wordcraft_doc::section::HeaderSet, prev: wordcraft_doc::section::HeaderSet| {
-        [(rel.default, prev.default), (rel.first, prev.first), (rel.even, prev.even)]
-            .into_iter()
-            .all(|(r, p)| r.is_some() || p.is_none_or(|id| part_is_text_only(parts, id)))
-    };
-    check_set(relocated.headers, prev_h) && check_set(relocated.footers, prev_f)
+    true
+}
+
+/// Whether a paragraph carries any tracked revision metadata (on runs, paragraph mark, paragraph
+/// properties, or section break).
+fn para_has_revisions(p: &Paragraph) -> bool {
+    p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+        || p.mark.ins.is_some()
+        || p.mark.del.is_some()
+        || p.mark.fmt_change.is_some()
+        || p.props.fmt_change.is_some()
+        || p.props.num_change.is_some()
+        || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
 }
 
 /// Verified single section-break relocation that satisfies the structural gate.
@@ -610,25 +663,34 @@ struct GatedRelocation<'a> {
     needs_split_groups: bool,
 }
 
+/// Inputs to [`check_relocation_gate`].
+struct GateInput<'a, 'b> {
+    doc: &'b Document,
+    old: &'b [Arc<Block>],
+    revised: &'b Document,
+    new: &'b [Arc<Block>],
+    out: &'b [Arc<Block>],
+    origins: &'b [BlockOrigin<'a>],
+    deleted_breaks: &'b [(usize, &'a wordcraft_doc::SectionProps)],
+    inserted_breaks: &'b [(usize, &'a wordcraft_doc::SectionProps)],
+}
+
 /// Evaluate the structural gate for section-break relocation reconciliation. Returns `Some` only
 /// when ALL conditions hold for the entire comparison:
 /// 1. Exactly one relocated break (one deleted break carrier and one inserted break carrier).
 /// 2. No tables anywhere in either document body.
-/// 3. All header/footer parts of affected sections on both sides are text-only.
+/// 3. Document-wide text-only section parts: every header/footer part in either document (involved
+///    or unrelated) contains only plain text paragraphs with no inline objects.
 /// 4. No multi-break re-homing (no other section deletions/insertions, and no intervening break
 ///    strictly between the relocated endpoints).
-/// 5. No genuine section removal (equal section counts in both documents).
-/// 6. Base-resolver exactness preconditions hold so the unmodified base resolver reproduces both
-///    endpoints without invoking `remove_section_break` or leaving trailing empty paragraphs.
-fn check_relocation_gate<'a>(
-    doc: &Document,
-    old: &[Arc<Block>],
-    new: &[Arc<Block>],
-    revised: &Document,
-    origins: &[BlockOrigin<'a>],
-    deleted_breaks: &[(usize, &'a wordcraft_doc::SectionProps)],
-    inserted_breaks: &[(usize, &'a wordcraft_doc::SectionProps)],
-) -> Option<GatedRelocation<'a>> {
+/// 5. No genuine section addition/removal and identical header/footer assignments per slot across
+///    all sections (including `last_section`) by 1-to-1 part identity and content.
+/// 6. Base-resolver exactness preconditions hold: no empty join-side carrier, no styled empty
+///    carrier on either endpoint (nor non-default run formatting that would overwrite an empty
+///    carrier's default mark on resolution), and no terminal-paragraph involvement in the
+///    comparison's changes.
+fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocation<'a>> {
+    let &GateInput { doc, old, revised, new, out, origins, deleted_breaks, inserted_breaks } = input;
     // Conditions 1 & 4: exactly one deleted break and one inserted break.
     if deleted_breaks.len() != 1 || inserted_breaks.len() != 1 {
         return None;
@@ -639,10 +701,10 @@ fn check_relocation_gate<'a>(
         return None;
     }
 
-    // Condition 5: equal section counts (no genuine section addition or removal).
-    let orig_secs = old.iter().filter(|b| b.as_para().is_some_and(|p| p.section.is_some())).count() + 1;
-    let rev_secs = new.iter().filter(|b| b.as_para().is_some_and(|p| p.section.is_some())).count() + 1;
-    if orig_secs != rev_secs {
+    // Condition 5 (section count): equal section counts (no genuine section addition or removal).
+    let orig_sections = document_sections(old, &doc.last_section);
+    let rev_sections = document_sections(new, &revised.last_section);
+    if orig_sections.len() != rev_sections.len() {
         return None;
     }
 
@@ -657,19 +719,32 @@ fn check_relocation_gate<'a>(
         return None;
     }
 
-    // Condition 3: all header/footer parts of affected sections on both sides are text-only.
-    let prior_orig = origins.get(..lo)?.iter().filter_map(|o| o.orig_para().and_then(|p| p.section.as_deref()));
-    let following_orig = origins.get(hi + 1..)?.iter().find_map(|o| o.orig_para().and_then(|p| p.section.as_deref())).unwrap_or(&doc.last_section);
-    if !side_affected_parts_text_only(&doc.parts, prior_orig, orig_sec, following_orig) {
-        return None;
-    }
-    let prior_rev = origins.get(..lo)?.iter().filter_map(|o| o.rev_para().and_then(|p| p.section.as_deref()));
-    let following_rev = origins.get(hi + 1..)?.iter().find_map(|o| o.rev_para().and_then(|p| p.section.as_deref())).unwrap_or(&revised.last_section);
-    if !side_affected_parts_text_only(&revised.parts, prior_rev, rev_sec, following_rev) {
+    // Condition 3: document-wide text-only scan across all header/footer parts of both documents.
+    if !all_section_parts_text_only(&doc.parts, &orig_sections) || !all_section_parts_text_only(&revised.parts, &rev_sections) {
         return None;
     }
 
-    // Base-resolver exactness preconditions:
+    // Condition 5 (header/footer identity): every section's 6 slots match identically by part
+    // identity (1-to-1 bijection) and part content across both documents.
+    if !headers_and_footers_identical(&doc.parts, &orig_sections, &revised.parts, &rev_sections) {
+        return None;
+    }
+
+    // Condition 6 (no terminal-paragraph involvement): the relocation span must not reach the
+    // final paragraph, and the final paragraph itself must be matched, unchanged, and free of
+    // tracked revisions (otherwise the base resolver cannot remove a marked terminal paragraph).
+    let last_idx = origins.len().checked_sub(1)?;
+    if hi >= last_idx {
+        return None;
+    }
+    let BlockOrigin::Matched { orig_para: last_orig, rev_para: last_rev } = *origins.get(last_idx)? else {
+        return None;
+    };
+    if last_orig != last_rev || out.get(last_idx).and_then(|b| b.as_para()).is_none_or(para_has_revisions) {
+        return None;
+    }
+
+    // Base-resolver exactness preconditions on carriers:
     // - `lo` must be a matched paragraph that is non-empty on the side where `join_next_para` runs.
     let BlockOrigin::Matched { orig_para: lo_orig, rev_para: lo_rev } = *origins.get(lo)? else {
         return None;
@@ -678,14 +753,23 @@ fn check_relocation_gate<'a>(
     if (moving_earlier && lo_rev.is_empty()) || (!moving_earlier && lo_orig.is_empty()) {
         return None;
     }
+    // - Any empty carrier on either endpoint with non-default mark formatting falls back, as does
+    //   an empty non-join carrier paired with non-default run formatting (whose resolution would
+    //   overwrite the empty paragraph's mark in `Paragraph::delete`).
+    let hi_origin = origins.get(hi)?;
+    let styled_empty_carrier = |p: &Paragraph| p.is_empty() && !p.mark.is_empty();
+    if [Some(lo_orig), Some(lo_rev), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(styled_empty_carrier) {
+        return None;
+    }
+    if (lo_orig.is_empty() && !lo_rev.props_of_char(0).formatting().is_empty())
+        || (lo_rev.is_empty() && !lo_orig.props_of_char(0).formatting().is_empty())
+    {
+        return None;
+    }
 
     let span = origins.get(lo + 1..=hi)?;
     let needs_split_groups = if moving_earlier { span.iter().any(|o| o.rev_para().is_some()) } else { span.iter().any(|o| o.orig_para().is_some()) };
     if needs_split_groups {
-        // Removing the second group on the opposite endpoint requires a following paragraph.
-        if hi + 1 >= origins.len() {
-            return None;
-        }
         // Avoid duplicating inline objects (note refs, text boxes, comments) across split groups.
         let clean = span.iter().all(|o| o.orig_para().is_none_or(|p| p.objects.is_empty()) && o.rev_para().is_none_or(|p| p.objects.is_empty()));
         if !clean {
@@ -881,7 +965,16 @@ fn reconcile_section_breaks(
         return out;
     }
 
-    let Some(reloc) = check_relocation_gate(doc, old, new, revised, origins, &deleted_breaks, &inserted_breaks) else {
+    let Some(reloc) = check_relocation_gate(&GateInput {
+        doc,
+        old,
+        revised,
+        new,
+        out: &out,
+        origins,
+        deleted_breaks: &deleted_breaks,
+        inserted_breaks: &inserted_breaks,
+    }) else {
         // Outside the structural gate: return `out` untouched (byte-identical to base) and flag
         // partial section coverage via `notHonoured`.
         *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
