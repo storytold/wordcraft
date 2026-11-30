@@ -42,8 +42,8 @@ every day, checked end to end on the main platform (macOS desktop), including sa
 | References for reports and papers: TOC, footnotes, citations and bibliography, captions | yes | Updatable TOC field (#52), notes, APA/MLA/Chicago/IEEE, Zotero (#189); long footnotes don't continue (gap #4) | 0 |
 | Share or print: export PDF, print | partial (not blocking) | PDF export solid (krilla); desktop printing goes through a PDF, no native print dialog (gap #6) | 0 (beta work: 6–10) |
 
-**Result: passes.** Every core workflow completes on macOS and the work saves and reopens; the
-partial rows are fidelity gaps (beta work), not broken workflows. WordCraft stays **alpha**.
+**Result: passed before the port.** At that check every core workflow completed on macOS and the work saved and
+reopened; the partial rows were fidelity gaps (beta work), not broken workflows. WordCraft stays **alpha**.
 
 **Not re-verified.** This table was checked before the craft-ui port (#7101). It has not been
 re-run on main. It needs re-checking after the P0s in #7671 are fixed. Multi-window risk (#7822):
