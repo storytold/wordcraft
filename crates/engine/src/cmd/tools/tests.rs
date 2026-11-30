@@ -4145,3 +4145,537 @@ fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
         assert!(s.doc.last_section.footers.default.is_some(), "base materializes footer donor onto Z");
     }
 }
+
+/// #8146 gate completion (admission 1 — High): any header/footer removal, addition, content edit,
+/// tail-header removal, or re-homing/aliasing (including selecting an existing shared header part
+/// or merging two byte-identical independent parts into one shared part) falls back to base output
+/// and reports `"sections"` in `notHonoured`, preserving base-exact Accept where base was exact.
+#[test]
+fn compare_gate_rejects_header_footer_assignment_and_content_changes() {
+    use section_compare_harness::{Item::*, build_doc, roundtrip_docx, run_compare_docs, snapshot};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let assert_fallback = |label: &str, orig: &Document, rev: &Document| -> (Value, Document, Document, Document) {
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section stays untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change like base");
+        (res, marked, orig_rt, rev_rt)
+    };
+
+    // 1a. Genuinely removed header on moved break: A · M^54@H · Z /72 -> A^90 · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("removed header on moved break", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "removed header falls back to base break layout");
+        let mut acc = Session::new(marked);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.body[0].as_para().unwrap().section.as_deref().unwrap().headers.default, None, "base Accept does not keep removed H on A");
+    }
+
+    // 1b. Genuinely added header on moved break: A · M^54 · Z /72 -> A^90@H · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("H")))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("added header on moved break", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "added header falls back to base break layout");
+    }
+
+    // 1c. Header content change on moved break: A · M^54@old · Z /72 -> A^90@new · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, Some("old")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("new")))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("changed header content", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "header content change falls back to base break layout");
+    }
+
+    // 1d. Tail-header removal while moved header stays identical: A · M^54@S · Z /72@Tail -> A^90@S · Z /108.
+    {
+        let orig = build_doc(&[Para("A", None), Para("M", Some((54.0, Some("S")))), Para("Z", None)], (72.0, Some("Tail")));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("S")))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("tail header removal", &orig, &rev);
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "tail header removal falls back to base break layout");
+    }
+
+    // 1e. Matched-paragraph header removal: A · B^54@H · Z /72 -> A^54 · B · Z /72.
+    // Base Accept reproduces revised exactly (A has 54pt break with no explicit header).
+    {
+        let orig = build_doc(&[Para("A", None), Para("B", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((54.0, None))), Para("B", None), Para("Z", None)], (72.0, None));
+        let (res, marked, _, rev_rt) = assert_fallback("matched-para header removal", &orig, &rev);
+        assert_eq!(res["changes"], 0, "matched-para removal falls back to base zero-change diff");
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(snapshot(&acc.doc), snapshot(&rev_rt), "matched-para removal ({mode}): base-exact Accept preserved");
+        }
+    }
+
+    // Helper building a header paragraph "Letter" with optional bold second character ("e").
+    let add_letter_hdr = |doc: &mut Document, bold_e: bool| -> u32 {
+        let mut p = Paragraph::with_text("Letter", CharProps::default());
+        if bold_e {
+            p.format(1, 2, &|c| c.bold = Some(true)).unwrap();
+        }
+        doc.add_part(PartKind::Header, vec![para_block(p)])
+    };
+
+    // 1f & 1g. Selecting F's existing shared header for moved break A:
+    // - Case 1f (reuse-bold): F^54@bold · A · B^54@plain · Z /72 -> F^54@bold · A^54@(shared F) · B · Z /72.
+    // - Case 1g (byte-identical independent parts becoming shared):
+    //   F^54@bold1 · A · B^54@bold2 · Z /72 -> F^54@bold1 · A^54@(shared F) · B · Z /72.
+    for (label, b_bold) in [("existing shared bold over plain", false), ("byte-identical independent parts becoming shared", true)] {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_f = add_letter_hdr(&mut orig, true);
+        let h_b = add_letter_hdr(&mut orig, b_bold);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(h_f), ..Default::default() }, ..Default::default() }));
+        let mut b = Paragraph::with_text("B", CharProps::default());
+        b.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(h_b), ..Default::default() }, ..Default::default() }));
+        orig.body = vec![
+            para_block(f),
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(b),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_f = add_letter_hdr(&mut rev, true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(r_f), ..Default::default() }, ..Default::default() }));
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(r_f), ..Default::default() }, ..Default::default() }));
+        rev.body = vec![
+            para_block(f),
+            para_block(a),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let (_, marked, _, rev_rt) = assert_fallback(label, &orig, &rev);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(snapshot(&acc.doc), snapshot(&rev_rt), "{label} ({mode}): base-exact Accept preserved");
+            let secs = acc.doc.sections();
+            let id_f = secs[0].1.headers.default.expect("F header");
+            let id_a = secs[1].1.headers.default.expect("A header");
+            assert_eq!(id_f, id_a, "{label} ({mode}): Accept preserves shared alias to F's part");
+            let a_para = acc.doc.parts[&id_a].blocks[0].as_para().unwrap();
+            assert_eq!(a_para.props_of_char(1).bold, Some(true), "{label} ({mode}): A displays bold 'e' from shared part");
+            assert_eq!(secs[2].1.headers.default, None, "{label} ({mode}): tail stays linked");
+        }
+    }
+
+    // 1h. Shared part split into two independent parts on relocation falls back.
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_shared = add_letter_hdr(&mut orig, true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            headers: HeaderSet { default: Some(h_shared), ..Default::default() },
+            ..Default::default()
+        }));
+        let mut b = Paragraph::with_text("B", CharProps::default());
+        b.section = Some(Box::new(SectionProps {
+            margin_left: 54.0,
+            headers: HeaderSet { default: Some(h_shared), ..Default::default() },
+            ..Default::default()
+        }));
+        orig.body = vec![
+            para_block(f),
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(b),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_f = add_letter_hdr(&mut rev, true);
+        let r_a = add_letter_hdr(&mut rev, true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, headers: HeaderSet { default: Some(r_f), ..Default::default() }, ..Default::default() }));
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section =
+            Some(Box::new(SectionProps { margin_left: 90.0, headers: HeaderSet { default: Some(r_a), ..Default::default() }, ..Default::default() }));
+        rev.body = vec![
+            para_block(f),
+            para_block(a),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        assert_fallback("shared header split into independent copies", &orig, &rev);
+    }
+}
+
+/// #8146 gate completion (admission 2 — Medium): the non-text section-part scan is document-wide;
+/// a picture (or other non-text content) in an unrelated section's header or footer falls back to
+/// base output and flags `"sections"` in `notHonoured` even when the moved section explicitly owns
+/// a text-only header.
+#[test]
+fn compare_gate_rejects_unrelated_section_non_text_part() {
+    use section_compare_harness::run_compare_docs;
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let png_1x1: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF,
+        0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let add_pic_part = |doc: &mut Document, kind: PartKind| -> u32 {
+        doc.media.insert("red.png".into(), Arc::new(png_1x1.clone()));
+        let mut p = Paragraph::with_text("Logo", CharProps::default());
+        p.insert_object(
+            p.len(),
+            InlineObject::Image {
+                media: "red.png".into(),
+                w: 24.0,
+                h: 24.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        doc.add_part(kind, vec![para_block(p)])
+    };
+
+    // Unrelated earlier section F owns a picture header (and then a picture footer), while the
+    // moved section explicitly owns text-only header "S" so neither inherits F's picture.
+    for (label, in_footer) in [("picture in unrelated earlier header", false), ("picture in unrelated earlier footer", true)] {
+        let build_side = |moved_to_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.body.clear();
+            let pic_id = add_pic_part(&mut doc, if in_footer { PartKind::Footer } else { PartKind::Header });
+            let s_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("S", CharProps::default()))]);
+            let mut f_sec = SectionProps { margin_left: 40.0, ..Default::default() };
+            if in_footer {
+                f_sec.footers.default = Some(pic_id);
+            } else {
+                f_sec.headers.default = Some(pic_id);
+            }
+            let mut f = Paragraph::with_text("F", CharProps::default());
+            f.section = Some(Box::new(f_sec));
+
+            let moved_sec = SectionProps {
+                margin_left: if moved_to_a { 90.0 } else { 54.0 },
+                headers: HeaderSet { default: Some(s_id), ..Default::default() },
+                ..Default::default()
+            };
+            if moved_to_a {
+                let mut a = Paragraph::with_text("A", CharProps::default());
+                a.section = Some(Box::new(moved_sec));
+                doc.body = vec![para_block(f), para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+                doc.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+            } else {
+                let mut m = Paragraph::with_text("M", CharProps::default());
+                m.section = Some(Box::new(moved_sec));
+                doc.body = vec![
+                    para_block(f),
+                    para_block(Paragraph::with_text("A", CharProps::default())),
+                    para_block(m),
+                    para_block(Paragraph::with_text("Z", CharProps::default())),
+                ];
+                doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+            }
+            doc
+        };
+
+        let orig = build_side(false);
+        let rev = build_side(true);
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured");
+        assert_eq!(res["changes"], 1, "{label}: matches base single-change count (no section rewrite)");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1, 2], "{label}: matches base break positions");
+    }
+}
+
+/// #8146 gate completion (admission 3 — Medium, finding 8 in-gate): an empty carrier with
+/// non-default paragraph-mark formatting on either endpoint (or an empty non-join carrier paired
+/// with non-default run formatting whose deletion would overwrite its mark) falls back to base
+/// output and reports `"sections"` in `notHonoured`.
+#[test]
+fn compare_gate_rejects_styled_empty_carrier() {
+    use section_compare_harness::run_compare_docs;
+    use wordcraft_doc::props::{Align, ParaProps};
+    use wordcraft_doc::section::SectionProps;
+
+    let assert_fallback = |label: &str, orig: &Document, rev: &Document| {
+        let (res, marked, orig_rt, _) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    // 3a. Empty-to-text relocation and reverse with centered paragraph and bold mark on both sides
+    // (plain visible "A" run).
+    {
+        let mut orig = Document::new();
+        let mut empty = Paragraph::new();
+        empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        empty.mark = CharProps { bold: Some(true), ..Default::default() };
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        a.mark = CharProps { bold: Some(true), ..Default::default() };
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        assert_fallback("styled empty-to-text relocation (forward)", &orig, &rev);
+        assert_fallback("styled empty-to-text relocation (reverse)", &rev, &orig);
+    }
+
+    // 3b. Styled empty `hi` carrier: A · ∅^54(bold mark) · Z /72 -> A^90 · Z /108 and reverse.
+    {
+        let mut orig = Document::new();
+        let mut empty_hi = Paragraph::new();
+        empty_hi.mark = CharProps { bold: Some(true), ..Default::default() };
+        empty_hi.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(empty_hi),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        assert_fallback("styled empty hi carrier (forward)", &orig, &rev);
+        assert_fallback("styled empty hi carrier (reverse)", &rev, &orig);
+    }
+
+    // 3c. Empty `lo` carrier with default mark paired with bold visible run (whose deletion on
+    // Reject/Accept would overwrite the default mark with bold).
+    {
+        let mut orig = Document::new();
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(Paragraph::new()), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps { bold: Some(true), ..Default::default() });
+        a.mark = CharProps::default();
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        assert_fallback("default-mark empty carrier paired with bold run (forward)", &orig, &rev);
+        assert_fallback("default-mark empty carrier paired with bold run (reverse)", &rev, &orig);
+    }
+}
+
+/// #8146 gate completion (admission 4 — Medium, finding 2 in-gate): any involvement of the
+/// terminal paragraph in the comparison's changes (deleted terminal paragraph, inserted terminal
+/// paragraph, edited terminal paragraph, or relocation reaching the terminal paragraph) falls back
+/// to base output and reports `"sections"` in `notHonoured`.
+#[test]
+fn compare_gate_rejects_terminal_paragraph_involvement() {
+    use section_compare_harness::{Item::*, build_doc, run_compare_docs};
+
+    let cases: Vec<(&str, Document, Document)> = vec![
+        (
+            "deleted terminal paragraph",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None), Para("Last", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None)),
+        ),
+        (
+            "inserted terminal paragraph",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None))), Para("Z", None), Para("Last", None)], (108.0, None)),
+        ),
+        (
+            "edited terminal paragraph",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Mid", None), Para("Z", None)], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None))), Para("Mid", None), Para("Last", None)], (108.0, None)),
+        ),
+        (
+            "relocation reaching terminal paragraph (non-split)",
+            build_doc(&[Para("A", None), Para("M", Some((54.0, None)))], (72.0, None)),
+            build_doc(&[Para("A", Some((90.0, None)))], (108.0, None)),
+        ),
+    ];
+
+    for (label, orig, rev) in cases {
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+        let breaks: Vec<usize> = marked.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(breaks, vec![0, 1], "{label}: matches base break positions");
+    }
+}
+
+/// #8146 gate completion (just-inside neighbours): removing each disqualifying element leaves the
+/// relocation admitted (no `"sections"` in `notHonoured`) with exact Accept All and Reject All
+/// endpoints both in-memory and after DOCX round-trip.
+#[test]
+fn compare_gate_admits_just_inside_neighbours_exact() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::props::{Align, ParaProps};
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let assert_admitted = |label: &str, orig: &Document, rev: &Document| -> (Document, Document, Document) {
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: just-inside neighbour must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rev_rt, &orig_rt);
+        (marked, orig_rt, rev_rt)
+    };
+
+    // 1 & 2 neighbour: relocation with an unrelated earlier section whose header is text-only and
+    // unchanged on both sides (both directions).
+    {
+        let orig = build_doc(
+            &[Para("F", Some((40.0, Some("Unrelated")))), Para("A", None), Para("M", Some((54.0, Some("S")))), Para("Z", None)],
+            (72.0, None),
+        );
+        let rev = build_doc(&[Para("F", Some((40.0, Some("Unrelated")))), Para("A", Some((90.0, Some("S")))), Para("Z", None)], (108.0, None));
+        assert_admitted("unrelated text-only unchanged header (forward)", &orig, &rev);
+        assert_admitted("unrelated text-only unchanged header (reverse)", &rev, &orig);
+    }
+
+    // 1 neighbour (shared header staying shared): F and moved break both share the same text-only
+    // part on both sides, preserving sharing across Accept and Reject.
+    {
+        let build_shared = |moved_to_a: bool| -> Document {
+            let mut doc = Document::new();
+            doc.body.clear();
+            let shared_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Shared", CharProps::default()))]);
+            let mut f = Paragraph::with_text("F", CharProps::default());
+            f.section = Some(Box::new(SectionProps {
+                margin_left: 54.0,
+                headers: HeaderSet { default: Some(shared_id), ..Default::default() },
+                ..Default::default()
+            }));
+            let moved_sec = SectionProps {
+                margin_left: if moved_to_a { 90.0 } else { 54.0 },
+                headers: HeaderSet { default: Some(shared_id), ..Default::default() },
+                ..Default::default()
+            };
+            if moved_to_a {
+                let mut a = Paragraph::with_text("A", CharProps::default());
+                a.section = Some(Box::new(moved_sec));
+                doc.body = vec![
+                    para_block(f),
+                    para_block(a),
+                    para_block(Paragraph::with_text("B", CharProps::default())),
+                    para_block(Paragraph::with_text("Z", CharProps::default())),
+                ];
+                doc.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+            } else {
+                let mut b = Paragraph::with_text("B", CharProps::default());
+                b.section = Some(Box::new(moved_sec));
+                doc.body = vec![
+                    para_block(f),
+                    para_block(Paragraph::with_text("A", CharProps::default())),
+                    para_block(b),
+                    para_block(Paragraph::with_text("Z", CharProps::default())),
+                ];
+                doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+            }
+            doc
+        };
+        let (marked, _, _) = assert_admitted("shared header staying shared", &build_shared(false), &build_shared(true));
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_eq!(acc.doc.sections()[0].1.headers.default, acc.doc.sections()[1].1.headers.default, "shared stays shared on Accept ({mode})");
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(rej.doc.sections()[0].1.headers.default, rej.doc.sections()[1].1.headers.default, "shared stays shared on Reject ({mode})");
+        }
+    }
+
+    // 3 neighbour: empty non-join carrier with default mark and plain run on opposite side (both
+    // directions), preserving paragraph centering and default mark on both endpoints.
+    {
+        let mut orig = Document::new();
+        let mut empty = Paragraph::new();
+        empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let mut rev = Document::new();
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, ..Default::default() }));
+        rev.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, ..Default::default() };
+
+        for (label, lhs, rhs, expect_empty_on_accept) in
+            [("default-mark empty-to-text (forward)", &orig, &rev, false), ("default-mark empty-to-text (reverse)", &rev, &orig, true)]
+        {
+            let (marked, _, _) = assert_admitted(label, lhs, rhs);
+            for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+                let mut s = Session::new(base);
+                s.run(if expect_empty_on_accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+                let p0 = s.doc.body[0].as_para().unwrap();
+                assert!(p0.is_empty(), "{label} ({mode}): empty carrier restored");
+                assert_eq!(p0.props.align, Some(Align::Center), "{label} ({mode}): centering preserved");
+                assert!(p0.mark.is_empty(), "{label} ({mode}): default mark preserved");
+            }
+        }
+    }
+
+    // 4 neighbour: unchanged terminal paragraph (with extra unchanged Last, or with a non-terminal
+    // deleted/inserted paragraph before unchanged terminal Z).
+    assert_admitted(
+        "unchanged terminal Last present on both sides",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None), Para("Last", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("Z", None), Para("Last", None)], (108.0, None)),
+    );
+    assert_admitted(
+        "non-terminal deleted paragraph before unchanged terminal Z",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Extra", None), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None)),
+    );
+    assert_admitted(
+        "non-terminal inserted paragraph before unchanged terminal Z",
+        &build_doc(&[Para("A", None), Para("M", Some((54.0, None))), Para("Z", None)], (72.0, None)),
+        &build_doc(&[Para("A", Some((90.0, None))), Para("Extra", None), Para("Z", None)], (108.0, None)),
+    );
+}
