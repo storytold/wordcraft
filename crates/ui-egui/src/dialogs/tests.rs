@@ -2786,46 +2786,65 @@ fn modify_style_preserves_non_multiple_line_spacing_when_unchanged() {
     assert_eq!(rp2.line_spacing, LineSpacing::Multiple(1.5));
 }
 
-/// #5833: when a style has non-multiple line spacing (e.g. Exactly(24)), typing 1.0 into
-/// Line spacing explicitly switches it to Single (Multiple(1.0)) rather than keeping Exactly(24).
+/// #5833: when a style has non-multiple line spacing (Exactly or At least), Modify Style shows a labelled readout
+/// of the active rule and point value and requires an explicit action to switch to a Multiple multiplier.
 #[test]
 fn modify_style_can_switch_non_multiple_to_single_line_spacing() {
     use egui::accesskit::Role;
     use wordcraft_doc::props::LineSpacing;
 
-    let mut app = app_with("Sample text.");
-    app.run(
-        "styles.modify",
-        json!({
-            "style": "FootnoteText",
-            "para": {
-                "lineSpacing": {"rule": "exactly", "value": 24.0}
-            }
-        }),
-    )
-    .unwrap();
+    for (rule, value, expected_readout, target_mult, text_input) in
+        [("exactly", 24.0, "Exactly 24 pt", 1.0, None), ("atLeast", 14.5, "At least 14.5 pt", 1.5, Some("1.5"))]
+    {
+        let mut app = app_with("Sample text.");
+        app.run(
+            "styles.modify",
+            json!({
+                "style": "FootnoteText",
+                "para": {
+                    "lineSpacing": {"rule": rule, "value": value}
+                }
+            }),
+        )
+        .unwrap();
 
-    let mut h = app_harness(app);
-    crate::test_harness::frames(&mut h, 2);
+        let mut h = app_harness(app);
+        crate::test_harness::frames(&mut h, 2);
 
-    open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
-    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
-    crate::test_harness::frames(&mut h, 2);
+        open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+        h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+        crate::test_harness::frames(&mut h, 2);
 
-    // Focus the Line spacing field and type "1" to select Single (Multiple(1.0)).
-    h.get_by_role_and_label(Role::SpinButton, "Line spacing:").click();
-    crate::test_harness::frames(&mut h, 2);
-    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    crate::test_harness::frames(&mut h, 1);
-    h.get_by_role_and_label(Role::SpinButton, "Line spacing:").type_text("1");
-    crate::test_harness::frames(&mut h, 2);
-    h.key_press(egui::Key::Tab);
-    crate::test_harness::frames(&mut h, 2);
-    press(&mut h, "OK");
-    assert!(!is_open(h.state(), "modifyStyle"));
+        // Readout exposes active rule and value both visually (Label) and via AccessKit group value.
+        let spacing_group = h.get_by_role_and_label(Role::Group, "Line spacing:");
+        assert_eq!(spacing_group.accesskit_node().value().as_deref(), Some(expected_readout), "{rule}: AccessKit group value");
+        assert!(!h.get_by_role_and_label(Role::Label, expected_readout).accesskit_node().is_hidden(), "{rule}: rendered readout label");
+        assert!(
+            h.query_by_role_and_label(Role::SpinButton, "Line spacing:").is_none(),
+            "{rule}: multiplier box stays hidden until explicitly switched"
+        );
 
-    let rp = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
-    assert_eq!(rp.line_spacing, LineSpacing::Multiple(1.0));
+        // Explicitly switch to Multiple, optionally edit the multiplier, and confirm.
+        h.get_by_role_and_label(Role::Button, "Change to multiple").click();
+        crate::test_harness::frames(&mut h, 2);
+        let spin = h.get_by_role_and_label(Role::SpinButton, "Line spacing:");
+        assert!(!spin.accesskit_node().is_hidden(), "{rule}: multiplier SpinButton appears after explicit switch");
+        if let Some(typed) = text_input {
+            spin.click();
+            crate::test_harness::frames(&mut h, 2);
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            crate::test_harness::frames(&mut h, 1);
+            h.get_by_role_and_label(Role::SpinButton, "Line spacing:").type_text(typed);
+            crate::test_harness::frames(&mut h, 2);
+            h.key_press(egui::Key::Tab);
+            crate::test_harness::frames(&mut h, 2);
+        }
+        press(&mut h, "OK");
+        assert!(!is_open(h.state(), "modifyStyle"));
+
+        let rp = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+        assert_eq!(rp.line_spacing, LineSpacing::Multiple(target_mult), "{rule}: deliberate switch saves Multiple({target_mult})");
+    }
 }
 
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
@@ -3020,9 +3039,17 @@ fn modify_style_paragraph_tab_accessibility_and_keyboard_navigation() {
         assert!(!align.accesskit_node().is_hidden(), "{style}: Alignment combo must be visible");
         assert_eq!(align.accesskit_node().value().as_deref(), Some(expected_align), "{style}: Alignment value");
 
-        for field_label in ["Left:", "Right:", "First line:", "Before:", "After:", "Line spacing:"] {
+        for field_label in ["Left:", "Right:", "First line:", "Before:", "After:"] {
             let node = h.get_by_role_and_label(Role::SpinButton, field_label);
             assert!(!node.accesskit_node().is_hidden(), "{style}: {field_label} must be visible");
+        }
+        if style == "FootnoteText" {
+            let spacing_group = h.get_by_role_and_label(Role::Group, "Line spacing:");
+            assert_eq!(spacing_group.accesskit_node().value().as_deref(), Some("Exactly 24 pt"));
+            assert!(!h.get_by_role_and_label(Role::Button, "Change to multiple").accesskit_node().is_hidden());
+        } else {
+            let node = h.get_by_role_and_label(Role::SpinButton, "Line spacing:");
+            assert!(!node.accesskit_node().is_hidden(), "{style}: Line spacing: must be visible");
         }
         assert!(!h.get_by_role_and_label(Role::Button, "OK").accesskit_node().is_hidden());
         assert!(!h.get_by_role_and_label(Role::Button, "Cancel").accesskit_node().is_hidden());

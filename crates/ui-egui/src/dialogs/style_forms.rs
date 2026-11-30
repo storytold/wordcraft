@@ -6,9 +6,11 @@ use std::sync::Arc;
 use craft::behavior::{SelectionChange, keyed};
 use craft::font_manager::Catalog;
 use craft::font_manager::picker::FontPickerSettings;
+use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::{DialogFields, FormDialog, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -258,6 +260,21 @@ fn modify_dialog(app: &mut WordApp, id: &str) -> Option<ModifyStyleDialog> {
     })
 }
 
+/// Formats a non-multiple line spacing rule and point value for display and AccessKit readouts (#5833).
+fn line_spacing_readout(spacing: wordcraft_doc::props::LineSpacing) -> Option<String> {
+    let pt_text = |pt: f32| {
+        let clean = if pt.is_finite() && pt != 0.0 { pt } else { 0.0 };
+        let s = format!("{clean:.2}");
+        let n = s.trim_end_matches('0').trim_end_matches('.');
+        crate::i18n::fmt(tl!("{n} pt"), &[("n", n)])
+    };
+    match spacing {
+        wordcraft_doc::props::LineSpacing::Exactly(pt) => Some(crate::i18n::fmt(tl!("Exactly {n}"), &[("n", &pt_text(pt))])),
+        wordcraft_doc::props::LineSpacing::AtLeast(pt) => Some(crate::i18n::fmt(tl!("At least {n}"), &[("n", &pt_text(pt))])),
+        wordcraft_doc::props::LineSpacing::Multiple(_) => None,
+    }
+}
+
 /// Hooks for driving [`ModifyStyleDialog`] on the dialog stack.
 fn modify_hooks() -> DialogHooks {
     DialogHooks { prepare: Some(modify_prepare), settle: modify_settle }
@@ -345,9 +362,25 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
                         .id_salt("after")
                         .show(ui);
                 });
-                Field::new(label(tl!("Line spacing:"))).show(ui, |ui, _| {
-                    NumberField::new(label(tl!("Line spacing:")), Bind::bound(&mut line)).range(0.5..=5.0).step(0.05).id_salt("line").show(ui);
-                });
+                if let Some(readout) = form.non_multiple_line.and_then(line_spacing_readout) {
+                    let mut switch = false;
+                    Field::new(label(tl!("Line spacing:"))).value(readout.clone()).show(ui, |ui, _| {
+                        Row::new().show(ui, |ui, _| {
+                            Text::new(readout.clone()).show(ui);
+                            if Button::new(label(tl!("Change to multiple"))).id_salt("line-switch").show(ui).clicked() {
+                                switch = true;
+                            }
+                        });
+                    });
+                    if switch {
+                        form.line = Some(1.0);
+                        form.non_multiple_line = None;
+                    }
+                } else {
+                    Field::new(label(tl!("Line spacing:"))).show(ui, |ui, _| {
+                        NumberField::new(label(tl!("Line spacing:")), Bind::bound(&mut line)).range(0.5..=5.0).step(0.05).id_salt("line").show(ui);
+                    });
+                }
             });
             form.before = before.unwrap_or(form.before);
             form.after = after.unwrap_or(form.after);
