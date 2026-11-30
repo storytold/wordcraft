@@ -59,6 +59,21 @@ pub fn catalogs() -> std::sync::Arc<I18n> {
     std::sync::Arc::clone(&I18N)
 }
 
+/// The Host's command-label service: the framework looks up command ids here, so menu items it owns
+/// (a task pane's Move/Float/Close rows, keytip badges) follow the interface language. Reads the
+/// current language on every call, so a language change needs no host rebuild.
+pub fn commands() -> std::sync::Arc<dyn craft::host::Commands> {
+    std::sync::Arc::new(CurrentCommands)
+}
+
+struct CurrentCommands;
+
+impl craft::host::Commands for CurrentCommands {
+    fn label(&self, id: &str, english: &str) -> String {
+        catalogs().tid(current().craft_lang(), id, english).to_owned()
+    }
+}
+
 /// The `language` setting that follows the system.
 pub const AUTO: &str = "auto";
 

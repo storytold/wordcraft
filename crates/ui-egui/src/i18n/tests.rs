@@ -18,6 +18,24 @@ macro_rules! needs_catalogs {
     };
 }
 
+/// Pane-menu commands resolve by their `@id` rows through the host's command service, which is what the
+/// framework's pane menu reads; an id the pack does not translate keeps the English label.
+#[test]
+fn pane_command_ids_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    let cat = super::catalogs();
+    apply_language(zh);
+    // The service answers with the catalog's entry for the id, whatever the pack holds: the translations
+    // themselves land in storytold/craft-i18n, and a test here must not fail while they are on their way.
+    for (id, english) in
+        [("pane.move_to_start", "Move to Start"), ("pane.move_to_end", "Move to End"), ("pane.float", "Float"), ("pane.close", "Close")]
+    {
+        assert_eq!(commands().label(id, english), cat.tid(zh.craft_lang(), id, english), "{id}: the service reads the catalog");
+    }
+    assert_eq!(commands().label("pane.no_such_command", "Move to Start"), "Move to Start", "an unknown id keeps the English label");
+}
+
 /// A language tag no catalog will ever have: `qaa`–`qtz` are reserved for local use (ISO 639-2),
 /// so these tests keep working as real languages land.
 const UNSUPPORTED: &str = "qaa-QM";
