@@ -148,3 +148,18 @@ fn keep_lines_holds_when_the_kept_chain_cannot_fit_a_page() {
     };
     assert!(!on(0) && on(1), "the paragraph split across the pages");
 }
+
+/// In a kept chain too, a paragraph ending in a page break leaves no space after: six 20 pt
+/// lines (120 pt), a 20 pt kept heading, a kept 15 pt line and its 15 pt page-break mark with
+/// 15 pt of space after, then a 20 pt line. 120 + 20 + 30 + 20 = 190 pt fits; counting the
+/// space after (205 pt) moved the heading off the page it fits on.
+#[test]
+fn a_kept_chain_through_a_page_break_counts_no_space_after() {
+    crate::test_fonts();
+    let text = format!("Kept before the break{}", wordcraft_doc::para::PAGE_BREAK);
+    let l = lay(&build(
+        6,
+        vec![exact("Kept heading", 20.0, (0.0, 0.0), true), exact(&text, 15.0, (0.0, 15.0), true), exact("After the break", 20.0, (0.0, 0.0), false)],
+    ));
+    assert_eq!((page_of(&l, 6), page_of(&l, 7)), (Some(0), Some(0)), "the chain moved off the page it fits on");
+}

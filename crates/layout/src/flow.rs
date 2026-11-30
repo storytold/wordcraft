@@ -391,11 +391,7 @@ impl<'a> Flow<'a> {
     fn keep_together(&self, ctx: &mut Ctx, pb: &mut PageBuilder, rooms: Rooms, before: f32) -> f32 {
         let rp = &self.pl.rp;
         // A terminal page-break mark stays with the break and draws no bottom border there.
-        let break_mark = !pb.web
-            && self.pl.lines.len() >= 2
-            && self.pl.lines.get(self.pl.lines.len() - 2).is_some_and(|line| {
-                line.end == LineEnd::PageBreak && self.pl.lines.last().is_some_and(|mark| only_markers(self.p, mark.start..mark.stop))
-            });
+        let break_mark = ends_in_break_mark(self.p, &self.pl, pb.web);
         let height = self.pl.height + rooms.top + if break_mark { 0.0 } else { rooms.bottom };
         if !(rp.keep_lines || (rp.keep_next && pb.y + height <= pb.bottom + 0.01)) {
             return before;
@@ -1025,6 +1021,17 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
 
 /// Whether `range` of `p`'s text holds nothing but zero-width markers (bookmarks, field and
 /// control boundaries…), or nothing at all: a line of them takes no room after a page break.
+/// Whether paragraph `p` laid out as `pl` ends in a page-break mark: a last line of only markers
+/// after a line that ends in a page break. The mark stays with the break, and the paragraph takes
+/// no bottom border room or space after there (`finish`). Not in the continuous views (`web`).
+fn ends_in_break_mark(p: &Paragraph, pl: &ParaLayout, web: bool) -> bool {
+    !web && pl.lines.len() >= 2
+        && pl
+            .lines
+            .get(pl.lines.len() - 2)
+            .is_some_and(|line| line.end == LineEnd::PageBreak && pl.lines.last().is_some_and(|mark| only_markers(p, mark.start..mark.stop)))
+}
+
 fn only_markers(p: &Paragraph, range: std::ops::Range<usize>) -> bool {
     let Some(text) = p.text.get(range.clone()) else { return false };
     text.char_indices().all(|(i, c)| c == wordcraft_doc::para::OBJ && p.object_at(range.start + i).is_some_and(InlineObject::is_marker))
@@ -1239,8 +1246,13 @@ fn next_first_line(
             // The paragraph closing the section, when the next section starts a new page, keeps
             // with nothing on this page (Word ignores its Keep with next).
             if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) {
-                let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
-                let kept = (pl.rp.style.clone(), pl.rp.contextual_spacing, pl.rp.space_after, pl.rp.after_auto, listed);
+                // As in `keep_together`: a paragraph ending in a page-break mark takes no bottom
+                // room and leaves no space after.
+                let web = matches!(ctx.opts.view, ViewMode::Web | ViewMode::Draft | ViewMode::Outline);
+                let break_mark = ends_in_break_mark(p, &pl, web);
+                let bottom = if break_mark || joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
+                let space_after = if break_mark { 0.0 } else { pl.rp.space_after };
+                let kept = (pl.rp.style.clone(), pl.rp.contextual_spacing, space_after, pl.rp.after_auto, listed);
                 after + before + top + pl.height + bottom + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters, kept)
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
