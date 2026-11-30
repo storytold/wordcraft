@@ -154,9 +154,10 @@ impl LevelForm {
 
     /// A number-style selection updates the format and its number text.
     fn select_format(&mut self, k: &str, i: usize) {
-        if self.format != k {
-            self.custom_format.clear();
+        if self.format == k {
+            return;
         }
+        self.custom_format.clear();
         if k == "bullet" {
             self.text = "•".into();
         } else if self.format == "bullet" || !self.text.contains('%') {
@@ -712,6 +713,9 @@ mod tests {
 
     #[test]
     fn changing_number_style_back_does_not_restore_custom_format() {
+        let mut bullet = super::LevelForm::read(0, &json!({"format":"bullet", "text":"★"}));
+        bullet.select_format("bullet", 0);
+        assert_eq!(bullet.text, "★", "reselecting bullet preserves the chosen glyph");
         let mut l = super::LevelForm::read(0, &json!({"format":"decimal", "text":"[%1]", "customFormat":"0001, 0002, 0003, ..."}));
         assert_eq!(l.params(0)["customFormat"], "0001, 0002, 0003, ...");
         l.start = 2;
