@@ -262,10 +262,11 @@ fn compare_status_message(v: &Value) -> String {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|k| matches!(*k, "tables" | "level"))
+                .filter(|k| matches!(*k, "tables" | "level" | "sections"))
                 .map(|k| match k {
                     "tables" => tl!("Tables"),
                     "level" => tl!("Character level"),
+                    "sections" => tl!("Sections"),
                     _ => k,
                 })
                 .collect()
@@ -780,8 +781,8 @@ mod tests {
         assert_eq!(compare_status_message(&json!({"changes": 1, "notHonoured": ["moves", "comments"]})), "Compared: 1 changes");
         assert_eq!(compare_status_message(&json!({"changes": 0, "notHonoured": ["moves", "tables"]})), "Compared: 0 changes (not compared: Tables)");
         assert_eq!(
-            compare_status_message(&json!({"changes": 2, "notHonoured": ["tables", "level"]})),
-            "Compared: 2 changes (not compared: Tables, Character level)"
+            compare_status_message(&json!({"changes": 2, "notHonoured": ["tables", "level", "sections"]})),
+            "Compared: 2 changes (not compared: Tables, Character level, Sections)"
         );
     }
 }
