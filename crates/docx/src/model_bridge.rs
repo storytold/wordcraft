@@ -100,18 +100,35 @@ fn object_value_from_shared(
             float: convert(float)?,
             ch_w,
             ch_h,
-            children: children.into_iter().map(|c| group_child_value_from_shared(c, graphics)).collect::<Result<_, _>>()?,
+            children: group_children_from_shared(children, graphics)?,
             canvas: canvas.map(convert).transpose()?,
         }),
         other => convert(other),
     }
 }
 
-fn group_child_value_from_shared(
-    source: craft_wordmodel::para::GroupChild,
+/// A group's members. The shared reader keeps a hyperlinked nested group whole; WordCraft's
+/// text box, layout and edit code looks one level deep, so lift its members into this group
+/// (their offsets composed, scaled from the nested group's child space), as the reader does for
+/// an unlinked one. The nested group's own link is dropped.
+// lean: nested groups are flattened until WordCraft supports them (follow-up issue).
+fn group_children_from_shared(
+    children: Vec<craft_wordmodel::para::GroupChild>,
     graphics: &mut GraphicCache,
-) -> Result<wordcraft_doc::para::GroupChild, DocxError> {
-    Ok(wordcraft_doc::para::GroupChild { x: source.x, y: source.y, obj: object_value_from_shared(source.obj, graphics)? })
+) -> Result<Vec<wordcraft_doc::para::GroupChild>, DocxError> {
+    let mut out = Vec::with_capacity(children.len());
+    for c in children {
+        let (x, y) = (c.x, c.y);
+        match object_value_from_shared(c.obj, graphics)? {
+            wordcraft_doc::para::InlineObject::Group { w, h, ch_w, ch_h, children, .. } => {
+                let (kx, ky) = (if ch_w > 0.0 { w / ch_w } else { 1.0 }, if ch_h > 0.0 { h / ch_h } else { 1.0 });
+                // `children` is already flat: the recursion converted the nested group first.
+                out.extend(children.into_iter().map(|m| wordcraft_doc::para::GroupChild { x: x + m.x * kx, y: y + m.y * ky, obj: m.obj }));
+            }
+            obj => out.push(wordcraft_doc::para::GroupChild { x, y, obj }),
+        }
+    }
+    Ok(out)
 }
 
 fn table_value_from_shared(source: craft_wordmodel::table::Table, graphics: &mut GraphicCache) -> Result<wordcraft_doc::table::Table, DocxError> {
@@ -215,7 +232,10 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.numbering = Arc::new(convert((*numbering).clone())?);
     document.comments = convert(comments)?;
     document.revisions = convert(revisions)?;
+    // The shared model keeps an omitted `compatibilityMode` as `None` (Word 2007 rules); the app model has no `None`.
+    let compat_mode = settings.effective_compat_mode();
     document.settings = convert(settings)?;
+    document.settings.compat_mode = compat_mode;
     document.core = convert(core)?;
     document.sources = convert(sources)?;
     document.custom_props = convert(custom_props)?;
@@ -321,7 +341,7 @@ fn object_value_to_shared(source: &wordcraft_doc::para::InlineObject) -> Result<
 }
 
 fn group_child_value_to_shared(source: &wordcraft_doc::para::GroupChild) -> Result<craft_wordmodel::para::GroupChild, DocxError> {
-    Ok(craft_wordmodel::para::GroupChild { x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
+    Ok(craft_wordmodel::para::GroupChild { link: None, x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
 }
 
 fn table_value_to_shared(source: &wordcraft_doc::table::Table) -> Result<craft_wordmodel::table::Table, DocxError> {
@@ -558,6 +578,7 @@ mod tests {
             ch_w: 64.0,
             ch_h: 48.0,
             children: vec![craft_wordmodel::para::GroupChild {
+                link: None,
                 x: 4.0,
                 y: 6.0,
                 obj: craft_wordmodel::para::InlineObject::Field {
@@ -585,7 +606,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        source.settings.compat_mode = 11;
+        source.settings.compat_mode = Some(11);
         let image = Arc::new(vec![0x5a; 1 << 16]);
         source.media.insert("image1.png".into(), image.clone());
 
