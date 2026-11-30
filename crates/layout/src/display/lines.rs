@@ -326,16 +326,8 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 let uy = base - st.shift + st.size * 0.12;
                 let ucolor = rc.underline_color.unwrap_or(color);
                 if underline == Underline::Words {
-                    for kk in run_start..end_k {
-                        let Some(c) = pl.clusters.get(kk) else { continue };
-                        if c.kind != ClKind::Text {
-                            continue;
-                        }
-                        let a = x + line.cl_left(kk).unwrap_or(0.0);
-                        let b = x + line.cl_right(kk).unwrap_or(a - x);
-                        if a < x0 - 0.01 || b > x1 + 0.01 {
-                            continue; // drawn with its own span
-                        }
+                    let words = word_spans(pl, line, (run_start, end_k), x, (x0, x1));
+                    for (a, b) in words {
                         out.push(Draw::Line { x0: a, y0: uy, x1: b, y1: uy, width: thick, color: ucolor, stroke: Stroke::Solid, alpha, text_bg });
                     }
                 } else {
@@ -401,6 +393,38 @@ fn emphasis_mark(mark: wordcraft_doc::props::EmphasisMark, cx: f32, base: f32, s
         },
         _ => disc(r, true),
     }
+}
+
+/// The words among clusters `k0..k1` that lie inside `(x0, x1)`, as their left and right edges:
+/// a Words underline draws one line per word, since flat-ended lines per letter would show seams
+/// where they meet.
+fn word_spans(pl: &ParaLayout, line: &crate::para::Line, (k0, k1): (usize, usize), x: f32, (x0, x1): (f32, f32)) -> Vec<(f32, f32)> {
+    let mut words: Vec<(f32, f32)> = Vec::new();
+    // A space ends a word even when condensed spacing leaves it no width.
+    let mut apart = true;
+    for k in k0..k1 {
+        let Some(c) = pl.clusters.get(k) else { continue };
+        // A bookmark or comment anchor inside a word takes no room and doesn't part it.
+        if c.kind == ClKind::Marker {
+            continue;
+        }
+        if c.kind != ClKind::Text {
+            apart = true;
+            continue;
+        }
+        let a = x + line.cl_left(k).unwrap_or(0.0);
+        let b = x + line.cl_right(k).unwrap_or(a - x);
+        if a < x0 - 0.01 || b > x1 + 0.01 {
+            apart = true;
+            continue; // drawn with its own span
+        }
+        match words.last_mut() {
+            Some(w) if !apart && a <= w.1 + 0.01 && b >= w.0 - 0.01 => *w = (w.0.min(a), w.1.max(b)),
+            _ => words.push((a, b)),
+        }
+        apart = false;
+    }
+    words
 }
 
 fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
@@ -726,11 +750,14 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 }
 
 fn proofing_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+    // Spaces hanging past the right margin are marked only up to where the caret stops (#6434).
+    let limit = ctx.pl.caret_limit(ctx.li);
     for (start, end, grammar) in &ctx.pl.issues {
         if *end <= ctx.line.start || *start >= ctx.line.stop {
             continue;
         }
         for (x0, x1) in ctx.pl.x_spans(ctx.li, (*start).max(ctx.line.start), (*end).min(ctx.line.stop)) {
+            let (x0, x1) = limit.map_or((x0, x1), |m| (x0.min(m), x1.min(m)));
             if x1 - x0 < 1.0 {
                 continue;
             }

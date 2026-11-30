@@ -128,6 +128,15 @@ pub struct Settings {
     /// draws one that isn't installed in a serif face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roman_fonts: Vec<String>,
+    /// Fonts the font table classes as modern (fixed pitch, `w:family w:val="modern"`): Word draws
+    /// one that isn't installed, and whose alternate isn't either, in a serif face (#2702). Not
+    /// the East Asian ones (`w:charset` 80, 81, 86, 88: MS Gothic, SimHei…).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modern_fonts: Vec<String>,
+    /// Alternate names the document's font table gives its fonts (`w:font/w:altName`), as (font,
+    /// alternate): Word draws a font that isn't installed in its alternate when that one is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_alt_names: Vec<(String, String)>,
     /// `w:doNotUseHTMLParagraphAutoSpacing`: the space between two paragraphs is the first's space
     /// after plus the second's space before, not the larger of the two.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -174,6 +183,13 @@ pub struct Settings {
     /// comments and tracked changes are saved without `w:date`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remove_date_time: bool,
+    /// Hide spelling errors in this document only (`w:hideSpellingErrors`): no squiggles under
+    /// misspelled words.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_spelling_errors: bool,
+    /// Hide grammar errors in this document only (`w:hideGrammaticalErrors`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_grammar_errors: bool,
     /// The document was opened from ODF: the standard's rules that differ from Word's apply as
     /// it is laid out.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +341,8 @@ impl Default for Settings {
             protect_hash: Vec::new(),
             compat_mode: COMPAT_MODE_CURRENT,
             roman_fonts: Vec::new(),
+            modern_fonts: Vec::new(),
+            font_alt_names: Vec::new(),
             sum_paragraph_spacing: false,
             do_not_expand_shift_return: false,
             allow_space_of_same_style_in_table: false,
@@ -338,6 +356,8 @@ impl Default for Settings {
             zoom: None,
             remove_personal_info: false,
             remove_date_time: false,
+            hide_spelling_errors: false,
+            hide_grammar_errors: false,
             odf: None,
         }
     }
