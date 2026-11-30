@@ -78,12 +78,12 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
     Some(r)
 }
 
-/// Paste the picture on the system clipboard: copied picture files, else its bitmap. `None` when
-/// there is none (or no clipboard): the caller pastes as usual.
-pub(crate) fn paste(app: &mut WordApp) -> Option<Result<Value, String>> {
+/// Paste copied picture files, or the bitmap if allowed and there are no copied files.
+pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
     let clip = system_clipboard::handle(app)?;
     let r = match clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
         Some(files) => paste_files(app, files)?,
+        None if !allow_bitmap => return None,
         None => match bitmap_png(&clip) {
             Ok(Some(png)) => return Some(insert_bitmap(app, &png)),
             Ok(None) => return None,

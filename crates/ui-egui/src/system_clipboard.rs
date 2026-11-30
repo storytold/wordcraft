@@ -108,7 +108,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
         if ordinary
             && app.session.math.is_none()
             && paste_picture::names_picture_files(&text)
-            && let Some(r) = paste_picture::paste(app)
+            && let Some(r) = paste_picture::paste(app, true)
         {
             return Some(r);
         }
@@ -129,7 +129,13 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
         let text = o.get("text").and_then(Value::as_str);
         let html = o.get("html").and_then(Value::as_str);
         if text.is_none() && html.is_none() && !o.contains_key("rtf") {
-            return paste_picture::paste(app);
+            return paste_picture::paste(app, true);
+        }
+        if text.is_none()
+            && app.session.math.is_none()
+            && let Some(r) = paste_picture::paste(app, false)
+        {
+            return Some(r);
         }
         if app.session.math.is_none()
             && !cfg!(target_arch = "wasm32")
@@ -407,6 +413,15 @@ mod tests {
             assert_eq!(first_para(&a), "bold");
             assert!(bold_at(&a, 0), "the RTF's bold");
         }
+    }
+
+    #[test]
+    fn explicit_html_takes_precedence_over_the_system_bitmap() {
+        let mut a = app_holding(&[rgba8(4, 4, 200)]);
+        a.run("edit.paste", json!({"html": "<b>explicit</b>"})).unwrap();
+        assert_eq!(first_para(&a), "explicit");
+        assert!(bold_at(&a, 0));
+        assert!(a.session.doc.media.is_empty());
     }
 
     /// Paste Special lists a picture on the system clipboard and pastes it.
