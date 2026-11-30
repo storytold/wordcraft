@@ -5443,7 +5443,7 @@ mod budget_tests {
         let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
             let start = nodes.len();
             for step in 0..depth {
-                let child = (step + 1 < depth).then(|| vec![start + step + 1]).unwrap_or_default();
+                let child = if step + 1 < depth { vec![start + step + 1] } else { Vec::new() };
                 nodes.push(plain(child, None, None));
             }
             start
@@ -5580,7 +5580,7 @@ mod budget_tests {
         let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
             let start = nodes.len();
             for step in 0..depth {
-                let child = (step + 1 < depth).then(|| vec![start + step + 1]).unwrap_or_default();
+                let child = if step + 1 < depth { vec![start + step + 1] } else { Vec::new() };
                 nodes.push(plain(child, None, None));
             }
             start
