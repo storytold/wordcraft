@@ -248,10 +248,12 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
         .least_width(LeastWidth::SideMenu)
         .surface(SurfaceKind::Brand)
         .label(label("File"))
-        .gap(Gap::None)
+        // v0.19.1's row pitch (~42 pt against the 38 pt rows): the theme's tight gap between the page rows.
+        .gap(Gap::Tight)
         .scroll(Scroll::vertical())
         .header(move |ui, _| {
             ui.add_space(band);
+            // The side menu place, so the arrow reads in the rail's white ink, not a panel button's dark ink (#7707).
             // Escape remains available without a document. Only the Start screen's button is disabled.
             with_env(
                 ui,
