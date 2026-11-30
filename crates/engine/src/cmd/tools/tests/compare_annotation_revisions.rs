@@ -1314,3 +1314,193 @@ fn compare_preserves_colliding_extension_xml_in_content_control_and_prunes_wml_r
         check_clean_and_preserved(&ep.doc, cmd);
     }
 }
+
+fn ruby_with_text(base: &str, ruby: &str, bold: bool) -> InlineObject {
+    InlineObject::Ruby {
+        base: base.into(),
+        ruby: ruby.into(),
+        align: RubyAlign::Center,
+        size: 5.0,
+        raise: 10.0,
+        base_size: 10.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps { bold: bold.then_some(true), ..CharProps::default() }),
+    }
+}
+
+fn para_with_prefix_and_ruby(prefix: &str, obj: InlineObject) -> Paragraph {
+    let mut p = Paragraph::with_text(prefix, CharProps::default());
+    let at = p.len();
+    p.insert_object(at, obj, &CharProps::default()).unwrap();
+    p
+}
+
+fn compare_ruby_docs(tag: &str, orig_p: Paragraph, rev_p: Paragraph, extra_opts: Value) -> (Value, Document) {
+    let mut orig = Document::new();
+    orig.body = vec![para_block(orig_p)];
+    let mut rev = Document::new();
+    rev.body = vec![para_block(rev_p)];
+    let rev_path = save_temp_json(tag, &rev);
+    let mut params = extra_opts;
+    params.as_object_mut().unwrap().insert("path".into(), json!(rev_path.to_string_lossy()));
+    let mut s = Session::new(orig);
+    let r = s.run("review.compare", &params).unwrap();
+    let _ = std::fs::remove_file(&rev_path);
+    assert_all_revision_indices_valid(&s.doc);
+    (r, s.doc)
+}
+
+/// #8049 fix round: Ruby base text follows `caseChanges` and `whiteSpace` in the `same_objects`
+/// equality path while preserving the original un-normalized Ruby object in output and still
+/// tracking real reading, property, and surviving base differences.
+#[test]
+fn compare_ruby_base_respects_case_and_whitespace_options_in_same_objects() {
+    // 1. caseChanges=false: case-only Ruby base difference reports zero changes and keeps the
+    //    original revised Ruby object un-normalized in both directions.
+    for (tag, orig_base, rev_base) in [("ruby-case-off-upper-to-lower", "ABC", "abc"), ("ruby-case-off-lower-to-upper", "abc", "ABC")] {
+        let (r, doc) = compare_ruby_docs(
+            tag,
+            ruby_para(ruby_with_text(orig_base, "read", false)),
+            ruby_para(ruby_with_text(rev_base, "read", false)),
+            json!({"caseChanges": false}),
+        );
+        assert_eq!(r["changes"], 0, "{tag}: case-only Ruby base diff must report zero changes");
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects, vec![ruby_with_text(rev_base, "read", false)], "{tag}: original revised Ruby preserved");
+        assert!(p.runs.iter().all(|run| run.props.ins.is_none() && run.props.del.is_none()));
+    }
+
+    // 2. whiteSpace=false: repeated-space Ruby base difference reports zero changes and keeps the
+    //    original revised Ruby object un-normalized in both directions.
+    for (tag, orig_base, rev_base) in [("ruby-ws-off-collapse", "A  B", "A B"), ("ruby-ws-off-expand", "A B", "A  B")] {
+        let (r, doc) = compare_ruby_docs(
+            tag,
+            ruby_para(ruby_with_text(orig_base, "read", false)),
+            ruby_para(ruby_with_text(rev_base, "read", false)),
+            json!({"whiteSpace": false}),
+        );
+        assert_eq!(r["changes"], 0, "{tag}: whitespace-only Ruby base diff must report zero changes");
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects, vec![ruby_with_text(rev_base, "read", false)], "{tag}: original revised Ruby preserved");
+        assert!(p.runs.iter().all(|run| run.props.ins.is_none() && run.props.del.is_none()));
+    }
+
+    // 3. Controls: options ON still report case and whitespace differences.
+    let (r_case_on, doc_case_on) = compare_ruby_docs(
+        "ruby-case-on",
+        ruby_para(ruby_with_text("ABC", "read", false)),
+        ruby_para(ruby_with_text("abc", "read", false)),
+        json!({"caseChanges": true}),
+    );
+    assert!(r_case_on["changes"].as_u64().unwrap_or(0) >= 1, "caseChanges=true must report Ruby base case change");
+    assert_eq!(doc_case_on.body[0].as_para().unwrap().objects.len(), 2);
+
+    let (r_ws_on, doc_ws_on) = compare_ruby_docs(
+        "ruby-ws-on",
+        ruby_para(ruby_with_text("A  B", "read", false)),
+        ruby_para(ruby_with_text("A B", "read", false)),
+        json!({"whiteSpace": true}),
+    );
+    assert!(r_ws_on["changes"].as_u64().unwrap_or(0) >= 1, "whiteSpace=true must report Ruby base whitespace change");
+    assert_eq!(doc_ws_on.body[0].as_para().unwrap().objects.len(), 2);
+
+    // 4. Controls: base differences that survive CompareOptions::key still report.
+    let (r_base_case, doc_base_case) = compare_ruby_docs(
+        "ruby-base-diff-case-off",
+        ruby_para(ruby_with_text("ABC", "read", false)),
+        ruby_para(ruby_with_text("ABD", "read", false)),
+        json!({"caseChanges": false}),
+    );
+    assert!(r_base_case["changes"].as_u64().unwrap_or(0) >= 1, "ABC vs ABD must still report with caseChanges=false");
+    assert_eq!(doc_base_case.body[0].as_para().unwrap().objects.len(), 2);
+
+    let (r_base_ws, doc_base_ws) = compare_ruby_docs(
+        "ruby-base-diff-ws-off",
+        ruby_para(ruby_with_text("A B", "read", false)),
+        ruby_para(ruby_with_text("AB", "read", false)),
+        json!({"whiteSpace": false}),
+    );
+    assert!(r_base_ws["changes"].as_u64().unwrap_or(0) >= 1, "A B vs AB must still report with whiteSpace=false");
+    assert_eq!(doc_base_ws.body[0].as_para().unwrap().objects.len(), 2);
+
+    // 5. Controls: reading (rt) changes and annotation property changes still report in both modes.
+    for (tag, orig_base, rev_base, opts) in
+        [("ruby-rt-case-off", "ABC", "abc", json!({"caseChanges": false})), ("ruby-rt-ws-off", "A  B", "A B", json!({"whiteSpace": false}))]
+    {
+        let (r_rt, doc_rt) = compare_ruby_docs(
+            tag,
+            ruby_para(ruby_with_text(orig_base, "old", false)),
+            ruby_para(ruby_with_text(rev_base, "new", false)),
+            opts.clone(),
+        );
+        assert!(r_rt["changes"].as_u64().unwrap_or(0) >= 1, "{tag}: reading change must still report");
+        assert_eq!(doc_rt.body[0].as_para().unwrap().objects.len(), 2);
+
+        let (r_prop, doc_prop) = compare_ruby_docs(
+            &format!("{tag}-prop"),
+            ruby_para(ruby_with_text(orig_base, "read", false)),
+            ruby_para(ruby_with_text(rev_base, "read", true)),
+            opts,
+        );
+        assert!(r_prop["changes"].as_u64().unwrap_or(0) >= 1, "{tag}: annotation property change must still report");
+        assert_eq!(doc_prop.body[0].as_para().unwrap().objects.len(), 2);
+    }
+}
+
+/// #8049 fix round: Ruby base text follows `caseChanges` and `whiteSpace` in the `word_diff`
+/// (`Tok::Obj` / `obj_key`) path when surrounding text forces token-level diffing, keeping the
+/// original revised Ruby object untracked while still tracking real differences.
+#[test]
+fn compare_ruby_base_respects_case_and_whitespace_options_in_word_diff() {
+    // 1. caseChanges=false inside word_diff: surrounding text diffs, Ruby matches as Op::Same with
+    //    its original uppercase base preserved and no ins/del on the Ruby run.
+    let (r_case, doc_case) = compare_ruby_docs(
+        "ruby-wd-case-off",
+        para_with_prefix_and_ruby("Before ", ruby_with_text("abc", "read", false)),
+        para_with_prefix_and_ruby("After ", ruby_with_text("ABC", "read", false)),
+        json!({"caseChanges": false}),
+    );
+    assert_eq!(r_case["changes"], 1);
+    let p_case = doc_case.body[0].as_para().unwrap();
+    assert_eq!(p_case.objects, vec![ruby_with_text("ABC", "read", false)], "word_diff must match Ruby and keep original base");
+    let obj_off = p_case.text.find(wordcraft_doc::para::OBJ).unwrap();
+    let obj_props = p_case.props_of_char(obj_off);
+    assert!(obj_props.ins.is_none() && obj_props.del.is_none(), "matched Ruby object must not carry ins/del");
+
+    // 2. whiteSpace=false inside word_diff: surrounding text diffs, Ruby matches as Op::Same with
+    //    its original double-spaced base preserved and no ins/del on the Ruby run.
+    let (r_ws, doc_ws) = compare_ruby_docs(
+        "ruby-wd-ws-off",
+        para_with_prefix_and_ruby("Before ", ruby_with_text("A B", "read", false)),
+        para_with_prefix_and_ruby("After ", ruby_with_text("A  B", "read", false)),
+        json!({"whiteSpace": false}),
+    );
+    assert_eq!(r_ws["changes"], 1);
+    let p_ws = doc_ws.body[0].as_para().unwrap();
+    assert_eq!(p_ws.objects, vec![ruby_with_text("A  B", "read", false)], "word_diff must match Ruby and keep original whitespace");
+    let obj_off_ws = p_ws.text.find(wordcraft_doc::para::OBJ).unwrap();
+    let obj_props_ws = p_ws.props_of_char(obj_off_ws);
+    assert!(obj_props_ws.ins.is_none() && obj_props_ws.del.is_none(), "matched Ruby object must not carry ins/del");
+
+    // 3. Controls in word_diff: caseChanges=true splits Ruby into del + ins, and reading changes
+    //    still split Ruby into del + ins in both option-off modes.
+    let (_, doc_case_on) = compare_ruby_docs(
+        "ruby-wd-case-on",
+        para_with_prefix_and_ruby("Before ", ruby_with_text("abc", "read", false)),
+        para_with_prefix_and_ruby("After ", ruby_with_text("ABC", "read", false)),
+        json!({"caseChanges": true}),
+    );
+    assert_eq!(doc_case_on.body[0].as_para().unwrap().objects.len(), 2, "caseChanges=true must diff Ruby in word_diff");
+
+    for (tag, orig_base, rev_base, opts) in
+        [("ruby-wd-rt-case-off", "ABC", "abc", json!({"caseChanges": false})), ("ruby-wd-rt-ws-off", "A  B", "A B", json!({"whiteSpace": false}))]
+    {
+        let (_, doc_rt) = compare_ruby_docs(
+            tag,
+            para_with_prefix_and_ruby("Before ", ruby_with_text(orig_base, "r1", false)),
+            para_with_prefix_and_ruby("After ", ruby_with_text(rev_base, "r2", false)),
+            opts,
+        );
+        assert_eq!(doc_rt.body[0].as_para().unwrap().objects.len(), 2, "{tag}: reading change must diff Ruby in word_diff");
+    }
+}
