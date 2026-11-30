@@ -1610,3 +1610,130 @@ fn accept_and_reject_all_clear_revision_table_when_no_refs_survive() {
         assert!(s.doc.revisions.is_empty(), "{cmd}: revision table cleared when no references survive");
     }
 }
+
+/// #8129: Malformed input — an out-of-bounds outer `PropChange` burying a valid inner revision
+/// index must reach its fixed point in a single Accept All / Reject All pass: the buried record
+/// is discarded along with its invalid outer change, the table contains only records still
+/// referenced, and a second resolution pass leaves the document identical.
+#[test]
+fn accept_and_reject_all_reach_fixed_point_with_buried_rev_in_invalid_outer_change() {
+    use wordcraft_doc::{
+        CharProps, InlineObject, Paragraph, PartKind, Revision, RevisionKind, StoryRef, para::RubyAlign, para_block, props::PropChange,
+    };
+
+    let make_ruby = |props: CharProps| InlineObject::Ruby {
+        base: "漢".into(),
+        ruby: "かん".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(props),
+    };
+
+    // Case 1: Only surviving reference carrier is malformed (invalid outer rev 99 burying valid
+    // inner rev 0). One pass must clear both the malformed PropChange and the revision table.
+    let mut sole_doc = Document::from_text("");
+    sole_doc.revisions.push(Revision::new(RevisionKind::Format, "BuriedInner", "2026-11-28T00:00:00Z"));
+    sole_doc.revisions.push(Revision::new(RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
+    sole_doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+
+    let mut hdr_para = Paragraph::new();
+    let buried_props = CharProps {
+        bold: Some(true),
+        fmt_change: PropChange::boxed(99, CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() }),
+        ..Default::default()
+    };
+    hdr_para.insert_object(0, make_ruby(buried_props), &CharProps::default()).unwrap();
+    let hdr_id = sole_doc.add_part(PartKind::Header, vec![para_block(hdr_para)]);
+    sole_doc.last_section.headers.default = Some(hdr_id);
+
+    let body_p = sole_doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_p.insert_text(body_p.len(), "New", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), "Old", &CharProps { del: Some(2), ..Default::default() }).unwrap();
+
+    for (cmd, want_body) in [("review.acceptAll", "New"), ("review.rejectAll", "Old")] {
+        let mut s = Session::new(sole_doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd} sole: body endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, &format!("{cmd} sole")), 0);
+        assert!(s.doc.revisions.is_empty(), "{cmd} sole: buried revision must not linger after pass 1");
+        let InlineObject::Ruby { props, .. } = &s.doc.parts[&hdr_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected Ruby");
+        };
+        assert!(props.fmt_change.is_none(), "{cmd} sole: invalid outer fmt_change discarded");
+
+        let after_first = s.doc.clone();
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc, after_first, "{cmd} sole: second pass must be a no-op");
+    }
+
+    // Case 2: Mixed malformed and valid surviving carriers, including a valid -> invalid -> valid
+    // chain. After one pass, only the genuinely surviving records remain and pass 2 is a no-op.
+    let mut mixed_doc = Document::from_text("");
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "BuriedInOuter", "2026-11-20T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "KeptOuter", "2026-11-21T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "BuriedInMid", "2026-11-22T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "KeptOther", "2026-11-23T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+
+    let mut hdr_mixed = Paragraph::new();
+    // Ruby 0: invalid outer (99) burying valid rev 0.
+    let outer_invalid = CharProps {
+        fmt_change: PropChange::boxed(99, CharProps { ins: Some(0), fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() }),
+        ..Default::default()
+    };
+    // Ruby 1: valid outer (1) containing invalid middle (88) burying valid rev 2.
+    let nested_invalid = CharProps {
+        fmt_change: PropChange::boxed(
+            1,
+            CharProps {
+                fmt_change: PropChange::boxed(88, CharProps { fmt_change: PropChange::boxed(2, CharProps::default()), ..Default::default() }),
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    };
+    hdr_mixed.insert_object(0, make_ruby(outer_invalid), &CharProps::default()).unwrap();
+    hdr_mixed.insert_object(hdr_mixed.len(), make_ruby(nested_invalid), &CharProps::default()).unwrap();
+    let hdr_mixed_id = mixed_doc.add_part(PartKind::Header, vec![para_block(hdr_mixed)]);
+    mixed_doc.last_section.headers.default = Some(hdr_mixed_id);
+
+    let mut ftr_mixed = Paragraph::new();
+    let valid_other = CharProps { fmt_change: PropChange::boxed(3, CharProps::default()), ..Default::default() };
+    ftr_mixed.insert_object(0, make_ruby(valid_other), &CharProps::default()).unwrap();
+    let ftr_mixed_id = mixed_doc.add_part(PartKind::Footer, vec![para_block(ftr_mixed)]);
+    mixed_doc.last_section.footers.default = Some(ftr_mixed_id);
+
+    let body_m = mixed_doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_m.insert_text(body_m.len(), "New", &CharProps { ins: Some(4), ..Default::default() }).unwrap();
+    body_m.insert_text(body_m.len(), "Old", &CharProps { del: Some(5), ..Default::default() }).unwrap();
+
+    for (cmd, want_body) in [("review.acceptAll", "New"), ("review.rejectAll", "Old")] {
+        let mut s = Session::new(mixed_doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd} mixed: body endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, &format!("{cmd} mixed")), 2);
+        let authors: Vec<&str> = s.doc.revisions.iter().map(|r| r.author.as_str()).collect();
+        assert_eq!(authors, vec!["KeptOuter", "KeptOther"], "{cmd} mixed: only genuinely referenced records retained");
+
+        let hdr_objs = &s.doc.parts[&hdr_mixed_id].blocks[0].as_para().unwrap().objects;
+        let InlineObject::Ruby { props: p0, .. } = &hdr_objs[0] else { panic!("expected Ruby 0") };
+        let InlineObject::Ruby { props: p1, .. } = &hdr_objs[1] else { panic!("expected Ruby 1") };
+        let InlineObject::Ruby { props: pf, .. } = &s.doc.parts[&ftr_mixed_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected footer Ruby");
+        };
+        assert!(p0.fmt_change.is_none(), "{cmd} mixed: invalid outer discarded");
+        let p1_outer = p1.fmt_change.as_ref().expect("valid outer retained");
+        assert_eq!(s.doc.revisions[p1_outer.rev as usize].author, "KeptOuter");
+        assert!(p1_outer.old.fmt_change.is_none(), "{cmd} mixed: invalid middle and buried inner discarded");
+        let pf_outer = pf.fmt_change.as_ref().expect("valid footer ref retained");
+        assert_eq!(s.doc.revisions[pf_outer.rev as usize].author, "KeptOther");
+
+        let after_first = s.doc.clone();
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc, after_first, "{cmd} mixed: second pass must be a no-op");
+    }
+}

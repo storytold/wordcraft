@@ -309,7 +309,7 @@ fn step_prop_change<'a, T>(
     Some(&mut ch.old)
 }
 
-fn collect_char(mut c: &wordcraft_doc::CharProps, f: &mut impl FnMut(u32)) {
+fn collect_char(mut c: &wordcraft_doc::CharProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
         if let Some(i) = c.ins {
             f(i);
@@ -318,7 +318,9 @@ fn collect_char(mut c: &wordcraft_doc::CharProps, f: &mut impl FnMut(u32)) {
             f(i);
         }
         let Some(ch) = c.fmt_change.as_deref() else { break };
-        f(ch.rev);
+        if !f(ch.rev) {
+            break;
+        }
         c = &ch.old;
     }
 }
@@ -334,13 +336,15 @@ fn remap_char(mut c: &mut wordcraft_doc::CharProps, remap: &[Option<u32>]) -> bo
     changed
 }
 
-fn collect_para_props(mut p: &wordcraft_doc::ParaProps, f: &mut impl FnMut(u32)) {
+fn collect_para_props(mut p: &wordcraft_doc::ParaProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
         if let Some(nc) = p.num_change.as_deref() {
             f(nc.rev);
         }
         let Some(ch) = p.fmt_change.as_deref() else { break };
-        f(ch.rev);
+        if !f(ch.rev) {
+            break;
+        }
         p = &ch.old;
     }
 }
@@ -370,9 +374,11 @@ fn remap_para_props(mut p: &mut wordcraft_doc::ParaProps, remap: &[Option<u32>])
     changed
 }
 
-fn collect_section(mut s: &wordcraft_doc::SectionProps, f: &mut impl FnMut(u32)) {
+fn collect_section(mut s: &wordcraft_doc::SectionProps, f: &mut impl FnMut(u32) -> bool) {
     while let Some(ch) = s.fmt_change.as_deref() {
-        f(ch.rev);
+        if !f(ch.rev) {
+            break;
+        }
         s = &ch.old;
     }
 }
@@ -385,9 +391,11 @@ fn remap_section(mut s: &mut wordcraft_doc::SectionProps, remap: &[Option<u32>])
     changed
 }
 
-fn collect_table_props(mut t: &wordcraft_doc::props::TableProps, f: &mut impl FnMut(u32)) {
+fn collect_table_props(mut t: &wordcraft_doc::props::TableProps, f: &mut impl FnMut(u32) -> bool) {
     while let Some(ch) = t.fmt_change.as_deref() {
-        f(ch.rev);
+        if !f(ch.rev) {
+            break;
+        }
         t = &ch.old;
     }
 }
@@ -400,13 +408,15 @@ fn remap_table_props(mut t: &mut wordcraft_doc::props::TableProps, remap: &[Opti
     changed
 }
 
-fn collect_row_props(mut r: &wordcraft_doc::props::RowProps, f: &mut impl FnMut(u32)) {
+fn collect_row_props(mut r: &wordcraft_doc::props::RowProps, f: &mut impl FnMut(u32) -> bool) {
     loop {
         if let Some(ex) = r.exceptions.as_deref() {
             collect_table_props(ex, f);
         }
         let Some(ch) = r.fmt_change.as_deref() else { break };
-        f(ch.rev);
+        if !f(ch.rev) {
+            break;
+        }
         r = &ch.old;
     }
 }
@@ -423,9 +433,11 @@ fn remap_row_props(mut r: &mut wordcraft_doc::props::RowProps, remap: &[Option<u
     changed
 }
 
-fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32)) {
+fn collect_cell_props(mut c: &wordcraft_doc::props::CellProps, f: &mut impl FnMut(u32) -> bool) {
     while let Some(ch) = c.fmt_change.as_deref() {
-        f(ch.rev);
+        if !f(ch.rev) {
+            break;
+        }
         c = &ch.old;
     }
 }
@@ -438,7 +450,7 @@ fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option
     changed
 }
 
-fn collect_object(obj: &InlineObject, f: &mut impl FnMut(u32)) {
+fn collect_object(obj: &InlineObject, f: &mut impl FnMut(u32) -> bool) {
     let mut stack = vec![obj];
     while let Some(o) = stack.pop() {
         match o {
@@ -476,7 +488,7 @@ fn remap_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
     changed
 }
 
-fn collect_controls(wrap: &wordcraft_doc::ControlWrap, f: &mut impl FnMut(u32)) {
+fn collect_controls(wrap: &wordcraft_doc::ControlWrap, f: &mut impl FnMut(u32) -> bool) {
     for c in &wrap.open {
         if let Some(rp) = &c.run_props {
             collect_char(rp, f);
@@ -494,7 +506,7 @@ fn remap_controls(wrap: &mut wordcraft_doc::ControlWrap, remap: &[Option<u32>]) 
     changed
 }
 
-fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32)) {
+fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32) -> bool) {
     let mut stack = vec![block];
     while let Some(b) = stack.pop() {
         match b {
@@ -528,7 +540,7 @@ fn collect_block(block: &wordcraft_doc::Block, f: &mut impl FnMut(u32)) {
     }
 }
 
-fn collect_blocks(blocks: &wordcraft_doc::Blocks, f: &mut impl FnMut(u32)) {
+fn collect_blocks(blocks: &wordcraft_doc::Blocks, f: &mut impl FnMut(u32) -> bool) {
     for b in blocks {
         collect_block(b, f);
     }
@@ -537,9 +549,11 @@ fn collect_blocks(blocks: &wordcraft_doc::Blocks, f: &mut impl FnMut(u32)) {
 fn block_needs_rewrite(block: &wordcraft_doc::Block, remap: &[Option<u32>]) -> bool {
     let mut needs = false;
     collect_block(block, &mut |idx| {
-        if lookup_rev(idx, remap) != Some(idx) {
+        let next = lookup_rev(idx, remap);
+        if next != Some(idx) {
             needs = true;
         }
+        next.is_some()
     });
     needs
 }
@@ -584,18 +598,20 @@ fn remap_blocks(blocks: &mut wordcraft_doc::Blocks, remap: &[Option<u32>]) {
     }
 }
 
-fn collect_styles(styles: &wordcraft_doc::styles::StyleSheet, f: &mut impl FnMut(u32)) {
+fn collect_styles(styles: &wordcraft_doc::styles::StyleSheet, f: &mut impl FnMut(u32) -> bool) {
     collect_char(&styles.default_chr, f);
     collect_para_props(&styles.default_para, f);
     for st in &styles.styles {
         collect_para_props(&st.para, f);
         collect_char(&st.chr, f);
-        if let Some(ch) = st.para_change.as_deref() {
-            f(ch.rev);
+        if let Some(ch) = st.para_change.as_deref()
+            && f(ch.rev)
+        {
             collect_para_props(&ch.old, f);
         }
-        if let Some(ch) = st.chr_change.as_deref() {
-            f(ch.rev);
+        if let Some(ch) = st.chr_change.as_deref()
+            && f(ch.rev)
+        {
             collect_char(&ch.old, f);
         }
         if let Some(tbl) = &st.table {
@@ -612,9 +628,11 @@ fn collect_styles(styles: &wordcraft_doc::styles::StyleSheet, f: &mut impl FnMut
 fn remap_styles(styles: &mut std::sync::Arc<wordcraft_doc::styles::StyleSheet>, remap: &[Option<u32>]) {
     let mut needs = false;
     collect_styles(styles, &mut |idx| {
-        if lookup_rev(idx, remap) != Some(idx) {
+        let next = lookup_rev(idx, remap);
+        if next != Some(idx) {
             needs = true;
         }
+        next.is_some()
     });
     if !needs {
         return;
@@ -645,7 +663,7 @@ fn remap_styles(styles: &mut std::sync::Arc<wordcraft_doc::styles::StyleSheet>, 
     }
 }
 
-fn collect_numbering(numbering: &wordcraft_doc::numbering::Numbering, f: &mut impl FnMut(u32)) {
+fn collect_numbering(numbering: &wordcraft_doc::numbering::Numbering, f: &mut impl FnMut(u32) -> bool) {
     for abs in &numbering.abstracts {
         for lvl in &abs.levels {
             collect_char(&lvl.chr, f);
@@ -661,9 +679,11 @@ fn collect_numbering(numbering: &wordcraft_doc::numbering::Numbering, f: &mut im
 fn remap_numbering(numbering: &mut std::sync::Arc<wordcraft_doc::numbering::Numbering>, remap: &[Option<u32>]) {
     let mut needs = false;
     collect_numbering(numbering, &mut |idx| {
-        if lookup_rev(idx, remap) != Some(idx) {
+        let next = lookup_rev(idx, remap);
+        if next != Some(idx) {
             needs = true;
         }
+        next.is_some()
     });
     if !needs {
         return;
@@ -681,7 +701,7 @@ fn remap_numbering(numbering: &mut std::sync::Arc<wordcraft_doc::numbering::Numb
     }
 }
 
-fn collect_doc_revisions(doc: &wordcraft_doc::Document, f: &mut impl FnMut(u32)) {
+fn collect_doc_revisions(doc: &wordcraft_doc::Document, f: &mut impl FnMut(u32) -> bool) {
     collect_blocks(&doc.body, f);
     collect_section(&doc.last_section, f);
     for part in doc.parts.values() {
@@ -721,15 +741,24 @@ fn retain_referenced_revisions(doc: &mut wordcraft_doc::Document) {
     let old_len = doc.revisions.len();
     let mut used = std::collections::BTreeSet::new();
     let mut has_invalid = false;
+    // The callback returns whether the visited index is valid; PropChange walkers stop descending
+    // into `ch.old` when an outer `ch.rev` is out of bounds because `step_prop_change` discards the
+    // whole outer PropChange (including any nested indices buried inside it). That keeps the table
+    // at its exact fixed point in a single pass.
     collect_doc_revisions(doc, &mut |idx| {
         if (idx as usize) < old_len {
             used.insert(idx);
+            true
         } else {
             has_invalid = true;
+            false
         }
     });
     if used.is_empty() && !has_invalid {
         doc.revisions.clear();
+        return;
+    }
+    if !has_invalid && used.len() == old_len {
         return;
     }
     let mut remap = vec![None; old_len];
