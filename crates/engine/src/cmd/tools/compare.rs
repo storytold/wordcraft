@@ -1942,14 +1942,18 @@ enum Key {
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into
-/// account and ignoring source-only revision metadata carried in annotation properties.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
+/// account, ignoring source-only revision metadata carried in annotation properties, and
+/// normalizing Ruby base text through `opts` so case and whitespace options match `Tok::Text`.
+fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, o: &InlineObject) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
     }
     strip_object_revisions_with(&mut o, true);
+    if let InlineObject::Ruby { base, .. } = &mut o {
+        *base = opts.key(base);
+    }
     Key::Obj(Box::new(o), texts)
 }
 
@@ -1977,7 +1981,9 @@ fn note_ref_positions(p: &Paragraph, opts: &CompareOptions) -> Vec<String> {
 /// Whether two paragraphs hold the same objects, as compared, with note references at the same
 /// normalized text positions.
 fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
-    if a.objects.len() != b.objects.len() || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, x) == obj_key(parts, y)) {
+    if a.objects.len() != b.objects.len()
+        || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, opts, x) == obj_key(parts, opts, y))
+    {
         return false;
     }
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
@@ -2155,7 +2161,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let (ka, kb): (Vec<_>, Vec<_>) = {
         let key = |t: &Tok<'_>| match t {
             Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
+            Tok::Obj(o, _) => obj_key(&doc.parts, ctx.opts, o),
         };
         (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
     };
