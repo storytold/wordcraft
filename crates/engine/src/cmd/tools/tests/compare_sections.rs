@@ -933,3 +933,149 @@ fn survivor_gaining_explicit_header_on_section_deletion_roundtrips_accept_and_re
     assert_eq!(rej_f.last_section.headers.default, None, "Reject All restores final survivor inheritance");
     assert_part_live(&rej_f, rej_f.sections()[1].1.headers.default.unwrap(), "Twin", "diff-final-rej-y");
 }
+
+/// Builds a single-row, two-column table block with the given column grid widths and cell texts.
+fn two_col_table_block(grid: Vec<f32>, left: &str, right: &str) -> Arc<Block> {
+    let row = wordcraft_doc::table::Row {
+        cells: vec![wordcraft_doc::table::Cell::with_text(left), wordcraft_doc::table::Cell::with_text(right)],
+        ..Default::default()
+    };
+    Arc::new(Block::Table(wordcraft_doc::table::Table { grid, rows: vec![row], ..Default::default() }))
+}
+
+/// #6276 finding 1 (memory/cost): 2,000 sections inheriting one large header must build its
+/// signature once per part ID (never once per section) and share one interned signature ID across
+/// every inheriting section.
+#[test]
+fn inherited_header_signatures_built_once_per_part_across_many_sections() {
+    let large_text = "Header content repeated across many sections. ".repeat(6_000); // ~276 KiB
+    let make_many_sections = |count: usize| -> Document {
+        let mut doc = Document::new();
+        let hdr = add_hf(&mut doc, false, &large_text);
+        let first_sec = SectionProps { headers: HeaderSet { default: Some(hdr), ..Default::default() }, ..SectionProps::default() };
+        let mut body = Vec::with_capacity(count);
+        body.push(break_para(first_sec));
+        for _ in 1..count.saturating_sub(1) {
+            body.push(break_para(SectionProps::default()));
+        }
+        body.push(text_para("Final body paragraph."));
+        doc.body = body;
+        doc
+    };
+
+    let orig = make_many_sections(2_000);
+    let rev = make_many_sections(1_999);
+    let stats = super::super::compare::test_section_sig_stats(&orig, &rev, false);
+    assert_eq!(stats.orig_eff_sigs.len(), 2_000);
+    assert_eq!(stats.rev_eff_sigs.len(), 1_999);
+    assert_eq!(stats.built_parts, 2, "must build at most one signature per referenced part ID per side");
+    assert_eq!(stats.unique_sigs, 1, "identical large headers on both sides must deduplicate to one interned ID");
+    let expected = [Some(0), None, None, None, None, None];
+    assert!(stats.orig_eff_sigs.iter().all(|s| *s == expected));
+    assert!(stats.rev_eff_sigs.iter().all(|s| *s == expected));
+
+    // When revised has no header parts at all, only original's single header is built once.
+    let mut plain_rev = Document::new();
+    plain_rev.body = vec![text_para("Final body paragraph.")];
+    let stats_one = super::super::compare::test_section_sig_stats(&orig, &plain_rev, false);
+    assert_eq!(stats_one.built_parts, 1);
+    assert_eq!(stats_one.unique_sigs, 1);
+}
+
+/// Differential check for signature interning: interned `HfSigId` equality must match direct
+/// `hf_part_signature` equality across plain text, bold formatting, table grids, and absent slots.
+#[test]
+fn interned_header_signatures_match_direct_equality_across_variants() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    let mut orig = Document::new();
+    let o_plain = add_hf_with_props(&mut orig, false, "Twin", &plain);
+    let o_bold = add_hf_with_props(&mut orig, false, "Twin", &bold);
+    let o_tbl_a = orig.add_part(PartKind::Header, vec![two_col_table_block(vec![100.0, 200.0], "L", "R")]);
+    let o_tbl_b = orig.add_part(PartKind::Header, vec![two_col_table_block(vec![150.0, 150.0], "L", "R")]);
+    orig.body = vec![
+        break_para(SectionProps { headers: HeaderSet { default: Some(o_plain), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(o_bold), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(o_tbl_a), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(o_tbl_b), ..Default::default() }, ..Default::default() }),
+        text_para("End"),
+    ];
+
+    let mut rev = Document::new();
+    let r_plain = add_hf_with_props(&mut rev, false, "Twin", &plain);
+    let r_tbl_b = rev.add_part(PartKind::Header, vec![two_col_table_block(vec![150.0, 150.0], "L", "R")]);
+    rev.body = vec![
+        break_para(SectionProps { headers: HeaderSet { default: Some(r_plain), ..Default::default() }, ..Default::default() }),
+        break_para(SectionProps { headers: HeaderSet { default: Some(r_tbl_b), ..Default::default() }, ..Default::default() }),
+        text_para("End"),
+    ];
+
+    let stats = super::super::compare::test_section_sig_stats(&orig, &rev, true);
+    assert!(stats.direct_eq_matches_interned, "interned ID equality must match direct signature equality");
+    assert_eq!(stats.orig_eff_sigs[0][0], stats.rev_eff_sigs[0][0], "matching plain headers share an ID");
+    assert_ne!(stats.orig_eff_sigs[1][0], stats.rev_eff_sigs[0][0], "bold vs plain headers get distinct IDs");
+    assert_ne!(stats.orig_eff_sigs[2][0], stats.rev_eff_sigs[1][0], "tables with different column grids get distinct IDs");
+    assert_eq!(stats.orig_eff_sigs[3][0], stats.rev_eff_sigs[1][0], "tables with identical column grids share an ID");
+}
+
+/// #6276: When a header table's column grid (`t.grid`) changes on an explicit revised header after
+/// deleting the previous owner section, signatures must differ so Compare adopts the revised part
+/// (Accept All gets the new column widths; Reject All restores the old column widths).
+#[test]
+fn header_table_grid_width_change_adopts_revised_header_on_deleted_owner() {
+    let tmp = TempTestDir::new("wc-cmp-6276-hf-table-grid");
+
+    let mut base = Document::new();
+    let old_hdr = base.add_part(PartKind::Header, vec![two_col_table_block(vec![100.0, 200.0], "Left", "Right")]);
+    let s0 = SectionProps { headers: HeaderSet { default: Some(old_hdr), ..Default::default() }, ..SectionProps::default() };
+    // Section 1 inherits `old_hdr` via link-to-previous (`headers.default == None`).
+    base.body = vec![text_para("Removed cover."), break_para(s0), text_para("Surviving body.")];
+
+    let mut rev = Document::new();
+    let new_hdr = rev.add_part(PartKind::Header, vec![two_col_table_block(vec![150.0, 150.0], "Left", "Right")]);
+    rev.body = vec![text_para("Surviving body.")];
+    rev.last_section.headers.default = Some(new_hdr);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "hf-grid", base.clone(), &rev);
+    for (label, doc) in [("grid-mem", &compared), ("grid-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_eq!(doc.sections().len(), 2, "{label}: compared retains 2 sections");
+        let old_id = doc.sections()[0].1.headers.default.expect("deleted section keeps original table header");
+        let new_id = doc.last_section.headers.default.expect("surviving section adopts revised table header");
+        assert_ne!(old_id, new_id, "{label}: revised grid header must be adopted as a distinct part");
+        let old_tbl = match &*doc.parts.get(&old_id).unwrap().blocks[0] {
+            Block::Table(t) => t,
+            _ => panic!("{label}: expected table in old header"),
+        };
+        assert_eq!(old_tbl.grid, vec![100.0, 200.0], "{label}: old header retains original grid");
+        let new_tbl = match &*doc.parts.get(&new_id).unwrap().blocks[0] {
+            Block::Table(t) => t,
+            _ => panic!("{label}: expected table in new header"),
+        };
+        assert_eq!(new_tbl.grid, vec![150.0, 150.0], "{label}: adopted header carries revised grid");
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "hf-grid", reopened.clone(), true);
+    assert_eq!(accepted.sections().len(), 1);
+    assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+    assert_no_dangling_or_orphaned_hf(&accepted, "grid-acc");
+    let acc_id = accepted.last_section.headers.default.expect("Accept All keeps revised table header");
+    let acc_tbl = match &*accepted.parts.get(&acc_id).unwrap().blocks[0] {
+        Block::Table(t) => t,
+        _ => panic!("expected table in accepted header"),
+    };
+    assert_eq!(acc_tbl.grid, vec![150.0, 150.0], "Accept All must keep revised column widths");
+
+    let rejected = resolve_and_roundtrip(&tmp, "hf-grid", reopened, false);
+    assert_eq!(rejected.sections().len(), 2);
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_no_dangling_or_orphaned_hf(&rejected, "grid-rej");
+    assert_eq!(rejected.last_section.headers.default, None, "Reject All restores inherited final section");
+    let rej_id = rejected.sections()[0].1.headers.default.expect("Reject All restores original table header");
+    let rej_tbl = match &*rejected.parts.get(&rej_id).unwrap().blocks[0] {
+        Block::Table(t) => t,
+        _ => panic!("expected table in rejected header"),
+    };
+    assert_eq!(rej_tbl.grid, vec![100.0, 200.0], "Reject All must restore original column widths");
+}

@@ -632,6 +632,7 @@ struct HfParaSig {
 #[derive(PartialEq)]
 struct HfTableSig {
     props: wordcraft_doc::props::TableProps,
+    grid: Vec<f32>,
     rows: Vec<(wordcraft_doc::props::RowProps, Vec<(wordcraft_doc::props::CellProps, Vec<HfBlockSig>)>)>,
 }
 
@@ -639,6 +640,116 @@ struct HfTableSig {
 enum HfBlockSig {
     Para(Box<HfParaSig>),
     Table(Box<HfTableSig>),
+}
+
+/// Compact interned identifier for a deduplicated [`HfPartSig`].
+type HfSigId = u32;
+
+/// Deduplicates header/footer signatures across both sides of a comparison into compact
+/// [`HfSigId`] values so inherited or repeated parts are built once per part ID and section
+/// alignment compares integer IDs in O(1) instead of cloning and re-comparing full part trees.
+#[derive(Default)]
+struct HfSigInterner {
+    sigs: Vec<HfPartSig>,
+    buckets: std::collections::HashMap<u64, Vec<HfSigId>>,
+    built_parts: usize,
+}
+
+impl HfSigInterner {
+    /// Returns the interned ID for `sig`, preserving exact [`PartialEq`] semantics.
+    fn intern(&mut self, sig: HfPartSig) -> HfSigId {
+        let hash = hf_sig_hash(&sig);
+        if let Some(ids) = self.buckets.get(&hash) {
+            for &id in ids {
+                if self.sigs.get(id as usize).is_some_and(|existing| existing == &sig) {
+                    return id;
+                }
+            }
+        }
+        let id = u32::try_from(self.sigs.len()).unwrap_or(u32::MAX);
+        self.sigs.push(sig);
+        self.buckets.entry(hash).or_default().push(id);
+        id
+    }
+
+    /// Resolves and caches a single part's interned signature ID in `part_cache`, building its
+    /// [`HfPartSig`] at most once per unique part ID in that document.
+    fn intern_part(
+        &mut self,
+        parts: &BTreeMap<u32, wordcraft_doc::Part>,
+        part_cache: &mut BTreeMap<u32, Option<HfSigId>>,
+        id: u32,
+        opts: &CompareOptions,
+    ) -> Option<HfSigId> {
+        if let Some(&cached) = part_cache.get(&id) {
+            return cached;
+        }
+        let sig = hf_part_signature(parts, id, opts).map(|s| {
+            self.built_parts = self.built_parts.saturating_add(1);
+            self.intern(s)
+        });
+        part_cache.insert(id, sig);
+        sig
+    }
+}
+
+/// Hashes an `f32` compatibly with IEEE-754 equality (`-0.0 == 0.0`).
+fn hash_f32<H: std::hash::Hasher>(h: &mut H, v: f32) {
+    use std::hash::Hash;
+    let bits = if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+    bits.hash(h);
+}
+
+/// Hashes structural and formatting fields of header/footer block signatures so `a == b` always
+/// implies `hash(a) == hash(b)`.
+fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
+    use std::hash::Hash;
+    blocks.len().hash(h);
+    for blk in blocks {
+        match blk {
+            HfBlockSig::Para(p) => {
+                0u8.hash(h);
+                p.props.style.hash(h);
+                std::mem::discriminant(&p.props.align).hash(h);
+                p.runs.len().hash(h);
+                for (text, fmt) in &p.runs {
+                    text.hash(h);
+                    fmt.style.hash(h);
+                    fmt.font.hash(h);
+                    fmt.bold.hash(h);
+                    fmt.italic.hash(h);
+                    fmt.strike.hash(h);
+                    fmt.size.is_some().hash(h);
+                    if let Some(sz) = fmt.size {
+                        hash_f32(h, sz);
+                    }
+                }
+                p.objects.len().hash(h);
+            }
+            HfBlockSig::Table(t) => {
+                1u8.hash(h);
+                t.grid.len().hash(h);
+                for &w in &t.grid {
+                    hash_f32(h, w);
+                }
+                t.rows.len().hash(h);
+                for (_, cells) in &t.rows {
+                    cells.len().hash(h);
+                    for (_, cell_blocks) in cells {
+                        hash_hf_blocks(h, cell_blocks);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes a fast bucket hash for [`HfPartSig`] consistent with [`PartialEq`].
+fn hf_sig_hash(sig: &HfPartSig) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_hf_blocks(&mut h, &sig.blocks);
+    h.finish()
 }
 
 /// Metadata for one section extracted from a document's body blocks and `last_section`.
@@ -652,8 +763,8 @@ struct SectionInfo {
     /// Effective `(owner_section_idx, part_id)` for each of the 6 header/footer slots after
     /// resolving link-to-previous (`None` = inherit) chains.
     eff_slots: [Option<(usize, u32)>; 6],
-    /// Structural/formatting content signature for each of the 6 effective slots (`None` when absent).
-    eff_sig: [Option<HfPartSig>; 6],
+    /// Interned content signature ID for each of the 6 effective slots (`None` when absent).
+    eff_sig: [Option<HfSigId>; 6],
 }
 
 impl SectionInfo {
@@ -713,7 +824,7 @@ fn hf_blocks_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, blocks: &[Arc
                         (strip_row_props(&r.props), cells)
                     })
                     .collect();
-                out.push(HfBlockSig::Table(Box::new(HfTableSig { props: strip_table_props(&t.props), rows })));
+                out.push(HfBlockSig::Table(Box::new(HfTableSig { props: strip_table_props(&t.props), grid: t.grid.clone(), rows })));
             }
             Block::Table(_) => {}
         }
@@ -727,12 +838,20 @@ fn hf_part_signature(parts: &BTreeMap<u32, wordcraft_doc::Part>, id: u32, opts: 
     Some(HfPartSig { blocks: hf_blocks_signature(parts, &part.blocks, opts, 0) })
 }
 
-/// Collects section bounds, link-to-previous effective header/footer slots, and content signatures.
+/// Counts the sections in a document body (`body` section breaks plus `last_section`).
+fn count_sections(body: &[Arc<Block>]) -> usize {
+    body.iter().filter(|b| b.as_para().is_some_and(|p| p.section.is_some())).count().saturating_add(1)
+}
+
+/// Collects section bounds, link-to-previous effective header/footer slots, and interned content
+/// signature IDs. Each unique part ID referenced by this document is hashed and built at most once
+/// in `interner`.
 fn collect_section_info(
     body: &[Arc<Block>],
     last_section: &SectionProps,
     parts: &BTreeMap<u32, wordcraft_doc::Part>,
     opts: &CompareOptions,
+    interner: &mut HfSigInterner,
 ) -> Vec<SectionInfo> {
     let mut raw: Vec<(Option<usize>, usize, SectionProps)> = Vec::new();
     for (idx, b) in body.iter().enumerate() {
@@ -745,19 +864,68 @@ fn collect_section_info(
     let last_end = body.len().saturating_sub(1);
     raw.push((None, last_end, last_section.clone()));
 
+    let mut part_cache: BTreeMap<u32, Option<HfSigId>> = BTreeMap::new();
     let mut eff: [Option<(usize, u32)>; 6] = [None; 6];
+    let mut eff_sig: [Option<HfSigId>; 6] = [None; 6];
     let mut out = Vec::with_capacity(raw.len());
     for (sec_idx, (break_block, end_block, props)) in raw.into_iter().enumerate() {
         let own = [props.headers.default, props.headers.first, props.headers.even, props.footers.default, props.footers.first, props.footers.even];
-        for (slot, own_id) in eff.iter_mut().zip(own) {
+        for ((slot, sig_slot), own_id) in eff.iter_mut().zip(eff_sig.iter_mut()).zip(own) {
             if let Some(id) = own_id {
                 *slot = Some((sec_idx, id));
+                *sig_slot = interner.intern_part(parts, &mut part_cache, id, opts);
             }
         }
-        let eff_sig = eff.map(|entry| entry.and_then(|(_, id)| hf_part_signature(parts, id, opts)));
         out.push(SectionInfo { break_block, end_block, props, eff_slots: eff, eff_sig });
     }
     out
+}
+
+/// Test-only stats for verifying signature interning cost and equivalence against direct
+/// [`hf_part_signature`] comparison.
+#[cfg(test)]
+pub(super) struct SectionSigStats {
+    pub built_parts: usize,
+    pub unique_sigs: usize,
+    pub orig_eff_sigs: Vec<[Option<HfSigId>; 6]>,
+    pub rev_eff_sigs: Vec<[Option<HfSigId>; 6]>,
+    pub direct_eq_matches_interned: bool,
+}
+
+#[cfg(test)]
+pub(super) fn test_section_sig_stats(orig: &Document, rev: &Document, verify_direct: bool) -> SectionSigStats {
+    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+    let mut interner = HfSigInterner::default();
+    let orig_secs = collect_section_info(&orig.body, &orig.last_section, &orig.parts, &opts, &mut interner);
+    let rev_secs = collect_section_info(&rev.body, &rev.last_section, &rev.parts, &opts, &mut interner);
+    let built_parts = interner.built_parts;
+    let unique_sigs = interner.sigs.len();
+
+    let mut direct_ok = true;
+    if verify_direct {
+        for o in &orig_secs {
+            let o_direct = o.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&orig.parts, id, &opts)));
+            for r in &rev_secs {
+                let r_direct = r.eff_slots.map(|e| e.and_then(|(_, id)| hf_part_signature(&rev.parts, id, &opts)));
+                if (o.eff_sig == r.eff_sig) != (o_direct == r_direct) {
+                    direct_ok = false;
+                }
+                for slot in 0..6 {
+                    if (o.eff_sig[slot] == r.eff_sig[slot]) != (o_direct[slot] == r_direct[slot]) {
+                        direct_ok = false;
+                    }
+                }
+            }
+        }
+    }
+
+    SectionSigStats {
+        built_parts,
+        unique_sigs,
+        orig_eff_sigs: orig_secs.into_iter().map(|s| s.eff_sig).collect(),
+        rev_eff_sigs: rev_secs.into_iter().map(|s| s.eff_sig).collect(),
+        direct_eq_matches_interned: direct_ok,
+    }
 }
 
 /// Returns the index of the section in `secs` containing top-level body block `block_idx`.
@@ -1118,13 +1286,19 @@ fn reconcile_deleted_sections(
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
 ) {
-    let orig_secs = collect_section_info(old, &doc.last_section, &doc.parts, ctx.opts);
-    let rev_secs = collect_section_info(new, &revised.last_section, &revised.parts, ctx.opts);
-    // Only act when sections were actually removed. For surviving sections (including a surviving
-    // final section), main's deliberate behaviour keeps the original's header/footer references.
-    if orig_secs.len() <= rev_secs.len() || rev_secs.is_empty() {
+    // Only act when sections were actually removed. Check section counts before collecting
+    // section metadata or building header/footer signatures so compares with no removed section
+    // pay zero signature-building cost.
+    if count_sections(old) <= count_sections(new) {
         return;
     }
+
+    let (orig_secs, rev_secs) = {
+        let mut interner = HfSigInterner::default();
+        let orig = collect_section_info(old, &doc.last_section, &doc.parts, ctx.opts, &mut interner);
+        let rev = collect_section_info(new, &revised.last_section, &revised.parts, ctx.opts, &mut interner);
+        (orig, rev)
+    };
 
     let surviving = align_sections(&orig_secs, &rev_secs, old, &trace.block_matches);
     let mut is_surviving = vec![false; orig_secs.len()];
