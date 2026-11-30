@@ -241,7 +241,13 @@ impl FontForm {
             return;
         }
         if self.notes_for.as_ref().is_some_and(|(_, _, g)| *g != font_gen) {
-            self.names = Self::read_names(app);
+            for (shown, stored) in Self::read_names(app) {
+                if let Some(existing) = self.names.iter_mut().find(|(s, _)| s == &shown) {
+                    existing.1 = stored;
+                } else {
+                    self.names.push((shown, stored));
+                }
+            }
         }
         let stored_font = app.previews.font_stored(self.font.trim());
         let stored_ea = app.previews.font_stored(self.font_ea.trim());
@@ -526,4 +532,28 @@ impl WordForm for FontForm {
 pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let form = FontForm::read(app);
     Some(open_form(app, parent, form))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_notes_preserves_initial_localized_name_mapping_when_font_db_changes() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        let _ = app.run("select.all", json!({}));
+        let _ = app.run("format.set", json!({"props": {"font": "SimSun", "fontCs": "SimSun"}}));
+
+        let mut form = FontForm::read(&mut app);
+        // Simulate localized font box showing "宋体" while `start` recorded "SimSun".
+        form.font = "宋体".into();
+        form.names.push(("宋体".into(), "SimSun".into()));
+        form.start.insert("font".into(), json!("SimSun"));
+        form.notes_for = Some(("宋体".into(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+
+        form.sync_notes(&mut app);
+
+        assert_eq!(form.stored("宋体"), "SimSun", "existing localized-to-stored mapping must survive font list changes");
+        assert!(form.commands().is_empty(), "confirming without edits must not emit format.set");
+    }
 }
