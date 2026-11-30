@@ -33,22 +33,34 @@ pub(crate) enum Consumer {
 pub(crate) enum Outcome {
     RefusedOpen,
     RefusedEdit,
+    /// Consumer presented a recovery/repair prompt (e.g. Word for Mac desktop recovery prompt).
+    RecoveryPrompt,
     CorruptionBanner,
     HangOrTimeout,
     SilentContentLoss,
+    /// Consumer opened cleanly and preserved visible text, but silently dropped markup semantics
+    /// (e.g. `25-move-unpaired`: move demoted to plain text). Judgeable Warning-tier outcome,
+    /// distinct from `Tolerated` and not adverse for Error/Corrupt.
+    SilentSemanticLoss,
     Tolerated,
     NotJudgeable,
 }
 
 impl Outcome {
     fn is_adverse(self) -> bool {
-        matches!(self, Self::RefusedOpen | Self::RefusedEdit | Self::CorruptionBanner | Self::HangOrTimeout | Self::SilentContentLoss)
+        matches!(
+            self,
+            Self::RefusedOpen | Self::RefusedEdit | Self::RecoveryPrompt | Self::CorruptionBanner | Self::HangOrTimeout | Self::SilentContentLoss
+        )
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub(crate) enum Control {
     Clean,
+    /// Matched control still refused editing for a different reason (e.g. unsupported-feature
+    /// refusal on `w:customXml` in `small-valid.docx`). Does not satisfy I1b's Clean-control rule.
+    RefusedDifferentReason,
     Failed,
     NotApplicable,
 }
@@ -107,6 +119,10 @@ pub(crate) struct EvidenceRecord {
     pub control: Control,
     pub fixture_path: Option<String>,
     pub fixture_sha256: Option<String>,
+    #[serde(default)]
+    pub source_filename_sha256: Option<String>,
+    #[serde(default)]
+    pub external_fixture_id: Option<String>,
     pub record_ref: Option<String>,
     pub evidence_md_anchor: String,
 }
@@ -131,12 +147,13 @@ pub(crate) enum LegacyDebtKind {
     ErrorOnInferred,
     ErrorOnSpec,
     MissingObservedRecord,
+    UnqualifiedControl,
     DoctypeByConstructionWarning,
 }
 
 impl LegacyDebtKind {
     fn is_error_class(self) -> bool {
-        matches!(self, Self::ErrorOnInferred | Self::ErrorOnSpec | Self::MissingObservedRecord)
+        matches!(self, Self::ErrorOnInferred | Self::ErrorOnSpec | Self::MissingObservedRecord | Self::UnqualifiedControl)
     }
 }
 
@@ -151,10 +168,18 @@ pub(crate) struct LegacyDebtEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FixtureBackfillEntry {
+    pub record_id: &'static str,
+    pub tracking_issue: &'static str,
+    pub added: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RatchetPolicy {
     pub cutoff_date: &'static str,
     pub error_cap: usize,
     pub companion_cap: usize,
+    pub fixture_backfill_cap: usize,
     pub expected_interim_count: Option<usize>,
 }
 
@@ -262,11 +287,80 @@ fn is_valid_iso_date(s: &str) -> bool {
     let Ok(y) = s[0..4].parse::<u32>() else { return false };
     let Ok(m) = s[5..7].parse::<u32>() else { return false };
     let Ok(d) = s[8..10].parse::<u32>() else { return false };
-    (2020..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
+    if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let is_leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    d <= max_day
 }
 
 fn is_valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Pure-Rust SHA-256 (FIPS 180-4) used in tests to verify on-disk `fixture_path` bytes against
+/// `fixture_sha256` and bind run-uniqueness to real fixture content with zero extra dependencies.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+        0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+        0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+        0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+        0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+        0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
 }
 
 fn shape_key(rule: &str, variant: &str) -> String {
@@ -277,10 +371,288 @@ fn push_violation(out: &mut Vec<Violation>, rule: &str, variant: &str, invariant
     out.push(Violation { rule: rule.to_string(), variant: variant.to_string(), invariant, message });
 }
 
-/// Validate `evidence.json` structural integrity, anchor presence in `EVIDENCE.md`, and on-disk
-/// fixture existence.
-pub(crate) fn check_registry(registry: &EvidenceRegistry, evidence_md: &str, crate_root: &Path) -> Vec<Violation> {
+fn parse_md_table_cells(line: &str) -> Vec<&str> {
+    let trimmed = line.trim();
+    let stripped = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
+    stripped.split('|').map(str::trim).collect()
+}
+
+fn consumer_from_text(text: &str) -> Option<Consumer> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("word for the web") {
+        Some(Consumer::Web)
+    } else if lower.contains("word for windows") {
+        Some(Consumer::Windows)
+    } else if lower.contains("word for mac") {
+        Some(Consumer::Mac)
+    } else {
+        None
+    }
+}
+
+fn section_consumer_for_line(lines: &[&str], idx: usize) -> Option<Consumer> {
+    for &line in lines[..=idx].iter().rev() {
+        if line.starts_with("**Consumer") {
+            return consumer_from_text(line);
+        }
+        if line.contains("Word for the web was used to open the drawn probes") {
+            return Some(Consumer::Web);
+        }
+        if line.to_ascii_lowercase().contains("same consumer") {
+            for &header in lines.iter().take(20) {
+                if header.starts_with("**Consumer") {
+                    return consumer_from_text(header);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Bind a registry record's consumer, typed outcome, and control flag directly against its
+/// anchored measurement row/section in `corpus/EVIDENCE.md`.
+fn verify_evidence_md_binding(rec: &EvidenceRecord, lines: &[&str], line_idx: usize, violations: &mut Vec<Violation>) {
+    let line = lines[line_idx];
+    let lower_line = line.to_ascii_lowercase();
+    let paragraph_window: String =
+        lines[line_idx.saturating_sub(2)..=(line_idx + 3).min(lines.len().saturating_sub(1))].join(" ").to_ascii_lowercase();
+
+    if rec.control == Control::Clean && paragraph_window.contains("unsupported-feature refusal") {
+        push_violation(
+            violations,
+            "<registry>",
+            &rec.id,
+            "REG-CONTROL-MISMATCH",
+            format!("record {:?} claims Control::Clean but its anchored EVIDENCE.md record describes an unqualified or failed control", rec.id),
+        );
+    }
+
+    if line.trim_start().starts_with('|') {
+        let mut header_idx = line_idx;
+        while header_idx > 0 && lines[header_idx - 1].trim_start().starts_with('|') {
+            header_idx -= 1;
+        }
+        let headers = parse_md_table_cells(lines[header_idx]);
+        let cells = parse_md_table_cells(line);
+
+        if let Some(ci) = headers.iter().position(|&h| h == "Consumer") {
+            let expected = cells.get(ci).and_then(|c| consumer_from_text(c));
+            if expected != Some(rec.consumer) {
+                push_violation(
+                    violations,
+                    "<registry>",
+                    &rec.id,
+                    "REG-CONSUMER-MISMATCH",
+                    format!(
+                        "record {:?} attributes consumer {:?}, but its EVIDENCE.md row names {:?} ({:?})",
+                        rec.id,
+                        rec.consumer,
+                        expected,
+                        cells.get(ci).copied().unwrap_or("")
+                    ),
+                );
+            }
+            if let Some(oi) = headers.iter().position(|&h| h == "Mode and outcome")
+                && let Some(oc) = cells.get(oi)
+            {
+                let ocl = oc.to_ascii_lowercase();
+                if ocl.contains("recovery prompt") && rec.outcome != Outcome::RecoveryPrompt {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-OUTCOME-MISMATCH",
+                        format!("record {:?} encodes {:?}, but EVIDENCE.md records a recovery prompt ({oc:?})", rec.id, rec.outcome),
+                    );
+                }
+            }
+            return;
+        }
+
+        let is_matrix = headers.iter().any(|&h| matches!(h, "Word for Mac" | "Word for Windows" | "Word for the web"));
+        if is_matrix {
+            let col_name = match rec.consumer {
+                Consumer::Web => "Word for the web",
+                Consumer::Windows => "Word for Windows",
+                Consumer::Mac => "Word for Mac",
+            };
+            let Some(ci) = headers.iter().position(|&h| h == col_name) else {
+                push_violation(
+                    violations,
+                    "<registry>",
+                    &rec.id,
+                    "REG-CONSUMER-MISMATCH",
+                    format!("record {:?} claims {:?}, which has no column in the anchored EVIDENCE.md table", rec.id, rec.consumer),
+                );
+                return;
+            };
+            let cell = cells.get(ci).copied().unwrap_or("").to_ascii_lowercase();
+            if cell == "owed" || cell.is_empty() {
+                push_violation(
+                    violations,
+                    "<registry>",
+                    &rec.id,
+                    "REG-CONSUMER-MISMATCH",
+                    format!("record {:?} claims {:?}, but EVIDENCE.md marks that consumer leg as {:?}", rec.id, rec.consumer, cell),
+                );
+                return;
+            }
+            if cell.contains("not judgeable") {
+                if rec.outcome != Outcome::NotJudgeable {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-OUTCOME-MISMATCH",
+                        format!("record {:?} encodes {:?}, but EVIDENCE.md says {:?}", rec.id, rec.outcome, cell),
+                    );
+                }
+                if rec.control == Control::Clean && cell.contains("identical to control") {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-CONTROL-MISMATCH",
+                        format!("record {:?} claims Control::Clean but its consumer cell says {:?}", rec.id, cell),
+                    );
+                }
+            } else if cell.starts_with("opened") && !cell.contains("view mode") {
+                if rec.outcome != Outcome::Tolerated {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-OUTCOME-MISMATCH",
+                        format!("record {:?} encodes {:?}, but {:?} cell in EVIDENCE.md says {:?}", rec.id, rec.outcome, col_name, cell),
+                    );
+                }
+            } else if cell.contains("hang") || cell.contains("timed out") {
+                if rec.outcome != Outcome::HangOrTimeout {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-OUTCOME-MISMATCH",
+                        format!("record {:?} encodes {:?}, but EVIDENCE.md says {:?}", rec.id, rec.outcome, cell),
+                    );
+                }
+            } else if cell.contains("recovery prompt") {
+                if rec.outcome != Outcome::RecoveryPrompt {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-OUTCOME-MISMATCH",
+                        format!("record {:?} encodes {:?}, but EVIDENCE.md says {:?}", rec.id, rec.outcome, cell),
+                    );
+                }
+            } else if !rec.outcome.is_adverse() {
+                push_violation(
+                    violations,
+                    "<registry>",
+                    &rec.id,
+                    "REG-OUTCOME-MISMATCH",
+                    format!("record {:?} encodes non-adverse {:?}, but {:?} cell in EVIDENCE.md says {:?}", rec.id, rec.outcome, col_name, cell),
+                );
+            }
+            return;
+        }
+
+        let expected = section_consumer_for_line(lines, header_idx);
+        match expected {
+            Some(c) if c == rec.consumer => {}
+            Some(c) => push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-CONSUMER-MISMATCH",
+                format!("record {:?} attributes consumer {:?}, but its EVIDENCE.md section declares {:?}", rec.id, rec.consumer, c),
+            ),
+            None => push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-CONSUMER-UNBOUND",
+                format!("record {:?} anchored table in EVIDENCE.md has no declared consumer", rec.id),
+            ),
+        }
+        if lower_line.contains("semantic loss") && rec.outcome != Outcome::SilentSemanticLoss {
+            push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-OUTCOME-MISMATCH",
+                format!("record {:?} encodes {:?}, but EVIDENCE.md records silent semantic loss", rec.id, rec.outcome),
+            );
+        } else if (lower_line.contains("content loss") || lower_line.contains("| missing |")) && rec.outcome != Outcome::SilentContentLoss {
+            push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-OUTCOME-MISMATCH",
+                format!("record {:?} encodes {:?}, but EVIDENCE.md records content loss", rec.id, rec.outcome),
+            );
+        }
+    } else {
+        let lower_anchor = rec.evidence_md_anchor.to_ascii_lowercase();
+        let prev_line = if line_idx > 0 { lines[line_idx - 1].to_ascii_lowercase() } else { String::new() };
+        let expected = if lower_anchor.contains("word for mac") {
+            Some(Consumer::Mac)
+        } else if lower_anchor.contains("word for windows") {
+            Some(Consumer::Windows)
+        } else if lower_anchor.contains("word for the web") || lower_line.contains("web open") || prev_line.contains("web open") {
+            Some(Consumer::Web)
+        } else {
+            section_consumer_for_line(lines, line_idx)
+        };
+        match expected {
+            Some(c) if c == rec.consumer => {}
+            Some(c) => push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-CONSUMER-MISMATCH",
+                format!("record {:?} attributes consumer {:?}, but its anchored EVIDENCE.md record names {:?}", rec.id, rec.consumer, c),
+            ),
+            None => push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-CONSUMER-UNBOUND",
+                format!("record {:?} anchored prose in EVIDENCE.md has no bound consumer", rec.id),
+            ),
+        }
+    }
+}
+
+struct RecordCheckCtx<'a> {
+    md_lines: &'a [&'a str],
+    known_shapes: Option<&'a HashSet<String>>,
+    backfill_map: &'a HashMap<&'a str, &'a FixtureBackfillEntry>,
+    policy: RatchetPolicy,
+    crate_root: &'a Path,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DebtTables<'a> {
+    pub legacy_debt: &'a [LegacyDebtEntry],
+    pub fixture_backfill: &'a [FixtureBackfillEntry],
+    pub policy: RatchetPolicy,
+}
+/// Validate `evidence.json` structural integrity, anchor/consumer/outcome binding in `EVIDENCE.md`,
+/// shape-key resolution against `known_shapes`, real fixture identifiers (with ratcheted pre-cutoff
+/// backfill waivers), and on-disk fixture SHA-256 verification.
+pub(crate) fn check_registry(
+    registry: &EvidenceRegistry,
+    evidence_md: &str,
+    known_shapes: Option<&HashSet<String>>,
+    fixture_backfill: &[FixtureBackfillEntry],
+    policy: RatchetPolicy,
+    crate_root: &Path,
+) -> (Vec<Violation>, HashMap<String, String>) {
     let mut violations = Vec::new();
+    let mut computed_shas: HashMap<String, String> = HashMap::new();
     if registry.schema_version != 1 {
         push_violation(
             &mut violations,
@@ -290,14 +662,88 @@ pub(crate) fn check_registry(registry: &EvidenceRegistry, evidence_md: &str, cra
             format!("unsupported evidence.json schema_version {}; expected 1", registry.schema_version),
         );
     }
-    let mut seen_ids = HashSet::new();
-    for rec in &registry.records {
-        check_record(rec, evidence_md, crate_root, &mut seen_ids, &mut violations);
+    let mut backfill_map: HashMap<&str, &FixtureBackfillEntry> = HashMap::new();
+    for entry in fixture_backfill {
+        if !is_valid_issue_ref(entry.tracking_issue) {
+            push_violation(
+                &mut violations,
+                "<fixture-backfill>",
+                entry.record_id,
+                "DEBT-ISSUE",
+                format!("fixture backfill tracking_issue {:?} must match '#<digits>'", entry.tracking_issue),
+            );
+        }
+        if !is_valid_iso_date(entry.added) {
+            push_violation(
+                &mut violations,
+                "<fixture-backfill>",
+                entry.record_id,
+                "DEBT-DATE",
+                format!("fixture backfill added date {:?} must be a real YYYY-MM-DD calendar date", entry.added),
+            );
+        } else if entry.added > policy.cutoff_date {
+            push_violation(
+                &mut violations,
+                "<fixture-backfill>",
+                entry.record_id,
+                "DEBT-CUTOFF",
+                format!("fixture backfill entry added on {} is past cutoff {}", entry.added, policy.cutoff_date),
+            );
+        }
+        if backfill_map.insert(entry.record_id, entry).is_some() {
+            push_violation(
+                &mut violations,
+                "<fixture-backfill>",
+                entry.record_id,
+                "DEBT-DUP",
+                "duplicate record_id in LEGACY_FIXTURE_HASH_BACKFILL".to_string(),
+            );
+        }
     }
-    violations
+    if fixture_backfill.len() > policy.fixture_backfill_cap {
+        push_violation(
+            &mut violations,
+            "<fixture-backfill>",
+            "cap",
+            "DEBT-CAP",
+            format!(
+                "fixture-hash backfill count {} exceeds hard cap {}; backfill debt may only shrink",
+                fixture_backfill.len(),
+                policy.fixture_backfill_cap
+            ),
+        );
+    }
+
+    let md_lines: Vec<&str> = evidence_md.lines().collect();
+    let ctx = RecordCheckCtx { md_lines: &md_lines, known_shapes, backfill_map: &backfill_map, policy, crate_root };
+    let mut seen_ids = HashSet::new();
+    let mut backfill_used = HashSet::new();
+    for rec in &registry.records {
+        check_record(rec, &ctx, &mut backfill_used, &mut seen_ids, &mut computed_shas, &mut violations);
+    }
+    for entry in fixture_backfill {
+        if !backfill_used.contains(entry.record_id) {
+            push_violation(
+                &mut violations,
+                "<fixture-backfill>",
+                entry.record_id,
+                "DEBT-STALE",
+                "fixture-hash backfill entry is no longer needed (record missing or now has a real fixture_path/fixture_sha256); delete it"
+                    .to_string(),
+            );
+        }
+    }
+    (violations, computed_shas)
 }
 
-fn check_record<'a>(rec: &'a EvidenceRecord, evidence_md: &str, crate_root: &Path, seen_ids: &mut HashSet<&'a str>, violations: &mut Vec<Violation>) {
+fn check_record<'a>(
+    rec: &'a EvidenceRecord,
+    ctx: &RecordCheckCtx<'_>,
+    backfill_used: &mut HashSet<&'a str>,
+    seen_ids: &mut HashSet<&'a str>,
+    computed_shas: &mut HashMap<String, String>,
+    violations: &mut Vec<Violation>,
+) {
     if rec.id.trim().is_empty() || !seen_ids.insert(rec.id.as_str()) {
         push_violation(violations, "<registry>", &rec.id, "REG-ID", format!("duplicate or empty record id {:?} in evidence.json", rec.id));
     }
@@ -310,6 +756,34 @@ fn check_record<'a>(rec: &'a EvidenceRecord, evidence_md: &str, crate_root: &Pat
             format!("record {:?} ({:?}) has malformed shape_key {:?}; expected '<rule_id>::<variant>'", rec.id, rec.consumer, rec.shape_key),
         );
     }
+    if let Some(shapes) = ctx.known_shapes {
+        if !shapes.contains(&rec.shape_key) {
+            push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-UNKNOWN-SHAPE",
+                format!(
+                    "record {:?} shape_key {:?} does not resolve to any live grade in RULES ∪ SITE_GRADES ∪ DOCTYPE_CELLS",
+                    rec.id, rec.shape_key
+                ),
+            );
+        }
+        for cs in &rec.combined_shapes {
+            if !shapes.contains(cs) {
+                push_violation(
+                    violations,
+                    "<registry>",
+                    &rec.id,
+                    "REG-UNKNOWN-SHAPE",
+                    format!(
+                        "record {:?} combined_shapes entry {:?} does not resolve to any live grade in RULES ∪ SITE_GRADES ∪ DOCTYPE_CELLS",
+                        rec.id, cs
+                    ),
+                );
+            }
+        }
+    }
     if rec.build.as_deref().is_some_and(|b| b.trim().is_empty()) {
         push_violation(violations, "<registry>", &rec.id, "REG-BUILD", format!("record {:?} has blank build string; use null when unknown", rec.id));
     }
@@ -319,11 +793,14 @@ fn check_record<'a>(rec: &'a EvidenceRecord, evidence_md: &str, crate_root: &Pat
             "<registry>",
             &rec.id,
             "REG-DATE",
-            format!("record {:?} has invalid ISO date {:?}; expected YYYY-MM-DD", rec.id, rec.date),
+            format!("record {:?} has invalid ISO calendar date {:?}; expected real YYYY-MM-DD", rec.id, rec.date),
         );
     }
-    if rec.evidence_md_anchor.trim().is_empty() || !evidence_md.contains(&rec.evidence_md_anchor) {
-        push_violation(
+    let anchor_line =
+        if rec.evidence_md_anchor.trim().is_empty() { None } else { ctx.md_lines.iter().position(|line| line.contains(&rec.evidence_md_anchor)) };
+    match anchor_line {
+        Some(idx) => verify_evidence_md_binding(rec, ctx.md_lines, idx, violations),
+        None => push_violation(
             violations,
             "<registry>",
             &rec.id,
@@ -332,30 +809,75 @@ fn check_record<'a>(rec: &'a EvidenceRecord, evidence_md: &str, crate_root: &Pat
                 "record {:?} anchor {:?} does not appear in corpus/EVIDENCE.md; remedy: record the real measurement in EVIDENCE.md and match its exact text",
                 rec.id, rec.evidence_md_anchor
             ),
-        );
+        ),
     }
-    if rec.fixture_path.is_none() && rec.fixture_sha256.is_none() && rec.record_ref.is_none() {
-        push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-POINTER",
-            format!("record {:?} has none of fixture_path, fixture_sha256, or record_ref", rec.id),
-        );
-    }
-    if let Some(path) = &rec.fixture_path {
-        let full = crate_root.join(path);
-        if !full.is_file() {
+
+    if rec.fixture_path.is_none() && rec.fixture_sha256.is_none() {
+        let waived = ctx.backfill_map.contains_key(rec.id.as_str())
+            && rec.date.as_str() <= ctx.policy.cutoff_date
+            && rec.external_fixture_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if waived {
+            backfill_used.insert(rec.id.as_str());
+        } else {
             push_violation(
                 violations,
                 "<registry>",
                 &rec.id,
-                "REG-FIXTURE",
-                format!("record {:?} fixture_path {:?} does not exist at {}", rec.id, path, full.display()),
+                "REG-FIXTURE-ID",
+                format!("record {:?} has neither fixture_path nor fixture_sha256; a bare record_ref does not satisfy the checker", rec.id),
             );
         }
     }
-    if let Some(sha) = &rec.fixture_sha256
+    if let Some(path) = &rec.fixture_path {
+        let full = ctx.crate_root.join(path);
+        match std::fs::read(&full) {
+            Ok(bytes) => {
+                let actual_sha = sha256_hex(&bytes);
+                if let Some(expected_sha) = &rec.fixture_sha256
+                    && actual_sha != *expected_sha
+                {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-SHA256-MISMATCH",
+                        format!("record {:?} fixture_sha256 {} does not match bytes of {} ({})", rec.id, expected_sha, path, actual_sha),
+                    );
+                }
+                computed_shas.insert(rec.id.clone(), actual_sha);
+            }
+            Err(_) => {
+                push_violation(
+                    violations,
+                    "<registry>",
+                    &rec.id,
+                    "REG-FIXTURE",
+                    format!("record {:?} fixture_path {:?} does not exist at {}", rec.id, path, full.display()),
+                );
+            }
+        }
+    }
+    if let Some(sha) = &rec.fixture_sha256 {
+        if !is_valid_sha256(sha) {
+            push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-SHA256",
+                format!("record {:?} has invalid fixture_sha256 {:?}; expected 64 lowercase hex chars", rec.id, sha),
+            );
+        }
+        if rec.source_filename_sha256.as_deref() == Some(sha.as_str()) {
+            push_violation(
+                violations,
+                "<registry>",
+                &rec.id,
+                "REG-SHA256-FILENAME",
+                format!("record {:?} places source_filename_sha256 into fixture_sha256; fixture_sha256 must hash fixture bytes", rec.id),
+            );
+        }
+    }
+    if let Some(sha) = &rec.source_filename_sha256
         && !is_valid_sha256(sha)
     {
         push_violation(
@@ -363,7 +885,7 @@ fn check_record<'a>(rec: &'a EvidenceRecord, evidence_md: &str, crate_root: &Pat
             "<registry>",
             &rec.id,
             "REG-SHA256",
-            format!("record {:?} has invalid fixture_sha256 {:?}; expected 64 lowercase hex chars", rec.id, sha),
+            format!("record {:?} has invalid source_filename_sha256 {:?}; expected 64 lowercase hex chars", rec.id, sha),
         );
     }
 }
@@ -382,29 +904,30 @@ pub(crate) fn check_grades(
     provenance: &[ProvenanceEntry],
     registry: &EvidenceRegistry,
     evidence_md: &str,
-    legacy_debt: &[LegacyDebtEntry],
-    policy: RatchetPolicy,
+    debt: DebtTables<'_>,
     crate_root: &Path,
 ) -> Vec<Violation> {
+    let known_shapes: HashSet<String> = grades.iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
+    let (reg_violations, computed_shas) = check_registry(registry, evidence_md, Some(&known_shapes), debt.fixture_backfill, debt.policy, crate_root);
     let mut state = CheckState {
         records_by_id: registry.records.iter().map(|r| (r.id.as_str(), r)).collect(),
         probe_claims: HashMap::new(),
         debt_used: HashSet::new(),
         interim_count: 0,
-        violations: check_registry(registry, evidence_md, crate_root),
+        violations: reg_violations,
     };
 
     let (grade_map, prov_map) = index_bijection(grades, provenance, &mut state.violations);
-    let debt_map = index_and_check_debt(legacy_debt, &grade_map, policy, &mut state.violations);
+    let debt_map = index_and_check_debt(debt.legacy_debt, &grade_map, debt.policy, &mut state.violations);
 
     for (&(rule, variant), grade) in &grade_map {
         let Some(prov) = prov_map.get(&(rule, variant)) else { continue };
-        let debt = debt_map.get(&(rule, variant)).copied();
-        check_entry(grade, prov, debt, &mut state);
+        let entry_debt = debt_map.get(&(rule, variant)).copied();
+        check_entry(grade, prov, entry_debt, &mut state);
     }
 
-    check_probe_uniqueness(&state.probe_claims, &state.records_by_id, &mut state.violations);
-    check_interim_and_stale_debt(state.interim_count, policy, legacy_debt, &grade_map, &state.debt_used, &mut state.violations);
+    check_probe_uniqueness(&state.probe_claims, &state.records_by_id, &computed_shas, &mut state.violations);
+    check_interim_and_stale_debt(state.interim_count, debt.policy, debt.legacy_debt, &grade_map, &state.debt_used, &mut state.violations);
     state.violations
 }
 
@@ -672,6 +1195,7 @@ fn check_measured_basis<'a>(
     }
     let mut any_clean_judgeable = false;
     let mut any_clean_adverse = false;
+    let mut any_refused_different_adverse = false;
     for &probe_id in probes {
         state.probe_claims.entry(probe_id).or_default().push((prov.rule, prov.variant, isolation));
         let Some(rec) = state.records_by_id.get(probe_id) else {
@@ -708,19 +1232,25 @@ fn check_measured_basis<'a>(
             if rec.outcome.is_adverse() {
                 any_clean_adverse = true;
             }
+        } else if rec.control == Control::RefusedDifferentReason && rec.outcome.is_adverse() {
+            any_refused_different_adverse = true;
         }
     }
     if !any_clean_judgeable {
-        push_violation(
-            &mut state.violations,
-            prov.rule,
-            prov.variant,
-            "I1b-NOT-JUDGEABLE",
-            format!(
-                "grade ({:?}, Observed) has no probe with Clean control and a judgeable outcome; NotJudgeable or Failed/NotApplicable controls never satisfy Measured",
-                grade.severity
-            ),
-        );
+        if any_refused_different_adverse && debt.is_some_and(|d| d.kind == LegacyDebtKind::UnqualifiedControl) {
+            state.debt_used.insert((prov.rule, prov.variant));
+        } else {
+            push_violation(
+                &mut state.violations,
+                prov.rule,
+                prov.variant,
+                "I1b-NOT-JUDGEABLE",
+                format!(
+                    "grade ({:?}, Observed) has no probe with Clean control and a judgeable outcome; NotJudgeable, RefusedDifferentReason, Failed, or NotApplicable controls never satisfy Measured",
+                    grade.severity
+                ),
+            );
+        }
     } else if matches!(grade.severity, Severity::Error | Severity::Corrupt) && !any_clean_adverse {
         push_violation(
             &mut state.violations,
@@ -728,7 +1258,7 @@ fn check_measured_basis<'a>(
             prov.variant,
             "I1b-TOLERATED-AT-ERROR",
             format!(
-                "grade ({:?}, Observed) is backed only by Tolerated probe outcomes; Tolerated backs Warning only — measure an adverse consumer outcome or downgrade to Warning",
+                "grade ({:?}, Observed) is backed only by non-adverse probe outcomes; Tolerated/SilentSemanticLoss back Warning only — measure an adverse consumer outcome or downgrade to Warning",
                 grade.severity
             ),
         );
@@ -804,35 +1334,91 @@ fn check_spec_basis<'a>(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RunIdentityKey {
+    RecordId(String),
+    FixturePath(String),
+    FixtureSha256(String),
+    ExternalFixture(String),
+    Anchor(String),
+}
+
+fn record_run_keys(rec: &EvidenceRecord, computed_shas: &HashMap<String, String>) -> Vec<RunIdentityKey> {
+    let mut keys = vec![RunIdentityKey::RecordId(rec.id.clone())];
+    if let Some(path) = &rec.fixture_path {
+        keys.push(RunIdentityKey::FixturePath(path.replace('\\', "/")));
+    }
+    if let Some(sha) = &rec.fixture_sha256 {
+        keys.push(RunIdentityKey::FixtureSha256(sha.clone()));
+    }
+    if let Some(computed) = computed_shas.get(&rec.id)
+        && rec.fixture_sha256.as_deref() != Some(computed.as_str())
+    {
+        keys.push(RunIdentityKey::FixtureSha256(computed.clone()));
+    }
+    if let Some(ext) = &rec.external_fixture_id {
+        keys.push(RunIdentityKey::ExternalFixture(ext.clone()));
+    }
+    if !rec.evidence_md_anchor.trim().is_empty() {
+        keys.push(RunIdentityKey::Anchor(rec.evidence_md_anchor.clone()));
+    }
+    keys
+}
+
 fn check_probe_uniqueness(
     probe_claims: &HashMap<&str, Vec<(&str, &str, Isolation)>>,
     records_by_id: &HashMap<&str, &EvidenceRecord>,
+    computed_shas: &HashMap<String, String>,
     violations: &mut Vec<Violation>,
 ) {
+    // Bind uniqueness by underlying run identity (fixture path, fixture SHA-256 including computed
+    // file hash, external fixture ID, EVIDENCE.md anchor, and record ID) rather than only editable
+    // record ID, so copying a record under a second ID for an unrelated rule always fails.
+    type RunClaim<'a> = (&'a str, &'a str, Isolation, &'a str);
+    let mut by_run_key: HashMap<RunIdentityKey, Vec<RunClaim<'_>>> = HashMap::new();
     for (&probe_id, claims) in probe_claims {
-        let unique_shapes: BTreeSet<(&str, &str)> = claims.iter().map(|&(r, v, _)| (r, v)).collect();
+        let keys = match records_by_id.get(probe_id) {
+            Some(rec) => record_run_keys(rec, computed_shas),
+            None => vec![RunIdentityKey::RecordId(probe_id.to_string())],
+        };
+        for key in keys {
+            let bucket = by_run_key.entry(key).or_default();
+            for &(r, v, iso) in claims {
+                bucket.push((r, v, iso, probe_id));
+            }
+        }
+    }
+
+    let mut reported: HashSet<(&str, &str, String)> = HashSet::new();
+    for (run_key, claims) in by_run_key {
+        let unique_shapes: BTreeSet<(&str, &str)> = claims.iter().map(|&(r, v, _, _)| (r, v)).collect();
         if unique_shapes.len() <= 1 {
             continue;
         }
-        let all_combined = claims.iter().all(|&(_, _, iso)| iso == Isolation::CombinedSet);
-        let record_declares_all = records_by_id.get(probe_id).is_some_and(|rec| {
-            unique_shapes.iter().all(|&(r, v)| {
-                let s = shape_key(r, v);
-                rec.shape_key == s || rec.combined_shapes.contains(&s)
+        let all_combined = claims.iter().all(|&(_, _, iso, _)| iso == Isolation::CombinedSet);
+        let probe_ids: BTreeSet<&str> = claims.iter().map(|&(_, _, _, id)| id).collect();
+        let all_records_declare_all = probe_ids.iter().all(|&pid| {
+            records_by_id.get(pid).is_some_and(|rec| {
+                unique_shapes.iter().all(|&(r, v)| {
+                    let s = shape_key(r, v);
+                    rec.shape_key == s || rec.combined_shapes.contains(&s)
+                })
             })
         });
-        if !all_combined || !record_declares_all {
+        if !all_combined || !all_records_declare_all {
+            let key_desc = format!("{run_key:?}");
             for &(r, v) in &unique_shapes {
-                push_violation(
-                    violations,
-                    r,
-                    v,
-                    "ANTI-GAMING-PROBE-REUSE",
-                    format!(
-                        "probe {:?} is claimed by multiple shapes {:?} without Isolation::CombinedSet and explicit combined_shapes in evidence.json",
-                        probe_id, unique_shapes
-                    ),
-                );
+                if reported.insert((r, v, key_desc.clone())) {
+                    push_violation(
+                        violations,
+                        r,
+                        v,
+                        "ANTI-GAMING-PROBE-REUSE",
+                        format!(
+                            "underlying run {run_key:?} (records {probe_ids:?}) is claimed by multiple shapes {unique_shapes:?} without Isolation::CombinedSet and explicit combined_shapes in evidence.json"
+                        ),
+                    );
+                }
             }
         }
     }
@@ -983,7 +1569,8 @@ fn blank_range(s: &mut String, start: usize, end: usize) {
 fn evidence_json_registry_is_well_formed_and_anchored_in_evidence_md() {
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let violations = check_registry(&registry, EVIDENCE_MD, root);
+    let known_shapes: HashSet<String> = collect_live_grades().iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
+    let (violations, _) = check_registry(&registry, EVIDENCE_MD, Some(&known_shapes), LEGACY_FIXTURE_HASH_BACKFILL, LIVE_POLICY, root);
     assert!(violations.is_empty(), "evidence.json registry violations:\n{}", format_violations(&violations));
     assert!(registry.records.len() >= 160, "expected full verified EVIDENCE.md record inventory, got {}", registry.records.len());
 }
@@ -1045,6 +1632,19 @@ fn format_violations(vs: &[Violation]) -> String {
 // Hostile mutation tests (proving the checker catches the NEXT violation)
 // ---------------------------------------------------------------------------
 
+const SAMPLE_EVIDENCE_MD: &str = "\
+**Consumer for the original calibration:** Word for the web
+
+| Fixture | Outcome |
+|---|---|
+| probe-adverse | refusal, blocking dialog |
+| probe-tolerated | opens clean |
+| probe-nj | not judgeable |
+| probe-failed-control | refusal, blocking dialog |
+| probe-other-shape | refusal, blocking dialog |
+| probe-combined | edit refused |
+";
+
 fn sample_registry() -> EvidenceRegistry {
     EvidenceRegistry {
         schema_version: 1,
@@ -1059,9 +1659,11 @@ fn sample_registry() -> EvidenceRegistry {
                 outcome: Outcome::RefusedOpen,
                 control: Control::Clean,
                 fixture_path: Some("corpus/calibration/01-not-zip.docx".into()),
-                fixture_sha256: None,
+                fixture_sha256: Some("7040d0be0810f86cd9eac153915469478ebebe4344f2d3fdd5b6ab2c19fe4347".into()),
+                source_filename_sha256: None,
+                external_fixture_id: None,
                 record_ref: Some("test-run".into()),
-                evidence_md_anchor: "01-not-zip".into(),
+                evidence_md_anchor: "| probe-adverse | refusal, blocking dialog |".into(),
             },
             EvidenceRecord {
                 id: "probe-tolerated".into(),
@@ -1073,9 +1675,11 @@ fn sample_registry() -> EvidenceRegistry {
                 outcome: Outcome::Tolerated,
                 control: Control::Clean,
                 fixture_path: None,
-                fixture_sha256: None,
+                fixture_sha256: Some("1111111111111111111111111111111111111111111111111111111111111111".into()),
+                source_filename_sha256: None,
+                external_fixture_id: None,
                 record_ref: Some("test-run".into()),
-                evidence_md_anchor: "01-not-zip".into(),
+                evidence_md_anchor: "| probe-tolerated | opens clean |".into(),
             },
             EvidenceRecord {
                 id: "probe-nj".into(),
@@ -1087,9 +1691,11 @@ fn sample_registry() -> EvidenceRegistry {
                 outcome: Outcome::NotJudgeable,
                 control: Control::Clean,
                 fixture_path: None,
-                fixture_sha256: None,
+                fixture_sha256: Some("2222222222222222222222222222222222222222222222222222222222222222".into()),
+                source_filename_sha256: None,
+                external_fixture_id: None,
                 record_ref: Some("test-run".into()),
-                evidence_md_anchor: "01-not-zip".into(),
+                evidence_md_anchor: "| probe-nj | not judgeable |".into(),
             },
             EvidenceRecord {
                 id: "probe-failed-control".into(),
@@ -1101,9 +1707,11 @@ fn sample_registry() -> EvidenceRegistry {
                 outcome: Outcome::RefusedOpen,
                 control: Control::Failed,
                 fixture_path: None,
-                fixture_sha256: None,
+                fixture_sha256: Some("3333333333333333333333333333333333333333333333333333333333333333".into()),
+                source_filename_sha256: None,
+                external_fixture_id: None,
                 record_ref: Some("test-run".into()),
-                evidence_md_anchor: "01-not-zip".into(),
+                evidence_md_anchor: "| probe-failed-control | refusal, blocking dialog |".into(),
             },
             EvidenceRecord {
                 id: "probe-other-shape".into(),
@@ -1115,9 +1723,11 @@ fn sample_registry() -> EvidenceRegistry {
                 outcome: Outcome::RefusedOpen,
                 control: Control::Clean,
                 fixture_path: None,
-                fixture_sha256: None,
+                fixture_sha256: Some("4444444444444444444444444444444444444444444444444444444444444444".into()),
+                source_filename_sha256: None,
+                external_fixture_id: None,
                 record_ref: Some("test-run".into()),
-                evidence_md_anchor: "01-not-zip".into(),
+                evidence_md_anchor: "| probe-other-shape | refusal, blocking dialog |".into(),
             },
             EvidenceRecord {
                 id: "probe-combined".into(),
@@ -1129,16 +1739,28 @@ fn sample_registry() -> EvidenceRegistry {
                 outcome: Outcome::RefusedEdit,
                 control: Control::Clean,
                 fixture_path: None,
-                fixture_sha256: None,
+                fixture_sha256: Some("5555555555555555555555555555555555555555555555555555555555555555".into()),
+                source_filename_sha256: None,
+                external_fixture_id: None,
                 record_ref: Some("test-run".into()),
-                evidence_md_anchor: "01-not-zip".into(),
+                evidence_md_anchor: "| probe-combined | edit refused |".into(),
             },
         ],
     }
 }
 
+fn registry_subset(ids: &[&str]) -> EvidenceRegistry {
+    let mut reg = sample_registry();
+    reg.records.retain(|r| ids.contains(&r.id.as_str()));
+    reg
+}
+
 fn default_policy() -> RatchetPolicy {
-    RatchetPolicy { cutoff_date: "2026-11-30", error_cap: 5, companion_cap: 5, expected_interim_count: None }
+    RatchetPolicy { cutoff_date: "2026-11-30", error_cap: 5, companion_cap: 5, fixture_backfill_cap: 0, expected_interim_count: None }
+}
+
+fn live_debt_tables() -> DebtTables<'static> {
+    DebtTables { legacy_debt: LEGACY_DEBT, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY }
 }
 
 fn run_synthetic(
@@ -1148,7 +1770,14 @@ fn run_synthetic(
     debt: &[LegacyDebtEntry],
     policy: RatchetPolicy,
 ) -> Vec<Violation> {
-    check_grades(grades, prov, reg, "01-not-zip", debt, policy, Path::new(env!("CARGO_MANIFEST_DIR")))
+    check_grades(
+        grades,
+        prov,
+        reg,
+        SAMPLE_EVIDENCE_MD,
+        DebtTables { legacy_debt: debt, fixture_backfill: &[], policy },
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
 }
 
 #[test]
@@ -1159,7 +1788,7 @@ fn mutation_observed_error_without_record_is_rejected() {
         variant: "default",
         basis: Basis::Measured { probes: &["nonexistent-probe"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs = run_synthetic(&grades, &prov, &sample_registry(), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-adverse"]), &[], default_policy());
     assert!(vs.iter().any(|v| v.invariant == "I1-MISSING-RECORD"), "{vs:?}");
 }
 
@@ -1171,7 +1800,7 @@ fn mutation_observed_error_pointing_at_wrong_shape_is_rejected() {
         variant: "default",
         basis: Basis::Measured { probes: &["probe-other-shape"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs = run_synthetic(&grades, &prov, &sample_registry(), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-other-shape"]), &[], default_policy());
     assert!(vs.iter().any(|v| v.invariant == "I1-SHAPE-MISMATCH"), "{vs:?}");
 }
 
@@ -1193,7 +1822,7 @@ fn mutation_probe_reused_by_two_shapes_with_one_factor_is_rejected() {
             basis: Basis::Measured { probes: &["probe-combined"], isolation: Isolation::OneFactor, spec: None },
         },
     ];
-    let vs = run_synthetic(&grades, &prov, &sample_registry(), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-combined"]), &[], default_policy());
     assert!(vs.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs:?}");
 }
 
@@ -1215,7 +1844,7 @@ fn mutation_probe_reused_by_two_shapes_with_combined_set_is_accepted() {
             basis: Basis::Measured { probes: &["probe-combined"], isolation: Isolation::CombinedSet, spec: None },
         },
     ];
-    let vs = run_synthetic(&grades, &prov, &sample_registry(), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-combined"]), &[], default_policy());
     assert!(vs.is_empty(), "{vs:?}");
 }
 
@@ -1227,7 +1856,7 @@ fn mutation_tolerated_probe_cannot_back_error() {
         variant: "default",
         basis: Basis::Measured { probes: &["probe-tolerated"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs = run_synthetic(&grades, &prov, &sample_registry(), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-tolerated"]), &[], default_policy());
     assert!(vs.iter().any(|v| v.invariant == "I1b-TOLERATED-AT-ERROR"), "{vs:?}");
 }
 
@@ -1240,29 +1869,30 @@ fn mutation_not_judgeable_or_failed_control_never_satisfies_measured() {
             variant: "default",
             basis: Basis::Measured { probes, isolation: Isolation::OneFactor, spec: None },
         }];
-        let vs = run_synthetic(&grades, &prov, &sample_registry(), &[], default_policy());
+        let vs = run_synthetic(&grades, &prov, &registry_subset(probes), &[], default_policy());
         assert!(vs.iter().any(|v| v.invariant == "I1b-NOT-JUDGEABLE"), "{probes:?}: {vs:?}");
     }
 }
 
 #[test]
 fn mutation_construction_requires_non_empty_why_and_accepts_closed_kinds() {
+    let empty_reg = EvidenceRegistry { schema_version: 1, records: vec![] };
     for kind in [ConstructionKind::UnreadableContainer, ConstructionKind::MissingPackageManifest, ConstructionKind::UnparseableXml] {
         let grades =
             [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Corrupt, evidence: Evidence::ByConstruction }];
         let ok_prov =
             [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Construction { kind, why: "structural impossibility" } }];
-        assert!(run_synthetic(&grades, &ok_prov, &sample_registry(), &[], default_policy()).is_empty());
+        assert!(run_synthetic(&grades, &ok_prov, &empty_reg, &[], default_policy()).is_empty());
 
         let bad_prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Construction { kind, why: "   " } }];
-        let vs = run_synthetic(&grades, &bad_prov, &sample_registry(), &[], default_policy());
+        let vs = run_synthetic(&grades, &bad_prov, &empty_reg, &[], default_policy());
         assert!(vs.iter().any(|v| v.invariant == "I3-EMPTY-WHY"), "{vs:?}");
     }
 }
 
 #[test]
 fn mutation_error_on_interim_inferred_or_spec_is_rejected_by_i4() {
-    let reg = sample_registry();
+    let empty_reg = EvidenceRegistry { schema_version: 1, records: vec![] };
     let cases = [
         (Severity::Error, Evidence::Inferred, Basis::Interim { owes: "#8079", added: "2026-11-30", spec: None }, "I4-INTERIM-AT-ERROR"),
         (Severity::Error, Evidence::Inferred, Basis::Inferred { rationale: "theory only", field_report: None }, "I4-INFERRED-AT-ERROR"),
@@ -1272,17 +1902,18 @@ fn mutation_error_on_interim_inferred_or_spec_is_rejected_by_i4() {
     for (severity, evidence, basis, want) in cases {
         let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity, evidence }];
         let prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis }];
-        let vs = run_synthetic(&grades, &prov, &reg, &[], default_policy());
+        let vs = run_synthetic(&grades, &prov, &empty_reg, &[], default_policy());
         assert!(vs.iter().any(|v| v.invariant == want), "expected {want}, got {vs:?}");
     }
 }
 
 #[test]
 fn mutation_interim_requires_valid_issue_and_date_and_count() {
+    let empty_reg = EvidenceRegistry { schema_version: 1, records: vec![] };
     let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
     let bad_prov =
         [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Interim { owes: "TBD", added: "2026-13-99", spec: None } }];
-    let vs = run_synthetic(&grades, &bad_prov, &sample_registry(), &[], default_policy());
+    let vs = run_synthetic(&grades, &bad_prov, &empty_reg, &[], default_policy());
     assert!(vs.iter().any(|v| v.invariant == "INTERIM-OWES"), "{vs:?}");
     assert!(vs.iter().any(|v| v.invariant == "INTERIM-DATE"), "{vs:?}");
 
@@ -1290,34 +1921,36 @@ fn mutation_interim_requires_valid_issue_and_date_and_count() {
         [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Interim { owes: "#8079", added: "2026-11-30", spec: None } }];
     let mut policy = default_policy();
     policy.expected_interim_count = Some(0);
-    let vs_count = run_synthetic(&grades, &good_prov, &sample_registry(), &[], policy);
+    let vs_count = run_synthetic(&grades, &good_prov, &empty_reg, &[], policy);
     assert!(vs_count.iter().any(|v| v.invariant == "INTERIM-COUNT"), "{vs_count:?}");
 }
 
 #[test]
 fn mutation_missing_or_orphaned_provenance_fails_bijection() {
+    let empty_reg = EvidenceRegistry { schema_version: 1, records: vec![] };
     let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
-    let vs_missing = run_synthetic(&grades, &[], &sample_registry(), &[], default_policy());
+    let vs_missing = run_synthetic(&grades, &[], &empty_reg, &[], default_policy());
     assert!(vs_missing.iter().any(|v| v.invariant == "I5-MISSING-PROV"), "{vs_missing:?}");
 
     let orphan_prov =
         [ProvenanceEntry { rule: "ORPHAN-RULE", variant: "default", basis: Basis::Inferred { rationale: "stale", field_report: None } }];
-    let vs_orphan = run_synthetic(&[], &orphan_prov, &sample_registry(), &[], default_policy());
+    let vs_orphan = run_synthetic(&[], &orphan_prov, &empty_reg, &[], default_policy());
     assert!(vs_orphan.iter().any(|v| v.invariant == "I5-ORPHAN-PROV"), "{vs_orphan:?}");
 }
 
 #[test]
 fn mutation_missing_fixture_path_and_broken_anchor_are_rejected() {
-    let mut reg = sample_registry();
+    let mut reg = registry_subset(&["probe-adverse"]);
     reg.records[0].fixture_path = Some("corpus/calibration/does-not-exist.docx".into());
     reg.records[0].evidence_md_anchor = "anchor-not-in-evidence-md".into();
-    let vs = check_registry(&reg, "01-not-zip", Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (vs, _) = check_registry(&reg, SAMPLE_EVIDENCE_MD, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE"), "{vs:?}");
     assert!(vs.iter().any(|v| v.invariant == "REG-ANCHOR"), "{vs:?}");
 }
 
 #[test]
 fn mutation_legacy_debt_ratchet_rejects_post_cutoff_over_cap_and_stale_entries() {
+    let reg = registry_subset(&["probe-adverse"]);
     let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::MsDocumented }];
     let prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Spec { citation: "ECMA-376 §1.1", tolerated_probes: &[] } }];
     let post_cutoff = [LegacyDebtEntry {
@@ -1328,7 +1961,7 @@ fn mutation_legacy_debt_ratchet_rejects_post_cutoff_over_cap_and_stale_entries()
         kind: LegacyDebtKind::ErrorOnSpec,
         reason: "post-cutoff debt",
     }];
-    let vs = run_synthetic(&grades, &prov, &sample_registry(), &post_cutoff, default_policy());
+    let vs = run_synthetic(&grades, &prov, &reg, &post_cutoff, default_policy());
     assert!(vs.iter().any(|v| v.invariant == "DEBT-CUTOFF"), "{vs:?}");
 
     let cap_zero = RatchetPolicy { error_cap: 0, ..default_policy() };
@@ -1340,7 +1973,7 @@ fn mutation_legacy_debt_ratchet_rejects_post_cutoff_over_cap_and_stale_entries()
         kind: LegacyDebtKind::ErrorOnSpec,
         reason: "pre-existing",
     }];
-    let vs_cap = run_synthetic(&grades, &prov, &sample_registry(), &valid_debt, cap_zero);
+    let vs_cap = run_synthetic(&grades, &prov, &reg, &valid_debt, cap_zero);
     assert!(vs_cap.iter().any(|v| v.invariant == "DEBT-CAP"), "{vs_cap:?}");
 
     let clean_grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
@@ -1349,29 +1982,323 @@ fn mutation_legacy_debt_ratchet_rejects_post_cutoff_over_cap_and_stale_entries()
         variant: "default",
         basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs_stale = run_synthetic(&clean_grades, &clean_prov, &sample_registry(), &valid_debt, default_policy());
+    let vs_stale = run_synthetic(&clean_grades, &clean_prov, &reg, &valid_debt, default_policy());
     assert!(vs_stale.iter().any(|v| v.invariant == "DEBT-STALE"), "{vs_stale:?}");
+}
+
+#[test]
+fn mutation_bare_record_ref_without_fixture_id_is_rejected() {
+    let mut reg = registry_subset(&["probe-tolerated"]);
+    reg.records[0].fixture_path = None;
+    reg.records[0].fixture_sha256 = None;
+    reg.records[0].record_ref = Some("bare-run-ref-only".into());
+    let (vs, _) = check_registry(&reg, SAMPLE_EVIDENCE_MD, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE-ID"), "{vs:?}");
+}
+
+#[test]
+fn mutation_copied_record_under_new_id_for_unrelated_rule_is_rejected() {
+    // Astra review High 4 attack: copy `06-ct-undeclared` under a new record ID and claim the copy
+    // for `REL-DUP-ID` as OneFactor. Must fail because both records identify the same underlying run.
+    let grades = collect_live_grades();
+    let mut registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let mut copy = registry.records.iter().find(|r| r.id == "06-ct-undeclared").unwrap().clone();
+    copy.id = "06-ct-undeclared-copy".into();
+    copy.shape_key = "REL-DUP-ID::default".into();
+    registry.records.push(copy);
+
+    let mut prov: Vec<ProvenanceEntry> = PROVENANCE.to_vec();
+    for entry in &mut prov {
+        if entry.rule == "REL-DUP-ID" && entry.variant == "default" {
+            entry.basis = Basis::Measured { probes: &["06-ct-undeclared-copy"], isolation: Isolation::OneFactor, spec: None };
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vs = check_grades(&grades, &prov, &registry, EVIDENCE_MD, live_debt_tables(), root);
+    assert!(vs.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs:?}");
+}
+
+#[test]
+fn mutation_consumer_swap_without_changing_evidence_md_is_rejected() {
+    // Astra review Medium 7 attack: swap `06-ct-undeclared` from WordWeb to WordMac without
+    // changing EVIDENCE.md. Must fail consumer attribution binding.
+    let grades = collect_live_grades();
+    let mut registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let rec = registry.records.iter_mut().find(|r| r.id == "06-ct-undeclared").unwrap();
+    rec.consumer = Consumer::Mac;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vs = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
+    assert!(vs.iter().any(|v| v.invariant == "REG-CONSUMER-MISMATCH"), "{vs:?}");
+}
+
+#[test]
+fn mutation_unclaimed_nonexistent_shape_key_is_rejected() {
+    // Astra review Medium 9 attack: point `01-not-zip` (whose rule uses Basis::Construction) at
+    // `NOT-A-LIVE-RULE::missing`. Must fail live-inventory shape validation.
+    let grades = collect_live_grades();
+    let mut registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let rec = registry.records.iter_mut().find(|r| r.id == "01-not-zip").unwrap();
+    rec.shape_key = "NOT-A-LIVE-RULE::missing".into();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vs = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
+    assert!(vs.iter().any(|v| v.invariant == "REG-UNKNOWN-SHAPE"), "{vs:?}");
+}
+
+#[test]
+fn mutation_unqualified_glossary_control_fails_without_waiver_and_clean_flag_is_rejected() {
+    // High 5: (a) claiming Control::Clean on `small-valid-glossary-main-ct` is rejected against
+    // EVIDENCE.md; (b) removing the UnqualifiedControl waivers rejects CT-DUP-MAIN / CT-MISMATCH::glossary.
+    let grades = collect_live_grades();
+    let mut reg_clean: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let rec = reg_clean.records.iter_mut().find(|r| r.id == "small-valid-glossary-main-ct").unwrap();
+    rec.control = Control::Clean;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vs_clean = check_grades(&grades, PROVENANCE, &reg_clean, EVIDENCE_MD, live_debt_tables(), root);
+    assert!(vs_clean.iter().any(|v| v.invariant == "REG-CONTROL-MISMATCH"), "{vs_clean:?}");
+
+    let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let debt_without_glossary: Vec<LegacyDebtEntry> = LEGACY_DEBT.iter().copied().filter(|d| d.kind != LegacyDebtKind::UnqualifiedControl).collect();
+    let vs_unwaived = check_grades(
+        &grades,
+        PROVENANCE,
+        &registry,
+        EVIDENCE_MD,
+        DebtTables { legacy_debt: &debt_without_glossary, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
+        root,
+    );
+    assert!(vs_unwaived.iter().any(|v| v.rule == "CT-DUP-MAIN" && v.invariant == "I1b-NOT-JUDGEABLE"), "{vs_unwaived:?}");
+    assert!(vs_unwaived.iter().any(|v| v.rule == "CT-MISMATCH" && v.variant == "glossary" && v.invariant == "I1b-NOT-JUDGEABLE"), "{vs_unwaived:?}");
+}
+
+#[test]
+fn mutation_repaying_rel_ref_missing_debt_passes_live_policy() {
+    // Astra review Medium 6: downgrading REL-REF-MISSING to Warning and deleting its LEGACY_DEBT
+    // entry must pass the full live check (upper-bound caps allow repayment).
+    let mut grades = collect_live_grades();
+    for g in &mut grades {
+        if g.rule == "REL-REF-MISSING" && g.variant == "default" {
+            g.severity = Severity::Warning;
+        }
+    }
+    let repaid_debt: Vec<LegacyDebtEntry> =
+        LEGACY_DEBT.iter().copied().filter(|d| !(d.rule == "REL-REF-MISSING" && d.variant == "default")).collect();
+    let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let vs = check_grades(
+        &grades,
+        PROVENANCE,
+        &registry,
+        EVIDENCE_MD,
+        DebtTables { legacy_debt: &repaid_debt, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
+        root,
+    );
+    assert!(vs.is_empty(), "repaying REL-REF-MISSING debt should pass, got:\n{}", format_violations(&vs));
+}
+
+#[test]
+fn mutation_typed_outcomes_preserve_semantic_loss_and_recovery_prompt() {
+    // Medium 8: 25-move-unpaired must be SilentSemanticLoss (not Tolerated) and historical
+    // dtd-attlist must be RecoveryPrompt (not RefusedOpen).
+    let grades = collect_live_grades();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let mut reg_move: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let move_rec = reg_move.records.iter_mut().find(|r| r.id == "25-move-unpaired").unwrap();
+    assert_eq!(move_rec.outcome, Outcome::SilentSemanticLoss);
+    move_rec.outcome = Outcome::Tolerated;
+    let vs_move = check_grades(&grades, PROVENANCE, &reg_move, EVIDENCE_MD, live_debt_tables(), root);
+    assert!(vs_move.iter().any(|v| v.invariant == "REG-OUTCOME-MISMATCH"), "{vs_move:?}");
+
+    let mut reg_dtd: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let dtd_rec = reg_dtd.records.iter_mut().find(|r| r.id == "doctype-historical-dtd-attlist-excluded").unwrap();
+    assert_eq!(dtd_rec.outcome, Outcome::RecoveryPrompt);
+    dtd_rec.outcome = Outcome::RefusedOpen;
+    let vs_dtd = check_grades(&grades, PROVENANCE, &reg_dtd, EVIDENCE_MD, live_debt_tables(), root);
+    assert!(vs_dtd.iter().any(|v| v.invariant == "REG-OUTCOME-MISMATCH"), "{vs_dtd:?}");
+}
+
+#[test]
+fn mutation_impossible_calendar_dates_are_rejected_while_cutoff_holds() {
+    // Low 10: impossible calendar dates fail is_valid_iso_date, valid leap days pass, and
+    // post-cutoff valid dates are still caught by DEBT-CUTOFF.
+    assert!(!is_valid_iso_date("2026-02-31"));
+    assert!(!is_valid_iso_date("2026-02-29"));
+    assert!(!is_valid_iso_date("2026-04-31"));
+    assert!(!is_valid_iso_date("2100-02-29"));
+    assert!(!is_valid_iso_date("2026-00-10"));
+    assert!(is_valid_iso_date("2024-02-29"));
+    assert!(is_valid_iso_date("2026-11-30"));
+    assert!(is_valid_iso_date("2026-12-01"));
+
+    let mut reg = registry_subset(&["probe-adverse"]);
+    reg.records[0].date = "2026-02-31".into();
+    let (vs, _) = check_registry(&reg, SAMPLE_EVIDENCE_MD, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert!(vs.iter().any(|v| v.invariant == "REG-DATE"), "{vs:?}");
 }
 
 // ---------------------------------------------------------------------------
 // Live-tree PROVENANCE bijection (208 entries) and ratcheted LEGACY_DEBT table
 // ---------------------------------------------------------------------------
 
-/// Hard ratchet ceiling on Error/Corrupt LEGACY_DEBT entries (matches log/8079-audit.md §4A).
-pub(crate) const LEGACY_DEBT_ERROR_CAP: usize = 18;
+/// Hard ratchet ceiling on Error/Corrupt LEGACY_DEBT entries (18 from log/8079-audit.md §4A +
+/// 2 unqualified-control gaps for `CT-DUP-MAIN` and `CT-MISMATCH::glossary` surfaced in fix1).
+pub(crate) const LEGACY_DEBT_ERROR_CAP: usize = 20;
 /// Hard ratchet ceiling on non-Error companion LEGACY_DEBT entries
 /// (2 missing-record Warning/Observed rules W1–W2 + 22 DOCTYPE Warning/ByConstruction cells W6).
 pub(crate) const LEGACY_DEBT_COMPANION_CAP: usize = 24;
-/// No LEGACY_DEBT entry may carry an `added` date past this PR1 cutoff.
+/// No LEGACY_DEBT or fixture-backfill entry may carry an `added` date past this PR1 cutoff.
 pub(crate) const LEGACY_DEBT_CUTOFF: &str = "2026-11-30";
 /// Visible constant asserting the exact number of Warning-only `Basis::Interim` entries
 /// (7 unmeasured DOCTYPE matrix cells + 1 open-set `XML-DOCTYPE::unmeasured` fallback).
 pub(crate) const INTERIM_COUNT: usize = 8;
 
+/// Hard ratchet ceiling on pre-existing external-manifest records lacking in-repo fixture hashes
+/// (PR #5875 isolated, 2026-11-24 closure/forms, #7735 batches 1–4, and stress dissection).
+pub(crate) const LEGACY_FIXTURE_HASH_BACKFILL_CAP: usize = 136;
+const LEGACY_FIXTURE_HASH_BACKFILL: &[FixtureBackfillEntry] = &[
+    FixtureBackfillEntry { record_id: "small-valid-glossary-main-ct", tracking_issue: "#8079", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-main-document-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-header-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-footer-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-footnotes-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-endnotes-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-comments-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-glossary-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-settings-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-styles-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-numbering-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-font-table-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-theme-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-chart-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-custom-xml-item-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-core-properties-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-expa-main-document-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-main-document-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-package-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-package-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-chart-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-chart-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-custom-xml-item-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-custom-xml-item-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-footnotes-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-iso-footnotes-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-historical-dtd-attlist-excluded", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-styles-with-effects-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-diagram-data-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-diagram-layout-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-diagram-colors-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-diagram-quickstyle-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-comments-extended-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-comments-ids-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-people-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-label-info-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-web-extension-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-header-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-footer-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-endnotes-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-comments-rels-internal-entity", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-xhtml-altchunk-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-closure-xhtml-altchunk-external-public-web", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-main-document-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-styles-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-styles-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-settings-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-settings-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-styles-with-effects-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-styles-with-effects-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-font-table-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-font-table-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-theme-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-theme-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-numbering-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-numbering-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-diagram-layout-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-diagram-colors-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-forms-diagram-quickstyle-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-header-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-header-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-footer-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-footer-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-footnotes-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-footnotes-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-endnotes-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-endnotes-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-comments-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-comments-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-glossary-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-glossary-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-chart-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-chart-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-custom-xml-item-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-custom-xml-item-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-core-properties-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b1-core-properties-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-comments-extended-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-comments-extended-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-comments-ids-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-comments-ids-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-people-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-people-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-label-info-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-label-info-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-web-extension-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-web-extension-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-header-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-header-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-footer-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-footer-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-endnotes-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-endnotes-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-comments-rels-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-comments-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-package-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-main-document-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-custom-xml-item-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-chart-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2a-footnotes-rels-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2b-diagram-data-internal-attlist", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2b-diagram-data-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2b-diagram-layout-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2b-diagram-colors-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b2b-diagram-quickstyle-external-system", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-header-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-footer-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-footnotes-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-endnotes-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-comments-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-glossary-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-chart-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-custom-xml-item-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-core-properties-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-comments-extended-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-comments-ids-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-people-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-diagram-data-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-label-info-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-web-extension-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-header-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-footer-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-endnotes-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-comments-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-package-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-main-document-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-custom-xml-item-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-chart-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b3-footnotes-rels-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b4-main-document-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b4-styles-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b4-styles-with-effects-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b4-settings-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b4-font-table-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b4-theme-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+    FixtureBackfillEntry { record_id: "doctype-b4-numbering-external-public", tracking_issue: "#7735", added: "2026-11-30" },
+];
+
 const LIVE_POLICY: RatchetPolicy = RatchetPolicy {
     cutoff_date: LEGACY_DEBT_CUTOFF,
     error_cap: LEGACY_DEBT_ERROR_CAP,
     companion_cap: LEGACY_DEBT_COMPANION_CAP,
+    fixture_backfill_cap: LEGACY_FIXTURE_HASH_BACKFILL_CAP,
     expected_interim_count: Some(INTERIM_COUNT),
 };
 
@@ -1697,22 +2624,18 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "MEDIA-MAGIC",
         variant: "probed-warn",
-        basis: Basis::Measured {
-            probes: &["probe-media-drawn-jpeg", "probe-mediamagic-bin", "probe-mediamagic-text"],
-            isolation: Isolation::OneFactor,
-            spec: None,
-        },
+        basis: Basis::Measured { probes: &["probe-media-drawn-jpeg"], isolation: Isolation::OneFactor, spec: None },
     },
     ProvenanceEntry {
         rule: "MEDIA-MAGIC",
         variant: "unprobed-warn",
-        basis: Basis::Inferred { rationale: "unused non-PNG parts and unprobed usable alternate raster encodings", field_report: None },
+        basis: Basis::Inferred { rationale: "unused media mismatches and unprobed usable alternate raster encodings", field_report: None },
     },
     ProvenanceEntry {
         rule: "MEDIA-MAGIC",
         variant: "unprobed-error",
         basis: Basis::Inferred {
-            rationale: "drawn unusable payloads for non-PNG expected kinds or unprobed alternate-codec failures",
+            rationale: "drawn unusable payloads outside the measured PNG signature-stub and plain-text shapes",
             field_report: None,
         },
     },
@@ -2732,7 +3655,23 @@ const LEGACY_DEBT: &[LegacyDebtEntry] = &[
         tracking_issue: "#8079",
         added: "2026-11-30",
         kind: LegacyDebtKind::ErrorOnInferred,
-        reason: "audit §4A #18: unprobed non-PNG expected kinds / alternate codec errors split from PNG probe; PR3 measure or downgrade",
+        reason: "audit §4A #18: drawn unusable payloads outside measured PNG stub/text shapes; PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "CT-DUP-MAIN",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::UnqualifiedControl,
+        reason: "small-valid-glossary-main-ct matched one-string correction still refused for custom XML (RefusedDifferentReason); needs clean one-factor control probe",
+    },
+    LegacyDebtEntry {
+        rule: "CT-MISMATCH",
+        variant: "glossary",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::UnqualifiedControl,
+        reason: "small-valid-glossary-main-ct matched one-string correction still refused for custom XML (RefusedDifferentReason); needs clean one-factor control probe",
     },
     LegacyDebtEntry {
         rule: "STYLE-DUP-ID",
@@ -2933,22 +3872,22 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     let grades = collect_live_grades();
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let violations = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, LEGACY_DEBT, LIVE_POLICY, root);
+    let violations = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
     assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
     assert_eq!(PROVENANCE.len(), 208);
-    assert_eq!(LEGACY_DEBT.len(), LEGACY_DEBT_ERROR_CAP + LEGACY_DEBT_COMPANION_CAP);
 }
 
 #[test]
 fn live_tree_excludes_historical_dtd_attlist_from_measured() {
-    // Verify dtd-attlist.docx is recorded in evidence.json with Control::NotApplicable and
-    // rejected if any provenance entry tries to claim it as Measured.
+    // Verify dtd-attlist.docx is recorded in evidence.json with RecoveryPrompt + Control::NotApplicable
+    // and rejected if any provenance entry tries to claim it as Measured.
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let rec = registry
         .records
         .iter()
         .find(|r| r.id == "doctype-historical-dtd-attlist-excluded")
         .expect("historical dtd-attlist.docx exclusion must be recorded");
+    assert_eq!(rec.outcome, Outcome::RecoveryPrompt);
     assert_eq!(rec.control, Control::NotApplicable);
     let grades = [GradeEntry {
         rule: "XML-DOCTYPE".into(),
@@ -2961,6 +3900,13 @@ fn live_tree_excludes_historical_dtd_attlist_from_measured() {
         variant: "main-document-rels/internal-attlist",
         basis: Basis::Measured { probes: &["doctype-historical-dtd-attlist-excluded"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
     }];
-    let vs = check_grades(&grades, &prov, &registry, EVIDENCE_MD, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    let vs = check_grades(
+        &grades,
+        &prov,
+        &registry,
+        EVIDENCE_MD,
+        DebtTables { legacy_debt: &[], fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    );
     assert!(vs.iter().any(|v| v.invariant == "I1b-NOT-JUDGEABLE"), "{vs:?}");
 }

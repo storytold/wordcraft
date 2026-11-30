@@ -11,7 +11,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/01-not-zip.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "7040d0be0810f86cd9eac153915469478ebebe4344f2d3fdd5b6ab2c19fe4347",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 01-not-zip | refusal, blocking dialog |"
     },
@@ -25,7 +27,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/02-dup-entry.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "f98cc84fa2ae83128d4656bd8b5b13ed750aeca3602ffc1149c59b8962075df9",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 02-dup-entry | refusal, blocking dialog |"
     },
@@ -39,7 +43,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/03-case-collision.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "c9da07108ba06206e27918d50efefef895fda566784bbd5c176655ea8e30e212",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 03-case-collision | refusal, blocking dialog |"
     },
@@ -53,7 +59,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/04-no-content-types.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "06cf9ee0e3acbc445597a46b074fa5215520a004736a63d9b9f796973d2037e6",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 04-no-content-types | refusal, full error page |"
     },
@@ -67,7 +75,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/05-no-main.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "ac179ca398a26600764f650abae97529f48f088d0d0755c44ef1d23f9521d7de",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 05-no-main | refusal, full error page |"
     },
@@ -81,7 +91,9 @@
       "outcome": "CorruptionBanner",
       "control": "Clean",
       "fixture_path": "corpus/calibration/06-ct-undeclared.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "3fb2b19da4fca38605d2a182d3ef22ee1129c37ea0cece15f0a016cb83d447e6",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 06-ct-undeclared | tier 3: corruption banner, view-only |"
     },
@@ -95,7 +107,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/07-ct-main-type.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "710d438566b31b57c9c2bb319f8c13ccce594bd38472ca9225ecbcb96166358b",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 07-ct-main-type | refusal, full error page |"
     },
@@ -109,7 +123,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/08-xml-malformed-main.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "40f5c51f28da4e8c8873ed92c5712a80d0c3b75f27fd81bd2f6b71401390ba00",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 08-xml-malformed-main | refusal, blocking dialog |"
     },
@@ -123,7 +139,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": "corpus/calibration/09-xml-malformed-unused.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "58e0bc86752ad42691695a25ca9bcd425d19c5cda68cc6a543d0a8b3dcd1bd09",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 09-xml-malformed-unused | opens clean, editing mode |"
     },
@@ -137,7 +155,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/10-xml-undeclared-prefix.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "bb0975e28fb1da902db5c379d55e3cc1b06b68890a7570547d79a2a6d9133896",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 10-xml-undeclared-prefix | refusal, blocking dialog |"
     },
@@ -151,7 +171,9 @@
       "outcome": "RefusedEdit",
       "control": "Clean",
       "fixture_path": "corpus/calibration/11-rel-dup-id.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "af190f4a444bdb527f1db485ddc803f99c236fe10eb5c4dbf486497e9ddd07a6",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 11-rel-dup-id | tier 4: Reading View, Edit refused |"
     },
@@ -165,7 +187,9 @@
       "outcome": "SilentContentLoss",
       "control": "Clean",
       "fixture_path": "corpus/calibration/12-rel-dangling.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "6bba0f0fb9739bc2cc166a4683f57ff7ebb49d8ea515dba85896642730c8f8ac",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 12-rel-dangling | tier 5: opens in editing mode, content loss |"
     },
@@ -179,7 +203,9 @@
       "outcome": "RefusedEdit",
       "control": "Clean",
       "fixture_path": "corpus/calibration/13-rel-typed.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "b74899588a509a5786f9f16d73eeaf2de4c754ba424f326d5db334f7a51ac373",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 13-rel-typed | tier 4: Reading View, Edit refused |"
     },
@@ -193,7 +219,9 @@
       "outcome": "RefusedEdit",
       "control": "Clean",
       "fixture_path": "corpus/calibration/14-comment-dup.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "3e3793816b046e182523e5beaa6f930391b4c60f0787d638e1f48f0486a74bbf",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 14-comment-dup | tier 4: Edit refused"
     },
@@ -207,7 +235,9 @@
       "outcome": "CorruptionBanner",
       "control": "Clean",
       "fixture_path": "corpus/calibration/15-comment-ref.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "95f6b8ba142d87ee61f071725f20f59aa18af934d45c07df5a67160fc47f2faf",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 15-comment-ref | tier 3: corruption banner, view-only |"
     },
@@ -221,7 +251,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": "corpus/calibration/16-docpr-dup.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "efd02f1f4f2766f44c3adb3efbe2e4745eb3f49a5b5fcc8784dcc2c28dd5a797",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 16-docpr-dup | opens clean |"
     },
@@ -235,7 +267,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": "corpus/calibration/17-bookmark-dup.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "3d1847ad30c670d55019429f3c7d441de6e6335c28af5e03ec3179472cd7b52b",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 17-bookmark-dup | opens clean |"
     },
@@ -249,7 +283,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": "corpus/calibration/18-revision-dup.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "9effe62ec6252d7a0b15bec76560ad00fb51eb67b257adf2a082927afcba6f04",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 18-revision-dup | opens clean |"
     },
@@ -263,7 +299,9 @@
       "outcome": "SilentContentLoss",
       "control": "Clean",
       "fixture_path": "corpus/calibration/19-note-ref.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "0e0c6bafec3d836780bf16e024c4f3f1b35ecc98d981f71c53f79a814ca16fc9",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 19-note-ref | tier 5: opens, silent content loss |"
     },
@@ -277,7 +315,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": "corpus/calibration/20-header-ref.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "7f7d82cca596c926e7e7f78acb6aa424ee371f9e018953a5ec9c84dd63f3e3c2",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 20-header-ref | refusal, blocking dialog |"
     },
@@ -291,7 +331,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": "corpus/calibration/21-style-ref.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "3b76eeddbae6e4ba7a49e8e758c1443a75e5c1b86404fb24ed22b1e7b9efe5cd",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 21-style-ref | opens clean |"
     },
@@ -305,7 +347,9 @@
       "outcome": "RefusedEdit",
       "control": "Clean",
       "fixture_path": "corpus/calibration/22-fld-unbalanced.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "bfef44ade4bc236750cddfa405e5083d57416ba422d2d1f45373bb5eb8864b9c",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 22-fld-unbalanced | tier 4: Edit refused |"
     },
@@ -319,7 +363,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": "corpus/calibration/23-tc-no-p.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "d0c08352cd81d9f3a3fa62bae946d4e0e9f2dc94bfbf0dccbfd117cf3df8b560",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 23-tc-no-p | opens clean |"
     },
@@ -333,7 +379,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": "corpus/calibration/24-deltext.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "464d59b9c05c31b0d341830d847e94ea36dd370eb694615ba32afc08c03242db",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 24-deltext | opens clean |"
     },
@@ -344,10 +392,12 @@
       "consumer": "WordWeb",
       "build": null,
       "date": "2026-11-06",
-      "outcome": "Tolerated",
+      "outcome": "SilentSemanticLoss",
       "control": "Clean",
       "fixture_path": "corpus/calibration/25-move-unpaired.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "aeef0df53e79067fa8701c52c34ec873d504cef806682257c904398bdabd1450",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 25-move-unpaired | opens clean, semantic loss |"
     },
@@ -361,7 +411,9 @@
       "outcome": "SilentContentLoss",
       "control": "Clean",
       "fixture_path": "corpus/calibration/26-media-magic.docx",
-      "fixture_sha256": null,
+      "fixture_sha256": "9c82a9de2e3bc35504e9764e156fd61a574dd706760ddf1ba03228c79a30f165",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (2026-11-06 calibration)",
       "evidence_md_anchor": "| 26-media-magic | tier 5: opens, content loss |"
     },
@@ -376,6 +428,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": "bb8014c5882d68a1bd6b1e1d6fb7b858d2d9a7bb2fc2e757ab092d8c3ec01703",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (Corpus probes \u2014 media mismatches)",
       "evidence_md_anchor": "| `probe-media-drawn-jpeg` | `bb8014c5882d68a1bd6b1e1d6fb7b858d2d9a7bb2fc2e757ab092d8c3ec01703` | Displayed |"
     },
@@ -390,6 +444,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": "06a372229fa0c9a902144715412936cb2cbad053c41efe236072c525f33d574a",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (Corpus probes \u2014 media mismatches)",
       "evidence_md_anchor": "| `probe-media-drawn-stub` | `06a372229fa0c9a902144715412936cb2cbad053c41efe236072c525f33d574a` | Missing |"
     },
@@ -404,36 +460,26 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": "944c4fc7782cbc90692c72b02e56204d7d96488c772445f1332e63e926c3c03b",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (Corpus probes \u2014 media mismatches)",
       "evidence_md_anchor": "| `probe-media-drawn-text` | `944c4fc7782cbc90692c72b02e56204d7d96488c772445f1332e63e926c3c03b` | Missing |"
     },
     {
       "id": "probe-mediamagic-bin",
-      "shape_key": "MEDIA-MAGIC::probed-warn",
+      "shape_key": "MEDIA-MAGIC::unprobed-warn",
       "combined_shapes": [],
       "consumer": "WordWeb",
       "build": null,
       "date": "2026-11-18",
-      "outcome": "Tolerated",
-      "control": "Clean",
+      "outcome": "NotJudgeable",
+      "control": "NotApplicable",
       "fixture_path": null,
       "fixture_sha256": "02ad532831e4850bd75b7d9e5d3594572f5cc8b4d96022974cd176ea8b4c4942",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (Corpus probes \u2014 media mismatches)",
       "evidence_md_anchor": "`02ad532831e4850bd75b7d9e5d3594572f5cc8b4d96022974cd176ea8b4c4942`"
-    },
-    {
-      "id": "probe-mediamagic-text",
-      "shape_key": "MEDIA-MAGIC::probed-warn",
-      "combined_shapes": [],
-      "consumer": "WordWeb",
-      "build": null,
-      "date": "2026-11-18",
-      "outcome": "Tolerated",
-      "control": "Clean",
-      "fixture_path": null,
-      "fixture_sha256": null,
-      "record_ref": "corpus/EVIDENCE.md (Corpus probes \u2014 media mismatches)",
-      "evidence_md_anchor": "`probe-mediamagic-bin` and `probe-mediamagic-text`"
     },
     {
       "id": "probe-fontcase-mac",
@@ -446,6 +492,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": "21c40c8b9be1d2968a7a467e8f5fd996da49fdea4a472f6005d0ded8132dd934",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (Corpus probes \u2014 duplicate font names)",
       "evidence_md_anchor": "Word for Mac 16.114.4 opened the `Calibri`/`CALIBRI` probe cleanly."
     },
@@ -460,8 +508,10 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": "21c40c8b9be1d2968a7a467e8f5fd996da49fdea4a472f6005d0ded8132dd934",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (Corpus probes \u2014 duplicate font names)",
-      "evidence_md_anchor": "The probe `probe-fontcase` has SHA-256 `21c40c8b9be1d2968a7a467e8f5fd996da49fdea4a472f6005d0ded8132dd934`."
+      "evidence_md_anchor": "Word for the web opened it in Editing mode without a banner, accepted an edit and saved the result."
     },
     {
       "id": "spelling-msword",
@@ -476,6 +526,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": "76ef1c909a6ac8a16a5b3211769ea70ca7d2abd8c3b980f8967364017078a48a",
+      "source_filename_sha256": null,
+      "external_fixture_id": null,
       "record_ref": "corpus/EVIDENCE.md (Oracle probes \u2014 extension-part content-type spellings A/B)",
       "evidence_md_anchor": "| `spelling-msword.docx` | `76ef1c909a6ac8a16a5b3211769ea70ca7d2abd8c3b980f8967364017078a48a` | edit-refused as corrupt"
     },
@@ -490,11 +542,13 @@
       "build": null,
       "date": "2026-11-06",
       "outcome": "RefusedEdit",
-      "control": "Clean",
+      "control": "RefusedDifferentReason",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "stress-dissection-2026-11-06:small-valid-glossary-main-ct",
       "record_ref": "corpus/EVIDENCE.md (Stress corpus \u2014 dissection round 4 and resolution)",
-      "evidence_md_anchor": "manifest declared the glossary part as"
+      "evidence_md_anchor": "lost the corruption refusal entirely"
     },
     {
       "id": "doctype-iso-main-document-internal-entity",
@@ -507,6 +561,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-main-document.docx",
       "record_ref": "PR #5875 isolated series (doctype-main-document.docx)",
       "evidence_md_anchor": "| `doctype-main-document.docx` | Main document | Word for the web | Browser open refused |"
     },
@@ -521,6 +577,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-header.docx",
       "record_ref": "PR #5875 isolated series (doctype-header.docx)",
       "evidence_md_anchor": "| `doctype-header.docx` | Header | Word for the web | Editing refused |"
     },
@@ -535,6 +593,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-footer.docx",
       "record_ref": "PR #5875 isolated series (doctype-footer.docx)",
       "evidence_md_anchor": "| `doctype-footer.docx` | Footer | Word for the web | Editing refused |"
     },
@@ -549,6 +609,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-footnotes.docx",
       "record_ref": "PR #5875 isolated series (doctype-footnotes.docx)",
       "evidence_md_anchor": "| `doctype-footnotes.docx` | Footnotes | Word for the web | Editing refused |"
     },
@@ -563,6 +625,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-endnotes.docx",
       "record_ref": "PR #5875 isolated series (doctype-endnotes.docx)",
       "evidence_md_anchor": "| `doctype-endnotes.docx` | Endnotes | Word for the web | Editing refused |"
     },
@@ -577,6 +641,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-comments.docx",
       "record_ref": "PR #5875 isolated series (doctype-comments.docx)",
       "evidence_md_anchor": "| `doctype-comments.docx` | Comments | Word for the web | Editing refused |"
     },
@@ -591,6 +657,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-glossary.docx",
       "record_ref": "PR #5875 isolated series (doctype-glossary.docx)",
       "evidence_md_anchor": "| `doctype-glossary.docx` | Glossary document | Word for the web | Editing refused |"
     },
@@ -605,6 +673,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-settings.docx",
       "record_ref": "PR #5875 isolated series (doctype-settings.docx)",
       "evidence_md_anchor": "| `doctype-settings.docx` | Settings | Word for the web | Editing refused |"
     },
@@ -619,6 +689,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-styles.docx",
       "record_ref": "PR #5875 isolated series (doctype-styles.docx)",
       "evidence_md_anchor": "| `doctype-styles.docx` | Styles | Word for the web | Editing refused |"
     },
@@ -633,6 +705,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-numbering.docx",
       "record_ref": "PR #5875 isolated series (doctype-numbering.docx)",
       "evidence_md_anchor": "| `doctype-numbering.docx` | Numbering | Word for Windows | Desktop open failed as corrupted |"
     },
@@ -647,6 +721,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-font-table.docx",
       "record_ref": "PR #5875 isolated series (doctype-font-table.docx)",
       "evidence_md_anchor": "| `doctype-font-table.docx` | Font table | Word for the web | Editing refused |"
     },
@@ -661,6 +737,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-theme.docx",
       "record_ref": "PR #5875 isolated series (doctype-theme.docx)",
       "evidence_md_anchor": "| `doctype-theme.docx` | Theme | Word for the web | Editing refused |"
     },
@@ -675,6 +753,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-chart.docx",
       "record_ref": "PR #5875 isolated series (doctype-chart.docx)",
       "evidence_md_anchor": "| `doctype-chart.docx` | Chart | Word for the web | View-only with corruption banner |"
     },
@@ -689,6 +769,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-custom-xml.docx",
       "record_ref": "PR #5875 isolated series (doctype-custom-xml.docx)",
       "evidence_md_anchor": "| `doctype-custom-xml.docx` | Custom XML item | Word for the web | View-only with corruption banner |"
     },
@@ -703,6 +785,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-core-properties.docx",
       "record_ref": "PR #5875 isolated series (doctype-core-properties.docx)",
       "evidence_md_anchor": "| `doctype-core-properties.docx` | Package core properties | Word for the web | Editing refused |"
     },
@@ -717,6 +801,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "experiment-a:dtd-external.docx",
       "record_ref": "Experiment A (dtd-external.docx)",
       "evidence_md_anchor": "`dtd-external.docx` (external-subset declaration)"
     },
@@ -731,6 +817,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-document-rels.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-document-rels.docx)",
       "evidence_md_anchor": "| `doctype-document-rels.docx` | Main document, unused entity | Word for Windows | Desktop open failed as corrupted |"
     },
@@ -745,6 +833,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-pkg-rels.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-pkg-rels.docx)",
       "evidence_md_anchor": "| `doctype-pkg-rels.docx` | Package, unused entity | Word for Windows | Desktop open failed |"
     },
@@ -759,6 +849,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-pkg-rels-attlist.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-pkg-rels-attlist.docx)",
       "evidence_md_anchor": "| `doctype-pkg-rels-attlist.docx` | Package, ATTLIST | Word for Windows | Desktop open failed |"
     },
@@ -773,6 +865,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-chart-rels.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-chart-rels.docx)",
       "evidence_md_anchor": "| `doctype-chart-rels.docx` | Chart, unused entity | Word for Windows | Desktop open failed |"
     },
@@ -787,6 +881,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-chart-rels-attlist.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-chart-rels-attlist.docx)",
       "evidence_md_anchor": "| `doctype-chart-rels-attlist.docx` | Chart, ATTLIST | Word for Windows | Desktop open failed |"
     },
@@ -801,6 +897,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-item-rels.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-item-rels.docx)",
       "evidence_md_anchor": "| `doctype-item-rels.docx` | Custom XML item, unused entity | Word for Windows | Desktop open failed |"
     },
@@ -815,6 +913,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-item-rels-attlist.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-item-rels-attlist.docx)",
       "evidence_md_anchor": "| `doctype-item-rels-attlist.docx` | Custom XML item, ATTLIST | Word for Windows | Desktop open failed |"
     },
@@ -829,6 +929,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-footnotes-rels.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-footnotes-rels.docx)",
       "evidence_md_anchor": "| `doctype-footnotes-rels.docx` | Footnotes, unused entity | Word for Windows | Opened |"
     },
@@ -843,6 +945,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-manifest:doctype-footnotes-rels-attlist.docx",
       "record_ref": "PR #5875 isolated rels series (doctype-footnotes-rels-attlist.docx)",
       "evidence_md_anchor": "| `doctype-footnotes-rels-attlist.docx` | Footnotes, ATTLIST | Word for Windows | Opened |"
     },
@@ -853,12 +957,14 @@
       "consumer": "WordMac",
       "build": null,
       "date": "2026-11-22",
-      "outcome": "RefusedOpen",
+      "outcome": "RecoveryPrompt",
       "control": "NotApplicable",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "pr5875-excluded:dtd-attlist.docx",
       "record_ref": "Excluded non-isolated historical probe (dtd-attlist.docx); see EVIDENCE.md lines 203-205, 393-395",
-      "evidence_md_anchor": "historical `dtd-attlist.docx` entries above do not establish a separate"
+      "evidence_md_anchor": "| `dtd-attlist.docx` | Main document, ATTLIST | Word for Mac | Desktop recovery prompt |"
     },
     {
       "id": "doctype-closure-styles-with-effects-internal-entity",
@@ -870,7 +976,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "d10b3a2380bc9a056d31725280507888b69d7e14ed029424631447aedfb73c3e",
+      "fixture_sha256": null,
+      "source_filename_sha256": "d10b3a2380bc9a056d31725280507888b69d7e14ed029424631447aedfb73c3e",
+      "external_fixture_id": "closure-2026-11-24:d10b3a2380bc:styles-with-effects/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/stylesWithEffects.xml` | Unused internal entity |"
     },
@@ -884,7 +992,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "fixture_sha256": null,
+      "source_filename_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "external_fixture_id": "closure-2026-11-24:0db00346e9d6:diagram-data/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/diagrams/data1.xml` | Unused internal entity |"
     },
@@ -898,7 +1008,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "fixture_sha256": null,
+      "source_filename_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "external_fixture_id": "closure-2026-11-24:0db00346e9d6:diagram-layout/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/diagrams/layout1.xml` | Unused internal entity |"
     },
@@ -912,7 +1024,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "fixture_sha256": null,
+      "source_filename_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "external_fixture_id": "closure-2026-11-24:0db00346e9d6:diagram-colors/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/diagrams/colors1.xml` | Unused internal entity |"
     },
@@ -926,7 +1040,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "fixture_sha256": null,
+      "source_filename_sha256": "0db00346e9d6efe7e1b11f25ef5ea6001e0716f396cf72fbe3df58b974dc69cb",
+      "external_fixture_id": "closure-2026-11-24:0db00346e9d6:diagram-quickstyle/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/diagrams/quickStyle1.xml` | Unused internal entity |"
     },
@@ -940,7 +1056,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "1c13d58054583c8aa24e05db93abbf54b01d2d9a624797c9eb4317e2a5f9eb56",
+      "fixture_sha256": null,
+      "source_filename_sha256": "1c13d58054583c8aa24e05db93abbf54b01d2d9a624797c9eb4317e2a5f9eb56",
+      "external_fixture_id": "closure-2026-11-24:1c13d5805458:comments-extended/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/commentsExtended.xml` | Unused internal entity |"
     },
@@ -954,7 +1072,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "9e8fd4c9f6bcb8cffd8ae593098268a7bb8aeedafb7ba8f5a5e9efad6b2ae574",
+      "fixture_sha256": null,
+      "source_filename_sha256": "9e8fd4c9f6bcb8cffd8ae593098268a7bb8aeedafb7ba8f5a5e9efad6b2ae574",
+      "external_fixture_id": "closure-2026-11-24:9e8fd4c9f6bc:comments-ids/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/commentsIds.xml` | Unused internal entity |"
     },
@@ -968,7 +1088,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "3eda8a9d24ed09b53b31e8f8a1390ecd6ffff87628093f114f25d5688b64d7c3",
+      "fixture_sha256": null,
+      "source_filename_sha256": "3eda8a9d24ed09b53b31e8f8a1390ecd6ffff87628093f114f25d5688b64d7c3",
+      "external_fixture_id": "closure-2026-11-24:3eda8a9d24ed:people/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/people.xml` | Unused internal entity |"
     },
@@ -982,7 +1104,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "3665d206e148c5b45352ae62870eb07151dfba988578a072b6c154f1cdea17ea",
+      "fixture_sha256": null,
+      "source_filename_sha256": "3665d206e148c5b45352ae62870eb07151dfba988578a072b6c154f1cdea17ea",
+      "external_fixture_id": "closure-2026-11-24:3665d206e148:label-info/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `docMetadata/LabelInfo.xml` | Unused internal entity |"
     },
@@ -996,7 +1120,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "5a250435b731686a6850116d55b84995b222947ccc5adaa14cd3ee46b569be19",
+      "fixture_sha256": null,
+      "source_filename_sha256": "5a250435b731686a6850116d55b84995b222947ccc5adaa14cd3ee46b569be19",
+      "external_fixture_id": "closure-2026-11-24:5a250435b731:web-extension/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/webextensions/webextension1.xml` | Unused internal entity |"
     },
@@ -1010,7 +1136,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "742b205a0d7aa658f611d85a395c49244cf926033c53b1ab4cd525b27e07e340",
+      "fixture_sha256": null,
+      "source_filename_sha256": "742b205a0d7aa658f611d85a395c49244cf926033c53b1ab4cd525b27e07e340",
+      "external_fixture_id": "closure-2026-11-24:742b205a0d7a:header-rels/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/_rels/header1.xml.rels` | Unused internal entity |"
     },
@@ -1024,7 +1152,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "444c82ee5b46d16c7e4835324c679458019721443c7fd854670657615fee9a23",
+      "fixture_sha256": null,
+      "source_filename_sha256": "444c82ee5b46d16c7e4835324c679458019721443c7fd854670657615fee9a23",
+      "external_fixture_id": "closure-2026-11-24:444c82ee5b46:footer-rels/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/_rels/footer1.xml.rels` | Unused internal entity |"
     },
@@ -1038,7 +1168,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "2b0d2998a24b1a4be18f0dbcdf2691804fba690482ab2805842f499e4a808dca",
+      "fixture_sha256": null,
+      "source_filename_sha256": "2b0d2998a24b1a4be18f0dbcdf2691804fba690482ab2805842f499e4a808dca",
+      "external_fixture_id": "closure-2026-11-24:2b0d2998a24b:endnotes-rels/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/_rels/endnotes.xml.rels` | Unused internal entity |"
     },
@@ -1052,7 +1184,9 @@
       "outcome": "RefusedOpen",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "c4e7717e8763b602bd4f11c94c90bc3b767190721088b5180cc4c6c3933a7234",
+      "fixture_sha256": null,
+      "source_filename_sha256": "c4e7717e8763b602bd4f11c94c90bc3b767190721088b5180cc4c6c3933a7234",
+      "external_fixture_id": "closure-2026-11-24:c4e7717e8763:comments-rels/internal-entity",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `word/_rels/comments.xml.rels` | Unused internal entity |"
     },
@@ -1066,7 +1200,9 @@
       "outcome": "Tolerated",
       "control": "Clean",
       "fixture_path": null,
-      "fixture_sha256": "c72659d7fc86d286be958445cc6c950c5b8dff24541670eb122d7400691631d5",
+      "fixture_sha256": null,
+      "source_filename_sha256": "c72659d7fc86d286be958445cc6c950c5b8dff24541670eb122d7400691631d5",
+      "external_fixture_id": "closure-2026-11-24:c72659d7fc86:xhtml-altchunk/external-public",
       "record_ref": "2026-11-24 closure series",
       "evidence_md_anchor": "| `chunk.xhtml` | External PUBLIC, no internal subset |"
     },
@@ -1080,7 +1216,9 @@
       "outcome": "NotJudgeable",
       "control": "Failed",
       "fixture_path": null,
-      "fixture_sha256": "c72659d7fc86d286be958445cc6c950c5b8dff24541670eb122d7400691631d5",
+      "fixture_sha256": null,
+      "source_filename_sha256": "c72659d7fc86d286be958445cc6c950c5b8dff24541670eb122d7400691631d5",
+      "external_fixture_id": "closure-2026-11-24:c72659d7fc86:xhtml-altchunk/external-public",
       "record_ref": "2026-11-24 closure series (web control also refused edit)",
       "evidence_md_anchor": "Not judgeable (editing refusal identical to control)"
     },
@@ -1095,6 +1233,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:main-document/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Main document | ATTLIST |"
     },
@@ -1109,6 +1249,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:styles/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Styles | ATTLIST |"
     },
@@ -1123,6 +1265,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:styles/external-system",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Styles | External SYSTEM |"
     },
@@ -1137,6 +1281,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:settings/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Settings | ATTLIST |"
     },
@@ -1151,6 +1297,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:settings/external-system",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Settings | External SYSTEM |"
     },
@@ -1165,6 +1313,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:styles-with-effects/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Styles with effects | ATTLIST |"
     },
@@ -1179,6 +1329,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:styles-with-effects/external-system",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Styles with effects | External SYSTEM |"
     },
@@ -1193,6 +1345,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:font-table/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Font table | ATTLIST |"
     },
@@ -1207,6 +1361,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:font-table/external-system",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Font table | External SYSTEM |"
     },
@@ -1221,6 +1377,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:theme/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Theme | ATTLIST |"
     },
@@ -1235,6 +1393,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:theme/external-system",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Theme | External SYSTEM |"
     },
@@ -1249,6 +1409,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:numbering/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Numbering | ATTLIST |"
     },
@@ -1263,6 +1425,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:numbering/external-system",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Numbering | External SYSTEM |"
     },
@@ -1277,6 +1441,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:diagram-layout/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Diagram layout | ATTLIST |"
     },
@@ -1291,6 +1457,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:diagram-colors/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Diagram colors | ATTLIST |"
     },
@@ -1305,6 +1473,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "verdicts2-run-20261124-171011:diagram-quickstyle/internal-attlist",
       "record_ref": "verdicts2-run-20261124-171011",
       "evidence_md_anchor": "| Diagram quickStyle | ATTLIST |"
     },
@@ -1319,6 +1489,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:header/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Header | ATTLIST | Desktop open refused"
     },
@@ -1333,6 +1505,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:header/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Header | External SYSTEM | Desktop open refused"
     },
@@ -1347,6 +1521,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:footer/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Footer | ATTLIST | Desktop open refused"
     },
@@ -1361,6 +1537,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:footer/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Footer | External SYSTEM | Desktop open refused"
     },
@@ -1375,6 +1553,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:footnotes/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Footnotes | ATTLIST | Desktop open refused"
     },
@@ -1389,6 +1569,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:footnotes/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Footnotes | External SYSTEM | Desktop open refused"
     },
@@ -1403,6 +1585,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:endnotes/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Endnotes | ATTLIST | Desktop open refused"
     },
@@ -1417,6 +1601,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:endnotes/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Endnotes | External SYSTEM | Desktop open refused"
     },
@@ -1431,6 +1617,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:comments/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Comments | ATTLIST | Desktop open refused"
     },
@@ -1445,6 +1633,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:comments/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Comments | External SYSTEM | Desktop open refused"
     },
@@ -1459,6 +1649,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:glossary/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Glossary document | ATTLIST | Desktop open refused"
     },
@@ -1473,6 +1665,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:glossary/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Glossary document | External SYSTEM | Desktop open refused"
     },
@@ -1487,6 +1681,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:chart/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Chart | ATTLIST | Desktop open refused"
     },
@@ -1501,6 +1697,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:chart/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Chart | External SYSTEM | Desktop open refused"
     },
@@ -1515,6 +1713,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:custom-xml-item/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Custom XML item | ATTLIST | Desktop open refused"
     },
@@ -1529,6 +1729,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:custom-xml-item/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Custom XML item | External SYSTEM | Desktop open refused"
     },
@@ -1543,6 +1745,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:core-properties/internal-attlist",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Package core properties | ATTLIST | Desktop open refused"
     },
@@ -1557,6 +1761,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7243358292:core-properties/external-system",
       "record_ref": "#7735 comment 7243358292",
       "evidence_md_anchor": "| Package core properties | External SYSTEM | Desktop open refused"
     },
@@ -1571,6 +1777,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:comments-extended/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Comments extended (`commentsExtended`) | ATTLIST |"
     },
@@ -1585,6 +1793,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:comments-extended/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Comments extended (`commentsExtended`) | External SYSTEM |"
     },
@@ -1599,6 +1809,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:comments-ids/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Comments IDs (`commentsIds`) | ATTLIST |"
     },
@@ -1613,6 +1825,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:comments-ids/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Comments IDs (`commentsIds`) | External SYSTEM |"
     },
@@ -1627,6 +1841,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:people/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| People (`people`) | ATTLIST |"
     },
@@ -1641,6 +1857,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:people/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| People (`people`) | External SYSTEM |"
     },
@@ -1655,6 +1873,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:label-info/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Classification labels (`LabelInfo`) | ATTLIST |"
     },
@@ -1669,6 +1889,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:label-info/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Classification labels (`LabelInfo`) | External SYSTEM |"
     },
@@ -1683,6 +1905,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:web-extension/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Web extension (`webextension`) | ATTLIST |"
     },
@@ -1697,6 +1921,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:web-extension/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Web extension (`webextension`) | External SYSTEM |"
     },
@@ -1711,6 +1937,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:header-rels/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Header relationships | ATTLIST |"
     },
@@ -1725,6 +1953,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:header-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Header relationships | External SYSTEM |"
     },
@@ -1739,6 +1969,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:footer-rels/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Footer relationships | ATTLIST |"
     },
@@ -1753,6 +1985,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:footer-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Footer relationships | External SYSTEM |"
     },
@@ -1767,6 +2001,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:endnotes-rels/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Endnotes relationships | ATTLIST |"
     },
@@ -1781,6 +2017,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:endnotes-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Endnotes relationships | External SYSTEM |"
     },
@@ -1795,6 +2033,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:comments-rels/internal-attlist",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Comments relationships | ATTLIST |"
     },
@@ -1809,6 +2049,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:comments-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Comments relationships | External SYSTEM |"
     },
@@ -1823,6 +2065,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:package-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Package relationships (`_rels/.rels`) | External SYSTEM |"
     },
@@ -1837,6 +2081,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:main-document-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Main-document relationships | External SYSTEM |"
     },
@@ -1851,6 +2097,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:custom-xml-item-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Custom XML item relationships | External SYSTEM |"
     },
@@ -1865,6 +2113,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:chart-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Chart relationships | External SYSTEM |"
     },
@@ -1879,6 +2129,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7245685323:footnotes-rels/external-system",
       "record_ref": "#7735 comment 7245685323",
       "evidence_md_anchor": "| Footnotes relationships | External SYSTEM |"
     },
@@ -1893,6 +2145,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7246172147:diagram-data/internal-attlist",
       "record_ref": "#7735 comment 7246172147",
       "evidence_md_anchor": "| Diagram data | ATTLIST | Desktop open refused"
     },
@@ -1907,6 +2161,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7246172147:diagram-data/external-system",
       "record_ref": "#7735 comment 7246172147",
       "evidence_md_anchor": "| Diagram data | External SYSTEM | Desktop open refused"
     },
@@ -1921,6 +2177,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7246172147:diagram-layout/external-system",
       "record_ref": "#7735 comment 7246172147",
       "evidence_md_anchor": "| Diagram layout | External SYSTEM | Opened (tolerated) | Opened clean in Editing |"
     },
@@ -1935,6 +2193,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7246172147:diagram-colors/external-system",
       "record_ref": "#7735 comment 7246172147",
       "evidence_md_anchor": "| Diagram colors | External SYSTEM | Opened (tolerated) | Opened clean in Editing |"
     },
@@ -1949,6 +2209,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7246172147:diagram-quickstyle/external-system",
       "record_ref": "#7735 comment 7246172147",
       "evidence_md_anchor": "| Diagram quickStyle | External SYSTEM | Opened (tolerated) | Opened clean in Editing |"
     },
@@ -1963,6 +2225,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:header/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Header | External PUBLIC |"
     },
@@ -1977,6 +2241,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:footer/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Footer | External PUBLIC |"
     },
@@ -1991,6 +2257,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:footnotes/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Footnotes | External PUBLIC |"
     },
@@ -2005,6 +2273,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:endnotes/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Endnotes | External PUBLIC |"
     },
@@ -2019,6 +2289,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:comments/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Comments | External PUBLIC |"
     },
@@ -2033,6 +2305,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:glossary/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Glossary document | External PUBLIC |"
     },
@@ -2047,6 +2321,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:chart/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Chart | External PUBLIC |"
     },
@@ -2061,6 +2337,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:custom-xml-item/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Custom XML item | External PUBLIC |"
     },
@@ -2075,6 +2353,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:core-properties/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Package core properties | External PUBLIC |"
     },
@@ -2089,6 +2369,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:comments-extended/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Comments extended (`commentsExtended`) | External PUBLIC |"
     },
@@ -2103,6 +2385,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:comments-ids/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Comments IDs (`commentsIds`) | External PUBLIC |"
     },
@@ -2117,6 +2401,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:people/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| People (`people`) | External PUBLIC |"
     },
@@ -2131,6 +2417,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:diagram-data/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Diagram data | External PUBLIC |"
     },
@@ -2145,6 +2433,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:label-info/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Classification labels (`LabelInfo`) | External PUBLIC |"
     },
@@ -2159,6 +2449,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:web-extension/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Web extension (`webextension`) | External PUBLIC |"
     },
@@ -2173,6 +2465,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:header-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Header relationships | External PUBLIC |"
     },
@@ -2187,6 +2481,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:footer-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Footer relationships | External PUBLIC |"
     },
@@ -2201,6 +2497,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:endnotes-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Endnotes relationships | External PUBLIC |"
     },
@@ -2215,6 +2513,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:comments-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Comments relationships | External PUBLIC |"
     },
@@ -2229,6 +2529,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:package-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Package relationships (`_rels/.rels`) | External PUBLIC |"
     },
@@ -2243,6 +2545,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:main-document-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Main-document relationships | External PUBLIC |"
     },
@@ -2257,6 +2561,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:custom-xml-item-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Custom XML item relationships | External PUBLIC |"
     },
@@ -2271,6 +2577,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:chart-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Chart relationships | External PUBLIC |"
     },
@@ -2285,6 +2593,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249008262:footnotes-rels/external-public",
       "record_ref": "#7735 comment 7249008262",
       "evidence_md_anchor": "| Footnotes relationships | External PUBLIC |"
     },
@@ -2299,6 +2609,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249197897:main-document/external-public",
       "record_ref": "#7735 comment 7249197897",
       "evidence_md_anchor": "| Main document | External PUBLIC | Desktop open refused"
     },
@@ -2313,6 +2625,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249197897:styles/external-public",
       "record_ref": "#7735 comment 7249197897",
       "evidence_md_anchor": "| Styles | External PUBLIC | Desktop open refused"
     },
@@ -2327,6 +2641,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249197897:styles-with-effects/external-public",
       "record_ref": "#7735 comment 7249197897",
       "evidence_md_anchor": "| Styles with effects | External PUBLIC | Desktop open refused"
     },
@@ -2341,6 +2657,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249197897:settings/external-public",
       "record_ref": "#7735 comment 7249197897",
       "evidence_md_anchor": "| Settings | External PUBLIC | Desktop open refused"
     },
@@ -2355,6 +2673,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249197897:font-table/external-public",
       "record_ref": "#7735 comment 7249197897",
       "evidence_md_anchor": "| Font table | External PUBLIC | Desktop open refused"
     },
@@ -2369,6 +2689,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249197897:theme/external-public",
       "record_ref": "#7735 comment 7249197897",
       "evidence_md_anchor": "| Theme | External PUBLIC | Desktop open refused"
     },
@@ -2383,6 +2705,8 @@
       "control": "Clean",
       "fixture_path": null,
       "fixture_sha256": null,
+      "source_filename_sha256": null,
+      "external_fixture_id": "gh7735-comment-7249197897:numbering/external-public",
       "record_ref": "#7735 comment 7249197897",
       "evidence_md_anchor": "| Numbering | External PUBLIC | Desktop open refused"
     }
