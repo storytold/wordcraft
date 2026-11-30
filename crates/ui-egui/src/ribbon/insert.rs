@@ -71,7 +71,11 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             |ui, cx| {
                 let out = TableSizePicker::new(crate::tl!("Insert Table")).show(ui);
                 if let Some((rows, cols)) = out.picked {
-                    let _ = app.run("insert.table", json!({"rows": rows, "cols": cols}));
+                    // The new table's first cell has the caret: the page takes the keyboard so typing goes into it,
+                    // as after a WordArt style pick. The closing menu would hand focus back to the Table button.
+                    if app.run("insert.table", json!({"rows": rows, "cols": cols})).is_ok() {
+                        app.canvas.focus_page(ui.ctx());
+                    }
                     app.canvas.table_preview = None;
                     cx.request_close();
                 } else {
@@ -378,6 +382,8 @@ fn symbol_grid(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
             let params = if font.is_empty() { json!({"char": c}) } else { json!({"char": c, "font": font}) };
             if app.run("insert.symbol", params).is_ok() {
                 crate::dialogs_insert::remember_symbol(app, c, font);
+                // The page takes the keyboard so typing goes on after the symbol, as after a pick on the Table grid.
+                app.canvas.focus_page(ui.ctx());
                 cx.request_close();
             }
         }
