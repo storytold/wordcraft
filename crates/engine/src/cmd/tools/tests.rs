@@ -3927,45 +3927,450 @@ fn compare_self_preserves_pending_intermediate_and_trailing_section_revisions() 
     }
 }
 
-/// #8146 resolver guard: `can_remove_para_block` and `remove_empty_para` remove empty paragraphs
-/// before tables or at story end after another paragraph, while never emptying a container or
-/// leaving a container ending in a table.
+/// #8146 fix-round 2 (item 1): header/footer identity keys on full part content (runs and
+/// formatting), not plain text alone. Same-text plain vs bold headers ("Letter") keep the exact
+/// bold part on Accept and restore both parts on Reject (in-memory and after DOCX round-trip)
+/// across both multi-delete relocation and earlier-same-text cross-table relocation.
 #[test]
-fn remove_empty_para_guards_container_invariants() {
+fn compare_same_text_differently_formatted_headers_preserve_exact_part() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::SectionProps;
     use wordcraft_doc::table::{Cell, Row, Table};
 
     let tbl = || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("c")], ..Default::default() }], ..Default::default() }));
+    let add_hdr = |doc: &mut Document, text: &str, bold: bool| -> u32 {
+        let props = CharProps { bold: bold.then_some(true), ..CharProps::default() };
+        doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text(text, props))])
+    };
+    let hdr_info = |doc: &Document, id: Option<u32>| -> Option<(String, Option<bool>)> {
+        let p = doc.parts.get(&id?)?.blocks.first()?.as_para()?;
+        let bold = p.runs.first().and_then(|r| r.props.bold);
+        Some((p.plain_text(), bold))
+    };
 
-    // Sole paragraph in body cannot be removed.
-    let mut s = Session::new(Document::new());
-    assert!(!crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap());
-    assert_eq!(s.doc.body.len(), 1);
+    // Shape (a): A · M^plain · N^bold · T · Z -> A^bold · T · Z (both headers read "Letter").
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_plain = add_hdr(&mut orig, "Letter", false);
+        let h_bold = add_hdr(&mut orig, "Letter", true);
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h_plain), ..Default::default() },
+            ..Default::default()
+        }));
+        let mut n = Paragraph::with_text("N", CharProps::default());
+        n.section = Some(Box::new(SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h_bold), ..Default::default() },
+            ..Default::default()
+        }));
+        orig.body = vec![
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            para_block(m),
+            para_block(n),
+            tbl(),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
 
-    // Trailing empty paragraph after a table cannot be removed (container must end in a paragraph).
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_bold = add_hdr(&mut rev, "Letter", true);
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section = Some(Box::new(SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(r_bold), ..Default::default() },
+            ..Default::default()
+        }));
+        rev.body = vec![para_block(a), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))];
+
+        let (_, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+        assert_endpoints("shape (a) plain/bold multi-delete", &marked, &rev_rt, &orig_rt);
+
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let secs = acc.doc.sections();
+            assert_eq!(secs.len(), 2, "shape (a) ({mode}) accept: 2 sections");
+            assert_eq!(
+                hdr_info(&acc.doc, secs[0].1.headers.default),
+                Some(("Letter".into(), Some(true))),
+                "shape (a) ({mode}) accept: A gets bold header"
+            );
+            assert_eq!(secs[1].1.headers.default, None, "shape (a) ({mode}) accept: Z stays linked");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let secs = rej.doc.sections();
+            assert_eq!(secs.len(), 3, "shape (a) ({mode}) reject: 3 sections");
+            assert_eq!(
+                hdr_info(&rej.doc, secs[0].1.headers.default),
+                Some(("Letter".into(), None)),
+                "shape (a) ({mode}) reject: M keeps plain header"
+            );
+            assert_eq!(
+                hdr_info(&rej.doc, secs[1].1.headers.default),
+                Some(("Letter".into(), Some(true))),
+                "shape (a) ({mode}) reject: N keeps bold header"
+            );
+            assert_eq!(secs[2].1.headers.default, None, "shape (a) ({mode}) reject: Z stays linked");
+        }
+    }
+
+    // Shape (b): F^plain · A · T · B^bold · Z -> F^plain · A^bold · T · B · Z (tail linked).
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let h_plain = add_hdr(&mut orig, "Letter", false);
+        let h_bold = add_hdr(&mut orig, "Letter", true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h_plain), ..Default::default() },
+            ..Default::default()
+        }));
+        let mut b = Paragraph::with_text("B", CharProps::default());
+        b.section = Some(Box::new(SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(h_bold), ..Default::default() },
+            ..Default::default()
+        }));
+        orig.body = vec![
+            para_block(f),
+            para_block(Paragraph::with_text("A", CharProps::default())),
+            tbl(),
+            para_block(b),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let r_plain = add_hdr(&mut rev, "Letter", false);
+        let r_bold = add_hdr(&mut rev, "Letter", true);
+        let mut f = Paragraph::with_text("F", CharProps::default());
+        f.section = Some(Box::new(SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(r_plain), ..Default::default() },
+            ..Default::default()
+        }));
+        let mut a = Paragraph::with_text("A", CharProps::default());
+        a.section = Some(Box::new(SectionProps {
+            headers: wordcraft_doc::section::HeaderSet { default: Some(r_bold), ..Default::default() },
+            ..Default::default()
+        }));
+        rev.body = vec![
+            para_block(f),
+            para_block(a),
+            tbl(),
+            para_block(Paragraph::with_text("B", CharProps::default())),
+            para_block(Paragraph::with_text("Z", CharProps::default())),
+        ];
+
+        let (_, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+        assert_endpoints("shape (b) earlier plain with moved bold", &marked, &rev_rt, &orig_rt);
+
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let secs = acc.doc.sections();
+            assert_eq!(secs.len(), 3, "shape (b) ({mode}) accept: 3 sections");
+            assert_eq!(
+                hdr_info(&acc.doc, secs[0].1.headers.default),
+                Some(("Letter".into(), None)),
+                "shape (b) ({mode}) accept: F keeps plain header"
+            );
+            assert_eq!(
+                hdr_info(&acc.doc, secs[1].1.headers.default),
+                Some(("Letter".into(), Some(true))),
+                "shape (b) ({mode}) accept: A gets bold header"
+            );
+            assert_eq!(secs[2].1.headers.default, None, "shape (b) ({mode}) accept: tail stays linked to A's bold header");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let secs = rej.doc.sections();
+            assert_eq!(secs.len(), 3, "shape (b) ({mode}) reject: 3 sections");
+            assert_eq!(
+                hdr_info(&rej.doc, secs[0].1.headers.default),
+                Some(("Letter".into(), None)),
+                "shape (b) ({mode}) reject: F keeps plain header"
+            );
+            assert_eq!(
+                hdr_info(&rej.doc, secs[1].1.headers.default),
+                Some(("Letter".into(), Some(true))),
+                "shape (b) ({mode}) reject: B keeps bold header"
+            );
+            assert_eq!(secs[2].1.headers.default, None, "shape (b) ({mode}) reject: tail stays linked");
+        }
+    }
+
+    // Keep/Drop without an intervening table also stays exact at both endpoints.
+    let orig_no_tbl =
+        build_doc(&[Para("A", None), Para("M", Some((54.0, Some("Keep")))), Para("N", Some((62.0, Some("Drop")))), Para("Z", None)], (72.0, None));
+    let rev_no_tbl = build_doc(&[Para("A", Some((90.0, Some("Keep")))), Para("Z", None)], (108.0, None));
+    let (_, marked, orig_rt, rev_rt) = run_compare_docs(&orig_no_tbl, &rev_no_tbl, json!({}));
+    assert_endpoints("keep/drop without table", &marked, &rev_rt, &orig_rt);
+}
+
+/// #8146 fix-round 2 (item 2, Surface A — High regression): accepting an ordinary tracked deletion
+/// of an empty paragraph carrying a section break preserves all six header/footer slots (default,
+/// first, even) on the following linked section, both with and without an earlier section, via
+/// both `review.acceptAll` and caret `review.accept`, in-memory and after DOCX round-trip.
+#[test]
+fn ordinary_tracked_section_break_deletion_preserves_inherited_headers_and_footers() {
+    use section_compare_harness::roundtrip_docx;
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let populate_slots = |doc: &mut Document, prefix: &str| -> (HeaderSet, HeaderSet) {
+        let mut add =
+            |kind: PartKind, tag: &str| doc.add_part(kind, vec![para_block(Paragraph::with_text(&format!("{prefix}-{tag}"), CharProps::default()))]);
+        let headers = HeaderSet {
+            default: Some(add(PartKind::Header, "H-def")),
+            first: Some(add(PartKind::Header, "H-first")),
+            even: Some(add(PartKind::Header, "H-even")),
+        };
+        let footers = HeaderSet {
+            default: Some(add(PartKind::Footer, "F-def")),
+            first: Some(add(PartKind::Footer, "F-first")),
+            even: Some(add(PartKind::Footer, "F-even")),
+        };
+        (headers, footers)
+    };
+    let slot_texts = |doc: &Document, set: HeaderSet| -> [Option<String>; 3] {
+        let get = |id: Option<u32>| id.and_then(|i| doc.parts.get(&i)).and_then(|p| p.blocks.first()?.as_para().map(|p| p.plain_text()));
+        [get(set.default), get(set.first), get(set.even)]
+    };
+
+    for with_earlier in [false, true] {
+        let mut doc = Document::new();
+        doc.body.clear();
+        let earlier_slots = with_earlier.then(|| populate_slots(&mut doc, "Earlier"));
+        let (keep_h, keep_f) = populate_slots(&mut doc, "Keep");
+
+        if let Some((eh, ef)) = earlier_slots {
+            let mut e = Paragraph::with_text("Earlier", CharProps::default());
+            e.section = Some(Box::new(SectionProps { headers: eh, footers: ef, ..Default::default() }));
+            doc.body.push(para_block(e));
+        }
+        let mut carrier = Paragraph::new();
+        carrier.section = Some(Box::new(SectionProps { headers: keep_h, footers: keep_f, ..Default::default() }));
+        doc.body.push(para_block(carrier));
+        doc.body.push(para_block(Paragraph::with_text("Z", CharProps::default())));
+        doc.last_section = SectionProps::default(); // linked to previous
+
+        let del_block = usize::from(with_earlier);
+        let mut s = Session::new(doc);
+        s.run("review.trackChanges", &json!({"on": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": del_block, "off": 0}, "focus": {"block": del_block + 1, "off": 0}})).unwrap();
+        s.run("text.delete", &json!({})).unwrap();
+        assert!(s.doc.body[del_block].as_para().unwrap().mark.del.is_some(), "tracked delete marked the empty carrier");
+
+        let reopened = roundtrip_docx(&s.doc);
+        let want_h = [Some("Keep-H-def".into()), Some("Keep-H-first".into()), Some("Keep-H-even".into())];
+        let want_f = [Some("Keep-F-def".into()), Some("Keep-F-first".into()), Some("Keep-F-even".into())];
+        for (mode, base) in [("in-memory", s.doc.clone()), ("docx-roundtrip", reopened)] {
+            for cmd in ["review.acceptAll", "review.accept"] {
+                let mut acc = Session::new(base.clone());
+                if cmd == "review.accept" {
+                    acc.run("caret.set", &json!({"pos": {"block": del_block, "off": 0}})).unwrap();
+                }
+                acc.run(cmd, &json!({})).unwrap();
+                assert_eq!(acc.doc.body.len(), usize::from(with_earlier) + 1, "with_earlier={with_earlier} ({mode}, {cmd}): Z remains");
+                assert_eq!(acc.doc.body.last().unwrap().as_para().unwrap().plain_text(), "Z");
+                assert_eq!(slot_texts(&acc.doc, acc.doc.last_section.headers), want_h, "with_earlier={with_earlier} ({mode}, {cmd}): Z keeps KeepH");
+                assert_eq!(slot_texts(&acc.doc, acc.doc.last_section.footers), want_f, "with_earlier={with_earlier} ({mode}, {cmd}): Z keeps KeepF");
+            }
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(rej.doc.body.len(), usize::from(with_earlier) + 2, "with_earlier={with_earlier} ({mode}): reject restores carrier");
+            assert_eq!(rej.doc.last_section.headers, HeaderSet::default(), "with_earlier={with_earlier} ({mode}): Z stays linked on reject");
+            assert_eq!(rej.doc.last_section.footers, HeaderSet::default(), "with_earlier={with_earlier} ({mode}): Z stays linked on reject");
+        }
+    }
+}
+
+/// #8146 fix-round 2 (item 2, Surface A — Medium regression): ordinary marked blank paragraphs
+/// without section breaks survive Accept/Reject at story end, table-cell end, header end, before
+/// tables, and between tables, matching base `aaaeff2b` behaviour.
+#[test]
+fn ordinary_marked_blanks_survive_at_story_cell_end_and_before_tables() {
+    use section_compare_harness::roundtrip_docx;
+    use wordcraft_doc::table::{Cell, Row, Table};
+    use wordcraft_doc::{PartKind, Revision};
+
+    let tbl = || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("c")], ..Default::default() }], ..Default::default() }));
+    let marked_blank = |is_del: bool| -> Arc<Block> {
+        let mut p = Paragraph::new();
+        p.mark.bold = Some(true);
+        if is_del {
+            p.mark.del = Some(0);
+        } else {
+            p.mark.ins = Some(0);
+        }
+        para_block(p)
+    };
+    let make_rev = |is_del: bool| Revision {
+        kind: if is_del { RevisionKind::Delete } else { RevisionKind::Insert },
+        author: "Tester".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+    };
+
+    // Direct `remove_empty_para` guard: removes only when another paragraph follows.
+    {
+        let mut doc = Document::new();
+        doc.body = vec![para_block(Paragraph::with_text("P", CharProps::default())), para_block(Paragraph::new())];
+        let mut s = Session::new(doc);
+        assert!(!crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap());
+
+        let mut doc = Document::new();
+        doc.body = vec![para_block(Paragraph::new()), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        let mut s = Session::new(doc);
+        assert!(!crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap());
+
+        let mut doc = Document::new();
+        doc.body = vec![para_block(Paragraph::new()), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        let mut s = Session::new(doc);
+        assert!(crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap());
+        assert_eq!(s.doc.body.len(), 1);
+    }
+
+    // End-of-story, before-table, and between-tables placements across body, header, and table cell.
+    for (is_del, cmd) in [(true, "review.acceptAll"), (false, "review.rejectAll")] {
+        let layouts: Vec<(&str, Vec<Arc<Block>>, usize)> = vec![
+            ("trailing blank", vec![para_block(Paragraph::with_text("P", CharProps::default())), marked_blank(is_del)], 1),
+            ("before table", vec![marked_blank(is_del), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))], 0),
+            ("between tables", vec![tbl(), marked_blank(is_del), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))], 1),
+        ];
+        for (name, blocks, blank_idx) in layouts {
+            let expected_len = blocks.len();
+
+            // 1. Body story.
+            let mut body_doc = Document::new();
+            body_doc.revisions.push(make_rev(is_del));
+            body_doc.body = blocks.clone();
+            for (mode, base) in [("in-memory", body_doc.clone()), ("docx-roundtrip", roundtrip_docx(&body_doc))] {
+                let mut s = Session::new(base);
+                s.run(cmd, &json!({})).unwrap();
+                assert_eq!(s.doc.body.len(), expected_len, "body {name} ({mode}, {cmd}): marked blank survives");
+                let bp = s.doc.body[blank_idx].as_para().unwrap();
+                assert!(bp.is_empty() && bp.mark.bold == Some(true), "body {name} ({mode}, {cmd}): blank keeps bold mark");
+            }
+
+            // 2. Header story.
+            let mut hdr_doc = Document::new();
+            hdr_doc.revisions.push(make_rev(is_del));
+            let hid = hdr_doc.add_part(PartKind::Header, blocks.clone());
+            hdr_doc.last_section.headers.default = Some(hid);
+            for (mode, base) in [("in-memory", hdr_doc.clone()), ("docx-roundtrip", roundtrip_docx(&hdr_doc))] {
+                let mut s = Session::new(base);
+                s.run(cmd, &json!({})).unwrap();
+                let cur_hid = s.doc.last_section.headers.default.unwrap();
+                let hblocks = &s.doc.parts[&cur_hid].blocks;
+                assert_eq!(hblocks.len(), expected_len, "header {name} ({mode}, {cmd}): marked blank survives");
+                let bp = hblocks[blank_idx].as_para().unwrap();
+                assert!(bp.is_empty() && bp.mark.bold == Some(true), "header {name} ({mode}, {cmd}): blank keeps bold mark");
+            }
+
+            // 3. Table cell.
+            let mut cell_doc = Document::new();
+            cell_doc.revisions.push(make_rev(is_del));
+            cell_doc.body = vec![
+                Arc::new(Block::Table(Table {
+                    rows: vec![Row { cells: vec![Cell { blocks: blocks.clone(), ..Default::default() }], ..Default::default() }],
+                    ..Default::default()
+                })),
+                para_block(Paragraph::with_text("After", CharProps::default())),
+            ];
+            for (mode, base) in [("in-memory", cell_doc.clone()), ("docx-roundtrip", roundtrip_docx(&cell_doc))] {
+                let mut s = Session::new(base);
+                s.run(cmd, &json!({})).unwrap();
+                let Block::Table(t) = &*s.doc.body[0] else { panic!("expected table") };
+                let cblocks = &t.rows[0].cells[0].blocks;
+                assert_eq!(cblocks.len(), expected_len, "cell {name} ({mode}, {cmd}): marked blank survives");
+                let bp = cblocks[blank_idx].as_para().unwrap();
+                assert!(bp.is_empty() && bp.mark.bold == Some(true), "cell {name} ({mode}, {cmd}): blank keeps bold mark");
+            }
+        }
+    }
+}
+
+/// #8146 fix-round 2 (item 4, Surface C): accepting an ordinary tracked deletion of bold text
+/// in a paragraph with a plain mark preserves bold typing format in a fresh session (matching
+/// direct edit and base `aaaeff2b`).
+#[test]
+fn ordinary_tracked_delete_accept_preserves_typing_format_on_emptied_para() {
+    use section_compare_harness::roundtrip_docx;
+
+    let mut p = Paragraph::with_text("x", CharProps { bold: Some(true), ..CharProps::default() });
+    p.mark = CharProps::default();
     let mut doc = Document::new();
-    doc.body = vec![tbl(), para_block(Paragraph::new())];
-    let mut s = Session::new(doc);
-    assert!(!crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap());
-    assert_eq!(s.doc.body.len(), 2);
+    doc.body = vec![para_block(p)];
+    assert_eq!(doc.body[0].as_para().unwrap().mark.bold, None);
 
-    // Empty paragraph before a table can be removed cleanly.
-    let mut doc = Document::new();
-    doc.body = vec![
-        para_block(Paragraph::with_text("A", CharProps::default())),
-        para_block(Paragraph::new()),
-        tbl(),
-        para_block(Paragraph::with_text("Z", CharProps::default())),
-    ];
     let mut s = Session::new(doc);
-    assert!(crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap());
-    assert_eq!(s.doc.body.len(), 3);
-    assert!(matches!(&*s.doc.body[1], Block::Table(_)));
+    s.run("review.trackChanges", &json!({"on": true})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
 
-    // Trailing empty paragraph after another paragraph can be removed cleanly.
-    let mut doc = Document::new();
-    doc.body = vec![para_block(Paragraph::with_text("A", CharProps::default())), para_block(Paragraph::new())];
-    let mut s = Session::new(doc);
-    assert!(crate::cmd::remove_empty_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap());
-    assert_eq!(s.doc.body.len(), 1);
-    assert_eq!(s.doc.body[0].as_para().unwrap().plain_text(), "A");
+    let reopened = roundtrip_docx(&s.doc);
+    for (mode, base) in [("in-memory", s.doc.clone()), ("docx-roundtrip", reopened)] {
+        let mut acc = Session::new(base);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert!(acc.doc.body[0].as_para().unwrap().is_empty(), "{mode}: para emptied");
+
+        // Fresh session clears transient typing state, relying on `para.mark`.
+        let mut fresh = Session::new(acc.doc);
+        fresh.run("text.insert", &json!({"text": "y"})).unwrap();
+        let p = fresh.doc.body[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), "y");
+        assert_eq!(p.runs[0].props.bold, Some(true), "{mode}: newly typed text stays bold like direct delete");
+    }
+}
+
+/// #8146 fix-round 2 (item 5): many sections referencing one large shared header map cleanly via
+/// cached part-ID lookup to the original document's single header part ID.
+#[test]
+fn compare_many_sections_sharing_large_header_maps_to_original_part_id() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    const CARRIERS: usize = 16;
+    let big_hdr = "H".repeat(2048);
+
+    let mut orig = Document::new();
+    orig.body.clear();
+    let orig_hid =
+        orig.add_part(PartKind::Header, vec![para_block(Paragraph::with_text(&big_hdr, CharProps { italic: Some(true), ..CharProps::default() }))]);
+    orig.last_section.headers.default = Some(orig_hid);
+
+    let mut rev = Document::new();
+    rev.body.clear();
+    let rev_hid =
+        rev.add_part(PartKind::Header, vec![para_block(Paragraph::with_text(&big_hdr, CharProps { italic: Some(true), ..CharProps::default() }))]);
+    rev.last_section.headers.default = Some(rev_hid);
+
+    for i in 0..CARRIERS {
+        let label = format!("P{i}");
+        orig.body.push(para_block(Paragraph::with_text(&label, CharProps::default())));
+        let mut pr = Paragraph::with_text(&label, CharProps::default());
+        pr.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(rev_hid), ..Default::default() }, ..Default::default() }));
+        rev.body.push(para_block(pr));
+    }
+    orig.body.push(para_block(Paragraph::with_text("Tail", CharProps::default())));
+    rev.body.push(para_block(Paragraph::with_text("Tail", CharProps::default())));
+
+    let (_, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+    assert_endpoints("shared large header across many sections", &marked, &rev_rt, &orig_rt);
+
+    let reopened = roundtrip_docx(&marked);
+    for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+        let mut acc = Session::new(base);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        let secs = acc.doc.sections();
+        assert_eq!(secs.len(), CARRIERS + 1, "{mode}: all sections present");
+        let target_hid = acc.doc.last_section.headers.default.expect("tail header present");
+        assert!(secs.iter().all(|(_, sp)| sp.headers.default == Some(target_hid)), "{mode}: all carriers share the single original header part ID");
+    }
 }
