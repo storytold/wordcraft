@@ -1455,3 +1455,158 @@ fn accept_and_reject_all_keep_surviving_header_ruby_revision_valid() {
         assert_eq!(rev.date, "2026-11-29T00:00:00Z");
     }
 }
+
+/// #8129: Surviving revision references across footer, footnote, comment, and text-box stories
+/// (including shared indices and ContentControl run_props) remain valid and compacted after both
+/// Accept All and Reject All, and repeated resolution is idempotent.
+#[test]
+fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
+    use wordcraft_doc::{
+        CharProps, Comment, ContentControl, ControlKind, InlineObject, Paragraph, PartKind, Revision, RevisionKind, StoryRef,
+        para::{NoteKind, RubyAlign, ShapeKind},
+        para_block,
+        props::PropChange,
+    };
+
+    let make_ruby = |rev: u32| InlineObject::Ruby {
+        base: "漢".into(),
+        ruby: "かん".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps { bold: Some(true), fmt_change: PropChange::boxed(rev, CharProps::default()), ..Default::default() }),
+    };
+
+    let mut doc = Document::from_text("");
+    // Indices 0..=7; only 2 (Footer/TextBox) and 5 (Footnote/Comment) survive resolution.
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Unused0", "2026-11-20T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Unused1", "2026-11-21T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Format, "FooterOwner", "2026-11-22T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Unused3", "2026-11-23T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Unused4", "2026-11-24T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Format, "FootnoteOwner", "2026-11-25T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+
+    let mut footer_para = Paragraph::new();
+    footer_para.insert_object(0, make_ruby(2), &CharProps::default()).unwrap();
+    let footer_id = doc.add_part(PartKind::Footer, vec![para_block(footer_para)]);
+    doc.last_section.footers.default = Some(footer_id);
+
+    let mut footnote_para = Paragraph::new();
+    let mut ctl = ContentControl::new(ControlKind::RichText);
+    ctl.run_props = Some(CharProps { italic: Some(true), fmt_change: PropChange::boxed(5, CharProps::default()), ..Default::default() });
+    footnote_para.insert_object(0, InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+    footnote_para.insert_object(footnote_para.len(), InlineObject::ControlEnd, &CharProps::default()).unwrap();
+    let footnote_id = doc.add_part(PartKind::Footnote, vec![para_block(footnote_para)]);
+
+    let mut textbox_para = Paragraph::new();
+    textbox_para.insert_object(0, make_ruby(2), &CharProps::default()).unwrap();
+    let textbox_id = doc.add_part(PartKind::TextBox, vec![para_block(textbox_para)]);
+
+    let mut comment_para = Paragraph::new();
+    comment_para.insert_object(0, make_ruby(5), &CharProps::default()).unwrap();
+    let comment_id = doc.add_part(PartKind::Comment, vec![para_block(comment_para)]);
+    doc.comments.insert(1, Comment { author: "Alice".into(), part: comment_id, ..Default::default() });
+
+    let body_p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_p.insert_text(body_p.len(), "Revised", &CharProps { ins: Some(6), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), "Original", &CharProps { del: Some(7), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), " body.", &CharProps::default()).unwrap();
+    body_p
+        .insert_object(
+            body_p.len(),
+            InlineObject::NoteRef { kind: NoteKind::Footnote, id: footnote_id, custom: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+    body_p
+        .insert_object(
+            body_p.len(),
+            InlineObject::Shape {
+                kind: ShapeKind::Rectangle,
+                w: 72.0,
+                h: 36.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Default::default(),
+                story: Some(textbox_id),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    body_p.insert_object(0, InlineObject::CommentStart { id: 1 }, &CharProps::default()).unwrap();
+    body_p.insert_object(body_p.len(), InlineObject::CommentEnd { id: 1 }, &CharProps::default()).unwrap();
+    assert_eq!(assert_all_revision_refs_valid(&doc, "before resolution"), 6);
+
+    for (cmd, want_body) in [("review.acceptAll", "Revised body."), ("review.rejectAll", "Original body.")] {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd}: body endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, cmd), 4, "{cmd}: 4 surviving references");
+        assert_eq!(s.doc.revisions.len(), 2, "{cmd}: compacted to 2 distinct referenced revisions");
+
+        let InlineObject::Ruby { props: footer_props, .. } = &s.doc.parts[&footer_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected footer Ruby");
+        };
+        let InlineObject::ControlStart { control: fn_ctl } = &s.doc.parts[&footnote_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected footnote ControlStart");
+        };
+        let InlineObject::Ruby { props: tb_props, .. } = &s.doc.parts[&textbox_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected textbox Ruby");
+        };
+        let InlineObject::Ruby { props: cm_props, .. } = &s.doc.parts[&comment_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected comment Ruby");
+        };
+
+        let footer_rev = footer_props.fmt_change.as_ref().unwrap().rev;
+        let tb_rev = tb_props.fmt_change.as_ref().unwrap().rev;
+        let fn_rev = fn_ctl.run_props.as_ref().unwrap().fmt_change.as_ref().unwrap().rev;
+        let cm_rev = cm_props.fmt_change.as_ref().unwrap().rev;
+
+        assert_eq!(footer_rev, tb_rev, "{cmd}: shared index preserved across footer and textbox");
+        assert_eq!(fn_rev, cm_rev, "{cmd}: shared index preserved across footnote and comment");
+        assert_eq!(s.doc.revisions[footer_rev as usize].author, "FooterOwner");
+        assert_eq!(s.doc.revisions[fn_rev as usize].author, "FootnoteOwner");
+
+        // Second pass must be idempotent.
+        let revisions_after_first = s.doc.revisions.clone();
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.revisions, revisions_after_first, "{cmd}: idempotent revision table");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, &format!("{cmd} repeat")), 4);
+    }
+}
+
+/// #8129: Common path — when Accept All or Reject All leaves no surviving revision references
+/// anywhere in the document, the revision table is cleared completely as before.
+#[test]
+fn accept_and_reject_all_clear_revision_table_when_no_refs_survive() {
+    use wordcraft_doc::{CharProps, Paragraph, PartKind, Revision, RevisionKind, StoryRef, para_block};
+
+    let mut doc = Document::from_text("Body ");
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Bob", "2026-11-29T00:00:00Z"));
+    let body_p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_p.insert_text(body_p.len(), "new", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), "old", &CharProps { del: Some(1), ..Default::default() }).unwrap();
+
+    let mut header_p = Paragraph::with_text("Hdr ", CharProps::default());
+    header_p.insert_text(header_p.len(), "ins", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    let header_id = doc.add_part(PartKind::Header, vec![para_block(header_p)]);
+    doc.last_section.headers.default = Some(header_id);
+
+    for (cmd, want_body, want_hdr) in [("review.acceptAll", "Body new", "Hdr ins"), ("review.rejectAll", "Body old", "Hdr ")] {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd}: body endpoint");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(header_id)), want_hdr, "{cmd}: header endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, cmd), 0);
+        assert!(s.doc.revisions.is_empty(), "{cmd}: revision table cleared when no references survive");
+    }
+}
