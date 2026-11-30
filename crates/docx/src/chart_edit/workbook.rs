@@ -173,7 +173,7 @@ fn table_paths(entries: &[(String, Vec<u8>)], sheet: &str) -> Vec<String> {
 }
 
 /// A cell reference (`B12`) as (column, row), both from 0.
-fn cell_ref(r: &str) -> Option<(usize, usize)> {
+pub(super) fn cell_ref(r: &str) -> Option<(usize, usize)> {
     let letters: String = r.chars().take_while(char::is_ascii_alphabetic).collect();
     if letters.is_empty() || letters.len() > 3 {
         return None;

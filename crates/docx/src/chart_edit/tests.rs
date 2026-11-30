@@ -329,6 +329,33 @@ fn a_scatter_group_after_a_bar_group_keeps_its_x_and_y_values() {
     let point_ser = root.find(Local("scatterChart")).unwrap().child(Local("ser")).unwrap();
     assert!(point_ser.child(Local("yVal")).is_some() && point_ser.child(Local("xVal")).is_some());
     assert!(point_ser.child(Local("val")).is_none() && point_ser.child(Local("cat")).is_none(), "no bar fields in a scatter series");
+
+    // New values alone leave the scatter series' own x values as they were.
+    let values_only = PartEdit::Data { categories: None, series: Some(want.series.clone()) };
+    let out = edit_part(xml.as_bytes(), &values_only).unwrap();
+    let root = craft_xml::parse(&out).unwrap();
+    let x_val = root.find(Local("scatterChart")).unwrap().find(Local("xVal")).unwrap();
+    let xs: Vec<String> = x_val.find_all(Local("v")).map(|v| v.text().into_owned()).collect();
+    assert_eq!(xs, ["1", "2", "3"], "the x values are kept");
+    assert!(x_val.find(Local("numRef")).is_some(), "as numbers");
+}
+
+/// A chart whose cells aren't in Word's layout (here: values in C5:C7 and categories in B5:B7, as
+/// Excel can make one) refuses new data rather than writing it over A1 and losing track of its own
+/// cells; the document is left as it was.
+#[test]
+fn a_chart_laid_out_elsewhere_in_its_sheet_refuses_new_data() {
+    let elsewhere =
+        String::from_utf8(word_chart()).unwrap().replace("Sheet1!$B$2:$B$4", "Sheet1!$C$5:$C$7").replace("Sheet1!$A$2:$A$4", "Sheet1!$B$5:$B$7");
+    let want = new_data(&data(&["a"], &[("x", &[1.0])]));
+    assert!(edit_part(elsewhere.as_bytes(), &want).is_err());
+    assert!(edit_part(elsewhere.as_bytes(), &PartEdit::Title(Some("Still a title".into()))).is_ok(), "other edits don't move cells");
+
+    let (mut doc, src) = kept_doc();
+    doc.passthrough.insert("word/charts/chart1.xml".into(), Arc::new(elsewhere.into_bytes()));
+    let before = doc.passthrough.clone();
+    assert!(edit_kept(&mut doc, &src, &want).is_err());
+    assert_eq!(doc.passthrough, before);
 }
 
 /// The names the sheet's table needs (unique, non-empty) are the chart's names too, so Word

@@ -468,6 +468,11 @@ fn set_data(chart: &mut El, c: &str, sheet: Option<&str>, cats: Option<&[String]
     if data.series.is_empty() {
         return err("a chart needs at least one series");
     }
+    if sheet.is_some() && !in_word_layout(&ordered(&groups(plot).collect::<Vec<_>>())) {
+        return err(
+            "this chart's cells aren't laid out in its sheet the way Word lays them out (series in columns from A1), so WordCraft can't change its data yet",
+        );
+    }
     fit_series_count(plot, c, data.series.len())?;
     let layout = Layout { c, sheet, n: data.points() };
     let mut place = 0usize;
@@ -477,7 +482,9 @@ fn set_data(chart: &mut El, c: &str, sheet: Option<&str>, cats: Option<&[String]
         for (i, rank) in order {
             let Some(s) = data.series.get(rank) else { continue };
             if let Some(ser) = g.elements_mut().filter(|e| e.local() == "ser").nth(i) {
-                write_series(ser, &layout, rank, s, &data.categories, xy);
+                // An x/y series keeps its own x values unless new categories are given.
+                let keep_x = xy && cats.is_none() && ser.child(Local("xVal")).is_some();
+                write_series(ser, &layout, rank, s, &data.categories, xy, keep_x);
                 place += 1;
             }
         }
@@ -486,6 +493,27 @@ fn set_data(chart: &mut El, c: &str, sheet: Option<&str>, cats: Option<&[String]
         return err("the chart's series couldn't be matched");
     }
     Ok(())
+}
+
+/// Whether the cell references of `sers` (in `c:order` order) are where Word's sheet layout puts
+/// them, the layout an edit writes: series `k`'s name in row 1 of column `k + 1`, the categories
+/// (x values) down column A from row 2, its values down column `k + 1` from row 2. A chart laid out
+/// otherwise (other cells, series in rows, several category levels) can't be edited without
+/// moving its data. A series part without a reference (a literal) fits any layout.
+fn in_word_layout(sers: &[(bool, &El)]) -> bool {
+    let fits = |e: Option<&El>, col: usize, row: usize| {
+        e.and_then(|e| e.find(Local("f"))).is_none_or(|f| {
+            let f = f.text();
+            let Some((_, cells)) = f.trim().rsplit_once('!') else { return false };
+            let cells = cells.replace('$', "");
+            let (from, to) = cells.split_once(':').unwrap_or((&cells, &cells));
+            matches!((workbook::cell_ref(from), workbook::cell_ref(to)), (Some((c0, r0)), Some((c1, _))) if c0 == col && c1 == col && r0 == row)
+        })
+    };
+    sers.iter().enumerate().all(|(rank, (xy, s))| {
+        let (cat, val) = fields(*xy);
+        fits(s.child(Local("tx")), rank + 1, 0) && fits(s.child(Local(cat)), 0, 1) && fits(s.child(Local(val)), rank + 1, 1)
+    })
 }
 
 /// The data the plot area holds now.
@@ -623,16 +651,18 @@ fn set_child_val(e: &mut El, c: &str, local: &str, v: impl ToString, place: usiz
     }
 }
 
-/// Write series `rank`'s name, categories and values into `ser`.
-fn write_series(ser: &mut El, l: &Layout<'_>, rank: usize, s: &SeriesData, cats: &[String], xy: bool) {
+/// Write series `rank`'s name, categories (unless `keep_categories`) and values into `ser`.
+fn write_series(ser: &mut El, l: &Layout<'_>, rank: usize, s: &SeriesData, cats: &[String], xy: bool, keep_categories: bool) {
     let col = rank + 1;
     write_name(ser, l, col, &s.name);
     let (cat_name, val_name) = fields(xy);
-    let cat = categories_el(ser.child(Local(cat_name)), l, cat_name, cats);
+    if !keep_categories {
+        let cat = categories_el(ser.child(Local(cat_name)), l, cat_name, cats);
+        replace_or_insert(ser, cat_name, cat, Some(val_name));
+    }
     let mut vals: Vec<Option<f64>> = s.values.clone();
     vals.resize(l.n, None);
     let val = values_el(ser.child(Local(val_name)), l, val_name, col, &vals);
-    replace_or_insert(ser, cat_name, cat, Some(val_name));
     replace_or_insert(ser, val_name, val, None);
     if let Some(b) = ser.child_mut(Local("bubbleSize")) {
         resize_cache(b, l.n);
