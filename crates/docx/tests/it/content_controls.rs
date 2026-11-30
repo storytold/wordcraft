@@ -572,7 +572,11 @@ fn large_rpr_with_many_wrapped_pieces_falls_back_to_base_reader() {
 /// passthrough payloads, whether the main story is clean or itself needs repair.
 #[test]
 fn flat_opc_repair_preserves_custom_xml_payloads() {
-    let custom_payload = format!(r#"<root {NS}><w:r><w:t><w:p><w:r><w:t>AppPayload</w:t></w:r></w:p></w:t></w:r></root>"#);
+    // Include single-quoted attributes, extra tag whitespace, explicit closing empty tags,
+    // numeric character references, and comments so any tree re-serialization would alter bytes.
+    let custom_payload = format!(
+        r#"<root  kind='opaque'  {NS}><!-- keep --><empty></empty><w:r><w:t><w:p><w:r><w:t>App&#39;Payload</w:t></w:r></w:p></w:t></w:r></root>"#
+    );
     let build_flat = |doc_body: &str| {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -605,15 +609,16 @@ fn flat_opc_repair_preserves_custom_xml_payloads() {
     let clean = build_flat(&p(&t("Clean body")));
     let d_clean = wordcraft_docx::read_xml(clean.as_bytes()).unwrap();
     assert_eq!(d_clean.plain_text(StoryRef::Body), "Clean body");
-    let kept_clean = String::from_utf8(d_clean.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
-    assert!(kept_clean.contains("<w:t><w:p><w:r><w:t>AppPayload</w:t></w:r></w:p></w:t>"), "customXml was rewritten: {kept_clean}");
+    let kept_clean_bytes = d_clean.passthrough.get("customXml/item1.xml").expect("customXml kept");
+    let kept_clean = String::from_utf8(kept_clean_bytes.to_vec()).unwrap();
+    assert!(kept_clean.contains("<w:t><w:p><w:r><w:t>App&#39;Payload</w:t></w:r></w:p></w:t>"), "customXml was rewritten: {kept_clean}");
 
-    // Wrapped main story + customXml: main story recovers while customXml still stays intact.
+    // Wrapped main story + customXml: main story recovers while customXml matches the unrepaired read byte-for-byte.
     let wrapped = build_flat(&format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, p(&t("Recovered body"))));
     let d_wrapped = wordcraft_docx::read_xml(wrapped.as_bytes()).unwrap();
     assert_eq!(d_wrapped.plain_text(StoryRef::Body), "Recovered body");
-    let kept_wrapped = String::from_utf8(d_wrapped.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
-    assert!(kept_wrapped.contains("<w:t><w:p><w:r><w:t>AppPayload</w:t></w:r></w:p></w:t>"), "customXml was rewritten: {kept_wrapped}");
+    let kept_wrapped_bytes = d_wrapped.passthrough.get("customXml/item1.xml").expect("customXml kept");
+    assert_eq!(kept_wrapped_bytes.as_slice(), kept_clean_bytes.as_slice(), "unmodified Flat OPC payload bytes must match read without repair");
 }
 
 /// Undefined entities in a wrapped story part still produce an XML error instead of being dropped,
@@ -650,6 +655,64 @@ fn relationship_selected_non_xml_story_part_is_repaired() {
     assert_eq!(d.plain_text(StoryRef::Body), "From WML story");
     let kept = String::from_utf8(d.passthrough.get("customXml/item1.xml").expect("customXml kept").to_vec()).unwrap();
     assert!(kept.contains("<w:t><w:p><w:r><w:t>Opaque</w:t></w:r></w:p></w:t>"), "{kept}");
+}
+
+/// Story target discovery resolves percent-encoded relationship targets the same way as the reader:
+/// literal stored part first, then percent-decoded part when the literal name is absent.
+#[test]
+fn percent_encoded_story_target_resolves_literal_then_decoded() {
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/My%20Story.wml"/></Relationships>"#;
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="My%20Header.wml"/></Relationships>"#;
+    let body = format!(
+        r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/></w:sectPr>"#,
+        p(&t("Decoded story body"))
+    );
+    let doc_xml = format!(
+        r#"<w:document {NS} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>{body}</w:body></w:document>"#
+    );
+    let hdr_xml = format!(r#"<w:hdr {NS}><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:hdr>"#, p(&t("Decoded header")));
+
+    // ZIP: literal `word/My%20Story.wml` absent -> resolves to stored `word/My Story.wml` and its header.
+    let mut zw = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("_rels/.rels", rels.as_bytes()),
+        ("word/_rels/My Story.wml.rels", doc_rels.as_bytes()),
+        ("word/My Story.wml", doc_xml.as_bytes()),
+        ("word/My Header.wml", hdr_xml.as_bytes()),
+    ] {
+        zw.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    let d_decoded = read(&zw.finish().unwrap()).unwrap();
+    assert_eq!(d_decoded.plain_text(StoryRef::Body), "Decoded story body");
+    let hid = d_decoded.last_section.headers.default.expect("default header");
+    assert_eq!(d_decoded.plain_text(StoryRef::Part(hid)), "Decoded header");
+
+    // ZIP: when literal `word/My%20Story.wml` IS present, literal wins over decoded.
+    let literal_xml =
+        format!(r#"<w:document {NS}><w:body><w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:body></w:document>"#, p(&t("Literal story")));
+    let mut zw_lit = craft_zip::Writer::new();
+    for (name, bytes) in
+        [("_rels/.rels", rels.as_bytes()), ("word/My%20Story.wml", literal_xml.as_bytes()), ("word/My Story.wml", doc_xml.as_bytes())]
+    {
+        zw_lit.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+    let d_literal = read(&zw_lit.finish().unwrap()).unwrap();
+    assert_eq!(d_literal.plain_text(StoryRef::Body), "Literal story");
+
+    // Flat OPC: percent-encoded target resolves to decoded part name as well.
+    let flat = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>{rels}</pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/My Story.wml" pkg:contentType="application/xml">
+    <pkg:xmlData>{doc_xml}</pkg:xmlData>
+  </pkg:part>
+</pkg:package>"#
+    );
+    let d_flat = wordcraft_docx::read_xml(flat.as_bytes()).unwrap();
+    assert_eq!(d_flat.plain_text(StoryRef::Body), "Decoded story body");
 }
 
 /// BOM-less UTF-16LE story XML is detected by the pre-scan and repaired.

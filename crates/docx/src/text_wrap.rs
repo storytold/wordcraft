@@ -104,10 +104,6 @@ struct NormCtx {
 }
 
 impl NormCtx {
-    fn new(max_nodes: usize, max_bytes: usize) -> Self {
-        Self::with_budget(Budget::new(max_nodes, max_bytes))
-    }
-
     fn with_budget(budget: Budget) -> Self {
         Self { ns: NsScope::default(), budget, changed: false }
     }
@@ -305,10 +301,6 @@ fn normalize_package_with_limits(bytes: &[u8], wipe: bool, pkg_limits: PackageLi
     dst.finish().ok()
 }
 
-fn parse_options() -> Options<'static> {
-    parse_options_for_limit(MAX_PART)
-}
-
 fn parse_options_for_limit(max_part: u64) -> Options<'static> {
     Options {
         limits: Limits {
@@ -366,74 +358,222 @@ fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64) -
     Some(out)
 }
 
-/// Normalize only the WordprocessingML story parts inside a Flat OPC (`pkg:package`) XML file,
-/// leaving non-story parts such as `/customXml/*` untouched as passthrough data.
-pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() as u64 > MAX_PART || !might_have_element_inside_text_tag(bytes) {
-        return None;
+fn flat_opc_scan_options() -> Options<'static> {
+    Options {
+        limits: Limits {
+            max_input: MAX_PART as usize,
+            // Match `craft_docx::flat::MAX_NESTING` (package/part/xmlData + MAX_DEPTH + 1).
+            max_depth: MAX_DEPTH + 4,
+            max_nodes: 2_000_000,
+            max_elements: 8_000_000,
+            max_attrs: 1024,
+            max_attrs_total: 4_000_000,
+        },
+        names: Names::AsWritten,
+        ns_decls: true,
+        strict: false,
+        strict_end_tags: true,
+        unknown_entity: UnknownEntity::Drop,
+        doctype: Doctype::RejectInternalSubset,
+        cdata: false,
+        pis: false,
+        comments: false,
+        drop_blank_text: false,
+        split_depth: 2,
     }
-    let mut root = parse_options().parse(bytes).ok()?;
-    let mut probe_ns = NsScope::default();
-    if !is_pkg_el(&probe_ns, &root, "package") {
-        return None;
-    }
-    probe_ns.push(&root);
-    let story_parts = select_flat_opc_story_parts(&root, &mut probe_ns);
-    probe_ns.pop();
+}
 
-    let mut ctx = NormCtx::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
-    ctx.ns.push(&root);
+struct FlatPartState {
+    key: String,
+    keep: bool,
+    xml_data_start: Option<usize>,
+    got_data: bool,
+}
+
+struct FlatOpcPartSpan {
+    key: String,
+    range: std::ops::Range<usize>,
+    ns_frames: Vec<Vec<(String, String)>>,
+    preserve_space: bool,
+}
+
+/// Normalize only the WordprocessingML story parts inside a Flat OPC (`pkg:package`) XML file,
+/// splicing only repaired story `<pkg:xmlData>` ranges so unmodified parts (such as `/customXml/*`)
+/// remain byte-for-byte identical to the source.
+pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
+    normalize_flat_opc_with_limits(bytes, PackageLimits::DEFAULT)
+}
+
+fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > pkg_limits.max_part {
+        return None;
+    }
+    let utf8 = craft_xml::to_utf8(bytes);
+    let src = utf8.as_ref();
+    if !might_have_element_inside_text_tag_utf8(src) {
+        return None;
+    }
+
+    let mut events = flat_opc_scan_options().events(src);
+    let mut depth = 0usize;
+    let mut part_entries = 0u64;
+    let mut ns = NsScope::default();
     let mut seen: HashSet<String> = HashSet::new();
-    for child in &mut root.children {
-        if ctx.budget.exhausted {
-            break;
-        }
-        let Node::El(part) = child else {
-            continue;
-        };
-        if !is_pkg_el(&ctx.ns, part, "part") {
-            continue;
-        }
-        let Some(name) = pkg_attr(part, "name").map(|n| normalize_opc_path(n).to_ascii_lowercase()).filter(|n| !n.is_empty()) else {
-            continue;
-        };
-        // First part with a given name wins, matching `craft_docx::flat::store`.
-        if !seen.insert(name.clone()) || !story_parts.contains(&name) {
-            continue;
-        }
-        ctx.ns.push(part);
-        for pchild in &mut part.children {
-            if ctx.budget.exhausted {
-                break;
+    let mut ct_stories: Vec<String> = Vec::new();
+    let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
+    let mut part_spans: Vec<FlatOpcPartSpan> = Vec::new();
+    let mut cur_part: Option<FlatPartState> = None;
+
+    while let Some(ev) = events.next().ok()? {
+        match ev {
+            craft_xml::Event::Start { name, attrs } => {
+                depth += 1;
+                let span = events.span();
+                if depth <= 3 {
+                    ns.push_attrs(&attrs);
+                }
+                match depth {
+                    1 => {
+                        if !is_pkg_name(&ns, &name, "package") {
+                            return None;
+                        }
+                    }
+                    2 => {
+                        part_entries += 1;
+                        if part_entries > pkg_limits.max_entries {
+                            return None;
+                        }
+                        if is_pkg_name(&ns, &name, "part")
+                            && let Some(norm) = attrs_local(&attrs, "name").map(normalize_opc_path).filter(|n| !n.is_empty())
+                        {
+                            let key = norm.to_ascii_lowercase();
+                            // First part with a given name wins, matching `craft_docx::flat::store`.
+                            let keep = seen.insert(key.clone());
+                            if keep && attrs_local(&attrs, "contentType").is_some_and(is_story_content_type) {
+                                ct_stories.push(norm);
+                            }
+                            cur_part = Some(FlatPartState { key, keep, xml_data_start: None, got_data: false });
+                        }
+                    }
+                    3 => {
+                        if let Some(p) = cur_part.as_mut()
+                            && p.keep
+                            && !p.got_data
+                        {
+                            if is_pkg_name(&ns, &name, "xmlData") {
+                                p.got_data = true;
+                                p.xml_data_start = Some(span.end);
+                            } else if is_pkg_name(&ns, &name, "binaryData") {
+                                p.got_data = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            let Node::El(data) = pchild else {
-                continue;
-            };
-            if !is_pkg_el(&ctx.ns, data, "xmlData") {
-                continue;
-            }
-            ctx.ns.push(data);
-            for story_node in &mut data.children {
-                if ctx.budget.exhausted {
+            craft_xml::Event::End { .. } => {
+                let span = events.span();
+                if depth == 3
+                    && let Some(p) = cur_part.as_mut()
+                    && let Some(start) = p.xml_data_start.take()
+                    && start <= span.start
+                {
+                    let range = start..span.start;
+                    if let Some(frag) = src.get(range.clone()) {
+                        if p.key.ends_with(".rels") {
+                            if let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(frag) {
+                                rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
+                            }
+                        } else {
+                            part_spans.push(FlatOpcPartSpan {
+                                key: p.key.clone(),
+                                range,
+                                ns_frames: ns.frames.clone(),
+                                preserve_space: ns.preserve_space(),
+                            });
+                        }
+                    }
+                } else if depth == 2 {
+                    cur_part = None;
+                }
+                if depth <= 3 {
+                    ns.pop();
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
                     break;
                 }
-                if let Node::El(story_root) = story_node {
-                    normalize_el(story_root, &mut ctx, false, 0);
-                }
             }
-            ctx.ns.pop();
-            break;
+            _ => {}
         }
-        ctx.ns.pop();
     }
-    ctx.ns.pop();
 
-    if ctx.budget.exhausted || !ctx.changed || !is_tree_ns_well_formed(&root) {
+    let story_parts = discover_story_parts(
+        |part| rels_map.remove(&rels_path_for(part).to_ascii_lowercase()).unwrap_or_default(),
+        |part| seen.contains(&opc_lookup_key(part)),
+        &ct_stories,
+    );
+
+    let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
+    let mut replacements: Vec<(std::ops::Range<usize>, Vec<u8>)> = Vec::new();
+    for part_span in part_spans {
+        if budget.exhausted {
+            return None;
+        }
+        if !story_parts.contains(&part_span.key) {
+            continue;
+        }
+        let Some(frag) = src.get(part_span.range.clone()) else {
+            continue;
+        };
+        if frag.len() as u64 > pkg_limits.max_part || !might_have_element_inside_text_tag_utf8(frag) {
+            continue;
+        }
+        let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part).parse(frag) else {
+            continue;
+        };
+        let shared = std::mem::replace(&mut budget, Budget::new(0, 0));
+        let mut ctx = NormCtx::with_budget(shared);
+        ctx.ns.frames = part_span.ns_frames.clone();
+        ctx.ns.preserve_space = vec![part_span.preserve_space; ctx.ns.frames.len()];
+        normalize_el(&mut story_root, &mut ctx, false, 0);
+        budget = ctx.budget;
+        if budget.exhausted {
+            return None;
+        }
+        if !ctx.changed || !is_tree_ns_well_formed_in_scope(&story_root, &part_span.ns_frames) {
+            continue;
+        }
+        let mut w = Writer::new();
+        w.tree(&story_root);
+        let fixed = w.finish().into_bytes();
+        if fixed.len() as u64 > pkg_limits.max_part {
+            return None;
+        }
+        replacements.push((part_span.range, fixed));
+    }
+
+    if replacements.is_empty() || budget.exhausted {
         return None;
     }
-    let mut w = Writer::document();
-    w.tree(&root);
-    Some(w.finish().into_bytes())
+
+    let mut total_len = src.len();
+    for (range, fixed) in &replacements {
+        total_len = total_len.checked_sub(range.end - range.start)?.checked_add(fixed.len())?;
+    }
+    if total_len > crate::MAX_XML_FILE {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    let mut cursor = 0usize;
+    for (range, fixed) in replacements {
+        out.extend_from_slice(src.get(cursor..range.start)?);
+        out.extend_from_slice(&fixed);
+        cursor = range.end;
+    }
+    out.extend_from_slice(src.get(cursor..)?);
+    Some(out)
 }
 
 struct RelEntry {
@@ -456,8 +596,35 @@ fn normalize_opc_path(path: &str) -> String {
     parts.join("/")
 }
 
+fn opc_lookup_key(path: &str) -> String {
+    path.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase()
+}
+
+/// Decode `%hh` escapes (two ASCII hex digits); any other `%` stays literal.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%'
+            && let Some(h) = b
+                .get(i + 1..i + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(h);
+            i += 3;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn resolve_rel_target(source_part: &str, target: &str) -> String {
-    let target = target.trim();
+    let target = target.trim().split('#').next().unwrap_or("");
     if target.starts_with('/') || target.starts_with('\\') {
         return normalize_opc_path(target);
     }
@@ -466,6 +633,15 @@ fn resolve_rel_target(source_part: &str, target: &str) -> String {
         None => "",
     };
     if base_dir.is_empty() { normalize_opc_path(target) } else { normalize_opc_path(&format!("{base_dir}/{target}")) }
+}
+
+/// Match `craft-opc`: try the literal resolved target first, then percent-decode if absent.
+fn resolve_stored_target(source_part: &str, target: &str, has_part: &impl Fn(&str) -> bool) -> String {
+    let literal = resolve_rel_target(source_part, target);
+    if literal.is_empty() || has_part(&literal) {
+        return literal;
+    }
+    percent_decode(&literal)
 }
 
 fn rels_path_for(part: &str) -> String {
@@ -507,8 +683,12 @@ fn local_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+fn attrs_local<'a>(attrs: &'a [(String, String)], local: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| local_name(k) == local).map(|(_, v)| v.as_str())
+}
+
 fn attr_local<'a>(el: &'a El, local: &str) -> Option<&'a str> {
-    el.attrs.iter().find(|(k, _)| local_name(k) == local).map(|(_, v)| v.as_str())
+    attrs_local(&el.attrs, local)
 }
 
 fn parse_rels_from_el(root: &El) -> Vec<RelEntry> {
@@ -578,64 +758,29 @@ fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usi
             let buf = MaybeWipe::new(raw, wipe);
             metadata_parse_options(max_part).parse(&buf.bytes).map(|root| parse_rels_from_el(&root)).unwrap_or_default()
         },
+        |part| by_lower.contains_key(&opc_lookup_key(part)),
         &ct_stories,
     )
 }
 
-fn is_pkg_el(ns: &NsScope, el: &El, local: &str) -> bool {
-    let (prefix, el_local) = el.name.split_once(':').unwrap_or(("", el.name.as_str()));
-    el_local == local && ns.uri_of_with(el, prefix) == Some(PKG_NS)
+fn is_pkg_name(ns: &NsScope, name: &str, local: &str) -> bool {
+    let (prefix, el_local) = name.split_once(':').unwrap_or(("", name));
+    el_local == local && ns.uri_of(prefix) == Some(PKG_NS)
 }
 
-fn pkg_attr<'a>(el: &'a El, local: &str) -> Option<&'a str> {
-    attr_local(el, local)
-}
-
-fn select_flat_opc_story_parts(pkg_root: &El, ns: &mut NsScope) -> HashSet<String> {
-    let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
-    let mut ct_stories: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for child in &pkg_root.children {
-        let Node::El(part) = child else {
-            continue;
-        };
-        if !is_pkg_el(ns, part, "part") {
-            continue;
-        }
-        let Some(norm) = pkg_attr(part, "name").map(normalize_opc_path).filter(|n| !n.is_empty()) else {
-            continue;
-        };
-        let key = norm.to_ascii_lowercase();
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        if pkg_attr(part, "contentType").is_some_and(is_story_content_type) {
-            ct_stories.push(norm);
-        }
-        if key.ends_with(".rels") {
-            ns.push(part);
-            if let Some(Node::El(data)) = part.children.iter().find(|n| matches!(n, Node::El(e) if is_pkg_el(ns, e, "xmlData")))
-                && let Some(Node::El(rels_root)) = data.children.iter().find(|n| matches!(n, Node::El(_)))
-            {
-                rels_map.insert(key, parse_rels_from_el(rels_root));
-            }
-            ns.pop();
-        }
-    }
-
-    discover_story_parts(|part| rels_map.remove(&rels_path_for(part).to_ascii_lowercase()).unwrap_or_default(), &ct_stories)
-}
-
-fn discover_story_parts(mut get_rels: impl FnMut(&str) -> Vec<RelEntry>, content_type_stories: &[String]) -> HashSet<String> {
+fn discover_story_parts(
+    mut get_rels: impl FnMut(&str) -> Vec<RelEntry>,
+    has_part: impl Fn(&str) -> bool,
+    content_type_stories: &[String],
+) -> HashSet<String> {
     let mut stories: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     let enqueue = |path: String, stories: &mut HashSet<String>, queue: &mut VecDeque<String>| {
         if stories.len() >= MAX_ENTRIES as usize || path.is_empty() {
             return;
         }
-        let key = path.to_ascii_lowercase();
-        if stories.insert(key) {
+        let key = opc_lookup_key(&path);
+        if !key.is_empty() && stories.insert(key) {
             queue.push_back(path);
         }
     };
@@ -644,7 +789,7 @@ fn discover_story_parts(mut get_rels: impl FnMut(&str) -> Vec<RelEntry>, content
     let main = root_rels
         .iter()
         .find(|r| r.kind_tail == "officeDocument")
-        .map(|r| resolve_rel_target("", &r.target))
+        .map(|r| resolve_stored_target("", &r.target, &has_part))
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| "word/document.xml".to_string());
     let main_is_default = main.eq_ignore_ascii_case("word/document.xml");
@@ -660,7 +805,7 @@ fn discover_story_parts(mut get_rels: impl FnMut(&str) -> Vec<RelEntry>, content
     while let Some(part) = queue.pop_front() {
         for rel in get_rels(&part) {
             if is_story_rel_tail(&rel.kind_tail) {
-                enqueue(resolve_rel_target(&part, &rel.target), &mut stories, &mut queue);
+                enqueue(resolve_stored_target(&part, &rel.target, &has_part), &mut stories, &mut queue);
             }
         }
     }
@@ -673,7 +818,10 @@ fn discover_story_parts(mut get_rels: impl FnMut(&str) -> Vec<RelEntry>, content
 /// skipped as lexical units so literal `<` or quotes inside them never disrupt the scan.
 fn might_have_element_inside_text_tag(raw: &[u8]) -> bool {
     let utf8 = craft_xml::to_utf8(raw);
-    let b = utf8.as_ref();
+    might_have_element_inside_text_tag_utf8(utf8.as_ref())
+}
+
+fn might_have_element_inside_text_tag_utf8(b: &[u8]) -> bool {
     let mut i = 0;
     while let Some(rel) = find_byte(b, i, b'<') {
         let Some(&next) = b.get(rel + 1) else {
@@ -818,9 +966,13 @@ struct NsScope {
 
 impl NsScope {
     fn push(&mut self, el: &El) {
+        self.push_attrs(&el.attrs);
+    }
+
+    fn push_attrs(&mut self, attrs: &[(String, String)]) {
         let mut bindings = Vec::new();
         let mut space = self.preserve_space.last().copied().unwrap_or(false);
-        for (k, v) in &el.attrs {
+        for (k, v) in attrs {
             if k == "xmlns" {
                 bindings.push((String::new(), v.clone()));
             } else if let Some(prefix) = k.strip_prefix("xmlns:") {
@@ -863,10 +1015,6 @@ impl NsScope {
             }
         }
         None
-    }
-
-    fn uri_of_with<'a>(&'a self, el: &'a El, prefix: &str) -> Option<&'a str> {
-        self.uri_of_with_at_depth(el, prefix, self.frames.len())
     }
 
     fn uri_of_with_at_depth<'a>(&'a self, el: &'a El, prefix: &str, depth: usize) -> Option<&'a str> {
@@ -990,6 +1138,10 @@ fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowi
 /// Verify that every prefixed element and attribute name in `root` resolves to an in-scope
 /// namespace declaration and that no element carries duplicate attribute names.
 fn is_tree_ns_well_formed(root: &El) -> bool {
+    is_tree_ns_well_formed_in_scope(root, &[])
+}
+
+fn is_tree_ns_well_formed_in_scope(root: &El, outer_frames: &[Vec<(String, String)>]) -> bool {
     fn check(el: &El, ns: &mut NsScope, depth: usize) -> bool {
         if depth > MAX_DEPTH {
             return false;
@@ -1018,7 +1170,7 @@ fn is_tree_ns_well_formed(root: &El) -> bool {
         ns.pop();
         children_ok
     }
-    let mut ns = NsScope::default();
+    let mut ns = NsScope { frames: outer_frames.to_vec(), preserve_space: vec![false; outer_frames.len()] };
     check(root, &mut ns, 0)
 }
 
