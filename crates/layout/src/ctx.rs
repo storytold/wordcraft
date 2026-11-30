@@ -23,6 +23,7 @@ pub(crate) enum Pass {
 /// Walk state while paginating.
 pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
+    pub(crate) numbering: wordcraft_doc::numbering::NumberingIndex<'a>,
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
     pub(crate) counters: Counters,
@@ -276,6 +277,15 @@ impl Ctx<'_> {
         self.joined.is_some_and(|j| j.rev == p.rev && j.shares)
     }
 
+    /// What [`Ctx::format_from`] is while `blocks[i]`, `p`, is placed: the paragraph that ends its
+    /// group when `p`'s mark is hidden ([`Ctx::group_end`]), keyed by `p`'s revision.
+    pub(crate) fn group_format(&self, blocks: &Blocks, (i, p): (usize, &Paragraph), table_chr: Option<&CharProps>) -> Option<(u64, Arc<Block>)> {
+        if !self.mark_hidden(p, table_chr) {
+            return None;
+        }
+        self.group_end(blocks, i, table_chr).map(|b| (p.rev, b))
+    }
+
     /// The paragraph that ends the group `blocks[i]`, a paragraph whose mark is hidden, starts or
     /// goes on: the next paragraph whose own mark shows. From Word 2013 (compatibility mode 15)
     /// the group is one paragraph with that one's formatting: its alignment, indents and tab
@@ -343,11 +353,11 @@ impl Ctx<'_> {
             .numbering
             .or_else(|| self.doc.styles.resolve_para(&p.props).numbering)
             .filter(|n| n.num != 0)
-            .is_some_and(|n| self.doc.numbering.shows_label(n.num, n.level))
+            .is_some_and(|n| self.numbering.shows_label(n.num, n.level))
     }
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
         let n = p.props.numbering.or_else(|| self.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
-        self.counters.next_label(&self.doc.numbering, n.num, n.level)
+        self.counters.next_label_indexed(&self.numbering, n.num, n.level)
     }
 
     /// Lay out `p` with its already counted `label`, so laying a paragraph out again (around
@@ -649,6 +659,7 @@ mod tests {
         let mut cache = LayoutCache::new();
         let mut ctx = Ctx {
             doc: &doc,
+            numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
             cache: &mut cache,
             opts: &opts,
             counters: Default::default(),
