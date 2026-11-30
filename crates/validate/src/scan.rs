@@ -554,16 +554,196 @@ impl ParseGuard {
     }
 }
 
+/// How an element named `AlternateContent` classifies with respect to Markup Compatibility (`NS_MC`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltKind {
+    /// Not an `AlternateContent`, or its resolved namespace is established not to be `NS_MC`.
+    NotAlt,
+    /// Established to be `{NS_MC}AlternateContent` (literally or via a resolved internal entity).
+    Mc,
+    /// Named `AlternateContent`, but its namespace declaration could not be resolved.
+    Unresolved,
+}
+
+/// Raw unexpanded `xmlns` / `xmlns:prefix` bindings for one element scope.
+/// `None` key = default `xmlns="..."`; `Some(prefix)` = `xmlns:prefix="..."`.
+/// `Some(raw)` = declaration failed `normalized_value`; `None` = resolved/reset (shadows outer).
+type NsRawScope = Vec<(Option<String>, Option<Vec<u8>>)>;
+
+/// Stack of raw unresolved namespace declarations used to establish `AlternateContent` identity
+/// without promoting foreign or unresolvable declarations to `NS_MC`.
+#[derive(Default)]
+struct UnresolvedNs {
+    scopes: Vec<NsRawScope>,
+}
+
+impl UnresolvedNs {
+    fn extract(attrs: &[Attribute]) -> NsRawScope {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "raw unresolved xmlns declarations on one element";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain raw declaration bytes for AlternateContent namespace resolution";
+            package_loss: "independent";
+        }
+
+        let mut scope = Vec::new();
+        for a in attrs {
+            if a.key.as_ref() == b"xmlns" {
+                let raw = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err().then(|| a.value.as_ref().to_vec());
+                scope.push((None, raw));
+            } else if let Some(p) = a.key.as_ref().strip_prefix(b"xmlns:")
+                && !p.is_empty()
+            {
+                let raw = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err().then(|| a.value.as_ref().to_vec());
+                scope.push((Some(lossy(p)), raw));
+            }
+        }
+        scope
+    }
+
+    fn extract_from_start(e: &BytesStart<'_>) -> NsRawScope {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "raw unresolved xmlns declarations on one auxiliary-parser start element";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain raw declaration bytes for AlternateContent namespace resolution";
+            package_loss: "independent";
+        }
+
+        let mut scope = Vec::new();
+        for a in e.attributes().with_checks(false).flatten() {
+            if a.key.as_ref() == b"xmlns" {
+                let raw = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err().then(|| a.value.as_ref().to_vec());
+                scope.push((None, raw));
+            } else if let Some(p) = a.key.as_ref().strip_prefix(b"xmlns:")
+                && !p.is_empty()
+            {
+                let raw = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err().then(|| a.value.as_ref().to_vec());
+                scope.push((Some(lossy(p)), raw));
+            }
+        }
+        scope
+    }
+
+    fn push(&mut self, scope: NsRawScope) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.scopes*1";
+            scope: "in-scope stack of raw unresolved xmlns declarations";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "depth-bounded element stack";
+            package_loss: "independent";
+        }
+
+        self.scopes.push(scope);
+    }
+
+    fn pop(&mut self) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.scopes*1";
+            scope: "in-scope stack of raw unresolved xmlns declarations";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "depth-bounded element stack";
+            package_loss: "independent";
+        }
+
+        self.scopes.pop();
+    }
+
+    fn lookup<'a>(&'a self, extra: &'a [(Option<String>, Option<Vec<u8>>)], prefix: Option<&str>) -> Option<&'a [u8]> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.scopes*1,type.Vec*2";
+            scope: "nearest raw xmlns declaration for one prefix or default namespace";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "shadowing preserves nearest binding; none when resolved, reset, or undeclared";
+            package_loss: "independent";
+        }
+
+        for scope in std::iter::once(extra).chain(self.scopes.iter().rev().map(Vec::as_slice)) {
+            for (k, v) in scope.iter().rev() {
+                if k.as_deref() == prefix {
+                    return v.as_deref();
+                }
+            }
+        }
+        None
+    }
+
+    /// Classify an element for `mc:AlternateContent` handling: only an established `NS_MC` URI
+    /// confers MC status; a resolved foreign URI is `NotAlt`; an unexpandable declaration is `Unresolved`.
+    fn classify_alt(
+        &self,
+        extra: &[(Option<String>, Option<Vec<u8>>)],
+        id: &ElemId,
+        raw_prefix: Option<&str>,
+        entities: Option<&BTreeMap<String, String>>,
+    ) -> AltKind {
+        observation_contract! {
+            rules: "-";
+            collections: "type.BTreeMap*1,type.Vec*1";
+            scope: "namespace identity of one AlternateContent element against in-scope declarations and resolved DOCTYPE entities";
+            loss: "unresolvable DOCTYPE subset, unexpandable entity, or declaration bound";
+            fallback: "return Unresolved rather than promoting to mc:AlternateContent";
+            package_loss: "independent";
+        }
+
+        if id.local != "AlternateContent" {
+            return AltKind::NotAlt;
+        }
+        if id.ns == Some(NS_MC.as_bytes()) {
+            return AltKind::Mc;
+        }
+        let is_unresolved = id.unresolved || (id.unknown.is_some() && self.lookup(extra, raw_prefix).is_some());
+        if !is_unresolved {
+            return AltKind::NotAlt;
+        }
+        if let Some(raw) = self.lookup(extra, raw_prefix)
+            && let Some(decls) = entities
+            && let Some(uri) = delivered_attribute_value(raw, decls)
+        {
+            return if uri == NS_MC { AltKind::Mc } else { AltKind::NotAlt };
+        }
+        AltKind::Unresolved
+    }
+}
+
+/// Outcome of opening an element inside an auxiliary parser's [`AltSuppress`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltOpen {
+    /// Element is outside any MC or unresolved `AlternateContent` subtree.
+    Process,
+    /// Element is or lies inside an established `mc:AlternateContent` subtree.
+    SkipMc,
+    /// Element is or lies inside an unresolved `AlternateContent` subtree.
+    SkipUnresolved,
+}
+
+/// Frame kind pushed on [`AltSuppress`] for each open `Start` element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltFrame {
+    Normal,
+    Mc,
+    Unresolved,
+}
+
 /// Track `mc:AlternateContent` nesting for an auxiliary parser so it skips skipped-branch content
 /// exactly as the main scan does (H3). Without this, a definition or reference inside a branch the
 /// main scan reported as skipped would still be collected, producing findings about content that is
 /// not read. Suppression is namespace-aware (J5): an open frame per element remembers whether that
-/// element was an `mc:AlternateContent`, so a foreign-namespace element merely *named*
-/// `AlternateContent` cannot unbalance the suppression depth on close.
+/// element was an `mc:AlternateContent` (or unresolved `AlternateContent`), so a foreign-namespace
+/// element merely *named* `AlternateContent` cannot unbalance the suppression depth on close.
 struct AltSuppress {
     depth: usize,
-    /// One entry per open `Start` element: whether it was an `mc:AlternateContent` frame.
-    frames: Vec<bool>,
+    unresolved_depth: usize,
+    /// One entry per open `Start` element: whether it was an MC or unresolved `AlternateContent` frame.
+    frames: Vec<AltFrame>,
+    ns_raw: UnresolvedNs,
+    entities: Option<BTreeMap<String, String>>,
 }
 
 impl AltSuppress {
@@ -578,38 +758,73 @@ impl AltSuppress {
             package_loss: "independent";
         }
 
-        AltSuppress { depth: 0, frames: Vec::new() }
+        AltSuppress { depth: 0, unresolved_depth: 0, frames: Vec::new(), ns_raw: UnresolvedNs::default(), entities: None }
     }
 
-    /// Handle an open tag. Returns `true` while inside a subtree that must be skipped; an
-    /// `mc:AlternateContent` open tag itself is skipped.
-    fn open(&mut self, id: &ElemId, empty: bool) -> bool {
+    /// Record internal DOCTYPE entity declarations for resolving entity-spelled `xmlns` on `AlternateContent`.
+    fn on_doctype(&mut self, raw: &[u8]) {
         observation_contract! {
             rules: "-";
-            collections: "field.frames*2";
+            collections: "access.is_complete*1,field.entities*1,parser.parse_doctype_entities*1";
+            scope: "internal DOCTYPE entity table for auxiliary-parser AlternateContent namespace resolution";
+            loss: "external subset, non-ENTITY declaration, or entity declaration cap";
+            fallback: "leave entity table absent so unresolved AlternateContent withholds judgement";
+            package_loss: "independent";
+        }
+
+        let (declared, decls) = parse_doctype_entities(raw, 4096);
+        self.entities = declared.is_complete().then_some(decls);
+    }
+
+    /// Handle an open tag.
+    fn open(&mut self, id: &ElemId, e: &BytesStart<'_>, empty: bool) -> AltOpen {
+        observation_contract! {
+            rules: "-";
+            collections: "access.prefix*1,field.entities*1,field.frames*3";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
             package_loss: "independent";
         }
 
-        let is_alt = is_alternate_content(id);
-        if is_alt {
-            if !empty {
-                self.depth += 1;
-                self.frames.push(true);
-            }
-            return true;
-        }
+        let scope = UnresolvedNs::extract_from_start(e);
+        let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
+        let kind = self.ns_raw.classify_alt(&scope, id, raw_prefix.as_deref(), self.entities.as_ref());
         if !empty {
-            self.frames.push(false);
+            self.ns_raw.push(scope);
         }
-        self.depth > 0
+        match kind {
+            AltKind::Mc => {
+                if !empty {
+                    self.depth += 1;
+                    self.frames.push(AltFrame::Mc);
+                }
+                AltOpen::SkipMc
+            }
+            AltKind::Unresolved => {
+                if !empty {
+                    self.unresolved_depth += 1;
+                    self.frames.push(AltFrame::Unresolved);
+                }
+                if self.depth > 0 { AltOpen::SkipMc } else { AltOpen::SkipUnresolved }
+            }
+            AltKind::NotAlt => {
+                if !empty {
+                    self.frames.push(AltFrame::Normal);
+                }
+                if self.depth > 0 {
+                    AltOpen::SkipMc
+                } else if self.unresolved_depth > 0 {
+                    AltOpen::SkipUnresolved
+                } else {
+                    AltOpen::Process
+                }
+            }
+        }
     }
 
     /// Handle a close tag. The close event carries no resolved namespace, so the matching is done
-    /// through the per-element frame pushed on open (J5): only an `mc:AlternateContent` frame
-    /// decrements the suppression depth.
+    /// through the per-element frame pushed on open (J5).
     fn close(&mut self, _local: &[u8]) {
         observation_contract! {
             rules: "-";
@@ -620,15 +835,13 @@ impl AltSuppress {
             package_loss: "independent";
         }
 
-        if self.frames.pop().unwrap_or(false) {
-            self.depth = self.depth.saturating_sub(1);
+        self.ns_raw.pop();
+        match self.frames.pop() {
+            Some(AltFrame::Mc) => self.depth = self.depth.saturating_sub(1),
+            Some(AltFrame::Unresolved) => self.unresolved_depth = self.unresolved_depth.saturating_sub(1),
+            Some(AltFrame::Normal) | None => {}
         }
     }
-}
-
-/// Check whether an element identifier corresponds to `mc:AlternateContent`.
-fn is_alternate_content(id: &ElemId) -> bool {
-    id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
 }
 
 /// The last observed direct block child of a table cell.
@@ -680,22 +893,27 @@ struct Frame {
     /// cell, or row level — a run-level `customXml` inside a paragraph is not.
     is_custom_xml: bool,
     tc_has_block: bool,
-    /// A block of known kind (or a skipped `AlternateContent`) was seen directly in this cell.
+    /// A block of known kind (or a skipped `mc:AlternateContent`) was seen directly in this cell.
     tc_known_block: bool,
-    /// A direct child of unresolved namespace named like a block element was seen in this cell.
+    /// A direct child of unresolved namespace named like a block element (or unresolved `AlternateContent`) was seen in this cell.
     tc_unresolved_candidate: bool,
+    /// An unresolved `AlternateContent` appeared after a known non-paragraph terminal block (`TcEnd::Other`),
+    /// leaving `STRUCT-END-P` undecided unless a later known block follows.
+    tc_unresolved_end: bool,
     /// None also represents an unknown last block in skipped AlternateContent.
     tc_last_block: Option<TcEnd>,
     is_del: bool,
     is_wrapper: bool,
-    /// This frame is an `mc:AlternateContent` element.
+    /// This frame is an established `mc:AlternateContent` element.
     alt: bool,
+    /// This frame is an `AlternateContent` element whose namespace could not be resolved.
+    unresolved_alt: bool,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
     /// enclosing block's current branch: the branch value to restore
     /// when this frame closes.
     alt_branch_prev: Option<u32>,
-    /// The element was opened inside a skipped `mc:AlternateContent` subtree, so its closing event
-    /// must not touch the frame counters or report structural findings.
+    /// The element was opened inside a skipped `mc:AlternateContent` or unresolved `AlternateContent`
+    /// subtree, so its closing event must not touch the frame counters or report structural findings.
     suppressed: bool,
 }
 
@@ -720,6 +938,7 @@ struct State {
     /// The `NOTE_*` collections an attribute or parent of unresolved namespace left unestablished.
     note_loss: u8,
     declared: Vec<Vec<String>>,
+    ns_raw: UnresolvedNs,
     /// The pairing families (`FAMILY_*`) an element of unresolved namespace could belong to, by its local name: a
     /// counterpart of that family may hide in it, so that family's completion reports cannot run (`ElemId::unresolved`).
     unresolved_families: u8,
@@ -764,10 +983,14 @@ struct State {
     /// `mc:Fallback`): every branch element gets its own number, so
     /// two Choices of one block are distinct alternatives.
     alt_branch_seq: u32,
-    /// Nonzero while inside an `mc:AlternateContent` subtree.
+    /// Nonzero while inside an established `mc:AlternateContent` subtree.
     alt_depth: usize,
-    /// One coverage note per part that contains `mc:AlternateContent`.
+    /// Nonzero while inside an `AlternateContent` subtree whose namespace could not be resolved.
+    unresolved_alt_depth: usize,
+    /// One coverage note per part that contains established `mc:AlternateContent`.
     alt_noted: bool,
+    /// At least one element appeared inside an unresolved `AlternateContent` subtree (outside any established MC).
+    unresolved_alt_content: bool,
     /// The per-category fact budget, copied from [`crate::Limits`].
     fact_cap: usize,
     /// A fact budget was exhausted; no further facts are collected.
@@ -1049,7 +1272,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.alt_stack*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
+        collections: "access.into_complete_set*2,access.invalidate*3,access.prefix*2,field.alt_stack*4,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1129,11 +1352,19 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
-                let was_suppressed = state.alt_depth > 0;
+                let was_mc_suppressed = state.alt_depth > 0;
+                let was_suppressed = was_mc_suppressed || state.unresolved_alt_depth > 0;
+                if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
+                    state.unresolved_alt_content = true;
+                }
                 let decls = declarations(&attrs);
+                let raw_scope = UnresolvedNs::extract(&attrs);
                 state.declared.push(decls);
+                state.ns_raw.push(raw_scope);
                 note_unresolved_element(&mut state, &mut id, &[]);
-                let is_alt = enter_alt(&mut state, &id, part, acc);
+                let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
+                let alt_kind = state.ns_raw.classify_alt(&[], &id, raw_prefix.as_deref(), complete_entities.as_ref().map(|_| &entity_decls));
+                enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
                 let branch_prev = assign_alt_branch(&mut state, &id);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1155,7 +1386,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
-                let frame = Frame { alt: is_alt, suppressed: was_suppressed, alt_branch_prev: branch_prev, ..frame_for(&id) };
+                let frame = Frame {
+                    alt: alt_kind == AltKind::Mc,
+                    unresolved_alt: alt_kind == AltKind::Unresolved,
+                    suppressed: was_suppressed,
+                    alt_branch_prev: branch_prev,
+                    ..frame_for(&id)
+                };
                 state.frames.push(frame);
             }
             Ok(Event::Empty(e)) => {
@@ -1172,10 +1409,17 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
-                let was_suppressed = state.alt_depth > 0;
+                let was_mc_suppressed = state.alt_depth > 0;
+                let was_suppressed = was_mc_suppressed || state.unresolved_alt_depth > 0;
+                if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
+                    state.unresolved_alt_content = true;
+                }
                 let decls = declarations(&attrs);
+                let raw_scope = UnresolvedNs::extract(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
-                let is_alt = enter_alt(&mut state, &id, part, acc);
+                let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
+                let alt_kind = state.ns_raw.classify_alt(&raw_scope, &id, raw_prefix.as_deref(), complete_entities.as_ref().map(|_| &entity_decls));
+                enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
                 let branch_prev = assign_alt_branch(&mut state, &id);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1196,9 +1440,16 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
-                if is_alt {
-                    state.alt_depth = state.alt_depth.saturating_sub(1);
-                    state.alt_stack.pop();
+                match alt_kind {
+                    AltKind::Mc => {
+                        state.alt_depth = state.alt_depth.saturating_sub(1);
+                        state.alt_stack.pop();
+                    }
+                    AltKind::Unresolved => {
+                        state.unresolved_alt_depth = state.unresolved_alt_depth.saturating_sub(1);
+                        state.alt_stack.pop();
+                    }
+                    AltKind::NotAlt => {}
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
@@ -1206,9 +1457,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(Event::End(_)) => {
                 state.declared.pop();
+                state.ns_raw.pop();
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
                         state.alt_depth = state.alt_depth.saturating_sub(1);
+                        state.alt_stack.pop();
+                    } else if f.unresolved_alt {
+                        state.unresolved_alt_depth = state.unresolved_alt_depth.saturating_sub(1);
                         state.alt_stack.pop();
                     }
                     // A closing branch element restores the block's
@@ -1280,14 +1535,21 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // marked INCOMPLETE at its own site; on the malformed path, a discarded completion-dependent set
     // that would have reported something marks the run INCOMPLETE below (the malformed part itself
     // is Warning-only by calibration).
-    let skipped_content = state.alt_noted;
+    let skipped_content = state.alt_noted || state.unresolved_alt_content;
     let scan_complete = out.malformed.is_none() && !budget_stopped && !state.fact_capped && !state.refs_capped && !skipped_content && !entity_notes.1;
     out.facts_complete = scan_complete;
     out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_notes.1;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
-    } else if skipped_content {
+    } else if state.alt_noted {
         state.facts.invalidate("mc:AlternateContent subtree skipped");
+    } else if state.unresolved_alt_content {
+        state.facts.invalidate("unresolved AlternateContent subtree not examined");
+    }
+    if state.unresolved_alt_content {
+        out.drawing_refs_complete = false;
+        acc.note(format!("{part} contains an AlternateContent element of unresolved namespace; checks on its contents were withheld"));
+        acc.set_incomplete();
     }
     if out.ignorable_unread {
         acc.note(format!("{part} has an mc:Ignorable value that could not be read; its prefixes were not checked"));
@@ -1301,7 +1563,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
     note_withheld(&state, part, acc);
     finish_prefix(&state, part, acc);
-    note_scan_incomplete(part, &state, &out, scan_complete, skipped_content, acc);
+    note_scan_incomplete(part, &state, &out, scan_complete, state.alt_noted, acc);
     out.note_loss = note_loss(&state, role);
     out.facts = state.facts;
     out.compat_97_2003 = state.compat_97;
@@ -1425,40 +1687,60 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
     Some(attrs)
 }
 
-/// Handle an `mc:AlternateContent` opening tag: bump the suppression depth, note it once per part,
-/// and stop the immediately enclosing `w:tc` from being reported empty (its block content is in a
-/// branch we deliberately do not read).
-fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
+/// Handle an `AlternateContent` opening tag according to its established namespace identity:
+/// - `AltKind::Mc`: bump the MC suppression depth, note it once per part, and stop the immediately
+///   enclosing `w:tc` from being reported empty (its block content is in a skipped branch).
+/// - `AltKind::Unresolved`: bump the unresolved-wrapper suppression depth without promoting the
+///   element to `mc:AlternateContent`, and record the immediately enclosing `w:tc` as undecided so
+///   cell checks that depend on it are withheld (`Incomplete`) instead of promoted to `Pass`.
+fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1";
+        collections: "field.alt_stack*2,field.frames*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    // An `AlternateContent` of unresolved namespace may be the markup-compatibility one: it is treated as that,
-    // so its branches are skipped exactly as the literal spelling's are (nothing in them is established).
-    let is_alt = id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unresolved);
-    if is_alt {
-        state.alt_depth += 1;
-        state.alt_seq += 1;
-        state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0 });
-        if !state.alt_noted {
-            acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
-            state.alt_noted = true;
+    match kind {
+        AltKind::NotAlt => {}
+        AltKind::Mc => {
+            state.alt_depth += 1;
+            state.alt_seq += 1;
+            state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0, unresolved: false });
+            if !state.alt_noted {
+                acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
+                state.alt_noted = true;
+            }
+            if !was_suppressed
+                && let Some(f) = state.frames.last_mut()
+                && f.is_tc
+            {
+                f.tc_has_block = true;
+                f.tc_known_block = true;
+                // The skipped branch may end in a paragraph; do not infer its terminal kind.
+                f.tc_last_block = None;
+                f.tc_unresolved_end = false;
+            }
         }
-        if let Some(f) = state.frames.last_mut()
-            && f.is_tc
-        {
-            f.tc_has_block = true;
-            f.tc_known_block = true;
-            // The skipped branch may end in a paragraph; do not infer its terminal kind.
-            f.tc_last_block = None;
+        AltKind::Unresolved => {
+            state.unresolved_alt_depth += 1;
+            state.alt_seq += 1;
+            state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0, unresolved: true });
+            if !was_suppressed
+                && let Some(f) = state.frames.last_mut()
+                && f.is_tc
+            {
+                if f.tc_last_block == Some(TcEnd::Other) {
+                    f.tc_unresolved_end = true;
+                }
+                f.tc_has_block = true;
+                f.tc_unresolved_candidate = true;
+                f.tc_last_block = None;
+            }
         }
     }
-    is_alt
 }
 
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
@@ -1500,10 +1782,12 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
+        tc_unresolved_end: false,
         tc_last_block: None,
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
         alt: false,
+        unresolved_alt: false,
         alt_branch_prev: None,
         suppressed: false,
     }
@@ -1516,7 +1800,7 @@ fn frame_for(id: &ElemId) -> Frame {
 fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-END-P,STRUCT-TC-NO-P";
-        collections: "field.withheld*1";
+        collections: "field.withheld*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1535,6 +1819,9 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
     // A cell whose only block-level candidate is an element of unresolved namespace was not judged.
     if f.tc_unresolved_candidate && !f.tc_known_block {
         state.withheld.insert("STRUCT-TC-NO-P");
+    }
+    if f.tc_unresolved_end && f.tc_last_block.is_none() {
+        state.withheld.insert("STRUCT-END-P");
     }
 }
 
@@ -1577,6 +1864,9 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
         if matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk")
             && let Some(f) = state.frames.last_mut().filter(|f| f.is_tc)
         {
+            if f.tc_last_block == Some(TcEnd::Other) {
+                f.tc_unresolved_end = true;
+            }
             f.tc_has_block = true;
             f.tc_unresolved_candidate = true;
             f.tc_last_block = None;
@@ -1600,6 +1890,7 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
             "tbl" => Some(TcEnd::Other),
             _ => None,
         };
+        f.tc_unresolved_end = false;
     }
 }
 
@@ -2056,7 +2347,7 @@ impl ParaOcc {
     }
 }
 
-/// One enclosing `mc:AlternateContent` block on the scan stack.
+/// One enclosing `mc:AlternateContent` (or unresolved `AlternateContent`) block on the scan stack.
 struct AltCtx {
     /// This block's per-part sequence number.
     seq: u32,
@@ -2064,6 +2355,8 @@ struct AltCtx {
     /// no branch element, otherwise the instance number assigned to
     /// the enclosing `mc:Choice` / `mc:Fallback` element.
     branch: u32,
+    /// Whether the enclosing `AlternateContent` itself had an unresolved namespace.
+    unresolved: bool,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2157,19 +2450,20 @@ fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
         package_loss: "independent";
     }
 
-    // A branch element of unresolved namespace is a branch only if it is the markup-compatibility one: its instance
-    // is marked, and decides nothing by itself.
+    // A branch element of unresolved namespace (or inside an unresolved AlternateContent) is a branch
+    // only if both the block and the branch are the markup-compatibility elements: its instance is
+    // marked, and decides nothing by itself.
     let unresolved = id.unresolved;
     if !(id.ns == Some(NS_MC.as_bytes()) || id.unresolved) || (id.local != "Choice" && id.local != "Fallback") {
         return None;
     }
-    if !state.frames.last().is_some_and(|f| f.alt) {
+    if !state.frames.last().is_some_and(|f| f.alt || f.unresolved_alt) {
         return None;
     }
     let ctx = state.alt_stack.last_mut()?;
     let prev = ctx.branch;
     state.alt_branch_seq += 1;
-    ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
+    ctx.branch = state.alt_branch_seq | if unresolved || ctx.unresolved { BRANCH_UNKNOWN } else { 0 };
     Some(prev)
 }
 
@@ -4026,8 +4320,13 @@ fn aux_open<'a>(
         return Some(AuxOpen::Stop);
     }
     let id = resolve_elem(res, e.name());
-    if alt.open(&id, empty) {
-        return Some(AuxOpen::Skip);
+    match alt.open(&id, e, empty) {
+        AltOpen::SkipMc => return Some(AuxOpen::Skip),
+        AltOpen::SkipUnresolved => {
+            guard.unresolved = true;
+            return Some(AuxOpen::Skip);
+        }
+        AltOpen::Process => {}
     }
     let watched = guard.watch.iter().any(|w| *w == id.local);
     guard.unresolved |= id.unknown.is_some() && watched;
@@ -4098,6 +4397,7 @@ pub(crate) fn parse_numbering(text: &str, cap: usize, guard: &mut ParseGuard) ->
                     in_num = None;
                 }
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4215,6 +4515,7 @@ pub(crate) fn parse_style_num_ids(text: &str, cap: usize, guard: &mut ParseGuard
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4289,6 +4590,7 @@ pub(crate) fn parse_style_ids(text: &str, cap: usize, guard: &mut ParseGuard) ->
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4432,6 +4734,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                 }
                 depth = depth.saturating_sub(1);
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4539,6 +4842,7 @@ fn parse_part_names(text: &str, cap: usize, guard: &mut ParseGuard, ns: &str, el
                 guard.leave();
                 depth = depth.saturating_sub(1);
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4612,6 +4916,7 @@ pub(crate) fn parse_attached_schemas(text: &str, cap: usize, guard: &mut ParseGu
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4684,6 +4989,7 @@ pub(crate) fn parse_custom_xml_schemas(text: &str, cap: usize, guard: &mut Parse
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4764,6 +5070,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();
@@ -4840,6 +5147,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
             _ => {}
         }
         buf.clear();

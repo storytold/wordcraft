@@ -864,9 +864,10 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             let internal_form = matches!(form, InternalEntity | InternalAttlist);
             let is_tolerated = (internal_form
                 && (is_diagram_definition_path(&entry.name)
-                    || rels_owner
-                        .as_ref()
-                        .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
+                    || rels_owner.as_ref().is_some_and(|owner| {
+                        package::is_part_reached(pkg, owner)
+                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes)
+                    })))
                 || (form == ExternalOnly
                     && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
                     && alt_chunk_targets
@@ -885,30 +886,34 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                 (Other, _) => false,
                 (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => internal_form,
                 (InternalEntity | InternalAttlist, Some(owner)) => {
-                    let content_type = pkg.content_types.of(owner);
-                    (form == InternalEntity && is_main_document(owner, content_type))
-                        || content_type == Some(package::CHART_CONTENT_TYPE)
-                        || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || (form == InternalEntity
-                            && matches!(
-                                content_type,
-                                Some(
-                                    package::HEADER_CONTENT_TYPE
-                                        | package::FOOTER_CONTENT_TYPE
-                                        | package::ENDNOTES_CONTENT_TYPE
-                                        | package::COMMENTS_CONTENT_TYPE
-                                )
-                            ))
+                    package::is_part_reached(pkg, owner) && {
+                        let content_type = pkg.content_types.of(owner);
+                        (form == InternalEntity && is_main_document(owner, content_type))
+                            || content_type == Some(package::CHART_CONTENT_TYPE)
+                            || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
+                            || (form == InternalEntity
+                                && matches!(
+                                    content_type,
+                                    Some(
+                                        package::HEADER_CONTENT_TYPE
+                                            | package::FOOTER_CONTENT_TYPE
+                                            | package::ENDNOTES_CONTENT_TYPE
+                                            | package::COMMENTS_CONTENT_TYPE
+                                    )
+                                ))
+                    }
                 }
                 (ExternalOnly, Some(_)) => false,
                 (_, None) => {
-                    let content_type = pkg.content_types.of(&entry.name);
-                    is_main_document(&entry.name, content_type)
-                        || is_measured_adverse_doctype(form, content_type)
-                        || (form == InternalEntity
-                            && custom_xml_targets
-                                .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                                .contains(entry.name.to_ascii_lowercase().as_str()))
+                    package::is_part_reached(pkg, &entry.name) && {
+                        let content_type = pkg.content_types.of(&entry.name);
+                        is_main_document(&entry.name, content_type)
+                            || is_measured_adverse_doctype(form, content_type)
+                            || (form == InternalEntity
+                                && custom_xml_targets
+                                    .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
+                                    .contains(entry.name.to_ascii_lowercase().as_str()))
+                    }
                 }
             };
             if is_measured_adverse {
@@ -1150,7 +1155,12 @@ fn complete_internal_targets(pkg: &Package) -> Option<CompleteSet<String>> {
     if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() || pkg.rels.iter().any(|rp| !rp.inventory_complete) {
         return None;
     }
-    let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(str::to_ascii_lowercase));
+    let targets = pkg
+        .rels
+        .iter()
+        .filter(|rp| package::is_rels_reached(pkg, &rp.name))
+        .flat_map(|rp| &rp.rels)
+        .filter_map(|rel| rel.target_abs.as_deref().map(str::to_ascii_lowercase));
     Observed::complete(targets.collect()).into_complete_set()
 }
 
@@ -2137,6 +2147,9 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
         }
     }
     for rp in &pkg.rels {
+        if !package::is_rels_reached(pkg, &rp.name) {
+            continue;
+        }
         for r in &rp.rels {
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
@@ -2572,6 +2585,9 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         .collect();
     let mut skipped_consumption = HashSet::new();
     for rp in &pkg.rels {
+        if !package::is_rels_reached(pkg, &rp.name) {
+            continue;
+        }
         let is_non_main_owner = non_main_owner_rels.contains(&rp.name.to_ascii_lowercase());
         let rp_key = rp.name.to_ascii_lowercase();
         let consumed = content_consumption(pkg, xml, rp).into_complete_set();
@@ -4387,6 +4403,9 @@ fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<
     }
     let mut targets = HashSet::new();
     for rp in &pkg.rels {
+        if !package::is_rels_reached(pkg, &rp.name) {
+            continue;
+        }
         let ids = sources
             .get(&rp.name.to_ascii_lowercase())
             .copied()
@@ -4582,6 +4601,9 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
 
     let mut set = HashSet::new();
     for rp in &pkg.rels {
+        if !package::is_rels_reached(pkg, &rp.name) {
+            continue;
+        }
         for r in &rp.rels {
             if r.role.kind() == Some(kind)
                 && let Some(t) = &r.target_abs

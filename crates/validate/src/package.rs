@@ -416,20 +416,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     let rels = load_rels(&entries, acc);
 
-    // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
-    // supporting or story part with an unconventional name still has its checks run (H5). The
-    // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
-    // role.
-    let xml_parts = classified_xml_parts(&entries, &content_types, &rels);
-    for e in entries.iter_mut().filter(|e| !e.is_dir) {
-        if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
-            continue;
-        }
-        if xml_parts.contains(&e.name.to_ascii_lowercase()) {
-            decode_entry(e);
-        }
-    }
-
     acc.ran("PKG-NO-MAIN");
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
@@ -475,7 +461,21 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let reachable = reachability(&rels, main_name);
+    let reachable = reachability(&entries, &rels, main_name);
+
+    // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
+    // supporting or story part with an unconventional name still has its checks run (H5). The
+    // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
+    // role from a reached relationships part.
+    let xml_parts = classified_xml_parts(&entries, &content_types, &rels, &reachable);
+    for e in entries.iter_mut().filter(|e| !e.is_dir) {
+        if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
+            continue;
+        }
+        if xml_parts.contains(&e.name.to_ascii_lowercase()) {
+            decode_entry(e);
+        }
+    }
     Some(Package {
         entries,
         collapsed_names,
@@ -673,12 +673,12 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 
 /// The single classification of XML parts (J4), used by loading, decoding and `check_xml`: a part
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
-/// relationship part, or a part reached through a recognised XML relationship role. Returns the
-/// lowercased names.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart]) -> HashSet<String> {
+/// relationship part, or a part reached through a recognised XML relationship role from a reached
+/// relationships part. Returns the lowercased names.
+fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], reachable: &HashSet<String>) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.HashSet*5";
+        collections: "field.rels*1,type.HashSet*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -687,6 +687,9 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
 
     let mut role_targets: HashSet<String> = HashSet::new();
     for rp in rels {
+        if !is_rels_reached_in(reachable, &rp.name) {
+            continue;
+        }
         for r in &rp.rels {
             if is_xml_relationship_kind(&r.kind)
                 && let Some(t) = &r.target_abs
@@ -707,6 +710,69 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
         }
     }
     set
+}
+
+/// Whether `name` is a non-metadata part reachable from `_rels/.rels` through existing parts.
+fn is_part_reached_in(reachable: &HashSet<String>, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "positive reachability from _rels/.rels through existing parts";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "positive reachability only; unreached or unknown parts never receive reached-part roles";
+        package_loss: "independent";
+    }
+
+    let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    lower != "[content_types].xml" && lower != "_rels/.rels" && reachable.contains(&lower)
+}
+
+/// Whether `rels_name` is `_rels/.rels` or belongs to an existing part reachable from `_rels/.rels`.
+fn is_rels_reached_in(reachable: &HashSet<String>, rels_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "positive reachability of a relationships part from _rels/.rels through existing owners";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "positive reachability only; orphan or unreached relationships parts never confer roles";
+        package_loss: "independent";
+    }
+
+    if rels_name.eq_ignore_ascii_case("_rels/.rels") {
+        return true;
+    }
+    let Some(owner) = crate::rels_owner_name(rels_name) else {
+        return false;
+    };
+    rels_name.eq_ignore_ascii_case(&rels_part_name(&owner)) && is_part_reached_in(reachable, &owner)
+}
+
+/// Whether `name` is an existing non-metadata part reachable from `_rels/.rels`.
+pub(crate) fn is_part_reached(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.reachable*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    is_part_reached_in(&pkg.reachable, name)
+}
+
+/// Whether `rels_name` is `_rels/.rels` or belongs to an existing part reachable from `_rels/.rels`.
+pub(crate) fn is_rels_reached(pkg: &Package, rels_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.reachable*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    is_rels_reached_in(&pkg.reachable, rels_name)
 }
 
 /// Whether `name` is an XML part, by the classification stored on the package (J4).
@@ -1407,17 +1473,18 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
     }
 }
 
-/// Compute the set of lowercased package part paths reachable from the package relationships root and main document.
-fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
+/// Compute the set of lowercased existing package part paths reachable from the package relationships root and main document.
+fn reachability(entries: &[Entry], rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
+        collections: "field.rels*2,type.HashMap*1,type.HashSet*5,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    let existing: HashSet<String> = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
     let by_name: HashMap<String, usize> = rels.iter().enumerate().map(|(i, r)| (r.name.to_ascii_lowercase(), i)).collect();
     let mut seen = HashSet::new();
     seen.insert("[content_types].xml".to_string());
@@ -1427,23 +1494,33 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
         for r in &rp.rels {
             if let Some(t) = &r.target_abs {
-                seen.insert(t.to_ascii_lowercase());
-                queue.push(t.clone());
+                let lower = t.trim_start_matches('/').to_ascii_lowercase();
+                if existing.contains(&lower) {
+                    seen.insert(lower);
+                    queue.push(t.clone());
+                }
             }
         }
     }
     if let Some(m) = main {
-        queue.push(m.to_string());
+        let lower = m.trim_start_matches('/').to_ascii_lowercase();
+        if existing.contains(&lower) {
+            seen.insert(lower);
+            queue.push(m.to_string());
+        }
     }
     while let Some(part) = queue.pop() {
-        if !visited.insert(part.to_ascii_lowercase()) {
+        if !visited.insert(part.trim_start_matches('/').to_ascii_lowercase()) {
             continue;
         }
         if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
             for r in &rels[*i].rels {
                 if let Some(t) = &r.target_abs {
-                    seen.insert(t.to_ascii_lowercase());
-                    queue.push(t.clone());
+                    let lower = t.trim_start_matches('/').to_ascii_lowercase();
+                    if existing.contains(&lower) {
+                        seen.insert(lower);
+                        queue.push(t.clone());
+                    }
                 }
             }
         }
