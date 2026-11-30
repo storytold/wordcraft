@@ -20,9 +20,29 @@ const PKG_NS: &str = "http://schemas.microsoft.com/office/2006/xmlPackage";
 
 /// Package limits matching `craft-docx`.
 const MAX_ENTRIES: u64 = 20_000;
-const MAX_PART: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_PART: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 256;
+
+/// Combined package and normalization limits for ZIP repair.
+#[derive(Clone, Copy)]
+struct PackageLimits {
+    max_entries: u64,
+    max_part: u64,
+    max_total: u64,
+    max_added_nodes: usize,
+    max_added_bytes: usize,
+}
+
+impl PackageLimits {
+    const DEFAULT: Self = Self {
+        max_entries: MAX_ENTRIES,
+        max_part: MAX_PART,
+        max_total: MAX_TOTAL,
+        max_added_nodes: MAX_ADDED_NODES,
+        max_added_bytes: MAX_ADDED_BYTES,
+    };
+}
 
 /// Output budget for newly materialized nodes and string bytes during XML normalization.
 /// Guards against quadratic amplification when a large `w:rPr` / `w:pPr` subtree or namespace
@@ -85,7 +105,11 @@ struct NormCtx {
 
 impl NormCtx {
     fn new(max_nodes: usize, max_bytes: usize) -> Self {
-        Self { ns: NsScope::default(), budget: Budget::new(max_nodes, max_bytes), changed: false }
+        Self::with_budget(Budget::new(max_nodes, max_bytes))
+    }
+
+    fn with_budget(budget: Budget) -> Self {
+        Self { ns: NsScope::default(), budget, changed: false }
     }
 }
 
@@ -176,18 +200,18 @@ impl Drop for MaybeWipe {
 /// inside `<w:t>` or `<w:delText>`. Returns `None` when nothing needed normalization (or if
 /// the archive cannot be safely rewritten), letting `craft-docx` read the original bytes.
 pub(crate) fn normalize_package(bytes: &[u8]) -> Option<Vec<u8>> {
-    normalize_package_inner(bytes, false)
+    normalize_package_with_limits(bytes, false, PackageLimits::DEFAULT)
 }
 
 /// Same as [`normalize_package`], wrapping the resulting plaintext package in [`Zeroizing`] and
 /// wiping intermediate decrypted part buffers on drop (including error paths).
 pub(crate) fn normalize_package_encrypted(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    normalize_package_inner(bytes, true).map(Zeroizing::new)
+    normalize_package_with_limits(bytes, true, PackageLimits::DEFAULT).map(Zeroizing::new)
 }
 
-fn normalize_package_inner(bytes: &[u8], wipe: bool) -> Option<Vec<u8>> {
-    let limits = ZipLimits { max_entries: MAX_ENTRIES, max_total_bytes: MAX_TOTAL };
-    let mut scan = Archive::open(bytes, limits).ok()?;
+fn normalize_package_with_limits(bytes: &[u8], wipe: bool, pkg_limits: PackageLimits) -> Option<Vec<u8>> {
+    let zip_limits = ZipLimits { max_entries: pkg_limits.max_entries, max_total_bytes: pkg_limits.max_total };
+    let mut scan = Archive::open(bytes, zip_limits).ok()?;
     if scan.has_duplicate_names() {
         return None;
     }
@@ -206,47 +230,89 @@ fn normalize_package_inner(bytes: &[u8], wipe: bool) -> Option<Vec<u8>> {
         }
     }
 
-    let story_parts = select_zip_story_parts(&mut scan, &by_lower, wipe);
-    let mut replacements: HashMap<usize, MaybeWipe> = HashMap::new();
+    let story_parts = select_zip_story_parts(&mut scan, &by_lower, wipe, pkg_limits.max_part);
+    // Pass 1: find candidate story parts without retaining any replacement buffers in memory.
+    let mut candidates: HashSet<usize> = HashSet::new();
     for key in &story_parts {
         let Some(&i) = by_lower.get(key) else {
             continue;
         };
-        let Ok(Some(raw)) = scan.read_virtual_index(i, MAX_PART) else {
+        let Ok(Some(raw)) = scan.read_virtual_index(i, pkg_limits.max_part) else {
             continue;
         };
         let data = MaybeWipe::new(raw, wipe);
-        if let Some(fixed) = normalize_xml(&data.bytes) {
-            replacements.insert(i, MaybeWipe::new(fixed, wipe));
+        if might_have_element_inside_text_tag(&data.bytes) {
+            candidates.insert(i);
         }
     }
 
-    if replacements.is_empty() {
+    if candidates.is_empty() {
         return None;
     }
 
-    let mut src = Archive::open(bytes, limits).ok()?;
+    // Pass 2: stream entries one at a time with a single package-wide repair budget and exact
+    // uncompressed byte accounting against the reader's per-part and total limits.
+    let mut src = Archive::open(bytes, zip_limits).ok()?;
     let mut dst = ZipWriter::new();
+    let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
+    let mut written_total: u64 = 0;
+    let mut any_changed = false;
+
     for i in 0..src.len() {
         if src.entry_is_dir(i).ok()? == Some(true) {
             continue;
         }
         let name = src.virtual_entry_name(i).ok()??;
-        if let Some(fixed) = replacements.remove(&i) {
-            dst.add(&name, &fixed.bytes, Compression::Deflated).ok()?;
+        let remaining = pkg_limits.max_total.checked_sub(written_total)?;
+        if candidates.contains(&i) {
+            let data = MaybeWipe::new(src.read_virtual_index(i, pkg_limits.max_part).ok()??, wipe);
+            if let Some(fixed) = normalize_xml_into_budget(&data.bytes, &mut budget, pkg_limits.max_part) {
+                let fixed = MaybeWipe::new(fixed, wipe);
+                let len = fixed.bytes.len() as u64;
+                if len > pkg_limits.max_part || len > remaining {
+                    return None;
+                }
+                written_total = written_total.checked_add(len)?;
+                dst.add(&name, &fixed.bytes, Compression::Deflated).ok()?;
+                any_changed = true;
+            } else {
+                if budget.exhausted {
+                    return None;
+                }
+                let len = data.bytes.len() as u64;
+                if len > pkg_limits.max_part || len > remaining {
+                    return None;
+                }
+                written_total = written_total.checked_add(len)?;
+                let comp = if src.is_stored(&name) == Some(true) { Compression::Stored } else { Compression::Deflated };
+                dst.add(&name, &data.bytes, comp).ok()?;
+            }
         } else {
-            let data = MaybeWipe::new(src.read_virtual_index(i, MAX_PART).ok()??, wipe);
+            let room = pkg_limits.max_part.min(remaining);
+            let data = MaybeWipe::new(src.read_virtual_index(i, room).ok()??, wipe);
+            let len = data.bytes.len() as u64;
+            if len > pkg_limits.max_part || len > remaining {
+                return None;
+            }
+            written_total = written_total.checked_add(len)?;
             let comp = if src.is_stored(&name) == Some(true) { Compression::Stored } else { Compression::Deflated };
             dst.add(&name, &data.bytes, comp).ok()?;
         }
+    }
+    if !any_changed || budget.exhausted {
+        return None;
     }
     dst.finish().ok()
 }
 
 fn parse_options() -> Options<'static> {
+    parse_options_for_limit(MAX_PART)
+}
+
+fn parse_options_for_limit(max_part: u64) -> Options<'static> {
     Options {
         limits: Limits {
-            max_input: MAX_PART as usize,
+            max_input: usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize),
             max_depth: MAX_DEPTH,
             max_nodes: 2_000_000,
             max_elements: 8_000_000,
@@ -272,23 +338,32 @@ fn parse_options() -> Options<'static> {
 /// Returns `None` when nothing changed, when the XML is malformed, when the output budget is
 /// exceeded, or if namespace validity cannot be guaranteed (so `craft-docx` still reads or
 /// reports errors on the original bytes).
+#[cfg(test)]
 pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
-    normalize_xml_with_budget(bytes, MAX_ADDED_NODES, MAX_ADDED_BYTES)
+    let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+    normalize_xml_into_budget(bytes, &mut budget, MAX_PART)
 }
 
-fn normalize_xml_with_budget(bytes: &[u8], max_nodes: usize, max_bytes: usize) -> Option<Vec<u8>> {
-    if bytes.len() as u64 > MAX_PART || !might_have_element_inside_text_tag(bytes) {
+fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64) -> Option<Vec<u8>> {
+    if budget.exhausted || bytes.len() as u64 > max_part || !might_have_element_inside_text_tag(bytes) {
         return None;
     }
-    let mut root = parse_options().parse(bytes).ok()?;
-    let mut ctx = NormCtx::new(max_nodes, max_bytes);
+    let mut root = parse_options_for_limit(max_part).parse(bytes).ok()?;
+    let shared = std::mem::replace(budget, Budget::new(0, 0));
+    let mut ctx = NormCtx::with_budget(shared);
     normalize_el(&mut root, &mut ctx, false, 0);
-    if ctx.budget.exhausted || !ctx.changed || !is_tree_ns_well_formed(&root) {
+    *budget = ctx.budget;
+    if budget.exhausted || !ctx.changed || !is_tree_ns_well_formed(&root) {
         return None;
     }
     let mut w = Writer::document();
     w.tree(&root);
-    Some(w.finish().into_bytes())
+    let out = w.finish().into_bytes();
+    if out.len() as u64 > max_part {
+        budget.fail();
+        return None;
+    }
+    Some(out)
 }
 
 /// Normalize only the WordprocessingML story parts inside a Flat OPC (`pkg:package`) XML file,
@@ -458,9 +533,9 @@ fn parse_rels_from_el(root: &El) -> Vec<RelEntry> {
     out
 }
 
-fn metadata_parse_options() -> Options<'static> {
+fn metadata_parse_options(max_part: u64) -> Options<'static> {
     Options::local().with_limits(Limits {
-        max_input: MAX_PART as usize,
+        max_input: usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize),
         max_depth: 16,
         max_nodes: 200_000,
         max_elements: 200_000,
@@ -469,13 +544,13 @@ fn metadata_parse_options() -> Options<'static> {
     })
 }
 
-fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usize>, wipe: bool) -> HashSet<String> {
+fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usize>, wipe: bool, max_part: u64) -> HashSet<String> {
     let mut ct_stories: Vec<String> = Vec::new();
     if let Some(&ct_idx) = by_lower.get("[content_types].xml")
-        && let Ok(Some(raw)) = scan.read_virtual_index(ct_idx, MAX_PART)
+        && let Ok(Some(raw)) = scan.read_virtual_index(ct_idx, max_part)
     {
         let buf = MaybeWipe::new(raw, wipe);
-        if let Ok(root) = metadata_parse_options().parse(&buf.bytes) {
+        if let Ok(root) = metadata_parse_options(max_part).parse(&buf.bytes) {
             for child in &root.children {
                 if let Node::El(c) = child
                     && c.name == "Override"
@@ -497,11 +572,11 @@ fn select_zip_story_parts(scan: &mut Archive<'_>, by_lower: &HashMap<String, usi
             let Some(&idx) = by_lower.get(&rels_key) else {
                 return Vec::new();
             };
-            let Ok(Some(raw)) = scan.read_virtual_index(idx, MAX_PART) else {
+            let Ok(Some(raw)) = scan.read_virtual_index(idx, max_part) else {
                 return Vec::new();
             };
             let buf = MaybeWipe::new(raw, wipe);
-            metadata_parse_options().parse(&buf.bytes).map(|root| parse_rels_from_el(&root)).unwrap_or_default()
+            metadata_parse_options(max_part).parse(&buf.bytes).map(|root| parse_rels_from_el(&root)).unwrap_or_default()
         },
         &ct_stories,
     )
@@ -1935,5 +2010,86 @@ mod tests {
         let many_paras = "<w:p><w:r><w:t>P</w:t></w:r></w:p>".repeat(600);
         let ppr_bomb = format!("{DOC_OPEN}<w:p>{big_ppr}<w:r><w:t>{many_paras}</w:t></w:r></w:p>{DOC_CLOSE}");
         assert!(normalize_xml(ppr_bomb.as_bytes()).is_none(), "node budget must abort pPr amplification");
+    }
+
+    #[test]
+    fn zip_repair_shares_budget_across_multiple_story_parts() {
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/></Relationships>"#;
+        let rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(2048));
+        let wrapped = format!(r#"<w:p><w:r>{rpr}<w:t>{}</w:t></w:r></w:p>"#, "x<w:tab/>".repeat(4));
+        let doc = format!("{DOC_OPEN}{wrapped}{DOC_CLOSE}");
+        let hdr = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{wrapped}</w:hdr>"#
+        );
+
+        let mut zw = ZipWriter::new();
+        zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+        zw.add("word/_rels/document.xml.rels", doc_rels, Compression::Deflated).expect("doc rels");
+        zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+        zw.add("word/header1.xml", hdr.as_bytes(), Compression::Deflated).expect("h1");
+        zw.add("word/header2.xml", hdr.as_bytes(), Compression::Deflated).expect("h2");
+        let zip = zw.finish().expect("zip");
+
+        // Measure one story's added-byte cost by choosing a cap between 1x and 3x a single story's expansion.
+        let one_part_fits = PackageLimits { max_added_bytes: 32 * 1024, ..PackageLimits::DEFAULT };
+        let mut single_budget = Budget::new(one_part_fits.max_added_nodes, one_part_fits.max_added_bytes);
+        assert!(normalize_xml_into_budget(doc.as_bytes(), &mut single_budget, one_part_fits.max_part).is_some(), "single story fits 32 KiB");
+
+        let tight_combined = PackageLimits { max_added_bytes: 32 * 1024, ..PackageLimits::DEFAULT };
+        assert!(
+            normalize_package_with_limits(&zip, false, tight_combined).is_none(),
+            "combined expansion across 3 stories must exceed the shared package budget"
+        );
+
+        let roomy_combined = PackageLimits { max_added_bytes: 256 * 1024, ..PackageLimits::DEFAULT };
+        assert!(normalize_package_with_limits(&zip, false, roomy_combined).is_some(), "roomy shared budget repairs all three stories");
+    }
+
+    #[test]
+    fn zip_repair_aborts_when_rewritten_part_or_total_exceeds_reader_limits() {
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let doc = format!(
+            r#"{DOC_OPEN}<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">A<w:tab/>B<w:tab/>C<w:p><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let fixed_doc = normalize_xml(doc.as_bytes()).expect("story normalizes");
+        assert!(fixed_doc.len() > doc.len(), "normalization expands story bytes");
+        let pad = vec![b'P'; 2048];
+
+        // Test both entry orderings: story before unchanged padding, and unchanged padding before story.
+        for pad_first in [false, true] {
+            let mut zw = ZipWriter::new();
+            zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+            if pad_first {
+                zw.add("word/media/pad.bin", &pad, Compression::Stored).expect("pad");
+                zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+            } else {
+                zw.add("word/document.xml", doc.as_bytes(), Compression::Deflated).expect("doc");
+                zw.add("word/media/pad.bin", &pad, Compression::Stored).expect("pad");
+            }
+            let zip = zw.finish().expect("zip");
+
+            let orig_total = (root_rels.len() + doc.len() + pad.len()) as u64;
+            let repaired_total = (root_rels.len() + fixed_doc.len() + pad.len()) as u64;
+            assert!(repaired_total > orig_total);
+
+            // Original package fits max_total, but the repaired package would exceed it -> return None.
+            let tight_total = PackageLimits { max_total: orig_total, ..PackageLimits::DEFAULT };
+            assert!(
+                normalize_package_with_limits(&zip, false, tight_total).is_none(),
+                "pad_first={pad_first}: must return None when repair pushes total over max_total"
+            );
+
+            // Allowing the exact repaired total succeeds.
+            let exact_total = PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT };
+            assert!(normalize_package_with_limits(&zip, false, exact_total).is_some(), "pad_first={pad_first}: exact repaired total fits");
+
+            // Original story fits max_part, but the repaired story would exceed max_part -> return None.
+            let tight_part = PackageLimits { max_part: (fixed_doc.len() - 1) as u64, ..PackageLimits::DEFAULT };
+            assert!(
+                normalize_package_with_limits(&zip, false, tight_part).is_none(),
+                "pad_first={pad_first}: must return None when repair pushes story over max_part"
+            );
+        }
     }
 }
