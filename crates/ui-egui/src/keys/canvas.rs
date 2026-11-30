@@ -1,7 +1,7 @@
 // PLAN: the Insert key has no editor input, so the overtype switch is the shortcut layer's (shell-w6).
 use craft::behavior::editor::{EditorInput, SurroundingUnit};
 use craft::behavior::intent::{EditCommand, Granularity, MoveMods, NavMove};
-use craft::platform::clipboard::{RGBA8, URI_LIST};
+use craft::platform::clipboard::{HTML, RGBA8, RTF, URI_LIST};
 use craft::ui::canvas::ToolPass;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 
@@ -88,7 +88,7 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         // Enter and Escape leave crop mode keeping the crop (`crop` docs). The canvas takes the page's
         // keys as editor input before the crop overlay's own pass reads its Submit and Cancel, so they
         // end it here, and neither types a paragraph over the selected picture.
-        if matches!(e, EditorInput::Newline | EditorInput::Cancel) && crate::crop::active(app).is_some() {
+        if matches!(e, EditorInput::Newline { .. } | EditorInput::Cancel) && crate::crop::active(app).is_some() {
             crate::crop::leave(app);
             continue;
         }
@@ -112,7 +112,7 @@ fn is_key_input(e: &EditorInput) -> bool {
         EditorInput::Move(..)
             | EditorInput::Delete { .. }
             | EditorInput::Edit(_)
-            | EditorInput::Newline
+            | EditorInput::Newline { .. }
             | EditorInput::Tab
             | EditorInput::BackTab
             | EditorInput::Cancel
@@ -306,7 +306,7 @@ fn equation_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &E
             let _ = app.run(if *forward { "equation.delete" } else { "equation.backspace" }, json!({}));
             true
         }
-        EditorInput::Newline => {
+        EditorInput::Newline { .. } => {
             let _ = app.run("equation.enter", json!({}));
             true
         }
@@ -518,7 +518,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             };
             let _ = app.run(id, json!({}));
         }
-        EditorInput::Newline => {
+        EditorInput::Newline { .. } => {
             if !crate::objects::key(app, Key::Enter, Modifiers::NONE) {
                 let _ = app.run("text.newParagraph", json!({}));
             }
@@ -553,13 +553,20 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
 
 fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
     match cmd {
+        // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
+        // also where protection or Markdown Source greys the button, it does nothing, silently, rather than put
+        // "not available" on the status bar.
         EditCommand::Cut => {
-            if let Ok(r) = app.run("edit.cut", json!({})) {
+            if crate::app::command_board::command_enabled(app, "edit.cut")
+                && let Ok(r) = app.run("edit.cut", json!({}))
+            {
                 crate::system_clipboard::put_result(app, ctx, &r);
             }
         }
         EditCommand::Copy => {
-            let _ = app.run("edit.copy", json!({}));
+            if crate::app::command_board::command_enabled(app, "edit.copy") {
+                let _ = app.run("edit.copy", json!({}));
+            }
         }
         EditCommand::Paste => paste(app, ctx),
         EditCommand::SelectAll => {
@@ -578,12 +585,12 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
     }
 }
 
-/// Paste from the clipboard: copied picture files insert as pictures (#45), text and a clipboard
-/// picture go through `edit.paste`.
+/// Paste from the clipboard: copied picture files insert as pictures (#45), text, rich text
+/// (HTML/RTF) and a clipboard picture go through `edit.paste`.
 fn paste(app: &mut WordApp, ctx: &egui::Context) {
     let clip = ClipboardHandle::of(ctx);
     let text = clip.read_text().ok().flatten();
-    if text.is_none() && !clip.has(&[RGBA8, URI_LIST]) {
+    if text.is_none() && !clip.has(&[RGBA8, URI_LIST, HTML, RTF]) {
         return;
     }
     if let Some(t) = &text
@@ -704,9 +711,10 @@ fn type_text(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context, text: &str
     let start = app.session.sel.ordered().0;
     let pending_before = app.session.pending.clone();
     let typed = if let Some(props) = app.canvas.ime_join_text.take() {
-        // The replacement takes the erased text's formatting. `Session::run` does not restore
-        // `pending` on failure (it is not part of the document snapshot), so keep it here: a
-        // refused replacement must not leave its formatting waiting for the next ordinary key.
+        // The replacement takes the erased text's formatting. A failed `Session::run` puts back
+        // what was waiting when it started, which is this formatting, so the earlier one is put
+        // back here: a refused replacement must not leave its formatting waiting for the next
+        // ordinary key.
         // The undo join itself is the engine's scoped body-replacement promise, consumed by
         // `Session::run` only for this `text.insert` at the promised selection.
         app.session.pending = Some(props);
@@ -756,4 +764,23 @@ fn inserted_literal_at(app: &WordApp, text: &str, start: &wordcraft_doc::Pos) ->
     let Some(para) = app.session.doc.para_at(start) else { return false };
     let Some(end) = start.off.checked_add(text.len()) else { return false };
     para.text.get(start.off..end) == Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #7675: Cut and Copy with only a caret are silent (no "not available" status line) and change nothing.
+    #[test]
+    fn cut_and_copy_with_nothing_selected_stay_silent() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("text.insert", json!({"text": "Kilns fire clay"})).unwrap();
+        assert!(app.session.sel.is_collapsed());
+        let ctx = egui::Context::default();
+        for cmd in [EditCommand::Copy, EditCommand::Cut] {
+            edit_command(&mut app, &ctx, cmd);
+            assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
+            assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
+        }
+    }
 }
