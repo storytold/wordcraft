@@ -2520,7 +2520,12 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
         return observed;
     }
     let unknown = match entry_by_name(pkg, &owner) {
-        Resolution::One(_) => package::is_xml_part(pkg, &owner) || pkg.content_types.of(&owner).is_none(),
+        Resolution::One(_) => match package::xml_part_classified(pkg, &owner) {
+            Resolution::One(is_xml) => is_xml || pkg.content_types.of(&owner).is_none(),
+            Resolution::Absent => false,
+            Resolution::Unknown(_) => true,
+            Resolution::Ambiguous(_) => true,
+        },
         Resolution::Absent => package::is_xml_part(pkg, &owner),
         Resolution::Unknown(_) => true,
         Resolution::Ambiguous(_) => true,
