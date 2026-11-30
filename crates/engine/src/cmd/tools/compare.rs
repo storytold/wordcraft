@@ -943,6 +943,26 @@ pub(super) fn test_section_sig_stats(orig: &Document, rev: &Document, verify_dir
     }
 }
 
+/// Test-only entry point exercising [`OutBreakTopology::build`] + [`align_sections_greedy`] on a
+/// synthetic `out` block slice, returning the matched `(orig_sec_idx, rev_sec_idx)` pairs and
+/// whether every emitted pair satisfies [`OutBreakTopology::allows`].
+#[cfg(test)]
+pub(super) fn test_align_sections_greedy(
+    orig_body: &[Arc<Block>],
+    out: &[Arc<Block>],
+    out_breaks: &[(usize, usize)],
+    rev_count: usize,
+    score_of: &impl Fn(usize, usize) -> i64,
+) -> (Vec<(usize, usize)>, bool) {
+    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+    let empty_parts = BTreeMap::new();
+    let orig_secs = collect_section_info(orig_body, &SectionProps::default(), &empty_parts, &opts, None);
+    let topo = OutBreakTopology::build(&orig_secs, rev_count, out_breaks, out);
+    let pairs = align_sections_greedy(orig_secs.len(), rev_count, &topo, score_of);
+    let all_legal = pairs.iter().all(|&(u, v)| topo.allows(u, v));
+    (pairs, all_legal)
+}
+
 /// Returns the index of the section in `secs` containing top-level body block `block_idx`.
 fn section_index_for_block(secs: &[SectionInfo], block_idx: usize) -> usize {
     secs.iter().position(|s| block_idx <= s.end_block).unwrap_or_else(|| secs.len().saturating_sub(1))
@@ -970,33 +990,62 @@ struct BreakPos {
     is_empty: bool,
 }
 
+/// One live section break in `out`, in document order (`0..rev_count - 1`).
+#[derive(Clone, Copy)]
+struct LiveBreak {
+    pos: BreakPos,
+    /// Original section index when this live break originated from `old`; `None` when the break
+    /// was inserted from `revised`.
+    carrier_u: Option<usize>,
+    /// `out_idx` of the immediately preceding live break in `out`, if any.
+    prev_live_out_idx: Option<usize>,
+    /// Count of strictly later original-carried empty live breaks sharing `pos.gap`.
+    later_same_gap_empty: usize,
+}
+
 /// Gap-indexed topology of section breaks in `out`, preventing section alignment and empty-break
-/// repair from moving a live section break across any surviving content block.
+/// repair from moving a live section break across any surviving content block or inserted break.
 struct OutBreakTopology {
     block_gaps: Vec<usize>,
     orig_breaks: Vec<Option<BreakPos>>,
-    rev_breaks: Vec<BreakPos>,
+    rev_breaks: Vec<LiveBreak>,
+    /// Sorted original `(out_idx, orig_sec_idx)` pairs for O(log N) merge-window lookup.
+    orig_by_out_idx: Vec<(usize, usize)>,
+    /// Sorted eligible empty original section indices per surviving-block gap.
+    empty_orig_by_gap: std::collections::HashMap<usize, Vec<usize>>,
 }
 
 impl OutBreakTopology {
     fn build(orig_secs: &[SectionInfo], rev_count: usize, out_breaks: &[(usize, usize)], out: &[Arc<Block>]) -> Self {
-        let mut block_gaps = Vec::with_capacity(out.len());
-        let mut gap = 0usize;
-        for blk in out {
-            block_gaps.push(gap);
-            if is_surviving_content_block(blk) {
-                gap = gap.saturating_add(1);
-            }
-        }
-
         let mut break_block_to_sec: BTreeMap<usize, usize> = BTreeMap::new();
         for (u, s) in orig_secs.iter().enumerate() {
             if let Some(bi) = s.break_block {
                 break_block_to_sec.insert(bi, u);
             }
         }
+
+        let mut old_out_to_orig_u: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for &(out_idx, old_idx) in out_breaks {
+            let Some(&orig_u) = break_block_to_sec.get(&old_idx) else { continue };
+            if matches!(out.get(out_idx).map(|b| &**b), Some(Block::Para(p)) if p.section.is_some()) {
+                old_out_to_orig_u.insert(out_idx, orig_u);
+            }
+        }
+
+        let mut block_gaps = Vec::with_capacity(out.len());
+        let mut gap = 0usize;
+        for (out_idx, blk) in out.iter().enumerate() {
+            block_gaps.push(gap);
+            let is_inserted_live_break = matches!(
+                &**blk,
+                Block::Para(p) if p.section.is_some() && p.mark.del.is_none() && !old_out_to_orig_u.contains_key(&out_idx)
+            );
+            if is_surviving_content_block(blk) || is_inserted_live_break {
+                gap = gap.saturating_add(1);
+            }
+        }
+
         let mut orig_breaks = vec![None; orig_secs.len()];
-        let mut old_out_indices: BTreeSet<usize> = BTreeSet::new();
         for &(out_idx, old_idx) in out_breaks {
             let Some(&orig_u) = break_block_to_sec.get(&old_idx) else { continue };
             let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { continue };
@@ -1005,50 +1054,113 @@ impl OutBreakTopology {
                 && let Some(slot) = orig_breaks.get_mut(orig_u)
             {
                 *slot = Some(BreakPos { out_idx, gap: g, is_empty: p.is_empty() });
-                old_out_indices.insert(out_idx);
             }
         }
 
-        let mut live_breaks: Vec<BreakPos> = Vec::new();
-        let mut all_from_old = true;
+        let mut orig_by_out_idx: Vec<(usize, usize)> = Vec::new();
+        let mut empty_orig_by_gap: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+        for (u, brk) in orig_breaks.iter().enumerate() {
+            if let Some(b) = brk {
+                orig_by_out_idx.push((b.out_idx, u));
+                if b.is_empty {
+                    empty_orig_by_gap.entry(b.gap).or_default().push(u);
+                }
+            }
+        }
+        orig_by_out_idx.sort_unstable();
+
+        let mut live_breaks: Vec<LiveBreak> = Vec::new();
+        let mut prev_live: Option<usize> = None;
         for (out_idx, blk) in out.iter().enumerate() {
             if let Block::Para(p) = &**blk
                 && p.section.is_some()
                 && p.mark.del.is_none()
             {
-                if !old_out_indices.contains(&out_idx) {
-                    all_from_old = false;
-                }
                 let g = block_gaps.get(out_idx).copied().unwrap_or(0);
-                live_breaks.push(BreakPos { out_idx, gap: g, is_empty: p.is_empty() });
+                let carrier_u = old_out_to_orig_u.get(&out_idx).copied();
+                live_breaks.push(LiveBreak {
+                    pos: BreakPos { out_idx, gap: g, is_empty: p.is_empty() },
+                    carrier_u,
+                    prev_live_out_idx: prev_live,
+                    later_same_gap_empty: 0,
+                });
+                prev_live = Some(out_idx);
             }
         }
-        let rev_breaks = if all_from_old && live_breaks.len().saturating_add(1) == rev_count { live_breaks } else { Vec::new() };
-        Self { block_gaps, orig_breaks, rev_breaks }
+
+        let mut rev_breaks = if live_breaks.len().saturating_add(1) == rev_count { live_breaks } else { Vec::new() };
+        let mut run_gap = usize::MAX;
+        let mut empty_after = 0usize;
+        for brk in rev_breaks.iter_mut().rev() {
+            if brk.pos.gap != run_gap {
+                run_gap = brk.pos.gap;
+                empty_after = 0;
+            }
+            brk.later_same_gap_empty = empty_after;
+            if brk.carrier_u.is_some() && brk.pos.is_empty {
+                empty_after = empty_after.saturating_add(1);
+            }
+        }
+
+        Self { block_gaps, orig_breaks, rev_breaks, orig_by_out_idx, empty_orig_by_gap }
+    }
+
+    /// Whether revised section `v` is an inserted break that may remain unmatched when no deleted
+    /// original break precedes it in its merge window.
+    fn is_optional_rev(&self, v: usize) -> bool {
+        self.rev_breaks.get(v).is_some_and(|b| b.carrier_u.is_none())
+    }
+
+    /// Whether revised section `v` corresponds to a live break carried by an original paragraph.
+    fn is_from_old_break(&self, v: usize, last_rev: usize) -> bool {
+        if self.rev_breaks.is_empty() { v < last_rev } else { self.rev_breaks.get(v).is_some_and(|b| b.carrier_u.is_some()) }
     }
 
     /// Whether pairing original section `u` with revised section `v` keeps every live break on
-    /// the same side of all surviving content blocks.
+    /// the same side of all surviving content blocks and restricts inserted-break pairings to
+    /// deleted original breaks in their merge window.
     fn allows(&self, u: usize, v: usize) -> bool {
-        let Some(rev_brk) = self.rev_breaks.get(v) else {
+        if self.rev_breaks.is_empty() {
             return true;
-        };
-        let Some(orig_brk) = self.orig_breaks.get(u).copied().flatten() else {
-            return false;
-        };
-        orig_brk.out_idx == rev_brk.out_idx || (orig_brk.is_empty && rev_brk.is_empty && orig_brk.gap == rev_brk.gap)
+        }
+        if let Some(rev_brk) = self.rev_breaks.get(v) {
+            let Some(orig_brk) = self.orig_breaks.get(u).copied().flatten() else {
+                return false;
+            };
+            if rev_brk.carrier_u.is_some() {
+                orig_brk.out_idx == rev_brk.pos.out_idx || (orig_brk.is_empty && rev_brk.pos.is_empty && orig_brk.gap == rev_brk.pos.gap)
+            } else {
+                orig_brk.out_idx < rev_brk.pos.out_idx && rev_brk.prev_live_out_idx.is_none_or(|prev| orig_brk.out_idx > prev)
+            }
+        } else {
+            let Some(orig_brk) = self.orig_breaks.get(u).copied().flatten() else {
+                return true;
+            };
+            match self.rev_breaks.last() {
+                Some(last_live) if last_live.carrier_u.is_none() => orig_brk.out_idx > last_live.pos.out_idx,
+                _ => true,
+            }
+        }
     }
 
-    /// Upper bound on `u` in the greedy fallback so later revised breaks sharing the same gap
-    /// still have enough original breaks left in that gap.
-    fn greedy_max_u(&self, v: usize, default_max: usize) -> usize {
-        let Some(rev_brk) = self.rev_breaks.get(v) else {
-            return default_max;
-        };
-        let later_same_gap =
-            self.rev_breaks.get(v.saturating_add(1)..).unwrap_or_default().iter().take_while(|b| b.gap == rev_brk.gap && b.is_empty).count();
-        let last_allowed = (0..self.orig_breaks.len()).rev().find(|&u| self.allows(u, v)).unwrap_or(default_max);
-        default_max.min(last_allowed.saturating_sub(later_same_gap))
+    /// Guaranteed-legal fallback mapping: pairs each original-carried live break with its own
+    /// original carrier and the final revised section with the original final section.
+    fn fallback_live_mapping(&self, n: usize, m: usize) -> Vec<(usize, usize)> {
+        if n == 0 || m == 0 {
+            return Vec::new();
+        }
+        if self.rev_breaks.is_empty() {
+            let start = n.saturating_sub(m);
+            return (0..m).map(|v| (start.saturating_add(v), v)).collect();
+        }
+        let mut out = Vec::with_capacity(m);
+        for (v, brk) in self.rev_breaks.iter().enumerate() {
+            if let Some(u) = brk.carrier_u {
+                out.push((u, v));
+            }
+        }
+        out.push((n.saturating_sub(1), m.saturating_sub(1)));
+        out
     }
 }
 
@@ -1085,33 +1197,172 @@ fn section_pair_score(o: &SectionInfo, r: &SectionInfo, shared_blocks: usize, ma
 }
 
 /// Greedy order-preserving section alignment fallback used when `n * m > MAX_SECTION_ALIGN_CELLS`.
+///
+/// Uses precomputed exact carriers for nonempty breaks and per-gap eligible empty-break lists
+/// (reserving by eligible carrier count rather than raw index) so each revised break inspects only
+/// its legal candidates. If any required revised section has no legal candidate remaining, falls
+/// back to the live breaks' original carriers rather than emitting an unchecked pair.
 fn align_sections_greedy(n: usize, m: usize, topo: &OutBreakTopology, score_of: &impl Fn(usize, usize) -> i64) -> Vec<(usize, usize)> {
+    let mut required_after = vec![0usize; m];
+    let mut req = 0usize;
+    for v in (0..m).rev() {
+        if let Some(slot) = required_after.get_mut(v) {
+            *slot = req;
+        }
+        if !topo.is_optional_rev(v) {
+            req = req.saturating_add(1);
+        }
+    }
+
     let mut out = Vec::with_capacity(m);
     let mut next_u = 0usize;
     for v in 0..m {
-        let max_u = topo.greedy_max_u(v, n.saturating_sub(m.saturating_sub(v)));
-        let mut best_u = next_u;
-        let mut best_score = i64::MIN;
-        let mut found = false;
-        for u in next_u..=max_u {
-            if !topo.allows(u, v) {
-                continue;
+        let default_max = n.saturating_sub(1).saturating_sub(required_after.get(v).copied().unwrap_or(0));
+        if topo.rev_breaks.is_empty() {
+            let mut best_u = next_u;
+            let mut best_score = i64::MIN;
+            let mut found = false;
+            for u in next_u..=default_max {
+                let sc = score_of(u, v);
+                if !found || sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
+                    best_score = sc;
+                    best_u = u;
+                    found = true;
+                }
             }
-            let sc = score_of(u, v);
-            if !found || sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
-                best_score = sc;
-                best_u = u;
-                found = true;
+            if !found {
+                return topo.fallback_live_mapping(n, m);
             }
+            out.push((best_u, v));
+            next_u = best_u.saturating_add(1);
+            continue;
         }
-        out.push((best_u, v));
-        next_u = best_u.saturating_add(1);
+
+        if let Some(rev_brk) = topo.rev_breaks.get(v) {
+            if let Some(carrier_u) = rev_brk.carrier_u {
+                if !rev_brk.pos.is_empty {
+                    if carrier_u < next_u || carrier_u > default_max {
+                        return topo.fallback_live_mapping(n, m);
+                    }
+                    out.push((carrier_u, v));
+                    next_u = carrier_u.saturating_add(1);
+                } else {
+                    let Some(eligible) = topo.empty_orig_by_gap.get(&rev_brk.pos.gap) else {
+                        return topo.fallback_live_mapping(n, m);
+                    };
+                    let Some(max_pos) = eligible.len().checked_sub(rev_brk.later_same_gap_empty.saturating_add(1)) else {
+                        return topo.fallback_live_mapping(n, m);
+                    };
+                    let start_pos = eligible.partition_point(|&u| u < next_u);
+                    let mut best_u = 0usize;
+                    let mut best_score = i64::MIN;
+                    let mut found = false;
+                    for &u in eligible.get(start_pos..=max_pos).unwrap_or_default() {
+                        if u > default_max {
+                            break;
+                        }
+                        let sc = score_of(u, v);
+                        if !found || sc > best_score {
+                            best_score = sc;
+                            best_u = u;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return topo.fallback_live_mapping(n, m);
+                    }
+                    out.push((best_u, v));
+                    next_u = best_u.saturating_add(1);
+                }
+            } else {
+                // Inserted break: optional, restricted to deleted original breaks strictly inside
+                // `(prev_live_out_idx, rev_brk.pos.out_idx)`.
+                let lo = match rev_brk.prev_live_out_idx {
+                    Some(prev) => topo.orig_by_out_idx.partition_point(|&(oi, _)| oi <= prev),
+                    None => 0,
+                };
+                let hi = topo.orig_by_out_idx.partition_point(|&(oi, _)| oi < rev_brk.pos.out_idx);
+                let mut best_u = 0usize;
+                let mut best_score = 0i64;
+                let mut found = false;
+                for &(_, u) in topo.orig_by_out_idx.get(lo..hi).unwrap_or_default() {
+                    if u < next_u || u > default_max {
+                        continue;
+                    }
+                    let sc = score_of(u, v);
+                    if sc > best_score {
+                        best_score = sc;
+                        best_u = u;
+                        found = true;
+                    }
+                }
+                if found {
+                    out.push((best_u, v));
+                    next_u = best_u.saturating_add(1);
+                }
+            }
+        } else {
+            // Final revised section (`last_section`).
+            let mut best_u = 0usize;
+            let mut best_score = i64::MIN;
+            let mut found = false;
+            if let Some(last_live) = topo.rev_breaks.last()
+                && last_live.carrier_u.is_none()
+            {
+                let lo = topo.orig_by_out_idx.partition_point(|&(oi, _)| oi <= last_live.pos.out_idx);
+                for &(_, u) in topo.orig_by_out_idx.get(lo..).unwrap_or_default() {
+                    if u < next_u || u > default_max {
+                        continue;
+                    }
+                    let sc = score_of(u, v);
+                    if !found || sc > best_score {
+                        best_score = sc;
+                        best_u = u;
+                        found = true;
+                    }
+                }
+                let last_u = n.saturating_sub(1);
+                if last_u >= next_u && last_u <= default_max {
+                    let sc = score_of(last_u, v);
+                    if !found || sc >= best_score {
+                        best_u = last_u;
+                        found = true;
+                    }
+                }
+            } else {
+                for u in next_u..=default_max {
+                    if !topo.allows(u, v) {
+                        continue;
+                    }
+                    let sc = score_of(u, v);
+                    if !found || sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
+                        best_score = sc;
+                        best_u = u;
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return topo.fallback_live_mapping(n, m);
+            }
+            out.push((best_u, v));
+            next_u = best_u.saturating_add(1);
+        }
     }
     out
 }
 
-/// Finds the maximum-weight order-preserving matching of all `m` revised sections onto `m` of the
-/// `n` original sections (`n > m >= 1`). Returns `(orig_sec_idx, rev_sec_idx)` pairs in order.
+/// DP backtracking choice for [`align_sections`].
+#[derive(Clone, Copy)]
+enum AlignStep {
+    SkipU,
+    SkipV,
+    Match,
+}
+
+/// Finds the maximum-weight order-preserving matching of required revised sections (and optional
+/// inserted revised sections) onto original sections (`n > m >= 1`). Returns `(orig_sec_idx,
+/// rev_sec_idx)` pairs in order.
 fn align_sections(
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
     old: &[Arc<Block>],
@@ -1152,39 +1403,76 @@ fn align_sections(
 
     const NEG_INF: i64 = i64::MIN / 4;
     let mut dp = vec![vec![NEG_INF; m + 1]; n + 1];
-    let mut take = vec![vec![false; m + 1]; n + 1];
+    let mut step = vec![vec![AlignStep::SkipU; m + 1]; n + 1];
     for row in &mut dp {
         if let Some(cell) = row.get_mut(0) {
             *cell = 0;
         }
     }
-
-    for u in 1..=n {
-        let v_max = u.min(m);
-        for v in 1..=v_max {
-            let skip = dp.get(u - 1).and_then(|r| r.get(v)).copied().unwrap_or(NEG_INF);
-            let prev = dp.get(u - 1).and_then(|r| r.get(v - 1)).copied().unwrap_or(NEG_INF);
-            let matched = if prev == NEG_INF || !topo.allows(u - 1, v - 1) { NEG_INF } else { prev.saturating_add(score_of(u - 1, v - 1)) };
-            // On exact ties, prefer keeping the final section matched to avoid touching `last_section`.
-            let pick_match = matched > NEG_INF && (matched > skip || (matched == skip && u == n && v == m));
-            if let Some(cell) = dp.get_mut(u).and_then(|r| r.get_mut(v)) {
-                *cell = if pick_match { matched } else { skip };
+    for v in 1..=m {
+        if topo.is_optional_rev(v - 1) {
+            let prev = dp.first().and_then(|r| r.get(v - 1)).copied().unwrap_or(NEG_INF);
+            if let Some(cell) = dp.first_mut().and_then(|r| r.get_mut(v)) {
+                *cell = prev;
             }
-            if let Some(flag) = take.get_mut(u).and_then(|r| r.get_mut(v)) {
-                *flag = pick_match;
+            if let Some(st) = step.first_mut().and_then(|r| r.get_mut(v)) {
+                *st = AlignStep::SkipV;
             }
         }
     }
 
+    for u in 1..=n {
+        for v in 1..=m {
+            let skip_u = dp.get(u - 1).and_then(|r| r.get(v)).copied().unwrap_or(NEG_INF);
+            let skip_v = if topo.is_optional_rev(v - 1) { dp.get(u).and_then(|r| r.get(v - 1)).copied().unwrap_or(NEG_INF) } else { NEG_INF };
+            let prev = dp.get(u - 1).and_then(|r| r.get(v - 1)).copied().unwrap_or(NEG_INF);
+            let matched = if prev == NEG_INF || !topo.allows(u - 1, v - 1) { NEG_INF } else { prev.saturating_add(score_of(u - 1, v - 1)) };
+
+            let mut best = skip_u;
+            let mut choice = AlignStep::SkipU;
+            if skip_v > best {
+                best = skip_v;
+                choice = AlignStep::SkipV;
+            }
+            // On exact ties, prefer keeping the final section matched to avoid touching `last_section`.
+            if matched > NEG_INF && (matched > best || (matched == best && u == n && v == m)) {
+                best = matched;
+                choice = AlignStep::Match;
+            }
+            if let Some(cell) = dp.get_mut(u).and_then(|r| r.get_mut(v)) {
+                *cell = best;
+            }
+            if let Some(st) = step.get_mut(u).and_then(|r| r.get_mut(v)) {
+                *st = choice;
+            }
+        }
+    }
+
+    if dp.get(n).and_then(|r| r.get(m)).copied().unwrap_or(NEG_INF) == NEG_INF {
+        return topo.fallback_live_mapping(n, m);
+    }
+
     let mut pairs = Vec::with_capacity(m);
     let (mut u, mut v) = (n, m);
-    while u > 0 && v > 0 {
-        if take.get(u).and_then(|r| r.get(v)).copied().unwrap_or(false) {
-            pairs.push((u - 1, v - 1));
-            u -= 1;
-            v -= 1;
-        } else {
-            u -= 1;
+    while v > 0 {
+        match step.get(u).and_then(|r| r.get(v)).copied().unwrap_or(AlignStep::SkipU) {
+            AlignStep::Match => {
+                if u == 0 {
+                    break;
+                }
+                pairs.push((u - 1, v - 1));
+                u -= 1;
+                v -= 1;
+            }
+            AlignStep::SkipV => {
+                v -= 1;
+            }
+            AlignStep::SkipU => {
+                if u == 0 {
+                    break;
+                }
+                u -= 1;
+            }
         }
     }
     pairs.reverse();
@@ -1194,12 +1482,12 @@ fn align_sections(
 /// Reconciles degenerate adjacent empty section breaks within the same surviving-block gap where
 /// LCS matched a deleted section's empty break paragraph instead of a surviving non-final
 /// section's empty break paragraph. Swaps are strictly restricted to breaks within the same gap so
-/// a live break never moves across any surviving content block.
+/// a live break never moves across any surviving content block or inserted break.
 fn reconcile_mismatched_empty_breaks(
     doc: &mut Document,
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
     surv_to_rev: &BTreeMap<usize, usize>,
-    (out_breaks, block_gaps): (&[(usize, usize)], &[usize]),
+    (out_breaks, topo): (&[(usize, usize)], &OutBreakTopology),
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
 ) {
@@ -1213,13 +1501,13 @@ fn reconcile_mismatched_empty_breaks(
     let mut by_gap: BTreeMap<usize, (Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> = BTreeMap::new();
     for &(out_idx, old_idx) in out_breaks {
         let Some(&orig_u) = break_block_to_sec.get(&old_idx) else { continue };
-        let Some(&gap) = block_gaps.get(out_idx) else { continue };
+        let Some(&gap) = topo.block_gaps.get(out_idx) else { continue };
         let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { continue };
         if !p.is_empty() || p.section.is_none() {
             continue;
         }
         let rev_v = surv_to_rev.get(&orig_u).copied();
-        let want_live = rev_v.is_some_and(|v| v < last_rev);
+        let want_live = rev_v.is_some_and(|v| topo.is_from_old_break(v, last_rev));
         if want_live && p.mark.del.is_some() {
             if let Some(v) = rev_v {
                 by_gap.entry(gap).or_default().1.push((out_idx, orig_u, v));
@@ -1453,7 +1741,7 @@ fn reconcile_deleted_sections(
         surv_to_rev.insert(u, v);
     }
 
-    reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo.block_gaps), out, ctx);
+    reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo), out, ctx);
     let gained_slots = mark_deleted_section_parts(doc, (&orig_secs, &rev_secs), &surviving, &is_surviving, ctx.del, ctx.plain_revised);
     adopt_gained_section_parts(doc, revised, media, (&orig_secs, &trace.out_breaks), out, &gained_slots, ctx);
 

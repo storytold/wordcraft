@@ -1353,3 +1353,335 @@ fn plain_text_compare_preserves_surviving_final_section_header_over_headerless_c
     let rej_h = rejected.last_section.headers.default.expect("Reject All restores final section header");
     assert_part_live(&rejected, rej_h, "Keep Section Header", "plain-rej");
 }
+
+/// #6276 (PR #8096 thread 1): An inserted section break in `revised` must NOT dissolve the
+/// break-position constraints on surviving original-carried breaks.
+///
+/// Covers:
+/// - Case A: `A / empty(H0) / B / empty(H1) / X / empty(H2) / C (H3)` vs
+///   `A / empty(H1) / B + inline break(H2) / C (H3)` keeps `empty(H0)` before `B` live with `H0`
+///   live (never marking `H0` deleted while its break stays live) and strips `H1`/`H2` cleanly.
+/// - Case B: an inserted break BEFORE original section 0 still keeps original section 0's break
+///   and header live.
+/// - Case C: a moved inline break with a deleted cover section (`Cover / empty(H_cover) /
+///   Alpha + inline(H0) / Beta / Gamma (H1)` vs `Alpha / Beta + inline(H0) / Gamma (H1)`) deletes
+///   `H_cover` and keeps `H0` live so Accept All absorbs `H0` onto `Beta`'s break.
+#[test]
+fn inserted_break_preserves_surviving_break_position_constraints() {
+    let tmp = TempTestDir::new("wc-cmp-6276-inserted-break-constraint");
+
+    // Case A: original has 4 sections, revised deletes X + 2 empty breaks and adds inline break on B.
+    let mut base = Document::new();
+    let h0 = add_hf(&mut base, false, "Header Zero");
+    let h1 = add_hf(&mut base, false, "Header One");
+    let h2 = add_hf(&mut base, false, "Header Two");
+    let h3 = add_hf(&mut base, false, "Header Three");
+    let s0 = SectionProps { headers: HeaderSet { default: Some(h0), ..Default::default() }, ..SectionProps::default() };
+    let s1 = SectionProps { headers: HeaderSet { default: Some(h1), ..Default::default() }, ..SectionProps::default() };
+    let s2 = SectionProps { headers: HeaderSet { default: Some(h2), ..Default::default() }, ..SectionProps::default() };
+    base.body = vec![text_para("A"), break_para(s0), text_para("B"), break_para(s1), text_para("X"), break_para(s2), text_para("C")];
+    base.last_section.headers.default = Some(h3);
+
+    let mut rev = Document::new();
+    let rh1 = add_hf(&mut rev, false, "Header One");
+    let rh2 = add_hf(&mut rev, false, "Header Two");
+    let rh3 = add_hf(&mut rev, false, "Header Three");
+    let rs0 = SectionProps { headers: HeaderSet { default: Some(rh1), ..Default::default() }, ..SectionProps::default() };
+    let rs1 = SectionProps { headers: HeaderSet { default: Some(rh2), ..Default::default() }, ..SectionProps::default() };
+    let mut pb = Paragraph::with_text("B", CharProps::default());
+    pb.section = Some(Box::new(rs1));
+    rev.body = vec![text_para("A"), break_para(rs0), Arc::new(Block::Para(pb)), text_para("C")];
+    rev.last_section.headers.default = Some(rh3);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "ins-case-a", base.clone(), &rev);
+    for (label, doc) in [("ins-a-mem", &compared), ("ins-a-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert!(doc.body[1].as_para().unwrap().mark.del.is_none(), "{label}: break before B must remain live");
+        let sec0_h = doc.body[1].as_para().unwrap().section.as_ref().and_then(|s| s.headers.default).expect("section 0 keeps H0");
+        assert_part_live(doc, sec0_h, "Header Zero", label);
+        assert_part_live(doc, doc.last_section.headers.default.unwrap(), "Header Three", label);
+        let del_breaks: Vec<u32> = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .filter(|p| p.mark.del.is_some())
+            .filter_map(|p| p.section.as_ref().and_then(|s| s.headers.default))
+            .collect();
+        assert_eq!(del_breaks.len(), 2, "{label}: H1 and H2 breaks must both be deleted");
+        for id in del_breaks {
+            assert_part_wholly_deleted(doc, id, label);
+        }
+    }
+
+    let acc_a = resolve_and_roundtrip(&tmp, "ins-case-a", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_a, "ins-a-acc");
+    assert_eq!(acc_a.sections().len(), 3, "Accept All produces 3 sections");
+    assert_eq!(acc_a.body.len(), 4, "Accept All body is [A, break, B+inline, C]");
+    assert_eq!(acc_a.body[0].as_para().unwrap().plain_text(), "A");
+    assert!(acc_a.body[1].as_para().unwrap().is_empty() && acc_a.body[1].as_para().unwrap().section.is_some());
+    assert_eq!(acc_a.body[2].as_para().unwrap().plain_text(), "B");
+    assert!(acc_a.body[2].as_para().unwrap().section.is_some(), "Accept All keeps inline break on B");
+    assert_eq!(acc_a.body[3].as_para().unwrap().plain_text(), "C");
+    assert_part_live(&acc_a, acc_a.sections()[0].1.headers.default.unwrap(), "Header Zero", "ins-a-acc-h0");
+    assert_part_live(&acc_a, acc_a.last_section.headers.default.unwrap(), "Header Three", "ins-a-acc-h3");
+
+    let rej_a = resolve_and_roundtrip(&tmp, "ins-case-a", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rej_a, "ins-a-rej");
+    assert_eq!(rej_a.sections().len(), 4, "Reject All restores all 4 sections");
+    assert_eq!(rej_a.body.len(), base.body.len());
+    assert_eq!(rej_a.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_part_live(&rej_a, rej_a.sections()[0].1.headers.default.unwrap(), "Header Zero", "ins-a-rej-h0");
+    assert_part_live(&rej_a, rej_a.sections()[1].1.headers.default.unwrap(), "Header One", "ins-a-rej-h1");
+    assert_part_live(&rej_a, rej_a.sections()[2].1.headers.default.unwrap(), "Header Two", "ins-a-rej-h2");
+    assert_part_live(&rej_a, rej_a.last_section.headers.default.unwrap(), "Header Three", "ins-a-rej-h3");
+
+    // Case B: inserted break precedes original section 0 (`u = 0`), so alignment must skip the
+    // inserted break rather than failing or dropping section 0's live header.
+    let mut rev_lead = Document::new();
+    let rl_ins = add_hf(&mut rev_lead, false, "Inserted Lead Header");
+    let rl_h0 = add_hf(&mut rev_lead, false, "Header Zero");
+    let rl_h3 = add_hf(&mut rev_lead, false, "Header Three");
+    let mut p_lead = Paragraph::with_text("Lead", CharProps::default());
+    p_lead.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(rl_ins), ..Default::default() }, ..SectionProps::default() }));
+    let rl_s0 = SectionProps { headers: HeaderSet { default: Some(rl_h0), ..Default::default() }, ..SectionProps::default() };
+    rev_lead.body = vec![Arc::new(Block::Para(p_lead)), text_para("A"), break_para(rl_s0), text_para("B"), text_para("C")];
+    rev_lead.last_section.headers.default = Some(rl_h3);
+
+    let (_, reopened_b) = compare_and_roundtrip(&tmp, "ins-case-b", base.clone(), &rev_lead);
+    assert_no_dangling_or_orphaned_hf(&reopened_b, "ins-b-rt");
+    let acc_b = resolve_and_roundtrip(&tmp, "ins-case-b", reopened_b.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_b, "ins-b-acc");
+    assert_eq!(acc_b.sections().len(), 3);
+    assert_eq!(acc_b.plain_text(StoryRef::Body), rev_lead.plain_text(StoryRef::Body));
+    assert!(acc_b.body[0].as_para().unwrap().section.is_some(), "Accept All keeps inserted lead break");
+    assert!(acc_b.body[2].as_para().unwrap().is_empty() && acc_b.body[2].as_para().unwrap().section.is_some());
+    assert_part_live(&acc_b, acc_b.sections()[1].1.headers.default.unwrap(), "Header Zero", "ins-b-acc-h0");
+    assert_part_live(&acc_b, acc_b.last_section.headers.default.unwrap(), "Header Three", "ins-b-acc-h3");
+
+    let rej_b = resolve_and_roundtrip(&tmp, "ins-case-b", reopened_b, false);
+    assert_no_dangling_or_orphaned_hf(&rej_b, "ins-b-rej");
+    assert_eq!(rej_b.sections().len(), 4);
+    assert_eq!(rej_b.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_part_live(&rej_b, rej_b.sections()[0].1.headers.default.unwrap(), "Header Zero", "ins-b-rej-h0");
+    assert_part_live(&rej_b, rej_b.sections()[1].1.headers.default.unwrap(), "Header One", "ins-b-rej-h1");
+    assert_part_live(&rej_b, rej_b.sections()[2].1.headers.default.unwrap(), "Header Two", "ins-b-rej-h2");
+    assert_part_live(&rej_b, rej_b.last_section.headers.default.unwrap(), "Header Three", "ins-b-rej-h3");
+
+    // Case C: deleted cover + moved inline break (`Alpha` -> `Beta`) in its merge window keeps
+    // `H0` live (absorbed onto `Beta` on Accept All) while marking `H_cover` deleted.
+    let mut base_c = Document::new();
+    let c_cov = add_hf(&mut base_c, false, "Cover Header");
+    let c_h0 = add_hf(&mut base_c, false, "Body Zero Header");
+    let c_h1 = add_hf(&mut base_c, false, "Body One Header");
+    let c_s_cov = SectionProps { headers: HeaderSet { default: Some(c_cov), ..Default::default() }, ..SectionProps::default() };
+    let mut p_alpha = Paragraph::with_text("Alpha", CharProps::default());
+    p_alpha.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(c_h0), ..Default::default() }, ..SectionProps::default() }));
+    base_c.body = vec![text_para("Cover"), break_para(c_s_cov), Arc::new(Block::Para(p_alpha)), text_para("Beta"), text_para("Gamma")];
+    base_c.last_section.headers.default = Some(c_h1);
+
+    let mut rev_c = Document::new();
+    let rc_h0 = add_hf(&mut rev_c, false, "Body Zero Header");
+    let rc_h1 = add_hf(&mut rev_c, false, "Body One Header");
+    let mut p_beta = Paragraph::with_text("Beta", CharProps::default());
+    p_beta.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(rc_h0), ..Default::default() }, ..SectionProps::default() }));
+    rev_c.body = vec![text_para("Alpha"), Arc::new(Block::Para(p_beta)), text_para("Gamma")];
+    rev_c.last_section.headers.default = Some(rc_h1);
+
+    let (_, reopened_c) = compare_and_roundtrip(&tmp, "ins-case-c", base_c.clone(), &rev_c);
+    assert_no_dangling_or_orphaned_hf(&reopened_c, "ins-c-rt");
+    let acc_c = resolve_and_roundtrip(&tmp, "ins-case-c", reopened_c.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_c, "ins-c-acc");
+    assert_eq!(acc_c.sections().len(), 2);
+    assert_eq!(acc_c.plain_text(StoryRef::Body), rev_c.plain_text(StoryRef::Body));
+    assert!(acc_c.body[1].as_para().unwrap().section.is_some());
+    assert_part_live(&acc_c, acc_c.sections()[0].1.headers.default.unwrap(), "Body Zero Header", "ins-c-acc-h0");
+    assert_part_live(&acc_c, acc_c.last_section.headers.default.unwrap(), "Body One Header", "ins-c-acc-h1");
+
+    let rej_c = resolve_and_roundtrip(&tmp, "ins-case-c", reopened_c, false);
+    assert_no_dangling_or_orphaned_hf(&rej_c, "ins-c-rej");
+    assert_eq!(rej_c.sections().len(), 3);
+    assert_eq!(rej_c.plain_text(StoryRef::Body), base_c.plain_text(StoryRef::Body));
+    assert_part_live(&rej_c, rej_c.sections()[0].1.headers.default.unwrap(), "Cover Header", "ins-c-rej-cov");
+    assert_part_live(&rej_c, rej_c.sections()[1].1.headers.default.unwrap(), "Body Zero Header", "ins-c-rej-h0");
+    assert_part_live(&rej_c, rej_c.last_section.headers.default.unwrap(), "Body One Header", "ins-c-rej-h1");
+}
+
+/// #6276 (PR #8096 thread 2): Greedy section alignment must reserve by eligible carrier count
+/// (not raw index) so an ineligible nonempty break on a wholly deleted paragraph is never emitted
+/// as a match — both on the direct greedy unit case and end-to-end when `n * m > 10_000`.
+#[test]
+fn greedy_alignment_reserves_eligible_carriers_and_skips_ineligible_deleted_inline_break() {
+    // Part A: direct greedy unit case — 3 revised empty breaks share gap 0 with eligible original
+    // empty indices `{0, 1, 2, 4}` and ineligible nonempty deleted break at index `3`.
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let make_del_empty = || {
+        let mut p = Paragraph::new();
+        p.mark.del = Some(0);
+        p.section = Some(Box::new(SectionProps::default()));
+        Arc::new(Block::Para(p))
+    };
+    let make_del_nonempty = || {
+        let mut p = Paragraph::with_text("Deleted inline", del_props.clone());
+        p.mark.del = Some(0);
+        p.section = Some(Box::new(SectionProps::default()));
+        Arc::new(Block::Para(p))
+    };
+    let make_live_nonempty = || {
+        let mut p = Paragraph::with_text("Deleted inline", CharProps::default());
+        p.section = Some(Box::new(SectionProps::default()));
+        Arc::new(Block::Para(p))
+    };
+
+    let orig_body = vec![
+        break_para(SectionProps::default()),
+        break_para(SectionProps::default()),
+        break_para(SectionProps::default()),
+        make_live_nonempty(),
+        break_para(SectionProps::default()),
+        text_para("End"),
+    ];
+    let out = vec![
+        break_para(SectionProps::default()), // u=0, live (v=0)
+        break_para(SectionProps::default()), // u=1, live (v=1)
+        break_para(SectionProps::default()), // u=2, live (v=2)
+        make_del_nonempty(),                 // u=3, deleted nonempty (INELIGIBLE)
+        make_del_empty(),                    // u=4, deleted empty (eligible)
+        text_para("End"),
+    ];
+    let out_breaks = vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)];
+    // Tempt greedy to take `u = 2` for `v = 0` (leaving only ineligible `3` and eligible `4` for
+    // two remaining revised breaks `v = 1, 2`).
+    let score_of = |u: usize, v: usize| -> i64 {
+        match (u, v) {
+            (2, 0) => 10_000,
+            (1, 0) => 500,
+            (0, 0) => 100,
+            _ => 10,
+        }
+    };
+    let (pairs, all_legal) = super::super::compare::test_align_sections_greedy(&orig_body, &out, &out_breaks, 4, &score_of);
+    assert!(all_legal, "every emitted greedy pair must satisfy OutBreakTopology::allows: {pairs:?}");
+    assert!(!pairs.iter().any(|&(u, _)| u == 3), "ineligible nonempty deleted break u=3 must never be matched: {pairs:?}");
+    assert_eq!(pairs, vec![(1, 0), (2, 1), (4, 2), (5, 3)]);
+
+    // Part B: end-to-end Compare exceeding MAX_SECTION_ALIGN_CELLS (`104 * 100 > 10_000`).
+    let tmp = TempTestDir::new("wc-cmp-6276-greedy-carriers");
+    let mut base = Document::new();
+    let h_a = add_hf(&mut base, false, "Gap Header A");
+    let h_b = add_hf(&mut base, false, "Gap Header B");
+    let h_c = add_hf(&mut base, false, "Gap Header C");
+    let h_del_inline = add_hf(&mut base, false, "Deleted Inline Header");
+    let h_d = add_hf(&mut base, false, "Gap Header D");
+    let mut p_del_inline = Paragraph::with_text("Wholly Deleted Inline Carrier", CharProps::default());
+    p_del_inline.section =
+        Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_del_inline), ..Default::default() }, ..SectionProps::default() }));
+    base.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..SectionProps::default() }));
+    base.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(h_b), ..Default::default() }, ..SectionProps::default() }));
+    base.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(h_c), ..Default::default() }, ..SectionProps::default() }));
+    base.body.push(Arc::new(Block::Para(p_del_inline)));
+    base.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(h_d), ..Default::default() }, ..SectionProps::default() }));
+
+    let mut rev = Document::new();
+    let rh_c = add_hf(&mut rev, false, "Gap Header C");
+    let rh_d = add_hf(&mut rev, false, "Gap Header D");
+    let rh_e = add_hf(&mut rev, false, "Gap Header E");
+    // Revised `v = 0` matches `H_C` (tempting greedy to take `u = 2`).
+    rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(rh_c), ..Default::default() }, ..SectionProps::default() }));
+    rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(rh_d), ..Default::default() }, ..SectionProps::default() }));
+    rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(rh_e), ..Default::default() }, ..SectionProps::default() }));
+
+    for idx in 0..96usize {
+        let label = format!("Surviving section {idx}");
+        base.body.push(text_para(&label));
+        base.body.push(break_para(SectionProps::default()));
+        rev.body.push(text_para(&label));
+        rev.body.push(break_para(SectionProps::default()));
+    }
+    base.body.push(text_para("Final tail"));
+    rev.body.push(text_para("Final tail"));
+
+    // Original has 5 + 96 + 1 = 102 sections, revised has 3 + 96 + 1 = 100 sections -> 102 * 100 > 10_000.
+    let (_, reopened) = compare_and_roundtrip(&tmp, "greedy-e2e", base.clone(), &rev);
+    assert_no_dangling_or_orphaned_hf(&reopened, "greedy-e2e-rt");
+    let del_inline_id = reopened
+        .body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .find(|p| p.plain_text().contains("Wholly Deleted Inline Carrier"))
+        .and_then(|p| p.section.as_ref().and_then(|s| s.headers.default))
+        .expect("deleted inline break retains its header ref before Accept All");
+    assert_part_wholly_deleted(&reopened, del_inline_id, "greedy-e2e-del-inline");
+
+    let accepted = resolve_and_roundtrip(&tmp, "greedy-e2e", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&accepted, "greedy-e2e-acc");
+    assert_eq!(accepted.sections().len(), rev.sections().len());
+    assert!(
+        !stored_hf_ids(&accepted).iter().any(|&id| live_part_text(&accepted, id).contains("Deleted Inline Header")),
+        "Accept All must strip the ineligible deleted inline break's header"
+    );
+
+    let rejected = resolve_and_roundtrip(&tmp, "greedy-e2e", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rejected, "greedy-e2e-rej");
+    assert_eq!(rejected.sections().len(), base.sections().len());
+    assert!(
+        stored_hf_ids(&rejected).iter().any(|&id| live_part_text(&rejected, id) == "Deleted Inline Header"),
+        "Reject All must restore Deleted Inline Header live"
+    );
+}
+
+/// #6276 (PR #8096 thread 5): Greedy fallback with 10,000 breaks across distinct gaps must use
+/// exact carriers for nonempty breaks and precomputed per-gap lists for empty breaks without
+/// rescanning `orig_breaks` per revised break.
+#[test]
+fn greedy_alignment_handles_large_break_count_without_quadratic_rescan() {
+    let pairs_count = 5_000usize; // 5,000 nonempty + 5,000 empty = 10,000 live breaks (+ 1 deleted empty)
+    let mut orig_body: Vec<Arc<Block>> = Vec::with_capacity(pairs_count * 3 + 2);
+    let mut out: Vec<Arc<Block>> = Vec::with_capacity(pairs_count * 3 + 2);
+    let mut out_breaks: Vec<(usize, usize)> = Vec::with_capacity(pairs_count * 2 + 1);
+
+    // Extra deleted empty break in gap 0 so `orig_secs.len() > rev_count`.
+    let mut del_empty = Paragraph::new();
+    del_empty.mark.del = Some(0);
+    del_empty.section = Some(Box::new(SectionProps::default()));
+    orig_body.push(break_para(SectionProps::default()));
+    out.push(Arc::new(Block::Para(del_empty)));
+    out_breaks.push((0, 0));
+
+    for i in 0..pairs_count {
+        // Nonempty inline break.
+        let mut p_inline = Paragraph::with_text(&format!("Inline {i}"), CharProps::default());
+        p_inline.section = Some(Box::new(SectionProps::default()));
+        let blk_inline = Arc::new(Block::Para(p_inline));
+        let idx_inline = orig_body.len();
+        orig_body.push(blk_inline.clone());
+        out.push(blk_inline);
+        out_breaks.push((idx_inline, idx_inline));
+
+        // Empty break separated by a surviving paragraph.
+        let idx_empty = orig_body.len();
+        let blk_empty = break_para(SectionProps::default());
+        orig_body.push(blk_empty.clone());
+        out.push(blk_empty);
+        out_breaks.push((idx_empty, idx_empty));
+
+        let sep = text_para(&format!("Content {i}"));
+        orig_body.push(sep.clone());
+        out.push(sep);
+    }
+
+    let rev_count = pairs_count * 2 + 1;
+    let evals = std::cell::Cell::new(0usize);
+    let score_of = |_u: usize, _v: usize| -> i64 {
+        evals.set(evals.get().saturating_add(1));
+        100
+    };
+    let (pairs, all_legal) = super::super::compare::test_align_sections_greedy(&orig_body, &out, &out_breaks, rev_count, &score_of);
+    assert!(all_legal, "all 10,000+ greedy pairs must satisfy topology constraints");
+    assert_eq!(pairs.len(), rev_count);
+    // Every live break (after the initial deleted empty break at u=0) maps to its exact carrier u=v+1.
+    for (v, &(u, rv)) in pairs.iter().enumerate() {
+        assert_eq!(rv, v);
+        assert_eq!(u, v + 1);
+    }
+    assert!(evals.get() < rev_count * 2, "greedy alignment must stay linear in break count, not quadratic (saw {} score evaluations)", evals.get());
+}
