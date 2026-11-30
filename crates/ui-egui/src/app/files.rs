@@ -75,8 +75,9 @@ impl WordApp {
                         return Err(e);
                     }
                     // A new document or an import-only Word file: ask where through Save As. The
-                    // guard goes on once that has saved, on a later frame (#94).
-                    if (self.session.path.is_none() || self.legacy_word_path()) && !self.browser_saves() {
+                    // guard goes on once that has saved, on a later frame (#94). A document that
+                    // came from the cloud has a destination already, so it goes the ordinary way.
+                    if (self.session.path.is_none() || self.legacy_word_path()) && !self.browser_saves() && !craft::ui::cloud::has_target(self) {
                         return match self.save_as(file_dialogs::AfterSave::Closing) {
                             // PLAN: assumed `AfterSave::Closing` (no fields: the state is `WordApp::closing`)
                             file_dialogs::Asked::Done(r) => r,
@@ -263,6 +264,10 @@ impl WordApp {
     /// In the browser the save picker may write the file later ([`PromptSave::Later`], #1315).
     fn save_for_prompt(&mut self) -> Result<PromptSave, String> {
         let v = self.execute("file.save", json!({}))?;
+        if v.get("saving").is_some() {
+            self.status(tl!("The document is still being saved to the cloud. Try again once that has finished."));
+            return Ok(PromptSave::NotSaved);
+        }
         let saved = v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some();
         if !self.safely_saved(saved) {
             return Ok(PromptSave::NotSaved);

@@ -33,6 +33,7 @@ pub mod canvas;
 pub mod caret_glide;
 pub mod chrome;
 // PLAN: the `colors` module line stays because `more_colors` (ribbon-w11, rb.A4) names `colors::Target`; the sheet's removal list assumed the dialog went with it.
+mod cloud_app;
 pub mod colors;
 pub mod content_controls;
 pub mod control;
@@ -420,6 +421,14 @@ pub struct WordApp {
     /// so a window can tell a new result from one it already said even when the text is the same.
     print_gen: u64,
     pub canvas: canvas::CanvasState,
+    /// Open and Save against cloud storage: the account, the folder being browsed, transfers in
+    /// flight, and where the open document came from. No backend is connected in this build, so
+    /// [`craft::ui::cloud::available`] is false and the pages stay hidden; see [`cloud_app`].
+    pub cloud: craft::ui::cloud::CloudFiles,
+    /// Giving other people access to this document.
+    pub share: craft::ui::share::ShareDialog,
+    /// Who else is in the document. Empty until a real collaboration layer sets it.
+    pub presence: craft::ui::presence::PresenceBar,
     /// The Restrict Editing pane (#412).
     pub(crate) restrict: restrict_pane::RestrictPane,
     /// The language-aware spelling and grammar task pane.

@@ -8,7 +8,7 @@ use craft::ui::style::DataColor;
 use egui::{Color32, Ui};
 use serde_json::json;
 
-use super::{HOME_TEMPLATES, TEMPLATES, TemplateThumbs, error_line, heading, label, open_recent, thumbs};
+use super::{HOME_TEMPLATES, TEMPLATES, TemplateThumbs, error_line, heading, label, open_recent, subheading, thumbs};
 use crate::WordApp;
 
 /// The recent documents as the framework lists them: the app's paths, each named by its file name.
@@ -115,6 +115,11 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
             .show(ui),
     ) {
         let _ = app.run("ui.fileBrowser", json!({}));
+    }
+    // Cloud storage sits beside the local picker and never in place of it.
+    if craft::ui::cloud::available(app) {
+        subheading(ui, "Cloud");
+        craft::ui::cloud::open_page(app, ui);
     }
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);

@@ -35,6 +35,11 @@ pub struct Prefs {
     /// File › Print settings (#641); not saved.
     #[serde(skip)]
     pub print: print_page::PrintSettings,
+    /// File › Save As: the chosen destination, once the user has picked one. `None` follows the
+    /// document, so one that came from the cloud offers the cloud first and everything else
+    /// starts on this computer. A choice about one save, so it is not saved between runs.
+    #[serde(skip)]
+    pub save_to_cloud: Option<bool>,
     pub ribbon_collapsed: bool,
     /// The Quick Access Toolbar shows in the title bar (#1945). Its menu's Hide Quick Access
     /// Toolbar takes it away; Show Quick Access Toolbar (the ribbon's right-click menu, Customize
@@ -177,6 +182,7 @@ impl Default for Prefs {
             backstage: false,
             backstage_page: "home".into(),
             print: print_page::PrintSettings::default(),
+            save_to_cloud: None,
             ribbon_collapsed: false,
             quick_access_toolbar: true,
             recent: Vec::new(),
