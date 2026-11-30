@@ -96,7 +96,7 @@ Weights are the share of a Word user's file traffic (estimate). Read/write: ✅ 
 | `.md` Markdown | — | (no) | ✅ | ✅ | — | — | `crates/formats/src/tests.rs` | Beyond Word |
 | `.tex` LaTeX | — | — | ✅ | ✅ | — | — | `crates/formats/src/tests.rs` | Beyond Word (#11), incl. math |
 | Pictures for Insert › Picture, drag-and-drop and paste | — | R | ✅ | — | — | — | `insert_picture_takes_a_windows_metafile` (engine), `paste_picture.rs`, `file_dialogs::picture_dispatch_tests` | PNG, JPEG, GIF, WebP, BMP, TIFF (`.tif`, `.tiff`, supported compression only), and Windows Metafile `.wmf` / Enhanced Metafile `.emf`, EMF+ records included (#6636), at their own frame size (#802), drawn with craft-libs' `craft-metafile`. Native, fallback and web picture choosers, platform file intake and pasted picture paths recognize both TIFF extensions (#6704). Not yet: SVG, ICO, HEIC |
-| `.png` page images | — | (Save as picture, Mac) | — | ✅ | — | — | `io_ext.rs` | |
+| `.png` page images | — | (Save as picture, Mac) | — | ✅ | — | — | `io_ext.rs`, `page_images.rs`, `render::page_image` | Beyond Word: any page, a range or every page (one file each), 36–2400 DPI at full size, the resolution recorded in the file's `pHYs` (#7743) |
 | `.json` document model | — | — | ✅ | ✅ | — | — | engine tests | For agents. A table cell's span is any number in the file; Insert Column and Merge Cells count it as at most 63 columns, as the `.docx` reader does (#3637) |
 
 ## DOCX in depth
@@ -341,6 +341,7 @@ For field results, the engine parser treats a backslash in quoted arguments as e
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-24 | trivial | Page images: File › Export asks for the resolution and the pages; every page, the current one or a range is written, one PNG each, at 36–2400 DPI and full size, with the resolution recorded in the file (#7743) |
 | 2026-11-20 | trivial | Pictures: TIFF is supported for the compression the image decoder handles; native, fallback and web picture choosers, platform file intake and pasted picture paths recognize both `.tif` and `.tiff` (#6704). Ported routing regressions to framework file services and retained the complete upstream revision history in one continuous table. |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |

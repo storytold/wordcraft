@@ -1793,6 +1793,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "trackChangesOptions",
         "link",
         "pasteSpecial",
+        "exportImages",
         "watermark",
         "renameDocument",
         "zoom",
