@@ -179,3 +179,62 @@ fn hazard3_xml_malformed_does_not_downgrade_when_reachable_or_main_truncated() {
     let f_above = above.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml")).unwrap();
     assert_eq!(f_above.severity, Severity::Error, "reachable part must not downgrade to Warning: {f_above:?}");
 }
+
+/// Hazard 4A: DOCTYPE in `word/document.xml` (main part) at >20,000 entries where `pkg.main` becomes `Unknown`.
+fn hazard4_doctype_main_fixture(filler_count: usize) -> Vec<u8> {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:body></w:document>"#
+    )
+    .into_bytes();
+    let mut entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), doc),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+    ];
+    push_bin_fillers(&mut entries, filler_count);
+    stored_zip(&entries)
+}
+
+/// Hazard 4B: InternalEntity DOCTYPE in `customXml/item1.xml` with `word/_rels/document.xml.rels`
+/// past entry 20,000 so `relationship_targets(pkg, "customXml")` is truncated.
+fn hazard4_doctype_custom_xml_fixture(filler_count: usize) -> Vec<u8> {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let mut entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("customXml/item1.xml".to_string(), item),
+    ];
+    push_bin_fillers(&mut entries, filler_count);
+    entries.push(("word/_rels/document.xml.rels".to_string(), doc_rels));
+    stored_zip(&entries)
+}
+
+#[test]
+fn hazard4_xml_doctype_does_not_downgrade_when_main_or_relationship_targets_truncated() {
+    // Subcase A: main part DOCTYPE -> Error (Fail) both below and above threshold.
+    let below_main = validate_bytes(&hazard4_doctype_main_fixture(0));
+    assert_eq!(below_main.verdict, Verdict::Fail, "below main doctype: {below_main:?}");
+    let f = below_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+    assert_eq!(f.severity, Severity::Error);
+
+    let above_main = validate_bytes(&hazard4_doctype_main_fixture(ENTRY_LIMIT));
+    assert_eq!(above_main.verdict, Verdict::Fail, "above main doctype: {above_main:?}");
+    let f = above_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+    assert_eq!(f.severity, Severity::Error, "main DOCTYPE must not downgrade to Warning: {f:?}");
+
+    // Subcase B: customXml DOCTYPE with defining .rels past entry 20,000 -> Error (Fail) both below and above threshold.
+    let below_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(0));
+    assert_eq!(below_cx.verdict, Verdict::Fail, "below customXml doctype: {below_cx:?}");
+    let f = below_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!(f.severity, Severity::Error);
+
+    let above_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(ENTRY_LIMIT));
+    assert_eq!(above_cx.verdict, Verdict::Fail, "above customXml doctype: {above_cx:?}");
+    let f = above_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!(f.severity, Severity::Error, "customXml DOCTYPE must not downgrade to Warning: {f:?}");
+}
