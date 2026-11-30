@@ -399,6 +399,9 @@ pub(crate) struct Package {
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
+    /// Whether XML part classification observed every relationship declaration that can supply an
+    /// XML role target. False when entry discovery or any `.rels` part was incomplete.
+    pub xml_parts_complete: bool,
     /// The archive declared more entries than the entry budget: the
     /// examined entry list is a prefix, so a part absent from
     /// `entries` is not proven absent from the archive.
@@ -722,7 +725,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         && !directory_truncated
         && !package_rels_unavailable
         && !package_rels.is_some_and(|rp| rp.incomplete);
-    let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
+    let (xml_parts, xml_parts_complete) =
+        classified_xml_parts(&entries, &content_types, &rels, !entries_truncated && !unknown_unreadable, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -796,6 +800,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         reachable_trimmed,
         entry_names,
         xml_parts,
+        xml_parts_complete,
         entries_truncated,
         identity_incomplete: unknown_unreadable,
         directory_truncated,
@@ -991,11 +996,17 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 /// The single classification of XML parts (J4), used by loading, decoding and `check_xml`: a part
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
 /// relationship part, or a part reached through a recognised XML relationship role. Returns the
-/// lowercased names.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], discovery_complete: bool) -> HashSet<String> {
+/// lowercased names and whether role-target discovery was complete.
+fn classified_xml_parts(
+    entries: &[Entry],
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    entries_complete: bool,
+    discovery_complete: bool,
+) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,field.incomplete*1,field.rels*1,type.HashSet*9";
+        collections: "field.bytes*1,field.incomplete*2,field.rels*1,type.HashSet*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1003,6 +1014,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
     }
 
     let mut role_targets: HashSet<String> = HashSet::new();
+    let mut role_targets_complete = entries_complete;
     let mut alt_chunk_targets: HashSet<String> = HashSet::new();
     let mut office_document_targets: HashSet<String> = HashSet::new();
     // An unreadable or partly examined relationships part, or an archive whose entries were not all
@@ -1011,6 +1023,9 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
     // not being the main document or not being an XML role target.
     let exclusion_sound = discovery_complete && !rels.iter().any(|rp| rp.incomplete);
     for rp in rels {
+        if rp.incomplete {
+            role_targets_complete = false;
+        }
         for r in &rp.rels {
             if rp.name.eq_ignore_ascii_case("_rels/.rels")
                 && !r.external
@@ -1054,7 +1069,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
             set.insert(l);
         }
     }
-    set
+    (set, role_targets_complete)
 }
 
 /// Whether `bytes` begin with a zip local file header, the mark of an embedded package.
@@ -1074,6 +1089,19 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
     }
 
     pkg.xml_parts.contains(&name.to_ascii_lowercase())
+}
+
+/// Whether `name` is classified as XML, preserving role-target loss on negative results.
+/// Positive classification (`One(true)`) survives loss; negative classification (`One(false)`)
+/// requires complete role-target discovery, otherwise `Unknown`.
+pub(crate) fn xml_part_classified(pkg: &Package, name: &str) -> Resolution<bool> {
+    if is_xml_part(pkg, name) {
+        Resolution::One(true)
+    } else if pkg.xml_parts_complete {
+        Resolution::One(false)
+    } else {
+        Resolution::Unknown("XML role-target discovery was not fully examined")
+    }
 }
 
 /// Format an explanatory error message when the package lacks a valid main document part.
