@@ -140,7 +140,7 @@ pub static LANGUAGES: [LangInfo; 30] = [
     // Bosnian (`bs-Cyrl-*`) has no catalog, so it stays in English.
     LangInfo { code: "bs", prefer_hans: false, editing_lang: None },
     // Hindi, Devanagari script; `hi`, `hi-IN` and `hi_IN.UTF-8` resolve here. WordCraft doesn't proof
-    // Hindi yet, so new documents keep the default editing language.
+    // Hindi yet, so it doesn't set the language of new documents.
     LangInfo { code: "hi", prefer_hans: false, editing_lang: None },
 ];
 
