@@ -5335,6 +5335,84 @@ mod budget_tests {
     }
 
     #[test]
+    fn media_magic_tiff_jpegtables_sof_is_charged_from_the_spliced_stream() {
+        // TIFF Technical Note #2 defines JPEGTables (tag 347) as an abbreviated tables-only
+        // datastream (SOI..EOI), but tiff 0.11 strips its last two bytes and prepends them to each
+        // strip after stripping the strip's first two bytes, handing the spliced stream straight
+        // to zune-jpeg. The workspace estimator must therefore walk that spliced stream so an SOF
+        // in JPEGTables (or framing shifted across the splice) cannot undercharge zune-jpeg.
+        let sof = |marker: u8, side: u16| {
+            [&[0xff, marker, 0, 11, 8][..], &side.to_be_bytes(), &side.to_be_bytes(), &[1, 1, 0x11, 0]].concat()
+        };
+        let sos: &[u8] = &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0];
+        let wrap = |body: &[u8]| [&[0xff, 0xd8][..], body, &[0xff, 0xd9]].concat();
+        // Build a one-strip Compression=7 8x8 grayscale TIFF carrying JPEGTables (tag 347, UNDEFINED).
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            assert_eq!(bytes.len() as u32, tables_at);
+            bytes.extend(tables);
+            assert_eq!(bytes.len() as u32, strip_at);
+            bytes.extend(strip);
+            bytes
+        };
+        let debit = |bytes: &[u8]| {
+            let page = probe_page(bytes);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| media_workspace::decode(Format::Tiff, bytes, page.width, page.height, Some(&page)).unwrap())
+        };
+        let baseline_8 = debit(&tiff_with_tables(&wrap(&[]), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        // 1. SOF2 (64x64) lives in JPEGTables while the strip holds only SOS: must charge 64x64 progressive.
+        let sof_in_tables = debit(&tiff_with_tables(&wrap(&sof(0xc2, 64)), &wrap(sos)));
+        assert!(sof_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_in_tables}");
+        // 2. SOF2 (64x64) + SOS in JPEGTables ahead of a decoy SOF0 (8x8) in the strip.
+        let sof_and_sos_in_tables =
+            debit(&tiff_with_tables(&wrap(&[sof(0xc2, 64), sos.to_vec()].concat()), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        assert!(sof_and_sos_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_and_sos_in_tables}");
+        // 3. A COM segment in JPEGTables whose length crosses the splice swallows the decoy SOF0 (8x8)
+        //    in the strip and exposes SOF2 (64x64) right after it.
+        let decoy = sof(0xc0, 8);
+        let com_len = (2 + decoy.len()) as u16;
+        let tables_straddle = wrap(&[&[0xff, 0xfe][..], &com_len.to_be_bytes()].concat());
+        let strip_straddle = wrap(&[decoy, sof(0xc2, 64), sos.to_vec()].concat());
+        let straddled = debit(&tiff_with_tables(&tables_straddle, &strip_straddle));
+        assert!(straddled - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {straddled}");
+        // 4. Valid TIFF Tech Note #2 split: move DQT/DHT from an encoded 8x8 JPEG into JPEGTables and
+        //    keep SOF0+SOS+scan in the strip; validation still decodes cleanly to a Warning.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        let sof_pos = full_jpeg.windows(2).position(|w| w == [0xff, 0xc0]).expect("baseline SOF0");
+        let valid_tables = [&full_jpeg[..sof_pos], &[0xff, 0xd9]].concat();
+        let valid_strip = [&[0xff, 0xd8][..], &full_jpeg[sof_pos..]].concat();
+        let valid_tiff = tiff_with_tables(&valid_tables, &valid_strip);
+        let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &valid_tiff)], DRAWN, "png"));
+        assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
+    }
+
+    #[test]
     fn media_magic_tiff_workspace_charges_each_worker_its_decoder_state() {
         // The codec opens one `tiff` decoder per band worker, and each rebuilds the directory and
         // both strip tables (and expands them through 32-byte values on the way). The debit must

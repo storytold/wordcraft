@@ -82,11 +82,14 @@ fn tiff_workspace(bytes: &[u8], page: &TiffPage) -> Option<u64> {
 /// dimensions and component layout set the row and upsampling state and the decoded output (a byte a sample), and
 /// its scan kind the 16-bit coefficient planes (a progressive frame, or a baseline one with several scans; none for
 /// a single-scan baseline). The decoder allocates from that header, not from the strip or tile size the TIFF
-/// directory declares, so charging the directory's geometry under- or over-charges whenever they differ. The output
+/// directory declares, so charging the directory's geometry under- or over-charges whenever they differ. When the
+/// directory carries `JPEGTables` (tag 347, TIFF Technical Note #2), `tiff` 0.11 strips its last two bytes and
+/// prepends them to each chunk after stripping the chunk's first two bytes, so the marker walk runs over that
+/// exact spliced stream (walking the shared prefix once so cost stays linear in the file). The output
 /// is charged only beyond the chunk-sized scratch the caller charges beside this (a JPEG that fills its strip adds
 /// nothing; one larger than its strip adds the difference). A worker
-/// may meet any chunk, so the largest is charged. The marker walk runs from the chunk's start to its SOF wherever
-/// that lies, bounded by the chunk. Only where a chunk's header is not there to be read (the chunk really is cut off)
+/// may meet any chunk, so the largest is charged. The marker walk runs from the stream's start to its SOF wherever
+/// that lies, bounded by the tables and chunk. Only where a chunk's header is not there to be read (the chunk really is cut off)
 /// does the directory's geometry stand in, as a bound over every layout kind; more chunks than are examined is a
 /// limit of the inspection, so no charge is made (`None`: not assessed).
 fn jpeg_strip_decoder(bytes: &[u8], page: &TiffPage, directory: (u64, u64), samples: u64, scratch: u64) -> Option<u64> {
@@ -103,20 +106,285 @@ fn jpeg_strip_decoder(bytes: &[u8], page: &TiffPage, directory: (u64, u64), samp
     if chunks.len() >= CHUNKS {
         return None;
     }
+    let tables_prefix = crate::tiff_admission::jpeg_tables(bytes, page).and_then(|t| t.get(..t.len().checked_sub(2)?));
+    let prefix_scan = tables_prefix.map(walk_jpeg_prefix);
     let mut unread = chunks.is_empty();
     for (start, length) in chunks {
         let whole = bytes.get(start..start.saturating_add(length).min(bytes.len()));
-        let Some(info) = whole.and_then(craft_image_codecs::jpeg_info) else {
+        let parsed = match (tables_prefix, &prefix_scan) {
+            (Some(prefix), Some((resume_at, prefix_state))) => {
+                whole.and_then(|chunk| chunk.get(2..)).and_then(|suffix| finish_spliced_jpeg(prefix, suffix, *resume_at, prefix_state))
+            }
+            _ => whole.and_then(|chunk| {
+                let info = craft_image_codecs::jpeg_info(chunk)?;
+                let coefficients = craft_image_codecs::jpeg_worst_case_coefficients(chunk);
+                Some((u64::from(info.width), u64::from(info.height), info.layout.channels() as u64, coefficients))
+            }),
+        };
+        let Some((frame_width, frame_height, channels, coefficients)) = parsed else {
             unread = true;
             continue;
         };
-        let (frame_width, frame_height) = (u64::from(info.width), u64::from(info.height));
-        let output = frame_width.saturating_mul(frame_height).saturating_mul(info.layout.channels() as u64);
-        let coefficients = whole.map_or(0, craft_image_codecs::jpeg_worst_case_coefficients);
+        let output = frame_width.saturating_mul(frame_height).saturating_mul(channels);
         // The output the worker's chunk-sized scratch (charged beside this) already covers is not charged twice.
         most = most.max(state(frame_width).saturating_add(output.saturating_sub(scratch)).saturating_add(coefficients));
     }
     Some(if unread { most.max(declared) } else { most })
+}
+
+/// First SOF header seen in a spliced `JPEGTables` + chunk stream.
+/// Only 1-, 3-, and 4-component frames decode through `zune-jpeg`, so at most four component
+/// sampling-factor pairs are stored inline.
+#[derive(Clone, Copy)]
+struct FirstSof {
+    marker: u8,
+    precision: u8,
+    width: u64,
+    height: u64,
+    components: u8,
+    factors: [(u8, u8); 4],
+    factor_len: usize,
+}
+
+/// Incremental state of a JPEG marker walk up to `SOS` / `EOI`.
+#[derive(Clone, Copy, Default)]
+struct JpegHeaderScan {
+    first_sof: Option<FirstSof>,
+    most_prog_coeffs: u64,
+    scan_components: Option<u8>,
+    done: bool,
+    broken: bool,
+}
+
+impl JpegHeaderScan {
+    fn held_coefficients(&self) -> u64 {
+        let Some(sof) = &self.first_sof else { return 0 };
+        if sof.precision != 8 {
+            return 0;
+        }
+        let held = match sof.marker {
+            0xC2 => true,
+            0xC0 | 0xC1 => self.scan_components.is_some_and(|s| s < sof.components),
+            _ => false,
+        };
+        if !held {
+            return 0;
+        }
+        let (mut hmax, mut vmax) = (1u64, 1u64);
+        for &(fh, fv) in &sof.factors[..sof.factor_len] {
+            hmax = hmax.max(u64::from(fh));
+            vmax = vmax.max(u64::from(fv));
+        }
+        let mcus = sof.width.div_ceil(8 * hmax).saturating_mul(sof.height.div_ceil(8 * vmax));
+        let mut total = 0u64;
+        for &(fh, fv) in &sof.factors[..sof.factor_len] {
+            total = total.saturating_add(mcus.saturating_mul(u64::from(fh)).saturating_mul(u64::from(fv)).saturating_mul(64 * 2));
+        }
+        total
+    }
+
+    fn finish(&self) -> Option<(u64, u64, u64, u64)> {
+        let sof = self.first_sof.as_ref()?;
+        let channels = match sof.components {
+            1 | 3 | 4 => u64::from(sof.components),
+            _ => return None,
+        };
+        let mut most = self.most_prog_coeffs;
+        if self.broken {
+            let mcus = sof.width.div_ceil(32).saturating_mul(sof.height.div_ceil(32));
+            most = most.max(mcus.saturating_mul(2 * 64 * 16 * 4));
+        }
+        Some((sof.width, sof.height, channels, most.max(self.held_coefficients())))
+    }
+}
+
+/// Two-slice view over `prefix ++ suffix` without copying `prefix` per strip.
+struct Spliced<'a> {
+    prefix: &'a [u8],
+    suffix: &'a [u8],
+}
+
+impl Spliced<'_> {
+    fn len(&self) -> usize {
+        self.prefix.len().saturating_add(self.suffix.len())
+    }
+
+    fn get(&self, at: usize) -> Option<u8> {
+        if let Some(&b) = self.prefix.get(at) { Some(b) } else { self.suffix.get(at - self.prefix.len()).copied() }
+    }
+
+    fn be16(&self, at: usize) -> Option<usize> {
+        Some(usize::from(u16::from_be_bytes([self.get(at)?, self.get(at.checked_add(1)?)?])))
+    }
+}
+
+fn read_first_sof(stream: &Spliced<'_>, marker: u8, seg_start: usize, seg_len: usize) -> Option<FirstSof> {
+    if seg_len < 6 {
+        return None;
+    }
+    let precision = stream.get(seg_start)?;
+    let height = u64::from(u16::from_be_bytes([stream.get(seg_start + 1)?, stream.get(seg_start + 2)?]));
+    let width = u64::from(u16::from_be_bytes([stream.get(seg_start + 3)?, stream.get(seg_start + 4)?]));
+    let components = stream.get(seg_start + 5)?;
+    let pairs = usize::from(components).min((seg_len - 6) / 3).min(4);
+    let mut factors = [(0u8, 0u8); 4];
+    for (idx, slot) in factors.iter_mut().enumerate().take(pairs) {
+        let f = stream.get(seg_start + 6 + idx * 3 + 1)?;
+        *slot = (f >> 4, f & 15);
+    }
+    Some(FirstSof { marker, precision, width, height, components, factors, factor_len: pairs })
+}
+
+fn read_progressive_coefficients(stream: &Spliced<'_>, seg_start: usize, seg_len: usize) -> Option<u64> {
+    if seg_len < 6 {
+        return None;
+    }
+    let height = u64::from(u16::from_be_bytes([stream.get(seg_start + 1)?, stream.get(seg_start + 2)?]));
+    let width = u64::from(u16::from_be_bytes([stream.get(seg_start + 3)?, stream.get(seg_start + 4)?]));
+    let n = usize::from(stream.get(seg_start + 5)?);
+    let needed = 6usize.checked_add(n.checked_mul(3)?)?;
+    if seg_len < needed {
+        return None;
+    }
+    let (mut hmax, mut vmax) = (1u64, 1u64);
+    for idx in 0..n {
+        let f = stream.get(seg_start + 6 + idx * 3 + 1)?;
+        let (h, v) = (u64::from(f >> 4).clamp(1, 4), u64::from(f & 15).clamp(1, 4));
+        hmax = hmax.max(h);
+        vmax = vmax.max(v);
+    }
+    let mcus = width.div_ceil(8 * hmax).saturating_mul(height.div_ceil(8 * vmax));
+    let mut total = 0u64;
+    for idx in 0..n {
+        let f = stream.get(seg_start + 6 + idx * 3 + 1)?;
+        let (h, v) = (u64::from(f >> 4).clamp(1, 4), u64::from(f & 15).clamp(1, 4));
+        total = total.saturating_add(mcus.saturating_mul(2 * 64 * h * v));
+    }
+    Some(total)
+}
+
+/// Walk the shared `JPEGTables` prefix (without its trailing two bytes) once, stopping before any
+/// marker or segment that extends past `prefix.len()` so each strip can resume from that point.
+fn walk_jpeg_prefix(prefix: &[u8]) -> (usize, JpegHeaderScan) {
+    let mut scan = JpegHeaderScan::default();
+    if prefix.len() < 2 {
+        return (2, scan);
+    }
+    if &prefix[..2] != b"\xff\xd8" {
+        scan.done = true;
+        scan.broken = true;
+        return (2, scan);
+    }
+    let stream = Spliced { prefix, suffix: &[] };
+    let at = walk_jpeg_markers(&stream, 2, &mut scan, true);
+    (at, scan)
+}
+
+fn finish_spliced_jpeg(prefix: &[u8], suffix: &[u8], resume_at: usize, prefix_scan: &JpegHeaderScan) -> Option<(u64, u64, u64, u64)> {
+    let stream = Spliced { prefix, suffix };
+    if prefix.len() < 2 && (stream.get(0) != Some(0xff) || stream.get(1) != Some(0xd8)) {
+        return None;
+    }
+    if prefix_scan.done {
+        return prefix_scan.finish();
+    }
+    let mut scan = prefix_scan.clone();
+    walk_jpeg_markers(&stream, resume_at, &mut scan, false);
+    scan.finish()
+}
+
+/// Walk markers in `stream` from `at`. When `prefix_only` is true, any marker or segment that
+/// needs bytes past `stream.len()` returns the offset to resume from once a strip is spliced on.
+fn walk_jpeg_markers(stream: &Spliced<'_>, mut at: usize, scan: &mut JpegHeaderScan, prefix_only: bool) -> usize {
+    let total = stream.len();
+    while !scan.done {
+        let marker_start = at;
+        let Some(first) = stream.get(at) else {
+            if !prefix_only {
+                scan.broken = true;
+                scan.done = true;
+            }
+            return marker_start;
+        };
+        if first != 0xFF {
+            scan.broken = true;
+            scan.done = true;
+            return marker_start;
+        }
+        while stream.get(at) == Some(0xFF) {
+            at += 1;
+        }
+        let Some(code) = stream.get(at) else {
+            if !prefix_only {
+                scan.broken = true;
+                scan.done = true;
+            }
+            return marker_start;
+        };
+        at += 1;
+        match code {
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            0xD9 => {
+                scan.done = true;
+                return at;
+            }
+            0xDA => {
+                let ns_at = at.saturating_add(2);
+                if prefix_only && ns_at >= total {
+                    return marker_start;
+                }
+                scan.scan_components = stream.get(ns_at);
+                scan.done = true;
+                return at;
+            }
+            _ => {}
+        }
+        let Some(len) = stream.be16(at) else {
+            if !prefix_only {
+                scan.broken = true;
+                scan.done = true;
+            }
+            return marker_start;
+        };
+        if len < 2 {
+            scan.broken = true;
+            scan.done = true;
+            return marker_start;
+        }
+        let Some(end) = at.checked_add(len) else {
+            scan.broken = true;
+            scan.done = true;
+            return marker_start;
+        };
+        let is_sof = matches!(code, 0xC0..=0xCF) && !matches!(code, 0xC4 | 0xC8 | 0xCC);
+        if end > total {
+            if prefix_only {
+                // A non-SOF segment whose length is already known can be skipped straight into the
+                // strip in O(1); a straddling SOF must be re-read once the strip supplies its tail.
+                return if is_sof { marker_start } else { end };
+            }
+            scan.broken = true;
+            scan.done = true;
+            return marker_start;
+        }
+        let seg_start = at + 2;
+        let seg_len = len - 2;
+        if is_sof && scan.first_sof.is_none() {
+            scan.first_sof = read_first_sof(stream, code, seg_start, seg_len);
+        }
+        if matches!(code, 0xC2 | 0xC6 | 0xCA | 0xCE) {
+            match read_progressive_coefficients(stream, seg_start, seg_len) {
+                Some(held) => scan.most_prog_coeffs = scan.most_prog_coeffs.max(held),
+                None => {
+                    scan.broken = true;
+                    scan.done = true;
+                    return marker_start;
+                }
+            }
+        }
+        at = end;
+    }
+    at
 }
 
 fn webp(bytes: &[u8], width: u32, height: u32) -> u64 {
