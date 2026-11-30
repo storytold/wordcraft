@@ -1340,3 +1340,1615 @@ fn mutation_legacy_debt_ratchet_rejects_post_cutoff_over_cap_and_stale_entries()
     let vs_stale = run_synthetic(&clean_grades, &clean_prov, &sample_registry(), &valid_debt, default_policy());
     assert!(vs_stale.iter().any(|v| v.invariant == "DEBT-STALE"), "{vs_stale:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Live-tree PROVENANCE bijection (208 entries) and ratcheted LEGACY_DEBT table
+// ---------------------------------------------------------------------------
+
+/// Hard ratchet ceiling on Error/Corrupt LEGACY_DEBT entries (matches log/8079-audit.md §4A).
+pub(crate) const LEGACY_DEBT_ERROR_CAP: usize = 18;
+/// Hard ratchet ceiling on non-Error companion LEGACY_DEBT entries
+/// (2 missing-record Warning/Observed rules W1–W2 + 22 DOCTYPE Warning/ByConstruction cells W6).
+pub(crate) const LEGACY_DEBT_COMPANION_CAP: usize = 24;
+/// No LEGACY_DEBT entry may carry an `added` date past this PR1 cutoff.
+pub(crate) const LEGACY_DEBT_CUTOFF: &str = "2026-11-30";
+/// Visible constant asserting the exact number of Warning-only `Basis::Interim` entries
+/// (7 unmeasured DOCTYPE matrix cells + 1 open-set `XML-DOCTYPE::unmeasured` fallback).
+pub(crate) const INTERIM_COUNT: usize = 8;
+
+const LIVE_POLICY: RatchetPolicy = RatchetPolicy {
+    cutoff_date: LEGACY_DEBT_CUTOFF,
+    error_cap: LEGACY_DEBT_ERROR_CAP,
+    companion_cap: LEGACY_DEBT_COMPANION_CAP,
+    expected_interim_count: Some(INTERIM_COUNT),
+};
+
+const PROVENANCE: &[ProvenanceEntry] = &[
+    ProvenanceEntry {
+        rule: "PKG-NOT-ZIP",
+        variant: "default",
+        basis: Basis::Construction { kind: ConstructionKind::UnreadableContainer, why: "input bytes cannot be opened as a ZIP container" },
+    },
+    ProvenanceEntry {
+        rule: "PKG-DUP-ENTRY",
+        variant: "default",
+        basis: Basis::Measured { probes: &["02-dup-entry"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "PKG-CASE-COLLISION",
+        variant: "default",
+        basis: Basis::Measured { probes: &["03-case-collision"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "PKG-NO-CONTENT-TYPES",
+        variant: "default",
+        basis: Basis::Construction { kind: ConstructionKind::MissingPackageManifest, why: "OPC package has no [Content_Types].xml manifest" },
+    },
+    ProvenanceEntry {
+        rule: "PKG-NO-MAIN",
+        variant: "default",
+        basis: Basis::Measured { probes: &["05-no-main"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "CT-UNDECLARED",
+        variant: "default",
+        basis: Basis::Measured { probes: &["06-ct-undeclared"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "CT-MAIN-TYPE",
+        variant: "default",
+        basis: Basis::Measured { probes: &["07-ct-main-type"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "CT-DUP-MAIN",
+        variant: "default",
+        basis: Basis::Measured { probes: &["small-valid-glossary-main-ct"], isolation: Isolation::CombinedSet, spec: Some("ECMA-376-1 §11.3.10") },
+    },
+    ProvenanceEntry { rule: "CT-DUP-DEFAULT", variant: "default", basis: Basis::Spec { citation: "OPC §7.2.3.2.1", tolerated_probes: &[] } },
+    ProvenanceEntry { rule: "CT-DUP-OVERRIDE", variant: "default", basis: Basis::Spec { citation: "OPC §7.2.3.2.1", tolerated_probes: &[] } },
+    ProvenanceEntry {
+        rule: "XML-MALFORMED",
+        variant: "default",
+        basis: Basis::Construction { kind: ConstructionKind::UnparseableXml, why: "main document part is not well-formed XML" },
+    },
+    ProvenanceEntry {
+        rule: "XML-UNDECLARED-PREFIX",
+        variant: "default",
+        basis: Basis::Construction {
+            kind: ConstructionKind::UnparseableXml,
+            why: "XML Namespaces 1.0 well-formedness violation (undeclared prefix)",
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-INVALID-CHAR",
+        variant: "default",
+        basis: Basis::Construction { kind: ConstructionKind::UnparseableXml, why: "XML 1.0 §2.2 illegal character or numeric character reference" },
+    },
+    ProvenanceEntry {
+        rule: "STRUCT-END-P",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.4.65") },
+    },
+    ProvenanceEntry {
+        rule: "MATH-PLACEMENT",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §22.1.2.77(b),(d),(e),(f), §22.1.2.78(b),(c),(d)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "COMMENT-RANGE-COUNT",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §17.13.4.4(a)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "BOOKMARK-COUNT",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §17.13.6(b)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "PERM-COUNT",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §17.13.7.1(b), §17.13.7.2(d)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "MOVE-RANGE-COUNT",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 Part 1 §17.13.5.24(a)") },
+    },
+    ProvenanceEntry {
+        rule: "NOTE-PR-LISTING",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.11.9") },
+    },
+    ProvenanceEntry {
+        rule: "NOTE-PR-DANGLING",
+        variant: "default",
+        basis: Basis::Inferred { rationale: "dead footnotePr/endnotePr configuration listing an undefined note id", field_report: None },
+    },
+    ProvenanceEntry {
+        rule: "PROTECTION-PASSWORD",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §17.15.1.93(c)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "HEADERSOURCE-PRESENT",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 Part 1 §17.14.16(a)") },
+    },
+    ProvenanceEntry {
+        rule: "CONTENTPART-TYPE",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 Part 1 §17.3.3.2(a)") },
+    },
+    ProvenanceEntry {
+        rule: "REL-DUP-ID",
+        variant: "default",
+        basis: Basis::Measured { probes: &["11-rel-dup-id"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "REL-DANGLING",
+        variant: "default",
+        basis: Basis::Measured { probes: &["12-rel-dangling"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "REL-TYPED",
+        variant: "default",
+        basis: Basis::Measured { probes: &["13-rel-typed"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "REL-REF-MISSING",
+        variant: "default",
+        basis: Basis::Inferred { rationale: "element-side counterpart of REL-DANGLING; unprobed on Word consumers", field_report: None },
+    },
+    ProvenanceEntry {
+        rule: "CT-MISMATCH",
+        variant: "default",
+        basis: Basis::Spec { citation: "ECMA-376-1 §11.3, §15.2 (15 unprobed fixed-relationship rows)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "ID-COMMENT-DUP",
+        variant: "default",
+        basis: Basis::Measured { probes: &["14-comment-dup"], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.13.4.2") },
+    },
+    ProvenanceEntry {
+        rule: "ID-COMMENT-REF",
+        variant: "default",
+        basis: Basis::Measured { probes: &["15-comment-ref"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "ID-DOCPR-DUP",
+        variant: "default",
+        basis: Basis::Measured { probes: &["16-docpr-dup"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "ID-BOOKMARK-DUP",
+        variant: "default",
+        basis: Basis::Measured { probes: &["17-bookmark-dup"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "BOOKMARK-UNPAIRED",
+        variant: "default",
+        basis: Basis::Inferred {
+            rationale: "unpaired bookmark markup inside comments.xml can hide comments",
+            field_report: Some("field reports of comments silently emptied"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "COMMENT-RANGE-UNPAIRED",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §17.13.4.3(a)-(b), §17.13.4.4(b)-(c)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry { rule: "PARAID-DUP", variant: "default", basis: Basis::Spec { citation: "MS-DOCX §2.6.2.3", tolerated_probes: &[] } },
+    ProvenanceEntry {
+        rule: "PARAID-VALUE",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-DOCX §2.6.2.3, §2.6.2.4", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "ID-REVISION-DUP",
+        variant: "default",
+        basis: Basis::Measured { probes: &["18-revision-dup"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry { rule: "NOTE-DUP", variant: "default", basis: Basis::Spec { citation: "ECMA-376-1 §17.11.10", tolerated_probes: &[] } },
+    ProvenanceEntry {
+        rule: "REF-NOTE",
+        variant: "default",
+        basis: Basis::Measured { probes: &["19-note-ref"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "REF-HEADER",
+        variant: "default",
+        basis: Basis::Measured { probes: &["20-header-ref"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "REF-STYLE",
+        variant: "default",
+        basis: Basis::Measured { probes: &["21-style-ref"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "STYLE-DUP-ID",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.7.4.17") },
+    },
+    ProvenanceEntry {
+        rule: "STYLE-DUP-NAME",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 §17.7.4.9(c)") },
+    },
+    ProvenanceEntry {
+        rule: "STYLE-RESERVED-NAME",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 §17.7.4.9(d)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "STYLE-RESERVED-ID",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 §17.7.4.17(a)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry { rule: "STYLE-COUNT", variant: "default", basis: Basis::Spec { citation: "MS-OI29500 §17.7.4.17(c)", tolerated_probes: &[] } },
+    ProvenanceEntry {
+        rule: "STYLE-ID-LENGTH",
+        variant: "default",
+        basis: Basis::Inferred {
+            rationale: "MS-OI29500 §17.7.4.17(b) says Word ignores styleIds over 253 chars; web applied 254-char id",
+            field_report: None,
+        },
+    },
+    ProvenanceEntry {
+        rule: "FONT-DUP-NAME",
+        variant: "default",
+        basis: Basis::Measured {
+            probes: &["probe-fontcase-mac", "probe-fontcase-web"],
+            isolation: Isolation::OneFactor,
+            spec: Some("MS-OI29500 §17.8.3.10(b)"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "PROP-DUP-NAME",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 §22.3.2.2(g)") },
+    },
+    ProvenanceEntry {
+        rule: "NUM-DANGLING",
+        variant: "default",
+        basis: Basis::Inferred { rationale: "compare/merge residue class with missing list numbering definition", field_report: None },
+    },
+    ProvenanceEntry {
+        rule: "COMMENTEX-LINK",
+        variant: "default",
+        basis: Basis::Inferred {
+            rationale: "broken commentEx/commentsIds link silently drops resolved state or reply threading",
+            field_report: None,
+        },
+    },
+    ProvenanceEntry {
+        rule: "FLD-UNBALANCED",
+        variant: "default",
+        basis: Basis::Measured { probes: &["22-fld-unbalanced"], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.16.18") },
+    },
+    ProvenanceEntry {
+        rule: "STRUCT-TC-NO-P",
+        variant: "default",
+        basis: Basis::Inferred {
+            rationale: "ECMA-376-1 §17.4.65 requires block content; web tolerated 23-tc-no-p while desktop repair prompts are reported in this family",
+            field_report: Some("desktop field reports in cell-structure family"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "STRUCT-DELTEXT",
+        variant: "default",
+        basis: Basis::Measured { probes: &["24-deltext"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "STRUCT-MOVE-UNPAIRED",
+        variant: "default",
+        basis: Basis::Measured { probes: &["25-move-unpaired"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "CUSTOMXML-SCHEMA",
+        variant: "default",
+        basis: Basis::Spec { citation: "MS-OI29500 (inline w:customXml inside revision or move wrapper)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "MEDIA-MAGIC",
+        variant: "default",
+        basis: Basis::Measured {
+            probes: &["26-media-magic", "probe-media-drawn-stub", "probe-media-drawn-text"],
+            isolation: Isolation::OneFactor,
+            spec: None,
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "unmeasured",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-MALFORMED",
+        variant: "reachable",
+        basis: Basis::Inferred { rationale: "reachable non-main malformed XML part; unprobed on Word consumers", field_report: None },
+    },
+    ProvenanceEntry {
+        rule: "XML-MALFORMED",
+        variant: "unused",
+        basis: Basis::Measured { probes: &["09-xml-malformed-unused"], isolation: Isolation::OneFactor, spec: None },
+    },
+    ProvenanceEntry {
+        rule: "CT-MISMATCH",
+        variant: "glossary",
+        basis: Basis::Measured { probes: &["small-valid-glossary-main-ct"], isolation: Isolation::CombinedSet, spec: Some("ECMA-376-1 §11.3.10") },
+    },
+    ProvenanceEntry {
+        rule: "CT-MISMATCH",
+        variant: "extension",
+        basis: Basis::Measured { probes: &["spelling-msword"], isolation: Isolation::CombinedSet, spec: Some("MS-DOCX §2.5") },
+    },
+    ProvenanceEntry {
+        rule: "MEDIA-MAGIC",
+        variant: "probed-warn",
+        basis: Basis::Measured {
+            probes: &["probe-media-drawn-jpeg", "probe-mediamagic-bin", "probe-mediamagic-text"],
+            isolation: Isolation::OneFactor,
+            spec: None,
+        },
+    },
+    ProvenanceEntry {
+        rule: "MEDIA-MAGIC",
+        variant: "unprobed-warn",
+        basis: Basis::Inferred { rationale: "unused non-PNG parts and unprobed usable alternate raster encodings", field_report: None },
+    },
+    ProvenanceEntry {
+        rule: "MEDIA-MAGIC",
+        variant: "unprobed-error",
+        basis: Basis::Inferred {
+            rationale: "drawn unusable payloads for non-PNG expected kinds or unprobed alternate-codec failures",
+            field_report: None,
+        },
+    },
+    ProvenanceEntry {
+        rule: "MATH-PLACEMENT",
+        variant: "prohibited-parent",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §22.1.2.77, §22.1.2.78 (prohibited direct parent)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "MATH-PLACEMENT",
+        variant: "stray-warn",
+        basis: Basis::Spec { citation: "MS-OI29500 Part 1 §22.1.2.77 (stray math outside m:oMath)", tolerated_probes: &[] },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-main-document-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-forms-main-document-internal-attlist"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-expa-main-document-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document/external-public",
+        basis: Basis::Measured { probes: &["doctype-b4-main-document-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "settings/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-settings-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "settings/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-forms-settings-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "settings/external-system",
+        basis: Basis::Measured { probes: &["doctype-forms-settings-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "settings/external-public",
+        basis: Basis::Measured { probes: &["doctype-b4-settings-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-styles-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-forms-styles-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles/external-system",
+        basis: Basis::Measured { probes: &["doctype-forms-styles-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles/external-public",
+        basis: Basis::Measured { probes: &["doctype-b4-styles-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles-with-effects/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-styles-with-effects-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles-with-effects/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-forms-styles-with-effects-internal-attlist"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles-with-effects/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-forms-styles-with-effects-external-system"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "styles-with-effects/external-public",
+        basis: Basis::Measured {
+            probes: &["doctype-b4-styles-with-effects-external-public"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "font-table/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-font-table-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "font-table/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-forms-font-table-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "font-table/external-system",
+        basis: Basis::Measured { probes: &["doctype-forms-font-table-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "font-table/external-public",
+        basis: Basis::Measured { probes: &["doctype-b4-font-table-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "theme/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-theme-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "theme/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-forms-theme-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "theme/external-system",
+        basis: Basis::Measured { probes: &["doctype-forms-theme-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "theme/external-public",
+        basis: Basis::Measured { probes: &["doctype-b4-theme-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "numbering/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-numbering-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "numbering/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-forms-numbering-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "numbering/external-system",
+        basis: Basis::Measured { probes: &["doctype-forms-numbering-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "numbering/external-public",
+        basis: Basis::Measured { probes: &["doctype-b4-numbering-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-header-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b1-header-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header/external-system",
+        basis: Basis::Measured { probes: &["doctype-b1-header-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-header-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-footer-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b1-footer-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer/external-system",
+        basis: Basis::Measured { probes: &["doctype-b1-footer-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-footer-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-footnotes-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b1-footnotes-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes/external-system",
+        basis: Basis::Measured { probes: &["doctype-b1-footnotes-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-footnotes-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-endnotes-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b1-endnotes-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes/external-system",
+        basis: Basis::Measured { probes: &["doctype-b1-endnotes-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-endnotes-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-comments-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b1-comments-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments/external-system",
+        basis: Basis::Measured { probes: &["doctype-b1-comments-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-comments-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "glossary/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-glossary-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "glossary/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b1-glossary-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "glossary/external-system",
+        basis: Basis::Measured { probes: &["doctype-b1-glossary-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "glossary/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-glossary-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-chart-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b1-chart-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart/external-system",
+        basis: Basis::Measured { probes: &["doctype-b1-chart-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-chart-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-iso-custom-xml-item-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-b1-custom-xml-item-internal-attlist"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-b1-custom-xml-item-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item/external-public",
+        basis: Basis::Measured {
+            probes: &["doctype-b3-custom-xml-item-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "core-properties/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-iso-core-properties-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "core-properties/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-b1-core-properties-internal-attlist"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "core-properties/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-b1-core-properties-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "core-properties/external-public",
+        basis: Basis::Measured {
+            probes: &["doctype-b3-core-properties-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-extended/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-comments-extended-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-extended/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-comments-extended-internal-attlist"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-extended/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-comments-extended-external-system"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-extended/external-public",
+        basis: Basis::Measured {
+            probes: &["doctype-b3-comments-extended-external-public"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-ids/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-comments-ids-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-ids/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b2a-comments-ids-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-ids/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-comments-ids-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-ids/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-comments-ids-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "people/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-closure-people-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "people/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b2a-people-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "people/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-people-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "people/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-people-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-data/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-diagram-data-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-data/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b2b-diagram-data-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-data/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2b-diagram-data-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-data/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-diagram-data-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "label-info/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-label-info-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "label-info/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b2a-label-info-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "label-info/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-label-info-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "label-info/external-public",
+        basis: Basis::Spec { citation: "OPC §9.1.2 (prohibits DTD in XML parts)", tolerated_probes: &["doctype-b3-label-info-external-public"] },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "web-extension/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-web-extension-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "web-extension/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-web-extension-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "web-extension/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-web-extension-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "web-extension/external-public",
+        basis: Basis::Spec { citation: "OPC §9.1.2 (prohibits DTD in XML parts)", tolerated_probes: &["doctype-b3-web-extension-external-public"] },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/internal-entity",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-closure-diagram-layout-internal-entity"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/internal-attlist",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-forms-diagram-layout-internal-attlist"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/external-system",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)", tolerated_probes: &["doctype-b2b-diagram-layout-external-system"]
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/external-public",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/internal-entity",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-closure-diagram-colors-internal-entity"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/internal-attlist",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-forms-diagram-colors-internal-attlist"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/external-system",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)", tolerated_probes: &["doctype-b2b-diagram-colors-external-system"]
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/external-public",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/internal-entity",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-closure-diagram-quickstyle-internal-entity"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/internal-attlist",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-forms-diagram-quickstyle-internal-attlist"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/external-system",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-b2b-diagram-quickstyle-external-system"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/external-public",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/internal-entity",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/internal-attlist",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/external-system",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/external-public",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-closure-xhtml-altchunk-external-public"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "package-rels/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-package-rels-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "package-rels/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-iso-package-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "package-rels/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-package-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "package-rels/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-package-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document-rels/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-iso-main-document-rels-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document-rels/internal-attlist",
+        basis: Basis::Interim { owes: "#7735", added: "2026-11-30", spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document-rels/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-main-document-rels-external-system"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document-rels/external-public",
+        basis: Basis::Measured {
+            probes: &["doctype-b3-main-document-rels-external-public"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart-rels/internal-entity",
+        basis: Basis::Measured { probes: &["doctype-iso-chart-rels-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart-rels/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-iso-chart-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart-rels/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-chart-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "chart-rels/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-chart-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item-rels/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-iso-custom-xml-item-rels-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item-rels/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-iso-custom-xml-item-rels-internal-attlist"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item-rels/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-custom-xml-item-rels-external-system"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item-rels/external-public",
+        basis: Basis::Measured {
+            probes: &["doctype-b3-custom-xml-item-rels-external-public"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header-rels/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-header-rels-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header-rels/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b2a-header-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header-rels/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-header-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "header-rels/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-header-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer-rels/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-footer-rels-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer-rels/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-b2a-footer-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer-rels/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-footer-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footer-rels/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-footer-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes-rels/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-endnotes-rels-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes-rels/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-endnotes-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes-rels/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-endnotes-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "endnotes-rels/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-endnotes-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-rels/internal-entity",
+        basis: Basis::Measured {
+            probes: &["doctype-closure-comments-rels-internal-entity"],
+            isolation: Isolation::OneFactor,
+            spec: Some("OPC §9.1.2"),
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-rels/internal-attlist",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-comments-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-rels/external-system",
+        basis: Basis::Measured { probes: &["doctype-b2a-comments-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "comments-rels/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-comments-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes-rels/internal-entity",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)", tolerated_probes: &["doctype-iso-footnotes-rels-internal-entity"]
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes-rels/internal-attlist",
+        basis: Basis::Spec {
+            citation: "OPC §9.1.2 (prohibits DTD in XML parts)",
+            tolerated_probes: &["doctype-iso-footnotes-rels-internal-attlist"],
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes-rels/external-system",
+        basis: Basis::Measured {
+            probes: &["doctype-b2a-footnotes-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
+        },
+    },
+    ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes-rels/external-public",
+        basis: Basis::Measured { probes: &["doctype-b3-footnotes-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    },
+];
+
+const LEGACY_DEBT: &[LegacyDebtEntry] = &[
+    LegacyDebtEntry {
+        rule: "REL-REF-MISSING",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnInferred,
+        reason: "audit §4A #1: Error/Inferred (I4 violation); PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "STRUCT-TC-NO-P",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnInferred,
+        reason: "audit §4A #2: Error/Inferred (I4 violation; web probe 23-tc-no-p tolerated); PR3 measure desktop or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "XML-MALFORMED",
+        variant: "reachable",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnInferred,
+        reason: "audit §4A #3: reachable non-main malformed part Error/Inferred (I4 violation); PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "MATH-PLACEMENT",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #4: Error/MsDocumented Batch-b6-probed branches; PR2 backfill Batch b6 to Measured",
+    },
+    LegacyDebtEntry {
+        rule: "MATH-PLACEMENT",
+        variant: "prohibited-parent",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #5: Error/MsDocumented unprobed prohibited-parent branches; PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "COMMENT-RANGE-COUNT",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #6: Error/MsDocumented with no probe; PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "CT-MISMATCH",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #7: Error/MsDocumented on 15 unprobed FIXED_REL_CONTENT_TYPES rows; PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "NOTE-DUP",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #8: Error/MsDocumented with no probe; PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "CUSTOMXML-SCHEMA",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #9: Error/MsDocumented with no probe; PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "CT-DUP-DEFAULT",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #10: reclassified from ByConstruction to MsDocumented (OPC §7.2.3.2.1); PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "CT-DUP-OVERRIDE",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "audit §4A #11: reclassified from ByConstruction to MsDocumented (OPC §7.2.3.2.1); PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "STRUCT-END-P",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4A #12: Error/Observed missing EVIDENCE.md record (fixture 32/33); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "MOVE-RANGE-COUNT",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4A #13: Error/Observed missing EVIDENCE.md record (Batch b6 + Batch Mac-2); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "NOTE-PR-LISTING",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4A #14: Error/Observed missing EVIDENCE.md record (Batch b6 + Batch Mac-2); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "HEADERSOURCE-PRESENT",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4A #15: Error/Observed missing EVIDENCE.md record (Batch b6); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "CONTENTPART-TYPE",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4A #16: Error/Observed missing EVIDENCE.md record (Batch b6); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "PROP-DUP-NAME",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4A #17: Error/Observed missing EVIDENCE.md record (Batch 5); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "MEDIA-MAGIC",
+        variant: "unprobed-error",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnInferred,
+        reason: "audit §4A #18: unprobed non-PNG expected kinds / alternate codec errors split from PNG probe; PR3 measure or downgrade",
+    },
+    LegacyDebtEntry {
+        rule: "STYLE-DUP-ID",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4B W1: Warning/Observed missing EVIDENCE.md record (Batch 5); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "STYLE-DUP-NAME",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "audit §4B W2: Warning/Observed missing EVIDENCE.md record (Batch 5); PR2 backfill",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "unmeasured",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "open-set DOCTYPE fallback keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "label-info/external-public",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "web-extension/external-public",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/internal-entity",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/internal-attlist",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/external-system",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-layout/external-public",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "unmeasured DOCTYPE matrix cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/internal-entity",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/internal-attlist",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/external-system",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-colors/external-public",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "unmeasured DOCTYPE matrix cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/internal-entity",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/internal-attlist",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/external-system",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "diagram-quickstyle/external-public",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "unmeasured DOCTYPE matrix cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/internal-entity",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "unmeasured DOCTYPE matrix cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/internal-attlist",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "unmeasured DOCTYPE matrix cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/external-system",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "unmeasured DOCTYPE matrix cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "xhtml-altchunk/external-public",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document-rels/internal-attlist",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "unmeasured DOCTYPE matrix cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes-rels/internal-entity",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "footnotes-rels/internal-attlist",
+        tracking_issue: "#7735",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
+    },
+];
+
+#[test]
+fn live_tree_evidence_grades_satisfy_all_invariants() {
+    let grades = collect_live_grades();
+    let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let violations = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, LEGACY_DEBT, LIVE_POLICY, root);
+    assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
+    assert_eq!(PROVENANCE.len(), 208);
+    assert_eq!(LEGACY_DEBT.len(), LEGACY_DEBT_ERROR_CAP + LEGACY_DEBT_COMPANION_CAP);
+}
+
+#[test]
+fn live_tree_excludes_historical_dtd_attlist_from_measured() {
+    // Verify dtd-attlist.docx is recorded in evidence.json with Control::NotApplicable and
+    // rejected if any provenance entry tries to claim it as Measured.
+    let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let rec = registry
+        .records
+        .iter()
+        .find(|r| r.id == "doctype-historical-dtd-attlist-excluded")
+        .expect("historical dtd-attlist.docx exclusion must be recorded");
+    assert_eq!(rec.control, Control::NotApplicable);
+    let grades = [GradeEntry {
+        rule: "XML-DOCTYPE".into(),
+        variant: "main-document-rels/internal-attlist".into(),
+        severity: Severity::Error,
+        evidence: Evidence::Observed,
+    }];
+    let prov = [ProvenanceEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document-rels/internal-attlist",
+        basis: Basis::Measured { probes: &["doctype-historical-dtd-attlist-excluded"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+    }];
+    let vs = check_grades(&grades, &prov, &registry, EVIDENCE_MD, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert!(vs.iter().any(|v| v.invariant == "I1b-NOT-JUDGEABLE"), "{vs:?}");
+}
