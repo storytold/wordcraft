@@ -499,6 +499,13 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         (_, true) => avail - total - start_offset,
         (_, false) => start_offset,
     };
+    // The reading view has no margin to hang a negative indent into: keep the table inside the column (#8020).
+    // The clamp also pulls in an over-large positive indent. A table wider than the column keeps its start edge.
+    let x = if ctx.opts.view == crate::ViewMode::Read {
+        if total > avail { if rtl { avail - total } else { 0.0 } } else { x.clamp(0.0, avail - total) }
+    } else {
+        x
+    };
     TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x }
 }
 
@@ -1520,7 +1527,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
 /// The list level `p` is in, for its indents (without counting it: measuring isn't laying out).
 fn list_level(ctx: &Ctx, p: &Paragraph) -> Option<wordcraft_doc::numbering::Level> {
     let n = p.props.numbering.or_else(|| ctx.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
-    ctx.doc.numbering.level(n.num, n.level).cloned()
+    ctx.numbering.level(n.num, n.level).cloned()
 }
 
 /// A width to lay a paragraph out in so that only its own line breaks end lines.
