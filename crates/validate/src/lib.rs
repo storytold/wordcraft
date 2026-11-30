@@ -6355,6 +6355,121 @@ mod budget_tests {
     }
 
     #[test]
+    fn alternate_content_requires_established_mc_identity_and_withholds_unresolved() {
+        let mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        let ns = format!(r#"xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{mc}" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#);
+        let run = |dtd: &str, body_attrs: &str, body: &str| {
+            document_check_report(&tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                (
+                    "word/document.xml",
+                    format!(r#"<?xml version="1.0"?>{dtd}<w:document {ns}><w:body {body_attrs}>{body}</w:body></w:document>"#).into_bytes(),
+                ),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ]))
+        };
+        let rules = |report: &Report| report.findings.iter().map(|f| f.rule).collect::<Vec<_>>();
+        let has_mc_note = |report: &Report| report.coverage_notes.iter().any(|n| n.contains("contains mc:AlternateContent"));
+        let internal = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY other "urn:other"><!ENTITY mcns "{mc}"><!ENTITY year "2006"><!ENTITY wrong "2099"><!ENTITY inner "urn:other"><!ENTITY chain "&inner;">]>"#
+        );
+
+        // 1. Foreign entity spellings (named prefix, default xmlns, inherited prefix, shadowing `mc:`, partial interpolation)
+        //    must NEVER be promoted to MC and must let wrapped checks fire identically to literal `urn:other`.
+        for (label, body_attrs, wrapper) in [
+            ("named entity", "", r#"<x:AlternateContent xmlns:x="&other;"><w:p/></x:AlternateContent>"#),
+            ("default xmlns entity", "", r#"<AlternateContent xmlns="&other;"><w:p/></AlternateContent>"#),
+            ("inherited entity", r#"xmlns:x="&other;""#, r#"<x:AlternateContent><w:p/></x:AlternateContent>"#),
+            ("shadowing mc prefix", "", r#"<mc:AlternateContent xmlns:mc="&other;"><w:p/></mc:AlternateContent>"#),
+            ("shadowing outer mc entity", r#"xmlns:x="&mcns;""#, r#"<x:AlternateContent xmlns:x="&other;"><w:p/></x:AlternateContent>"#),
+            (
+                "partial entity wrong year",
+                "",
+                r#"<x:AlternateContent xmlns:x="http://schemas.openxmlformats.org/markup-compatibility/&wrong;"><w:p/></x:AlternateContent>"#,
+            ),
+        ] {
+            let cell = run(&internal, body_attrs, &format!("<w:tbl><w:tr><w:tc>{wrapper}</w:tc></w:tr></w:tbl>"));
+            assert_eq!((rules(&cell), cell.verdict), (vec!["STRUCT-TC-NO-P"], Verdict::Fail), "{label}: {cell:?}");
+            assert!(!has_mc_note(&cell), "{label}: must not emit MC note: {cell:?}");
+        }
+        let link = run(&internal, "", r#"<mc:AlternateContent xmlns:mc="&other;"><w:p><w:hyperlink r:id="rAbsent"/></w:p></mc:AlternateContent>"#);
+        assert_eq!((rules(&link), link.verdict), (vec!["REL-REF-MISSING"], Verdict::Fail), "{link:?}");
+        assert!(!has_mc_note(&link), "{link:?}");
+
+        // 2. Genuine MC via default xmlns, inherited prefix, shadowing foreign outer, and partial entity interpolation all work as MC.
+        for (label, body_attrs, wrapper) in [
+            ("default xmlns mc", "", r#"<AlternateContent xmlns="&mcns;"><Choice Requires="w14"><w:p/></Choice></AlternateContent>"#),
+            ("inherited mc", r#"xmlns:x="&mcns;""#, r#"<x:AlternateContent><x:Choice Requires="w14"><w:p/></x:Choice></x:AlternateContent>"#),
+            (
+                "shadowing outer foreign",
+                r#"xmlns:x="&other;""#,
+                r#"<x:AlternateContent xmlns:x="&mcns;"><x:Choice Requires="w14"><w:p/></x:Choice></x:AlternateContent>"#,
+            ),
+            (
+                "partial entity mc",
+                "",
+                r#"<x:AlternateContent xmlns:x="http://schemas.openxmlformats.org/markup-compatibility/&year;"><x:Choice Requires="w14"><w:p/></x:Choice></x:AlternateContent>"#,
+            ),
+        ] {
+            let cell = run(&internal, body_attrs, &format!("<w:tbl><w:tr><w:tc>{wrapper}</w:tc></w:tr></w:tbl>"));
+            assert_eq!((rules(&cell), cell.verdict), (vec![], Verdict::Pass), "{label}: {cell:?}");
+            assert!(has_mc_note(&cell), "{label}: expected MC note: {cell:?}");
+        }
+
+        // 3. Truly unresolved AlternateContent (external DTD or nested entity chain) is NEVER promoted to MC and NEVER passes silently:
+        //    dependent checks are withheld as Incomplete, while independent findings still stand.
+        let external = r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#;
+        for (label, dtd, attr) in [
+            ("external DTD named", external, r#"xmlns:x="&ext;""#),
+            ("external DTD default", external, r#"xmlns="&ext;""#),
+            ("nested entity chain", internal.as_str(), r#"xmlns:x="&chain;""#),
+        ] {
+            let tag = if attr.starts_with("xmlns=") { "AlternateContent" } else { "x:AlternateContent" };
+            let cell = run(dtd, "", &format!("<w:tbl><w:tr><w:tc><{tag} {attr}><w:p/></{tag}></w:tc></w:tr></w:tbl>"));
+            assert_eq!((rules(&cell), cell.verdict), (vec![], Verdict::Incomplete), "{label} cell: {cell:?}");
+            assert!(!has_mc_note(&cell), "{label} cell: must not claim MC: {cell:?}");
+
+            let end_p = run(dtd, "", &format!("<w:tbl><w:tr><w:tc><w:tbl/><{tag} {attr}/></w:tc></w:tr></w:tbl>"));
+            assert_eq!((rules(&end_p), end_p.verdict), (vec![], Verdict::Incomplete), "{label} end-p: {end_p:?}");
+            assert!(!has_mc_note(&end_p), "{label} end-p: {end_p:?}");
+
+            let link = run(dtd, "", &format!(r#"<{tag} {attr}><w:p><w:hyperlink r:id="rAbsent"/></w:p></{tag}>"#));
+            assert_eq!((rules(&link), link.verdict), (vec![], Verdict::Incomplete), "{label} link: {link:?}");
+            assert!(!has_mc_note(&link), "{label} link: {link:?}");
+
+            let del = run(dtd, "", &format!("<{tag} {attr}><w:p><w:r><w:delText/></w:r></w:p></{tag}>"));
+            assert_eq!((rules(&del), del.verdict), (vec![], Verdict::Incomplete), "{label} del: {del:?}");
+            assert!(!has_mc_note(&del), "{label} del: {del:?}");
+
+            // Independent defect outside the unresolved wrapper still fires Fail.
+            let indep = run(dtd, "", &format!(r#"<{tag} {attr}><w:p/></{tag}><w:tbl><w:tr><w:tc><w:tcPr/></w:tc></w:tr></w:tbl>"#));
+            assert_eq!((rules(&indep), indep.verdict), (vec!["STRUCT-TC-NO-P"], Verdict::Fail), "{label} indep: {indep:?}");
+        }
+
+        // 4. paraId repeats across literal mc:Choice/mc:Fallback inside an UNRESOLVED AlternateContent are undecided (Incomplete),
+        //    whereas two repeats in the SAME branch still fire PARAID-DUP.
+        let pid = r#"<w:p w14:paraId="00000012"/>"#;
+        let across = run(
+            external,
+            "",
+            &format!(
+                r#"<x:AlternateContent xmlns:x="&ext;"><mc:Choice Requires="w14">{pid}</mc:Choice><mc:Fallback>{pid}</mc:Fallback></x:AlternateContent>"#
+            ),
+        );
+        assert_eq!((rules(&across), across.verdict), (vec![], Verdict::Incomplete), "{across:?}");
+        assert!(!has_mc_note(&across), "{across:?}");
+
+        let same_branch = run(
+            external,
+            "",
+            &format!(r#"<x:AlternateContent xmlns:x="&ext;"><mc:Choice Requires="w14">{pid}{pid}</mc:Choice></x:AlternateContent>"#),
+        );
+        // PARAID-DUP is a Warning, so the established duplicate fires while the unresolved wrapper keeps Incomplete.
+        assert_eq!((rules(&same_branch), same_branch.verdict), (vec!["PARAID-DUP"], Verdict::Incomplete), "{same_branch:?}");
+    }
+
+    #[test]
     fn auxiliary_joins_are_decided_per_family_and_per_value() {
         let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
         let dtd = |root: &str| format!(r#"<!DOCTYPE {root} [<!ENTITY year "2006"><!ENTITY a "A"><!ENTITY one "1">]>"#);
