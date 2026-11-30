@@ -591,14 +591,16 @@ fn all_section_parts_text_only(parts: &BTreeMap<u32, wordcraft_doc::Part>, secti
 ///   a shared part, or splitting a shared part).
 /// - Each paired part exists with the expected kind and has identical content (`op == rp`,
 ///   catches header/footer text or formatting edits).
+///
+/// Returns the established `orig_id -> rev_id` bijection when all slots match, or `None`.
 fn headers_and_footers_identical(
     orig_parts: &BTreeMap<u32, wordcraft_doc::Part>,
     orig_sections: &[&wordcraft_doc::SectionProps],
     rev_parts: &BTreeMap<u32, wordcraft_doc::Part>,
     rev_sections: &[&wordcraft_doc::SectionProps],
-) -> bool {
+) -> Option<BTreeMap<u32, u32>> {
     if orig_sections.len() != rev_sections.len() {
-        return false;
+        return None;
     }
     let mut orig_to_rev: BTreeMap<u32, u32> = BTreeMap::new();
     let mut rev_to_orig: BTreeMap<u32, u32> = BTreeMap::new();
@@ -617,27 +619,65 @@ fn headers_and_footers_identical(
                 (Some(oid), Some(rid)) => {
                     if let Some(&mapped) = orig_to_rev.get(&oid) {
                         if mapped != rid {
-                            return false;
+                            return None;
                         }
                     } else {
                         if rev_to_orig.contains_key(&rid) {
-                            return false;
+                            return None;
                         }
                         let (Some(op), Some(rp)) = (orig_parts.get(&oid), rev_parts.get(&rid)) else {
-                            return false;
+                            return None;
                         };
                         if op.kind != kind || rp.kind != kind || op != rp {
-                            return false;
+                            return None;
                         }
                         orig_to_rev.insert(oid, rid);
                         rev_to_orig.insert(rid, oid);
                     }
                 }
-                _ => return false,
+                _ => return None,
             }
         }
     }
-    true
+    Some(orig_to_rev)
+}
+
+/// Map an optional document-local header/footer part ID through `orig_to_rev`, returning `None`
+/// if an explicit ID is absent from the bijection.
+fn map_part_slot(slot: Option<u32>, orig_to_rev: &BTreeMap<u32, u32>) -> Option<Option<u32>> {
+    match slot {
+        None => Some(None),
+        Some(id) => orig_to_rev.get(&id).copied().map(Some),
+    }
+}
+
+/// Map a section's header or footer slot IDs through `orig_to_rev`.
+fn map_header_set(set: wordcraft_doc::section::HeaderSet, orig_to_rev: &BTreeMap<u32, u32>) -> Option<wordcraft_doc::section::HeaderSet> {
+    Some(wordcraft_doc::section::HeaderSet {
+        default: map_part_slot(set.default, orig_to_rev)?,
+        first: map_part_slot(set.first, orig_to_rev)?,
+        even: map_part_slot(set.even, orig_to_rev)?,
+    })
+}
+
+/// Whether two paragraphs are equal modulo the document-local header/footer part-ID bijection
+/// `orig_to_rev` already established by [`headers_and_footers_identical`]. Text, runs, paragraph
+/// properties, mark, inline objects, section page setup, and section revision state are still
+/// compared strictly.
+fn paras_equal_modulo_section_parts(orig: &Paragraph, rev: &Paragraph, orig_to_rev: &BTreeMap<u32, u32>) -> bool {
+    if orig.text != rev.text || orig.runs != rev.runs || orig.props != rev.props || orig.mark != rev.mark || orig.objects != rev.objects {
+        return false;
+    }
+    match (orig.section.as_deref(), rev.section.as_deref()) {
+        (None, None) => true,
+        (Some(os), Some(rs)) => {
+            let (Some(headers), Some(footers)) = (map_header_set(os.headers, orig_to_rev), map_header_set(os.footers, orig_to_rev)) else {
+                return false;
+            };
+            wordcraft_doc::SectionProps { headers, footers, ..os.clone() } == *rs
+        }
+        _ => false,
+    }
 }
 
 /// Whether a paragraph carries any tracked revision metadata (on runs, paragraph mark, paragraph
@@ -726,13 +766,12 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
 
     // Condition 5 (header/footer identity): every section's 6 slots match identically by part
     // identity (1-to-1 bijection) and part content across both documents.
-    if !headers_and_footers_identical(&doc.parts, &orig_sections, &revised.parts, &rev_sections) {
-        return None;
-    }
+    let orig_to_rev = headers_and_footers_identical(&doc.parts, &orig_sections, &revised.parts, &rev_sections)?;
 
     // Condition 6 (no terminal-paragraph involvement): the relocation span must not reach the
-    // final paragraph, and the final paragraph itself must be matched, unchanged, and free of
-    // tracked revisions (otherwise the base resolver cannot remove a marked terminal paragraph).
+    // final paragraph, and the final paragraph itself must be matched, unchanged (modulo the
+    // established header/footer part-ID bijection), and free of tracked revisions (otherwise the
+    // base resolver cannot remove a marked terminal paragraph).
     let last_idx = origins.len().checked_sub(1)?;
     if hi >= last_idx {
         return None;
@@ -740,7 +779,9 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
     let BlockOrigin::Matched { orig_para: last_orig, rev_para: last_rev } = *origins.get(last_idx)? else {
         return None;
     };
-    if last_orig != last_rev || out.get(last_idx).and_then(|b| b.as_para()).is_none_or(para_has_revisions) {
+    if !paras_equal_modulo_section_parts(last_orig, last_rev, &orig_to_rev)
+        || out.get(last_idx).and_then(|b| b.as_para()).is_none_or(para_has_revisions)
+    {
         return None;
     }
 
