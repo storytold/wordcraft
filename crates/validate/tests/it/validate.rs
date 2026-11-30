@@ -336,7 +336,7 @@ fn ct_dup_default() {
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "CT-DUP-DEFAULT", Some("[Content_Types].xml"));
     assert_eq!(f.severity, Severity::Error);
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::ByConstruction);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::MsDocumented);
 }
 
 #[test]
@@ -347,7 +347,9 @@ fn ct_dup_override() {
     d.set("[Content_Types].xml", ct);
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
-    assert_finding(&report, "CT-DUP-OVERRIDE", Some("[Content_Types].xml"));
+    let f = assert_finding(&report, "CT-DUP-OVERRIDE", Some("[Content_Types].xml"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::MsDocumented);
 }
 
 #[test]
@@ -1754,6 +1756,7 @@ fn bookmark_unpaired_in_comments() {
     assert_eq!(report.verdict, Verdict::Pass);
     let f = assert_finding(&report, "BOOKMARK-UNPAIRED", Some("word/comments.xml"));
     assert_eq!(f.severity, Severity::Warning);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
 }
 
 #[test]
@@ -3730,8 +3733,39 @@ fn media_magic_keeps_the_error_for_a_hyperlink_to_an_image_relationship() {
 fn media_magic_calibration_retains_the_picture_error() {
     let report = validate_bytes(include_bytes!("../../corpus/calibration/26-media-magic.docx"));
     assert_eq!(report.verdict, Verdict::Fail);
-    assert_eq!(assert_finding(&report, "MEDIA-MAGIC", Some("word/media/image1.png")).severity, Severity::Error);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/image1.png"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed);
     assert!(has(&report, "NOTE-PR-LISTING"));
+}
+
+#[test]
+fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
+    // Unprobed expected kind (JPEG declared, unusable text bytes, drawn) keeps Error severity
+    // with an Inferred stamp rather than claiming an Observed probe.
+    let mut drawn_jpg = Doc::minimal();
+    drawn_jpg.set("[Content_Types].xml", content_types_xml(&[("jpg", "image/jpeg")], &[]));
+    drawn_jpg.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_jpg.set("word/media/pic.jpg", b"not a jpeg file".to_vec());
+    drawn_jpg.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.jpg"/>"#,
+    );
+    let report = validate(&drawn_jpg);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.jpg"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
+
+    // Unused JPEG keeps Warning severity with an Inferred stamp (only PNG unused was probed).
+    let mut unused_jpg = Doc::minimal();
+    unused_jpg.set("[Content_Types].xml", content_types_xml(&[("jpg", "image/jpeg")], &[]));
+    unused_jpg.set("word/media/pic.jpg", b"not a jpeg file".to_vec());
+    unused_jpg.set_doc_rels(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.jpg"/>"#,
+    );
+    let report = validate(&unused_jpg);
+    assert_eq!(report.verdict, Verdict::Pass);
+    let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.jpg"));
+    assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
 }
 
 #[test]

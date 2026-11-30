@@ -221,9 +221,9 @@ pub(crate) const CT_UNDECLARED: RuleSpec = RuleSpec { id: "CT-UNDECLARED", sever
 /// Observed: Word web refuses.
 pub(crate) const CT_MAIN_TYPE: RuleSpec = RuleSpec { id: "CT-MAIN-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CT-DUP-DEFAULT`: two Default entries for one extension (case-insensitive), OPC §7.2.3.2.1.
-pub(crate) const CT_DUP_DEFAULT: RuleSpec = RuleSpec { id: "CT-DUP-DEFAULT", severity: Severity::Error, evidence: Evidence::ByConstruction };
+pub(crate) const CT_DUP_DEFAULT: RuleSpec = RuleSpec { id: "CT-DUP-DEFAULT", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `CT-DUP-OVERRIDE`: two Override entries for one part name (case-insensitive), OPC §7.2.3.2.1.
-pub(crate) const CT_DUP_OVERRIDE: RuleSpec = RuleSpec { id: "CT-DUP-OVERRIDE", severity: Severity::Error, evidence: Evidence::ByConstruction };
+pub(crate) const CT_DUP_OVERRIDE: RuleSpec = RuleSpec { id: "CT-DUP-OVERRIDE", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `XML-DOCTYPE`: a declaration in an XML part's original prolog. Consumer outcomes are
 /// recorded in corpus/EVIDENCE.md. See the observation contract for grading.
 pub(crate) const XML_DOCTYPE: RuleSpec = RuleSpec { id: "XML-DOCTYPE", severity: Severity::Error, evidence: Evidence::Observed };
@@ -275,9 +275,9 @@ pub(crate) const ID_DOCPR_DUP: RuleSpec = RuleSpec { id: "ID-DOCPR-DUP", severit
 /// `ID-BOOKMARK-DUP`: duplicate `w:bookmarkStart` ids. Observed (web): tolerated, Warning.
 pub(crate) const ID_BOOKMARK_DUP: RuleSpec = RuleSpec { id: "ID-BOOKMARK-DUP", severity: Severity::Warning, evidence: Evidence::Observed };
 /// `BOOKMARK-UNPAIRED`: a `w:bookmarkStart` with no matching `w:bookmarkEnd` (same id, same part)
-/// or vice versa, in any story part including comments. Observed: field reports of bookmark markup
-/// inside comments.xml silently emptying/hiding the comments.
-pub(crate) const BOOKMARK_UNPAIRED: RuleSpec = RuleSpec { id: "BOOKMARK-UNPAIRED", severity: Severity::Warning, evidence: Evidence::Observed };
+/// or vice versa, in any story part including comments. Inferred from field reports of bookmark
+/// markup inside comments.xml silently emptying/hiding the comments (no oracle probe on record).
+pub(crate) const BOOKMARK_UNPAIRED: RuleSpec = RuleSpec { id: "BOOKMARK-UNPAIRED", severity: Severity::Warning, evidence: Evidence::Inferred };
 /// `COMMENT-RANGE-UNPAIRED`: a `w:commentRangeStart` with no matching
 /// `w:commentRangeEnd` (same id, same part) or vice versa, in the parts
 /// where Word honours ranges — the main and glossary stories, outside
@@ -583,8 +583,15 @@ pub(crate) const CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATC
 /// `CT-MISMATCH` on the three MS-DOCX extension pairings (`commentsExtended`, `commentsIds`, `people`)
 /// backed by the combined A/B probe (`spelling-msword.docx` vs `spelling-ooxml.docx`).
 pub(crate) const CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::Observed };
-/// `MEDIA-MAGIC` Warning branch for unused images and usable alternate encodings (split in PR1).
-pub(crate) const MEDIA_MAGIC_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `MEDIA-MAGIC` probed Warning branch: unused PNG-declared parts (`probe-mediamagic-bin`/`text`)
+/// and drawn valid JPEG payloads in PNG-declared parts (`probe-media-drawn-jpeg`).
+pub(crate) const MEDIA_MAGIC_PROBED_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `MEDIA-MAGIC` unprobed Warning branch: unused non-PNG parts and unprobed usable alternate
+/// raster encodings (`Gif`/`Bmp`/`WebP`/`Tiff` or non-PNG expected kinds).
+pub(crate) const MEDIA_MAGIC_UNPROBED_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `MEDIA-MAGIC` unprobed Error branch: drawn unusable payloads for non-PNG expected kinds
+/// (`jpeg`/`gif`/`bmp`/`tiff`) or unprobed alternate-codec failures.
+pub(crate) const MEDIA_MAGIC_UNPROBED_ERROR: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 /// `MATH-PLACEMENT` Error branch for `m:oMath` / `m:oMathPara` direct child of a prohibited parent
 /// (unprobed even in Batch b6; MS-OI29500 Part 1 §22.1.2.77/78).
 pub(crate) const MATH_PLACEMENT_PROHIBITED_PARENT: SiteGrade =
@@ -602,7 +609,9 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
     ("unused", &XML_MALFORMED_UNUSED),
     ("glossary", &CT_MISMATCH_GLOSSARY),
     ("extension", &CT_MISMATCH_EXTENSION),
-    ("warn", &MEDIA_MAGIC_WARN),
+    ("probed-warn", &MEDIA_MAGIC_PROBED_WARN),
+    ("unprobed-warn", &MEDIA_MAGIC_UNPROBED_WARN),
+    ("unprobed-error", &MEDIA_MAGIC_UNPROBED_ERROR),
     ("prohibited-parent", &MATH_PLACEMENT_PROHIBITED_PARENT),
     ("stray-warn", &MATH_PLACEMENT_STRAY_WARN),
 ];
@@ -4696,8 +4705,11 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             continue;
         }
         let unused = drawing_targets.get_or_insert_with(|| possible_drawing_targets(pkg, xml)).as_ref().is_some_and(|targets| targets.missing(&l));
-        let warn = unused
-            || match codecs::detect(bytes) {
+        let detected = if unused { None } else { codecs::detect(bytes) };
+        let usable_alternate = if unused {
+            false
+        } else {
+            match detected {
                 Some(format) if !format.caps().read => {
                     acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
                     false
@@ -4737,15 +4749,24 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     }
                 },
                 None => false,
-            };
-        if warn {
+            }
+        };
+        if unused || usable_alternate {
             // Save one extra Warning to exercise the existing overflow path. Emit Errors first
             // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
+            // Only unused PNG (`probe-mediamagic-bin`/`text`) and drawn valid JPEG in a PNG-declared
+            // part (`probe-media-drawn-jpeg`) are backed by oracle probes in corpus/EVIDENCE.md.
+            let grade =
+                if kind == "png" && (unused || detected == Some(Format::Jpeg)) { &MEDIA_MAGIC_PROBED_WARN } else { &MEDIA_MAGIC_UNPROBED_WARN };
             if warnings.len() <= acc.limits.findings_per_rule {
-                warnings.push((e, kind));
+                warnings.push((e, kind, grade));
             }
-        } else {
+        } else if kind == "png" && (detected.is_none() || detected == Some(Format::Jpeg)) {
+            // Probed: PNG-declared JPEG stub (`26-media-magic`, `probe-media-drawn-stub`) and text
+            // payload (`probe-media-drawn-text`) lost the drawn picture on Word for the web.
             acc.add(&MEDIA_MAGIC, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
+        } else {
+            acc.add_graded(&MEDIA_MAGIC_UNPROBED_ERROR, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
         }
     }
     if let Some((part, reason)) = decode_limited_at {
@@ -4761,8 +4782,8 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         ));
         acc.set_incomplete();
     }
-    for (e, kind) in warnings {
-        acc.add_graded(&MEDIA_MAGIC_WARN, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
+    for (e, kind, grade) in warnings {
+        acc.add_graded(grade, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
     }
 }
 
