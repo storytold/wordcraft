@@ -1369,7 +1369,9 @@ fn note_scan_incomplete(part: &str, state: &State, out: &PartScan, scan_complete
         acc.note(format!("{part} ends before its field/move/bookmark/comment pairing checks could complete; they were not run"));
         acc.set_incomplete();
     } else if skipped_content && completion_dependent_pending(state) {
-        acc.note(format!("{part} has open field/move/bookmark/comment ranges across skipped mc:AlternateContent; pairing checks were not run"));
+        acc.note(format!(
+            "{part} skipped mc:AlternateContent and has pending field/move/bookmark/comment pairing; completion-dependent pairing checks were not run"
+        ));
         acc.set_incomplete();
     }
     if unresolved_pairing_pending(state) {
@@ -5008,6 +5010,30 @@ mod tests {
             report.coverage_notes.iter().any(|n| n.contains("comment") && n.contains("namespace is not resolved")),
             "pairing coverage note must name comment ranges: {:?}",
             report.coverage_notes
+        );
+    }
+
+    #[test]
+    fn skipped_alternate_content_pairing_note_avoids_positional_overclaim() {
+        // A completed mc:AlternateContent precedes the only range start in the part; the pairing
+        // coverage note must describe the skipped content and withheld completion checks without
+        // claiming a range was open across the skipped AlternateContent.
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:r/></mc:Choice><mc:Fallback><w:r/></mc:Fallback></mc:AlternateContent><w:commentRangeStart w:id="1"/></w:p></w:body></w:document>"#;
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
+        let pairing_notes: Vec<&str> =
+            report.coverage_notes.iter().map(String::as_str).filter(|n| n.contains("comment") && n.contains("mc:AlternateContent")).collect();
+        assert_eq!(pairing_notes.len(), 1, "expected one pairing coverage note naming comment and mc:AlternateContent: {:?}", report.coverage_notes);
+        let pairing_note = pairing_notes[0];
+        assert!(
+            pairing_note.contains("completion-dependent pairing checks were not run"),
+            "note must describe the withheld completion checks: {pairing_note}"
+        );
+        assert!(
+            !pairing_note.contains("across skipped") && !pairing_note.contains("open "),
+            "note must not claim a range was open across skipped mc:AlternateContent: {pairing_note}"
         );
     }
 }
