@@ -27,6 +27,34 @@ impl CompareOptions {
         let t = if self.white_space { t.to_string() } else { t.split_whitespace().collect::<Vec<_>>().join(" ") };
         if self.case { t } else { t.to_lowercase() }
     }
+
+    /// Normalizes a Ruby object's base text for comparison. When `white_space` is ignored, a
+    /// leading or trailing space that separates the base from non-whitespace text elsewhere in
+    /// the paragraph is preserved as a single space; paragraph-edge whitespace is trimmed and
+    /// repeated internal whitespace is collapsed, matching [`Self::key`] on ordinary text.
+    fn ruby_base_key(&self, base: &str, boundary: RubyBoundary) -> String {
+        let core = self.key(base);
+        if self.white_space {
+            return core;
+        }
+        if core.is_empty() {
+            return if !base.is_empty() && boundary.before && boundary.after { " ".to_string() } else { core };
+        }
+        let lead = boundary.before && base.chars().next().is_some_and(char::is_whitespace);
+        let trail = boundary.after && base.chars().next_back().is_some_and(char::is_whitespace);
+        if !lead && !trail {
+            return core;
+        }
+        let mut out = String::with_capacity(core.len() + usize::from(lead) + usize::from(trail));
+        if lead {
+            out.push(' ');
+        }
+        out.push_str(&core);
+        if trail {
+            out.push(' ');
+        }
+        out
+    }
 }
 
 /// Context and tracking counters for diffing document blocks and paragraph contents.
@@ -1941,10 +1969,56 @@ enum Key {
     Obj(Box<InlineObject>, Vec<String>),
 }
 
+/// Whether non-whitespace plain text appears before or after a Ruby object in its paragraph.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct RubyBoundary {
+    before: bool,
+    after: bool,
+}
+
+/// Byte offsets of the first and last non-whitespace plain-text positions in a paragraph, used to
+/// distinguish interior Ruby boundary spaces (which separate the base from neighbouring text) from
+/// paragraph-edge spaces (which [`CompareOptions::key`] trims for ordinary text).
+#[derive(Clone, Copy)]
+struct ParaTextSpan {
+    first_non_ws: Option<usize>,
+    last_non_ws: Option<usize>,
+}
+
+impl ParaTextSpan {
+    fn of(p: &Paragraph) -> Self {
+        let mut first = None;
+        let mut last = None;
+        let mut objects = p.objects.iter();
+        for (i, c) in p.text.char_indices() {
+            let has_non_ws =
+                if c == OBJ { objects.next().is_some_and(|o| o.plain_text().chars().any(|ch| !ch.is_whitespace())) } else { !c.is_whitespace() };
+            if has_non_ws {
+                first.get_or_insert(i);
+                last = Some(i);
+            }
+        }
+        Self { first_non_ws: first, last_non_ws: last }
+    }
+
+    fn boundary(self, obj_offset: usize) -> RubyBoundary {
+        RubyBoundary {
+            before: self.first_non_ws.is_some_and(|first| first < obj_offset),
+            after: self.last_non_ws.is_some_and(|last| last > obj_offset),
+        }
+    }
+}
+
+/// Computes `ParaTextSpan` only when `opts` ignores white space and `p` contains a Ruby object.
+fn ruby_text_span(p: &Paragraph, opts: &CompareOptions) -> Option<ParaTextSpan> {
+    (!opts.white_space && p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. }))).then(|| ParaTextSpan::of(p))
+}
+
 /// Computes a comparison key for an inline object, taking text box content from `parts` into
 /// account, ignoring source-only revision metadata carried in annotation properties, and
-/// normalizing Ruby base text through `opts` so case and whitespace options match `Tok::Text`.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, o: &InlineObject) -> Key {
+/// normalizing Ruby base text through `opts` while preserving a single boundary space where it
+/// separates the base from adjacent text.
+fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, o: &InlineObject, boundary: RubyBoundary) -> Key {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
@@ -1952,7 +2026,7 @@ fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &
     }
     strip_object_revisions_with(&mut o, true);
     if let InlineObject::Ruby { base, .. } = &mut o {
-        *base = opts.key(base);
+        *base = opts.ruby_base_key(base, boundary);
     }
     Key::Obj(Box::new(o), texts)
 }
@@ -1981,10 +2055,22 @@ fn note_ref_positions(p: &Paragraph, opts: &CompareOptions) -> Vec<String> {
 /// Whether two paragraphs hold the same objects, as compared, with note references at the same
 /// normalized text positions.
 fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
-    if a.objects.len() != b.objects.len()
-        || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, opts, x) == obj_key(parts, opts, y))
-    {
+    if a.objects.len() != b.objects.len() {
         return false;
+    }
+    if a.objects.is_empty() {
+        return true;
+    }
+    let (span_a, span_b) = (ruby_text_span(a, opts), ruby_text_span(b, opts));
+    let mut offs_a = span_a.map(|_| a.text.match_indices(OBJ).map(|(i, _)| i));
+    let mut offs_b = span_b.map(|_| b.text.match_indices(OBJ).map(|(i, _)| i));
+    for (x, y) in a.objects.iter().zip(&b.objects) {
+        let ba = span_a.zip(offs_a.as_mut().and_then(Iterator::next)).map(|(s, off)| s.boundary(off)).unwrap_or_default();
+        let bb = span_b.zip(offs_b.as_mut().and_then(Iterator::next)).map(|(s, off)| s.boundary(off)).unwrap_or_default();
+        let identical = x == y && (opts.white_space || !matches!(x, InlineObject::Ruby { .. }) || ba == bb);
+        if !identical && obj_key(parts, opts, x, ba) != obj_key(parts, opts, y, bb) {
+            return false;
+        }
     }
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
         return note_ref_positions(a, opts) == note_ref_positions(b, opts);
@@ -2158,12 +2244,17 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
+    let (span_a, span_b) = (ruby_text_span(a, ctx.opts), ruby_text_span(b, ctx.opts));
     let (ka, kb): (Vec<_>, Vec<_>) = {
-        let key = |t: &Tok<'_>| match t {
-            Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, ctx.opts, o),
+        let keys = |toks: &[Tok<'_>], span: Option<ParaTextSpan>| -> Vec<Key> {
+            toks.iter()
+                .map(|t| match t {
+                    Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
+                    Tok::Obj(o, range) => obj_key(&doc.parts, ctx.opts, o, span.map(|s| s.boundary(range.start)).unwrap_or_default()),
+                })
+                .collect()
         };
-        (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
+        (keys(&ta, span_a), keys(&tb, span_b))
     };
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
