@@ -378,17 +378,11 @@ impl WordApp {
     /// `ignore_next_paste` so that paired paste event is dropped.
     fn paste_format_command(&mut self, ctx: &egui::Context, params: Value) -> (&'static str, Value) {
         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
-        // The command runs a pass after its press, when a quick tap's modifiers are already up: with none held the fire
-        // is Mod+Shift+V's while that chord is still the command's.
+        // The command runs a pass after its press, when a quick tap's modifiers are already up:
+        // rely on `mod_shift_v_armed` recorded on the actual Mod+Shift+V press (or live held
+        // modifiers) rather than inferring from other bindings on `edit.pasteFormat`.
         let mods = ctx.input(|i| i.modifiers);
-        let chord = if mods.any() {
-            mods.command && mods.shift && !mods.alt
-        } else {
-            let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-            craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
-                .iter()
-                .any(|binding| Some(binding.trigger.chord) == default)
-        };
+        let chord = std::mem::take(&mut self.canvas.mod_shift_v_armed) || (mods.command && mods.shift && !mods.alt);
         if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
             self.canvas.ignore_next_paste = true;
             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));

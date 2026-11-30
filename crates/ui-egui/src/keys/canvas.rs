@@ -125,15 +125,28 @@ fn is_modifier_key(key: Key) -> bool {
 /// Ends the wait for the browser paste event paired with Mod+Shift+V when a key press, pointer
 /// press, focus change, or `PASTE_WAIT` passes without one (#5616).
 pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
+    if mod_shift_v_pressed_this_frame(ctx) {
+        app.canvas.mod_shift_v_armed = true;
+    } else if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if !is_modifier_key(*key)))) {
+        app.canvas.mod_shift_v_armed = false;
+    }
     if !app.canvas.ignore_next_paste {
         app.canvas.paste_wait_since = None;
         return;
     }
     let (now, clear) = ctx.input(|i| {
-        let clear = i.events.iter().any(|e| {
-            matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::WindowFocused(_))
+        let mut clear = false;
+        for e in &i.events {
+            if matches!(e, egui::Event::Paste(_)) {
+                break;
+            }
+            if matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::WindowFocused(_))
                 || matches!(e, egui::Event::Key { key, pressed: true, .. } if !is_modifier_key(*key))
-        });
+            {
+                clear = true;
+                break;
+            }
+        }
         (i.time, clear)
     });
     if clear || app.canvas.paste_wait_since.is_some_and(|t| now - t > PASTE_WAIT) {
@@ -167,6 +180,7 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
         return true;
     }
     if app.canvas.paste_event_follows_chord
+        && !app.canvas.paste_event_consumed_same_frame
         && (app.session.painter.is_some() || app.session.copied_format.is_some())
         && mod_shift_v_pressed_this_frame(ctx)
     {
