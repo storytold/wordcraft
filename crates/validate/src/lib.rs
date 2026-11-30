@@ -5260,6 +5260,44 @@ mod budget_tests {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
             assert_eq!(report.verdict == Verdict::Incomplete && report.findings.is_empty(), !admitted, "{chain} edges, back edge {back}: {report:?}");
         }
+        // TIFF 6.0 §2: the main IFD `next` chain is a flat list of peers at depth 0, so a 12-page
+        // chain (> max_depth = 10) never trips the nesting-depth bound and decodes cleanly.
+        let image_node = |sub: Option<usize>, next: Option<usize>| {
+            let mut entries = vec![(256u16, 4u16, None, 1u32), (257, 4, None, 1), (258, 3, None, 8), (259, 3, None, 1), (262, 3, None, 1)];
+            entries.extend([(273, 4, None, 0), (277, 3, None, 1), (278, 4, None, 1), (279, 4, None, 1)]);
+            entries.extend(sub.map(|to| (330, 4, Some(to), 0)));
+            entries.extend(next.map(|to| (0xffff, 4, Some(to), 0)));
+            entries
+        };
+        let build_decodable = |mut directories: Vec<Vec<(u16, u16, Option<usize>, u32)>>| {
+            let pixel = graph_tiff(&directories).len() as u32 - 1;
+            for entry in directories.iter_mut().flatten().filter(|entry| entry.0 == 273) {
+                entry.3 = pixel;
+            }
+            graph_tiff(&directories)
+        };
+        let peer_chain = build_decodable((0..12).map(|i| image_node(None, (i + 1 < 12).then_some(i + 1))).collect());
+        let peer_report = validate_bytes(&media_zip(&[("word/media/drawn.png", &peer_chain)], DRAWN, "png"));
+        assert_eq!(
+            (peer_report.verdict, peer_report.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "12-page peer chain must stay at depth 0: {peer_report:?}"
+        );
+        // SubIFD depth 6 (> tiff_ifd's MAX_SUB_DEPTH = 4, <= max_depth = 10) still decodes IFD0 cleanly,
+        // while depth 11 stops at the validator depth bound as Incomplete without grading.
+        let sub_tree = |depth: usize| {
+            let mut dirs = vec![image_node(Some(1), None)];
+            dirs.extend((1..=depth).map(|i| node((i < depth).then_some(i + 1), None)));
+            build_decodable(dirs)
+        };
+        let depth6 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(6))], DRAWN, "png"));
+        assert_eq!(
+            (depth6.verdict, depth6.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "valid IFD0 with depth-6 SubIFD tree must decode: {depth6:?}"
+        );
+        let depth11 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(11))], DRAWN, "png"));
+        assert_eq!((depth11.verdict, depth11.findings.is_empty()), (Verdict::Incomplete, true), "{depth11:?}");
     }
 
     #[test]
@@ -5341,9 +5379,7 @@ mod budget_tests {
         // strip after stripping the strip's first two bytes, handing the spliced stream straight
         // to zune-jpeg. The workspace estimator must therefore walk that spliced stream so an SOF
         // in JPEGTables (or framing shifted across the splice) cannot undercharge zune-jpeg.
-        let sof = |marker: u8, side: u16| {
-            [&[0xff, marker, 0, 11, 8][..], &side.to_be_bytes(), &side.to_be_bytes(), &[1, 1, 0x11, 0]].concat()
-        };
+        let sof = |marker: u8, side: u16| [&[0xff, marker, 0, 11, 8][..], &side.to_be_bytes(), &side.to_be_bytes(), &[1, 1, 0x11, 0]].concat();
         let sos: &[u8] = &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0];
         let wrap = |body: &[u8]| [&[0xff, 0xd8][..], body, &[0xff, 0xd9]].concat();
         // Build a one-strip Compression=7 8x8 grayscale TIFF carrying JPEGTables (tag 347, UNDEFINED).
