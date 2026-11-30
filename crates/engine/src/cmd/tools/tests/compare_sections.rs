@@ -1216,14 +1216,19 @@ fn deleted_final_section_respects_formatting_option_for_sect_pr_change() {
 }
 
 /// #6276: Empty-break reconciliation must never move a live break across a surviving content
-/// block (e.g. `A / break(H0) / B / break(H1) / C` vs `A / break(H1) / B / C` keeps the live break
-/// before `B` on Accept All), while still swapping adjacent empty breaks within the same
-/// surviving-block gap when only deleted text sits between them.
+/// block (keeping the live break before `B` on Accept All both when section 0 keeps its own
+/// existing header and when section 0 gains `"Header One"` from `None`), while still swapping
+/// adjacent empty breaks within the same surviving-block gap when only deleted text sits between
+/// them.
 #[test]
 fn empty_break_repair_preserves_live_break_position_relative_to_surviving_blocks() {
     let tmp = TempTestDir::new("wc-cmp-6276-empty-break-pos");
 
-    // Case A: surviving paragraph B sits between break(H0) and break(H1).
+    // Case A1: surviving paragraph B sits between break(H0) and break(H1), and revised puts H1 on
+    // the break before B (giving score-only alignment an incentive to pair section 1 instead of
+    // section 0). The topology constraint keeps the break before B live; because section 0 already
+    // owns an explicit header (`headersFooters` diffing of existing headers is not yet honoured),
+    // "Header Zero" stays live through Accept All rather than being marked deleted and emptied.
     let mut base = Document::new();
     let h0 = add_hf(&mut base, false, "Header Zero");
     let h1 = add_hf(&mut base, false, "Header One");
@@ -1263,6 +1268,8 @@ fn empty_break_repair_preserves_live_break_position_relative_to_surviving_blocks
     assert_eq!(accepted.body[2].as_para().unwrap().plain_text(), "B");
     assert!(accepted.body[2].as_para().unwrap().section.is_none());
     assert_eq!(accepted.body[3].as_para().unwrap().plain_text(), "C");
+    assert_part_live(&accepted, accepted.sections()[0].1.headers.default.unwrap(), "Header Zero", "pos-acc-h0");
+    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "Header Two", "pos-acc-h2");
 
     let rejected = resolve_and_roundtrip(&tmp, "keep-pos", reopened, false);
     assert_no_dangling_or_orphaned_hf(&rejected, "pos-rej");
@@ -1312,6 +1319,59 @@ fn empty_break_repair_preserves_live_break_position_relative_to_surviving_blocks
     assert_eq!(rej_gap.sections().len(), 3);
     assert_eq!(rej_gap.plain_text(StoryRef::Body), base_gap.plain_text(StoryRef::Body));
     assert_part_live(&rej_gap, rej_gap.sections()[0].1.headers.default.unwrap(), "Header Zero", "same-gap-rej-h0");
+}
+
+/// #6276 (PR #8096 thread 6): When section 0 starts with no explicit header (`None`), section 1
+/// owns `"Header One"`, and revised gives the break before surviving paragraph `B` explicit
+/// `"Header One"`, score-only alignment still prefers section 1 over section 0, yet the topology
+/// constraint keeps the break before `B` live, adopts `"Header One"` onto section 0, and Accept
+/// All agrees with revised on BOTH break position and header text (`"Header One"`, `"Header Two"`).
+#[test]
+fn empty_break_repair_adopts_gained_header_without_crossing_surviving_block() {
+    let tmp = TempTestDir::new("wc-cmp-6276-empty-break-pos-gain");
+
+    let mut base = Document::new();
+    let h1 = add_hf(&mut base, false, "Header One");
+    let h2 = add_hf(&mut base, false, "Header Two");
+    let s1 = SectionProps { headers: HeaderSet { default: Some(h1), ..Default::default() }, ..SectionProps::default() };
+    base.body = vec![text_para("A"), break_para(SectionProps::default()), text_para("B"), break_para(s1), text_para("C")];
+    base.last_section.headers.default = Some(h2);
+
+    let mut rev = Document::new();
+    let rh1 = add_hf(&mut rev, false, "Header One");
+    let rh2 = add_hf(&mut rev, false, "Header Two");
+    let r0 = SectionProps { headers: HeaderSet { default: Some(rh1), ..Default::default() }, ..SectionProps::default() };
+    rev.body = vec![text_para("A"), break_para(r0), text_para("B"), text_para("C")];
+    rev.last_section.headers.default = Some(rh2);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "keep-pos-gain", base.clone(), &rev);
+    for (label, doc) in [("pos-gain-mem", &compared), ("pos-gain-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_eq!(doc.body.len(), 5);
+        assert!(doc.body[1].as_para().unwrap().mark.del.is_none(), "{label}: break before B must remain live");
+        assert!(doc.body[3].as_para().unwrap().mark.del.is_some(), "{label}: break after B must remain deleted");
+        assert_part_wholly_inserted(doc, doc.sections()[0].1.headers.default.unwrap(), "Header One", label);
+        assert_part_wholly_deleted(doc, doc.sections()[1].1.headers.default.unwrap(), label);
+        assert_part_live(doc, doc.last_section.headers.default.unwrap(), "Header Two", label);
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "keep-pos-gain", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&accepted, "pos-gain-acc");
+    assert_eq!(accepted.sections().len(), 2);
+    assert_eq!(accepted.body.len(), 4);
+    assert!(accepted.body[1].as_para().unwrap().is_empty() && accepted.body[1].as_para().unwrap().section.is_some());
+    assert_eq!(accepted.body[2].as_para().unwrap().plain_text(), "B");
+    assert_part_live(&accepted, accepted.sections()[0].1.headers.default.unwrap(), "Header One", "pos-gain-acc-h0");
+    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "Header Two", "pos-gain-acc-h2");
+
+    let rejected = resolve_and_roundtrip(&tmp, "keep-pos-gain", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rejected, "pos-gain-rej");
+    assert_eq!(rejected.sections().len(), 3);
+    assert_eq!(rejected.body.len(), 5);
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_eq!(rejected.sections()[0].1.headers.default, None, "Reject All restores section 0 with no header");
+    assert_part_live(&rejected, rejected.sections()[1].1.headers.default.unwrap(), "Header One", "pos-gain-rej-h1");
+    assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "Header Two", "pos-gain-rej-h2");
 }
 
 /// #6276: Comparing `Cover / empty break / Keep` (where only the original final section owns a
