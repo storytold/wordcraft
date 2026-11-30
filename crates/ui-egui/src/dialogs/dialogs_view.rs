@@ -22,7 +22,12 @@ use crate::WordApp;
 /// Opens `wordCount` or `zoom`; any other name opens nothing.
 pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     match name {
-        "wordCount" => Some(open_with(app, parent, WordCountDialog::new(), DialogHooks::prepare_only(prepare_word_count))),
+        "wordCount" => Some(open_with(
+            app,
+            parent,
+            WordCountDialog::new(app.session.prefs.count_notes),
+            DialogHooks { prepare: Some(prepare_word_count), settle: settle_word_count },
+        )),
         "zoom" => {
             // The view keeps the zoom as a fraction (1.0 = 100%); the dialog shows and answers percent, as `view.zoom` takes it.
             let percent = (f64::from(app.session.view.zoom) * 100.0).round();
@@ -32,13 +37,38 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     }
 }
 
-/// Reads the six counts from the session before each pass; the dialog never keeps them beyond the pass.
+/// Reads the six counts and current `includeTextBoxes` preference from the session before each pass;
+/// does not send `includeTextBoxes` so automation changes stay in effect while the dialog is open.
 fn prepare_word_count(app: &mut WordApp, id: DialogId) {
-    let include = app.dialog_host.get_by_id::<WordCountDialog>(id).is_none_or(|d| d.include_text_boxes);
-    let stats = app.run("review.wordCount", json!({"includeTextBoxes": include})).ok();
+    let stats = app.session.run("review.wordCount", &json!({})).ok();
     if let Some(d) = app.dialog_host.get_mut_by_id::<WordCountDialog>(id) {
+        if let Some(on) = stats.as_ref().and_then(|s| s["includeTextBoxes"].as_bool()) {
+            d.include_text_boxes = on;
+        }
         d.stats = stats;
     }
+}
+
+/// Applies user toggles of "Count words in text boxes and notes" via `review.wordCount` and
+/// refreshes the displayed counts immediately.
+fn settle_word_count(app: &mut WordApp, ctx: &Context, id: DialogId) -> Settle {
+    if let Some(res) = app.dialog_host.take_by_id::<WordCountDialog>(id) {
+        if let DialogResult::Ok(Some(on)) = res {
+            let _ = app.run("review.wordCount", json!({"includeTextBoxes": on}));
+        }
+        return Settle::Done;
+    }
+    if let Some(on) = app.dialog_host.get_mut_by_id::<WordCountDialog>(id).and_then(|d| d.toggled.take()) {
+        let stats = app.run("review.wordCount", json!({"includeTextBoxes": on})).ok();
+        if let Some(d) = app.dialog_host.get_mut_by_id::<WordCountDialog>(id) {
+            if let Some(val) = stats.as_ref().and_then(|s| s["includeTextBoxes"].as_bool()) {
+                d.include_text_boxes = val;
+            }
+            d.stats = stats;
+        }
+        ctx.request_repaint();
+    }
+    Settle::Keep
 }
 
 /// Runs `view.zoom` with the percent or the fit name the dialog answered with.
@@ -68,20 +98,22 @@ const COUNT_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 
 /// The Word Count dialog.
 pub(crate) struct WordCountDialog {
-    /// The counts of the last `prepare`.
+    /// The counts of the last `prepare` or `settle`.
     stats: Option<Value>,
     /// Whether text boxes and notes count.
     include_text_boxes: bool,
+    /// User toggle waiting to be sent to `review.wordCount`.
+    toggled: Option<bool>,
 }
 
 impl WordCountDialog {
-    fn new() -> Self {
-        Self { stats: None, include_text_boxes: true }
+    fn new(include_text_boxes: bool) -> Self {
+        Self { stats: None, include_text_boxes, toggled: None }
     }
 }
 
 impl StackDialog for WordCountDialog {
-    type Result = ();
+    type Result = Option<bool>;
 
     fn id(&self) -> DialogId {
         dialog_id("wordCount")
@@ -91,9 +123,10 @@ impl StackDialog for WordCountDialog {
         Some("wordCount")
     }
 
-    fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<()>> {
+    fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<Option<bool>>> {
         let stats = self.stats.clone().unwrap_or(Value::Null);
         let include = &mut self.include_text_boxes;
+        let pending_toggle = &mut self.toggled;
         let shown = Dialog::new(tl!("Word Count").to_string())
             // The old dialog's pair: Close as the default button, and Cancel; both only close it.
             .buttons([
@@ -116,9 +149,10 @@ impl StackDialog for WordCountDialog {
                     .show(ui);
                 if let Some(on) = toggled.value().cloned() {
                     *include = on;
+                    *pending_toggle = Some(on);
                 }
             });
-        shown.output.closed.map(|_| DialogResult::Ok(()))
+        shown.output.closed.map(|_| DialogResult::Ok(self.toggled.take()))
     }
 }
 

@@ -848,3 +848,134 @@ fn the_anchor_spans_every_run_on_the_topmost_line() {
     let l = visible_anchor(rects, clip, false).unwrap();
     assert!(l.min.x == line1[0].min.x && l.max.x < a.max.x, "LTR anchor is the top run only: {l:?}");
 }
+
+/// Automatic in Font Color and No Color in Text Highlight Color mark the current choice when active.
+#[test]
+fn automatic_and_no_color_mark_the_current_choice() {
+    use egui::accesskit::Toggled;
+
+    let mut h = bar_over("brown fox");
+
+    let arrow = split_arrow(&h, "Font Color");
+    click_at(&mut h, arrow.center());
+    let auto = h.get_by_label("Automatic");
+    assert_eq!(auto.accesskit_node().role(), Role::MenuItemCheckBox);
+    assert_eq!(auto.accesskit_node().toggled(), Some(Toggled::True), "Automatic is checked by default");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    h.state_mut().run("format.color", json!({"color": "FF0000"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Font Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(h.get_by_label("Automatic").accesskit_node().toggled(), Some(Toggled::False), "Automatic is unchecked after a colour pick");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    let no_color = h.get_by_label("No Color");
+    assert_eq!(no_color.accesskit_node().role(), Role::MenuItemCheckBox);
+    assert_eq!(no_color.accesskit_node().toggled(), Some(Toggled::True), "No Color is checked when no highlight is applied");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    h.state_mut().run("format.highlight", json!({"color": "yellow"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(h.get_by_label("No Color").accesskit_node().toggled(), Some(Toggled::False), "No Color is unchecked after highlighting");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    // Mixed selection (partly highlighted): No Color must stay unchecked, not collapse null to "none".
+    h.state_mut().run("select.text", json!({"text": "fox"})).unwrap();
+    h.state_mut().run("format.highlight", json!({"color": "none"})).unwrap();
+    h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(
+        h.get_by_label("No Color").accesskit_node().toggled(),
+        Some(Toggled::False),
+        "No Color is unchecked when only part of the selection is highlighted"
+    );
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    // Mixed selection (two different highlight colours): No Color must stay unchecked.
+    h.state_mut().run("select.text", json!({"text": "fox"})).unwrap();
+    h.state_mut().run("format.highlight", json!({"color": "cyan"})).unwrap();
+    h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(
+        h.get_by_label("No Color").accesskit_node().toggled(),
+        Some(Toggled::False),
+        "No Color is unchecked when selection has two highlight colours"
+    );
+}
+
+/// Hovering Automatic in Font Color or No Color in Text Highlight Color on the mini toolbar
+/// previews removing the formatting and clears the preview when the pointer leaves or closes.
+#[test]
+fn automatic_and_no_color_preview_on_hover() {
+    for (button, item_label, swatch_query, setup_cmd, setup_color, preview_cmd, preview_color, swatch_color) in [
+        ("Font Color", "Automatic", "#", "format.color", "FF0000", "format.color", "auto", None),
+        ("Text Highlight Color", "No Color", "Yellow", "format.highlight", "yellow", "format.highlight", "none", Some("yellow")),
+    ] {
+        let mut h = bar_over("brown fox");
+        h.state_mut().run(setup_cmd, json!({"color": setup_color})).unwrap();
+        steps(&mut h);
+        let (doc, sel, rev) = (h.state().session.doc.clone(), h.state().session.sel.clone(), h.state().session.rev());
+
+        let arrow = split_arrow(&h, button);
+        click_at(&mut h, arrow.center());
+        let target = h.get_by_label(item_label).rect().center();
+        hover_at(&mut h, target);
+
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": preview_color}))),
+            "{button} {item_label} hover previews {preview_cmd}({preview_color})"
+        );
+        assert_ne!(crate::canvas::page_doc(h.state()), &doc, "{button} {item_label}: page shows the live preview");
+        assert_eq!((&h.state().session.doc, &h.state().session.sel, h.state().session.rev()), (&doc, &sel, rev));
+
+        // Moving directly from Automatic / No Color to a swatch updates the preview cleanly.
+        let swatch = h.query_all_by_label_contains(swatch_query).next().expect("swatch present");
+        let expected_swatch = swatch_color
+            .map(str::to_string)
+            .unwrap_or_else(|| swatch.accesskit_node().label().unwrap_or_default().trim_start_matches('#').to_string());
+        let swatch_pos = swatch.rect().center();
+        hover_at(&mut h, swatch_pos);
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": expected_swatch}))),
+            "{button} moving to swatch switches preview"
+        );
+
+        // Moving back to Automatic / No Color restores its preview.
+        hover_at(&mut h, target);
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": preview_color}))),
+            "{button} moving back to {item_label} restores preview"
+        );
+
+        hover_at(&mut h, pos2(5.0, 5.0));
+        assert_eq!(h.state().canvas.command_previewed, None, "{button} {item_label}: moving off clears the preview");
+
+        // Closing the menu via Escape while hovering Automatic / No Color also clears the preview.
+        hover_at(&mut h, target);
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": preview_color}))),
+            "{button} {item_label}: hover active before Escape"
+        );
+        h.key_press(egui::Key::Escape);
+        steps(&mut h);
+        assert_eq!(h.state().canvas.command_previewed, None, "{button} {item_label}: Escape clears the preview");
+    }
+}
