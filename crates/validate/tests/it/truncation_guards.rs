@@ -71,3 +71,51 @@ fn hazard1_ct_mismatch_withholds_error_when_role_targets_truncated() {
         above.coverage_notes
     );
 }
+
+/// Hazard 2: REL-REF-MISSING via truncated `collapsed_names`.
+///
+/// `word/document.xml` references `r:id="rId1"`. The archive holds two records for
+/// `word/_rels/document.xml.rels`: one defines `rId1` (external hyperlink) and one is empty.
+/// When the second `.rels` record lies past central-directory record 20,000, `collapsed_names`
+/// stops at 20,000 and never sees the duplicate, so `check_part_refs` must not manufacture
+/// `REL-REF-MISSING` from the retained empty record.
+fn hazard2_duplicate_rels_fixture(filler_count: usize, first_empty: bool) -> Vec<u8> {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let doc = common::document_xml(r#"<w:p><w:hyperlink r:id="rId1"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p>"#);
+    let empty_rels = common::rels_xml("");
+    let full_rels =
+        common::rels_xml(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/hyperlink" Target="https://example.com" TargetMode="External"/>"#));
+    let (first, second) = if first_empty { (empty_rels, full_rels) } else { (full_rels, empty_rels) };
+    let mut entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), doc),
+        ("word/_rels/document.xml.rels".to_string(), first),
+    ];
+    push_bin_fillers(&mut entries, filler_count);
+    entries.push(("word/_rels/document.xml.xels".to_string(), second));
+    common::replace_all(&stored_zip(&entries), b"word/_rels/document.xml.xels", b"word/_rels/document.xml.rels")
+}
+
+#[test]
+fn hazard2_rel_ref_missing_withholds_error_when_collapsed_names_truncated() {
+    for first_empty in [true, false] {
+        // Below threshold: duplicate is observed -> PKG-DUP-ENTRY (Fail), NO REL-REF-MISSING.
+        let below = validate_bytes(&hazard2_duplicate_rels_fixture(0, first_empty));
+        assert_eq!(below.verdict, Verdict::Fail, "below threshold (first_empty={first_empty}): {below:?}");
+        assert!(below.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "expected PKG-DUP-ENTRY below threshold: {:?}", below.findings);
+        assert!(!below.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "must not fire REL-REF-MISSING below threshold: {:?}", below.findings);
+
+        // Above threshold (both dir.total == 20_001 with zip.len() == 20_000, and zip.len() > 20_000):
+        // duplicate sits past record 20,000 -> must be Incomplete, never manufactured REL-REF-MISSING.
+        for filler_count in [ENTRY_LIMIT - 4, ENTRY_LIMIT] {
+            let above = validate_bytes(&hazard2_duplicate_rels_fixture(filler_count, first_empty));
+            assert_eq!(above.verdict, Verdict::Incomplete, "above threshold (fillers={filler_count}, first_empty={first_empty}): {above:?}");
+            assert!(
+                !above.findings.iter().any(|f| f.rule == "REL-REF-MISSING"),
+                "truncated collapsed_names must not manufacture REL-REF-MISSING (fillers={filler_count}, first_empty={first_empty}): {:?}",
+                above.findings
+            );
+        }
+    }
+}

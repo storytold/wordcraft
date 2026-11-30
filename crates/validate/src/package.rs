@@ -669,8 +669,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
-    let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained, directory_truncated) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -727,6 +726,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         && !package_rels.is_some_and(|rp| rp.incomplete);
     let (xml_parts, xml_parts_complete) =
         classified_xml_parts(&entries, &content_types, &rels, !entries_truncated && !unknown_unreadable, discovery_complete);
+    let xml_parts_complete = xml_parts_complete && !directory_truncated;
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -1132,8 +1132,23 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
     b
 }
 
+/// Whether `name` has an observed competing archive record, or raw central-directory truncation
+/// prevented checking whether a later record duplicates it.
+pub(crate) fn entry_possibly_collapsed(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1";
+        scope: "package duplicate-entry tracking from the bounded raw central directory";
+        loss: "raw central directory exceeded the entry budget";
+        fallback: "withhold negative non-duplication conclusions whenever the directory scan stopped early";
+        package_loss: "independent";
+    }
+
+    pkg.directory_truncated || pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
+fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
         collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
@@ -1150,7 +1165,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         // The selection helper has already distinguished unparsed from disputed bytes in
         // its note. Neither path ran duplicate checking, so neither may claim a clean PASS.
         acc.set_incomplete();
-        return (HashSet::new(), false);
+        return (HashSet::new(), false, true);
     };
     acc.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -1186,7 +1201,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         ));
         acc.set_incomplete();
     }
-    (collapsed_names, unexplained)
+    (collapsed_names, unexplained, dir.truncated)
 }
 
 /// A complete directory must account for every reader entry and decoded duplicate.
