@@ -1219,3 +1219,93 @@ fn a_cached_rtl_fallback_is_chosen_again_after_a_rescan() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// The bundled Source Sans 3 Regular as `family`, mapping only `chars` (to glyphs 1, 2…): its
+/// `name` and `cmap` tables replaced, the others kept.
+fn font_mapping(family: &str, chars: &[char]) -> Vec<u8> {
+    let font = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let be16 = |v: usize| (v as u16).to_be_bytes();
+    // name: family (1) and style (2), Windows Unicode English.
+    let strings: Vec<Vec<u8>> = [family, "Regular"].iter().map(|s| s.encode_utf16().flat_map(u16::to_be_bytes).collect()).collect();
+    let mut name = [be16(0), be16(2), be16(6 + 12 * 2)].concat();
+    let mut at = 0;
+    for (id, s) in [1, 2].into_iter().zip(&strings) {
+        name.extend([be16(3), be16(1), be16(0x409), be16(id), be16(s.len()), be16(at)].concat());
+        at += s.len();
+    }
+    name.extend(strings.concat());
+    // cmap: one format 4 segment per char, then the closing 0xFFFF segment.
+    let mut cps: Vec<u16> = chars.iter().map(|c| u32::from(*c) as u16).collect();
+    cps.sort_unstable();
+    let segs = cps.len() + 1;
+    let ends: Vec<u16> = cps.iter().copied().chain([0xFFFF]).collect();
+    let deltas: Vec<u16> = cps.iter().enumerate().map(|(i, cp)| (i as u16 + 1).wrapping_sub(*cp)).chain([1]).collect();
+    let words = |v: &[u16]| v.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let sel = (usize::BITS - 1 - segs.leading_zeros()) as usize;
+    let mut sub = [be16(4), be16(16 + segs * 8), be16(0), be16(segs * 2), be16(2 << sel), be16(sel), be16(segs * 2 - (2 << sel))].concat();
+    sub.extend([words(&ends), vec![0, 0], words(&ends), words(&deltas), vec![0; segs * 2]].concat());
+    let cmap = [[be16(0), be16(1), be16(3), be16(1)].concat(), 12u32.to_be_bytes().to_vec(), sub].concat();
+    // Rebuild the file: the same table directory, `name` and `cmap` swapped, every table 4-aligned.
+    let n = u16::from_be_bytes([font[4], font[5]]) as usize;
+    let tables: Vec<([u8; 4], Vec<u8>)> = (0..n)
+        .map(|i| {
+            let e = &font[12 + i * 16..28 + i * 16];
+            let tag: [u8; 4] = e[..4].try_into().unwrap();
+            let (off, len) = (u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize, u32::from_be_bytes(e[12..16].try_into().unwrap()) as usize);
+            let data = match &tag {
+                b"name" => name.clone(),
+                b"cmap" => cmap.clone(),
+                _ => font[off..off + len].to_vec(),
+            };
+            (tag, data)
+        })
+        .collect();
+    let mut out = font[..12].to_vec();
+    let mut off = 12 + n * 16;
+    let mut body = Vec::new();
+    for (tag, data) in &tables {
+        out.extend([tag.to_vec(), vec![0; 4], (off as u32).to_be_bytes().to_vec(), (data.len() as u32).to_be_bytes().to_vec()].concat());
+        let padded = data.len().div_ceil(4) * 4;
+        body.extend(data);
+        body.resize(body.len() + padded - data.len(), 0);
+        off += padded;
+    }
+    out.extend(body);
+    out
+}
+
+#[test]
+fn right_to_left_fallback_loads_a_font_for_the_script_over_one_that_only_maps_its_letters() {
+    // A math font maps Arabic letters for its alphabets but cannot draw Arabic text: once an
+    // equation had loaded it, Arabic fell back to it instead of an installed Arabic font, and drew
+    // unjoined and reversed (#6878).
+    let letters = ['ا', 'ب', 'ح', 'ر', 'م'];
+    let folder = |name: &str| {
+        let dir = std::env::temp_dir().join(format!("dc-sysfonts-{}-rtl-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Letters.ttf"), font_mapping("Zz Arabic Letters", &letters)).unwrap();
+        dir
+    };
+    let dir = folder("preferred");
+    std::fs::write(dir.join("Naskh.ttf"), font_mapping("Noto Naskh Arabic", &[letters.as_slice(), &['\u{64B}', '\u{64E}']].concat())).unwrap();
+    // The bundled fonts only: a craft-fonts Arabic face, embedded in official builds, would be
+    // preferred over both and hide the case.
+    let bundled = |dir: &Path| FontDb::with_static_fonts(vec![dir.to_path_buf()], crate::fontdb::face::BUNDLED.iter().copied());
+    let db = bundled(&dir);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    assert!(!db.read_faces().iter().any(|f| f.covers('م')), "no bundled face maps Arabic");
+    assert_eq!(db.face("Zz Arabic Letters", "Regular").family, "Zz Arabic Letters", "the math-like font is loaded first");
+    assert!(!db.is_loaded("Noto Naskh Arabic"));
+    assert_eq!(db.fallback_for('م', latin.id()).unwrap().family, "Noto Naskh Arabic");
+    assert_eq!(db.fallback_for_run(&letters, latin.id(), false, false).unwrap().family, "Noto Naskh Arabic");
+    // Without a font made for the script, the letters still draw in the one that maps them.
+    let alone = folder("alone");
+    let db = bundled(&alone);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    assert_eq!(db.face("Zz Arabic Letters", "Regular").family, "Zz Arabic Letters");
+    assert_eq!(db.fallback_for('م', latin.id()).unwrap().family, "Zz Arabic Letters");
+    assert_eq!(db.fallback_for_run(&letters, latin.id(), false, false).unwrap().family, "Zz Arabic Letters");
+    std::fs::remove_dir_all(alone).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
