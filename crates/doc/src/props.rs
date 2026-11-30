@@ -69,6 +69,22 @@ mod tests {
     }
 
     #[test]
+    fn overlay_applies_a_history_only_patch_to_an_existing_link() {
+        let base = CharProps { link: Some("https://a.example/".into()), ..Default::default() };
+        let patch = CharProps { link_history: Some(LinkHistory::Off), ..Default::default() };
+        let r = base.clone().overlaid(&patch);
+        assert_eq!(r.link.as_deref(), Some("https://a.example/"));
+        assert_eq!(r.link_history, Some(LinkHistory::Off));
+        // A patch that supplies a link still pairs it with its own history: a new link whose
+        // history is unset resets an existing link's history off.
+        let base = CharProps { link: Some("https://a.example/".into()), link_history: Some(LinkHistory::Off), ..Default::default() };
+        let patch = CharProps { link: Some("https://b.example/".into()), ..Default::default() };
+        let r = base.overlaid(&patch);
+        assert_eq!(r.link.as_deref(), Some("https://b.example/"));
+        assert_eq!(r.link_history, None);
+    }
+
+    #[test]
     fn borders_overlay_per_side() {
         let thin = Border::single(0.5);
         let thick = Border::single(2.0);

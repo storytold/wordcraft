@@ -568,6 +568,8 @@ impl CharProps {
         if let Some(link) = &patch.link {
             self.link = Some(link.clone());
             self.link_history = patch.link_history;
+        } else if patch.link_history.is_some() {
+            self.link_history = patch.link_history;
         }
         overlay_fields!(self, patch; ins, del, fmt_change, ligatures);
     }

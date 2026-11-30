@@ -123,6 +123,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
         let url_end = start + url.len();
         s.doc.format_range(&at(start), &at(url_end), &|c| {
             c.link = Some(href.clone());
+            c.link_history = None;
             c.style = Some("Hyperlink".into());
         })?;
         // Typing after the link isn't part of it (but keeps the text's other formatting, or

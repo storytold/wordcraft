@@ -4,7 +4,7 @@
 
 use serde_json::json;
 use std::sync::Arc;
-use wordcraft_doc::props::{BorderStyle, VertAlign};
+use wordcraft_doc::props::{BorderStyle, LinkHistory, VertAlign};
 use wordcraft_doc::{Pos, StoryRef};
 
 use crate::Session;
@@ -739,6 +739,28 @@ fn web_addresses_become_links() {
     typ(&mut s, "more");
     let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
     assert_eq!(p.props_of_char(p.text.find("more").unwrap()).link, None);
+}
+
+#[test]
+fn an_autolink_typed_inside_a_history_off_link_does_not_inherit_its_history() {
+    let mut s = typed("go:  end");
+    // The whole line is a link whose history is off, as read from a .docx.
+    let end = s.doc.plain_text(StoryRef::Body).len();
+    s.doc
+        .format_range(&Pos::body(0, 0), &Pos::body(0, end), &|c| {
+            c.link = Some("https://a.example/".into());
+            c.link_history = Some(LinkHistory::Off);
+        })
+        .unwrap();
+    // Caret inside the link, after its space: text typed here inherits the link's props.
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    typ(&mut s, "https://example.org ");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let at = p.text.find("https://example.org").unwrap();
+    assert_eq!(p.props_of_char(at).link.as_deref(), Some("https://example.org"));
+    assert_eq!(p.props_of_char(at).link_history, None, "a link made in the app saves with history on");
+    // The enclosing link keeps its own history setting.
+    assert_eq!(p.props_of_char(0).link_history, Some(LinkHistory::Off));
 }
 
 #[test]
