@@ -3091,3 +3091,342 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
 }
+
+/// #8146: When a deleted paragraph carried a section break and the revised document relocates that
+/// break onto the preceding matched paragraph (with or without a table following), Compare must
+/// emit a single break for the boundary so both Accept All and Reject All reproduce their
+/// endpoint's exact section count, boundaries, page setup, and headers — including after a DOCX
+/// round trip of the marked output.
+#[test]
+fn compare_relocated_section_break_does_not_duplicate_on_reject_or_accept() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let make_table =
+        || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("Cell")], ..Default::default() }], ..Default::default() }));
+    let header_text = |doc: &Document, id: Option<u32>| -> Option<String> {
+        let id = id?;
+        let part = doc.parts.get(&id)?;
+        Some(part.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<Vec<_>>().join("\n"))
+    };
+
+    for with_table in [true, false] {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let orig_hdr0 = orig.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Sec 1 Hdr", CharProps::default()))]);
+        let orig_hdr1 = orig.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Sec 2 Hdr", CharProps::default()))]);
+        let mut orig_s0 = SectionProps { margin_left: 54.0, ..SectionProps::default() };
+        orig_s0.headers.default = Some(orig_hdr0);
+        let mut orig_s1 = SectionProps { margin_left: 72.0, start: SectionStart::NextPage, ..SectionProps::default() };
+        orig_s1.headers.default = Some(orig_hdr1);
+        orig.last_section = orig_s1.clone();
+
+        orig.body.push(para_block(Paragraph::with_text("Before", CharProps::default())));
+        let mut mid = Paragraph::with_text("Middle", CharProps::default());
+        mid.section = Some(Box::new(orig_s0.clone()));
+        orig.body.push(para_block(mid));
+        if with_table {
+            orig.body.push(make_table());
+        }
+        orig.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let rev_hdr0 = rev.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Sec 1 Hdr", CharProps::default()))]);
+        let rev_hdr1 = rev.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Sec 2 Hdr", CharProps::default()))]);
+        let mut rev_s0 = SectionProps { margin_left: 90.0, ..SectionProps::default() };
+        rev_s0.headers.default = Some(rev_hdr0);
+        let mut rev_s1 = SectionProps { margin_left: 108.0, start: SectionStart::Continuous, ..SectionProps::default() };
+        rev_s1.headers.default = Some(rev_hdr1);
+        rev.last_section = rev_s1.clone();
+
+        let mut before_rev = Paragraph::with_text("Before", CharProps::default());
+        before_rev.section = Some(Box::new(rev_s0.clone()));
+        rev.body.push(para_block(before_rev));
+        if with_table {
+            rev.body.push(make_table());
+        }
+        rev.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-rev-{with_table}-{}.docx", std::process::id()));
+        let marked_path = std::env::temp_dir().join(format!("wc-8146-marked-{with_table}-{}.docx", std::process::id()));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig.clone());
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+
+        // Marked output must carry only one break for the relocated boundary (2 sections, not 3).
+        let marked_breaks: Vec<usize> = s.doc.body.iter().enumerate().filter_map(|(i, b)| b.as_para()?.section.as_ref().map(|_| i)).collect();
+        assert_eq!(marked_breaks, vec![1], "with_table={with_table}: single break stays on Middle, not duplicated onto Before");
+        assert_eq!(s.doc.sections().len(), 2, "with_table={with_table}: marked output has 2 sections");
+
+        // Save and reopen the marked output to confirm DOCX round-trip preserves the resolution.
+        crate::io::save_path(&marked_path, &s.doc).unwrap();
+        let reopened = crate::io::open_path(&marked_path).unwrap();
+        let _ = std::fs::remove_file(&marked_path);
+
+        for (label, base_doc) in [("in-memory", s.doc.clone()), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base_doc.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let acc_secs = acc.doc.sections();
+            assert_eq!(acc_secs.len(), 2, "with_table={with_table} ({label}): accept-all has 2 sections");
+            assert_eq!(acc_secs[0].0, 0, "with_table={with_table} ({label}): accept-all break sits on Before");
+            assert_eq!(acc_secs[0].1.margin_left, 90.0, "with_table={with_table} ({label}): accept-all section 0 takes revised margin");
+            assert_eq!(header_text(&acc.doc, acc_secs[0].1.headers.default).as_deref(), Some("Sec 1 Hdr"));
+            assert_eq!(acc_secs[1].1.margin_left, 108.0, "with_table={with_table} ({label}): accept-all section 1 takes revised margin");
+            assert_eq!(acc_secs[1].1.start, SectionStart::Continuous);
+            assert_eq!(header_text(&acc.doc, acc_secs[1].1.headers.default).as_deref(), Some("Sec 2 Hdr"));
+            assert_eq!(acc.doc.body.len(), rev.body.len(), "with_table={with_table} ({label}): accept-all block count matches revised");
+            assert_eq!(acc.doc.body[0].as_para().unwrap().plain_text(), "Before");
+
+            let mut rej = Session::new(base_doc);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let rej_secs = rej.doc.sections();
+            assert_eq!(rej_secs.len(), 2, "with_table={with_table} ({label}): reject-all has 2 sections");
+            assert_eq!(rej_secs[0].0, 1, "with_table={with_table} ({label}): reject-all break sits on Middle");
+            assert_eq!(rej_secs[0].1.margin_left, 54.0, "with_table={with_table} ({label}): reject-all section 0 restores original margin");
+            assert_eq!(header_text(&rej.doc, rej_secs[0].1.headers.default).as_deref(), Some("Sec 1 Hdr"));
+            assert_eq!(rej_secs[1].1.margin_left, 72.0, "with_table={with_table} ({label}): reject-all section 1 restores original margin");
+            assert_eq!(rej_secs[1].1.start, SectionStart::NextPage);
+            assert_eq!(header_text(&rej.doc, rej_secs[1].1.headers.default).as_deref(), Some("Sec 2 Hdr"));
+            assert_eq!(rej.doc.body.len(), orig.body.len(), "with_table={with_table} ({label}): reject-all block count matches original");
+            assert_eq!(rej.doc.body[0].as_para().unwrap().plain_text(), "Before");
+            assert_eq!(rej.doc.body[1].as_para().unwrap().plain_text(), "Middle");
+        }
+    }
+}
+
+/// #8146: A non-moving section break (same paragraph carries the break on both sides, whether
+/// unchanged or content-edited) keeps exact endpoints in both directions, including page setup
+/// changes on either section.
+#[test]
+fn compare_non_moving_section_break_endpoints_exact() {
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let make_table =
+        || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("Cell")], ..Default::default() }], ..Default::default() }));
+
+    for (orig_before_text, rev_before_text) in [("Before", "Before"), ("Before original", "Before revised")] {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let mut b_orig = Paragraph::with_text(orig_before_text, CharProps::default());
+        b_orig.section = Some(Box::new(SectionProps { margin_left: 54.0, ..SectionProps::default() }));
+        orig.body.push(para_block(b_orig));
+        orig.body.push(make_table());
+        orig.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        orig.last_section = SectionProps { margin_left: 72.0, ..SectionProps::default() };
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let mut b_rev = Paragraph::with_text(rev_before_text, CharProps::default());
+        b_rev.section = Some(Box::new(SectionProps { margin_left: 90.0, ..SectionProps::default() }));
+        rev.body.push(para_block(b_rev));
+        rev.body.push(make_table());
+        rev.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        rev.last_section = SectionProps { margin_left: 108.0, ..SectionProps::default() };
+
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-same-{}-{}.docx", orig_before_text.len(), std::process::id()));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig.clone());
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+
+        assert_eq!(s.doc.sections().len(), 2, "{orig_before_text} -> {rev_before_text}: marked has 2 sections");
+
+        let mut acc = Session::new(s.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 2);
+        assert_eq!(acc.doc.sections()[0].0, 0);
+        assert_eq!(acc.doc.sections()[0].1.margin_left, 90.0);
+        assert_eq!(acc.doc.sections()[1].1.margin_left, 108.0);
+        assert_eq!(acc.doc.body[0].as_para().unwrap().plain_text(), rev_before_text);
+
+        let mut rej = Session::new(s.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 2);
+        assert_eq!(rej.doc.sections()[0].0, 0);
+        assert_eq!(rej.doc.sections()[0].1.margin_left, 54.0);
+        assert_eq!(rej.doc.sections()[1].1.margin_left, 72.0);
+        assert_eq!(rej.doc.body[0].as_para().unwrap().plain_text(), orig_before_text);
+    }
+}
+
+/// #8146: A genuinely added section (whether carried by an inserted paragraph or added onto an
+/// existing matched paragraph) accepts to the revised 2-section structure and rejects to the
+/// original 1-section structure.
+#[test]
+fn compare_genuinely_added_section_endpoints_exact() {
+    use wordcraft_doc::section::SectionProps;
+
+    // Case A: revised inserts a new paragraph carrying the break.
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        orig.body.push(para_block(Paragraph::with_text("Before", CharProps::default())));
+        orig.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        orig.last_section = SectionProps { margin_left: 72.0, ..SectionProps::default() };
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        rev.body.push(para_block(Paragraph::with_text("Before", CharProps::default())));
+        let mut added = Paragraph::with_text("Section end", CharProps::default());
+        added.section = Some(Box::new(SectionProps { margin_left: 54.0, ..SectionProps::default() }));
+        rev.body.push(para_block(added));
+        rev.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        rev.last_section = SectionProps { margin_left: 90.0, ..SectionProps::default() };
+
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-add-para-{}.docx", std::process::id()));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+
+        let mut acc = Session::new(s.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 2, "added paragraph break: accept-all has 2 sections");
+        assert_eq!(acc.doc.sections()[0].0, 1);
+        assert_eq!(acc.doc.sections()[0].1.margin_left, 54.0);
+        assert_eq!(acc.doc.sections()[1].1.margin_left, 90.0);
+
+        let mut rej = Session::new(s.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 1, "added paragraph break: reject-all restores 1 section");
+        assert_eq!(rej.doc.sections()[0].1.margin_left, 72.0);
+        assert_eq!(rej.doc.plain_text(StoryRef::Body), "Before\nAfter");
+    }
+
+    // Case B: revised adds a section break directly onto an existing matched paragraph.
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        orig.body.push(para_block(Paragraph::with_text("Before", CharProps::default())));
+        orig.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        orig.last_section = SectionProps { margin_left: 72.0, ..SectionProps::default() };
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        let mut before_rev = Paragraph::with_text("Before", CharProps::default());
+        before_rev.section = Some(Box::new(SectionProps { margin_left: 54.0, ..SectionProps::default() }));
+        rev.body.push(para_block(before_rev));
+        rev.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        rev.last_section = SectionProps { margin_left: 90.0, ..SectionProps::default() };
+
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-add-same-{}.docx", std::process::id()));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+        assert!(r["changes"].as_u64().unwrap() >= 1);
+
+        let mut acc = Session::new(s.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 2, "added break on matched para: accept-all has 2 sections");
+        assert_eq!(acc.doc.sections()[0].0, 0);
+        assert_eq!(acc.doc.sections()[0].1.margin_left, 54.0);
+        assert_eq!(acc.doc.sections()[1].1.margin_left, 90.0);
+        assert_eq!(acc.doc.plain_text(StoryRef::Body), "Before\nAfter");
+
+        let mut rej = Session::new(s.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 1, "added break on matched para: reject-all restores 1 section");
+        assert_eq!(rej.doc.sections()[0].1.margin_left, 72.0);
+        assert_eq!(rej.doc.plain_text(StoryRef::Body), "Before\nAfter");
+    }
+}
+
+/// #8146: Forward relocation (break moves from matched Before onto an inserted paragraph before a
+/// table) and genuine removal of a break from a matched paragraph both keep exact endpoints.
+#[test]
+fn compare_forward_relocated_and_removed_section_break_endpoints_exact() {
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let make_table =
+        || Arc::new(Block::Table(Table { rows: vec![Row { cells: vec![Cell::with_text("Cell")], ..Default::default() }], ..Default::default() }));
+
+    // Forward relocation: [Before (break), Table, After] -> [Before, Middle (break), Table, After]
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let mut before_orig = Paragraph::with_text("Before", CharProps::default());
+        before_orig.section = Some(Box::new(SectionProps { margin_left: 54.0, ..SectionProps::default() }));
+        orig.body.push(para_block(before_orig));
+        orig.body.push(make_table());
+        orig.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        rev.body.push(para_block(Paragraph::with_text("Before", CharProps::default())));
+        let mut mid_rev = Paragraph::with_text("Middle", CharProps::default());
+        mid_rev.section = Some(Box::new(SectionProps { margin_left: 90.0, ..SectionProps::default() }));
+        rev.body.push(para_block(mid_rev));
+        rev.body.push(make_table());
+        rev.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-fwd-{}.docx", std::process::id()));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+
+        assert_eq!(s.doc.sections().len(), 2, "forward relocation: marked has 2 sections");
+
+        let mut acc = Session::new(s.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 2);
+        assert_eq!(acc.doc.sections()[0].0, 1);
+        assert_eq!(acc.doc.sections()[0].1.margin_left, 90.0);
+
+        let mut rej = Session::new(s.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 2);
+        assert_eq!(rej.doc.sections()[0].0, 0);
+        assert_eq!(rej.doc.sections()[0].1.margin_left, 54.0);
+        assert_eq!(rej.doc.body.len(), 3);
+    }
+
+    // Genuine removal from a matched paragraph: [Before (break), After] -> [Before, After]
+    {
+        let mut orig = Document::new();
+        orig.body.clear();
+        let mut before_orig = Paragraph::with_text("Before", CharProps::default());
+        before_orig.section = Some(Box::new(SectionProps { margin_left: 54.0, ..SectionProps::default() }));
+        orig.body.push(para_block(before_orig));
+        orig.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        orig.last_section = SectionProps { margin_left: 72.0, ..SectionProps::default() };
+
+        let mut rev = Document::new();
+        rev.body.clear();
+        rev.body.push(para_block(Paragraph::with_text("Before", CharProps::default())));
+        rev.body.push(para_block(Paragraph::with_text("After", CharProps::default())));
+        rev.last_section = SectionProps { margin_left: 90.0, ..SectionProps::default() };
+
+        let rev_path = std::env::temp_dir().join(format!("wc-8146-rem-{}.docx", std::process::id()));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+
+        let mut s = Session::new(orig);
+        let r = s.run("review.compare", &json!({"path": rev_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rev_path);
+        assert!(r["changes"].as_u64().unwrap() >= 1);
+
+        let mut acc = Session::new(s.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 1);
+        assert_eq!(acc.doc.sections()[0].1.margin_left, 90.0);
+        assert_eq!(acc.doc.plain_text(StoryRef::Body), "Before\nAfter");
+
+        let mut rej = Session::new(s.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 2);
+        assert_eq!(rej.doc.sections()[0].0, 0);
+        assert_eq!(rej.doc.sections()[0].1.margin_left, 54.0);
+        assert_eq!(rej.doc.sections()[1].1.margin_left, 72.0);
+        assert_eq!(rej.doc.plain_text(StoryRef::Body), "Before\nAfter");
+    }
+}
