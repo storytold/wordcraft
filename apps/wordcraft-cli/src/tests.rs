@@ -704,15 +704,10 @@ fn script_parse_resolves_paths_against_the_base() {
     assert_eq!(s.commands.len(), 1);
 }
 
-/// Finding 3: a surplus operand is a usage error (exit 3) rejected in the operand check, before any
-/// file is validated, so a valid first path can no longer make `validate a.docx b.docx` print PASS.
-/// The two paths are DIFFERENT files and validating either one would return `Ok`; the code path
-/// returns `Status(3)` from the `paths.len() != 1` check before `validate_path` runs, so no file was
-/// validated to produce it. (A `Status(3)` on its own does not prove that — `validate` also returns
-/// it for an I/O error after a single valid operand reaches the validator — which is why the
-/// operand check, not the status, is what establishes the rejection happened first.)
+/// `validate` requires at least one operand (exit 3 on zero operands) and runs multiple operands
+/// as a batch.
 #[test]
-fn validate_rejects_missing_or_surplus_operands_without_validating() {
+fn validate_rejects_missing_operand_and_batches_multiple_operands() {
     let dir = std::env::temp_dir().join(format!("wc-cli-validate-args-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -723,11 +718,7 @@ fn validate_rejects_missing_or_surplus_operands_without_validating() {
     let (first, second) = (first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned());
     assert_ne!(first, second, "the two operands must be different files");
     assert_eq!(run(&args(&["validate", &first])), Ok(()), "one valid path reports PASS");
-    assert_eq!(
-        run(&args(&["validate", &first, &second])),
-        Err(Failure::Status(3)),
-        "two different paths are a usage error; validating either would return Ok, so it validated neither"
-    );
+    assert_eq!(run(&args(&["validate", &first, &second])), Ok(()), "two valid paths run as a batch and pass");
     assert_eq!(run(&args(&["validate"])), Err(Failure::Status(3)), "no path is a usage error");
     let _ = std::fs::remove_dir_all(dir);
 }

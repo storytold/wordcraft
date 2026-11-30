@@ -1669,24 +1669,29 @@ fn fragment_of(scan: scan::PartScan, mut frag: Acc, text: &str, events: usize) -
 
 /// Content types of parts whose decoded text no cross-part check reads outside `check_doctypes`,
 /// `owner_roots_supported`, and `check_xml` (all of whose per-part observations are carried in
-/// [`Fragment`]). Together with [`SCAN_ONLY_KINDS`], this is the whitelist for skipping a cached
+/// [`Fragment`]). Together with [`is_scan_only_kind`], this is the whitelist for skipping a cached
 /// part's decompression entirely (`package::resolve_deferred`).
-const SCAN_ONLY_TYPES: &[&str] = &[
-    package::MAIN_CONTENT_TYPE,
-    package::TEMPLATE_MAIN_CONTENT_TYPE,
-    package::MACRO_MAIN_CONTENT_TYPE,
-    package::MACRO_TEMPLATE_MAIN_CONTENT_TYPE,
-    package::HEADER_CONTENT_TYPE,
-    package::FOOTER_CONTENT_TYPE,
-    package::FOOTNOTES_CONTENT_TYPE,
-    package::ENDNOTES_CONTENT_TYPE,
-    package::GLOSSARY_CONTENT_TYPE,
-    package::THEME_CONTENT_TYPE,
-    package::CHART_CONTENT_TYPE,
-];
+fn is_scan_only_type(ct: &str) -> bool {
+    matches!(
+        ct,
+        package::MAIN_CONTENT_TYPE
+            | package::TEMPLATE_MAIN_CONTENT_TYPE
+            | package::MACRO_MAIN_CONTENT_TYPE
+            | package::MACRO_TEMPLATE_MAIN_CONTENT_TYPE
+            | package::HEADER_CONTENT_TYPE
+            | package::FOOTER_CONTENT_TYPE
+            | package::FOOTNOTES_CONTENT_TYPE
+            | package::ENDNOTES_CONTENT_TYPE
+            | package::GLOSSARY_CONTENT_TYPE
+            | package::THEME_CONTENT_TYPE
+            | package::CHART_CONTENT_TYPE
+    )
+}
 
 /// Official relationship kinds that may target a part whose decompression a cache hit skips.
-const SCAN_ONLY_KINDS: &[&str] = &["officeDocument", "header", "footer", "footnotes", "endnotes", "glossaryDocument", "theme", "chart"];
+fn is_scan_only_kind(kind: &str) -> bool {
+    matches!(kind, "officeDocument" | "header" | "footer" | "footnotes" | "endnotes" | "glossaryDocument" | "theme" | "chart")
+}
 
 /// Whether `name`'s decoded text is read by nothing outside [`Fragment`]'s observations, so a
 /// cached fragment may stand in for decompressing it at all.
@@ -1700,12 +1705,12 @@ pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
         package_loss: "independent";
     }
 
-    if !pkg.content_types.of(name).is_some_and(|ct| SCAN_ONLY_TYPES.iter().any(|allowed| *allowed == ct)) {
+    if !pkg.content_types.of(name).is_some_and(is_scan_only_type) {
         return false;
     }
     for rp in &pkg.rels {
         for r in &rp.rels {
-            let allowed = r.role.kind().is_some_and(|kind| SCAN_ONLY_KINDS.iter().any(|k| *k == kind));
+            let allowed = r.role.kind().is_some_and(is_scan_only_kind);
             if !allowed && r.target_abs.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)) {
                 return false;
             }
