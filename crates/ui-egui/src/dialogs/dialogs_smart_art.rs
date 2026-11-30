@@ -567,6 +567,11 @@ enum ColorPick {
 }
 
 /// Only a changed frame after a drag has started joins the previous opacity undo step.
+/// The opacity a colour pick keeps: the item's own, else the layout's, so a Venn circle stays translucent.
+fn kept_opacity(own: Option<u8>, style: u8) -> Option<u8> {
+    own.or((style < 100).then_some(style))
+}
+
 fn should_join_opacity_undo(changed: bool, was_dragging: bool) -> bool {
     changed && was_dragging
 }
@@ -699,8 +704,7 @@ pub fn text_pane(app: &mut WordApp, ui: &mut Ui) {
                     } else if picked.changed && value.is_empty() {
                         Some(ColorPick::Style)
                     } else if picked.changed && value != own {
-                        // An item with no opacity of its own gets the layout's, so a Venn circle stays translucent.
-                        let keep = it.opacity.or((style_opacity < 100).then_some(style_opacity));
+                        let keep = kept_opacity(it.opacity, style_opacity);
                         Some(ColorPick::Set(value, keep))
                     } else {
                         None
@@ -866,6 +870,13 @@ mod tests {
         let levels: Vec<u64> = v["items"].as_array().unwrap().iter().map(|i| i["level"].as_u64().unwrap()).collect();
         assert_eq!(levels, [0, 1, 1, 2, 2]);
         assert_eq!(items_with(&g, 0, "Boss")["items"][0]["text"], "Boss");
+    }
+
+    #[test]
+    fn a_colour_pick_keeps_the_layout_opacity_when_the_item_has_none() {
+        assert_eq!(kept_opacity(None, 60), Some(60), "Venn circle stays translucent");
+        assert_eq!(kept_opacity(None, 100), None);
+        assert_eq!(kept_opacity(Some(30), 60), Some(30), "the item keeps its own opacity");
     }
 
     #[test]
