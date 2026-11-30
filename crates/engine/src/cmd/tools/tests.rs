@@ -5134,6 +5134,51 @@ fn compare_revised_header_with_tracked_deletion_clears_stray_del_ids() {
     assert!(!rejected_has_deleted, "Reject All must leave both deleted and newly inserted header text absent");
 }
 
+/// #6122 review: revised-only header with two live paragraphs joined by a tracked-deleted
+/// separator preserves the joined paragraph on Accept All and leaves both absent on Reject All.
+#[test]
+fn compare_revised_header_preserves_joined_deleted_paragraph_separator() {
+    let orig = Session::new(Document::from_text("Section 1 body."));
+
+    let mut rev = Session::new(Document::from_text("Section 1 body."));
+    rev.doc.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Other".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+    });
+    let mut first = Paragraph::with_text("First ", CharProps::default());
+    first.mark.del = Some(0);
+    let second = Paragraph::with_text("Second", CharProps::default());
+    let h_rev = rev.doc.add_part(wordcraft_doc::PartKind::Header, vec![para_block(first), para_block(second)]);
+    rev.doc.last_section.headers.default = Some(h_rev);
+
+    let rev_file = TempDocx::new("rev-header-joined-del-mark");
+    rev_file.save(&rev.doc);
+
+    // 1. Accept All retains both live texts in one joined paragraph.
+    let mut s_accept = Session::new(Document::from_text("Section 1 body."));
+    s_accept.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    s_accept.run("review.acceptAll", &json!({})).unwrap();
+    let def_hdr = s_accept.doc.last_section.headers.default.expect("default header was added");
+    let accepted_part = s_accept.doc.parts.get(&def_hdr).expect("header part exists");
+    assert_eq!(accepted_part.blocks.len(), 1, "deleted separator joins both paragraphs into one");
+    assert_eq!(accepted_part.blocks[0].as_para().map(|p| p.text.as_str()), Some("First Second"));
+
+    // 2. Reject All leaves both texts absent.
+    let mut s_reject = orig;
+    s_reject.run("review.compare", &json!({"path": rev_file.path_str(), "headersFooters": true, "formatting": false})).unwrap();
+    s_reject.run("review.rejectAll", &json!({})).unwrap();
+    let rejected_has_text = s_reject
+        .doc
+        .last_section
+        .headers
+        .default
+        .and_then(|id| s_reject.doc.parts.get(&id))
+        .is_some_and(|p| p.blocks.iter().filter_map(|b| b.as_para()).any(|para| para.text.contains("First") || para.text.contains("Second")));
+    assert!(!rejected_has_text, "Reject All must leave both texts absent");
+}
+
 /// #6122 review: rejecting every listed change by selection restores compare_hf flags even when the flag change has no part revision.
 #[test]
 fn compare_reject_by_selection_one_by_one_restores_flags() {

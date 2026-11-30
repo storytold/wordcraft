@@ -2262,21 +2262,37 @@ fn block_text(b: &Block, depth: usize) -> String {
     }
 }
 
-/// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
-/// updated by `f` iteratively, without recursion or depth truncation.
+fn strip_para_deleted_ranges(p: &mut wordcraft_doc::Paragraph) {
+    for range in p.deleted_ranges().into_iter().rev() {
+        let _ = p.delete(range.start, range.end);
+    }
+}
+
 /// Excludes already-deleted tracked content from a revised-only header/footer story and marks
 /// the remaining content as inserted by Compare (`ins`), so neither Accept All nor Reject All can
-/// keep or resurrect text the revised document had already deleted.
+/// keep or resurrect text the revised document had already deleted. A deleted paragraph mark joins
+/// the following paragraph into this one so Accept All preserves the removed boundary.
 fn strip_deleted_and_mark_inserted(blocks: &mut Vec<Arc<Block>>, ins: u32) {
     let mut out = Vec::with_capacity(blocks.len());
-    for mut b in blocks.drain(..) {
+    let mut iter = std::mem::take(blocks).into_iter().peekable();
+    while let Some(mut b) = iter.next() {
         match Arc::make_mut(&mut b) {
             Block::Para(p) => {
-                for range in p.deleted_ranges().into_iter().rev() {
-                    let _ = p.delete(range.start, range.end);
-                }
+                strip_para_deleted_ranges(p);
                 if p.mark.del.is_some() && p.text.is_empty() && p.objects.is_empty() {
                     continue;
+                }
+                while p.mark.del.is_some() {
+                    let Some(next_b) = iter.next_if(|n| matches!(n.as_ref(), Block::Para(_))) else {
+                        break;
+                    };
+                    if let Block::Para(next_p) = Arc::unwrap_or_clone(next_b) {
+                        let mut next_p = next_p;
+                        strip_para_deleted_ranges(&mut next_p);
+                        let next_mark = next_p.mark.clone();
+                        p.append(next_p);
+                        p.mark = next_mark;
+                    }
                 }
                 p.mark.del = None;
                 p.mark.ins = Some(ins);
