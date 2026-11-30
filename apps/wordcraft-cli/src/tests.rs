@@ -858,7 +858,7 @@ fn default_jobs_is_bounded_by_memory_arithmetic() {
     assert_eq!(default_jobs_for(4), VALIDATE_MAX_DEFAULT_JOBS);
     assert_eq!(default_jobs_for(16), VALIDATE_MAX_DEFAULT_JOBS);
     assert_eq!(default_jobs_for(64), VALIDATE_MAX_DEFAULT_JOBS);
-    assert!(VALIDATE_MAX_DEFAULT_JOBS * VALIDATE_PER_FILE_BUDGET_MIB <= VALIDATE_DEFAULT_MEMORY_MIB);
+    const { assert!(VALIDATE_MAX_DEFAULT_JOBS * VALIDATE_PER_FILE_BUDGET_MIB <= VALIDATE_DEFAULT_MEMORY_MIB) };
 }
 
 /// `--jobs` rejects zero, negative, non-numeric, missing, and duplicate values.
@@ -921,7 +921,7 @@ fn collect_batch_files_reports_unreadable_directories() {
     std::fs::create_dir_all(&locked).unwrap();
     std::fs::write(locked.join("hidden.docx"), b"x").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let (_files, errors) = collect_batch_files(&[root.clone()]);
+    let (_files, errors) = collect_batch_files(std::slice::from_ref(&root));
     let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
     // Root user can read mode 000 directories; skip assertion only if running as uid 0.
     if std::fs::read_dir(&locked).is_ok() {
@@ -947,7 +947,7 @@ fn batch_exit_code_is_the_worst_outcome() {
     let fail = (PathBuf::from("b.docx"), Ok(report(Verdict::Fail)));
     let incomplete = (PathBuf::from("c.docx"), Ok(report(Verdict::Incomplete)));
     let error = (PathBuf::from("d.docx"), Err("gone".to_string()));
-    assert_eq!(batch_exit_code(&[pass.clone()]), 0);
+    assert_eq!(batch_exit_code(std::slice::from_ref(&pass)), 0);
     assert_eq!(batch_exit_code(&[pass.clone(), error.clone()]), 3);
     assert_eq!(batch_exit_code(&[error.clone(), incomplete.clone()]), 2);
     assert_eq!(batch_exit_code(&[incomplete, fail, error]), 1);
