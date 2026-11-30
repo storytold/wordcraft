@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Write};
 
-use wordcraft_validate::{Verdict, validate_bytes};
+use wordcraft_validate::{Severity, Verdict, validate_bytes};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
@@ -118,4 +118,64 @@ fn hazard2_rel_ref_missing_withholds_error_when_collapsed_names_truncated() {
             );
         }
     }
+}
+
+/// Hazard 3A: malformed main part with `_rels/.rels` either in the prefix or past entry 20,000.
+fn hazard3_malformed_main_fixture(filler_count: usize, rels_past_limit: bool) -> Vec<u8> {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let bad_doc = format!(r#"<?xml version="1.0"?><w:document {NS}><w:body></w:document>"#).into_bytes();
+    let mut entries = vec![("[Content_Types].xml".to_string(), ct)];
+    if !rels_past_limit {
+        entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    }
+    entries.push(("word/document.xml".to_string(), bad_doc));
+    entries.push(("word/_rels/document.xml.rels".to_string(), common::rels_xml("")));
+    push_bin_fillers(&mut entries, filler_count);
+    if rels_past_limit {
+        entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+    }
+    stored_zip(&entries)
+}
+
+/// Hazard 3B: malformed reachable header part with `word/_rels/document.xml.rels` past entry 20,000.
+fn hazard3_malformed_reachable_fixture(filler_count: usize) -> Vec<u8> {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/header1.xml", common::CT_HEADER)]);
+    let bad_hdr = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p></w:hdr>"#).into_bytes();
+    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rIdH" Type="{R_NS}/header" Target="header1.xml"/>"#));
+    let mut entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/header1.xml".to_string(), bad_hdr),
+    ];
+    push_bin_fillers(&mut entries, filler_count);
+    entries.push(("word/_rels/document.xml.rels".to_string(), doc_rels));
+    stored_zip(&entries)
+}
+
+#[test]
+fn hazard3_xml_malformed_does_not_downgrade_when_reachable_or_main_truncated() {
+    // Subcase A: malformed main part -> Corrupt (Fail) both below and above threshold.
+    for rels_past_limit in [true, false] {
+        let below = validate_bytes(&hazard3_malformed_main_fixture(0, rels_past_limit));
+        assert_eq!(below.verdict, Verdict::Fail, "below main (rels_past={rels_past_limit}): {below:?}");
+        let f_below = below.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+        assert_eq!(f_below.severity, Severity::Corrupt);
+
+        let above = validate_bytes(&hazard3_malformed_main_fixture(ENTRY_LIMIT, rels_past_limit));
+        assert_eq!(above.verdict, Verdict::Fail, "above main (rels_past={rels_past_limit}): {above:?}");
+        let f_above = above.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+        assert_eq!(f_above.severity, Severity::Corrupt, "main part must not downgrade from Corrupt: {f_above:?}");
+    }
+
+    // Subcase B: malformed reachable part -> Error (Fail) both below and above threshold.
+    let below = validate_bytes(&hazard3_malformed_reachable_fixture(0));
+    assert_eq!(below.verdict, Verdict::Fail, "below reachable: {below:?}");
+    let f_below = below.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml")).unwrap();
+    assert_eq!(f_below.severity, Severity::Error);
+
+    let above = validate_bytes(&hazard3_malformed_reachable_fixture(ENTRY_LIMIT));
+    assert_eq!(above.verdict, Verdict::Fail, "above reachable: {above:?}");
+    let f_above = above.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml")).unwrap();
+    assert_eq!(f_above.severity, Severity::Error, "reachable part must not downgrade to Warning: {f_above:?}");
 }

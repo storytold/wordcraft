@@ -396,6 +396,9 @@ pub(crate) struct Package {
     pub reachable_trimmed: HashSet<String>,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
+    /// Whether archive entry and central-directory discovery was complete when `reachable` and
+    /// `main` were computed; false under entry, raw-directory, or entry-identity truncation.
+    pub reachable_complete: bool,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -784,6 +787,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
+    let reachable_complete = !entries_truncated && !unknown_unreadable;
+    let reachable_complete = reachable_complete && !directory_truncated;
     Some(Package {
         entries,
         entry_index,
@@ -799,6 +804,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         reachable,
         reachable_trimmed,
         entry_names,
+        reachable_complete,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
