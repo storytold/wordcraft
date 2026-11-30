@@ -25,57 +25,6 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
     Ok(())
 }
 
-/// Whether top-level body paragraph `block` can be removed without leaving the body empty or
-/// ending in a table.
-fn can_remove_body_section_carrier(doc: &wordcraft_doc::Document, block: usize) -> bool {
-    let bl = &doc.body;
-    if bl.len() <= 1 || block >= bl.len() {
-        return false;
-    }
-    block + 1 < bl.len() || matches!(bl.get(block.saturating_sub(1)).map(|b| &**b), Some(wordcraft_doc::Block::Para(_)))
-}
-
-/// Effective headers and footers inherited from sections strictly before top-level body block
-/// `block` (following OOXML link-to-previous semantics).
-fn inherited_headers_before(doc: &wordcraft_doc::Document, block: usize) -> (wordcraft_doc::section::HeaderSet, wordcraft_doc::section::HeaderSet) {
-    let mut headers = wordcraft_doc::section::HeaderSet::default();
-    let mut footers = wordcraft_doc::section::HeaderSet::default();
-    for b in doc.body.get(..block).unwrap_or_default().iter().rev() {
-        let wordcraft_doc::Block::Para(p) = &**b else { continue };
-        let Some(s) = p.section.as_deref() else { continue };
-        headers.default = headers.default.or(s.headers.default);
-        headers.first = headers.first.or(s.headers.first);
-        headers.even = headers.even.or(s.headers.even);
-        footers.default = footers.default.or(s.footers.default);
-        footers.first = footers.first.or(s.footers.first);
-        footers.even = footers.even.or(s.footers.even);
-    }
-    (headers, footers)
-}
-
-/// Remove the section break on empty top-level body paragraph `block` when accepting a tracked
-/// deletion followed by another paragraph: absorb donor header/footer slots into the following
-/// section as `Document::remove_section_break` does, skipping any linked slot already resolved to
-/// the exact same part ID by an earlier section.
-fn absorb_deleted_section_break(doc: &mut wordcraft_doc::Document, block: usize) {
-    let Some(wordcraft_doc::Block::Para(p)) = doc.body.get_mut(block).map(std::sync::Arc::make_mut) else { return };
-    let Some(before) = p.section.take() else { return };
-    p.touch();
-    let (prev_h, prev_f) = inherited_headers_before(doc, block);
-    let following = doc.section_mut(block);
-    for (own, inc, prev) in [(&mut following.headers, before.headers, prev_h), (&mut following.footers, before.footers, prev_f)] {
-        if own.default.is_none() && inc.default.is_some() && inc.default != prev.default {
-            own.default = inc.default;
-        }
-        if own.first.is_none() && inc.first.is_some() && inc.first != prev.first {
-            own.first = inc.first;
-        }
-        if own.even.is_none() && inc.even.is_some() && inc.even != prev.even {
-            own.even = inc.even;
-        }
-    }
-}
-
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
 /// the section break on it), `props` the paragraph's own formatting change.
 fn resolve_para(
@@ -109,27 +58,12 @@ fn resolve_para(
     // mark carries a section break goes whole too: its section joins the following one, as when
     // the break is deleted (#5667). Joining instead gave the next paragraph its properties.
     if (del.is_some() && accept) || (ins.is_some() && !accept) {
-        let is_body_section_carrier =
-            story == StoryRef::Body && path.0.len() == 1 && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some());
-        if is_body_section_carrier {
-            let block = path.last();
-            if crate::cmd::has_next_para(s, story, path) {
-                if del.is_some() && accept {
-                    absorb_deleted_section_break(&mut s.doc, block);
-                } else if let Ok(p) = s.doc.para_mut(story, path) {
-                    p.section = None;
-                    p.touch();
-                }
-                s.doc.remove_block(story, path)?;
-                return Ok(());
-            } else if can_remove_body_section_carrier(&s.doc, block) {
-                if let Ok(p) = s.doc.para_mut(story, path) {
-                    p.section = None;
-                    p.touch();
-                }
-                s.doc.remove_block(story, path)?;
-                return Ok(());
-            }
+        let sectioned = story == StoryRef::Body
+            && path.0.len() == 1
+            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
+            && crate::cmd::has_next_para(s, story, path);
+        if sectioned {
+            s.doc.remove_section_break(path.last());
         }
         if crate::cmd::remove_empty_para(s, story, path)? || crate::cmd::join_next_para(s, story, path)? {
             return Ok(());
