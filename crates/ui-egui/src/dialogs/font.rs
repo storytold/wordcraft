@@ -190,7 +190,7 @@ impl FontForm {
         };
         let asian = ["zh", "ja", "ko"].iter().any(|l| lang.starts_with(l)) || !font_ea.is_empty() || text.chars().any(east_asian_char);
         let kern = st.get("kern").and_then(Value::as_f64);
-        let names = Self::read_names(app);
+        let (_, names) = Self::read_names(app);
         let mut form = FontForm {
             font_was: font.clone(),
             font,
@@ -222,16 +222,16 @@ impl FontForm {
         form
     }
 
-    fn read_names(app: &mut WordApp) -> Vec<(String, String)> {
+    fn read_names(app: &mut WordApp) -> (Vec<String>, Vec<(String, String)>) {
         let mut names = Vec::new();
         let listed: Vec<String> = app.previews.families().into_iter().chain(app.previews.east_asian_families()).collect();
-        for shown in listed {
-            let stored = app.previews.font_stored(&shown);
-            if stored != shown {
-                names.push((shown, stored));
+        for shown in &listed {
+            let stored = app.previews.font_stored(shown);
+            if stored != *shown {
+                names.push((shown.clone(), stored));
             }
         }
-        names
+        (listed, names)
     }
 
     /// Recomputes the missing-font notes when either font box or the font database changes.
@@ -241,7 +241,11 @@ impl FontForm {
             return;
         }
         if self.notes_for.as_ref().is_some_and(|(_, _, g)| *g != font_gen) {
-            for (shown, stored) in Self::read_names(app) {
+            let (listed, refreshed) = Self::read_names(app);
+            // Drop stale mappings when the shown name is now installed as its own stored name,
+            // while keeping mappings for localized fonts that are no longer installed.
+            self.names.retain(|(shown, _)| !listed.iter().any(|l| l == shown) || app.previews.font_stored(shown) != *shown);
+            for (shown, stored) in refreshed {
                 if let Some(existing) = self.names.iter_mut().find(|(s, _)| s == &shown) {
                     existing.1 = stored;
                 } else {
@@ -555,5 +559,14 @@ mod tests {
 
         assert_eq!(form.stored("宋体"), "SimSun", "existing localized-to-stored mapping must survive font list changes");
         assert!(form.commands().is_empty(), "confirming without edits must not emit format.set");
+
+        // When a shown name is installed as its own stored name, any stale mapping to a different
+        // stored name must be removed on font-db refresh.
+        let installed = app.previews.families().into_iter().find(|f| app.previews.font_stored(f) == *f).expect("at least one identity-mapped family");
+        form.names.push((installed.clone(), "StaleStoredName".into()));
+        form.notes_for = Some((form.font.clone(), form.font_ea.clone(), wordcraft_fonts::FontDb::global().generation().wrapping_sub(1)));
+        form.sync_notes(&mut app);
+        assert_eq!(form.stored(&installed), installed, "stale mapping for an installed identity family must be removed");
+        assert_eq!(form.stored("宋体"), "SimSun", "uninstalled localized mapping must still be retained");
     }
 }
