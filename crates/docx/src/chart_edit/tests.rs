@@ -73,22 +73,30 @@ fn unzip(bytes: &[u8], name: &str) -> String {
     String::from_utf8(a.read(name, 1 << 24).unwrap().unwrap()).unwrap()
 }
 
+/// The sheet of `workbook`: Word's cells for `word_chart`, a note in D3 beside the data and a value
+/// in E9 away from it.
+const SHEET: &str = concat!(
+    r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="A1:C4"/><sheetData>"#,
+    r#"<row r="1"><c r="B1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>"#,
+    r#"<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" s="1"><v>1.5</v></c><c r="C2" s="1"><v>4</v></c></row>"#,
+    r#"<row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3" s="1"><v>2</v></c><c r="C3" s="1"><v>5</v></c><c r="D3"><v>7</v></c></row>"#,
+    r#"<row r="4"><c r="A4" t="s"><v>4</v></c><c r="B4" s="1"><v>3.25</v></c><c r="C4" s="1"><v>6</v></c></row>"#,
+    r#"<row r="9"><c r="E9"><v>42</v></c></row>"#,
+    r#"</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#
+);
+
 /// The workbook Word embeds for `word_chart`: shared strings, a styled sheet and a table over
 /// A1:C4.
 fn workbook() -> Vec<u8> {
+    workbook_with(SHEET)
+}
+
+/// [`workbook`] with `sheet` as its sheet.
+fn workbook_with(sheet: &str) -> Vec<u8> {
     let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
     let wb = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
     let wb_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#;
     let ss = r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="5" uniqueCount="5"><si><t>2025</t></si><si><t>2026</t></si><si><t>North</t></si><si><t>South</t></si><si><t>East</t></si></sst>"#;
-    let sheet = concat!(
-        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="A1:C4"/><sheetData>"#,
-        r#"<row r="1"><c r="B1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>"#,
-        r#"<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" s="1"><v>1.5</v></c><c r="C2" s="1"><v>4</v></c></row>"#,
-        r#"<row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3" s="1"><v>2</v></c><c r="C3" s="1"><v>5</v></c></row>"#,
-        r#"<row r="4"><c r="A4" t="s"><v>4</v></c><c r="B4" s="1"><v>3.25</v></c><c r="C4" s="1"><v>6</v></c></row>"#,
-        r#"<row r="9"><c r="E9"><v>42</v></c></row>"#,
-        r#"</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#
-    );
     let sheet_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#;
     let table = r#"<?xml version="1.0"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Table1" displayName="Table1" ref="A1:C4"><autoFilter ref="A1:C4"/><tableColumns count="3"><tableColumn id="1" name=" "/><tableColumn id="2" name="2025"/><tableColumn id="3" name="2026"/></tableColumns></table>"#;
     zip(&[
@@ -212,7 +220,7 @@ fn edits_change_the_drawing() {
 #[test]
 fn the_workbook_gets_the_new_cells_and_keeps_the_rest() {
     let want = data(&["Q1", "Q2"], &[("Plan", &[7.0, 8.0])]);
-    let out = edit_workbook(&workbook(), Some("Sheet1"), &want, 4, 3).unwrap();
+    let out = edit_workbook(&workbook(), Some("Sheet1"), &want, false, 4, 3).unwrap().bytes;
     let sheet = unzip(&out, "xl/worksheets/sheet1.xml");
     let ws = craft_xml::parse(sheet.as_bytes()).unwrap();
     let cell = |r: &str| ws.find_all(Local("c")).find(|c| c.attr("r") == Some(r)).cloned();
@@ -231,10 +239,111 @@ fn the_workbook_gets_the_new_cells_and_keeps_the_rest() {
 #[test]
 fn table_columns_take_unique_names() {
     let want = data(&["a"], &[("Same", &[1.0]), ("Same", &[2.0]), ("", &[3.0])]);
-    let table = unzip(&edit_workbook(&workbook(), Some("Sheet1"), &want, 4, 3).unwrap(), "xl/tables/table1.xml");
+    let table = unzip(&edit_workbook(&workbook(), Some("Sheet1"), &want, false, 4, 3).unwrap().bytes, "xl/tables/table1.xml");
     for name in [r#"name="Same""#, r#"name="Same2""#, r#"name="Column4""#] {
         assert!(table.contains(name), "{name} in {table}");
     }
+}
+
+/// A cell of `sheet` in the workbook `xlsx`.
+fn sheet_cell(xlsx: &[u8], r: &str) -> Option<craft_xml::El> {
+    let ws = craft_xml::parse(unzip(xlsx, "xl/worksheets/sheet1.xml").as_bytes()).unwrap();
+    ws.find_all(Local("c")).find(|c| c.attr("r") == Some(r)).cloned()
+}
+
+/// Cells next to the data that were never the chart's keep their values, however the data's shape
+/// changes (here: from 3 × 2 to 1 × 4).
+#[test]
+fn cells_outside_the_old_data_are_left_alone() {
+    let want = data(&["Q1"], &[("a", &[1.0]), ("b", &[2.0]), ("c", &[3.0]), ("d", &[4.0])]);
+    let out = edit_workbook(&workbook(), Some("Sheet1"), &want, false, 4, 3).unwrap().bytes;
+    assert_eq!(sheet_cell(&out, "D3").and_then(|c| c.child(Local("v")).map(|v| v.text().into_owned())).as_deref(), Some("7"));
+    assert!(sheet_cell(&out, "B3").is_none_or(|c| c.child(Local("v")).is_none()), "the old data's cells are cleared");
+}
+
+/// A header in A1 kept as a shared string stays, and names the table's first column.
+#[test]
+fn a_shared_string_a1_header_is_kept() {
+    let sheet = SHEET.replace(r#"<row r="1">"#, r#"<row r="1"><c r="A1" t="s"><v>2</v></c>"#);
+    let want = data(&["North", "South", "East"], &[("2025", &[9.0, 9.0, 9.0]), ("2026", &[8.0, 8.0, 8.0])]);
+    let out = edit_workbook(&workbook_with(&sheet), Some("Sheet1"), &want, false, 4, 3).unwrap().bytes;
+    let a1 = sheet_cell(&out, "A1").unwrap();
+    assert_eq!((a1.attr("t"), a1.child(Local("v")).map(|v| v.text().into_owned())), (Some("s"), Some("2".to_string())));
+    assert!(unzip(&out, "xl/tables/table1.xml").contains(r#"name="North""#), "the table names its first column after A1");
+}
+
+/// Text categories stay text in the sheet, leading zeros and all; number categories stay numbers.
+#[test]
+fn categories_keep_their_kind_in_the_sheet() {
+    let want = data(&["001", "2"], &[("a", &[1.0, 2.0])]);
+    let text = edit_workbook(&workbook(), Some("Sheet1"), &want, false, 4, 3).unwrap().bytes;
+    let a2 = sheet_cell(&text, "A2").unwrap();
+    assert_eq!((a2.attr("t"), a2.find(Local("t")).map(|t| t.text().into_owned())), (Some("inlineStr"), Some("001".to_string())));
+    let numbers = edit_workbook(&workbook(), Some("Sheet1"), &want, true, 4, 3).unwrap().bytes;
+    let a2 = sheet_cell(&numbers, "A2").unwrap();
+    assert_eq!((a2.attr("t"), a2.child(Local("v")).map(|v| v.text().into_owned())), (None, Some("1".to_string())));
+    assert!(!read_part(&word_chart()).unwrap().numeric_categories, "Word's region names are text");
+}
+
+/// A chart whose series sit in the part in another order than their `c:order` drops the right
+/// ones and keeps the others' data apart.
+#[test]
+fn series_stored_out_of_order_are_cut_by_their_order() {
+    let xml = String::from_utf8(word_chart()).unwrap();
+    let both = format!("{}{}", ser(0, "2025", &[1.5, 2.0, 3.25], "4472C4"), ser(1, "2026", &[4.0, 5.0, 6.0], "ED7D31"));
+    let reversed = format!(
+        "{}{}{}",
+        ser(2, "2027", &[7.0, 8.0, 9.0], "A5A5A5"),
+        ser(1, "2026", &[4.0, 5.0, 6.0], "ED7D31"),
+        ser(0, "2025", &[1.5, 2.0, 3.25], "4472C4")
+    );
+    let xml = xml.replace(&both, &reversed);
+    assert_eq!(read_part(xml.as_bytes()).unwrap().data.series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["2025", "2026", "2027"]);
+    let want = data(&["a"], &[("first", &[1.0]), ("second", &[2.0])]);
+    let out = edit_part(xml.as_bytes(), &new_data(&want)).unwrap();
+    assert_eq!(read_part(&out).unwrap().data, want);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("4472C4") && out.contains("ED7D31") && !out.contains("A5A5A5"), "the last in order goes");
+}
+
+/// In a combo chart whose scatter group follows a bar group, the scatter series is read and written
+/// through its own x and y values.
+#[test]
+fn a_scatter_group_after_a_bar_group_keeps_its_x_and_y_values() {
+    let scatter = concat!(
+        r#"<c:scatterChart><c:scatterStyle val="lineMarker"/><c:ser><c:idx val="2"/><c:order val="2"/>"#,
+        r#"<c:tx><c:strRef><c:f>Sheet1!$D$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Points</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,
+        r#"<c:xVal><c:numRef><c:f>Sheet1!$A$2:$A$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:xVal>"#,
+        r#"<c:yVal><c:numRef><c:f>Sheet1!$D$2:$D$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>7</c:v></c:pt><c:pt idx="1"><c:v>8</c:v></c:pt><c:pt idx="2"><c:v>9</c:v></c:pt></c:numCache></c:numRef></c:yVal>"#,
+        r#"<c:smooth val="0"/></c:ser><c:axId val="11"/><c:axId val="12"/></c:scatterChart>"#
+    );
+    let xml = String::from_utf8(word_chart()).unwrap().replace("<c:catAx>", &format!("{scatter}<c:catAx>"));
+    let read = read_part(xml.as_bytes()).unwrap();
+    assert_eq!(read.data.series[2].values, [Some(7.0), Some(8.0), Some(9.0)]);
+    assert_eq!(read.data.categories, ["North", "South", "East"], "the categories are the bar group's");
+
+    let want = data(&["a", "b"], &[("x", &[1.0, 2.0]), ("y", &[3.0, 4.0]), ("Points", &[5.0, 6.0])]);
+    let out = edit_part(xml.as_bytes(), &new_data(&want)).unwrap();
+    assert_eq!(read_part(&out).unwrap().data.series[2].values, [Some(5.0), Some(6.0)]);
+    let root = craft_xml::parse(&out).unwrap();
+    let point_ser = root.find(Local("scatterChart")).unwrap().child(Local("ser")).unwrap();
+    assert!(point_ser.child(Local("yVal")).is_some() && point_ser.child(Local("xVal")).is_some());
+    assert!(point_ser.child(Local("val")).is_none() && point_ser.child(Local("cat")).is_none(), "no bar fields in a scatter series");
+}
+
+/// The names the sheet's table needs (unique, non-empty) are the chart's names too, so Word
+/// refreshing the chart from its sheet doesn't rename a series.
+#[test]
+fn a_kept_charts_names_follow_its_tables_column_names() {
+    let (mut doc, src) = kept_doc();
+    let done = edit_kept(&mut doc, &src, &new_data(&data(&["a"], &[("Same", &[1.0]), ("Same", &[2.0])]))).unwrap();
+    let names: Vec<String> = read_kept(&doc, &done.source).unwrap().data.series.into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["Same", "Same2"]);
+    let manifest = String::from_utf8(doc.passthrough[MANIFEST].to_vec()).unwrap();
+    let new_chart = &done.source.refs[0].target;
+    let wb = manifest.lines().find(|l| l.starts_with(&format!("R\t{new_chart}\trId3"))).unwrap().split('\t').nth(4).unwrap().to_string();
+    let c1 = sheet_cell(&doc.passthrough[&wb], "C1").unwrap();
+    assert_eq!(c1.find(Local("t")).map(|t| t.text().into_owned()).as_deref(), Some("Same2"));
 }
 
 /// A document holding `word_chart` as a kept object, its workbook beside it.
@@ -323,7 +432,7 @@ fn hostile_parts_are_refused_without_panicking() {
         }
         assert!(draw_part(bytes, &[], 100.0, 100.0).is_empty() || !bytes.is_empty());
     }
-    assert!(edit_workbook(b"not a zip", None, &data(&["a"], &[("b", &[1.0])]), 1, 1).is_err());
+    assert!(edit_workbook(b"not a zip", None, &data(&["a"], &[("b", &[1.0])]), false, 1, 1).is_err());
     let huge = data(&["a"; 10], &[("b", &[f64::NAN, f64::INFINITY, 1e308])]);
     let out = edit_part(&word_chart(), &new_data(&huge)).unwrap();
     assert_eq!(read_part(&out).unwrap().data.series[0].values[..3], [None, None, Some(1e308)]);

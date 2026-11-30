@@ -32,7 +32,7 @@ mod tests;
 
 pub use draw::draw_part;
 pub use kept::{KeptEdit, MANIFEST, chart_part, edit_kept, read_kept};
-pub use workbook::edit_workbook;
+pub use workbook::{WorkbookEdit, edit_workbook};
 
 /// Largest chart part read, bytes.
 pub const MAX_PART: usize = 16 << 20;
@@ -90,6 +90,9 @@ pub struct PartChart {
     pub sheet: Option<String>,
     /// The `c:externalData` relationship id: the chart's workbook.
     pub workbook: Option<String>,
+    /// Whether the categories are numbers (or dates) rather than text, so the workbook keeps them
+    /// as numbers.
+    pub numeric_categories: bool,
 }
 
 impl PartChart {
@@ -155,18 +158,16 @@ pub fn read_part(bytes: &[u8]) -> Option<PartChart> {
     let plot = chart.child(Local("plotArea"))?;
     let groups: Vec<&El> = groups(plot).collect();
     let first = groups.first()?;
-    let scatter = first.local() == "scatterChart" || first.local() == "bubbleChart";
     let sers = ordered(&groups);
     if sers.is_empty() {
         return None;
     }
-    let cat_name = if scatter { "xVal" } else { "cat" };
-    let categories = sers.iter().find_map(|s| s.child(Local(cat_name))).map(cell_texts).unwrap_or_default();
-    let series = sers
+    let data = series_data(&sers).bounded();
+    let numeric_categories = sers
         .iter()
-        .map(|s| SeriesData { name: series_name(s), values: s.child(Local(if scatter { "yVal" } else { "val" })).map(numbers).unwrap_or_default() })
-        .collect();
-    let data = ChartData { categories, series }.bounded();
+        .find_map(|(xy, s)| s.child(Local(fields(*xy).0)))
+        .and_then(|c| c.elements().next())
+        .is_some_and(|src| matches!(src.local(), "numRef" | "numLit"));
     let title = title_text(chart, &data);
     let legend = chart.child(Local("legend")).map(|l| match l.child(Local("legendPos")).and_then(|p| p.attr("val")) {
         Some("l") => LegendPos::Left,
@@ -174,10 +175,10 @@ pub fn read_part(bytes: &[u8]) -> Option<PartChart> {
         Some("b") => LegendPos::Bottom,
         _ => LegendPos::Right,
     });
-    let data_labels = groups.iter().any(|g| shows_values(g.child(Local("dLbls")))) || sers.iter().all(|s| shows_values(s.child(Local("dLbls"))));
+    let data_labels = groups.iter().any(|g| shows_values(g.child(Local("dLbls")))) || sers.iter().all(|(_, s)| shows_values(s.child(Local("dLbls"))));
     let sheet = root.find(Local("f")).and_then(|f| sheet_of(&f.text()));
     let workbook = chart_external_data(&root);
-    Some(PartChart { kind: model_kind(first), data, title, legend, data_labels, sheet, workbook })
+    Some(PartChart { kind: model_kind(first), data, title, legend, data_labels, sheet, workbook, numeric_categories })
 }
 
 /// The `c:externalData` relationship id of a chart part's root.
@@ -191,17 +192,41 @@ fn groups(plot: &El) -> impl Iterator<Item = &El> {
     plot.elements().filter(|e| e.local().ends_with("Chart")).take(MAX_GROUPS)
 }
 
-/// The series of `groups` in `c:order` order (file order among equal orders).
-fn ordered<'a>(groups: &[&'a El]) -> Vec<&'a El> {
-    let mut sers: Vec<(u32, usize, &El)> = groups
+/// Whether a chart type group plots x and y values (`c:xVal`, `c:yVal`) rather than categories
+/// and values (`c:cat`, `c:val`).
+fn is_xy(group: &El) -> bool {
+    matches!(group.local(), "scatterChart" | "bubbleChart")
+}
+
+/// The category and value elements of a series in an x/y group or another one.
+fn fields(xy: bool) -> (&'static str, &'static str) {
+    if xy { ("xVal", "yVal") } else { ("cat", "val") }
+}
+
+/// The series of `groups` in `c:order` order (file order among equal orders), each with whether
+/// its group is an x/y one.
+fn ordered<'a>(groups: &[&'a El]) -> Vec<(bool, &'a El)> {
+    let mut sers: Vec<(u32, usize, bool, &El)> = groups
         .iter()
-        .flat_map(|g| g.children(Local("ser")))
+        .flat_map(|g| g.children(Local("ser")).map(|s| (is_xy(g), s)))
         .take(MAX_SERIES)
         .enumerate()
-        .map(|(i, s)| (order_of(s).unwrap_or(i as u32), i, s))
+        .map(|(i, (xy, s))| (order_of(s).unwrap_or(i as u32), i, xy, s))
         .collect();
-    sers.sort_by_key(|(o, i, _)| (*o, *i));
-    sers.into_iter().map(|(_, _, s)| s).collect()
+    sers.sort_by_key(|(o, i, _, _)| (*o, *i));
+    sers.into_iter().map(|(_, _, xy, s)| (xy, s)).collect()
+}
+
+/// The categories (from the first series that has them) and the series of `sers`, each series
+/// read through the fields of its own group.
+fn series_data(sers: &[(bool, &El)]) -> ChartData {
+    ChartData {
+        categories: sers.iter().find_map(|(xy, s)| s.child(Local(fields(*xy).0))).map(cell_texts).unwrap_or_default(),
+        series: sers
+            .iter()
+            .map(|(xy, s)| SeriesData { name: series_name(s), values: s.child(Local(fields(*xy).1)).map(numbers).unwrap_or_default() })
+            .collect(),
+    }
 }
 
 fn order_of(ser: &El) -> Option<u32> {
@@ -445,14 +470,14 @@ fn set_data(chart: &mut El, c: &str, sheet: Option<&str>, cats: Option<&[String]
     }
     fit_series_count(plot, c, data.series.len())?;
     let layout = Layout { c, sheet, n: data.points() };
-    let scatter = groups(plot).next().is_some_and(|g| matches!(g.local(), "scatterChart" | "bubbleChart"));
     let mut place = 0usize;
     for g in plot.elements_mut().filter(|e| e.local().ends_with("Chart")).take(MAX_GROUPS) {
+        let xy = is_xy(g);
         let order = group_order(g);
         for (i, rank) in order {
             let Some(s) = data.series.get(rank) else { continue };
             if let Some(ser) = g.elements_mut().filter(|e| e.local() == "ser").nth(i) {
-                write_series(ser, &layout, rank, s, &data.categories, scatter);
+                write_series(ser, &layout, rank, s, &data.categories, xy);
                 place += 1;
             }
         }
@@ -466,18 +491,7 @@ fn set_data(chart: &mut El, c: &str, sheet: Option<&str>, cats: Option<&[String]
 /// The data the plot area holds now.
 fn current_data(plot: &El) -> ChartData {
     let gs: Vec<&El> = groups(plot).collect();
-    let scatter = gs.first().is_some_and(|g| matches!(g.local(), "scatterChart" | "bubbleChart"));
-    let sers = ordered(&gs);
-    ChartData {
-        categories: sers.iter().find_map(|s| s.child(Local(if scatter { "xVal" } else { "cat" }))).map(cell_texts).unwrap_or_default(),
-        series: sers
-            .iter()
-            .map(|s| SeriesData {
-                name: series_name(s),
-                values: s.child(Local(if scatter { "yVal" } else { "val" })).map(numbers).unwrap_or_default(),
-            })
-            .collect(),
-    }
+    series_data(&ordered(&gs))
 }
 
 /// For each series of group `g` (by its place in the group), its rank in the whole chart's
@@ -514,6 +528,15 @@ fn fit_series_count(plot: &mut El, c: &str, want: usize) -> Result<(), EditError
     }
     all.sort_by_key(|(_, _, o, k)| (*o, *k));
     let have = all.len();
+    // Renumber the kept series 0.. in their order, while the places recorded still name them
+    // (removing a series moves the ones after it in its group).
+    for (rank, (g, s, _, _)) in all.iter().take(want).enumerate() {
+        if let Some(Node::El(group)) = plot.children.get_mut(*g)
+            && let Some(Node::El(ser)) = group.children.get_mut(*s)
+        {
+            set_child_val(ser, c, "order", rank, 1);
+        }
+    }
     if want < have {
         let mut gone: Vec<(usize, usize)> = all.iter().skip(want).map(|(g, s, _, _)| (*g, *s)).collect();
         gone.sort_unstable_by(|a, b| b.cmp(a));
@@ -523,14 +546,6 @@ fn fit_series_count(plot: &mut El, c: &str, want: usize) -> Result<(), EditError
             }
         }
         all.truncate(want);
-    }
-    // Renumber the kept series 0.. in their order.
-    for (rank, (g, s, _, _)) in all.iter().enumerate() {
-        if let Some(Node::El(group)) = plot.children.get_mut(*g)
-            && let Some(Node::El(ser)) = group.children.get_mut(*s)
-        {
-            set_child_val(ser, c, "order", rank, 1);
-        }
     }
     if want > have {
         add_series(plot, c, all.last().map(|(g, s, _, _)| (*g, *s)), have, want)?;
@@ -609,10 +624,10 @@ fn set_child_val(e: &mut El, c: &str, local: &str, v: impl ToString, place: usiz
 }
 
 /// Write series `rank`'s name, categories and values into `ser`.
-fn write_series(ser: &mut El, l: &Layout<'_>, rank: usize, s: &SeriesData, cats: &[String], scatter: bool) {
+fn write_series(ser: &mut El, l: &Layout<'_>, rank: usize, s: &SeriesData, cats: &[String], xy: bool) {
     let col = rank + 1;
     write_name(ser, l, col, &s.name);
-    let (cat_name, val_name) = if scatter { ("xVal", "yVal") } else { ("cat", "val") };
+    let (cat_name, val_name) = fields(xy);
     let cat = categories_el(ser.child(Local(cat_name)), l, cat_name, cats);
     let mut vals: Vec<Option<f64>> = s.values.clone();
     vals.resize(l.n, None);

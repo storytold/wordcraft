@@ -18,11 +18,30 @@ const MAX_TOTAL: u64 = 256 << 20;
 /// Largest workbook part read.
 const MAX_ENTRY: u64 = 64 << 20;
 
+/// An edited workbook.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkbookEdit {
+    /// The workbook package.
+    pub bytes: Vec<u8>,
+    /// The series names as the sheet now holds them: a table's column names must be non-empty
+    /// and unique, so these can differ from the names asked for, and the chart's caches should
+    /// take them (Word's Edit Data refreshes the chart from the sheet).
+    pub names: Vec<String>,
+}
+
 /// The workbook `xlsx` with `data` written into sheet `sheet` (a reference as the chart writes
 /// it, `Sheet1` or `'My data'`; `None`: the first sheet), clearing the cells of the old data
 /// (`old_rows` × `old_cols`, header row and category column included) the new data doesn't
-/// cover.
-pub fn edit_workbook(xlsx: &[u8], sheet: Option<&str>, data: &ChartData, old_rows: usize, old_cols: usize) -> Result<Vec<u8>, EditError> {
+/// cover. Categories are written as numbers when `numeric_categories` and they read as numbers,
+/// otherwise as text (`001` stays `001`).
+pub fn edit_workbook(
+    xlsx: &[u8],
+    sheet: Option<&str>,
+    data: &ChartData,
+    numeric_categories: bool,
+    old_rows: usize,
+    old_cols: usize,
+) -> Result<WorkbookEdit, EditError> {
     let mut entries = read_entries(xlsx)?;
     let Some(path) = sheet_path(&entries, sheet) else { return err("the chart's sheet isn't in its workbook") };
     let new_rows = data.points() + 1;
@@ -30,9 +49,8 @@ pub fn edit_workbook(xlsx: &[u8], sheet: Option<&str>, data: &ChartData, old_row
     let sheet_bytes = entry(&entries, &path).ok_or_else(|| EditError("the chart's sheet is missing from its workbook".into()))?;
     let mut ws = craft_xml::parse(sheet_bytes).map_err(|_| EditError("the chart's sheet can't be read".into()))?;
     let tables = table_paths(&entries, &path);
-    let mut header: Vec<String> = std::iter::once(header_a1(&ws)).chain(data.series.iter().map(|s| s.name.clone())).collect();
-    let resized_table = !tables.is_empty();
-    if resized_table {
+    let mut header: Vec<String> = std::iter::once(header_a1(&ws, &entries)).chain(data.series.iter().map(|s| s.name.clone())).collect();
+    if !tables.is_empty() {
         unique_names(&mut header);
     }
     {
@@ -40,8 +58,10 @@ pub fn edit_workbook(xlsx: &[u8], sheet: Option<&str>, data: &ChartData, old_row
         if sheet_data.children(Local("row")).any(|r| r.attr("r").is_none()) {
             return err("the chart's sheet numbers its rows in a way WordCraft can't edit");
         }
-        clear(sheet_data, old_rows.max(new_rows), old_cols.max(new_cols), new_rows, new_cols);
-        write_cells(sheet_data, data, if resized_table { Some(&header) } else { None });
+        // Only the old data's cells are cleared: others the new data doesn't cover aren't the
+        // chart's.
+        clear(sheet_data, old_rows, old_cols, new_rows, new_cols);
+        write_cells(sheet_data, data, header.get(1..).unwrap_or_default(), numeric_categories);
     }
     set_dimension(&mut ws);
     let mut out = craft_xml::DECL_STANDALONE.to_string();
@@ -54,7 +74,8 @@ pub fn edit_workbook(xlsx: &[u8], sheet: Option<&str>, data: &ChartData, old_row
             put(&mut entries, &t, new);
         }
     }
-    write_entries(&entries)
+    let names = header.split_off(1);
+    Ok(WorkbookEdit { bytes: write_entries(&entries)?, names })
 }
 
 fn read_entries(xlsx: &[u8]) -> Result<Vec<(String, Vec<u8>)>, EditError> {
@@ -162,8 +183,9 @@ fn cell_ref(r: &str) -> Option<(usize, usize)> {
     (row >= 1).then(|| (col - 1, row - 1))
 }
 
-/// The text cell A1 holds, when it is an inline or plain string (Word's sheets leave it empty).
-fn header_a1(ws: &El) -> String {
+/// The text cell A1 shows (Word's sheets leave it empty or hold a space): a table's first
+/// column name. The cell itself isn't rewritten.
+fn header_a1(ws: &El, entries: &[(String, Vec<u8>)]) -> String {
     let Some(cell) = ws
         .child(Local("sheetData"))
         .and_then(|d| d.children(Local("row")).next())
@@ -171,11 +193,29 @@ fn header_a1(ws: &El) -> String {
     else {
         return String::new();
     };
+    let v = || cell.child(Local("v")).map(|v| v.text().into_owned());
     match cell.attr("t") {
-        Some("inlineStr") => cell.find(Local("t")).map(|t| t.text().into_owned()).unwrap_or_default(),
-        Some("str") => cell.child(Local("v")).map(|v| v.text().into_owned()).unwrap_or_default(),
-        _ => String::new(),
+        Some("inlineStr") => cell.child(Local("is")).map(string_item).unwrap_or_default(),
+        Some("s") => v().and_then(|i| i.trim().parse::<usize>().ok()).and_then(|i| shared_string(entries, i)).unwrap_or_default(),
+        _ => v().unwrap_or_default(),
     }
+}
+
+/// The text of a string item (`si`, `is`): its `t`, or its runs' `t`s; phonetic runs aren't
+/// part of it.
+fn string_item(si: &El) -> String {
+    match si.child(Local("t")) {
+        Some(t) => t.text().into_owned(),
+        None => si.children(Local("r")).filter_map(|r| r.child(Local("t"))).map(|t| t.text().into_owned()).collect(),
+    }
+}
+
+/// Shared string `i` of the workbook.
+fn shared_string(entries: &[(String, Vec<u8>)], i: usize) -> Option<String> {
+    let wb_part = workbook_part(entries);
+    let (_, _, part) = rels(entries, &wb_part).into_iter().find(|(_, t, _)| t.ends_with("/sharedStrings"))?;
+    let sst = craft_xml::parse(entry(entries, &part)?).ok()?;
+    sst.children(Local("si")).nth(i).map(string_item)
 }
 
 /// Make every name non-empty and unique (a table's column names must be), as Excel does:
@@ -231,23 +271,20 @@ enum Cell<'a> {
     Empty,
 }
 
-fn write_cells(sheet_data: &mut El, data: &ChartData, header: Option<&[String]>) {
+/// Write the series names `names` along row 1 and the categories and values under them.
+fn write_cells(sheet_data: &mut El, data: &ChartData, names: &[String], numeric_categories: bool) {
     let n = data.points();
-    if let Some(h) = header
-        && let Some(a1) = h.first()
-    {
-        set_cell(sheet_data, 0, 0, if a1.trim().is_empty() { Cell::Empty } else { Cell::Text(a1) });
-    }
     for (j, s) in data.series.iter().enumerate() {
-        let name = header.and_then(|h| h.get(j + 1)).map_or(s.name.as_str(), String::as_str);
+        let name = names.get(j).map_or(s.name.as_str(), String::as_str);
         set_cell(sheet_data, 0, j + 1, Cell::Text(name));
     }
     for i in 0..n {
         let cat = data.categories.get(i).map_or("", String::as_str);
-        let cell = match cat.trim().parse::<f64>() {
-            Ok(v) if v.is_finite() => Cell::Number(v),
-            _ if cat.is_empty() => Cell::Empty,
-            _ => Cell::Text(cat),
+        let number = if numeric_categories { cat.trim().parse::<f64>().ok().filter(|v| v.is_finite()) } else { None };
+        let cell = match number {
+            Some(v) => Cell::Number(v),
+            None if cat.is_empty() => Cell::Empty,
+            None => Cell::Text(cat),
         };
         set_cell(sheet_data, i + 1, 0, cell);
         for (j, s) in data.series.iter().enumerate() {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use wordcraft_doc::Document;
 use wordcraft_doc::graphic::{Embedded, EmbeddedRef};
 
-use super::{ChartData, EditError, PartChart, PartEdit, edit_part, edit_workbook, err, read_part};
+use super::{EditError, PartChart, PartEdit, SeriesData, WorkbookEdit, edit_part, edit_workbook, err, read_part};
 
 /// The manifest's key in `Document::passthrough`.
 pub const MANIFEST: &str = "wordcraft:embedded.parts";
@@ -149,7 +149,7 @@ pub fn edit_kept(doc: &mut Document, src: &Embedded, edit: &PartEdit) -> Result<
     let Some(chart_ref) = chart_part(src) else { return err("this chart's part wasn't kept") };
     let Some(old_bytes) = doc.passthrough.get(&chart_ref.target).cloned() else { return err("this chart's part is missing") };
     let Some(old) = read_part(&old_bytes) else { return err("this chart can't be read") };
-    let new_bytes = edit_part(&old_bytes, edit)?;
+    let mut new_bytes = edit_part(&old_bytes, edit)?;
     let mut manifest = Manifest::read(doc);
     if manifest.parts.len() + 2 > MAX_PARTS {
         return err("the document keeps too many parts to edit this chart");
@@ -166,7 +166,14 @@ pub fn edit_kept(doc: &mut Document, src: &Embedded, edit: &PartEdit) -> Result<
             Some(r) if r.external => workbook = "linked",
             Some(r) => {
                 let Some(new) = read_part(&new_bytes) else { return err("the edited chart can't be read") };
-                let wb = updated_workbook(doc, &manifest, &r.target, &old, &new.data)?;
+                let WorkbookEdit { bytes: wb, names } = updated_workbook(doc, &manifest, &r.target, &old, &new)?;
+                // The sheet's names (a table's column names are unique and non-empty) go into the
+                // chart's caches too, so refreshing the chart from the sheet keeps them.
+                if names.iter().ne(new.data.series.iter().map(|s| &s.name)) {
+                    let series =
+                        new.data.series.iter().zip(&names).map(|(s, name)| SeriesData { name: name.clone(), values: s.values.clone() }).collect();
+                    new_bytes = edit_part(&new_bytes, &PartEdit::Data { categories: None, series: Some(series) })?;
+                }
                 let wb_name = fresh_name(doc, &r.target, std::slice::from_ref(&chart_name));
                 manifest.add_copy(&wb_name, &r.target, &[]);
                 map.push((r.target.clone(), wb_name.clone()));
@@ -188,8 +195,8 @@ pub fn edit_kept(doc: &mut Document, src: &Embedded, edit: &PartEdit) -> Result<
     Ok(KeptEdit { source: Arc::new(Embedded { xml: src.xml.clone(), refs }), part: new_bytes, workbook })
 }
 
-/// The workbook at `part` with `data` written in, or why it can't be.
-fn updated_workbook(doc: &Document, manifest: &Manifest, part: &str, old: &PartChart, data: &ChartData) -> Result<Vec<u8>, EditError> {
+/// The workbook at `part` with the data of the edited chart `new` written in, or why it can't be.
+fn updated_workbook(doc: &Document, manifest: &Manifest, part: &str, old: &PartChart, new: &PartChart) -> Result<WorkbookEdit, EditError> {
     let Some(bytes) = doc.passthrough.get(part) else { return err("the chart's workbook is missing") };
     let ct = manifest.content_type(part).unwrap_or("");
     let lower = part.to_ascii_lowercase();
@@ -199,5 +206,5 @@ fn updated_workbook(doc: &Document, manifest: &Manifest, part: &str, old: &PartC
     }
     let old_rows = old.data.points() + 1;
     let old_cols = old.data.series.len() + 1;
-    edit_workbook(bytes, old.sheet.as_deref(), data, old_rows, old_cols)
+    edit_workbook(bytes, old.sheet.as_deref(), &new.data, new.numeric_categories, old_rows, old_cols)
 }
