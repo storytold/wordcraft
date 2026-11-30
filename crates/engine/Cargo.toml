@@ -13,6 +13,8 @@ workspace = true
 # ever makes receipt classification fail closed. Never enable this for a production build; the
 # UI's dev-dependencies enable it for its tests.
 test-support = []
+# Insert HEIC/HEIF photos (see wordcraft-geom's `heif`). Not default; the apps forward it.
+heif = ["wordcraft-geom/heif"]
 
 [dependencies]
 craft-mime.workspace = true
@@ -64,6 +66,10 @@ libc = { workspace = true }
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
+# The HEIC insertion test needs the decoder a default build leaves out (#8167), and lossless
+# synthetic HEIC files to decode.
+wordcraft-geom = { workspace = true, features = ["image", "heif"] }
+craft-heif = { workspace = true, features = ["test-support"] }
 wordcraft-doc = { workspace = true, features = ["test-support"] }
 wordcraft-formats = { workspace = true, features = ["test-support"] }
 encoding_rs = { workspace = true }

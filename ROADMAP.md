@@ -153,6 +153,7 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 
 ## Progress log
 
+- 2026-11-29: Insert › Pictures, Change Picture, drops, pasted files and `insert.picture` / `picture.change` take HEIC / HEIF photos in builds with the `heif` feature (off by default): stored as a JPEG, or a PNG when transparent, turned upright. Other builds say HEIC isn't included (#8167).
 - 2026-11-28: Layout indexes numbering definitions for each list and STYLEREF walk. List labels still follow the document's literal labels, start overrides and nested restart rules (#3615).
 
 - 2026-11-24: Pasting a plain table over selected cells overwrites from the selection's top-left, even when the copy is wider than the selection (#6742).

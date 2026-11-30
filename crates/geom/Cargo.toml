@@ -11,6 +11,10 @@ workspace = true
 [features]
 # Picture decoding within a memory budget (`picture`), for the crates that decode pictures.
 image = ["dep:image", "dep:craft-image-codecs", "dep:craft-tiff"]
+# HEIC/HEIF photos decode (craft-libs' craft-heif), so `picture::heif_as_stored` converts them.
+# Not default: HEVC patents are a distributor's call, as in the other Craft apps. Without it a
+# HEIC is still recognised and refused with "isn't included in this build".
+heif = ["image", "craft-image-codecs/heif"]
 
 [dependencies]
 craft-image-codecs = { workspace = true, optional = true }

@@ -13,6 +13,11 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# Insert HEIC/HEIF photos (the optional craft-heif decoder). Not default so distributors choose
+# it (HEVC patents); build with `--features heif` to include it.
+heif = ["wordcraft-engine/heif"]
+
 [dependencies]
 wordcraft-doc = { workspace = true }
 wordcraft-engine = { workspace = true }

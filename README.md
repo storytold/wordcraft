@@ -153,6 +153,13 @@ git -C ../craft-i18n checkout "$(cat craft-i18n.rev)"
 CRAFT_I18N_DIR="$PWD/../craft-i18n" cargo run --release -p wordcraft -- --sample
 ```
 
+Inserting HEIC / HEIF photos (iPhone and Mac photos) is an optional build feature, off by default
+because HEVC patents are a distributor's call; `wordcraft` and `wordcraft-cli` take it:
+
+```sh
+cargo run --release -p wordcraft --features heif -- --sample
+```
+
 Command line:
 
 ```sh

@@ -121,6 +121,13 @@ pub(crate) fn image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// The bytes a picture is stored as: a HEIC/HEIF photo becomes a JPEG (a PNG when it has
+/// transparency), which every reader of the document draws (#8167); anything else is kept.
+pub(crate) fn stored_picture(bytes: Vec<u8>) -> Result<Vec<u8>, CmdError> {
+    let converted = wordcraft_geom::picture::heif_as_stored(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(CmdError::Failed)?;
+    Ok(converted.unwrap_or(bytes))
+}
+
 /// Insert an encoded image at the selection as an inline picture, `width` points wide (default:
 /// its natural size at 96 ppi), never wider than the text column. The caret ends after it, so a
 /// script's next typing doesn't replace it (#965); Picture Format commands still act on it. The
@@ -129,6 +136,7 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
     if bytes.len() > 200 << 20 {
         return Err(CmdError::Failed("image is larger than 200 MB".into()));
     }
+    let bytes = stored_picture(bytes)?;
     // Natural size: pixels at 96 ppi, or a metafile's own frame (WMF, EMF: #802). A picture that
     // is never decoded (a TIFF with JPEG strips, #3645) isn't inserted.
     let (natural_w, natural_h, ext) = match wordcraft_geom::picture::probe(&bytes) {
@@ -136,7 +144,7 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
         Err(wordcraft_geom::picture::Refusal::Unsupported(why)) => return Err(CmdError::Failed(why.into())),
         Err(_) => match wordcraft_render::metafile_size(&bytes) {
             Some(size) => size,
-            None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF, WMF, EMF)".into())),
+            None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC, WMF, EMF)".into())),
         },
     };
     // Fitted to the room where it goes: the table cell, the column, its own section (#5428).
