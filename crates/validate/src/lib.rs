@@ -23,6 +23,8 @@ macro_rules! observation_contract {
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
+#[cfg(test)]
+mod evidence_audit_tests;
 
 // Step 0 of the grammar work: the tables land before any check reads them. This allow is
 // removed when the first grammar rule uses the module.
