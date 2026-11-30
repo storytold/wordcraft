@@ -43,7 +43,7 @@ pub(crate) struct PausedWalk<'a> {
     visited: HashSet<(u64, bool)>,
     nearest: HashMap<u64, usize>,
     children_of: HashMap<u64, Vec<u64>>,
-    chain_members: HashSet<u64>,
+    pending_chain_members: HashSet<u64>,
     chain_next: HashMap<u64, u64>,
     malformed: bool,
     bound_hit: Option<String>,
@@ -124,7 +124,7 @@ fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, Codec
         visited: HashSet::new(),
         nearest: HashMap::new(),
         children_of: HashMap::new(),
-        chain_members: HashSet::from([root_offset]),
+        pending_chain_members: HashSet::new(),
         chain_next: HashMap::new(),
         malformed: false,
         bound_hit: None,
@@ -149,7 +149,7 @@ impl<'a> PausedWalk<'a> {
     fn establish_chain_role(&mut self, mut offset: u64) {
         observation_contract! {
             rules: "-";
-            collections: "field.chain_members*1,field.chain_next*1,field.parsed*1";
+            collections: "field.chain_next*1,field.parsed*1,field.pending_chain_members*2";
             scope: "chain edges of already-examined TIFF directories whose chain role is established";
             loss: "unexamined targets remain outside the established subgraph";
             fallback: "leave unexamined targets pending for bounded examination";
@@ -157,10 +157,11 @@ impl<'a> PausedWalk<'a> {
         }
 
         loop {
-            self.chain_members.insert(offset);
             let Some(&(_, next)) = self.walk.parsed.get(&offset) else {
+                self.pending_chain_members.insert(offset);
                 break;
             };
+            self.pending_chain_members.remove(&offset);
             if next == 0 || self.chain_next.insert(offset, next).is_some() {
                 break;
             }
@@ -174,7 +175,7 @@ impl<'a> PausedWalk<'a> {
     fn run_phase1(&mut self, reserve: &mut impl FnMut(u64) -> Result<(), CodecError>, pause_on_continuation: bool) -> Result<bool, CodecError> {
         observation_contract! {
             rules: "-";
-            collections: "field.chain_members*1,field.children_of*1,field.nearest*1,field.queue*7,field.visited*1";
+            collections: "field.children_of*1,field.nearest*1,field.pending_chain_members*1,field.queue*7,field.visited*1";
             scope: "the TIFF directory graph within the directory, entry, depth and work bounds";
             loss: "directory cycle, malformed directory or metadata budget";
             fallback: "leave the image unassessed";
@@ -214,7 +215,7 @@ impl<'a> PausedWalk<'a> {
                 }
             };
             // Preserve any established chain edge immediately so a later budget stop cannot erase it.
-            if chain || self.chain_members.get(&offset).is_some() {
+            if chain || self.pending_chain_members.remove(&offset) {
                 self.establish_chain_role(offset);
             }
             if chain && next != 0 {
@@ -713,6 +714,59 @@ mod tests {
         assert!(matches!(run(&clean_third, 3), Admission::Limited(_)));
     }
 
+    /// Build a classic little-endian TIFF from `(subifds, exif, next, duplicate_tag)`.
+    fn build_test_graph(nodes: &[(Vec<usize>, Option<usize>, Option<usize>, bool)]) -> Vec<u8> {
+        let mut offsets = Vec::with_capacity(nodes.len());
+        let mut cursor = 8u32;
+        for (subs, exif, _, dup) in nodes {
+            offsets.push(cursor);
+            let count = 1u32 + u32::from(*dup) + u32::from(!subs.is_empty()) + u32::from(exif.is_some());
+            cursor += 2 + count * 12 + 4;
+        }
+        let mut sub_arrays = Vec::with_capacity(nodes.len());
+        for (subs, _, _, _) in nodes {
+            if subs.len() > 1 {
+                sub_arrays.push(Some(cursor));
+                cursor += (subs.len() as u32) * 4;
+            } else {
+                sub_arrays.push(None);
+            }
+        }
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        for (idx, (subs, exif, next, dup)) in nodes.iter().enumerate() {
+            let mut entries: Vec<(u16, u16, u32, u32)> = Vec::new();
+            if !subs.is_empty() {
+                let val = if subs.len() == 1 { offsets[subs[0]] } else { sub_arrays[idx].unwrap() };
+                entries.push((tags::SUB_IFDS, 4, subs.len() as u32, val));
+            }
+            if let Some(ex) = *exif {
+                entries.push((tags::EXIF_IFD, 4, 1, offsets[ex]));
+            }
+            entries.push((40000, 4, 1, idx as u32));
+            if *dup {
+                entries.push((40000, 4, 1, idx as u32 + 1));
+            }
+            entries.sort_by_key(|e| e.0);
+            bytes.extend((entries.len() as u16).to_le_bytes());
+            for (tag, ty, cnt, val) in entries {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(cnt.to_le_bytes());
+                bytes.extend(val.to_le_bytes());
+            }
+            bytes.extend(next.map_or(0u32, |n| offsets[n]).to_le_bytes());
+        }
+        for (subs, _, _, _) in nodes {
+            if subs.len() > 1 {
+                for &child in subs {
+                    bytes.extend(offsets[child].to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(bytes.len() as u32, cursor);
+        bytes
+    }
+
     /// Round-2 Item 1 (Astra's Exif-to-SubIFD graph under global stops): when a decoded SubIFD
     /// pointer establishes a chain role for an already-examined Exif directory, its cached `next`
     /// edge must be installed immediately so a subsequent global stop (directory count or byte
@@ -720,66 +774,6 @@ mod tests {
     /// order — while an unexamined malformed sibling still stays outside the allowance.
     #[test]
     fn cached_chain_role_installs_edge_before_global_stop_in_both_sibling_orders() {
-        // Build classic little-endian TIFF from `(subifds, exif, next, duplicate_tag)`.
-        let build_graph = |nodes: &[(Vec<usize>, Option<usize>, Option<usize>, bool)]| -> Vec<u8> {
-            let mut offsets = Vec::with_capacity(nodes.len());
-            let mut cursor = 8u32;
-            for (subs, exif, _, dup) in nodes {
-                offsets.push(cursor);
-                let mut count = 1u32 + u32::from(*dup); // dummy tag (40000) + optional duplicate
-                if !subs.is_empty() {
-                    count += 1;
-                }
-                if exif.is_some() {
-                    count += 1;
-                }
-                cursor += 2 + count * 12 + 4;
-            }
-            let mut sub_arrays = Vec::with_capacity(nodes.len());
-            for (subs, _, _, _) in nodes {
-                if subs.len() > 1 {
-                    sub_arrays.push(Some(cursor));
-                    cursor += (subs.len() as u32) * 4;
-                } else {
-                    sub_arrays.push(None);
-                }
-            }
-            let mut bytes = b"II*\0\x08\0\0\0".to_vec();
-            for (idx, (subs, exif, next, dup)) in nodes.iter().enumerate() {
-                let mut entries: Vec<(u16, u16, u32, u32)> = Vec::new();
-                if !subs.is_empty() {
-                    let val = if subs.len() == 1 { offsets[subs[0]] } else { sub_arrays[idx].unwrap() };
-                    entries.push((tags::SUB_IFDS, 4, subs.len() as u32, val));
-                }
-                if let Some(ex) = *exif {
-                    entries.push((tags::EXIF_IFD, 4, 1, offsets[ex]));
-                }
-                entries.push((40000, 4, 1, idx as u32));
-                if *dup {
-                    entries.push((40000, 4, 1, idx as u32 + 1));
-                }
-                entries.sort_by_key(|e| e.0);
-                bytes.extend((entries.len() as u16).to_le_bytes());
-                for (tag, ty, cnt, val) in entries {
-                    bytes.extend(tag.to_le_bytes());
-                    bytes.extend(ty.to_le_bytes());
-                    bytes.extend(cnt.to_le_bytes());
-                    bytes.extend(val.to_le_bytes());
-                }
-                let next_off = next.map_or(0u32, |n| offsets[n]);
-                bytes.extend(next_off.to_le_bytes());
-            }
-            for (subs, _, _, _) in nodes {
-                if subs.len() > 1 {
-                    for &child in subs {
-                        bytes.extend(offsets[child].to_le_bytes());
-                    }
-                }
-            }
-            assert_eq!(bytes.len() as u32, cursor);
-            bytes
-        };
-
         // Astra's exact Exif/SubIFD graph:
         //   0 = D0: SubIFD [B1], Exif X
         //   1 = X:  next -> D0 (when cyclic) or None (acyclic control)
@@ -798,7 +792,7 @@ mod tests {
                 nodes.push((subs, None, None, false));
             }
             nodes.push((vec![], None, None, b11_malformed));
-            build_graph(&nodes)
+            build_test_graph(&nodes)
         };
 
         // Measure the exact byte reservation right before B11's examination begins (12 tables cached).
@@ -817,22 +811,34 @@ mod tests {
         }
         let exact_12_tables_budget: u64 = reservations.iter().sum();
 
+        fn run_count(bytes: &[u8]) -> (usize, Admission<'_>) {
+            let limits = ParseOptions { max_depth: 11, max_ifds: 12, ..ParseOptions::default() };
+            let mut state = init_walk(bytes, limits).unwrap();
+            let mut reserve = |_: u64| Ok(());
+            state.run_phase1(&mut reserve, false).unwrap();
+            let cached = state.walk.parsed.len();
+            (cached, state.finish_phase2())
+        }
+        fn run_bytes(bytes: &[u8], budget: u64) -> (usize, Admission<'_>) {
+            let limits = ParseOptions { max_depth: 11, ..ParseOptions::default() };
+            let mut state = init_walk(bytes, limits).unwrap();
+            let mut rem = budget;
+            let mut reserve = |cost: u64| {
+                if cost > rem {
+                    return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
+                }
+                rem -= cost;
+                Ok(())
+            };
+            state.run_phase1(&mut reserve, false).unwrap();
+            let cached = state.walk.parsed.len();
+            (cached, state.finish_phase2())
+        }
+
         for x_first in [false, true] {
             let cyclic = build_astra_graph(x_first, true, false);
             let acyclic_malformed_sibling = build_astra_graph(x_first, false, true);
 
-            // 1. Directory-count stop at max_ifds = 12 (with max_depth = 11):
-            //    12 tables examined; B11 is the 13th table. Both sibling orders must grade
-            //    MalformedOrCyclic(count bound), while the acyclic control keeps malformed B11
-            //    unexamined and grades Limited(count bound).
-            fn run_count(bytes: &[u8]) -> (usize, Admission<'_>) {
-                let limits = ParseOptions { max_depth: 11, max_ifds: 12, ..ParseOptions::default() };
-                let mut state = init_walk(bytes, limits).unwrap();
-                let mut reserve = |_: u64| Ok(());
-                state.run_phase1(&mut reserve, false).unwrap();
-                let cached = state.walk.parsed.len();
-                (cached, state.finish_phase2())
-            }
             let (cached, outcome) = run_count(&cyclic);
             assert_eq!(cached, 12, "x_first={x_first}");
             assert!(
@@ -846,22 +852,6 @@ mod tests {
                 "count stop acyclic x_first={x_first}: B11 must stay unexamined"
             );
 
-            // 2. Byte-reservation stop right after the 12 examined tables (before B11's reserve(512)):
-            fn run_bytes(bytes: &[u8], budget: u64) -> (usize, Admission<'_>) {
-                let limits = ParseOptions { max_depth: 11, ..ParseOptions::default() };
-                let mut state = init_walk(bytes, limits).unwrap();
-                let mut rem = budget;
-                let mut reserve = |cost: u64| {
-                    if cost > rem {
-                        return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
-                    }
-                    rem -= cost;
-                    Ok(())
-                };
-                state.run_phase1(&mut reserve, false).unwrap();
-                let cached = state.walk.parsed.len();
-                (cached, state.finish_phase2())
-            }
             let (cached, outcome) = run_bytes(&cyclic, exact_12_tables_budget);
             assert_eq!(cached, 12, "x_first={x_first}");
             assert!(
@@ -875,21 +865,27 @@ mod tests {
                 "byte stop acyclic x_first={x_first}: B11 must stay unexamined"
             );
         }
+    }
 
-        // 3. Reversed discovery order: SubIFD pointer to X is decoded (from A at depth 1) BEFORE
-        //    X is examined as Exif (depth 1), and sibling B hits max_ifds = 3 before (X, true, 2)
-        //    is popped. Both sibling orders [X, B] and [B, X] must grade MalformedOrCyclic.
+    /// Reversed discovery order: a SubIFD pointer to X is decoded (from A at depth 1) BEFORE X is
+    /// examined as Exif (depth 1), and sibling B hits `max_ifds = 3` before `(X, true, 2)` is popped.
+    #[test]
+    fn cached_chain_role_installs_edge_in_reversed_discovery_order() {
         for x_first in [false, true] {
             let subs_a = if x_first { vec![2, 3] } else { vec![3, 2] };
             // 0 = D0 (SubIFD A, Exif X), 1 = A (SubIFD [X, B] or [B, X]), 2 = X (next D0), 3 = B
-            let cyclic = build_graph(&[
+            let cyclic = build_test_graph(&[
                 (vec![1], Some(2), None, false),
                 (subs_a.clone(), None, None, false),
                 (vec![], None, Some(0), false),
                 (vec![], None, None, false),
             ]);
-            let acyclic =
-                build_graph(&[(vec![1], Some(2), None, false), (subs_a, None, None, false), (vec![], None, None, false), (vec![], None, None, true)]);
+            let acyclic = build_test_graph(&[
+                (vec![1], Some(2), None, false),
+                (subs_a, None, None, false),
+                (vec![], None, None, false),
+                (vec![], None, None, true),
+            ]);
             for (is_cyclic, bytes) in [(true, &cyclic), (false, &acyclic)] {
                 let limits = ParseOptions { max_ifds: 3, ..ParseOptions::default() };
                 let mut state = init_walk(bytes, limits).unwrap();
