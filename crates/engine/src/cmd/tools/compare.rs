@@ -692,6 +692,51 @@ fn para_has_revisions(p: &Paragraph) -> bool {
         || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
 }
 
+/// Non-revision character properties carried by `word_diff` tokens (formatting plus hyperlink).
+fn non_rev_char_props(c: &CharProps) -> CharProps {
+    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+}
+
+/// Whether any token produced by [`tokens`] spans runs whose non-revision character properties
+/// differ. `word_diff` stamps each token's starting run properties across the whole token, so
+/// such a token on the non-empty side of an empty↔text carrier transition would silently lose
+/// mid-token formatting.
+fn has_mixed_formatting_token(p: &Paragraph, characters: bool) -> bool {
+    let ranges: Vec<(std::ops::Range<usize>, &CharProps)> = p.run_ranges().collect();
+    if ranges.len() <= 1 {
+        return false;
+    }
+    let mut cursor = 0usize;
+    for tok in tokens(p, characters) {
+        let range = match tok {
+            Tok::Text(_, r) | Tok::Obj(_, r) => r,
+        };
+        if range.is_empty() {
+            continue;
+        }
+        while ranges.get(cursor).is_some_and(|(r, _)| r.end <= range.start) {
+            cursor += 1;
+        }
+        let Some((first_range, first_props)) = ranges.get(cursor) else {
+            continue;
+        };
+        if first_range.end >= range.end {
+            continue;
+        }
+        let first_clean = non_rev_char_props(first_props);
+        let mut idx = cursor + 1;
+        while let Some((run_range, run_props)) = ranges.get(idx)
+            && run_range.start < range.end
+        {
+            if non_rev_char_props(run_props) != first_clean {
+                return true;
+            }
+            idx += 1;
+        }
+    }
+    false
+}
+
 /// Verified single section-break relocation that satisfies the structural gate.
 struct GatedRelocation<'a> {
     del_idx: usize,
@@ -713,6 +758,7 @@ struct GateInput<'a, 'b> {
     origins: &'b [BlockOrigin<'a>],
     deleted_breaks: &'b [(usize, &'a wordcraft_doc::SectionProps)],
     inserted_breaks: &'b [(usize, &'a wordcraft_doc::SectionProps)],
+    characters: bool,
 }
 
 /// Evaluate the structural gate for section-break relocation reconciliation. Returns `Some` only
@@ -726,11 +772,11 @@ struct GateInput<'a, 'b> {
 /// 5. No genuine section addition/removal and identical header/footer assignments per slot across
 ///    all sections (including `last_section`) by 1-to-1 part identity and content.
 /// 6. Base-resolver exactness preconditions hold: no empty join-side carrier, no styled empty
-///    carrier on either endpoint (nor non-default run formatting that would overwrite an empty
-///    carrier's default mark on resolution), and no terminal-paragraph involvement in the
-///    comparison's changes.
+///    carrier on either endpoint (nor non-default first-run formatting or mixed-formatting tokens
+///    on the non-empty side of an empty↔text carrier transition), and no terminal-paragraph
+///    involvement in the comparison's changes.
 fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocation<'a>> {
-    let &GateInput { doc, old, revised, new, out, origins, deleted_breaks, inserted_breaks } = input;
+    let &GateInput { doc, old, revised, new, out, origins, deleted_breaks, inserted_breaks, characters } = input;
     // Conditions 1 & 4: exactly one deleted break and one inserted break.
     if deleted_breaks.len() != 1 || inserted_breaks.len() != 1 {
         return None;
@@ -795,16 +841,18 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
         return None;
     }
     // - Any empty carrier on either endpoint with non-default mark formatting falls back, as does
-    //   an empty non-join carrier paired with non-default run formatting (whose resolution would
-    //   overwrite the empty paragraph's mark in `Paragraph::delete`).
+    //   an empty non-join carrier paired with non-default first-run formatting (whose resolution
+    //   would overwrite the empty paragraph's mark in `Paragraph::delete`) or any mixed-formatting
+    //   token (whose mid-token formatting `word_diff` would drop at token granularity).
     let hi_origin = origins.get(hi)?;
     let styled_empty_carrier = |p: &Paragraph| p.is_empty() && !p.mark.is_empty();
     if [Some(lo_orig), Some(lo_rev), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(styled_empty_carrier) {
         return None;
     }
-    if (lo_orig.is_empty() && !lo_rev.props_of_char(0).formatting().is_empty())
-        || (lo_rev.is_empty() && !lo_orig.props_of_char(0).formatting().is_empty())
-    {
+    let lo_chars = characters && !para_exceeds_char_limit(lo_orig, MAX_CHAR_DIFF) && !para_exceeds_char_limit(lo_rev, MAX_CHAR_DIFF);
+    let empty_to_text_unsafe =
+        |non_empty: &Paragraph| !non_rev_char_props(non_empty.props_of_char(0)).is_empty() || has_mixed_formatting_token(non_empty, lo_chars);
+    if (lo_orig.is_empty() && empty_to_text_unsafe(lo_rev)) || (lo_rev.is_empty() && empty_to_text_unsafe(lo_orig)) {
         return None;
     }
 
@@ -1015,6 +1063,7 @@ fn reconcile_section_breaks(
         origins,
         deleted_breaks: &deleted_breaks,
         inserted_breaks: &inserted_breaks,
+        characters: ctx.opts.characters,
     }) else {
         // Outside the structural gate: return `out` untouched (byte-identical to base) and flag
         // partial section coverage via `notHonoured`.
