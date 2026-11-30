@@ -1408,3 +1408,66 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// #8093 (review thread 4733406815): `copy_range` stores section header and footer parts with the
+/// fragment, and `insert_fragment` restores and remaps them for inserted interior sections without
+/// leaking parts when a section on an edge block is discarded.
+#[test]
+fn copy_range_and_insert_fragment_preserve_section_headers_and_footers() {
+    let mut d = Document::new();
+    let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec header", CharProps::default()))]);
+    let ftr = d.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text("Sec footer", CharProps::default()))]);
+    let mut sec = d.last_section.clone();
+    sec.headers.default = Some(hdr);
+    sec.footers.default = Some(ftr);
+
+    let mut mid = Paragraph::with_text("Middle", CharProps::default());
+    mid.section = Some(Box::new(sec));
+    d.body = vec![
+        para_block(Paragraph::with_text("Before", CharProps::default())),
+        para_block(mid),
+        Arc::new(Block::Table(Table::new(1, 1, 200.0))),
+        para_block(Paragraph::with_text("After", CharProps::default())),
+    ];
+
+    // Copy across the sectioned interior paragraph.
+    let frag = d.copy_range(&Pos::body(0, 0), &Pos::body(3, 5));
+    assert_eq!(frag.parts.get(&hdr).map(|p| p.kind), Some(PartKind::Header));
+    assert_eq!(frag.parts.get(&ftr).map(|p| p.kind), Some(PartKind::Footer));
+
+    // Pasting while the originals still exist gives the pasted section fresh independent parts.
+    let mut d_live = d.clone();
+    let end = d_live.end_of(StoryRef::Body);
+    d_live.insert_fragment(&end, &frag).unwrap();
+    let secs = d_live.sections();
+    assert_eq!(secs.len(), 3);
+    let pasted_hdr = secs[1].1.headers.default.expect("pasted section keeps header");
+    let pasted_ftr = secs[1].1.footers.default.expect("pasted section keeps footer");
+    assert_ne!(pasted_hdr, hdr);
+    assert_ne!(pasted_ftr, ftr);
+    assert_eq!(d_live.plain_text(StoryRef::Part(pasted_hdr)), "Sec header");
+    assert_eq!(d_live.plain_text(StoryRef::Part(pasted_ftr)), "Sec footer");
+
+    // Removing the original sectioned paragraph and pruning its parts, then pasting, restores both
+    // header and footer parts from the fragment.
+    let mut d_pruned = d.clone();
+    d_pruned.body.remove(1);
+    d_pruned.parts.remove(&hdr);
+    d_pruned.parts.remove(&ftr);
+    assert!(d_pruned.parts.is_empty());
+    let end = d_pruned.end_of(StoryRef::Body);
+    d_pruned.insert_fragment(&end, &frag).unwrap();
+    let secs = d_pruned.sections();
+    assert_eq!(secs.len(), 2);
+    let restored_hdr = secs[0].1.headers.default.expect("restored section has header");
+    let restored_ftr = secs[0].1.footers.default.expect("restored section has footer");
+    assert_eq!(d_pruned.plain_text(StoryRef::Part(restored_hdr)), "Sec header");
+    assert_eq!(d_pruned.plain_text(StoryRef::Part(restored_ftr)), "Sec footer");
+
+    // Pasting a single-block copy of the sectioned paragraph discards its section and must not
+    // leak orphan header/footer parts into the destination document.
+    let single = d.copy_range(&Pos::body(1, 0), &Pos::body(1, 6));
+    let mut dst = Document::from_text("Dest");
+    dst.insert_fragment(&Pos::body(0, 4), &single).unwrap();
+    assert!(dst.parts.is_empty(), "discarded edge section must not leak header/footer parts");
+}

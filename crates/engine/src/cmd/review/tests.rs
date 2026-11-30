@@ -1776,3 +1776,117 @@ fn accept_and_move_next_on_deleted_para_before_table_advances_into_table() {
     assert_eq!(a, Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 3 });
     assert_eq!(b, Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 8 });
 }
+
+/// #8093 (review thread 4733406815): copying a body range containing a deleted sectioned
+/// paragraph before a table as an interior block, accepting the deletion (which prunes the
+/// unreferenced header/footer parts), and pasting back must restore and remap the header/footer
+/// parts so both the model and DOCX export carry them. Copy without accept still pastes cleanly,
+/// and accept without paste does not resurrect the pruned parts.
+#[test]
+fn copied_sectioned_para_before_table_survives_copy_accept_paste() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, StoryRef, section::HeaderSet};
+
+    let build_doc = || {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+        let hdr = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+        let ftr = doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(Paragraph::with_text("A footer", CharProps::default())))]);
+        let mut sec = doc.last_section.clone();
+        sec.headers.default = Some(hdr);
+        sec.footers.default = Some(ftr);
+        let mut middle = tracked_para("Middle", 0, true);
+        middle.section = Some(Box::new(sec));
+        doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("Before", CharProps::default()))),
+            Arc::new(Block::Para(middle)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("After", CharProps::default()))),
+        ];
+        (doc, hdr, ftr)
+    };
+
+    // 1. Copy -> Accept -> Paste round trip (header and footer present, referenced, and exported).
+    let (doc, _, _) = build_doc();
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 0 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![3]), off: 5 },
+    };
+    s.run("edit.copy", &json!({})).unwrap();
+
+    // Accept the deleted paragraph before the table: its header/footer parts are pruned.
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(block_shapes(&s.doc.body), ["P:Before", "T:2x2", "P:After"]);
+    assert_eq!(s.doc.sections().len(), 1);
+    assert_eq!(s.doc.last_section.headers, HeaderSet::default());
+    assert_eq!(s.doc.last_section.footers, HeaderSet::default());
+    assert!(s.doc.parts.values().all(|p| !matches!(p.kind, PartKind::Header | PartKind::Footer)));
+
+    // Paste the copied fragment into the same document.
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("edit.paste", &json!({})).unwrap();
+    let sections = s.doc.sections();
+    assert_eq!(sections.len(), 2, "pasted interior section break creates two sections");
+    let pasted_hdr = sections[0].1.headers.default.expect("pasted section references restored header");
+    let pasted_ftr = sections[0].1.footers.default.expect("pasted section references restored footer");
+    assert_eq!(s.doc.parts.get(&pasted_hdr).map(|p| p.kind), Some(PartKind::Header));
+    assert_eq!(s.doc.parts.get(&pasted_ftr).map(|p| p.kind), Some(PartKind::Footer));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(pasted_hdr)), "A header");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(pasted_ftr)), "A footer");
+
+    // DOCX export carries both headerReference and footerReference and their part XML.
+    let bytes = crate::io::save_bytes("copied_accept_paste.docx", &s.doc).unwrap();
+    let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let names: Vec<String> = zip.names().map(|n| n.into_owned()).collect();
+    let hdr_name = names.iter().find(|n| n.starts_with("word/header")).expect("exported DOCX ships header part").clone();
+    let ftr_name = names.iter().find(|n| n.starts_with("word/footer")).expect("exported DOCX ships footer part").clone();
+    let hdr_xml = String::from_utf8(zip.read(&hdr_name, 16 << 20).unwrap().unwrap()).unwrap();
+    let ftr_xml = String::from_utf8(zip.read(&ftr_name, 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(hdr_xml.contains("A header"), "exported header preserves text: {hdr_xml}");
+    assert!(ftr_xml.contains("A footer"), "exported footer preserves text: {ftr_xml}");
+    let doc_xml = String::from_utf8(zip.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(doc_xml.contains("headerReference"), "document.xml carries headerReference");
+    assert!(doc_xml.contains("footerReference"), "document.xml carries footerReference");
+    let reopened = crate::io::open_bytes("copied_accept_paste.docx", &bytes).unwrap();
+    assert_eq!(reopened.sections().len(), 2);
+    let re_hdr = reopened.sections()[0].1.headers.default.expect("reopened section keeps header");
+    let re_ftr = reopened.sections()[0].1.footers.default.expect("reopened section keeps footer");
+    assert_eq!(reopened.plain_text(StoryRef::Part(re_hdr)), "A header");
+    assert_eq!(reopened.plain_text(StoryRef::Part(re_ftr)), "A footer");
+
+    // 2. Copy WITHOUT a subsequent Accept still pastes correctly with independent remapped parts.
+    let (doc2, orig_hdr, orig_ftr) = build_doc();
+    let mut s_no_acc = Session::new(doc2);
+    s_no_acc.sel = crate::Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 0 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![3]), off: 5 },
+    };
+    s_no_acc.run("edit.copy", &json!({})).unwrap();
+    s_no_acc.sel = crate::Selection::caret(s_no_acc.doc.end_of(StoryRef::Body));
+    s_no_acc.run("edit.paste", &json!({})).unwrap();
+    let secs2 = s_no_acc.doc.sections();
+    assert_eq!(secs2.len(), 3);
+    assert_eq!(secs2[0].1.headers.default, Some(orig_hdr));
+    assert_eq!(secs2[0].1.footers.default, Some(orig_ftr));
+    let copy_hdr = secs2[1].1.headers.default.expect("pasted section has header");
+    let copy_ftr = secs2[1].1.footers.default.expect("pasted section has footer");
+    assert_ne!(copy_hdr, orig_hdr);
+    assert_ne!(copy_ftr, orig_ftr);
+    assert_eq!(s_no_acc.doc.plain_text(StoryRef::Part(copy_hdr)), "A header");
+    assert_eq!(s_no_acc.doc.plain_text(StoryRef::Part(copy_ftr)), "A footer");
+
+    // 3. Copy followed by Accept WITHOUT Paste does not resurrect the pruned parts in the doc.
+    let (doc3, _, _) = build_doc();
+    let mut s_no_paste = Session::new(doc3);
+    s_no_paste.sel = crate::Selection {
+        anchor: Pos { story: StoryRef::Body, path: Path(vec![0]), off: 0 },
+        focus: Pos { story: StoryRef::Body, path: Path(vec![3]), off: 5 },
+    };
+    s_no_paste.run("edit.copy", &json!({})).unwrap();
+    s_no_paste.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s_no_paste.doc.sections().len(), 1);
+    assert_eq!(s_no_paste.doc.last_section.headers, HeaderSet::default());
+    assert_eq!(s_no_paste.doc.last_section.footers, HeaderSet::default());
+    assert!(s_no_paste.doc.parts.values().all(|p| !matches!(p.kind, PartKind::Header | PartKind::Footer)));
+}

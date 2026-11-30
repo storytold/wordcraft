@@ -16,8 +16,9 @@ use crate::{Table, table::MAX_TABLE_DEPTH};
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Fragment {
     pub blocks: Vec<Block>,
-    /// Copies of the text box stories its shapes show, by the source document's part id. Pasting
-    /// gives each box a new story made from these.
+    /// Copies of the text box, header and footer stories this fragment refers to, by the source
+    /// document's part id. Pasting gives each text box and each inserted section header/footer a
+    /// new story made from these.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parts: BTreeMap<u32, Part>,
     /// Media items referenced by objects in this fragment.
@@ -141,6 +142,9 @@ impl Fragment {
                             changed = true;
                         }
                     }
+                }
+                if let Some(sec) = p.section.as_deref_mut() {
+                    changed |= remap_section_ids(sec, &ids);
                 }
                 if changed {
                     p.touch();
@@ -1117,14 +1121,9 @@ impl Document {
         Ok(())
     }
 
-    /// Copy `a..b` into a fragment (with copies of the text boxes in it).
+    /// Copy `a..b` into a fragment (with copies of the text boxes, headers and footers in it).
     pub fn copy_range(&self, a: &Pos, b: &Pos) -> Fragment {
-        let mut blocks = self.copy_blocks(a, b);
-        // Half a content control (one marker without the other) isn't copied.
-        crate::control::balance_blocks(&mut blocks);
-        let parts = self.text_box_parts(&blocks);
-        let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        self.fragment_of(self.copy_blocks(a, b))
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.
@@ -1142,11 +1141,12 @@ impl Document {
         Some(self.fragment_of(vec![Block::Table(t)]))
     }
 
-    /// `blocks` as a fragment: half content controls dropped, text boxes copied along.
+    /// `blocks` as a fragment: half content controls dropped, text boxes and section headers and
+    /// footers copied along.
     fn fragment_of(&self, mut blocks: Vec<Block>) -> Fragment {
         crate::control::balance_blocks(&mut blocks);
-        let parts = self.text_box_parts(&blocks);
-        let media = self.media_of_blocks(&blocks);
+        let parts = self.fragment_parts(&blocks);
+        let media = self.media_of(&blocks, &parts);
         Fragment { blocks, parts, media }
     }
 
@@ -1380,6 +1380,43 @@ impl Document {
         for b in blocks {
             each_para(b, 0, &mut |p| todo.extend(box_ids(p)));
         }
+        self.collect_text_box_parts(todo, &mut out);
+        out
+    }
+
+    /// Copies of the header, footer and text box stories `blocks` refer to, including text boxes
+    /// nested inside other text boxes or inside copied headers/footers.
+    fn fragment_parts(&self, blocks: &[Block]) -> BTreeMap<u32, Part> {
+        let mut out = BTreeMap::new();
+        let mut hf_ids = Vec::new();
+        for b in blocks {
+            if let Block::Para(p) = b
+                && let Some(sec) = &p.section
+            {
+                section_hf_ids(sec, &mut hf_ids);
+            }
+        }
+        let mut todo = Vec::new();
+        for (id, kind) in hf_ids {
+            if out.contains_key(&id) {
+                continue;
+            }
+            let Some(part) = self.parts.get(&id).filter(|p| p.kind == kind) else { continue };
+            for b in &part.blocks {
+                each_para(b, 0, &mut |p| todo.extend(box_ids(p)));
+            }
+            out.insert(id, part.clone());
+        }
+        for b in blocks {
+            each_para(b, 0, &mut |p| todo.extend(box_ids(p)));
+        }
+        self.collect_text_box_parts(todo, &mut out);
+        out
+    }
+
+    /// Follow text box story ids in `todo`, copying each `TextBox` part and any nested boxes into
+    /// `out`.
+    fn collect_text_box_parts(&self, mut todo: Vec<u32>, out: &mut BTreeMap<u32, Part>) {
         while let Some(id) = todo.pop() {
             if out.contains_key(&id) {
                 continue;
@@ -1390,11 +1427,16 @@ impl Document {
             }
             out.insert(id, part.clone());
         }
-        out
     }
 
     /// Media items referenced by objects in `blocks`, nested text box stories included.
     pub fn media_of_blocks(&self, blocks: &[Block]) -> BTreeMap<String, Arc<Vec<u8>>> {
+        let parts = self.text_box_parts(blocks);
+        self.media_of(blocks, &parts)
+    }
+
+    /// Media items referenced by objects in `blocks` and in `parts`.
+    fn media_of(&self, blocks: &[Block], parts: &BTreeMap<u32, Part>) -> BTreeMap<String, Arc<Vec<u8>>> {
         let mut keys = std::collections::BTreeSet::new();
         /// Collect media keys from an inline object recursively.
         fn collect_object(o: &InlineObject, keys: &mut std::collections::BTreeSet<String>, depth: usize) {
@@ -1425,7 +1467,7 @@ impl Document {
         for b in blocks {
             each_para(b, 0, &mut collect_para);
         }
-        for part in self.text_box_parts(blocks).values() {
+        for part in parts.values() {
             for b in &part.blocks {
                 each_para(b, 0, &mut collect_para);
             }
@@ -1615,7 +1657,10 @@ impl Document {
             budget.skipped = budget.skipped.saturating_add(1);
             return None;
         }
-        let src = parts.get(&old).or_else(|| self.parts.get(&old).filter(|p| budget.local && p.kind == PartKind::TextBox))?;
+        let src = parts
+            .get(&old)
+            .filter(|p| p.kind == PartKind::TextBox)
+            .or_else(|| self.parts.get(&old).filter(|p| budget.local && p.kind == PartKind::TextBox))?;
         // Charge what the copy really allocates before making any of it: the block slots, and the
         // blocks holding text boxes (deep-copied below). The rest are shared `Arc`s, however many
         // boxes show them, so they cost nothing more. Worked out once per paste.
@@ -1654,6 +1699,65 @@ impl Document {
             p.body = body;
         }
         Some(id)
+    }
+
+    /// Restore header and footer stories referenced by section breaks on top-level paragraphs in
+    /// `blocks`, remapping their ids to fresh parts in `self`. Text boxes inside restored headers
+    /// or footers get stories of their own under `budget`. References whose story cannot be found
+    /// are cleared so no dangling part id enters the document.
+    fn adopt_section_parts(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, budget: &mut BoxBudget) {
+        let mut remapped: BTreeMap<(u32, bool), Option<u32>> = BTreeMap::new();
+        for b in blocks.iter_mut() {
+            let Block::Para(p) = b else { continue };
+            let Some(sec) = p.section.as_deref_mut() else { continue };
+            if self.remap_section_hf(sec, parts, &mut remapped, budget) {
+                p.touch();
+            }
+        }
+    }
+
+    fn remap_section_hf(
+        &mut self,
+        sec: &mut crate::section::SectionProps,
+        parts: &BTreeMap<u32, Part>,
+        remapped: &mut BTreeMap<(u32, bool), Option<u32>>,
+        budget: &mut BoxBudget,
+    ) -> bool {
+        let mut changed = false;
+        for (set, kind) in [(&mut sec.headers, PartKind::Header), (&mut sec.footers, PartKind::Footer)] {
+            let is_header = kind == PartKind::Header;
+            for slot in [&mut set.default, &mut set.first, &mut set.even] {
+                if let Some(old) = *slot {
+                    let new = *remapped.entry((old, is_header)).or_insert_with(|| self.restore_hf_part(old, kind, parts, budget));
+                    if *slot != new {
+                        *slot = new;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = sec.fmt_change.as_deref_mut() {
+            changed |= self.remap_section_hf(&mut ch.old, parts, remapped, budget);
+        }
+        changed
+    }
+
+    fn restore_hf_part(&mut self, old: u32, kind: PartKind, parts: &BTreeMap<u32, Part>, budget: &mut BoxBudget) -> Option<u32> {
+        let src = parts.get(&old).filter(|p| p.kind == kind).or_else(|| self.parts.get(&old).filter(|p| budget.local && p.kind == kind))?;
+        let src_blocks = src.blocks.clone();
+        let mut blocks: Blocks = Vec::with_capacity(src_blocks.len());
+        for b in src_blocks {
+            let mut has_boxes = false;
+            each_para(&b, 0, &mut |p| has_boxes |= box_ids(p).next().is_some());
+            if has_boxes {
+                let mut copy = (*b).clone();
+                self.adopt_text_boxes(std::slice::from_mut(&mut copy), parts, 0, budget);
+                blocks.push(Arc::new(copy));
+            } else {
+                blocks.push(b);
+            }
+        }
+        self.try_add_part(kind, blocks).ok()
     }
 
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
@@ -1792,6 +1896,25 @@ impl Document {
                 idx += 1;
             }
         }
+        if pos.story == crate::StoryRef::Body && pos.path.depth() == 0 {
+            let skipped_before = budget.skipped;
+            self.adopt_section_parts(&mut blocks, &parts, &mut budget);
+            if budget.skipped > skipped_before {
+                log::warn!(
+                    "paste: {} text boxes in pasted headers/footers are left empty; their stories are past what one paste copies ({MAX_PASTED_BOXES} stories, {MAX_PASTED_BOX_BYTES} bytes)",
+                    budget.skipped - skipped_before
+                );
+            }
+        } else {
+            for b in &mut blocks {
+                if let Block::Para(p) = b
+                    && p.section.is_some()
+                {
+                    p.section = None;
+                    p.touch();
+                }
+            }
+        }
         for b in blocks {
             self.insert_block(pos.story, &left.with_last(idx), b)?;
             idx += 1;
@@ -1831,6 +1954,35 @@ fn table_style_para(doc: &Document, pos: &Pos) -> Option<ParaProps> {
     let (tp, _, _) = pos.path.cell()?;
     let id = doc.table(pos.story, &tp)?.props.style.as_deref()?;
     Some(doc.styles.table_style(id)?.para.clone())
+}
+
+/// Collect header and footer part ids referenced by `sec` (and its tracked previous properties).
+fn section_hf_ids(sec: &crate::section::SectionProps, out: &mut Vec<(u32, PartKind)>) {
+    for (set, kind) in [(&sec.headers, PartKind::Header), (&sec.footers, PartKind::Footer)] {
+        for id in [set.default, set.first, set.even].into_iter().flatten() {
+            out.push((id, kind));
+        }
+    }
+    if let Some(ch) = &sec.fmt_change {
+        section_hf_ids(&ch.old, out);
+    }
+}
+
+/// Renumber header and footer part ids referenced by `sec` according to `ids`.
+fn remap_section_ids(sec: &mut crate::section::SectionProps, ids: &BTreeMap<u32, u32>) -> bool {
+    let mut changed = false;
+    for set in [&mut sec.headers, &mut sec.footers] {
+        for slot in [&mut set.default, &mut set.first, &mut set.even] {
+            if let Some(new) = slot.and_then(|old| ids.get(&old)) {
+                *slot = Some(*new);
+                changed = true;
+            }
+        }
+    }
+    if let Some(ch) = sec.fmt_change.as_deref_mut() {
+        changed |= remap_section_ids(&mut ch.old, ids);
+    }
+    changed
 }
 
 /// Take the drop cap (and its options) off a paragraph's properties.
