@@ -987,7 +987,10 @@ impl Document {
             let before = std::mem::replace(&mut pa.section, sect);
             if a.story == crate::StoryRef::Body && a.path.0.len() == 1 {
                 // Nearest first, as "link to previous" resolved them before the delete.
-                self.absorb_removed_sections(a.path.last(), between.iter().rev().chain(before.iter()).map(|s| s.as_ref()));
+                let following = self.section_mut(a.path.last());
+                for s in between.iter().rev().chain(before.iter()) {
+                    following.absorb(s);
+                }
             }
             return Ok(a);
         }

@@ -424,53 +424,6 @@ impl Document {
         &mut self.last_section
     }
 
-    /// Effective headers and footers inherited from sections strictly before top-level body block
-    /// `block` (following OOXML "link to previous" semantics).
-    fn inherited_headers_before(&self, block: usize) -> (section::HeaderSet, section::HeaderSet) {
-        let mut headers = section::HeaderSet::default();
-        let mut footers = section::HeaderSet::default();
-        for b in self.body.get(..block).unwrap_or_default().iter().rev() {
-            let Block::Para(p) = &**b else { continue };
-            let Some(s) = p.section.as_deref() else { continue };
-            headers.default = headers.default.or(s.headers.default);
-            headers.first = headers.first.or(s.headers.first);
-            headers.even = headers.even.or(s.headers.even);
-            footers.default = footers.default.or(s.footers.default);
-            footers.first = footers.first.or(s.footers.first);
-            footers.even = footers.even.or(s.footers.even);
-        }
-        (headers, footers)
-    }
-
-    /// Absorb headers and footers from removed section break(s) (passed nearest-first) into the
-    /// section containing `block`, preserving link-to-previous (`None`) for any slot that the
-    /// preceding remaining section already resolves to the same part.
-    pub(crate) fn absorb_removed_sections<'a>(&mut self, block: usize, removed: impl IntoIterator<Item = &'a SectionProps>) {
-        let mut incoming_h = section::HeaderSet::default();
-        let mut incoming_f = section::HeaderSet::default();
-        for s in removed {
-            incoming_h.default = incoming_h.default.or(s.headers.default);
-            incoming_h.first = incoming_h.first.or(s.headers.first);
-            incoming_h.even = incoming_h.even.or(s.headers.even);
-            incoming_f.default = incoming_f.default.or(s.footers.default);
-            incoming_f.first = incoming_f.first.or(s.footers.first);
-            incoming_f.even = incoming_f.even.or(s.footers.even);
-        }
-        let (prev_h, prev_f) = self.inherited_headers_before(block);
-        let following = self.section_mut(block);
-        for (own, inc, prev) in [(&mut following.headers, incoming_h, prev_h), (&mut following.footers, incoming_f, prev_f)] {
-            if own.default.is_none() && inc.default.is_some() && inc.default != prev.default {
-                own.default = inc.default;
-            }
-            if own.first.is_none() && inc.first.is_some() && inc.first != prev.first {
-                own.first = inc.first;
-            }
-            if own.even.is_none() && inc.even.is_some() && inc.even != prev.even {
-                own.even = inc.even;
-            }
-        }
-    }
-
     /// Remove the section break on the mark of top-level body paragraph `block`: its section
     /// joins the following one ([`SectionProps::absorb`]). False when there is no break there.
     pub fn remove_section_break(&mut self, block: usize) -> bool {
@@ -479,7 +432,7 @@ impl Document {
         }
         let Some(Block::Para(p)) = self.body.get_mut(block).map(Arc::make_mut) else { return false };
         let Some(before) = p.section.take() else { return false };
-        self.absorb_removed_sections(block, [before.as_ref()]);
+        self.section_mut(block).absorb(&before);
         true
     }
 
