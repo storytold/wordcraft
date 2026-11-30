@@ -818,3 +818,97 @@ fn missing_pictures_are_capped_deduplicated_and_not_content() {
     assert!(!serde_json::to_string(&d).unwrap().contains("p0"));
     assert_eq!(MissingPictureReason::ExternalTarget.label(), "external target");
 }
+
+fn shape_with_id(id: u32, story: Option<u32>) -> InlineObject {
+    InlineObject::Shape {
+        kind: para::ShapeKind::Rectangle,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story,
+        freeform: None,
+        effects: Default::default(),
+        extra: connector::ShapeExtra { id, ..Default::default() },
+    }
+}
+
+fn group_of(children: Vec<InlineObject>) -> InlineObject {
+    InlineObject::Group {
+        w: 100.0,
+        h: 100.0,
+        float: Default::default(),
+        ch_w: 100.0,
+        ch_h: 100.0,
+        children: children.into_iter().map(|obj| para::GroupChild { x: 0.0, y: 0.0, obj }).collect(),
+        canvas: None,
+    }
+}
+
+fn nested_group_of(depth: usize, leaf: InlineObject) -> InlineObject {
+    (0..depth).fold(leaf, |inner, _| group_of(vec![inner]))
+}
+
+#[test]
+fn next_shape_id_accounts_for_shapes_in_nested_groups() {
+    // Doubly-nested group carrying shape id 1: must not reissue id 1.
+    let mut d = Document::from_text("body");
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(1, None)), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 2);
+
+    // Deeper nesting (5-level and 40-level groups) with mixed siblings.
+    d.insert_object(
+        &Pos::body(0, 0),
+        nested_group_of(5, group_of(vec![shape_with_id(42, None), nested_group_of(35, shape_with_id(99, None))])),
+        &CharProps::default(),
+    )
+    .unwrap();
+    assert_eq!(d.next_shape_id(), 100);
+
+    // Nested group inside a secondary story (part).
+    let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("hdr", CharProps::default()))]);
+    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0 };
+    d.insert_object(&at_hdr, nested_group_of(3, shape_with_id(150, None)), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 151);
+}
+
+#[test]
+fn next_shape_id_preserves_flat_group_and_ungrouped_allocation() {
+    let mut d = Document::from_text("body");
+    assert_eq!(d.next_shape_id(), 1);
+
+    // Ungrouped shapes (including id 0).
+    d.insert_object(&Pos::body(0, 0), shape_with_id(0, None), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 1);
+    d.insert_object(&Pos::body(0, 0), shape_with_id(3, None), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), shape_with_id(7, None), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 8);
+
+    // Flat (1-level) group.
+    d.insert_object(&Pos::body(0, 0), group_of(vec![shape_with_id(12, None), shape_with_id(4, None)]), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 13);
+
+    // Saturating upper bound is preserved.
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(u32::MAX, None)), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), u32::MAX);
+}
+
+#[test]
+fn next_shape_id_terminates_on_cyclic_nested_group_stories() {
+    // InlineObject::Group owns Vec<GroupChild> by value (and unsafe is forbidden), so a cyclic
+    // in-memory Group tree cannot be constructed in safe Rust; mirror #8068 by constructing a
+    // cyclic text-box story graph through nested groups instead.
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let a = d.add_part(PartKind::TextBox, para_of("a"));
+    let b = d.add_part(PartKind::TextBox, para_of("b"));
+    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 };
+
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(5, Some(a))), &CharProps::default()).unwrap();
+    d.insert_object(&at(a), nested_group_of(2, shape_with_id(10, Some(b))), &CharProps::default()).unwrap();
+    d.insert_object(&at(b), nested_group_of(2, shape_with_id(25, Some(a))), &CharProps::default()).unwrap();
+
+    assert_eq!(d.next_shape_id(), 26);
+}
