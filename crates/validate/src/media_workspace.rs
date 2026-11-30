@@ -288,7 +288,7 @@ fn finish_spliced_jpeg(prefix: &[u8], suffix: &[u8], resume_at: usize, prefix_sc
     if prefix_scan.done {
         return prefix_scan.finish();
     }
-    let mut scan = prefix_scan.clone();
+    let mut scan = *prefix_scan;
     walk_jpeg_markers(&stream, resume_at, &mut scan, false);
     scan.finish()
 }
