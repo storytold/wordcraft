@@ -81,12 +81,13 @@ impl ResizeDrag {
     /// Where grid line `line` (the table's left edge is 0) stands on the page while a ruler drag of a column border is
     /// in progress, with the keys `mods` held; `None` when no such drag runs. The ruler's markers follow it: the
     /// framework ruler draws each marker where the app says its border is.
-    pub(crate) fn ruler_line_x(&self, mods: Mods, line: usize) -> Option<f32> {
+    pub(crate) fn ruler_line_x(&self, mods: Mods, row: Option<usize>, line: usize) -> Option<f32> {
         if !matches!(self.target.edge, Edge::Column(_)) {
             return None;
         }
         let plan = self.plan(mods);
-        Some(self.target.planned_x(&plan, plan.cells.first().map(|(r, _)| *r), line))
+        let row = row.or_else(|| plan.cells.first().map(|(r, _)| *r));
+        Some(self.target.planned_x(&plan, row, line))
     }
 
     /// Whether the pointer has moved from where it went down.
@@ -95,7 +96,7 @@ impl ResizeDrag {
     }
 }
 
-fn caret_drag(app: &WordApp, page: usize) -> Option<&ResizeDrag> {
+pub(crate) fn caret_drag(app: &WordApp, page: usize) -> Option<&ResizeDrag> {
     let caret = app.session.sel.focus.path.cell().map(|(tp, _, _)| tp);
     app.canvas
         .table_resize
@@ -135,7 +136,7 @@ pub(crate) fn widths(app: &WordApp, ctx: &egui::Context, layout: &DocLayout, pag
     let borders: Vec<f32> = borders_page
         .iter()
         .enumerate()
-        .map(|(line, &x)| app.canvas.table_resize.as_ref().and_then(|d| d.ruler_line_x(mods, line)).unwrap_or(x))
+        .map(|(line, &x)| caret_drag(app, page).and_then(|d| d.ruler_line_x(mods, Some(r), line)).unwrap_or(x))
         .collect();
     borders.windows(2).map(|w| ((w[0] + w[1]) / 2.0, w[1] - w[0])).collect()
 }
