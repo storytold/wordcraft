@@ -552,6 +552,32 @@ impl WordApp {
         log::warn!("dropped a request for document {document}, which no window shows: {req}");
     }
 
+    /// `ui.pinColor`, a Recent Colors swatch's menu: Pin (`value` true, the default) puts `color` at
+    /// the front of the row, where picks never push it out; Unpin (`value` false) makes it the newest
+    /// recent pick. Kept between runs and saved at once, as `ui.recentRemove` is.
+    fn pin_color(&mut self, p: &Value) -> Result<Value, String> {
+        let color = p.get("color").and_then(Value::as_str).ok_or("`color` must be a colour such as \"1F4E79\"")?;
+        let pinned = match p.get("value") {
+            None => true,
+            Some(Value::Bool(on)) => *on,
+            Some(_) => return Err("`value` must be true or false".into()),
+        };
+        let changed = if pinned {
+            colors::pin(&mut self.ui.pinned_colors, color)?
+        } else {
+            colors::unpin(&mut self.ui.pinned_colors, &mut self.ui.recent_colors, color)?
+        };
+        let saved = if changed { self.flush_prefs() } else { None };
+        if changed && !matches!(saved, Some(Err(_))) {
+            let hex = colors::parse(color).map(|c| format!("#{}", c.hex())).unwrap_or_default();
+            let said = if pinned { tl!("Pinned {color}") } else { tl!("Unpinned {color}") };
+            self.status(i18n::fmt(said, &[("color", hex.as_str())]));
+        }
+        let mut r = json!({"changed": changed, "pinned": self.ui.pinned_colors, "recent": self.ui.recent_colors});
+        add_saved(&mut r, saved);
+        Ok(r)
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -913,6 +939,7 @@ impl WordApp {
                 add_saved(&mut r, saved);
                 r
             }
+            "ui.pinColor" => return Some(self.pin_color(p)),
             "ui.displayServer" => {
                 // File › Options › Advanced › Linux display server (#2184): `value` `auto`,
                 // `wayland` or `x11`; no value reads it. The desktop app reads it at the next launch.
@@ -1254,6 +1281,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.citations.provider"
             | "ui.recentRemove"
             | "ui.recentClear"
+            | "ui.pinColor"
             | "ui.displayServer"
             | "ui.statusCount"
             | "ui.scrollSpeed"

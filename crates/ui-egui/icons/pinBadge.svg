@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" width="20" height="20">
+  <!-- The pinned swatch's badge. Changed from IBM Carbon's filled pin icon (Copyright 2015 IBM Corp., Apache-2.0): the same tilted pushpin
+       (flat cap, waisted body, collar, needle) redrawn in straight edges at 8 points, with a bolder cap and collar
+       and the needle as a stroke. It keeps a point clear at its sides, so it stays clear of a swatch's lines in
+       either direction. -->
+  <path d="M12.102,1 L18,6.898 L16.034,8.864 L14.658,7.488 L11.709,11.617 L13.085,12.993 L11.119,14.959 L4.041,7.881 L6.007,5.915 L7.383,7.291 L11.512,4.342 L10.136,2.966 Z" fill="currentColor"/>
+  <path d="M7.776,11.224 L3.254,15.746" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+</svg>

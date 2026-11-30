@@ -219,3 +219,46 @@ fn recent_list_edits_are_final_and_persist() {
     assert!(c.ui.recent.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Pinned colours and Recent Colors are kept in the profile, not in a document: Pin is saved at
+/// once, and a fresh app on the same profile (a restart) shows the pinned colour first with its
+/// exact value, and so does a new document.
+#[test]
+fn pinned_and_recent_colours_survive_a_restart_and_reach_a_new_document() {
+    let dir = store_dir("pinned-colours");
+    let mut a = app().with_settings(open(&dir));
+    for hex in ["1F4E79", "C00000"] {
+        crate::colors::push_recent(&mut a.ui.recent_colors, hex);
+    }
+    let r = a.run("ui.pinColor", json!({"color": "#1f4e79"})).unwrap();
+    assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(true)), "Pin is saved at once: {r}");
+    drop(a);
+    let mut b = app().with_settings(open(&dir));
+    let row = crate::colors::Palette::of(&b);
+    let navy = wordcraft_doc::Rgb(0x1F, 0x4E, 0x79);
+    assert_eq!((row.recent.first(), row.pinned), (Some(&navy), 1), "the pinned colour leads the row after a restart: {row:?}");
+    assert!(row.recent.contains(&wordcraft_doc::Rgb(0xC0, 0, 0)), "Recent Colors are kept too: {row:?}");
+    b.run("file.new", json!({})).unwrap();
+    assert_eq!(crate::colors::Palette::of(&b).recent, row.recent, "a new document shows the same row");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ui.pinColor` refuses junk and changes nothing then, and pins at most `PINNED_MAX` colours, so
+/// the row keeps a place for the newest pick; Unpin makes a colour the newest pick again.
+#[test]
+fn pin_color_refuses_junk_and_a_pin_past_the_limit() {
+    let mut a = app();
+    for junk in [json!({}), json!({"color": 7}), json!({"color": "navy"}), json!({"color": "1F4E79", "value": "yes"})] {
+        assert!(a.run("ui.pinColor", junk.clone()).is_err(), "{junk}");
+    }
+    assert!(a.ui.pinned_colors.is_empty(), "a refused pin changes nothing");
+    for i in 0..crate::colors::PINNED_MAX {
+        a.run("ui.pinColor", json!({"color": format!("{:06X}", i * 0x11)})).unwrap();
+    }
+    assert!(a.run("ui.pinColor", json!({"color": "FFFFFF"})).is_err(), "a pin past the limit is refused");
+    assert_eq!(a.ui.pinned_colors.len(), crate::colors::PINNED_MAX);
+    let r = a.run("ui.pinColor", json!({"color": "000011", "value": false})).unwrap();
+    assert_eq!(r["changed"], json!(true));
+    assert_eq!(a.ui.recent_colors.first().map(String::as_str), Some("000011"), "the unpinned colour is the newest pick");
+    assert!(!a.ui.pinned_colors.iter().any(|c| c == "000011"));
+}

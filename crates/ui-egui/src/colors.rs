@@ -6,6 +6,11 @@
 //! Colors… under a rule. More Colors… opens the framework's tabbed [`ColorPickerDialog`]: a
 //! Standard tab (a honeycomb of colours and a row of greys) and a Custom tab (the compact picker).
 //!
+//! A Recent Colors swatch's menu (a right click, the context-menu key or Shift+F10) pins it: pinned
+//! colours lead the row, each marked with a small tilted pushpin drawn for the swatch's size
+//! (`icons/pinBadge.svg`), and later picks never push them out. Both lists are preferences, so they
+//! are the same in every document and kept between runs.
+//!
 //! What a pick does is a [`Target`]: run a command with the colour put into its params, or only
 //! report it. The colour a command takes is any `RRGGBB`, so a custom colour needs nothing new
 //! below the UI.
@@ -15,11 +20,11 @@ use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::ui::buttons::{SplitButton, SplitMenu};
 use craft::ui::choice::{CellMarks, SwatchSpacing, SwatchTable};
-use craft::ui::contract::{BodyCx, Gap, Hover, NoValue, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{BodyCx, Entry, Gap, Hover, NoValue, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::Stack;
-use craft::ui::menu::{MenuItem, MenuItemOutput};
+use craft::ui::menu::{Menu, MenuItem, MenuItemOutput};
 use craft::ui::primitives::{Glyph, IconMark, IconSpec};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{DataColor, TypeRole, UiTokens, rgba_color};
@@ -30,8 +35,11 @@ use wordcraft_doc::Rgb;
 use crate::WordApp;
 use crate::dialogs::host::{DialogHooks, Settle};
 
-/// How many colours Recent Colors keeps.
+/// How many colours Recent Colors keeps, and how many its row shows, pinned ones included.
 pub const RECENT_MAX: usize = 10;
+
+/// How many colours can be pinned: the row's last place always shows the newest pick.
+pub const PINNED_MAX: usize = RECENT_MAX - 1;
 
 /// The dialog key More Colors… opens its dialog under, and the key of its entry in
 /// `WordApp::more_colors`. One More Colors dialog is open at a time, so one key serves every
@@ -105,19 +113,54 @@ pub fn push_recent(list: &mut Vec<String>, hex: &str) {
     list.truncate(RECENT_MAX);
 }
 
-/// The Recent Colors to show from a saved list: valid colours only, no repeats, at most
-/// [`RECENT_MAX`].
-pub fn recent(list: &[String]) -> Vec<Rgb> {
-    let mut out: Vec<Rgb> = Vec::new();
-    for c in list.iter().filter_map(|h| parse(h)) {
-        if !out.contains(&c) {
-            out.push(c);
-        }
-        if out.len() >= RECENT_MAX {
-            break;
+/// The Recent Colors row from the saved lists: the pinned colours in the order they were pinned
+/// (at most [`PINNED_MAX`]), then the recent picks, newest first; valid colours only, no repeats,
+/// at most [`RECENT_MAX`] in all. The count is how many of the row's first colours are pinned.
+pub fn recent_row(pinned: &[String], recent: &[String]) -> (Vec<Rgb>, usize) {
+    let mut row: Vec<Rgb> = Vec::new();
+    for c in pinned.iter().filter_map(|h| parse(h)) {
+        if row.len() < PINNED_MAX && !row.contains(&c) {
+            row.push(c);
         }
     }
-    out
+    let pins = row.len();
+    for c in recent.iter().filter_map(|h| parse(h)) {
+        if row.len() >= RECENT_MAX {
+            break;
+        }
+        if !row.contains(&c) {
+            row.push(c);
+        }
+    }
+    (row, pins)
+}
+
+/// Pins `hex` after the colours already pinned. `Ok(false)` when it was pinned already; `Err` for
+/// text that is no colour, or when [`PINNED_MAX`] colours are pinned.
+pub fn pin(pinned: &mut Vec<String>, hex: &str) -> Result<bool, String> {
+    let Some(c) = parse(hex) else { return Err(format!("`{hex}` is not a colour")) };
+    let (row, pins) = recent_row(pinned, &[]);
+    if row.contains(&c) {
+        return Ok(false);
+    }
+    if pins >= PINNED_MAX {
+        return Err(format!("at most {PINNED_MAX} colours can be pinned"));
+    }
+    pinned.push(c.hex());
+    Ok(true)
+}
+
+/// Unpins `hex`: it leaves the pinned colours and goes first among the recent picks, so the row
+/// keeps it. `Ok(false)` when it was not pinned; `Err` for text that is no colour.
+pub fn unpin(pinned: &mut Vec<String>, recent: &mut Vec<String>, hex: &str) -> Result<bool, String> {
+    let Some(c) = parse(hex) else { return Err(format!("`{hex}` is not a colour")) };
+    let before = pinned.len();
+    pinned.retain(|h| parse(h) != Some(c));
+    if pinned.len() == before {
+        return Ok(false);
+    }
+    push_recent(recent, &c.hex());
+    Ok(true)
 }
 
 /// `c` moved a share `k` of the way to white, for `k` above zero, or to black, for `k` below.
@@ -313,14 +356,59 @@ fn remembered(app: &mut WordApp, target: &Target) -> Option<Rgb> {
 pub struct Palette {
     /// The theme colours, in the document's order.
     pub theme: Vec<Rgb>,
-    /// Recent Colors, newest first.
+    /// The Recent Colors row: the pinned colours, then the recent picks, newest first ([`recent_row`]).
     pub recent: Vec<Rgb>,
+    /// How many of `recent`'s first colours are pinned.
+    pub pinned: usize,
 }
 
 impl Palette {
-    /// The document's theme colours and the app's Recent Colors.
+    /// The document's theme colours and the app's Recent Colors row.
     pub fn of(app: &WordApp) -> Palette {
-        Palette { theme: app.session.doc.settings.theme_colors.clone(), recent: recent(&app.ui.recent_colors) }
+        let (recent, pinned) = recent_row(&app.ui.pinned_colors, &app.ui.recent_colors);
+        Palette { theme: app.session.doc.settings.theme_colors.clone(), recent, pinned }
+    }
+}
+
+/// A pin change asked for in a Recent Colors swatch's menu: `color` is to be pinned, or unpinned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinAsk {
+    /// The swatch's colour.
+    pub color: Rgb,
+    /// Pin (true) or Unpin (false).
+    pub pinned: bool,
+}
+
+impl PinAsk {
+    /// The command that makes the change: `ui.pinColor`.
+    pub fn command(&self) -> (String, Value) {
+        ("ui.pinColor".into(), json!({"color": self.color.hex(), "value": self.pinned}))
+    }
+}
+
+/// Runs a pin change through `ui.pinColor`; a refusal shows in the status bar.
+fn run_pin(app: &mut WordApp, ask: PinAsk) {
+    let (cmd, params) = ask.command();
+    if let Err(e) = app.run(&cmd, params) {
+        app.status(e);
+    }
+}
+
+/// Where a colour field leaves the pin change its menu asked for: a field in a dialog or a pane has
+/// no app of its own, so the app runs the change after the pass ([`run_pin_ask`]).
+fn pin_ask_id() -> egui::Id {
+    egui::Id::unique("wordcraft.colors.pinAsk")
+}
+
+/// Runs the pin change a colour field asked for, once.
+pub(crate) fn run_pin_ask(app: &mut WordApp, ctx: &egui::Context) {
+    let ask = ctx.data_mut(|d| {
+        let ask = d.get_temp::<PinAsk>(pin_ask_id());
+        d.remove::<PinAsk>(pin_ask_id());
+        ask
+    });
+    if let Some(ask) = ask {
+        run_pin(app, ask);
     }
 }
 
@@ -337,30 +425,79 @@ pub struct ColorPick {
     pub hover: Hover,
 }
 
-/// One swatch table's picks: a click's colour and the pass's preview.
-fn swatch_table(
-    ui: &mut Ui,
-    name: &str,
-    colors: &[Rgb],
-    per_row: usize,
-    current: Option<Rgb>,
-) -> (Option<Rgb>, craft::behavior::Preview<Rgb>, egui::Response) {
+/// What one swatch table did in a pass.
+struct TablePick {
+    /// A click's colour.
+    picked: Option<Rgb>,
+    /// The pass's preview.
+    preview: craft::behavior::Preview<Rgb>,
+    /// The index of the cell whose menu is asked for or open.
+    menu: Option<usize>,
+    /// The table's response, which a cell's menu hangs from.
+    response: egui::Response,
+    /// A one-shot request to follow a colour when Pin or Unpin moves it within this table.
+    focus_request: egui::Id,
+}
+
+/// One swatch table of `colors`, each named by its `#RRGGBB` text; the colour in effect carries the
+/// selection mark, and only a primary click picks (the framework's default). With `pinned`, the
+/// table's first `pinned` cells are marked and named as pinned, a secondary click, like the
+/// context-menu key, asks for a cell's menu, and the keyboard lead follows a colour that Pin or
+/// Unpin moved.
+fn swatch_table(ui: &mut Ui, name: &str, colors: &[Rgb], pinned: Option<usize>, per_row: usize, current: Option<Rgb>) -> TablePick {
     use craft::behavior::Preview;
-    let swatches: Vec<(Label, Srgba)> = colors.iter().map(|c| (Label::from(format!("#{}", c.hex())), srgba(*c))).collect();
-    let out = SwatchTable::new(name.to_string(), &swatches)
+    let pins = pinned.unwrap_or(0);
+    let focus_request = ui.make_persistent_id(("wordcraft.colors.pinFocus", name));
+    let reveal = if pinned.is_some() {
+        let ask = ui.ctx().data(|d| d.get_temp::<PinAsk>(focus_request));
+        // Measurement must not consume the request before the real table can move its lead.
+        if !craft::ui::runtime::measure::active(ui.ctx()) {
+            ui.ctx().data_mut(|d| d.remove::<PinAsk>(focus_request));
+        }
+        ask.and_then(|ask| colors.iter().position(|c| *c == ask.color).filter(|&at| (at < pins) == ask.pinned))
+    } else {
+        None
+    };
+    let named = |(i, c): (usize, &Rgb)| {
+        let hex = format!("#{}", c.hex());
+        let label = if i < pins { crate::i18n::fmt(tl!("{color}, pinned"), &[("color", hex.as_str())]) } else { hex };
+        (Label::from(label), srgba(*c))
+    };
+    let swatches: Vec<(Label, Srgba)> = colors.iter().enumerate().map(named).collect();
+    let table = SwatchTable::new(name.to_string(), &swatches)
         .per_row(per_row)
         .spacing(SwatchSpacing::Rows)
         .hairline(true)
         .tips(true)
-        .marks(|i: &usize| CellMarks::default().edge(colors.get(*i).copied() == current && current.is_some()))
-        .show_all(ui);
+        // The pinned mark draws the badge's tilted pushpin, which reads as a pin at swatch size.
+        .pin_icon(crate::icons::id("pinBadge"))
+        .marks(|i: &usize| CellMarks::default().edge(colors.get(*i).copied() == current && current.is_some()).pinned(*i < pins));
+    let table = if let Some(at) = reveal { table.reveal(at) } else { table };
+    let out = table.show_all(ui);
     let picked = out.selected.and_then(|i| colors.get(i).copied());
     let preview = match out.preview {
         Preview::Shows(i) => colors.get(i).map_or(Preview::Unchanged, |c| Preview::Shows(*c)),
         Preview::Ended => Preview::Ended,
         _ => Preview::Unchanged,
     };
-    (picked, preview, out.response)
+    let menu = out.menu.filter(|_| pinned.is_some()).map(|request| request.key);
+    TablePick { picked, preview, menu, response: out.response, focus_request }
+}
+
+/// The menu of the Recent Colors swatch at `at`: Unpin for a pinned colour, else Pin (dimmed while
+/// [`PINNED_MAX`] colours are pinned). The change its row asks for, in the pass it is chosen.
+fn pin_menu(ui: &mut Ui, table: &egui::Response, palette: &Palette, at: usize, focus_request: egui::Id) -> Option<PinAsk> {
+    let color = *palette.recent.get(at)?;
+    let entry = if at < palette.pinned { Entry::new(false, tl!("Unpin")) } else { Entry::new(true, tl!("Pin")).enabled(palette.pinned < PINNED_MAX) };
+    let menu = Menu::context(format!("#{}", color.hex()), table).pick(ui, &[entry]);
+    menu.picked.map(|pinned| {
+        let ask = PinAsk { color, pinned };
+        if !craft::ui::runtime::measure::active(ui.ctx()) {
+            ui.ctx().data_mut(|d| d.insert_temp(focus_request, ask));
+            ui.ctx().request_repaint();
+        }
+        ask
+    })
 }
 
 /// Two previews of one pass: a start wins over an end, as the pointer moving from one table to
@@ -374,42 +511,45 @@ fn merge_preview(a: craft::behavior::Preview<Rgb>, b: craft::behavior::Preview<R
     }
 }
 
-/// One section of swatches: its caption, in small muted type over the start of the grid, then, a row gap below it,
-/// the table it names.
-fn section(ui: &mut Ui, caption: &str, colors: &[Rgb], per_row: usize, current: Option<Rgb>) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
-    let mut out = (None, craft::behavior::Preview::Unchanged);
-    Stack::new().gap(Gap::Row).show(ui, |ui, _| {
-        let _ = Text::new(caption.to_string()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
-        let (picked, preview, _) = swatch_table(ui, caption, colors, per_row, current);
-        out = (picked, preview);
-    });
-    out
+/// One section of swatches: its caption, in small muted type over the start of the grid, then the table it names (see
+/// [`swatch_table`]).
+fn section(ui: &mut Ui, caption: &str, colors: &[Rgb], pinned: Option<usize>, per_row: usize, current: Option<Rgb>) -> Option<TablePick> {
+    Stack::new()
+        .gap(Gap::Row)
+        .show(ui, |ui, _| {
+            let _ = Text::new(caption.to_string()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            swatch_table(ui, caption, colors, pinned, per_row, current)
+        })
+        .inner
 }
 
 /// The swatches of `palette` under their captions: Theme Colors (each theme colour over its tints
 /// and shades), Standard Colors and, when there are any, Recent Colors. The colour in effect carries
-/// the selection mark.
-fn swatches(ui: &mut Ui, palette: &Palette, current: Option<Rgb>) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
+/// the selection mark. A Recent Colors swatch's menu offers Pin or Unpin; the change chosen in this
+/// pass comes back.
+fn swatches(ui: &mut Ui, palette: &Palette, current: Option<Rgb>) -> (Option<Rgb>, craft::behavior::Preview<Rgb>, Option<PinAsk>) {
     let (theme, columns) = theme_swatches(&palette.theme);
-    let mut picked = None;
-    let mut preview = craft::behavior::Preview::Unchanged;
-    let mut sections: Vec<(&str, &[Rgb], usize)> = Vec::new();
+    let (mut picked, mut preview, mut pin) = (None, craft::behavior::Preview::Unchanged, None);
+    let mut sections: Vec<(&str, &[Rgb], Option<usize>, usize)> = Vec::new();
     if !theme.is_empty() {
-        sections.push((tl!("Theme Colors"), &theme, columns));
+        sections.push((tl!("Theme Colors"), &theme, None, columns));
     }
-    sections.push((tl!("Standard Colors"), &STANDARD_COLORS, THEME_PER_ROW));
+    sections.push((tl!("Standard Colors"), &STANDARD_COLORS, None, THEME_PER_ROW));
     if !palette.recent.is_empty() {
-        sections.push((tl!("Recent Colors"), &palette.recent, RECENT_MAX));
+        sections.push((tl!("Recent Colors"), &palette.recent, Some(palette.pinned), RECENT_MAX));
     }
     // The sections a section gap apart, as the captioned groups of a drop-down.
     Stack::new().gap(Gap::Section).show(ui, |ui, _| {
-        for &(caption, colors, per_row) in &sections {
-            let (p, v) = section(ui, caption, colors, per_row, current);
-            picked = picked.or(p);
-            preview = merge_preview(std::mem::replace(&mut preview, craft::behavior::Preview::Unchanged), v);
+        for &(caption, colors, pinned, per_row) in &sections {
+            let Some(table) = section(ui, caption, colors, pinned, per_row, current) else { continue };
+            picked = picked.or(table.picked);
+            preview = merge_preview(std::mem::replace(&mut preview, craft::behavior::Preview::Unchanged), table.preview);
+            if let Some(at) = table.menu {
+                pin = pin_menu(ui, &table.response, palette, at, table.focus_request);
+            }
         }
     });
-    (picked, preview)
+    (picked, preview, pin)
 }
 
 /// The More Colors… row's icon: a wheel of twelve hues in a hairline ring.
@@ -440,16 +580,20 @@ fn more_row(ui: &mut Ui) -> MenuItemOutput {
 }
 
 /// The drop-down's body: the captioned swatches and More Colors…. A pick runs `target` and
-/// is remembered in Recent Colors; More Colors… opens the Colors dialog for `target`. The
-/// returned `response` is the More Colors… row's. The body's owner closes the drop-down when
+/// is remembered in Recent Colors; More Colors… opens the Colors dialog for `target`; a Recent
+/// Colors swatch's Pin or Unpin runs `ui.pinColor`. The returned `response` is the More Colors…
+/// row's. The body's owner closes the drop-down when
 /// `picked` is set or the response is clicked (`BodyCx::request_close`).
 pub fn palette(ui: &mut Ui, app: &mut WordApp, target: Target) -> ColorPick {
     let current = current_of(app, &target);
     let theme = Palette::of(app);
-    let (picked, preview) = swatches(ui, &theme, current);
+    let (picked, preview, pin) = swatches(ui, &theme, current);
     let more = more_row(ui);
     if let Some(c) = picked {
         apply(app, &target, &c.hex());
+    }
+    if let Some(ask) = pin {
+        run_pin(app, ask);
     }
     if more.ran {
         open_for(app, &target, current, ColorPickerTab::Standard);
@@ -749,11 +893,14 @@ pub fn color_field(ui: &mut Ui, label: &Label, value: &mut String, empty: &Color
             resp.changed = true;
             cx.request_close();
         }
-        let (picked, _) = swatches(ui, palette, current);
+        let (picked, _, pin) = swatches(ui, palette, current);
         if let Some(c) = picked {
             *value = c.hex();
             resp.changed = true;
             cx.request_close();
+        }
+        if let Some(ask) = pin {
+            ui.ctx().data_mut(|d| d.insert_temp(pin_ask_id(), ask));
         }
         if more_row(ui).ran {
             resp.more_colors = true;
@@ -784,6 +931,64 @@ mod tests {
         for junk in ["", "#", "#12345", "GGGGGG", "rgb(1,2)", "256,0,0", "-1,0,0", "ééé", "#ééé", "1,2,3,4", "\u{0}"] {
             assert_eq!(parse(junk), None, "{junk:?}");
         }
+    }
+
+    /// Secondary clicks never apply a colour, and only Recent Colors reports a cell menu.
+    /// Exercise the app's actual table wrapper against the framework's primary-only picking policy.
+    #[test]
+    fn secondary_clicks_open_only_recent_menus_and_never_apply_a_colour() {
+        use craft::ui::testing::Fixture;
+        use craft::ui::testing::pointer::{moved, secondary};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        for (name, pins) in [("Theme Colors", None), ("Standard Colors", None), ("Recent Colors", Some(0)), ("Recent Colors", Some(1))] {
+            let colors = [Rgb(0x1A, 0x2B, 0x3C), Rgb(0x1A, 0x6B, 0x2C)];
+            let (picked, menu) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(None)));
+            let (found, asked) = (Rc::clone(&picked), Rc::clone(&menu));
+            let mut fixture = Fixture::new(move |ui| {
+                let out = swatch_table(ui, name, &colors, pins, 2, None);
+                if let Some(color) = out.picked {
+                    found.set(Some(color));
+                }
+                if let Some(at) = out.menu {
+                    asked.set(Some(at));
+                }
+            });
+            fixture.room(vec2(200.0, 100.0)).settle();
+            let first = if pins == Some(1) { "#1A2B3C, pinned" } else { "#1A2B3C" };
+            let at = fixture.by_label(first).expect("first cell").rect.center();
+            fixture.frame(vec![moved(at)]);
+            fixture.frame(vec![secondary(at, true)]);
+            fixture.frame(vec![secondary(at, false)]);
+            fixture.settle();
+            assert_eq!(picked.get(), None, "secondary clicks apply nothing in {name}, pins {pins:?}");
+            assert_eq!(menu.get(), pins.map(|_| 0), "only Recent Colors has a cell menu");
+            let green = fixture.by_label("#1A6B2C").expect("second cell");
+            fixture.click(&green);
+            assert_eq!(picked.get(), Some(colors[1]), "primary clicks still apply a colour in {name}, pins {pins:?}");
+        }
+    }
+
+    /// Pinned colours lead the Recent Colors row in the order they were pinned, and picks fill the
+    /// rest of it, newest first, without ever pushing a pinned colour out; no colour shows twice
+    /// and the row has at most `RECENT_MAX` colours.
+    #[test]
+    fn pinned_colours_lead_the_recent_row_and_picks_never_push_them_out() {
+        let (mut pinned, mut recent) = (Vec::new(), Vec::new());
+        push_recent(&mut recent, "1F4E79");
+        assert_eq!(pin(&mut pinned, "#1f4e79"), Ok(true));
+        assert_eq!(pin(&mut pinned, "C00000"), Ok(true));
+        assert_eq!(pin(&mut pinned, "1F4E79"), Ok(false), "pinning a pinned colour changes nothing");
+        for i in 0..2 * RECENT_MAX as u32 {
+            push_recent(&mut recent, &format!("{:06X}", i * 0x01_0101));
+        }
+        push_recent(&mut recent, "c00000");
+        let (row, pins) = recent_row(&pinned, &recent);
+        assert_eq!(pins, 2);
+        assert_eq!(row[..2], [Rgb(0x1F, 0x4E, 0x79), Rgb(0xC0, 0, 0)], "the pins lead, in the order they were pinned: {row:?}");
+        assert_eq!(row.len(), RECENT_MAX, "picks fill the rest of the row");
+        assert_eq!(Some(row[2]), parse(&recent[1]), "the newest pick that is not pinned follows the pins");
+        assert!(row.iter().enumerate().all(|(i, c)| !row[..i].contains(c)), "no colour shows twice: {row:?}");
     }
 
     /// Assert that colour targets build the expected `format.color` or JSON-path command payload, and

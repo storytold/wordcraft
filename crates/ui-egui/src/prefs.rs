@@ -51,6 +51,9 @@ pub struct Prefs {
     pub date_time_update: bool,
     /// Colours picked in the Colors dialog (More Colors…), most recent first (#606).
     pub recent_colors: Vec<String>,
+    /// Colours pinned from a Recent Colors swatch's menu, in the order they were pinned: they lead
+    /// the Recent Colors row, and picks never push them out ([`crate::colors::recent_row`]).
+    pub pinned_colors: Vec<String>,
     /// The font pickers' stars and Recently Used Fonts (the section at the top of the font list,
     /// #2068), shared by every font box.
     pub font_picker: craft::font_manager::picker::FontPickerSettings,
@@ -185,6 +188,7 @@ impl Default for Prefs {
             date_time_language: String::new(),
             date_time_update: false,
             recent_colors: Vec::new(),
+            pinned_colors: Vec::new(),
             font_picker: craft::font_manager::picker::FontPickerSettings::default(),
             theme: theme::Appearance::default(),
             interface_size: theme::InterfaceSize::default(),
@@ -251,6 +255,7 @@ impl Settings for Prefs {
             ["recent"] => MergeRule::Recent { cap: MAX_RECENT, key: text_key },
             ["recentSymbols"] => MergeRule::Recent { cap: dialogs_insert::RECENT_SYMBOLS, key: text_key },
             ["recentColors"] => MergeRule::Recent { cap: crate::colors::RECENT_MAX, key: text_key },
+            ["pinnedColors"] => MergeRule::Entries { key: text_key },
             ["fontPicker", "recent"] => MergeRule::Recent { cap: MAX_RECENT_FONTS, key: font_key },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
             ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },

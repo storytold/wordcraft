@@ -161,6 +161,9 @@ list (author, source, license) is in ATTRIBUTION.md.
     DEALINGS IN THE SOFTWARE.
 - Application-drawn UI icons (crates/ui-egui/src/icons.rs) are original work, MIT OR Apache-2.0;
   the bundled egui font icons have the separate notice below.
+- The pinned-swatch badge (crates/ui-egui/icons/pinBadge.svg) is changed from IBM Carbon's filled
+  pin icon (https://github.com/carbon-design-system/carbon, v11.119.0), Copyright 2015 IBM Corp.,
+  Apache License 2.0 (LICENSE-APACHE).
 
 Rust dependencies (egui, eframe, vello_cpu, skrifa, harfrust, krilla, quick-xml, zip, image, …)
 are permissively licensed (MIT/Apache-2.0/BSD/ISC/Zlib) and fetched through crates.io or pinned Git sources.

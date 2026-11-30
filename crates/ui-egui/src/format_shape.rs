@@ -348,7 +348,7 @@ fn line_section(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], line: &CurrentLin
         return;
     }
     if let Some(color) = line.stroke {
-        let palette = Palette { theme: theme.to_vec(), recent: colors::recent(&app.ui.recent_colors) };
+        let palette = Palette { theme: theme.to_vec(), ..Palette::of(app) };
         let mut hex = color.hex();
         let label: Label = tl!("Color").into();
         let picked = ui.push_id("line_color", |ui| color_field(ui, &label, &mut hex, &ColorFieldEmpty::NoColor, &palette)).inner;
@@ -504,7 +504,7 @@ fn layout_section(app: &mut WordApp, ui: &mut Ui, layout: &CurrentLayout) {
 /// Draws a solid fill's colour field and transparency slider, applying each changed fill as a
 /// whole.
 fn solid(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], color: Rgb, transparency: f32) {
-    let palette = Palette { theme: theme.to_vec(), recent: colors::recent(&app.ui.recent_colors) };
+    let palette = Palette { theme: theme.to_vec(), ..Palette::of(app) };
     let mut hex = color.hex();
     let label: Label = tl!("Color").into();
     let picked = color_field(ui, &label, &mut hex, &ColorFieldEmpty::NoColor, &palette);
@@ -1060,6 +1060,28 @@ mod tests {
         h.get_by_role_and_label(Role::ListBoxOption, "#7A3EC8").click();
         h.run_steps(3);
         assert_eq!(stroke(h.state()), Some(wordcraft_doc::Rgb(0x7A, 0x3E, 0xC8)));
+    }
+
+    /// A pane's colour field pins a Recent Colors swatch from its menu, as the ribbon's drop-downs do:
+    /// the pane has no app of its own, so the app runs Pin after the pass that drew it.
+    #[test]
+    fn format_shape_pane_line_color_pins_a_recent_colour() {
+        use egui::accesskit::Role;
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.textBox", json!({"text": "Hello"})).unwrap();
+        a.run("view.formatShapePane", json!({"value": true})).unwrap();
+        a.ui.recent_colors = vec!["7A3EC8".into()];
+        let mut h = harness(a);
+        h.run_steps(4);
+
+        h.query_all_by_role_and_label(Role::Button, "Color #000000").last().expect("line color field").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ListBoxOption, "#7A3EC8").click_secondary();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::MenuItem, "Pin").click();
+        h.run_steps(3);
+        assert_eq!(h.state().ui.pinned_colors, ["7A3EC8".to_string()], "Pin in the pane's field pins the colour");
+        assert_eq!(stroke(h.state()), Some(wordcraft_doc::Rgb(0, 0, 0)), "Pin applies nothing");
     }
 
     /// Selecting More Colors… in the Line color picker opens the Colors dialog and applies

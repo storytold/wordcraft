@@ -235,6 +235,7 @@ impl WordApp {
             date_time_language: _,
             date_time_update: _,
             recent_colors: _,
+            pinned_colors: _,
             font_picker: _,
             theme: _,
             interface_size: _,

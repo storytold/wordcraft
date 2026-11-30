@@ -890,6 +890,152 @@ fn keys_walk_a_theme_column_then_tab_on_to_standard_colors() {
     assert_eq!(colour, Some(json!("C00000")), "Space applies the standard colour");
 }
 
+/// A Recent Colors swatch's menu pins it: a right click opens the menu and applies nothing; the
+/// pinned colour then leads the row, named as pinned, and a click on it applies its exact colour;
+/// Shift+F10 on the focused pinned swatch offers Unpin, and Enter makes it the newest pick again.
+/// The status bar, a polite live region, says what Pin and Unpin did.
+#[test]
+fn a_recent_colour_pins_from_its_menu_and_applies_its_exact_colour() {
+    use egui::accesskit::Role;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("document.setText", json!({"text": "Pinned colour"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.ui.recent_colors = vec!["7A3EC8".into(), "1F4E79".into()];
+    let mut h = tab_harness(app, "Home");
+    let colour = |h: &Harness| wordcraft_engine::cmd::format::state(&h.state().session).get("color").cloned();
+    let before = colour(&h);
+    let menu_item = |h: &Harness, name: &str| h.query_all(By::new().role(Role::MenuItem).label(name)).next().is_some();
+    let recent_cells = |h: &Harness| -> Vec<String> {
+        h.get_by_role_and_label(Role::ListBox, "Recent Colors")
+            .query_all(By::new().role(Role::ListBoxOption))
+            .filter_map(|n| n.accesskit_node().label())
+            .collect()
+    };
+    // What a screen reader hears from a polite live region (the status bar): a node in it named `said`.
+    let heard = |h: &Harness, said: &str| {
+        h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite))
+            .any(|region| region.query_all_by(|n| n.label().as_deref() == Some(said) || n.value().as_deref() == Some(said)).next().is_some())
+    };
+
+    click_button(&mut h, &font_color_options());
+    h.get_by_label("#1F4E79").click_secondary();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(menu_item(&h, "Pin") && !menu_item(&h, "Unpin"), "a right click on a recent colour offers Pin");
+    assert_eq!(colour(&h), before, "a right click applies nothing");
+    h.get_by_role_and_label(Role::MenuItem, "Pin").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.pinned_colors, ["1F4E79".to_string()]);
+    assert_eq!(colour(&h), before, "Pin applies nothing");
+    assert!(heard(&h, "Pinned #1F4E79"), "the status bar's live region says the colour was pinned");
+
+    assert_eq!(recent_cells(&h), ["#1F4E79, pinned", "#7A3EC8"], "the drop-down stays open; the pinned colour leads Recent Colors, named as pinned");
+    h.get_by_label("#1F4E79, pinned").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(colour(&h), Some(json!("1F4E79")), "the pinned swatch applies its exact colour");
+
+    click_button(&mut h, &font_color_options());
+    h.get_by_label("#1F4E79, pinned").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(menu_item(&h, "Unpin") && !menu_item(&h, "Pin"), "Shift+F10 on a pinned colour offers Unpin");
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().ui.pinned_colors.is_empty());
+    assert_eq!(h.state().ui.recent_colors.first().map(String::as_str), Some("1F4E79"), "an unpinned colour is the newest pick");
+    assert!(heard(&h, "Unpinned #1F4E79"), "the status bar's live region says the colour was unpinned");
+}
+
+/// Keyboard Pin keeps the focus on the colour that moved into the pinned part of the row; Esc closes
+/// the swatch's menu with nothing pinned and the focus back on the swatch.
+#[test]
+fn keyboard_pin_keeps_the_focus_on_the_pinned_colour() {
+    use egui::accesskit::Role;
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("document.setText", json!({"text": "Pinned colour"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    // One colour is pinned already, so the colour pinned next lands neither at its old place nor first.
+    app.ui.pinned_colors = vec!["C0FFEE".into()];
+    app.ui.recent_colors = vec!["7A3EC8".into(), "1F4E79".into(), "2E8B57".into()];
+    let mut h = tab_harness(app, "Home");
+    let colour = |h: &Harness| wordcraft_engine::cmd::format::state(&h.state().session).get("color").cloned();
+    let before = (colour(&h), h.state().session.undo_depth());
+    click_button(&mut h, &font_color_options());
+    h.get_by_role_and_label(Role::ListBox, "Recent Colors").focus();
+    crate::test_harness::frames(&mut h, 2);
+    for _ in 0..3 {
+        h.key_press(egui::Key::ArrowRight);
+        crate::test_harness::frames(&mut h, 2);
+    }
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#2E8B57"));
+    let menu_open = |h: &Harness| h.query_all(By::new().role(Role::MenuItem).label("Pin")).next().is_some();
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(menu_open(&h), "the focused swatch offers Pin");
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(!menu_open(&h), "Esc closes the swatch's menu");
+    assert!(h.query_all(By::new().role(Role::ListBox).label("Recent Colors")).next().is_some(), "the drop-down stays open");
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#2E8B57"), "the focus is back on the swatch");
+    assert_eq!(h.state().ui.pinned_colors, ["C0FFEE".to_string()], "Esc pins nothing");
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(menu_open(&h), "Shift+F10 opens it again");
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let after = focused_swatch(&h);
+    assert_eq!(h.state().ui.pinned_colors, ["C0FFEE".to_string(), "2E8B57".to_string()], "Shift+F10, Enter pins the focused colour");
+    assert_eq!(after.as_deref(), Some("#2E8B57, pinned"), "the focus stays on the colour just pinned");
+    assert_eq!((colour(&h), h.state().session.undo_depth()), before, "Pin does not apply a colour or edit the document");
+    h.key_press(egui::Key::ArrowRight);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#7A3EC8"), "the focus restore is one-shot: Right moves on");
+
+    // Unpin the first of two pinned colours, so it moves into the first unpinned position.
+    for _ in 0..2 {
+        h.key_press(egui::Key::ArrowLeft);
+        crate::test_harness::frames(&mut h, 2);
+    }
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#C0FFEE, pinned"));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_all(By::new().role(Role::MenuItem).label("Unpin")).next().is_some());
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().ui.pinned_colors, ["2E8B57".to_string()]);
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#C0FFEE"), "Unpin follows the colour to its new place too");
+    h.key_press(egui::Key::ArrowRight);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#7A3EC8"), "Right remains usable after Unpin");
+    assert_eq!((colour(&h), h.state().session.undo_depth()), before, "Unpin and navigation apply nothing");
+
+    // A dialog's field defers Pin until the end of the pass, rather than running it in the palette body.
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    crate::dialogs::open(h.state_mut(), "font", &json!({})).expect("Font dialog opens");
+    crate::test_harness::frames(&mut h, 3);
+    h.query_all_by_role_and_label(Role::Button, "Font color: Automatic").last().expect("Font colour field").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get_by_role_and_label(Role::ListBox, "Recent Colors").focus();
+    crate::test_harness::frames(&mut h, 2);
+    for _ in 0..3 {
+        h.key_press(egui::Key::ArrowRight);
+        crate::test_harness::frames(&mut h, 2);
+    }
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#1F4E79"));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_all(By::new().role(Role::MenuItem).label("Pin")).next().is_some());
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#1F4E79, pinned"), "the deferred dialog path follows the moved colour too");
+    assert!(h.query_all_by_role_and_label(Role::Button, "Font color: Automatic").next().is_some(), "Pin leaves the dialog field unchanged");
+    h.key_press(egui::Key::ArrowRight);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(focused_swatch(&h).as_deref(), Some("#C0FFEE"), "the dialog's restore does not trap navigation");
+    assert_eq!((colour(&h), h.state().session.undo_depth()), before, "the dialog pin does not change the document");
+}
+
 fn first_cell_shading(app: &WordApp) -> Option<wordcraft_doc::Rgb> {
     app.session.doc.body.iter().find_map(|b| b.as_table()).unwrap().rows[0].cells[0].props.shading
 }

@@ -2283,3 +2283,28 @@ fn modal_dialog_with_open_popup_does_not_shake_on_inside_click_but_shakes_on_out
     let key2 = chrome::nudge_id(&h.ctx, id2);
     assert!(h.ctx.data(|d| d.get_temp::<f64>(key2)).is_none(), "reopened dialog starts still");
 }
+
+/// Pin in the Font dialog's colour field shows in the same field at once, and applies nothing.
+#[test]
+fn a_pin_in_the_font_dialog_shows_in_its_colour_field() {
+    use egui::accesskit::Role;
+    let mut app = app_with("Lanterns");
+    app.ui.recent_colors = vec!["7A3EC8".into(), "1F4E79".into()];
+    let mut h = app_harness(app);
+    open_named(&mut h, "font", json!({}));
+    h.query_all_by_role_and_label(Role::Button, "Font color: Automatic").last().expect("named colour field").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ListBoxOption, "#1F4E79").click_secondary();
+    h.run_steps(3);
+    assert!(h.query_all_by_role_and_label(Role::MenuItem, "Pin").next().is_some(), "the field offers Pin");
+    h.get_by_role_and_label(Role::MenuItem, "Pin").click();
+    h.run_steps(3);
+    let cells: Vec<String> = h
+        .query_by_role_and_label(Role::ListBox, "Recent Colors")
+        .map(|t| t.query_all(egui_kittest::kittest::By::new().role(Role::ListBoxOption)).filter_map(|n| n.accesskit_node().label()).collect())
+        .unwrap_or_default();
+    let still_auto = h.query_all_by_role_and_label(Role::Button, "Font color: Automatic").next().is_some();
+    assert_eq!(h.state().ui.pinned_colors, ["1F4E79".to_string()], "Pin in the dialog's field pins the colour");
+    assert!(still_auto, "Pin applies nothing to the field");
+    assert_eq!(cells, ["#1F4E79, pinned", "#7A3EC8"], "the open field shows the pin at once");
+}
