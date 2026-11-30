@@ -109,7 +109,7 @@ impl ContextPool {
             if multi_threads > 0 && !state.primary_out {
                 state.primary_out = true;
                 state.primary_peak_pixels = state.primary_peak_pixels.max(pixels);
-                state.primary_small_streak = if pixels <= OVERSIZED_PIXELS / 2 { state.primary_small_streak.saturating_add(1) } else { 0 };
+                state.primary_small_streak = if pixels <= OVERSIZED_PIXELS { state.primary_small_streak.saturating_add(1) } else { 0 };
                 match state.primary.take() {
                     Some(ctx) => Checkout::PrimaryExisting(ctx),
                     None => {

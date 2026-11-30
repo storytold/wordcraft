@@ -17988,7 +17988,7 @@ fn evict_unused_caps_stale_entries_across_repeated_edits() {
     let mut c = LayoutCache::new();
     layout(&d, &mut c, &LayoutOptions::default());
     let base = c.len();
-    for pass in 0..40 {
+    for pass in 0..80 {
         for para_idx in 0..25 {
             d.insert_text(&Pos::body(para_idx, 0), if pass % 2 == 0 { "a" } else { "b" }, &Default::default()).unwrap();
         }
