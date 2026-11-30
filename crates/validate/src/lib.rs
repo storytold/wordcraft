@@ -570,9 +570,6 @@ pub(crate) struct SiteGrade {
     pub evidence: Evidence,
 }
 
-/// `XML-DOCTYPE` tolerated cells (replaced by `DOCTYPE_CELLS` in the next commit).
-pub(crate) const XML_DOCTYPE_TOLERATED: SiteGrade =
-    SiteGrade { rule: "XML-DOCTYPE", severity: Severity::Warning, evidence: Evidence::ByConstruction };
 /// `XML-DOCTYPE` fallback for unmeasured part roles, `Other` declaration forms, and non-unique
 /// relationships owners.
 pub(crate) const XML_DOCTYPE_UNMEASURED: SiteGrade =
@@ -599,8 +596,7 @@ pub(crate) const MATH_PLACEMENT_STRAY_WARN: SiteGrade =
 /// Every site-specific grade in the crate, paired with its provenance variant name;
 /// [`Acc::add_graded`] accepts only `&'static SiteGrade`.
 #[cfg(test)]
-pub(crate) const SITE_GRADES: &[(&'static str, &'static SiteGrade)] = &[
-    ("tolerated", &XML_DOCTYPE_TOLERATED),
+pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
     ("unmeasured", &XML_DOCTYPE_UNMEASURED),
     ("reachable", &XML_MALFORMED_REACHABLE),
     ("unused", &XML_MALFORMED_UNUSED),
@@ -609,6 +605,273 @@ pub(crate) const SITE_GRADES: &[(&'static str, &'static SiteGrade)] = &[
     ("warn", &MEDIA_MAGIC_WARN),
     ("prohibited-parent", &MATH_PLACEMENT_PROHIBITED_PARENT),
     ("stray-warn", &MATH_PLACEMENT_STRAY_WARN),
+];
+
+/// Every named part role in the 35-role × 4-form `XML-DOCTYPE` grading matrix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoctypeRole {
+    // Non-relationships roles (26)
+    MainDocument,
+    Settings,
+    Styles,
+    StylesWithEffects,
+    FontTable,
+    Theme,
+    Numbering,
+    Header,
+    Footer,
+    Footnotes,
+    Endnotes,
+    Comments,
+    Glossary,
+    Chart,
+    CustomXmlItem,
+    CoreProperties,
+    CommentsExtended,
+    CommentsIds,
+    People,
+    DiagramData,
+    LabelInfo,
+    WebExtension,
+    DiagramLayout,
+    DiagramColors,
+    DiagramQuickStyle,
+    XhtmlAltChunk,
+    // Relationships roles (9)
+    PackageRels,
+    MainDocumentRels,
+    ChartRels,
+    CustomXmlItemRels,
+    HeaderRels,
+    FooterRels,
+    EndnotesRels,
+    CommentsRels,
+    FootnotesRels,
+}
+
+/// The four measured `DOCTYPE` declaration forms in [`DOCTYPE_CELLS`].
+/// `DoctypeForm::Other` (e.g. bare `<!DOCTYPE root>`) is outside the measured matrix and routes
+/// through [`XML_DOCTYPE_UNMEASURED`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoctypeFormKey {
+    InternalEntity,
+    InternalAttlist,
+    ExternalSystem,
+    ExternalPublic,
+}
+
+/// Classification of one `(DoctypeRole, DoctypeFormKey)` cell in [`DOCTYPE_CELLS`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoctypeDisposition {
+    /// Probed adverse on at least one modern Word consumer (union rule).
+    MeasuredAdverse,
+    /// Probed tolerated by all tested modern Word consumers (5 cells still owe a Mac leg under #7735).
+    MeasuredTolerated,
+    /// Not yet probed in the matrix; tracked as an expedient interim under #7735.
+    UnmeasuredInterim,
+}
+
+/// One cell of the shared `XML-DOCTYPE` matrix used by both [`check_doctypes`] and the evidence checker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DoctypeCell {
+    pub role: DoctypeRole,
+    pub form: DoctypeFormKey,
+    pub disposition: DoctypeDisposition,
+    pub severity: Severity,
+    pub evidence: Evidence,
+}
+
+const fn doctype_adverse(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
+    DoctypeCell { role, form, disposition: DoctypeDisposition::MeasuredAdverse, severity: Severity::Error, evidence: Evidence::Observed }
+}
+
+const fn doctype_tolerated(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
+    DoctypeCell { role, form, disposition: DoctypeDisposition::MeasuredTolerated, severity: Severity::Warning, evidence: Evidence::ByConstruction }
+}
+
+const fn doctype_unmeasured(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
+    DoctypeCell { role, form, disposition: DoctypeDisposition::UnmeasuredInterim, severity: Severity::Warning, evidence: Evidence::ByConstruction }
+}
+
+/// Complete 35-role × 4-form `XML-DOCTYPE` matrix (140 cells: 119 measured adverse,
+/// 14 measured tolerated, 7 unmeasured interim). Both runtime grading in [`check_doctypes`] and
+/// the evidence-grading checker consume this table directly.
+pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
+    // Main document (4/4 adverse)
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::ExternalPublic),
+    // Settings (4/4 adverse; case-insensitive content-type matching per #7736 K3/K4)
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::ExternalPublic),
+    // Styles (4/4 adverse)
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::ExternalPublic),
+    // Styles with effects (4/4 adverse)
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::ExternalPublic),
+    // Font table (4/4 adverse)
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::ExternalPublic),
+    // Theme (4/4 adverse)
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::ExternalPublic),
+    // Numbering (4/4 adverse)
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::ExternalPublic),
+    // Header (4/4 adverse)
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::ExternalPublic),
+    // Footer (4/4 adverse)
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::ExternalPublic),
+    // Footnotes (4/4 adverse)
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::ExternalPublic),
+    // Endnotes (4/4 adverse)
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::ExternalPublic),
+    // Comments (4/4 adverse)
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::ExternalPublic),
+    // Glossary document (4/4 adverse)
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::ExternalPublic),
+    // Chart (4/4 adverse)
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::ExternalPublic),
+    // Custom XML item (4/4 adverse)
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::ExternalPublic),
+    // Package core properties (4/4 adverse)
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::ExternalPublic),
+    // Comments extended (4/4 adverse)
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::ExternalPublic),
+    // Comments IDs (4/4 adverse)
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::ExternalPublic),
+    // People (4/4 adverse)
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::ExternalPublic),
+    // Diagram data (4/4 adverse)
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::ExternalPublic),
+    // Classification labels (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed)
+    doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::ExternalSystem),
+    doctype_tolerated(DoctypeRole::LabelInfo, DoctypeFormKey::ExternalPublic),
+    // Web extension (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed)
+    doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::ExternalSystem),
+    doctype_tolerated(DoctypeRole::WebExtension, DoctypeFormKey::ExternalPublic),
+    // Diagram layout (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::InternalAttlist),
+    doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::ExternalSystem),
+    doctype_unmeasured(DoctypeRole::DiagramLayout, DoctypeFormKey::ExternalPublic),
+    // Diagram colors (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::InternalAttlist),
+    doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::ExternalSystem),
+    doctype_unmeasured(DoctypeRole::DiagramColors, DoctypeFormKey::ExternalPublic),
+    // Diagram quickStyle (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::InternalAttlist),
+    doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::ExternalSystem),
+    doctype_unmeasured(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::ExternalPublic),
+    // XHTML altChunk (External PUBLIC tolerated on Win+Mac, Web NJ; Entity/ATTLIST/SYSTEM unmeasured)
+    doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::InternalEntity),
+    doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::ExternalSystem),
+    doctype_tolerated(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::ExternalPublic),
+    // Package rels (_rels/.rels) (4/4 adverse)
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::ExternalPublic),
+    // Main-document rels (Entity/SYSTEM/PUBLIC adverse; ATTLIST unmeasured, dtd-attlist.docx excluded)
+    doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::InternalEntity),
+    doctype_unmeasured(DoctypeRole::MainDocumentRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::ExternalPublic),
+    // Chart rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::ExternalPublic),
+    // Custom XML item rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::ExternalPublic),
+    // Header rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::ExternalPublic),
+    // Footer rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::ExternalPublic),
+    // Endnotes rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::ExternalPublic),
+    // Comments rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::ExternalPublic),
+    // Footnotes rels (Entity/ATTLIST tolerated; SYSTEM/PUBLIC adverse)
+    doctype_tolerated(DoctypeRole::FootnotesRels, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::FootnotesRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalPublic),
 ];
 
 #[derive(Default)]
@@ -742,6 +1005,26 @@ impl Acc {
             return;
         }
         self.findings.push(Finding { rule: spec.id, severity: spec.severity, evidence: spec.evidence, part, message });
+    }
+
+    /// Record an `XML-DOCTYPE` finding graded directly from a cell in [`DOCTYPE_CELLS`].
+    pub(crate) fn add_doctype_cell(&mut self, cell: &'static DoctypeCell, part: Option<String>, message: String) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.findings*1";
+            scope: "report accumulator and emission budgets; no input definition collection";
+            loss: "per-rule findings, total findings, or coverage-note budget";
+            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
+            package_loss: "independent";
+        }
+
+        if self.absence_suppressed(XML_DOCTYPE.id, cell.severity) {
+            return;
+        }
+        if !self.allow(XML_DOCTYPE.id) {
+            return;
+        }
+        self.findings.push(Finding { rule: XML_DOCTYPE.id, severity: cell.severity, evidence: cell.evidence, part, message });
     }
 
     /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
@@ -883,10 +1166,10 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
 fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
-        collections: "field.bytes*1,field.content_types*3,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
+        collections: "field.bytes*1,field.entries*1";
+        scope: "original prolog of every XML and relationships part, independent of ownership and profile; grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured and remain Warning with ByConstruction evidence under the general unmeasured rule), XHTML altChunk in external identifier form without an internal subset, and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -903,66 +1186,118 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             None => None,
         };
         if let Some(form) = declared {
-            use scan::DoctypeForm::{ExternalOnly, InternalAttlist, InternalEntity, Other};
-
-            let rels_owner = rels_owner_name(&entry.name).filter(|owner| entry.name.eq_ignore_ascii_case(&rels_part_name(owner)));
-            let internal_form = matches!(form, InternalEntity | InternalAttlist);
-            let is_tolerated = (internal_form
-                && (is_diagram_definition_path(&entry.name)
-                    || rels_owner
-                        .as_ref()
-                        .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
-                || (matches!(form, ExternalOnly(_))
-                    && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
-                    && alt_chunk_targets
-                        .get_or_insert_with(|| relationship_targets(pkg, "aFChunk"))
-                        .contains(entry.name.to_ascii_lowercase().as_str()));
+            let role = classify_doctype_entry(pkg, &entry.name, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
-            if is_tolerated {
-                acc.add_graded(&XML_DOCTYPE_TOLERATED, Some(entry.name.clone()), message);
-                continue;
-            }
-
-            let is_main_document = |name: &str, content_type| {
-                content_type == Some(package::MAIN_CONTENT_TYPE) && matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
-            };
-            let is_measured_adverse = match (form, rels_owner.as_deref()) {
-                (Other, _) => false,
-                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
-                (_, Some(owner)) if has_unique_rels_owner(pkg, owner) => {
-                    let content_type = pkg.content_types.of(owner);
-                    (form != InternalAttlist && is_main_document(owner, content_type))
-                        || content_type == Some(package::CHART_CONTENT_TYPE)
-                        || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || matches!(
-                            content_type,
-                            Some(
-                                package::HEADER_CONTENT_TYPE
-                                    | package::FOOTER_CONTENT_TYPE
-                                    | package::ENDNOTES_CONTENT_TYPE
-                                    | package::COMMENTS_CONTENT_TYPE
-                            )
-                        )
-                        || (matches!(form, ExternalOnly(_))
-                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
+            match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
+                Some(cell) if cell.disposition == DoctypeDisposition::MeasuredAdverse => {
+                    acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
                 }
-                (_, Some(_)) => false,
-                (_, None) => {
-                    let content_type = pkg.content_types.of(&entry.name);
-                    is_main_document(&entry.name, content_type)
-                        || is_measured_adverse_doctype(form, content_type)
-                        || custom_xml_targets
-                            .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                            .contains(entry.name.to_ascii_lowercase().as_str())
+                Some(cell) => {
+                    acc.add_doctype_cell(cell, Some(entry.name.clone()), message);
                 }
-            };
-            if is_measured_adverse {
-                acc.add(&XML_DOCTYPE, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
-            } else {
-                acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
+                None => {
+                    acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
+                }
             }
         }
     }
+}
+
+/// Map a scanned [`scan::DoctypeForm`] to its key in [`DOCTYPE_CELLS`], returning `None` for
+/// unmeasured `Other` declarations.
+fn doctype_form_key(form: scan::DoctypeForm) -> Option<DoctypeFormKey> {
+    use scan::{DoctypeForm, ExternalIdSyntax};
+    match form {
+        DoctypeForm::InternalEntity => Some(DoctypeFormKey::InternalEntity),
+        DoctypeForm::InternalAttlist => Some(DoctypeFormKey::InternalAttlist),
+        DoctypeForm::ExternalOnly(ExternalIdSyntax::System) => Some(DoctypeFormKey::ExternalSystem),
+        DoctypeForm::ExternalOnly(ExternalIdSyntax::Public) => Some(DoctypeFormKey::ExternalPublic),
+        DoctypeForm::Other => None,
+    }
+}
+
+/// Look up the `(role, form)` cell in `table`. Takes `table` as a parameter so transplant tests
+/// can prove runtime grading reads directly from [`DOCTYPE_CELLS`].
+fn resolve_doctype_cell(table: &[DoctypeCell], role: Option<DoctypeRole>, form: scan::DoctypeForm) -> Option<&DoctypeCell> {
+    let role = role?;
+    let form_key = doctype_form_key(form)?;
+    table.iter().find(|cell| cell.role == role && cell.form == form_key)
+}
+
+/// Classify a package entry into one of the 35 named roles in [`DOCTYPE_CELLS`].
+fn classify_doctype_entry(
+    pkg: &Package,
+    entry_name: &str,
+    roles: &mut Option<HashMap<String, scan::PartRole>>,
+    alt_chunk_targets: &mut Option<HashSet<String>>,
+    custom_xml_targets: &mut Option<HashSet<String>>,
+) -> Option<DoctypeRole> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*2,type.HashMap*1,type.HashSet*2";
+        scope: "part-role classification for XML-DOCTYPE matrix lookup; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
+        loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
+        fallback: "unclassified parts and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
+        package_loss: "independent";
+    }
+
+    if entry_name.eq_ignore_ascii_case("_rels/.rels") {
+        return Some(DoctypeRole::PackageRels);
+    }
+    let is_main_document = |name: &str, content_type| {
+        content_type == Some(package::MAIN_CONTENT_TYPE) && matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
+    };
+    let rels_owner = rels_owner_name(entry_name).filter(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(owner)));
+    if let Some(owner) = rels_owner.as_deref() {
+        if !has_unique_rels_owner(pkg, owner) {
+            return None;
+        }
+        if matches!(roles.get_or_insert_with(|| story_roles(pkg)).get(owner), Some(scan::PartRole::Footnotes)) {
+            return Some(DoctypeRole::FootnotesRels);
+        }
+        let content_type = pkg.content_types.of(owner);
+        if is_main_document(owner, content_type) {
+            return Some(DoctypeRole::MainDocumentRels);
+        }
+        if content_type == Some(package::CHART_CONTENT_TYPE) {
+            return Some(DoctypeRole::ChartRels);
+        }
+        if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner) {
+            return Some(DoctypeRole::CustomXmlItemRels);
+        }
+        return match content_type {
+            Some(package::HEADER_CONTENT_TYPE) => Some(DoctypeRole::HeaderRels),
+            Some(package::FOOTER_CONTENT_TYPE) => Some(DoctypeRole::FooterRels),
+            Some(package::ENDNOTES_CONTENT_TYPE) => Some(DoctypeRole::EndnotesRels),
+            Some(package::COMMENTS_CONTENT_TYPE) => Some(DoctypeRole::CommentsRels),
+            _ => None,
+        };
+    }
+
+    if let Some(diagram_role) = diagram_definition_role(entry_name) {
+        return Some(diagram_role);
+    }
+    let lower = entry_name.to_ascii_lowercase();
+    let content_type = pkg.content_types.of(entry_name);
+    if content_type == Some("application/xhtml+xml")
+        && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
+    {
+        return Some(DoctypeRole::XhtmlAltChunk);
+    }
+    if is_main_document(entry_name, content_type) {
+        return Some(DoctypeRole::MainDocument);
+    }
+    // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
+    if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
+        return Some(DoctypeRole::Settings);
+    }
+    if let Some(role) = content_type_doctype_role(content_type) {
+        return Some(role);
+    }
+    if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(lower.as_str()) {
+        return Some(DoctypeRole::CustomXmlItem);
+    }
+    None
 }
 
 /// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
@@ -999,50 +1334,47 @@ fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
     matched == 1
 }
 
-/// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
-fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
-    use scan::{DoctypeForm, ExternalIdSyntax};
-
-    if form == DoctypeForm::Other {
-        return false;
-    }
-    // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
-    if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
-        return true;
-    }
+/// Map a non-relationships part's exact content type to its [`DoctypeRole`].
+fn content_type_doctype_role(content_type: Option<&str>) -> Option<DoctypeRole> {
     match content_type {
-        Some(
-            package::STYLES_CONTENT_TYPE
-            | package::FONT_TABLE_CONTENT_TYPE
-            | package::THEME_CONTENT_TYPE
-            | package::NUMBERING_CONTENT_TYPE
-            | "application/vnd.ms-word.stylesWithEffects+xml"
-            | package::HEADER_CONTENT_TYPE
-            | package::FOOTER_CONTENT_TYPE
-            | package::FOOTNOTES_CONTENT_TYPE
-            | package::ENDNOTES_CONTENT_TYPE
-            | package::COMMENTS_CONTENT_TYPE
-            | package::GLOSSARY_CONTENT_TYPE
-            | package::CHART_CONTENT_TYPE
-            | package::COMMENTS_EXTENDED_CONTENT_TYPE
-            | package::COMMENTS_IDS_CONTENT_TYPE
-            | package::PEOPLE_CONTENT_TYPE
-            | "application/vnd.openxmlformats-package.core-properties+xml"
-            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
-        ) => true,
-        // Batch 3 (#7735, 2026-11-28): external PUBLIC is tolerated on both Windows and web for
-        // classification labels and web extensions, while external SYSTEM is refused on web.
-        Some("application/vnd.ms-office.classificationlabels+xml" | "application/vnd.ms-office.webextension+xml") => {
-            matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::ExternalOnly(ExternalIdSyntax::System))
-        }
-        _ => false,
+        Some(package::STYLES_CONTENT_TYPE) => Some(DoctypeRole::Styles),
+        Some(package::FONT_TABLE_CONTENT_TYPE) => Some(DoctypeRole::FontTable),
+        Some(package::THEME_CONTENT_TYPE) => Some(DoctypeRole::Theme),
+        Some(package::NUMBERING_CONTENT_TYPE) => Some(DoctypeRole::Numbering),
+        Some("application/vnd.ms-word.stylesWithEffects+xml") => Some(DoctypeRole::StylesWithEffects),
+        Some(package::HEADER_CONTENT_TYPE) => Some(DoctypeRole::Header),
+        Some(package::FOOTER_CONTENT_TYPE) => Some(DoctypeRole::Footer),
+        Some(package::FOOTNOTES_CONTENT_TYPE) => Some(DoctypeRole::Footnotes),
+        Some(package::ENDNOTES_CONTENT_TYPE) => Some(DoctypeRole::Endnotes),
+        Some(package::COMMENTS_CONTENT_TYPE) => Some(DoctypeRole::Comments),
+        Some(package::GLOSSARY_CONTENT_TYPE) => Some(DoctypeRole::Glossary),
+        Some(package::CHART_CONTENT_TYPE) => Some(DoctypeRole::Chart),
+        Some(package::COMMENTS_EXTENDED_CONTENT_TYPE) => Some(DoctypeRole::CommentsExtended),
+        Some(package::COMMENTS_IDS_CONTENT_TYPE) => Some(DoctypeRole::CommentsIds),
+        Some(package::PEOPLE_CONTENT_TYPE) => Some(DoctypeRole::People),
+        Some("application/vnd.openxmlformats-package.core-properties+xml") => Some(DoctypeRole::CoreProperties),
+        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml") => Some(DoctypeRole::DiagramData),
+        Some("application/vnd.ms-office.classificationlabels+xml") => Some(DoctypeRole::LabelInfo),
+        Some("application/vnd.ms-office.webextension+xml") => Some(DoctypeRole::WebExtension),
+        _ => None,
     }
 }
 
-fn is_diagram_definition_path(path: &str) -> bool {
+fn diagram_definition_role(path: &str) -> Option<DoctypeRole> {
     let path = path.to_ascii_lowercase();
-    let Some(("word/diagrams", name)) = path.rsplit_once('/') else { return false };
-    name.ends_with(".xml") && (name.starts_with("layout") || name.starts_with("colors") || name.starts_with("quickstyle"))
+    let ("word/diagrams", name) = path.rsplit_once('/')? else { return None };
+    if !name.ends_with(".xml") {
+        return None;
+    }
+    if name.starts_with("layout") {
+        Some(DoctypeRole::DiagramLayout)
+    } else if name.starts_with("colors") {
+        Some(DoctypeRole::DiagramColors)
+    } else if name.starts_with("quickstyle") {
+        Some(DoctypeRole::DiagramQuickStyle)
+    } else {
+        None
+    }
 }
 
 /// Reject owner roots the Transitional scanner cannot interpret. Malformed or unavailable XML
@@ -9617,5 +9949,99 @@ mod round8_fallback_contributor_tests {
             (acc.findings[1].rule, acc.findings[1].severity, acc.findings[1].evidence),
             (XML_MALFORMED_UNUSED.rule, XML_MALFORMED_UNUSED.severity, XML_MALFORMED_UNUSED.evidence)
         );
+    }
+
+    #[test]
+    fn doctype_cells_cover_exact_35x4_matrix_and_fix_altchunk_scope() {
+        let mut seen = HashSet::new();
+        let mut adverse = 0usize;
+        let mut tolerated = 0usize;
+        let mut unmeasured = 0usize;
+        for cell in DOCTYPE_CELLS {
+            assert!(seen.insert((cell.role as u8, cell.form as u8)), "duplicate DOCTYPE_CELLS entry");
+            match cell.disposition {
+                DoctypeDisposition::MeasuredAdverse => {
+                    assert_eq!((cell.severity, cell.evidence), (Severity::Error, Evidence::Observed));
+                    adverse += 1;
+                }
+                DoctypeDisposition::MeasuredTolerated => {
+                    assert_eq!((cell.severity, cell.evidence), (Severity::Warning, Evidence::ByConstruction));
+                    tolerated += 1;
+                }
+                DoctypeDisposition::UnmeasuredInterim => {
+                    assert_eq!((cell.severity, cell.evidence), (Severity::Warning, Evidence::ByConstruction));
+                    unmeasured += 1;
+                }
+            }
+        }
+        assert_eq!(DOCTYPE_CELLS.len(), 140);
+        assert_eq!((adverse, tolerated, unmeasured), (119, 14, 7));
+
+        // XHTML altChunk: External PUBLIC is measured tolerated; External SYSTEM is unmeasured interim.
+        let alt_pub =
+            resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::XhtmlAltChunk), scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public))
+                .unwrap();
+        let alt_sys =
+            resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::XhtmlAltChunk), scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System))
+                .unwrap();
+        assert!(alt_pub.disposition == DoctypeDisposition::MeasuredTolerated);
+        assert!(alt_sys.disposition == DoctypeDisposition::UnmeasuredInterim);
+
+        // The 5 batch-2b/batch-3 tolerated cells are explicitly MeasuredTolerated in the shared table.
+        for (role, form) in [
+            (DoctypeRole::DiagramLayout, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System)),
+            (DoctypeRole::DiagramColors, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System)),
+            (DoctypeRole::DiagramQuickStyle, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System)),
+            (DoctypeRole::LabelInfo, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public)),
+            (DoctypeRole::WebExtension, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public)),
+        ] {
+            let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
+            assert!(cell.disposition == DoctypeDisposition::MeasuredTolerated);
+        }
+    }
+
+    #[test]
+    fn doctype_runtime_resolution_obeys_transplanted_table() {
+        let bytes = fixture(
+            vec![(
+                "word/diagrams/layout1.xml",
+                "application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml",
+                r#"<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>"#.to_string(),
+            )],
+            String::new(),
+        );
+        let mut acc = Acc::default();
+        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let mut roles = None;
+        let mut alt_chunk = None;
+        let mut custom_xml = None;
+        let main_role = classify_doctype_entry(&pkg, "word/document.xml", &mut roles, &mut alt_chunk, &mut custom_xml);
+        let layout_role = classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", &mut roles, &mut alt_chunk, &mut custom_xml);
+        assert!(main_role == Some(DoctypeRole::MainDocument));
+        assert!(layout_role == Some(DoctypeRole::DiagramLayout));
+
+        let orig_main = resolve_doctype_cell(DOCTYPE_CELLS, main_role, scan::DoctypeForm::InternalEntity).unwrap();
+        let orig_layout = resolve_doctype_cell(DOCTYPE_CELLS, layout_role, scan::DoctypeForm::InternalEntity).unwrap();
+        assert_eq!((orig_main.severity, orig_main.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((orig_layout.severity, orig_layout.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        let mut transplanted = DOCTYPE_CELLS.to_vec();
+        for cell in &mut transplanted {
+            if cell.role == DoctypeRole::MainDocument && cell.form == DoctypeFormKey::InternalEntity {
+                cell.severity = Severity::Warning;
+                cell.evidence = Evidence::ByConstruction;
+                cell.disposition = DoctypeDisposition::MeasuredTolerated;
+            }
+            if cell.role == DoctypeRole::DiagramLayout && cell.form == DoctypeFormKey::InternalEntity {
+                cell.severity = Severity::Error;
+                cell.evidence = Evidence::Observed;
+                cell.disposition = DoctypeDisposition::MeasuredAdverse;
+            }
+        }
+        let flipped_main = resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::InternalEntity).unwrap();
+        let flipped_layout = resolve_doctype_cell(&transplanted, layout_role, scan::DoctypeForm::InternalEntity).unwrap();
+        assert_eq!((flipped_main.severity, flipped_main.evidence), (Severity::Warning, Evidence::ByConstruction));
+        assert_eq!((flipped_layout.severity, flipped_layout.evidence), (Severity::Error, Evidence::Observed));
+        assert!(resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::Other).is_none());
     }
 }
