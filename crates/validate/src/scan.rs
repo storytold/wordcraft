@@ -904,10 +904,8 @@ struct Frame {
     tc_last_block: Option<TcEnd>,
     is_del: bool,
     is_wrapper: bool,
-    /// This frame is an established `mc:AlternateContent` element.
-    alt: bool,
-    /// This frame is an `AlternateContent` element whose namespace could not be resolved.
-    unresolved_alt: bool,
+    /// Classification of this frame as an `AlternateContent` element (`NotAlt`, `Mc`, or `Unresolved`).
+    alt_kind: AltKind,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
     /// enclosing block's current branch: the branch value to restore
     /// when this frame closes.
@@ -1272,7 +1270,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*3,access.prefix*2,field.alt_stack*4,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
+        collections: "access.into_complete_set*2,access.invalidate*3,access.prefix*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1352,11 +1350,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
-                let was_mc_suppressed = state.alt_depth > 0;
-                let was_suppressed = was_mc_suppressed || state.unresolved_alt_depth > 0;
-                if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
-                    state.unresolved_alt_content = true;
-                }
+                let was_suppressed = note_alt_suppression(&mut state);
                 let decls = declarations(&attrs);
                 let raw_scope = UnresolvedNs::extract(&attrs);
                 state.declared.push(decls);
@@ -1386,13 +1380,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
-                let frame = Frame {
-                    alt: alt_kind == AltKind::Mc,
-                    unresolved_alt: alt_kind == AltKind::Unresolved,
-                    suppressed: was_suppressed,
-                    alt_branch_prev: branch_prev,
-                    ..frame_for(&id)
-                };
+                let frame = Frame { alt_kind, suppressed: was_suppressed, alt_branch_prev: branch_prev, ..frame_for(&id) };
                 state.frames.push(frame);
             }
             Ok(Event::Empty(e)) => {
@@ -1409,11 +1397,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
-                let was_mc_suppressed = state.alt_depth > 0;
-                let was_suppressed = was_mc_suppressed || state.unresolved_alt_depth > 0;
-                if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
-                    state.unresolved_alt_content = true;
-                }
+                let was_suppressed = note_alt_suppression(&mut state);
                 let decls = declarations(&attrs);
                 let raw_scope = UnresolvedNs::extract(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
@@ -1440,17 +1424,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
-                match alt_kind {
-                    AltKind::Mc => {
-                        state.alt_depth = state.alt_depth.saturating_sub(1);
-                        state.alt_stack.pop();
-                    }
-                    AltKind::Unresolved => {
-                        state.unresolved_alt_depth = state.unresolved_alt_depth.saturating_sub(1);
-                        state.alt_stack.pop();
-                    }
-                    AltKind::NotAlt => {}
-                }
+                leave_alt(&mut state, alt_kind);
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
                 restore_branch(&mut state, branch_prev);
@@ -1459,13 +1433,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.declared.pop();
                 state.ns_raw.pop();
                 if let Some(f) = state.frames.pop() {
-                    if f.alt {
-                        state.alt_depth = state.alt_depth.saturating_sub(1);
-                        state.alt_stack.pop();
-                    } else if f.unresolved_alt {
-                        state.unresolved_alt_depth = state.unresolved_alt_depth.saturating_sub(1);
-                        state.alt_stack.pop();
-                    }
+                    leave_alt(&mut state, f.alt_kind);
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
                     // scoped to the branch element's subtree).
@@ -1743,6 +1711,41 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
     }
 }
 
+/// Record whether the opening element lies inside an established `mc:AlternateContent` or unresolved
+/// `AlternateContent` subtree, marking `unresolved_alt_content` when content is withheld only for an
+/// unresolved wrapper.
+fn note_alt_suppression(state: &mut State) -> bool {
+    let was_mc_suppressed = state.alt_depth > 0;
+    if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
+        state.unresolved_alt_content = true;
+    }
+    was_mc_suppressed || state.unresolved_alt_depth > 0
+}
+
+/// Close an established or unresolved `AlternateContent` frame and pop its branch-context stack entry.
+fn leave_alt(state: &mut State, kind: AltKind) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    match kind {
+        AltKind::Mc => {
+            state.alt_depth = state.alt_depth.saturating_sub(1);
+            state.alt_stack.pop();
+        }
+        AltKind::Unresolved => {
+            state.unresolved_alt_depth = state.unresolved_alt_depth.saturating_sub(1);
+            state.alt_stack.pop();
+        }
+        AltKind::NotAlt => {}
+    }
+}
+
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
 fn frame_for(id: &ElemId) -> Frame {
     let w = id.w();
@@ -1786,8 +1789,7 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_last_block: None,
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
-        alt: false,
-        unresolved_alt: false,
+        alt_kind: AltKind::NotAlt,
         alt_branch_prev: None,
         suppressed: false,
     }
@@ -2457,7 +2459,7 @@ fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
     if !(id.ns == Some(NS_MC.as_bytes()) || id.unresolved) || (id.local != "Choice" && id.local != "Fallback") {
         return None;
     }
-    if !state.frames.last().is_some_and(|f| f.alt || f.unresolved_alt) {
+    if !state.frames.last().is_some_and(|f| f.alt_kind != AltKind::NotAlt) {
         return None;
     }
     let ctx = state.alt_stack.last_mut()?;
