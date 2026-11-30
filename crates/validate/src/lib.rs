@@ -5371,6 +5371,403 @@ mod budget_tests {
         );
     }
 
+    /// Build a classic LE TIFF of complete 1×1 grayscale pages supporting multi-valued SubIFD lists,
+    /// Exif/GPS/Interop single pointers, optional `next` chain links, and extra raw `(tag, ty, count, raw_value)` entries.
+    fn multi_graph_tiff(nodes: &[(Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>)], trailing_bytes: &[u8]) -> Vec<u8> {
+        // Entry count per directory: 9 base 1x1 page tags + optional SubIFD + optional pointer + extras.
+        let mut dir_offsets = Vec::with_capacity(nodes.len());
+        let mut at = 8u32;
+        for (subs, ptr, _, extras) in nodes {
+            dir_offsets.push(at);
+            let count = 9 + usize::from(!subs.is_empty()) + usize::from(ptr.is_some()) + extras.len();
+            at += 6 + 12 * count as u32;
+        }
+        // Out-of-line SubIFD arrays (for count > 1) live right after the directory tables.
+        let mut sub_array_offsets = vec![0u32; nodes.len()];
+        for (idx, (subs, _, _, _)) in nodes.iter().enumerate() {
+            if subs.len() > 1 {
+                sub_array_offsets[idx] = at;
+                at += 4 * subs.len() as u32;
+            }
+        }
+        let strip_offset = at;
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        for (idx, (subs, ptr, next, extras)) in nodes.iter().enumerate() {
+            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+                (256, 4, 1, 1),
+                (257, 4, 1, 1),
+                (258, 3, 1, 8),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_offset),
+                (277, 3, 1, 1),
+                (278, 4, 1, 1),
+                (279, 4, 1, 1),
+            ];
+            if subs.len() == 1 {
+                entries.push((330, 4, 1, dir_offsets[subs[0]]));
+            } else if subs.len() > 1 {
+                entries.push((330, 4, subs.len() as u32, sub_array_offsets[idx]));
+            }
+            if let Some((tag, target)) = *ptr {
+                entries.push((tag, 4, 1, dir_offsets[target]));
+            }
+            entries.extend_from_slice(extras);
+            bytes.extend((entries.len() as u16).to_le_bytes());
+            for (tag, ty, count, val) in entries {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(val.to_le_bytes());
+            }
+            let next_off = next.map_or(0, |target| dir_offsets[target]);
+            bytes.extend(next_off.to_le_bytes());
+        }
+        for (subs, _, _, _) in nodes {
+            if subs.len() > 1 {
+                for &target in subs {
+                    bytes.extend(dir_offsets[target].to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(bytes.len() as u32, strip_offset);
+        bytes.push(0x7f);
+        bytes.extend_from_slice(trailing_bytes);
+        bytes
+    }
+
+    #[test]
+    fn media_magic_tiff_established_cycle_survives_depth_bound_across_shapes() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
+            let start = nodes.len();
+            for step in 0..depth {
+                let child = (step + 1 < depth).then(|| vec![start + step + 1]).unwrap_or_default();
+                nodes.push(plain(child, None, None));
+            }
+            start
+        };
+        let assert_defect_with_bound = |label: &str, bytes: &[u8], expected_bound: &str| {
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
+            assert_eq!(
+                (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                "{label}: {report:?}"
+            );
+            assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("was not graded")), "{label}: {report:?}");
+        };
+        let assert_incomplete_only = |label: &str, bytes: &[u8], expected_bound: &str| {
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+            assert_eq!((report.verdict, report.findings.len()), (Verdict::Incomplete, 0), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+        };
+
+        // 1. Depth-0 self-loop via `next` alongside a depth-11 SubIFD branch.
+        {
+            let mut nodes = vec![plain(vec![1], None, Some(0))];
+            append_deep_branch(&mut nodes, 11);
+            assert_defect_with_bound("depth-0 next self-loop + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 2. Depth-0 self-loop via SubIFD alongside a depth-11 branch.
+        {
+            let mut nodes = vec![plain(vec![0, 1], None, None)];
+            append_deep_branch(&mut nodes, 11);
+            assert_defect_with_bound("depth-0 SubIFD self-loop + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 3. Depth-0 main-chain cycle (D0 -> next D1 -> next D0) alongside a depth-11 branch.
+        {
+            let mut nodes = vec![plain(vec![2], None, Some(1)), plain(vec![], None, Some(0))];
+            append_deep_branch(&mut nodes, 11);
+            assert_defect_with_bound("depth-0 chain cycle + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 4. Cycles established at depths 5 and 10 (exact max_depth boundary) alongside a depth-11 sibling,
+        //    plus unreached cycle at depth 11 (must remain Incomplete).
+        for (cycle_depth, back_to_self) in [(5usize, false), (10, false), (10, true)] {
+            let mut nodes = vec![plain(vec![1], None, None)];
+            for step in 1..=cycle_depth {
+                let child = if step < cycle_depth {
+                    vec![step + 1]
+                } else if back_to_self {
+                    vec![step]
+                } else {
+                    vec![cycle_depth / 2]
+                };
+                nodes.push(plain(child, None, None));
+            }
+            let deep = append_deep_branch(&mut nodes, 11);
+            nodes[0].0.push(deep);
+            assert_defect_with_bound(
+                &format!("cycle at depth {cycle_depth} (self={back_to_self}) + depth-11"),
+                &multi_graph_tiff(&nodes, &[]),
+                "TIFF directory depth bound",
+            );
+        }
+        {
+            // Cycle ONLY closed at depth 11 (unreached): must NOT grade as Fail.
+            let mut nodes = vec![plain(vec![1], None, None)];
+            for step in 1..=11 {
+                let child = if step < 11 { vec![step + 1] } else { vec![0] };
+                nodes.push(plain(child, None, None));
+            }
+            assert_incomplete_only("unreached depth-11 cycle", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 5. Multiple independent deep siblings (depths 11, 11, 12) alongside a depth-1 cycle + acyclic control.
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1], None, None), plain(if cyclic { vec![0] } else { vec![] }, None, None)];
+            let b1 = append_deep_branch(&mut nodes, 11);
+            let b2 = append_deep_branch(&mut nodes, 11);
+            let b3 = append_deep_branch(&mut nodes, 12);
+            nodes[0].0.extend([b1, b2, b3]);
+            let bytes = multi_graph_tiff(&nodes, &[]);
+            if cyclic {
+                assert_defect_with_bound("multiple deep siblings + cycle", &bytes, "TIFF directory depth bound");
+            } else {
+                assert_incomplete_only("multiple deep siblings acyclic control", &bytes, "TIFF directory depth bound");
+            }
+        }
+        // 6. Deep branch INSIDE the cycle's own subgraph: D0 -> D1 -> [D0, B2 -> ... -> B11] + acyclic control.
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1], None, None), plain(vec![], None, None)];
+            let b2 = append_deep_branch(&mut nodes, 10); // D1 is depth 1, so 10 more hops reaches depth 11
+            if cyclic {
+                nodes[1].0.push(0);
+            }
+            nodes[1].0.push(b2);
+            let bytes = multi_graph_tiff(&nodes, &[]);
+            if cyclic {
+                assert_defect_with_bound("deep branch inside cycle subgraph", &bytes, "TIFF directory depth bound");
+            } else {
+                assert_incomplete_only("deep branch inside cycle subgraph acyclic control", &bytes, "TIFF directory depth bound");
+            }
+        }
+        // 7. Exif-to-SubIFD role promotion at depth 11: D0 -> Exif X (depth 1, X.next = D0),
+        //    D0 -> B1..B10 -> SubIFD [B11, X] and [X, B11]. Because nearest[X] == 1 <= 10,
+        //    X's chain role is within the depth bound in BOTH sibling orders and closes D0 -> X -> D0.
+        for x_first in [false, true] {
+            let mut nodes = vec![plain(vec![], Some((34665, 1)), None), plain(vec![], None, Some(0))];
+            let b1 = append_deep_branch(&mut nodes, 10); // B1..B10 at depths 1..10
+            let b10 = b1 + 9;
+            let b11 = nodes.len();
+            nodes.push(plain(vec![], None, None));
+            nodes[0].0.push(b1);
+            nodes[b10].0 = if x_first { vec![1, b11] } else { vec![b11, 1] };
+            assert_defect_with_bound(
+                &format!("Exif role promotion at depth 11 (x_first={x_first})"),
+                &multi_graph_tiff(&nodes, &[]),
+                "TIFF directory depth bound",
+            );
+        }
+        // 8. Harmless diamond DAG + depth-11 sibling: not cyclic, stays Incomplete.
+        {
+            // D0 -> SubIFD [D1, D2, B1..B11], D1 -> SubIFD D3, D2 -> SubIFD D3.
+            let mut nodes = vec![plain(vec![1, 2], None, None), plain(vec![3], None, None), plain(vec![3], None, None), plain(vec![], None, None)];
+            let b1 = append_deep_branch(&mut nodes, 11);
+            nodes[0].0.push(b1);
+            assert_incomplete_only("harmless diamond DAG + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+    }
+
+    #[test]
+    fn media_magic_tiff_established_defect_survives_other_traversal_bounds() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
+            let start = nodes.len();
+            for step in 0..depth {
+                let child = (step + 1 < depth).then(|| vec![start + step + 1]).unwrap_or_default();
+                nodes.push(plain(child, None, None));
+            }
+            start
+        };
+        let check = |label: &str, bytes: &[u8], limits: Limits, expect_fail: bool, expected_bound: &str| {
+            let report = validate_bytes_limited(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"), limits);
+            if expect_fail {
+                assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+                assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
+                assert_eq!(
+                    (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                    ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                    "{label}: {report:?}"
+                );
+                assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+                assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+                assert!(!report.coverage_notes.iter().any(|n| n.contains("was not graded")), "{label}: {report:?}");
+            } else {
+                assert_eq!((report.verdict, report.findings.len()), (Verdict::Incomplete, 0), "{label}: {report:?}");
+                assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+                assert!(!report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+            }
+        };
+
+        // 1. Directory count bound (max_ifds = 1024): depth-1 cycle + sibling 1025-dir chain.
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1, 2], None, None), plain(if cyclic { vec![0] } else { vec![] }, None, None)];
+            let chain_start = nodes.len();
+            for i in 0..1025 {
+                let next = (i + 1 < 1025).then_some(chain_start + i + 1);
+                nodes.push(plain(vec![], None, next));
+            }
+            check(
+                &format!("directory count bound (cyclic={cyclic})"),
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                cyclic,
+                "TIFF directory count bound",
+            );
+        }
+
+        // 2. Per-directory entry bound (max_entries = 8192): sibling B1 with 8193 entries + sibling D1
+        //    closing a depth-1 cycle OR malformed (duplicate tag), in BOTH SubIFD orders [D1, B1] and [B1, D1].
+        let bloated_entries: Vec<(u16, u16, u32, u32)> = (0..8184u16).map(|i| (40000 + i, 4, 1, u32::from(i))).collect();
+        for (label, d1_node, expect_fail) in [
+            ("entry bound acyclic control", plain(vec![], None, None), false),
+            ("entry bound + cycle", plain(vec![0], None, None), true),
+            ("entry bound + malformed duplicate tag", (vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)]), true),
+        ] {
+            for bloated_first in [false, true] {
+                let subs = if bloated_first { vec![2, 1] } else { vec![1, 2] };
+                let nodes = vec![plain(subs, None, None), d1_node.clone(), (vec![], None, None, bloated_entries.clone())];
+                check(
+                    &format!("{label} (bloated_first={bloated_first})"),
+                    &multi_graph_tiff(&nodes, &[]),
+                    Limits::default(),
+                    expect_fail,
+                    "TIFF directory entry bound",
+                );
+            }
+        }
+
+        // 2b. Total entry bound (max_entries_total = 65536) across directories each within max_entries (8192):
+        //     depth-1 cycle D0 -> D1 -> D0 + sibling chain of 10 directories with 7000 entries each.
+        let chunk_entries: Vec<(u16, u16, u32, u32)> = (0..6991u16).map(|i| (40000 + i, 4, 1, u32::from(i))).collect();
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1, 2], None, None), plain(if cyclic { vec![0] } else { vec![] }, None, None)];
+            let chain_start = nodes.len();
+            for i in 0..10 {
+                let next = (i + 1 < 10).then_some(chain_start + i + 1);
+                nodes.push((vec![], None, next, chunk_entries.clone()));
+            }
+            check(
+                &format!("total entry bound (cyclic={cyclic})"),
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                cyclic,
+                "TIFF directory entry bound",
+            );
+        }
+
+        // 3. Work/byte reservation budget (alternate image decode budget): depth-1 cycle established before
+        //    sibling B1 tries to reserve a large out-of-line tag span exceeding part_bytes.
+        for cyclic in [false, true] {
+            // Sibling B1 declares a 16 KiB ASCII tag (charged 16 KiB * 8 = 128 KiB > part_bytes = 32 KiB).
+            let nodes = vec![
+                plain(vec![1, 2], None, None),
+                plain(if cyclic { vec![0] } else { vec![] }, None, None),
+                (vec![], None, None, vec![(270, 2, 16_384, 8)]),
+            ];
+            let trailing = vec![b'A'; 16_384];
+            check(
+                &format!("work budget bound (cyclic={cyclic})"),
+                &multi_graph_tiff(&nodes, &trailing),
+                Limits { part_bytes: 32 * 1024, ..Limits::default() },
+                cyclic,
+                "alternate image decode budget",
+            );
+        }
+
+        // 4. Non-cycle decisive results (malformed directory & malformed child pointer) + depth-11 sibling,
+        //    plus unreached malformed directory at depth 11 (must remain Incomplete).
+        {
+            // Duplicate tag in D1 at depth 1 + depth-11 sibling.
+            let mut nodes = vec![plain(vec![1], None, None), (vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)])];
+            let b1 = append_deep_branch(&mut nodes, 11);
+            nodes[0].0.push(b1);
+            check(
+                "malformed duplicate tag at depth 1 + depth-11",
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                true,
+                "TIFF directory depth bound",
+            );
+        }
+        {
+            // Malformed Exif pointer (count == 2) on D0 + D0 -> next B0 -> SubIFD B1..B11.
+            let mut nodes = vec![(vec![], None, Some(1), vec![(34665, 4, 2, 8)])];
+            let b0 = nodes.len();
+            nodes.push(plain(vec![], None, None));
+            let b1 = append_deep_branch(&mut nodes, 11);
+            nodes[b0].0.push(b1);
+            check("malformed Exif count=2 on D0 + depth-11", &multi_graph_tiff(&nodes, &[]), Limits::default(), true, "TIFF directory depth bound");
+        }
+        {
+            // Malformed directory ONLY at depth 11 (unreached past max_depth): must remain Incomplete.
+            let mut nodes = vec![plain(vec![1], None, None)];
+            for step in 1..11 {
+                nodes.push(plain(vec![step + 1], None, None));
+            }
+            nodes.push((vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)]));
+            check(
+                "unreached malformed directory at depth 11",
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                false,
+                "TIFF directory depth bound",
+            );
+        }
+
+        // 5. Multi-image package containing BOTH a cyclic+depth-11 TIFF and an acyclic+depth-11 TIFF
+        //    in BOTH ZIP entry orders: cyclic image keeps Fail/Error, acyclic image stays ungraded,
+        //    and both bounds are truthfully disclosed.
+        let mut cyc_nodes = vec![plain(vec![1], None, None), plain(vec![0], None, None)];
+        let cyc_b1 = append_deep_branch(&mut cyc_nodes, 11);
+        cyc_nodes[0].0.push(cyc_b1);
+        let cyc_tiff = multi_graph_tiff(&cyc_nodes, &[]);
+
+        let mut acyc_nodes = vec![plain(vec![1], None, None), plain(vec![], None, None)];
+        let acyc_b1 = append_deep_branch(&mut acyc_nodes, 11);
+        acyc_nodes[0].0.push(acyc_b1);
+        let acyc_tiff = multi_graph_tiff(&acyc_nodes, &[]);
+
+        let two_drawn = format!("{}{}", DRAWN.replace("rImg", "rImg1"), DRAWN.replace("rImg", "rImg2").replace("id=\"1\"", "id=\"2\""),);
+        let two_rels = concat!(
+            r#"<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/cyc.png"/>"#,
+            r#"<Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/acyc.png"/>"#,
+        );
+        let main = package::MAIN_CONTENT_TYPE;
+        let types = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{main}"/></Types>"#
+        );
+        let doc = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:wp="{NS_WP}"><w:body>{two_drawn}</w:body></w:document>"#);
+        for entries in [
+            vec![("word/media/cyc.png", cyc_tiff.as_slice()), ("word/media/acyc.png", acyc_tiff.as_slice())],
+            vec![("word/media/acyc.png", acyc_tiff.as_slice()), ("word/media/cyc.png", cyc_tiff.as_slice())],
+        ] {
+            let mut zip_entries: Vec<(&str, Vec<u8>)> = vec![
+                ("[Content_Types].xml", types.as_bytes().to_vec()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc.as_bytes().to_vec()),
+                ("word/_rels/document.xml.rels", rels(two_rels)),
+            ];
+            for (name, data) in entries {
+                zip_entries.push((name, data.to_vec()));
+            }
+            let report = validate_bytes(&tiny_zip(&zip_entries));
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(report.findings.len(), 1, "{report:?}");
+            assert_eq!(report.findings[0].part.as_deref(), Some("word/media/cyc.png"), "{report:?}");
+            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Error), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/cyc.png") && n.contains("malformed or cyclic")), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/cyc.png") && n.contains("TIFF directory depth bound")), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/acyc.png") && n.contains("was not graded")), "{report:?}");
+        }
+    }
+
     #[test]
     fn media_magic_tiff_jpeg_worker_is_charged_from_the_jpeg_header_not_the_directory() {
         // zune-jpeg allocates from the JPEG's own header (SOF dimensions, component layout, scan kind), not from the
