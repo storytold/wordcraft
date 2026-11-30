@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use craft::behavior::kurbo::Point;
 use craft::behavior::overlay::Side;
-use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, IconId, Mixed, Selection, SelectionChange, keyed};
+use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, IconId, Mixed, NavOutline, Selection, SelectionChange, keyed};
 use craft::pages::ui::PlacedPage;
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::canvas_space;
 use craft::ui::canvas_controls::{TaskBar, TaskBarDismiss};
+use craft::ui::contract::reorder::tree_gap_at;
 use craft::ui::contract::{Bind, CollectionEvent, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::display::{Picture, PictureSize, Text};
@@ -607,23 +608,58 @@ fn color_name(g: &SmartArtSpec, i: usize) -> String {
 /// Indent per level in the Text Pane, points.
 const LEVEL_INDENT: f32 = 16.0;
 
-/// Where dropping item `src` lands: its slot among the other items, the slot among all rows (for
-/// the drop line) and its new level. `rows` are the row rectangles, `y` the pointer's height and
-/// `dx` how far the pointer moved sideways since the drag began.
-fn drop_target(g: &SmartArtSpec, rows: &[Rect], src: usize, y: f32, dx: f32) -> (usize, usize, u8) {
+/// The Text Pane's rows as craft's tree: a row's depth is its level.
+struct TextRows<'a>(&'a SmartArtSpec);
+
+impl NavOutline for TextRows<'_> {
+    fn len(&self) -> usize {
+        self.0.items.len()
+    }
+    fn depth(&self, at: usize) -> usize {
+        self.0.items.get(at).map_or(0, |it| usize::from(it.level))
+    }
+    fn has_children(&self, at: usize) -> bool {
+        self.0.descendants(at).len() > 1
+    }
+    fn open(&self, _at: usize) -> bool {
+        true
+    }
+    fn is_section(&self, _at: usize) -> bool {
+        false
+    }
+    fn enabled(&self, _at: usize) -> bool {
+        true
+    }
+}
+
+/// Where dropping item `src` lands: its slot among the other items, its row slot for the drop line
+/// and its level. craft's tree rule picks the gap and the parent; the pointer's indent sets the depth.
+fn drop_target(g: &SmartArtSpec, rows: &[Rect], src: usize, at: Pos2) -> (usize, usize, u8) {
     let block = src..g.descendants(src).end;
-    let mut row_slot = rows.iter().position(|r| y < r.center().y).unwrap_or(rows.len());
-    let slot = if (block.start..=block.end).contains(&row_slot) {
-        row_slot = block.start;
+    let level_of = |row: usize| g.items.get(row).map_or(0, |it| it.level);
+    let over = rows.iter().position(|r| at.y < r.bottom()).unwrap_or(rows.len().saturating_sub(1));
+    let Some(&row) = rows.get(over) else { return (block.start, block.start, level_of(src)) };
+    let gap = tree_gap_at(&TextRows(g), over, row, false, LEVEL_INDENT, at);
+    let in_place = (block.start..=block.end).contains(&gap.insert);
+    let row_slot = if in_place { block.start } else { gap.insert };
+    let slot = if in_place {
         block.start
+    } else if row_slot < block.start {
+        row_slot
     } else {
-        if row_slot < block.start { row_slot } else { row_slot.saturating_sub(block.len()) }
+        row_slot.saturating_sub(block.len())
     };
-    let before = g.items.iter().enumerate().filter(|(j, _)| !block.contains(j)).map(|(_, it)| it.level).nth(slot.wrapping_sub(1));
-    let most = before.map_or(0, |l| l.saturating_add(1)).min(wordcraft_doc::smart_art::MAX_LEVEL);
-    let want = (g.items.get(src).map_or(0.0, |it| f32::from(it.level)) + (dx / LEVEL_INDENT).round()).max(0.0);
-    let level = u8::try_from(want as u32).unwrap_or(u8::MAX).min(most);
-    (slot, row_slot, level)
+    let parent_level = match gap.parent {
+        Some(p) if !block.contains(&p) => level_of(p).saturating_add(1),
+        Some(_) => level_of(src),
+        None => 0,
+    };
+    let most = slot
+        .checked_sub(1)
+        .and_then(|k| g.items.iter().enumerate().filter(|(j, _)| !block.contains(j)).map(|(_, it)| it.level).nth(k))
+        .map_or(0, |l| l.saturating_add(1))
+        .min(wordcraft_doc::smart_art::MAX_LEVEL);
+    (slot, row_slot, parent_level.min(most))
 }
 
 /// The focused row index after moving the block `src..end` to `slot`.
@@ -678,8 +714,7 @@ pub fn text_pane(app: &mut WordApp, ui: &mut Ui) {
             let row = Row::new().indent(it.level).show(ui, |ui, _| {
                 let handle = grip(ui, i);
                 if handle.drag_started() {
-                    let x = ui.input(|inp| inp.pointer.interact_pos()).map_or(0.0, |p| p.x);
-                    ui.data_mut(|d| d.insert_temp(drag_id, (i, x)));
+                    ui.data_mut(|d| d.insert_temp(drag_id, i));
                 }
                 if handle.drag_stopped() {
                     dropped.set(true);
@@ -726,9 +761,9 @@ pub fn text_pane(app: &mut WordApp, ui: &mut Ui) {
             rows.borrow_mut().push(row.output.rect);
         }
         let rows = rows.borrow();
-        let dragging: Option<(usize, f32)> = ui.data(|d| d.get_temp(drag_id));
+        let dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
         let pointer = ui.input(|inp| inp.pointer.interact_pos());
-        let target = dragging.and_then(|(src, x0)| pointer.map(|p| (src, drop_target(&g, &rows, src, p.y, p.x - x0))));
+        let target = dragging.and_then(|src| pointer.map(|p| (src, drop_target(&g, &rows, src, p))));
         if let Some((_, (_, row_slot, level))) = target {
             let y = if row_slot == 0 { rows.first().map(|r| r.top()) } else { rows.get(row_slot - 1).map(|r| r.bottom()) };
             if let (Some(y), Some(first)) = (y, rows.first()) {
@@ -739,7 +774,7 @@ pub fn text_pane(app: &mut WordApp, ui: &mut Ui) {
         }
         if dropped.get() {
             // Clear the temporary drag even if the pointer left the window before release.
-            ui.data_mut(|d| d.remove_temp::<(usize, f32)>(drag_id));
+            ui.data_mut(|d| d.remove_temp::<usize>(drag_id));
             pending_drop.set(target.map(|(src, (slot, _, level))| (src, slot, level)));
         }
     });
@@ -951,24 +986,40 @@ mod drag_tests {
         assert_eq!(moved_focus_index(None, 3, 6, 1), None);
     }
 
+    // The sample Hierarchy is levels 0, 1, 2, 1, 2, 2 in rows 20 points tall.
+
     #[test]
-    fn dropping_below_the_last_row_moves_the_block_to_the_end() {
+    fn dropping_below_the_last_row_at_the_left_moves_the_block_to_the_end() {
         let g = SmartArtSpec::sample(SmartArtLayout::Hierarchy);
-        let (slot, row_slot, level) = drop_target(&g, &rows(6), 1, 500.0, -16.0);
+        let (slot, row_slot, level) = drop_target(&g, &rows(6), 1, pos2(0.0, 119.0));
         assert_eq!((slot, row_slot, level), (4, 6, 0));
     }
 
     #[test]
-    fn dropping_above_a_block_keeps_the_row_slot() {
+    fn a_pointer_indent_under_the_last_row_sets_the_level() {
         let g = SmartArtSpec::sample(SmartArtLayout::Hierarchy);
-        let (slot, row_slot, level) = drop_target(&g, &rows(6), 3, 35.0, 0.0);
-        assert_eq!((slot, row_slot, level), (2, 2, 1));
+        let (slot, row_slot, level) = drop_target(&g, &rows(6), 1, pos2(16.0, 119.0));
+        assert_eq!((slot, row_slot, level), (4, 6, 1));
     }
 
     #[test]
-    fn dropping_on_itself_keeps_the_place_and_sideways_changes_the_level() {
+    fn dropping_on_a_leaf_top_edge_lands_before_it_under_its_parent() {
         let g = SmartArtSpec::sample(SmartArtLayout::Hierarchy);
-        let (slot, _, level) = drop_target(&g, &rows(6), 3, 70.0, 16.0);
-        assert_eq!((slot, level), (3, 2));
+        let (slot, row_slot, level) = drop_target(&g, &rows(6), 3, pos2(0.0, 42.0));
+        assert_eq!((slot, row_slot, level), (2, 2, 2));
+    }
+
+    #[test]
+    fn dropping_below_a_group_row_with_children_goes_in_as_its_child() {
+        let g = SmartArtSpec::sample(SmartArtLayout::Hierarchy);
+        let (slot, row_slot, level) = drop_target(&g, &rows(6), 5, pos2(0.0, 78.0));
+        assert_eq!((slot, row_slot, level), (4, 4, 2));
+    }
+
+    #[test]
+    fn dropping_on_its_own_place_keeps_the_block() {
+        let g = SmartArtSpec::sample(SmartArtLayout::Hierarchy);
+        let (slot, row_slot, level) = drop_target(&g, &rows(6), 3, pos2(0.0, 62.0));
+        assert_eq!((slot, row_slot, level), (3, 3, 1));
     }
 }
