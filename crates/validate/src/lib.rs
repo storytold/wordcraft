@@ -4263,7 +4263,7 @@ fn report_missing_note(acc: &mut Acc, refs: &[(DecimalId, String)], defs: &Compl
 fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*3";
+        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
@@ -4274,9 +4274,9 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let image_targets = relationship_targets(pkg, "image");
     let mut drawing_targets = None;
     let mut decode_bytes = acc.limits.total_bytes;
-    let mut decode_limited_at = None;
-    let mut tiff_directory_incomplete_at = None;
-    let mut tiff_directory_bound_at = None;
+    let mut decode_limited = Vec::new();
+    let mut tiff_directory_incomplete = Vec::new();
+    let mut tiff_directory_bound = Vec::new();
     let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
     let mut warnings = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
@@ -4304,9 +4304,9 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                         false
                     }
                     Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
-                        tiff_directory_incomplete_at.get_or_insert(e.name.as_str());
+                        tiff_directory_incomplete.push(e.name.as_str());
                         if let Some(reason) = bound {
-                            tiff_directory_bound_at.get_or_insert((e.name.as_str(), reason));
+                            tiff_directory_bound.push((e.name.as_str(), reason));
                         }
                         false
                     }
@@ -4317,7 +4317,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
                     // is made from it in either direction (neither the Error nor the Warning grade).
                     Err(CodecError::LimitExceeded(reason)) => {
-                        decode_limited_at.get_or_insert((e.name.as_str(), reason));
+                        decode_limited.push((e.name.as_str(), reason));
                         continue;
                     }
                     // Compare variants without binding the external enum's named fields.
@@ -4368,37 +4368,46 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 // A paused walk already hit a defect or traversal bound and cannot admit.
             }
             Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
-                tiff_directory_incomplete_at.get_or_insert(part);
+                tiff_directory_incomplete.push(part);
                 if let Some(reason) = bound {
-                    tiff_directory_bound_at.get_or_insert((part, reason));
+                    tiff_directory_bound.push((part, reason));
                 }
                 acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
             Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
-                decode_limited_at.get_or_insert((part, reason));
+                decode_limited.push((part, reason));
             }
             Err(_) => {
                 acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
         }
     }
-    if let Some((part, reason)) = decode_limited_at {
-        acc.note(format!(
-            "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
-        ));
+    if !decode_limited.is_empty() {
+        decode_limited.sort();
+        for (part, reason) in decode_limited {
+            acc.note(format!(
+                "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
+            ));
+        }
         acc.set_incomplete();
     }
-    if let Some(part) = tiff_directory_incomplete_at {
+    if !tiff_directory_incomplete.is_empty() {
+        tiff_directory_incomplete.sort_unstable();
         // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
-        acc.note(format!(
-            "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
-        ));
+        for part in tiff_directory_incomplete {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
+            ));
+        }
         acc.set_incomplete();
     }
-    if let Some((part, reason)) = tiff_directory_bound_at {
-        acc.note(format!(
-            "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
-        ));
+    if !tiff_directory_bound.is_empty() {
+        tiff_directory_bound.sort();
+        for (part, reason) in tiff_directory_bound {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
+            ));
+        }
         acc.set_incomplete();
     }
     for (e, kind) in warnings {
