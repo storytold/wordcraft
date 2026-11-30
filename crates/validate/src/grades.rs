@@ -1,0 +1,719 @@
+//! Sealed grade registry for `wordcraft-validate`.
+//!
+//! `RuleSpec`, `SiteGrade`, and `DoctypeCell` have private fields and no constructors outside this
+//! module. No other module in the crate (`lib.rs`, `ownership.rs`, `package.rs`, `scan.rs`, or
+//! tests) can construct or mutate a grade value; `Acc::add`, `Acc::add_proven`, `Acc::add_graded`,
+//! and `Acc::add_doctype_cell` therefore accept only registered `&'static` instances exported here.
+
+use crate::{Evidence, Severity};
+
+/// A rule's default severity and evidence. [`crate::Acc::add`] reads the grade directly from
+/// this sealed registry entry. Rules whose grade depends on the observation use
+/// [`crate::Acc::add_graded`] with a sealed [`SiteGrade`].
+pub(crate) struct RuleSpec {
+    id: &'static str,
+    severity: Severity,
+    evidence: Evidence,
+}
+
+impl RuleSpec {
+    pub(crate) const fn id(&self) -> &'static str {
+        self.id
+    }
+
+    pub(crate) const fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    pub(crate) const fn evidence(&self) -> Evidence {
+        self.evidence
+    }
+}
+
+/// A site-specific severity and evidence grade for rules whose grade depends on the branch or
+/// context at the finding site. Every [`SiteGrade`] is registered in [`SITE_GRADES`].
+#[derive(PartialEq, Eq)]
+pub(crate) struct SiteGrade {
+    rule: &'static str,
+    severity: Severity,
+    evidence: Evidence,
+}
+
+impl SiteGrade {
+    pub(crate) const fn rule(&self) -> &'static str {
+        self.rule
+    }
+
+    pub(crate) const fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    pub(crate) const fn evidence(&self) -> Evidence {
+        self.evidence
+    }
+}
+
+/// Rule identifier for `XML-DOCTYPE` (cell-graded exclusively through [`DOCTYPE_CELLS`] and
+/// [`XML_DOCTYPE_UNMEASURED`]; `XML_DOCTYPE` itself is private to this module so `Acc::add`
+/// cannot emit it directly).
+pub(crate) const XML_DOCTYPE_ID: &str = "XML-DOCTYPE";
+
+/// `PKG-NOT-ZIP`: the input is not a readable zip archive.
+pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
+/// corruption banner.
+pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::Observed };
+/// `PKG-CASE-COLLISION`: two part names differ only by ASCII case. Observed: view-only banner.
+pub(crate) const PKG_CASE_COLLISION: RuleSpec = RuleSpec { id: "PKG-CASE-COLLISION", severity: Severity::Error, evidence: Evidence::Observed };
+/// `PKG-NO-CONTENT-TYPES`: `[Content_Types].xml` is missing.
+pub(crate) const PKG_NO_CONTENT_TYPES: RuleSpec =
+    RuleSpec { id: "PKG-NO-CONTENT-TYPES", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `PKG-NO-MAIN`: no `officeDocument` relationship, or its target is absent. Observed: Word web
+/// refuses.
+pub(crate) const PKG_NO_MAIN: RuleSpec = RuleSpec { id: "PKG-NO-MAIN", severity: Severity::Error, evidence: Evidence::Observed };
+/// `CT-UNDECLARED`: a part has no effective content type. Observed: view-only corruption banner.
+pub(crate) const CT_UNDECLARED: RuleSpec = RuleSpec { id: "CT-UNDECLARED", severity: Severity::Error, evidence: Evidence::Observed };
+/// `CT-MAIN-TYPE`: the main part's effective content type is not one of the WordprocessingML main
+/// types (document, template, or a macro-enabled variant).
+/// Observed: Word web refuses.
+pub(crate) const CT_MAIN_TYPE: RuleSpec = RuleSpec { id: "CT-MAIN-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
+/// `CT-DUP-DEFAULT`: two Default entries for one extension (case-insensitive), OPC §7.2.3.2.1.
+pub(crate) const CT_DUP_DEFAULT: RuleSpec = RuleSpec { id: "CT-DUP-DEFAULT", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `CT-DUP-OVERRIDE`: two Override entries for one part name (case-insensitive), OPC §7.2.3.2.1.
+pub(crate) const CT_DUP_OVERRIDE: RuleSpec = RuleSpec { id: "CT-DUP-OVERRIDE", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `XML-DOCTYPE`: a declaration in an XML part's original prolog. Consumer outcomes are
+/// recorded in corpus/EVIDENCE.md. Private so callers must emit through `DOCTYPE_CELLS` or
+/// `XML_DOCTYPE_UNMEASURED`.
+#[cfg(test)]
+const XML_DOCTYPE: RuleSpec = RuleSpec { id: "XML-DOCTYPE", severity: Severity::Error, evidence: Evidence::Observed };
+/// `XML-MALFORMED`: an XML part does not parse. Severity is graded per part at the finding site
+/// (main part Corrupt, reachable Error, unreferenced Warning); the evidence for the unused
+/// Warning case is Observed, the referenced case is Inferred, the main part ByConstruction.
+pub(crate) const XML_MALFORMED: RuleSpec = RuleSpec { id: "XML-MALFORMED", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `XML-UNDECLARED-PREFIX`: an element or attribute uses a prefix not in scope.
+pub(crate) const XML_UNDECLARED_PREFIX: RuleSpec =
+    RuleSpec { id: "XML-UNDECLARED-PREFIX", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `XML-INVALID-CHAR`: a part contains a character illegal in XML 1.0, or a reference to one.
+pub(crate) const XML_INVALID_CHAR: RuleSpec = RuleSpec { id: "XML-INVALID-CHAR", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `REL-DUP-ID`: the same `Id` twice within one `.rels` part. Observed: view-only banner.
+pub(crate) const REL_DUP_ID: RuleSpec = RuleSpec { id: "REL-DUP-ID", severity: Severity::Error, evidence: Evidence::Observed };
+/// `REL-DANGLING`: an internal relationship target is not in the package. Observed: Word web opens
+/// in editing mode with the referenced content lost.
+pub(crate) const REL_DANGLING: RuleSpec = RuleSpec { id: "REL-DANGLING", severity: Severity::Error, evidence: Evidence::Observed };
+/// `REL-TYPED`: a header/footer/image relationship targets the wrong content type. Observed.
+pub(crate) const REL_TYPED: RuleSpec = RuleSpec { id: "REL-TYPED", severity: Severity::Error, evidence: Evidence::Observed };
+/// `REL-REF-MISSING`: an `r:id`/`r:embed`/`r:link` value has no relationship in the part's own
+/// `.rels` (the element-side counterpart of `REL-DANGLING`).
+pub(crate) const REL_REF_MISSING: RuleSpec = RuleSpec { id: "REL-REF-MISSING", severity: Severity::Error, evidence: Evidence::Inferred };
+/// `CT-MISMATCH`: a part reached through a fixed-type relationship has the wrong content type.
+/// Error. The pairing table is the ECMA-376 Part 1 part catalogue; findings are graded at the site.
+/// `glossaryDocument` is `Observed` (Word for the web, 2026-11-06). The three extension rows
+/// (`commentsExtended`, `commentsIds`, `people`) are also `Observed`, on one combined A/B
+/// observation (`spelling-msword.docx` vs `spelling-ooxml.docx`). The rest of the Part 1 catalogue
+/// is `MsDocumented`.
+pub(crate) const CT_MISMATCH: RuleSpec = RuleSpec { id: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `CT-DUP-MAIN`: more than one part carries the package's main-document content type. Observed:
+/// the same 2026-11-06 corpus defect (a main-typed glossary part beside the real main part), which
+/// Word for the web refused as corrupt.
+pub(crate) const CT_DUP_MAIN: RuleSpec = RuleSpec { id: "CT-DUP-MAIN", severity: Severity::Error, evidence: Evidence::Observed };
+/// `ID-COMMENT-DUP`: duplicate `w:comment` ids. Observed: Word web opens in Reading View and
+/// refuses editing. ECMA-376 §17.13.4.2 defines collapse semantics the web consumer does not
+/// follow.
+pub(crate) const ID_COMMENT_DUP: RuleSpec = RuleSpec { id: "ID-COMMENT-DUP", severity: Severity::Error, evidence: Evidence::Observed };
+/// `ID-COMMENT-REF`: a `w:commentReference` with no matching `w:comment`. Observed: web shows the
+/// "Document corrupted" view-only banner.
+pub(crate) const ID_COMMENT_REF: RuleSpec = RuleSpec { id: "ID-COMMENT-REF", severity: Severity::Error, evidence: Evidence::Observed };
+/// `ID-DOCPR-DUP`: duplicate `wp:docPr` ids. Conflicting observations: Word web tolerates the
+/// shape (both pictures render), while desktop field reports of refusal exist (shape-dependent),
+/// so it is a Warning.
+pub(crate) const ID_DOCPR_DUP: RuleSpec = RuleSpec { id: "ID-DOCPR-DUP", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `ID-BOOKMARK-DUP`: duplicate `w:bookmarkStart` ids. Observed (web): tolerated, Warning.
+pub(crate) const ID_BOOKMARK_DUP: RuleSpec = RuleSpec { id: "ID-BOOKMARK-DUP", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `BOOKMARK-UNPAIRED`: a `w:bookmarkStart` with no matching `w:bookmarkEnd` (same id, same part)
+/// or vice versa, in any story part including comments. Inferred from field reports of bookmark
+/// markup inside comments.xml silently emptying/hiding the comments (no oracle probe on record).
+pub(crate) const BOOKMARK_UNPAIRED: RuleSpec = RuleSpec { id: "BOOKMARK-UNPAIRED", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `COMMENT-RANGE-UNPAIRED`: a `w:commentRangeStart` with no matching `w:commentRangeEnd`
+/// (same id, same part) or vice versa, in the parts where Word honours ranges — the main and
+/// glossary stories, outside text boxes. MS-OI29500 Part 1 §17.13.4.4 notes (b)–(c) and
+/// §17.13.4.3 notes (a)–(b).
+pub(crate) const COMMENT_RANGE_UNPAIRED: RuleSpec =
+    RuleSpec { id: "COMMENT-RANGE-UNPAIRED", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `PARAID-DUP`: the same `w14:paraId` value on two elements in one document part (MS-DOCX
+/// §2.6.2.3, branch-aware across Alternate Content choices/fallback).
+pub(crate) const PARAID_DUP: RuleSpec = RuleSpec { id: "PARAID-DUP", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `PARAID-VALUE`: a `w14:paraId` or `w14:textId` value outside `(0, 0x80000000)` or a `w14:textId`
+/// without a `w14:paraId` (MS-DOCX §2.6.2.3 and §2.6.2.4).
+pub(crate) const PARAID_VALUE: RuleSpec = RuleSpec { id: "PARAID-VALUE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `ID-REVISION-DUP`: duplicate revision ids. Observed (web): tolerated, Warning.
+pub(crate) const ID_REVISION_DUP: RuleSpec = RuleSpec { id: "ID-REVISION-DUP", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `NOTE-DUP`: duplicate footnote or endnote ids within one note part. ECMA-376 §17.11.10.
+pub(crate) const NOTE_DUP: RuleSpec = RuleSpec { id: "NOTE-DUP", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `REF-NOTE`: a note reference with no note definition. Observed: Word web opens and the footnote
+/// renders as a phantom — mark present, pane entry present, body empty.
+pub(crate) const REF_NOTE: RuleSpec = RuleSpec { id: "REF-NOTE", severity: Severity::Error, evidence: Evidence::Observed };
+/// `REF-HEADER`: a header/footer reference with no matching relationship. Observed: editing refused.
+pub(crate) const REF_HEADER: RuleSpec = RuleSpec { id: "REF-HEADER", severity: Severity::Error, evidence: Evidence::Observed };
+/// `REF-STYLE`: a style reference with no matching style. Observed (web): tolerated, Warning.
+pub(crate) const REF_STYLE: RuleSpec = RuleSpec { id: "REF-STYLE", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `STYLE-DUP-ID`: the same styleId on two `w:style` definitions in one styles part
+/// (ECMA-376 §17.7.4.17, case-folded).
+pub(crate) const STYLE_DUP_ID: RuleSpec = RuleSpec { id: "STYLE-DUP-ID", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `STYLE-DUP-NAME`: two styles in one part whose primary names collide after Word's documented
+/// trim (§17.7.4.9(c)), compared case-insensitively.
+pub(crate) const STYLE_DUP_NAME: RuleSpec = RuleSpec { id: "STYLE-DUP-NAME", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `STYLE-RESERVED-NAME`: a style whose primary name is one of the 267 reserved built-in names
+/// (MS-OI29500 §17.7.4.9(d) table) while its type differs from the reserved type or is omitted.
+pub(crate) const STYLE_RESERVED_NAME: RuleSpec =
+    RuleSpec { id: "STYLE-RESERVED-NAME", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `STYLE-RESERVED-ID`: one of the three special styleIds (`NoList`, `DefaultParagraphFont`,
+/// `TableNormal`; MS-OI29500 §17.7.4.17(a)) declared with a type different from its reserved type.
+pub(crate) const STYLE_RESERVED_ID: RuleSpec = RuleSpec { id: "STYLE-RESERVED-ID", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `STYLE-COUNT`: more than 4,079 styles in one styles part (MS-OI29500 §17.7.4.17(c)).
+pub(crate) const STYLE_COUNT: RuleSpec = RuleSpec { id: "STYLE-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `STYLE-ID-LENGTH`: a styleId over 253 characters (MS-OI29500 §17.7.4.17(b)).
+pub(crate) const STYLE_ID_LENGTH: RuleSpec = RuleSpec { id: "STYLE-ID-LENGTH", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `FONT-DUP-NAME`: the same font name twice in one fontTable part, compared case-insensitively
+/// (ECMA-376 §17.8.3.10; MS-OI29500 §17.8.3.10(b)).
+pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `PROP-DUP-NAME`: the same custom-property name twice in `docProps/custom.xml`, compared
+/// case-insensitively (ECMA-376 §22.3; MS-OI29500 §22.3.2.2(g)).
+pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::Observed };
+/// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
+/// duplicate definition. Inferred (the compare/merge residue class).
+pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `COMMENTEX-LINK`: a comment-threading link with no counterpart.
+pub(crate) const COMMENTEX_LINK: RuleSpec = RuleSpec { id: "COMMENTEX-LINK", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `FLD-UNBALANCED`: unbalanced field characters within one story part. Observed: Word web refuses
+/// editing.
+pub(crate) const FLD_UNBALANCED: RuleSpec = RuleSpec { id: "FLD-UNBALANCED", severity: Severity::Error, evidence: Evidence::Observed };
+/// `STRUCT-TC-NO-P`: a table cell with no block-level content (ECMA-376 Part 1 §17.4.65).
+pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", severity: Severity::Error, evidence: Evidence::Inferred };
+/// `STRUCT-END-P`: a nonempty main-part cell whose last block is a nested table rather than a
+/// paragraph (ECMA-376 Part 1 §17.4.65).
+pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
+/// `MATH-PLACEMENT`: math elements where Word refuses them (MS-OI29500 Part 1 §22.1.2.77/78).
+pub(crate) const MATH_PLACEMENT: RuleSpec = RuleSpec { id: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `COMMENT-RANGE-COUNT`: more than 32,767 comment ranges in the document (MS-OI29500 Part 1
+/// §17.13.4.4 note (a)).
+pub(crate) const COMMENT_RANGE_COUNT: RuleSpec = RuleSpec { id: "COMMENT-RANGE-COUNT", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `PROTECTION-PASSWORD`: partial `AG_Password` attribute set on `w:documentProtection` or
+/// `w:writeProtection` (MS-OI29500 Part 1 §17.15.1.93 note (c)).
+pub(crate) const PROTECTION_PASSWORD: RuleSpec =
+    RuleSpec { id: "PROTECTION-PASSWORD", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `HEADERSOURCE-PRESENT`: `w:headerSource` under `w:mailMerge` in settings (MS-OI29500 Part 1
+/// §17.14.16 note (a)).
+pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
+/// `CONTENTPART-TYPE`: `w:contentPart` whose target content type is not `text/xml` (MS-OI29500
+/// Part 1 §17.3.3.2 note (a)).
+pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
+/// `BOOKMARK-COUNT`: more than 16,380 bookmarks with `w:uiCompat97to2003` (MS-OI29500 Part 1
+/// §17.13.6 note (b)).
+pub(crate) const BOOKMARK_COUNT: RuleSpec = RuleSpec { id: "BOOKMARK-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `PERM-COUNT`: more than 32,752 range permissions with `w:uiCompat97to2003` (MS-OI29500 Part 1
+/// §17.13.7.1 note (b) and §17.13.7.2 note (d)).
+pub(crate) const PERM_COUNT: RuleSpec = RuleSpec { id: "PERM-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+/// `MOVE-RANGE-COUNT`: more than 32,751 moveFrom/moveTo ranges with `w:uiCompat97to2003`
+/// (MS-OI29500 Part 1 §17.13.5.24 note (a)).
+pub(crate) const MOVE_RANGE_COUNT: RuleSpec = RuleSpec { id: "MOVE-RANGE-COUNT", severity: Severity::Error, evidence: Evidence::Observed };
+/// `NOTE-PR-LISTING`: a special footnote/endnote whose id no `footnotePr` / `endnotePr` lists
+/// (ECMA-376 Part 1 §17.11.9).
+pub(crate) const NOTE_PR_LISTING: RuleSpec = RuleSpec { id: "NOTE-PR-LISTING", severity: Severity::Error, evidence: Evidence::Observed };
+/// `NOTE-PR-DANGLING`: a `footnotePr` / `endnotePr` listing names an undefined note id.
+pub(crate) const NOTE_PR_DANGLING: RuleSpec = RuleSpec { id: "NOTE-PR-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `STRUCT-DELTEXT`: a `w:t` inside `w:del`, or a `w:delText` outside one.
+pub(crate) const STRUCT_DELTEXT: RuleSpec = RuleSpec { id: "STRUCT-DELTEXT", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `STRUCT-MOVE-UNPAIRED`: unpaired move range starts/ends, mismatched move names, or duplicate
+/// move range-start ids.
+pub(crate) const STRUCT_MOVE_UNPAIRED: RuleSpec = RuleSpec { id: "STRUCT-MOVE-UNPAIRED", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `CUSTOMXML-SCHEMA`: inline `w:customXml` inside a revision or move wrapper.
+pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `MEDIA-MAGIC`: drawn PNG-declared JPEG signature stub or plain-text payload (measured adverse
+/// on Word for the web).
+pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Observed };
+
+/// Every rule, in the documented order; audited by the evidence-grading checker.
+#[cfg(test)]
+pub(crate) const RULES: &[&RuleSpec] = &[
+    &PKG_NOT_ZIP,
+    &PKG_DUP_ENTRY,
+    &PKG_CASE_COLLISION,
+    &PKG_NO_CONTENT_TYPES,
+    &PKG_NO_MAIN,
+    &CT_UNDECLARED,
+    &CT_MAIN_TYPE,
+    &CT_DUP_MAIN,
+    &CT_DUP_DEFAULT,
+    &CT_DUP_OVERRIDE,
+    &XML_DOCTYPE,
+    &XML_MALFORMED,
+    &XML_UNDECLARED_PREFIX,
+    &XML_INVALID_CHAR,
+    &STRUCT_END_P,
+    &MATH_PLACEMENT,
+    &COMMENT_RANGE_COUNT,
+    &BOOKMARK_COUNT,
+    &PERM_COUNT,
+    &MOVE_RANGE_COUNT,
+    &NOTE_PR_LISTING,
+    &NOTE_PR_DANGLING,
+    &PROTECTION_PASSWORD,
+    &HEADERSOURCE_PRESENT,
+    &CONTENTPART_TYPE,
+    &REL_DUP_ID,
+    &REL_DANGLING,
+    &REL_TYPED,
+    &REL_REF_MISSING,
+    &CT_MISMATCH,
+    &ID_COMMENT_DUP,
+    &ID_COMMENT_REF,
+    &ID_DOCPR_DUP,
+    &ID_BOOKMARK_DUP,
+    &BOOKMARK_UNPAIRED,
+    &COMMENT_RANGE_UNPAIRED,
+    &PARAID_DUP,
+    &PARAID_VALUE,
+    &ID_REVISION_DUP,
+    &NOTE_DUP,
+    &REF_NOTE,
+    &REF_HEADER,
+    &REF_STYLE,
+    &STYLE_DUP_ID,
+    &STYLE_DUP_NAME,
+    &STYLE_RESERVED_NAME,
+    &STYLE_RESERVED_ID,
+    &STYLE_COUNT,
+    &STYLE_ID_LENGTH,
+    &FONT_DUP_NAME,
+    &PROP_DUP_NAME,
+    &NUM_DANGLING,
+    &COMMENTEX_LINK,
+    &FLD_UNBALANCED,
+    &STRUCT_TC_NO_P,
+    &STRUCT_DELTEXT,
+    &STRUCT_MOVE_UNPAIRED,
+    &CUSTOMXML_SCHEMA,
+    &MEDIA_MAGIC,
+];
+
+/// `XML-DOCTYPE` fallback for unmeasured part roles, `Other` declaration forms, and non-unique
+/// relationships owners.
+pub(crate) const XML_DOCTYPE_UNMEASURED: SiteGrade =
+    SiteGrade { rule: "XML-DOCTYPE", severity: Severity::Warning, evidence: Evidence::ByConstruction };
+/// `XML-MALFORMED` in a reachable non-main XML part.
+pub(crate) const XML_MALFORMED_REACHABLE: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Error, evidence: Evidence::Inferred };
+/// `XML-MALFORMED` in an unreferenced XML part (Word for the web opens clean; `09-xml-malformed-unused`).
+pub(crate) const XML_MALFORMED_UNUSED: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `CT-MISMATCH` on the `glossaryDocument` pairing (observed 2026-11-06).
+pub(crate) const CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::Observed };
+/// `CT-MISMATCH` on the three MS-DOCX extension pairings (`commentsExtended`, `commentsIds`, `people`)
+/// backed by the combined A/B probe (`spelling-msword.docx` vs `spelling-ooxml.docx`).
+pub(crate) const CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::Observed };
+/// `MEDIA-MAGIC` probed Warning branch: drawn complete usable JPEG payloads in PNG-declared parts
+/// (`probe-media-drawn-jpeg`).
+pub(crate) const MEDIA_MAGIC_PROBED_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Observed };
+/// `MEDIA-MAGIC` unprobed Warning branch: unused media mismatches and unprobed usable alternate
+/// raster encodings (`Gif`/`Bmp`/`WebP`/`Tiff` or non-PNG expected kinds).
+pub(crate) const MEDIA_MAGIC_UNPROBED_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `MEDIA-MAGIC` unprobed Error branch: drawn unusable payloads outside the probed PNG
+/// signature-stub / plain-text shapes.
+pub(crate) const MEDIA_MAGIC_UNPROBED_ERROR: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
+/// `MATH-PLACEMENT` Error branch for `m:oMath` / `m:oMathPara` direct child of a prohibited parent
+/// (unprobed even in Batch b6; MS-OI29500 Part 1 §22.1.2.77/78).
+pub(crate) const MATH_PLACEMENT_PROHIBITED_PARENT: SiteGrade =
+    SiteGrade { rule: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
+/// `MATH-PLACEMENT` Warning branch for stray math content outside any `m:oMath`.
+pub(crate) const MATH_PLACEMENT_STRAY_WARN: SiteGrade =
+    SiteGrade { rule: "MATH-PLACEMENT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
+
+/// Every site-specific grade in the crate, paired with its provenance variant name;
+/// [`crate::Acc::add_graded`] accepts only `&'static SiteGrade`.
+#[cfg(test)]
+pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
+    ("unmeasured", &XML_DOCTYPE_UNMEASURED),
+    ("reachable", &XML_MALFORMED_REACHABLE),
+    ("unused", &XML_MALFORMED_UNUSED),
+    ("glossary", &CT_MISMATCH_GLOSSARY),
+    ("extension", &CT_MISMATCH_EXTENSION),
+    ("probed-warn", &MEDIA_MAGIC_PROBED_WARN),
+    ("unprobed-warn", &MEDIA_MAGIC_UNPROBED_WARN),
+    ("unprobed-error", &MEDIA_MAGIC_UNPROBED_ERROR),
+    ("prohibited-parent", &MATH_PLACEMENT_PROHIBITED_PARENT),
+    ("stray-warn", &MATH_PLACEMENT_STRAY_WARN),
+];
+
+/// Every named part role in the 35-role × 4-form `XML-DOCTYPE` grading matrix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoctypeRole {
+    // Non-relationships roles (26)
+    MainDocument,
+    Settings,
+    Styles,
+    StylesWithEffects,
+    FontTable,
+    Theme,
+    Numbering,
+    Header,
+    Footer,
+    Footnotes,
+    Endnotes,
+    Comments,
+    Glossary,
+    Chart,
+    CustomXmlItem,
+    CoreProperties,
+    CommentsExtended,
+    CommentsIds,
+    People,
+    DiagramData,
+    LabelInfo,
+    WebExtension,
+    DiagramLayout,
+    DiagramColors,
+    DiagramQuickStyle,
+    XhtmlAltChunk,
+    // Relationships roles (9)
+    PackageRels,
+    MainDocumentRels,
+    ChartRels,
+    CustomXmlItemRels,
+    HeaderRels,
+    FooterRels,
+    EndnotesRels,
+    CommentsRels,
+    FootnotesRels,
+}
+
+/// The four measured `DOCTYPE` declaration forms in [`DOCTYPE_CELLS`].
+/// `DoctypeForm::Other` (e.g. bare `<!DOCTYPE root>`) is outside the measured matrix and routes
+/// through [`XML_DOCTYPE_UNMEASURED`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoctypeFormKey {
+    InternalEntity,
+    InternalAttlist,
+    ExternalSystem,
+    ExternalPublic,
+}
+
+/// Classification of one `(DoctypeRole, DoctypeFormKey)` cell in [`DOCTYPE_CELLS`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoctypeDisposition {
+    /// Probed adverse on at least one modern Word consumer (union rule).
+    MeasuredAdverse,
+    /// Probed tolerated by all tested modern Word consumers (5 cells still owe a Mac leg under #7735).
+    MeasuredTolerated,
+    /// Not yet probed in the matrix; tracked as an expedient interim under #7735.
+    UnmeasuredInterim,
+}
+
+/// One cell of the shared `XML-DOCTYPE` matrix used by both [`crate::check_doctypes`] and the
+/// evidence checker. All fields are private to `grades`.
+#[derive(PartialEq, Eq)]
+pub(crate) struct DoctypeCell {
+    role: DoctypeRole,
+    form: DoctypeFormKey,
+    disposition: DoctypeDisposition,
+    severity: Severity,
+    evidence: Evidence,
+}
+
+impl DoctypeCell {
+    pub(crate) const fn role(&self) -> DoctypeRole {
+        self.role
+    }
+
+    pub(crate) const fn form(&self) -> DoctypeFormKey {
+        self.form
+    }
+
+    pub(crate) const fn disposition(&self) -> DoctypeDisposition {
+        self.disposition
+    }
+
+    pub(crate) const fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    pub(crate) const fn evidence(&self) -> Evidence {
+        self.evidence
+    }
+}
+
+const fn doctype_adverse(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
+    DoctypeCell { role, form, disposition: DoctypeDisposition::MeasuredAdverse, severity: Severity::Error, evidence: Evidence::Observed }
+}
+
+const fn doctype_tolerated(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
+    DoctypeCell { role, form, disposition: DoctypeDisposition::MeasuredTolerated, severity: Severity::Warning, evidence: Evidence::ByConstruction }
+}
+
+const fn doctype_unmeasured(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
+    DoctypeCell { role, form, disposition: DoctypeDisposition::UnmeasuredInterim, severity: Severity::Warning, evidence: Evidence::ByConstruction }
+}
+
+/// Complete 35-role × 4-form `XML-DOCTYPE` matrix (140 cells: 119 measured adverse,
+/// 14 measured tolerated, 7 unmeasured interim). Both runtime grading in [`crate::check_doctypes`]
+/// and the evidence-grading checker consume this table directly.
+pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
+    // Main document (4/4 adverse)
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::ExternalPublic),
+    // Settings (4/4 adverse; case-insensitive content-type matching per #7736 K3/K4)
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::ExternalPublic),
+    // Styles (4/4 adverse)
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::ExternalPublic),
+    // Styles with effects (4/4 adverse)
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::ExternalPublic),
+    // Font table (4/4 adverse)
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::ExternalPublic),
+    // Theme (4/4 adverse)
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::ExternalPublic),
+    // Numbering (4/4 adverse)
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::ExternalPublic),
+    // Header (4/4 adverse)
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Header, DoctypeFormKey::ExternalPublic),
+    // Footer (4/4 adverse)
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::ExternalPublic),
+    // Footnotes (4/4 adverse)
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::ExternalPublic),
+    // Endnotes (4/4 adverse)
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::ExternalPublic),
+    // Comments (4/4 adverse)
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::ExternalPublic),
+    // Glossary document (4/4 adverse)
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::ExternalPublic),
+    // Chart (4/4 adverse)
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::ExternalPublic),
+    // Custom XML item (4/4 adverse)
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::ExternalPublic),
+    // Package core properties (4/4 adverse)
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::ExternalPublic),
+    // Comments extended (4/4 adverse)
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::ExternalPublic),
+    // Comments IDs (4/4 adverse)
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::ExternalPublic),
+    // People (4/4 adverse)
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::People, DoctypeFormKey::ExternalPublic),
+    // Diagram data (4/4 adverse)
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::ExternalPublic),
+    // Classification labels (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed)
+    doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::ExternalSystem),
+    doctype_tolerated(DoctypeRole::LabelInfo, DoctypeFormKey::ExternalPublic),
+    // Web extension (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed)
+    doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::ExternalSystem),
+    doctype_tolerated(DoctypeRole::WebExtension, DoctypeFormKey::ExternalPublic),
+    // Diagram layout (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::InternalAttlist),
+    doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::ExternalSystem),
+    doctype_unmeasured(DoctypeRole::DiagramLayout, DoctypeFormKey::ExternalPublic),
+    // Diagram colors (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::InternalAttlist),
+    doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::ExternalSystem),
+    doctype_unmeasured(DoctypeRole::DiagramColors, DoctypeFormKey::ExternalPublic),
+    // Diagram quickStyle (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::InternalAttlist),
+    doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::ExternalSystem),
+    doctype_unmeasured(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::ExternalPublic),
+    // XHTML altChunk (External PUBLIC tolerated on Win+Mac, Web NJ; Entity/ATTLIST/SYSTEM unmeasured)
+    doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::InternalEntity),
+    doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::ExternalSystem),
+    doctype_tolerated(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::ExternalPublic),
+    // Package rels (_rels/.rels) (4/4 adverse)
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::ExternalPublic),
+    // Main-document rels (Entity/SYSTEM/PUBLIC adverse; ATTLIST unmeasured, dtd-attlist.docx excluded)
+    doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::InternalEntity),
+    doctype_unmeasured(DoctypeRole::MainDocumentRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::ExternalPublic),
+    // Chart rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::ExternalPublic),
+    // Custom XML item rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::ExternalPublic),
+    // Header rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::ExternalPublic),
+    // Footer rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::ExternalPublic),
+    // Endnotes rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::ExternalPublic),
+    // Comments rels (4/4 adverse)
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::InternalEntity),
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::ExternalPublic),
+    // Footnotes rels (Entity/ATTLIST tolerated; SYSTEM/PUBLIC adverse)
+    doctype_tolerated(DoctypeRole::FootnotesRels, DoctypeFormKey::InternalEntity),
+    doctype_tolerated(DoctypeRole::FootnotesRels, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalSystem),
+    doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalPublic),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Acc, classify_doctype_entry, package, resolve_doctype_cell, scan};
+
+    #[test]
+    fn doctype_runtime_resolution_obeys_transplanted_table() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let files: &[(&str, &str)] = &[
+                (
+                    "[Content_Types].xml",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                        r#"<Override PartName="/word/diagrams/layout1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"/>"#,
+                        r#"</Types>"#,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                        r#"</Relationships>"#,
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#,
+                ),
+                (
+                    "word/diagrams/layout1.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?><dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>"#,
+                ),
+            ];
+            for (name, body) in files {
+                z.start_file(*name, opts).unwrap();
+                std::io::Write::write_all(&mut z, body.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let bytes = buf.into_inner();
+        let mut acc = Acc::default();
+        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let mut roles = None;
+        let mut alt_chunk = None;
+        let mut custom_xml = None;
+        let main_role =
+            classify_doctype_entry(&pkg, "word/document.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
+        let layout_role =
+            classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
+        assert!(main_role == Some(DoctypeRole::MainDocument));
+        assert!(layout_role == Some(DoctypeRole::DiagramLayout));
+
+        let orig_main = resolve_doctype_cell(DOCTYPE_CELLS, main_role, scan::DoctypeForm::InternalEntity).unwrap();
+        let orig_layout = resolve_doctype_cell(DOCTYPE_CELLS, layout_role, scan::DoctypeForm::InternalEntity).unwrap();
+        assert_eq!((orig_main.severity(), orig_main.evidence()), (Severity::Error, Evidence::Observed));
+        assert_eq!((orig_layout.severity(), orig_layout.evidence()), (Severity::Warning, Evidence::ByConstruction));
+
+        let transplanted: Vec<DoctypeCell> = DOCTYPE_CELLS
+            .iter()
+            .map(|cell| {
+                if cell.role == DoctypeRole::MainDocument && cell.form == DoctypeFormKey::InternalEntity {
+                    doctype_tolerated(cell.role, cell.form)
+                } else if cell.role == DoctypeRole::DiagramLayout && cell.form == DoctypeFormKey::InternalEntity {
+                    doctype_adverse(cell.role, cell.form)
+                } else {
+                    DoctypeCell { role: cell.role, form: cell.form, disposition: cell.disposition, severity: cell.severity, evidence: cell.evidence }
+                }
+            })
+            .collect();
+        let flipped_main = resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::InternalEntity).unwrap();
+        let flipped_layout = resolve_doctype_cell(&transplanted, layout_role, scan::DoctypeForm::InternalEntity).unwrap();
+        assert_eq!((flipped_main.severity(), flipped_main.evidence()), (Severity::Warning, Evidence::ByConstruction));
+        assert_eq!((flipped_layout.severity(), flipped_layout.evidence()), (Severity::Error, Evidence::Observed));
+        assert!(resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::Other).is_none());
+    }
+}

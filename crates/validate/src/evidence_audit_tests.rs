@@ -15,6 +15,7 @@ use crate::{DOCTYPE_CELLS, DoctypeCell, DoctypeFormKey, DoctypeRole, Evidence, R
 const EVIDENCE_JSON: &str = include_str!("../corpus/evidence.json");
 const EVIDENCE_MD: &str = include_str!("../corpus/EVIDENCE.md");
 const LIB_RS: &str = include_str!("lib.rs");
+const GRADES_RS: &str = include_str!("grades.rs");
 const SCAN_RS: &str = include_str!("scan.rs");
 const PACKAGE_RS: &str = include_str!("package.rs");
 
@@ -221,29 +222,28 @@ pub(crate) fn doctype_form_slug(form: DoctypeFormKey) -> &'static str {
 }
 
 pub(crate) fn doctype_cell_variant(cell: &DoctypeCell) -> String {
-    format!("{}/{}", doctype_role_slug(cell.role), doctype_form_slug(cell.form))
+    format!("{}/{}", doctype_role_slug(cell.role()), doctype_form_slug(cell.form()))
 }
 
 pub(crate) fn collect_live_grades() -> Vec<GradeEntry> {
     let mut out = Vec::new();
     for spec in RULES {
         // XML-DOCTYPE is 100% cell-graded through DOCTYPE_CELLS + XML_DOCTYPE_UNMEASURED;
-        // source_sealing_forbids_unregistered_specs_or_direct_finding_construction verifies zero
-        // Acc::add(&XML_DOCTYPE) call sites.
-        if spec.id == "XML-DOCTYPE" {
+        // XML_DOCTYPE is private inside `mod grades`, so Acc::add(&XML_DOCTYPE) cannot compile.
+        if spec.id() == "XML-DOCTYPE" {
             continue;
         }
-        out.push(GradeEntry { rule: spec.id.to_string(), variant: "default".to_string(), severity: spec.severity, evidence: spec.evidence });
+        out.push(GradeEntry { rule: spec.id().to_string(), variant: "default".to_string(), severity: spec.severity(), evidence: spec.evidence() });
     }
     for &(variant, grade) in SITE_GRADES {
-        out.push(GradeEntry { rule: grade.rule.to_string(), variant: variant.to_string(), severity: grade.severity, evidence: grade.evidence });
+        out.push(GradeEntry { rule: grade.rule().to_string(), variant: variant.to_string(), severity: grade.severity(), evidence: grade.evidence() });
     }
     for cell in DOCTYPE_CELLS {
         out.push(GradeEntry {
             rule: "XML-DOCTYPE".to_string(),
             variant: doctype_cell_variant(cell),
-            severity: cell.severity,
-            evidence: cell.evidence,
+            severity: cell.severity(),
+            evidence: cell.evidence(),
         });
     }
     out
@@ -1001,20 +1001,32 @@ fn live_grade_inventory_enumerates_rules_sites_and_doctype_cells_uniquely() {
 
 #[test]
 fn source_sealing_forbids_unregistered_specs_or_direct_finding_construction() {
+    // Primary sealing is type-real: `RuleSpec`, `SiteGrade`, and `DoctypeCell` live inside the
+    // private `grades` module with private fields and zero constructors exposed outside `grades.rs`.
+    // No other module in the crate (including `lib.rs`, `ownership.rs`, `scan.rs`, `package.rs`)
+    // can compile a `RuleSpec`, `SiteGrade`, or `DoctypeCell` literal. This test adds defense-in-depth
+    // inside `grades.rs` itself and checks `Finding` construction remains sealed to `Acc`.
     let prod_lib = strip_test_modules_and_comments(LIB_RS);
+    let prod_grades = strip_test_modules_and_comments(GRADES_RS);
     let prod_scan = strip_test_modules_and_comments(SCAN_RS);
     let prod_pkg = strip_test_modules_and_comments(PACKAGE_RS);
 
+    assert_eq!(prod_lib.matches("RuleSpec {").count(), 0, "lib.rs must not construct RuleSpec");
     assert_eq!(prod_scan.matches("RuleSpec {").count(), 0, "scan.rs must not construct RuleSpec");
     assert_eq!(prod_pkg.matches("RuleSpec {").count(), 0, "package.rs must not construct RuleSpec");
-    let rule_spec_literals = prod_lib.matches("RuleSpec {").count() - prod_lib.matches("struct RuleSpec {").count();
-    assert_eq!(rule_spec_literals, RULES.len(), "every production RuleSpec literal must be registered in RULES");
+    let rule_spec_literals =
+        prod_grades.matches("RuleSpec {").count() - prod_grades.matches("struct RuleSpec {").count() - prod_grades.matches("impl RuleSpec {").count();
+    assert_eq!(rule_spec_literals, RULES.len(), "every RuleSpec literal in grades.rs must be registered in RULES");
 
+    assert_eq!(prod_lib.matches("SiteGrade {").count(), 0, "lib.rs must not construct SiteGrade");
     assert_eq!(prod_scan.matches("SiteGrade {").count(), 0, "scan.rs must not construct SiteGrade");
     assert_eq!(prod_pkg.matches("SiteGrade {").count(), 0, "package.rs must not construct SiteGrade");
-    let site_grade_literals = prod_lib.matches("SiteGrade {").count() - prod_lib.matches("struct SiteGrade {").count();
-    assert_eq!(site_grade_literals, SITE_GRADES.len(), "every production SiteGrade literal must be registered in SITE_GRADES");
+    let site_grade_literals = prod_grades.matches("SiteGrade {").count()
+        - prod_grades.matches("struct SiteGrade {").count()
+        - prod_grades.matches("impl SiteGrade {").count();
+    assert_eq!(site_grade_literals, SITE_GRADES.len(), "every SiteGrade literal in grades.rs must be registered in SITE_GRADES");
 
+    assert_eq!(prod_grades.matches("Finding {").count(), 0, "grades.rs must not construct Finding directly");
     assert_eq!(prod_scan.matches("Finding {").count(), 0, "scan.rs must not construct Finding directly");
     assert_eq!(prod_pkg.matches("Finding {").count(), 0, "package.rs must not construct Finding directly");
     let finding_literals = prod_lib.matches("Finding {").count() - prod_lib.matches("struct Finding {").count();

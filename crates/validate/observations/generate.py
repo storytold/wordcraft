@@ -363,7 +363,7 @@ def declarations(sources):
     seen_entry_loss = {}
     FIELDS.clear(); FIELDS.update(BASE_FIELDS)
     discover_fields(sources)
-    known_rules=rule_registry(sources['lib.rs'])
+    known_rules=rule_registry(sources['lib.rs']) | rule_registry(sources.get('grades.rs', ''))
     audited = {name: text for name, text in sources.items()
                if not name.endswith('_tests.rs') and name not in {'model.rs','reserved.rs','contracts_generated.rs'}}
     recognized = recognize(audited)
