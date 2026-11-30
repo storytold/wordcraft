@@ -1370,7 +1370,7 @@ fn note_scan_incomplete(part: &str, state: &State, out: &PartScan, scan_complete
         acc.set_incomplete();
     } else if skipped_content && completion_dependent_pending(state) {
         acc.note(format!(
-            "{part} skipped mc:AlternateContent and has pending field/move/bookmark/comment pairing; completion-dependent pairing checks were not run"
+            "{part} contains an element treated as mc:AlternateContent (mc:AlternateContent or AlternateContent of unresolved namespace) whose contents are not scanned for pairing, and has pending field/move/bookmark/comment pairing; completion-dependent pairing checks were not run"
         ));
         acc.set_incomplete();
     }
