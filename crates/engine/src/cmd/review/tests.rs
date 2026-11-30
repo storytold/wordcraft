@@ -1576,10 +1576,9 @@ fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
         assert_eq!(s.doc.revisions[fn_rev as usize].author, "FootnoteOwner");
 
         // Second pass must be idempotent.
-        let revisions_after_first = s.doc.revisions.clone();
+        let after_first = s.doc.clone();
         s.run(cmd, &json!({})).unwrap();
-        assert_eq!(s.doc.revisions, revisions_after_first, "{cmd}: idempotent revision table");
-        assert_eq!(assert_all_revision_refs_valid(&s.doc, &format!("{cmd} repeat")), 4);
+        assert_eq!(s.doc, after_first, "{cmd}: second pass must be a no-op");
     }
 }
 
