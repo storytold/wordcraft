@@ -21,7 +21,7 @@
 //! a grouped or canvas member keeps its own behaviour.
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::overlay::OverlayFit;
+use craft::ui::contract::overlay::{Dismiss, Outside, OverlayFit};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::layout_components::{Row, Stack};
@@ -232,10 +232,16 @@ impl StackDialog for PictureViewer {
         // The viewer opens at nine tenths of the window, centred, and cannot be dragged larger or smaller. The
         // picture pane takes the wheel for zoom, so a wheel over it never scrolls the dialog.
         let size = window_rect(ui.ctx()).size() * 0.9;
-        let mut dialog = Dialog::new(tl!("Picture"))
-            .resizable(false)
-            .initial_focus(Initial::First)
-            .overlay(move |overlay| overlay.fit(OverlayFit::Resizable).min_size(MIN_SIZE).size(size).body_scroll(false));
+        let mut dialog = Dialog::new(tl!("Picture")).resizable(false).initial_focus(Initial::First).overlay(move |overlay| {
+            overlay
+                .fit(OverlayFit::Resizable)
+                .min_size(MIN_SIZE)
+                .size(size)
+                .body_scroll(false)
+                // A press on the scrim closes the viewer, as Word's picture viewer does, instead of
+                // nudging a modal that cannot be dismissed by an outside click.
+                .dismiss(Dismiss::new().outside(Outside::Absorb))
+        });
         if let Some(note) = note {
             dialog = dialog.title_note(note);
         }
@@ -449,6 +455,21 @@ mod tests {
         steps(&mut h, 4);
         let (back, _) = shown_zoom(&h);
         assert!(back < zoomed, "wheel down zooms out: {zoomed} -> {back}");
+    }
+
+    /// A press on the scrim closes the viewer instead of nudging a modal that stays open.
+    #[test]
+    fn a_press_outside_the_viewer_closes_it() {
+        let mut a = app_with_picture("A red rectangle");
+        select_picture(&mut a);
+        a.run("ui.viewPicture", json!({})).unwrap();
+        let mut h = harness(a);
+        assert!(open(&h));
+        let at = Pos2::new(4.0, 4.0);
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        steps(&mut h, 3);
+        assert!(!open(&h), "the outside press closed the viewer");
     }
 
     /// A double-click on the picture inside the viewer closes it, as Word's second double-click
