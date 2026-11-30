@@ -11,7 +11,38 @@ use crate::common::{
     CT_TEMPLATE_MAIN, CT_WEB_SETTINGS, Doc, add_header, claim_entry_method, content_types_xml, corrupt_entry_data, document_xml, ns, rels_xml,
     replace_all, rich_content_types, utf16_le_with_bom,
 };
-use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_bytes, validate_path};
+use wordcraft_validate::{Evidence, Finding, PartCache, Report, Severity, Verdict};
+
+/// One part cache shared by every fixture in this suite, so fixtures from different tests meet in
+/// it the way files of one batch run do (same part names with different bytes, roles or budgets).
+fn shared_cache() -> &'static PartCache {
+    static CACHE: std::sync::OnceLock<PartCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(PartCache::new)
+}
+
+/// Acceptance contract (#8120): every fixture in this suite is validated uncached and twice
+/// through one shared cache, asserting byte-identical JSON reports (verdict, findings, coverage
+/// notes, checks_run) on every pass.
+fn validate_bytes(bytes: &[u8]) -> Report {
+    let plain = wordcraft_validate::validate_bytes(bytes);
+    let want = serde_json::to_string(&plain).unwrap();
+    for pass in 0..2 {
+        let cached = wordcraft_validate::validate_bytes_with_cache(bytes, shared_cache());
+        assert_eq!(want, serde_json::to_string(&cached).unwrap(), "cached pass {pass} must report identically");
+    }
+    plain
+}
+
+/// Path entry point under the same shared-cache equivalence check as [`validate_bytes`].
+fn validate_path(path: &Path) -> std::io::Result<Report> {
+    let plain = wordcraft_validate::validate_path(path)?;
+    let want = serde_json::to_string(&plain).unwrap();
+    for pass in 0..2 {
+        let cached = wordcraft_validate::validate_path_with_cache(path, shared_cache())?;
+        assert_eq!(want, serde_json::to_string(&cached).unwrap(), "cached pass {pass} of {} must report identically", path.display());
+    }
+    Ok(plain)
+}
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
@@ -6116,4 +6147,29 @@ fn coderabbit_doctype_entities_and_unresolved_general_refs() {
     assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
     assert!(report.coverage_notes.iter().any(|note| note.contains("was not expanded")), "{report:?}");
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// Acceptance test (#8120): the entire calibration corpus run twice through one shared PartCache
+/// must produce byte-identical JSON reports (verdict, findings, coverage_notes, checks_run) to
+/// uncached runs, and must record real cache hits and inflate skips across shared parts.
+#[test]
+fn calibration_corpus_shared_cache_matches_uncached_twice() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/calibration");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("docx")))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 20, "expected calibration corpus fixtures, found {}", files.len());
+    let plain: Vec<String> = files.iter().map(|p| serde_json::to_string(&wordcraft_validate::validate_path(p).unwrap()).unwrap()).collect();
+    let cache = PartCache::new();
+    for pass in 0..2 {
+        for (path, want) in files.iter().zip(&plain) {
+            let got = serde_json::to_string(&wordcraft_validate::validate_path_with_cache(path, &cache).unwrap()).unwrap();
+            assert_eq!(&got, want, "pass {pass} diverged on {}", path.display());
+        }
+    }
+    let stats = cache.stats();
+    assert!(stats.hits > 0 && stats.inflate_skips > 0, "expected shared-part hits and inflate skips: {stats:?}");
 }

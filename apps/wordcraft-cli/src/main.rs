@@ -458,10 +458,7 @@ fn script_operand<S: AsRef<OsStr>>(raw: &[S]) -> Option<PathBuf> {
 
 /// All positional operands of `validate`, preserving their native OS paths.
 fn validate_operands<S: AsRef<OsStr>>(raw: &[S], rest: &[String]) -> Vec<PathBuf> {
-    positional_indices(rest, VALIDATE_OPTIONS)
-        .into_iter()
-        .filter_map(|i| raw.get(i + 1).map(|a| PathBuf::from(a.as_ref())))
-        .collect()
+    positional_indices(rest, VALIDATE_OPTIONS).into_iter().filter_map(|i| raw.get(i + 1).map(|a| PathBuf::from(a.as_ref()))).collect()
 }
 
 /// A failed `--strict` export: a strict refusal becomes [`Failure::Strict`] carrying what stderr

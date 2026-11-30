@@ -833,3 +833,173 @@ fn validate_preserves_a_non_unicode_path_without_creating_a_file() {
     assert!(parsed.as_deref().unwrap().to_str().is_none());
     assert_eq!(run(&raw), Err(Failure::Status(3)), "native path reaches I/O handling");
 }
+
+/// Non-Unicode paths survive `validate --jobs N` and multiple-operand batch invocations.
+#[cfg(unix)]
+#[test]
+fn validate_preserves_non_unicode_paths_with_batch_options() {
+    use std::os::unix::ffi::OsStringExt;
+    let first = OsString::from_vec(b"wordcraft-nonexistent-a\xe9.docx".to_vec());
+    let second = OsString::from_vec(b"wordcraft-nonexistent-b\xe9.docx".to_vec());
+    let raw = vec![OsString::from("validate"), OsString::from("--jobs"), OsString::from("2"), first.clone(), second.clone()];
+    let (args_txt, parsed) = text_args(&raw).unwrap();
+    assert_eq!(parsed.as_deref(), Some(Path::new(&first)));
+    let ops = validate_operands(&raw, &args_txt[1..]);
+    assert_eq!(ops, vec![PathBuf::from(&first), PathBuf::from(&second)]);
+}
+
+/// Default batch concurrency is bounded by memory arithmetic (pool size × per-file safety budget),
+/// not by core count alone.
+#[test]
+fn default_jobs_is_bounded_by_memory_arithmetic() {
+    assert_eq!(default_jobs_for(0), 1);
+    assert_eq!(default_jobs_for(1), 1);
+    assert_eq!(default_jobs_for(2), 2);
+    assert_eq!(default_jobs_for(4), VALIDATE_MAX_DEFAULT_JOBS);
+    assert_eq!(default_jobs_for(16), VALIDATE_MAX_DEFAULT_JOBS);
+    assert_eq!(default_jobs_for(64), VALIDATE_MAX_DEFAULT_JOBS);
+    assert!(VALIDATE_MAX_DEFAULT_JOBS * VALIDATE_PER_FILE_BUDGET_MIB <= VALIDATE_DEFAULT_MEMORY_MIB);
+}
+
+/// `--jobs` rejects zero, negative, non-numeric, missing, and duplicate values.
+#[test]
+fn parse_jobs_validates_bounds_and_duplicates() {
+    assert_eq!(parse_jobs(&args(&["a.docx"])), Ok(None));
+    assert_eq!(parse_jobs(&args(&["--jobs", "3", "a.docx"])), Ok(Some(3)));
+    assert!(parse_jobs(&args(&["--jobs", "0", "a.docx"])).is_err());
+    assert!(parse_jobs(&args(&["--jobs", "-2", "a.docx"])).is_err());
+    assert!(parse_jobs(&args(&["--jobs", "abc", "a.docx"])).is_err());
+    assert!(parse_jobs(&args(&["--jobs"])).is_err());
+    assert!(parse_jobs(&args(&["--jobs", "--quiet", "a.docx"])).is_err());
+    assert!(parse_jobs(&args(&["--jobs", "1", "--jobs", "2", "a.docx"])).is_err());
+}
+
+/// Batch operands: directories expand recursively for `*.docx` (case-insensitive), regular files
+/// stay as-is, missing operands become per-file error outcomes, and the work list is sorted.
+#[test]
+fn collect_batch_files_expands_directories() {
+    let scratch = Scratch::new("batch-collect");
+    let root = scratch.0.clone();
+    let dir = root.join("scan");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("b.docx"), b"x").unwrap();
+    std::fs::write(dir.join("a.txt"), b"x").unwrap();
+    std::fs::write(dir.join("sub").join("c.DOCX"), b"x").unwrap();
+    let plain = root.join("plain.docx");
+    std::fs::write(&plain, b"x").unwrap();
+    let (files, errors) = collect_batch_files(&[dir.clone(), plain, dir.join("missing.docx")]);
+    let names: Vec<String> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["plain.docx", "b.docx", "c.DOCX"], "sorted by full path: {files:?}");
+    assert_eq!(errors.len(), 1, "missing operand is an error entry, not an abort");
+}
+
+/// Directory symlinks are never followed during a batch walk so symlink cycles terminate.
+#[cfg(unix)]
+#[test]
+fn collect_batch_files_ignores_directory_symlink_cycles() {
+    let scratch = Scratch::new("batch-cycle");
+    let root = scratch.0.clone();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("one.docx"), b"x").unwrap();
+    std::fs::write(root.join("sub").join("two.docx"), b"x").unwrap();
+    std::os::unix::fs::symlink(&root, root.join("sub").join("loop")).unwrap();
+    std::os::unix::fs::symlink(root.join("sub"), root.join("again")).unwrap();
+    let (files, errors) = collect_batch_files(&[root]);
+    let names: Vec<String> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["one.docx", "two.docx"], "files: {files:?} errors: {errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// An unreadable directory in a batch walk becomes an error outcome, never a silent empty subtree.
+#[cfg(unix)]
+#[test]
+fn collect_batch_files_reports_unreadable_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("batch-unreadable");
+    let root = scratch.0.clone();
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("hidden.docx"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (_files, errors) = collect_batch_files(&[root.clone()]);
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    // Root user can read mode 000 directories; skip assertion only if running as uid 0.
+    if std::fs::read_dir(&locked).is_ok() {
+        assert!(!errors.is_empty() || std::env::var("USER").as_deref() == Ok("root"), "unreadable dir must yield error: {errors:?}");
+    }
+}
+
+/// The batch part cache is enabled unless `WORDCRAFT_VALIDATE_PART_CACHE` is `off` or `0`.
+#[test]
+fn part_cache_switch() {
+    assert!(part_cache_enabled(None));
+    assert!(part_cache_enabled(Some(OsStr::new("on"))));
+    assert!(!part_cache_enabled(Some(OsStr::new("off"))));
+    assert!(!part_cache_enabled(Some(OsStr::new("0"))));
+}
+
+/// The batch exit code is the worst outcome: FAIL (1) > INCOMPLETE (2) > IO error (3) > PASS (0).
+#[test]
+fn batch_exit_code_is_the_worst_outcome() {
+    use wordcraft_validate::{Report, Verdict};
+    let report = |verdict| Report { verdict, findings: vec![], coverage_notes: vec![], checks_run: vec![] };
+    let pass = (PathBuf::from("a.docx"), Ok(report(Verdict::Pass)));
+    let fail = (PathBuf::from("b.docx"), Ok(report(Verdict::Fail)));
+    let incomplete = (PathBuf::from("c.docx"), Ok(report(Verdict::Incomplete)));
+    let error = (PathBuf::from("d.docx"), Err("gone".to_string()));
+    assert_eq!(batch_exit_code(&[pass.clone()]), 0);
+    assert_eq!(batch_exit_code(&[pass.clone(), error.clone()]), 3);
+    assert_eq!(batch_exit_code(&[error.clone(), incomplete.clone()]), 2);
+    assert_eq!(batch_exit_code(&[incomplete, fail, error]), 1);
+}
+
+/// Batch text and JSONL rendering: sorted lines, `--quiet` drops PASS lines in both text and
+/// JSONL modes while keeping total counts in the closing summary.
+#[test]
+fn render_batch_lines_quiet_and_jsonl_summary() {
+    use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict};
+    let report = |verdict, n| Report {
+        verdict,
+        findings: (0..n)
+            .map(|_| Finding { rule: "X", severity: Severity::Error, evidence: Evidence::Observed, part: None, message: "m".to_string() })
+            .collect(),
+        coverage_notes: vec![],
+        checks_run: vec![],
+    };
+    let outcomes = vec![
+        (PathBuf::from("a.docx"), Ok(report(Verdict::Pass, 0))),
+        (PathBuf::from("b.docx"), Ok(report(Verdict::Fail, 2))),
+        (PathBuf::from("c.docx"), Err("no such file or directory".to_string())),
+    ];
+    let text = render_batch(&outcomes, false, false, 0.5);
+    assert!(text.contains("a.docx: PASS (0 findings)"), "{text}");
+    assert!(text.contains("b.docx: FAIL (2 findings)"), "{text}");
+    assert!(text.contains("c.docx: ERROR no such file or directory"), "{text}");
+    assert!(text.contains("3 files: 1 passed, 1 failed, 0 incomplete, 1 errors"), "{text}");
+
+    let quiet = render_batch(&outcomes, true, false, 0.5);
+    assert!(!quiet.contains("a.docx: PASS"), "{quiet}");
+    assert!(quiet.contains("b.docx: FAIL"), "{quiet}");
+    assert!(quiet.contains("c.docx: ERROR"), "{quiet}");
+    assert!(quiet.contains("3 files: 1 passed, 1 failed, 0 incomplete, 1 errors"), "{quiet}");
+
+    let jsonl = render_batch(&outcomes, false, true, 0.25);
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 4, "{jsonl}");
+    let first: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(first["path"], "a.docx");
+    assert_eq!(first["verdict"], "Pass");
+    let third: Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(third["error"], "no such file or directory");
+    let summary: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(summary["summary"]["files"], 3);
+    assert_eq!(summary["summary"]["errors"], 1);
+
+    let quiet_jsonl = render_batch(&outcomes, true, true, 0.25);
+    let quiet_lines: Vec<&str> = quiet_jsonl.lines().collect();
+    assert_eq!(quiet_lines.len(), 3, "quiet JSONL must omit PASS while keeping FAIL, ERROR, and summary: {quiet_jsonl}");
+    let first_q: Value = serde_json::from_str(quiet_lines[0]).unwrap();
+    assert_eq!(first_q["path"], "b.docx");
+    let summary_q: Value = serde_json::from_str(quiet_lines[2]).unwrap();
+    assert_eq!(summary_q["summary"]["passed"], 1);
+}

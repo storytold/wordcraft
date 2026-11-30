@@ -526,15 +526,7 @@ fn cacheable_name(name: &str) -> bool {
 }
 
 /// Decompress one entry within the per-part and package-total byte limits and push it to `entries`.
-fn inflate_entry<R: Read>(
-    f: &mut R,
-    name: String,
-    size: u64,
-    limits: &crate::Limits,
-    total: &mut u64,
-    entries: &mut Vec<Entry>,
-    acc: &mut Acc,
-) {
+fn inflate_entry<R: Read>(f: &mut R, name: String, size: u64, limits: &crate::Limits, total: &mut u64, entries: &mut Vec<Entry>, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*2";

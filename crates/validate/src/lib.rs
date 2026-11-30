@@ -20,10 +20,10 @@ macro_rules! observation_contract {
     (rules: $rules:literal; collections: $collections:literal; scope: $scope:literal;
      loss: $loss:literal; fallback: $fallback:literal; package_loss: $package_loss:literal;) => {};
 }
+mod cache;
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
-mod cache;
 
 // Step 0 of the grammar work: the tables land before any check reads them. This allow is
 // removed when the first grammar rule uses the module.
@@ -9817,5 +9817,444 @@ mod round8_fallback_contributor_tests {
                 assert!(report.findings.iter().any(|f| f.rule == rule), "{report:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod cache_tests {
+    //! Part-cache equivalence and contract tests: validating through a [`PartCache`] must produce
+    //! byte-identical reports to validating without one, never share across any difference in a
+    //! keyed input, never cache media parts, and preserve `check_doctypes` / `owner_roots_supported`
+    //! / `total_bytes` semantics even when decompression is skipped.
+
+    use super::*;
+
+    const CT_RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+    /// Build a zip (deflated unless `stored`) from `(name, bytes)` entries.
+    fn zip_of(entries: &[(String, Vec<u8>)], stored: bool) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        let method = if stored { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            w.start_file(name.as_str(), SimpleFileOptions::default().compression_method(method)).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    /// A package with document, header, styles, theme and footnotes wired through relationships.
+    fn package(body: &str, header: &str, header_ct: &str, styles: &str) -> Vec<(String, Vec<u8>)> {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{header_ct}"/><Override PartName="/word/styles.xml" ContentType="{}"/><Override PartName="/word/theme/theme1.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::STYLES_CONTENT_TYPE,
+            package::THEME_CONTENT_TYPE,
+            package::FOOTNOTES_CONTENT_TYPE
+        );
+        let root = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rH" Type="{REL}/header" Target="header1.xml"/><Relationship Id="rS" Type="{REL}/styles" Target="styles.xml"/><Relationship Id="rT" Type="{REL}/theme" Target="theme/theme1.xml"/><Relationship Id="rF" Type="{REL}/footnotes" Target="footnotes.xml"/></Relationships>"#
+        );
+        let document = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{body}<w:sectPr><w:headerReference w:type="default" r:id="rH"/></w:sectPr></w:body></w:document>"#
+        );
+        let styles = format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}">{styles}</w:styles>"#);
+        let theme = format!(r#"<?xml version="1.0"?><a:theme xmlns:a="{NS_A}" name="T"><a:themeElements/></a:theme>"#);
+        let footnotes = format!(
+            r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#
+        );
+        vec![
+            ("[Content_Types].xml".to_string(), ct.into_bytes()),
+            ("_rels/.rels".to_string(), root.into_bytes()),
+            ("word/document.xml".to_string(), document.into_bytes()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels.into_bytes()),
+            ("word/header1.xml".to_string(), header.as_bytes().to_vec()),
+            ("word/styles.xml".to_string(), styles.into_bytes()),
+            ("word/theme/theme1.xml".to_string(), theme.into_bytes()),
+            ("word/footnotes.xml".to_string(), footnotes.into_bytes()),
+        ]
+    }
+
+    fn header(body: &str) -> String {
+        format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p><w:r><w:t>{body}</w:t></w:r></w:p></w:hdr>"#)
+    }
+
+    const DUP_STYLES: &str = r#"<w:style w:type="paragraph" w:styleId="A"><w:name w:val="A"/></w:style><w:style w:type="paragraph" w:styleId="A"><w:name w:val="B"/></w:style>"#;
+
+    fn json(r: &Report) -> String {
+        serde_json::to_string(r).unwrap()
+    }
+
+    fn assert_equivalent(packages: &[Vec<u8>], limits: Limits) -> PartCache {
+        let cache = PartCache::new();
+        for (i, zip) in packages.iter().enumerate() {
+            let plain = validate_bytes_cached(zip, limits, None);
+            let cached = validate_bytes_cached(zip, limits, Some(&cache));
+            assert_eq!(json(&plain), json(&cached), "package {i} must report identically through the cache");
+        }
+        cache
+    }
+
+    fn set_crc(zip: &[u8], name: &str, crc: u32) -> Vec<u8> {
+        let mut out = zip.to_vec();
+        for (sig, nlen_at, name_at, crc_at) in [([0x50u8, 0x4B, 0x03, 0x04], 26usize, 30usize, 14usize), ([0x50, 0x4B, 0x01, 0x02], 28, 46, 16)] {
+            for i in 0..out.len().saturating_sub(46) {
+                if out[i..i + 4] != sig {
+                    continue;
+                }
+                let nlen = usize::from(u16::from_le_bytes([out[i + nlen_at], out[i + nlen_at + 1]]));
+                if out.get(i + name_at..i + name_at + nlen) == Some(name.as_bytes()) {
+                    out[i + crc_at..i + crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    fn common_replace(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut out = data.to_vec();
+        let mut i = 0;
+        while i + from.len() <= out.len() {
+            if &out[i..i + from.len()] == from {
+                out[i..i + from.len()].copy_from_slice(to);
+                i += from.len();
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Repeated parts (deflated and stored) report identically through the cache, scan-only parts
+    /// skip decompression, and text-read parts (styles) keep their text so cross-part checks run.
+    #[test]
+    fn batch_with_repeated_parts_reports_identically() {
+        for stored in [false, true] {
+            let a = zip_of(&package("<w:p/>", &header("Head \u{1} &#x1;"), package::HEADER_CONTENT_TYPE, DUP_STYLES), stored);
+            let b = zip_of(
+                &package("<w:p><w:r><w:t>other</w:t></w:r></w:p>", &header("Head \u{1} &#x1;"), package::HEADER_CONTENT_TYPE, DUP_STYLES),
+                stored,
+            );
+            for order in [vec![a.clone(), b.clone(), a.clone()], vec![b.clone(), a.clone(), b.clone(), a.clone()]] {
+                let cache = assert_equivalent(&order, Limits::default());
+                let stats = cache.stats();
+                assert!(stats.inflate_skips > 0, "scan-only parts must be served without decompression: {stats:?}");
+                assert!(stats.hits > stats.inflate_skips, "styles must hit with its text kept: {stats:?}");
+                let report = validate_bytes_cached(&a, Limits::default(), Some(&cache));
+                assert!(report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID"));
+                let header_chars =
+                    report.findings.iter().filter(|f| f.rule == "XML-INVALID-CHAR" && f.part.as_deref() == Some("word/header1.xml")).count();
+                assert_eq!(header_chars, 2);
+            }
+        }
+    }
+
+    /// The path entry point reports identically with and without the cache.
+    #[test]
+    fn path_batch_reports_identically() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = zip_of(&package("<w:p/>", &header("Head"), package::HEADER_CONTENT_TYPE, DUP_STYLES), false);
+        let b = zip_of(&package("<w:p><w:r><w:t>x</w:t></w:r></w:p>", &header("Head"), package::HEADER_CONTENT_TYPE, ""), false);
+        for (name, bytes) in [("a.docx", &a), ("b.docx", &b), ("c.docx", &a)] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let cache = PartCache::new();
+        for name in ["a.docx", "b.docx", "c.docx"] {
+            let path = dir.join(name);
+            let plain = validate_path(&path).unwrap();
+            let cached = validate_path_with_cache(&path, &cache).unwrap();
+            assert_eq!(json(&plain), json(&cached), "{name}");
+        }
+        assert!(cache.stats().inflate_skips > 0, "{:?}", cache.stats());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same part name with different bytes never shares across packages or duplicate-name archives.
+    #[test]
+    fn same_name_different_bytes_never_shares() {
+        let one = zip_of(&package("<w:p/>", &header("one"), package::HEADER_CONTENT_TYPE, ""), false);
+        let two = zip_of(&package("<w:p/>", &header("two &#x2;"), package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        validate_bytes_cached(&one, Limits::default(), Some(&cache));
+        let before = cache.stats().hits;
+        let plain = validate_bytes_cached(&two, Limits::default(), None);
+        let cached = validate_bytes_cached(&two, Limits::default(), Some(&cache));
+        assert_eq!(json(&plain), json(&cached));
+        assert!(cached.findings.iter().any(|f| f.rule == "XML-INVALID-CHAR"));
+        assert_eq!(cache.stats().hits - before, 4, "{:?}", cache.stats());
+
+        let mut entries = package("<w:p/>", &header("kept?"), package::HEADER_CONTENT_TYPE, "");
+        entries.push(("word/header1.xmX".to_string(), header("other &#x3;").into_bytes()));
+        let dup = common_replace(&zip_of(&entries, false), b"word/header1.xmX", b"word/header1.xml");
+        let single_a = zip_of(&package("<w:p/>", &header("kept?"), package::HEADER_CONTENT_TYPE, ""), false);
+        let single_b = zip_of(&package("<w:p/>", &header("other &#x3;"), package::HEADER_CONTENT_TYPE, ""), false);
+        for warm in [&single_a, &single_b] {
+            let cache = PartCache::new();
+            validate_bytes_cached(warm, Limits::default(), Some(&cache));
+            let plain = validate_bytes_cached(&dup, Limits::default(), None);
+            let cached = validate_bytes_cached(&dup, Limits::default(), Some(&cache));
+            assert!(plain.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+            assert_eq!(json(&plain), json(&cached));
+        }
+    }
+
+    /// Same bytes under a different role never share (role is keyed in FragKey).
+    #[test]
+    fn same_bytes_different_role_never_shares() {
+        let as_header = zip_of(&package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, ""), false);
+        let as_footer = zip_of(&package("<w:p/>", &header("x"), package::FOOTER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        validate_bytes_cached(&as_header, Limits::default(), Some(&cache));
+        let before = cache.stats().hits;
+        let plain = validate_bytes_cached(&as_footer, Limits::default(), None);
+        let cached = validate_bytes_cached(&as_footer, Limits::default(), Some(&cache));
+        assert_eq!(json(&plain), json(&cached));
+        // header1.xml has Conflicting(Story | ...) vs Story; wait: header rel + footer CT is still Story!
+        // Verify a genuine role change: header CT -> comments CT changes Story to Conflicting(Story|Comments).
+        let as_comments = zip_of(&package("<w:p/>", &header("x"), package::COMMENTS_CONTENT_TYPE, ""), false);
+        let before_c = cache.stats().hits;
+        let plain_c = validate_bytes_cached(&as_comments, Limits::default(), None);
+        let cached_c = validate_bytes_cached(&as_comments, Limits::default(), Some(&cache));
+        assert_eq!(json(&plain_c), json(&cached_c));
+        assert_eq!(cache.stats().hits - before_c, 4, "re-typed part must miss while other 4 hit: {:?}", cache.stats());
+        assert!(cache.stats().hits > before);
+    }
+
+    /// Identical compressed bytes with a corrupted stored CRC never share.
+    #[test]
+    fn crc_near_miss_never_shares() {
+        let good = zip_of(&package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, ""), true);
+        let bad = set_crc(&good, "word/header1.xml", 0xDEAD_BEEF);
+        assert_ne!(good, bad);
+        let cache = assert_equivalent(&[good, bad.clone()], Limits::default());
+        let report = validate_bytes_cached(&bad, Limits::default(), Some(&cache));
+        assert!(report.coverage_notes.iter().any(|n| n.contains("word/header1.xml could not be decompressed")));
+        assert_ne!(report.verdict, Verdict::Pass);
+    }
+
+    /// Keyed scan limits and unknown-entry seed never share; package-level limits do.
+    #[test]
+    fn keyed_limits_and_seed_never_share() {
+        let zip = zip_of(&package(&"<w:p><w:r><w:t>&#x0;</w:t></w:r></w:p>".repeat(6), &header("x"), package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        for limits in [
+            Limits::default(),
+            Limits { findings_per_rule: 2, ..Limits::default() },
+            Limits { events: 40, ..Limits::default() },
+            Limits { notes: 1, ..Limits::default() },
+            Limits { depth: 3, ..Limits::default() },
+            Limits { facts: 1, ..Limits::default() },
+        ] {
+            let before = cache.stats().hits;
+            let plain = validate_bytes_cached(&zip, limits, None);
+            let cached = validate_bytes_cached(&zip, limits, Some(&cache));
+            assert_eq!(json(&plain), json(&cached));
+            assert_eq!(cache.stats().hits, before, "different scan budget must not hit: {limits:?}");
+        }
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+        let e = pkg.entries.iter().find(|e| e.name == "word/styles.xml").unwrap();
+        let (blob, _) = e.blob.as_ref().unwrap();
+        let role = story_roles(&pkg).get("word/styles.xml").copied().unwrap_or_default();
+        let limits = Limits::default();
+        assert!(cache.lookup(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, false), false).is_some());
+        assert!(cache.lookup(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, true), false).is_none());
+        assert!(cache.lookup(blob, "word/Styles.xml", limits.part_bytes, &FragKey::new(role, &limits, false), false).is_none());
+        assert!(cache.lookup(blob, &e.name, limits.part_bytes - 1, &FragKey::new(role, &limits, false), false).is_none());
+    }
+
+    /// Replaying a fragment that crosses `findings_per_rule` and `notes` into a partly-spent
+    /// accumulator produces byte-identical findings and coverage notes (including exact overflow
+    /// note count and truncation marker).
+    #[test]
+    fn replay_into_a_partly_spent_budget_matches() {
+        let limits = Limits { findings_per_rule: 3, notes: 4, ..Limits::default() };
+        let hdr = header("&#x0;").replace("<w:p>", &"<w:p><w:r><w:t>&#x0;</w:t></w:r></w:p><w:p>".repeat(6));
+        let quiet = zip_of(&package("<w:p/>", &hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let noisy = zip_of(&package(&"<w:p><w:r><w:t>&#x0;</w:t></w:r></w:p>".repeat(2), &hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = assert_equivalent(&[quiet, noisy.clone()], limits);
+        assert!(cache.stats().hits > 0, "{:?}", cache.stats());
+        let report = validate_bytes_cached(&noisy, limits, Some(&cache));
+        assert!(report.coverage_notes.iter().any(|n| n.contains("findings were found; further ones were not recorded")));
+        assert_eq!(json(&report), json(&validate_bytes_cached(&noisy, limits, None)));
+    }
+
+    /// A part targeted by a text-reading relationship keeps its decoded text even when its content
+    /// type is scan-only.
+    #[test]
+    fn a_text_read_target_is_never_left_without_text() {
+        let mut entries = package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, DUP_STYLES);
+        for (name, bytes) in entries.iter_mut() {
+            if name == "word/_rels/document.xml.rels" {
+                *bytes = String::from_utf8(bytes.clone()).unwrap().replace(r#"Target="styles.xml""#, r#"Target="header1.xml""#).into_bytes();
+            }
+        }
+        let zip = zip_of(&entries, false);
+        let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+        let hdr = pkg.entries.iter().find(|e| e.name == "word/header1.xml").unwrap();
+        assert!(hdr.cached.is_none() && hdr.decoded.is_some());
+        let doc = pkg.entries.iter().find(|e| e.name == "word/document.xml").unwrap();
+        assert!(doc.cached.is_some() && doc.decoded.is_none());
+    }
+
+    /// Repeated undeclared prefixes are compacted before cache storage.
+    #[test]
+    fn repeated_undeclared_prefixes_are_cached_compacted() {
+        let hdr = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}">{}</w:hdr>"#, "<q:x/>".repeat(50_000));
+        let zip = zip_of(&package("<w:p/>", &hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+        assert!(cache.stats().hits > 0);
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+        let e = pkg.entries.iter().find(|e| e.name == "word/header1.xml").unwrap();
+        let frag = e.cached.as_ref().expect("header served from cache");
+        assert_eq!(frag.scan.unknown_prefixes, vec!["q".to_string()]);
+        assert!(frag.scan.unknown_prefixes.capacity() < 16);
+    }
+
+    /// A zero-byte or exhausted cache retains no unaccounted fragments and changes no reports.
+    #[test]
+    fn a_zero_or_full_cache_retains_no_unaccounted_fragments() {
+        let noisy: String = (0..40).map(|i| format!("<p{i}:x/>")).collect();
+        let mut entries = package("<w:p/>", &header("x"), package::HEADER_CONTENT_TYPE, DUP_STYLES);
+        for k in 0..200 {
+            entries.push((format!("word/extra{k}.xml"), format!(r#"<?xml version="1.0"?><r n="{k}">{noisy}</r>"#).into_bytes()));
+        }
+        let zip = zip_of(&entries, false);
+        let plain = json(&validate_bytes_cached(&zip, Limits::default(), None));
+        for (budget, warm) in [(0usize, false), (16 << 10, true)] {
+            let cache = PartCache::with_budget(budget);
+            if warm {
+                assert_eq!(json(&validate_bytes_cached(&zip, Limits::default(), Some(&cache))), plain);
+                assert!(cache.stats().inserts > 0);
+            }
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+            let roles = story_roles(&pkg);
+            let ready = prepare_scans(&pkg, &roles, acc.limits, acc.unknown_unreadable_seed(), Some(&cache));
+            if warm {
+                assert!(ready.iter().any(Option::is_some));
+            }
+            let unaccounted = ready.iter().flatten().filter(|f| !cache.retains_charged(f)).count();
+            assert_eq!(unaccounted, 0, "budget {budget}: {unaccounted} unaccounted fragments");
+            drop(ready);
+            assert_eq!(json(&validate_bytes_cached(&zip, Limits::default(), Some(&cache))), plain);
+        }
+    }
+
+    /// Concurrent validations sharing one cache scan each unique part identity at most once and
+    /// produce byte-identical reports regardless of thread interleaving.
+    #[test]
+    fn concurrent_validations_through_one_cache_match() {
+        let big = "<w:p><w:r><w:t>the quick brown fox jumps over the lazy dog</w:t></w:r></w:p>".repeat(1500);
+        let packages: Vec<Vec<u8>> = (0..3)
+            .map(|i| {
+                zip_of(
+                    &package(&format!("{big}<w:p><w:r><w:t>{i}</w:t></w:r></w:p>"), &header(&big), package::HEADER_CONTENT_TYPE, DUP_STYLES),
+                    false,
+                )
+            })
+            .collect();
+        let want: Vec<String> = packages.iter().map(|z| json(&validate_bytes_cached(z, Limits::default(), None))).collect();
+        let cache = PartCache::new();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (cache, packages, want) = (&cache, &packages, &want);
+                s.spawn(move || {
+                    for round in 0..3 {
+                        let i = (t + round) % packages.len();
+                        assert_eq!(json(&validate_bytes_cached(&packages[i], Limits::default(), Some(cache))), want[i], "thread {t} round {round}");
+                    }
+                });
+            }
+        });
+        let stats = cache.stats();
+        assert!(stats.hits > 0, "{stats:?}");
+        assert_eq!(stats.inserts, 7, "each unique part identity must be scanned once: {stats:?}");
+    }
+
+    /// `XML-DOCTYPE` and `owner_roots_supported` still run identically when a scan-only part skips
+    /// decompression on a cache hit.
+    #[test]
+    fn doctype_and_owner_root_survive_inflate_skip() {
+        let doc_with_dt = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE document [<!ENTITY x "y">]><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p/><w:sectPr><w:headerReference w:type="default" r:id="rH"/></w:sectPr></w:body></w:document>"#
+        );
+        let hdr_with_dt = format!(r#"<?xml version="1.0"?><!DOCTYPE hdr [<!ENTITY x "y">]><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#);
+        let mut entries = package("<w:p/>", &hdr_with_dt, package::HEADER_CONTENT_TYPE, "");
+        for (name, bytes) in &mut entries {
+            if name == "word/document.xml" {
+                *bytes = doc_with_dt.as_bytes().to_vec();
+            }
+        }
+        let zip = zip_of(&entries, false);
+        let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+        assert!(cache.stats().inflate_skips >= 2, "{:?}", cache.stats());
+        let cached_report = validate_bytes_with_cache(&zip, &cache);
+        let doctypes: Vec<_> = cached_report.findings.iter().filter(|f| f.rule == "XML-DOCTYPE").collect();
+        assert_eq!(doctypes.len(), 2, "both document and header DOCTYPEs must survive inflate-skip: {doctypes:?}");
+    }
+
+    /// Media parts (both standard raster images and files under `word/media/`) are never cached.
+    #[test]
+    fn media_parts_are_never_cached() {
+        let png_sig: Vec<u8> = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        let bad_png: Vec<u8> = b"not a valid png payload at all".to_vec();
+        let make_doc = |body: &str| {
+            let mut entries = package(body, &header("h"), package::HEADER_CONTENT_TYPE, "");
+            entries[0].1 = format!(
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{}"/><Override PartName="/word/theme/theme1.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/></Types>"#,
+                package::MAIN_CONTENT_TYPE,
+                package::HEADER_CONTENT_TYPE,
+                package::STYLES_CONTENT_TYPE,
+                package::THEME_CONTENT_TYPE,
+                package::FOOTNOTES_CONTENT_TYPE
+            )
+            .into_bytes();
+            entries.push(("word/media/image1.png".to_string(), png_sig.clone()));
+            entries.push(("word/media/bad.png".to_string(), bad_png.clone()));
+            entries.push(("word/media/ignored.xml".to_string(), b"<r/>".to_vec()));
+            zip_of(&entries, true)
+        };
+        let a = make_doc("<w:p><w:r><w:t>one</w:t></w:r></w:p>");
+        let b = make_doc("<w:p><w:r><w:t>two</w:t></w:r></w:p>");
+        let cache = assert_equivalent(&[a.clone(), b.clone(), a.clone()], Limits::default());
+        // Only the 5 XML parts per package (4 shared + 2 distinct document.xml = 6) are ever
+        // inserted; none of the 3 media entries enter the cache.
+        assert_eq!(cache.stats().inserts, 6, "media parts must never be inserted into PartCache: {:?}", cache.stats());
+        let plain = validate_bytes(&a);
+        assert!(plain.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"));
+    }
+
+    /// Deferred cache lookup never bypasses `limits.total_bytes`: a package with a smaller
+    /// `total_bytes` than a cached part's recorded decompressed length still reports the budget
+    /// exhaustion identically to uncached validation.
+    #[test]
+    fn deferred_total_bytes_budget_is_not_bypassed() {
+        let big_hdr = header(&"a".repeat(4000));
+        let zip = zip_of(&package("<w:p/>", &big_hdr, package::HEADER_CONTENT_TYPE, ""), false);
+        let cache = PartCache::new();
+        let _ = validate_bytes_with_cache(&zip, &cache);
+        let tight = Limits { total_bytes: 3500, ..Limits::default() };
+        let plain = validate_bytes_cached(&zip, tight, None);
+        let cached = validate_bytes_cached(&zip, tight, Some(&cache));
+        assert_eq!(json(&plain), json(&cached));
+        assert!(
+            cached.coverage_notes.iter().any(|n| n.contains("total limit")),
+            "total_bytes limit note must not be bypassed by cache: {:?}",
+            cached.coverage_notes
+        );
     }
 }

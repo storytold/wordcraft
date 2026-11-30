@@ -525,13 +525,7 @@ impl State {
         let at = match records.iter().position(|r| r.is(&id.blob, &id.name, id.part_bytes)) {
             Some(at) => at,
             None => {
-                records.push(Record {
-                    blob: id.blob.clone(),
-                    name: owned_name,
-                    part_bytes: id.part_bytes,
-                    decompressed_len,
-                    fragments: Vec::new(),
-                });
+                records.push(Record { blob: id.blob.clone(), name: owned_name, part_bytes: id.part_bytes, decompressed_len, fragments: Vec::new() });
                 records.len() - 1
             }
         };
@@ -902,7 +896,15 @@ mod tests {
 
         /// Store `fragment` for `blob` stored as `name`, scanned under `key`, outside the claim
         /// protocol (tests).
-        pub(crate) fn insert(&self, blob: &BlobId, name: &str, part_bytes: u64, decompressed_len: u64, key: FragKey, fragment: &Arc<Fragment>) -> bool {
+        pub(crate) fn insert(
+            &self,
+            blob: &BlobId,
+            name: &str,
+            part_bytes: u64,
+            decompressed_len: u64,
+            key: FragKey,
+            fragment: &Arc<Fragment>,
+        ) -> bool {
             let id = Identity { blob: blob.clone(), name: name.to_string(), part_bytes, key };
             self.state.lock().is_ok_and(|mut state| state.admit(self.budget, &id, decompressed_len, fragment))
         }
@@ -976,9 +978,7 @@ mod tests {
         let key = FragKey::new(PartRole::default(), &limits, false);
         for fulfil in [true, false] {
             let blob = BlobId::of(if fulfil { b"one" } else { b"two" }, zip::CompressionMethod::Stored, 0);
-            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, "p.xml", 1, &key, 0) else {
-                panic!("first sight claims")
-            };
+            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, "p.xml", 1, &key, 0) else { panic!("first sight claims") };
             assert!(matches!(cache.lookup_or_claim(&blob, "p.xml", 1, &key, 0), Some(Lookup::InFlight)));
             std::thread::scope(|s| {
                 let waiter = s.spawn(|| cache.wait_for(&blob, "p.xml", 1, &key).is_some());
@@ -1006,18 +1006,12 @@ mod tests {
         assert_eq!(none.stats().bypassed, 1);
 
         let two = PartCache::with_budget(2 * (MIN_RESERVE + 2 * (std::mem::size_of::<Identity>() + "a.xml".len())));
-        let Some(Lookup::Claimed(a)) = two.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0) else {
-            panic!("room for one")
-        };
-        let Some(Lookup::Claimed(b)) = two.lookup_or_claim(&blob(b"b"), "b.xml", 1, &key, 0) else {
-            panic!("room for two")
-        };
+        let Some(Lookup::Claimed(a)) = two.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0) else { panic!("room for one") };
+        let Some(Lookup::Claimed(b)) = two.lookup_or_claim(&blob(b"b"), "b.xml", 1, &key, 0) else { panic!("room for two") };
         assert!(two.lookup_or_claim(&blob(b"c"), "c.xml", 1, &key, 0).is_none());
         assert!(two.lookup_or_claim(&blob(b"d"), "d.xml", 1, &key, 1 << 30).is_none());
         drop(a);
-        let Some(Lookup::Claimed(c)) = two.lookup_or_claim(&blob(b"c"), "c.xml", 1, &key, 0) else {
-            panic!("dropped claim returns its reservation")
-        };
+        let Some(Lookup::Claimed(c)) = two.lookup_or_claim(&blob(b"c"), "c.xml", 1, &key, 0) else { panic!("dropped claim returns its reservation") };
         assert!(b.fulfil(1, &Arc::new(empty_fragment())));
         drop(c);
         let state = two.state.lock().unwrap();
@@ -1065,9 +1059,7 @@ mod tests {
         let name = format!("{}.xml", "n".repeat(60 << 10));
         for exit in 0..4 {
             let cache = PartCache::with_budget(256 << 10);
-            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &name, 4, &key, 4) else {
-                panic!("one claim fits")
-            };
+            let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &name, 4, &key, 4) else { panic!("one claim fits") };
             assert!(cache.state.lock().unwrap().reserved >= 2 * name.len() + MIN_RESERVE);
             match exit {
                 0 => assert!(claim.fulfil(4, &Arc::new(empty_fragment()))),
