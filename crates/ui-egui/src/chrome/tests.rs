@@ -249,6 +249,37 @@ fn the_status_bar_totals_are_the_word_count_dialogs_numbers() {
     assert_eq!(line(StatusCount::CharactersNoSpaces), "6 of 21 characters (no spaces)");
 }
 
+#[test]
+fn cached_status_count_words_matches_full_counts_across_edits() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "one two"})).unwrap();
+    assert_eq!(a.cached_status_count(StatusCount::Words), 2);
+
+    a.run("text.insert", json!({"text": " three four"})).unwrap();
+    assert_eq!(a.cached_status_count(StatusCount::Words), 4);
+    assert_eq!(a.cached_status_count(StatusCount::Words), a.cached_status_counts().words);
+    assert_eq!(a.cached_status_count(StatusCount::Characters), a.cached_status_counts().chars);
+}
+
+#[test]
+fn previews_style_gallery_reuses_arc_until_styles_change() {
+    let mut a = new_app();
+    let rev = a.session.rev();
+    let first = a.previews.style_gallery(&a.session.doc, rev);
+    let second = a.previews.style_gallery(&a.session.doc, rev);
+    assert!(std::sync::Arc::ptr_eq(&first, &second), "same rev should reuse cached style gallery Arc");
+    assert!(!first.is_empty());
+
+    a.run("text.insert", json!({"text": "changed"})).unwrap();
+    let typed = a.previews.style_gallery(&a.session.doc, a.session.rev());
+    assert!(std::sync::Arc::ptr_eq(&second, &typed), "text edit with identical style sheet reuses gallery Arc");
+
+    a.run("styles.create", json!({"name": "Stage7TestStyle", "fromSelection": false})).unwrap();
+    let updated = a.previews.style_gallery(&a.session.doc, a.session.rev());
+    assert!(!std::sync::Arc::ptr_eq(&typed, &updated), "changing styles refreshes style gallery");
+    assert!(updated.iter().any(|(_, name)| name == "Stage7TestStyle"));
+}
+
 /// The status bar's actions, through its menus by name: the count row sets the unit and is kept between
 /// runs, Overtype switches back to inserting.
 #[test]
@@ -1125,4 +1156,39 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
         _ => false,
     });
     assert!(has_14pt_knob, "Zoom slider should paint a {glyph_md} pt thumb (ControlSize::Md) matching 14 pt IconButton icons inside {slider:?}");
+}
+
+/// The title bar's command search keeps its entries and their index between passes: building the index folds every
+/// command's labels, and an idle window repaints for its caret (#7674). New commands, or another interface language,
+/// build it again.
+#[test]
+fn the_title_bar_search_keeps_its_index_until_the_commands_or_the_language_change() {
+    struct ResetLang;
+    impl Drop for ResetLang {
+        fn drop(&mut self) {
+            crate::i18n::apply_language(crate::i18n::Lang::EN);
+        }
+    }
+    let _reset = ResetLang;
+    let index = |h: &egui_kittest::Harness<'static, WordApp>| {
+        h.state().search_cache.as_ref().map(|cache| std::sync::Arc::clone(&cache.index)).expect("the title bar's search has its index")
+    };
+
+    let mut h = harness(new_app());
+    let built = index(&h);
+    crate::test_harness::frames(&mut h, 4);
+    assert!(std::sync::Arc::ptr_eq(&built, &index(&h)), "idle passes keep the index");
+
+    let same_commands = wordcraft_engine::Registry::new(h.state().session.registry.all().to_vec());
+    h.state_mut().session.registry = std::sync::Arc::new(same_commands);
+    crate::test_harness::frames(&mut h, 1);
+    let rebuilt = index(&h);
+    assert!(!std::sync::Arc::ptr_eq(&built, &rebuilt), "a new command registry builds it again");
+
+    if crate::i18n::catalogs_embedded() {
+        h.state_mut().run("ui.language", json!({"value": "de"})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(crate::i18n::current().code(), "de");
+        assert!(!std::sync::Arc::ptr_eq(&rebuilt, &index(&h)), "another interface language builds it again");
+    }
 }
