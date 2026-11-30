@@ -32,7 +32,7 @@ pub(crate) enum AdmissionStep<'a> {
     /// while more queued directories remain. Callers assessing a multi-part package can defer
     /// continuation until neighbouring parts finish their initial assessments so extra walk work
     /// cannot starve unaffected parts of the package-wide decode budget.
-    Paused(PausedWalk<'a>),
+    Paused(Box<PausedWalk<'a>>),
 }
 
 /// Resumable state of a TIFF directory-graph walk paused at a continuation point.
@@ -84,7 +84,7 @@ pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), C
 /// parts before spending shared budget on continuation work.
 pub(crate) fn start<'a>(bytes: &'a [u8], reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<AdmissionStep<'a>, CodecError> {
     let mut state = init_walk(bytes, ParseOptions::default())?;
-    if state.run_phase1(reserve, true)? { Ok(AdmissionStep::Paused(state)) } else { Ok(AdmissionStep::Done(state.finish_phase2())) }
+    if state.run_phase1(reserve, true)? { Ok(AdmissionStep::Paused(Box::new(state))) } else { Ok(AdmissionStep::Done(state.finish_phase2())) }
 }
 
 fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, CodecError> {
@@ -612,4 +612,67 @@ pub(crate) fn worker_open_bytes(bytes: &[u8], page: &craft_image_codecs::TiffPag
         });
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding 2 (exact two-directory allowance shape): a directory that hits its per-directory
+    /// entry cap counts against `max_ifds`, so a third distinct table beyond the allowance cannot
+    /// be examined or change `Limited` into `MalformedOrCyclic`.
+    #[test]
+    fn directory_count_charges_entry_capped_directory_under_two_directory_allowance() {
+        // Layout:
+        // D0 at 8:   2 entries (SubIFD count=2 -> out-of-line [D1, D2], plus one dummy tag)
+        // D1 at 38:  5 entries (exceeds max_entries=4 -> per-directory BranchBound)
+        // D2 at 104: 2 entries (duplicate tag 40000 -> Malformed if examined)
+        // SubIFD array at 134: [D1, D2]
+        let d0_off = 8u32;
+        let d1_off = d0_off + 2 + 2 * 12 + 4; // 38
+        let d2_off = d1_off + 2 + 5 * 12 + 4; // 104
+        let sub_arr_off = d2_off + 2 + 2 * 12 + 4; // 134
+
+        let build = |duplicate_in_third: bool| {
+            let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+            let push_dir = |buf: &mut Vec<u8>, entries: &[(u16, u16, u32, u32)]| {
+                buf.extend((entries.len() as u16).to_le_bytes());
+                for &(tag, ty, count, val) in entries {
+                    buf.extend(tag.to_le_bytes());
+                    buf.extend(ty.to_le_bytes());
+                    buf.extend(count.to_le_bytes());
+                    buf.extend(val.to_le_bytes());
+                }
+                buf.extend(0u32.to_le_bytes());
+            };
+            push_dir(&mut bytes, &[(330, 4, 2, sub_arr_off), (40001, 4, 1, 0)]);
+            assert_eq!(bytes.len() as u32, d1_off);
+            push_dir(&mut bytes, &[(40010, 4, 1, 0), (40011, 4, 1, 1), (40012, 4, 1, 2), (40013, 4, 1, 3), (40014, 4, 1, 4)]);
+            assert_eq!(bytes.len() as u32, d2_off);
+            let third_tag2 = if duplicate_in_third { 40000 } else { 40002 };
+            push_dir(&mut bytes, &[(40000, 4, 1, 1), (third_tag2, 4, 1, 2)]);
+            assert_eq!(bytes.len() as u32, sub_arr_off);
+            bytes.extend(d1_off.to_le_bytes());
+            bytes.extend(d2_off.to_le_bytes());
+            bytes
+        };
+
+        fn run(bytes: &[u8], max_ifds: usize) -> Admission<'_> {
+            let limits = ParseOptions { max_ifds, max_entries: 4, ..ParseOptions::default() };
+            let mut state = init_walk(bytes, limits).unwrap();
+            let mut reserve = |_: u64| Ok(());
+            state.run_phase1(&mut reserve, false).unwrap();
+            state.finish_phase2()
+        }
+
+        // Under a 2-directory allowance, D0 + entry-capped D1 exhaust `max_ifds`; D2 must stay
+        // unexamined whether or not it carries a duplicate tag.
+        let malformed_third = build(true);
+        let clean_third = build(false);
+        assert!(matches!(run(&malformed_third, 2), Admission::Limited(_)));
+        assert!(matches!(run(&clean_third, 2), Admission::Limited(_)));
+        // Under a 3-directory allowance, D2 IS within budget and its duplicate tag grades MalformedOrCyclic.
+        assert!(matches!(run(&malformed_third, 3), Admission::MalformedOrCyclic(Some(_))));
+        assert!(matches!(run(&clean_third, 3), Admission::Limited(_)));
+    }
 }
