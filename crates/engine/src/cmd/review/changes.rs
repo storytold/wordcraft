@@ -61,9 +61,14 @@ fn resolve_para(
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
+            && crate::cmd::can_remove_para_block(s, story, path);
         if sectioned {
-            s.doc.remove_section_break(path.last());
+            // Removing an entire deleted or rejected empty paragraph drops its section break
+            // without copying that removed section's headers/footers onto the following section.
+            if let Ok(p) = s.doc.para_mut(story, path) {
+                p.section = None;
+                p.touch();
+            }
         }
         if crate::cmd::remove_empty_para(s, story, path)? || crate::cmd::join_next_para(s, story, path)? {
             return Ok(());
