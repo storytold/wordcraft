@@ -1,4 +1,6 @@
 use super::{ArtifactType, BTreeMap, Draw, GraphicKind, ListNumbering, Node, StoryRef, Tag, TagGroup, TagKind};
+use wordcraft_doc::props::VMerge;
+use wordcraft_doc::table::Table;
 
 /// A chart's or diagram's alt text: its own, else what it is ("chart", "diagram").
 pub(crate) fn graphic_alt(alt: &str, kind: GraphicKind) -> &str {
@@ -177,4 +179,93 @@ pub(crate) enum Role {
     Artifact(ArtifactType),
     /// A floating picture (its own Figure).
     Figure,
+}
+
+/// The vertical merges of a table, worked out once for all its cells: for each cell, the rows it
+/// covers as `(first row, that row's cell, row count)`, as `Table::vertical_extent` gives them.
+/// `vertical_extent` walks up and down the column on each call, so asking it for every cell of a
+/// table with long merges takes time growing with the square of its rows; this takes one pass
+/// down the table and one pass up.
+pub(crate) struct Merges {
+    cells: Vec<Vec<(usize, usize, usize)>>,
+}
+
+impl Merges {
+    pub(crate) fn new(table: &Table) -> Self {
+        let rows = &table.rows;
+        // The grid column each cell of each row starts at (increasing along a row).
+        let starts: Vec<Vec<usize>> = rows
+            .iter()
+            .map(|row| {
+                let mut g = row.first_grid();
+                row.cells
+                    .iter()
+                    .map(|cell| {
+                        let at = g;
+                        g = g.saturating_add(cell.span());
+                        at
+                    })
+                    .collect()
+            })
+            .collect();
+        let vmerge = |r: usize, c: usize| rows.get(r).and_then(|row| row.cells.get(c)).map_or(VMerge::None, |x| x.props.vmerge);
+        // The cell of row `r` that starts at grid column `g`, with its merge.
+        let starting = |r: usize, g: usize| -> Option<(usize, VMerge)> {
+            let c = starts.get(r)?.binary_search(&g).ok()?;
+            Some((c, vmerge(r, c)))
+        };
+        // Down: the first row of each cell's merge and that row's cell. A `Continue` cell joins
+        // the cell starting at its grid column in the row above when that one is a `Restart` or
+        // a `Continue` (whose first row is then already known).
+        let mut tops: Vec<Vec<(usize, usize)>> = Vec::with_capacity(rows.len());
+        for (r, row) in starts.iter().enumerate() {
+            let here = row
+                .iter()
+                .enumerate()
+                .map(|(c, &g)| {
+                    if vmerge(r, c) != VMerge::Continue {
+                        return (r, c);
+                    }
+                    match r.checked_sub(1).and_then(|up| Some((up, starting(up, g)?))) {
+                        Some((up, (uc, VMerge::Restart))) => (up, uc),
+                        Some((up, (uc, VMerge::Continue))) => tops.get(up).and_then(|t| t.get(uc)).copied().unwrap_or((r, c)),
+                        _ => (r, c),
+                    }
+                })
+                .collect();
+            tops.push(here);
+        }
+        // Up: how many `Continue` cells follow each cell straight down its grid column.
+        let mut below: Vec<Vec<usize>> = starts.iter().map(|row| vec![0; row.len()]).collect();
+        for r in (0..starts.len()).rev() {
+            let counts: Vec<usize> = starts.get(r).map_or_else(Vec::new, |row| {
+                row.iter()
+                    .map(|&g| match starting(r + 1, g) {
+                        Some((nc, VMerge::Continue)) => below.get(r + 1).and_then(|b| b.get(nc)).map_or(1, |n| n + 1),
+                        _ => 0,
+                    })
+                    .collect()
+            });
+            if let Some(b) = below.get_mut(r) {
+                *b = counts;
+            }
+        }
+        let cells = tops
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&(top, tc)| {
+                        let k = if vmerge(top, tc) == VMerge::None { 1 } else { 1 + below.get(top).and_then(|b| b.get(tc)).copied().unwrap_or(0) };
+                        (top, tc, k)
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { cells }
+    }
+
+    /// The rows cell `c` of row `r` covers: (first row, that row's cell, count).
+    pub(crate) fn extent(&self, r: usize, c: usize) -> Option<(usize, usize, usize)> {
+        self.cells.get(r)?.get(c).copied()
+    }
 }

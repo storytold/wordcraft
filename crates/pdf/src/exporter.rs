@@ -4,7 +4,7 @@ use super::options::{PdfError, PdfOptions};
 use super::paint::{append_path, fill, grown, norm, ok, paint_fill, pdf_line_cap, rect_path, shape_effects, shape_path};
 use super::picture::{Vector, build_vector, load_image, paint_of, vector_picture};
 use super::tags::{
-    ListPlace, PendingItem, Role, Slot, TableSlot, TagEntry, figure_alt, graphic_alt, holds_picture, list_group, list_numbering, slot_in,
+    ListPlace, Merges, PendingItem, Role, Slot, TableSlot, TagEntry, figure_alt, graphic_alt, holds_picture, list_group, list_numbering, slot_in,
 };
 use super::{
     Annotation, Arc, Artifact, ArtifactType, ClKind, ContentTag, DisplayOptions, DocLayout, DocPath, Document, Draw, FaceRef, Fill, FillRule, Font,
@@ -480,12 +480,13 @@ impl Exporter<'_> {
             return Node::Group(TagGroup::with_children(Tag::Div, content));
         };
         use wordcraft_doc::props::VMerge;
+        let merges = Merges::new(table);
         // A cell that continues a vertical merge from the cell above it is part of that cell. A
         // "continue" with nothing to continue above it (malformed, but found in real files) is a
         // cell of its own.
         let covered = |r: usize, c: usize| {
             table.rows.get(r).and_then(|row| row.cells.get(c)).is_some_and(|x| x.props.vmerge == VMerge::Continue)
-                && table.vertical_extent(r, c).is_some_and(|(top, _)| top < r)
+                && merges.extent(r, c).is_some_and(|(top, _, _)| top < r)
         };
         // What a vertically merged cell's later rows hold belongs to the merged cell.
         for (r, row) in table.rows.iter().enumerate() {
@@ -494,8 +495,7 @@ impl Exporter<'_> {
                     continue;
                 }
                 let Some(moved) = cells.remove(&(r, c)) else { continue };
-                let top = table.vertical_extent(r, c).map_or(r, |(top, _)| top);
-                let at = table.cell_at_grid(top, table.grid_col(r, c)).map_or((r, c), |tc| (top, tc));
+                let at = merges.extent(r, c).map_or((r, c), |(top, tc, _)| (top, tc));
                 cells.entry(at).or_default().extend(moved);
             }
         }
@@ -512,9 +512,23 @@ impl Exporter<'_> {
         // A row whose columns are all covered by merges from above has no cell of its own and no
         // `TR`: a merged cell's `RowSpan` counts only the rows that have one. Columns a row leaves
         // out are a cell of their own (an empty one, below), so such a row keeps its `TR`.
-        let has_tr = |r: usize| {
-            let (before, after) = gaps(r);
-            before > 0 || after > 0 || table.rows.get(r).is_some_and(|row| (0..row.cells.len()).any(|c| !covered(r, c)))
+        let has_tr: Vec<bool> = (0..table.rows.len())
+            .map(|r| {
+                let (before, after) = gaps(r);
+                before > 0 || after > 0 || table.rows.get(r).is_some_and(|row| (0..row.cells.len()).any(|c| !covered(r, c)))
+            })
+            .collect();
+        // How many of the rows before each row have a `TR`, so a merged cell's `RowSpan` is one
+        // subtraction.
+        let trs_before: Vec<usize> = std::iter::once(0)
+            .chain(has_tr.iter().scan(0, |n, &tr| {
+                *n += usize::from(tr);
+                Some(*n)
+            }))
+            .collect();
+        let trs_in = |from: usize, to: usize| {
+            let at = |r: usize| trs_before.get(r.min(has_tr.len())).copied().unwrap_or(0);
+            at(to).saturating_sub(at(from))
         };
         let span = |n: usize| NonZeroU32::new(u32::try_from(n).unwrap_or(1)).filter(|n| n.get() > 1);
         let (mut head, mut body) = (Vec::new(), Vec::new());
@@ -533,7 +547,7 @@ impl Exporter<'_> {
                     continue;
                 }
                 let content = cells.remove(&(r, c)).map(|s| self.nodes(s)).unwrap_or_default();
-                let rows = span(table.vertical_extent(r, c).map_or(1, |(_, k)| (r..r + k).filter(|&i| has_tr(i)).count()));
+                let rows = span(merges.extent(r, c).map_or(1, |(_, _, k)| trs_in(r, r + k)));
                 let cols = span(cell.span());
                 let tag: TagKind = if r < heads {
                     Tag::TH(TableHeaderScope::Column).with_row_span(rows).with_col_span(cols).into()
@@ -543,7 +557,7 @@ impl Exporter<'_> {
                 tr.push(Node::Group(TagGroup::with_children(tag, content)));
             }
             // A row whose columns all continue merges from above has no row of its own.
-            if !has_tr(r) {
+            if !has_tr.get(r).copied().unwrap_or(false) {
                 continue;
             }
             if after > 0 {

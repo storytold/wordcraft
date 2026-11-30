@@ -2909,3 +2909,64 @@ fn a_row_with_a_grid_gap_and_a_merge_continuation_keeps_its_row() {
     let raw = String::from_utf8_lossy(&bytes);
     assert!(raw.contains("/RowSpan 2") || raw.contains("/RowSpan/2"), "the merged cell spans both rows");
 }
+
+/// A table's vertical merges worked out in one pass match `Table::vertical_extent` for every
+/// cell, on random tables: merges that restart, continue, start mid-table with nothing above,
+/// and cells that don't line up with the row above (spans, `w:gridBefore`).
+#[test]
+fn merges_match_vertical_extent() {
+    use wordcraft_doc::props::VMerge;
+    use wordcraft_doc::table::Cell;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n) as usize
+    };
+    for _ in 0..500 {
+        let rows = 1 + next(12);
+        let mut t = Table::new(rows, 1, 400.0);
+        for row in &mut t.rows {
+            row.props.grid_before = next(3) as _;
+            row.cells = (0..1 + next(4))
+                .map(|_| {
+                    let mut c = Cell::empty();
+                    c.props.span = 1 + next(2) as u32;
+                    c.props.vmerge = [VMerge::None, VMerge::Restart, VMerge::Continue][next(3)];
+                    c
+                })
+                .collect();
+        }
+        let merges = crate::tags::Merges::new(&t);
+        for (r, row) in t.rows.iter().enumerate() {
+            for c in 0..row.cells.len() {
+                let want = t.vertical_extent(r, c).map(|(top, k)| (top, t.cell_at_grid(top, t.grid_col(r, c)).unwrap_or(c), k));
+                assert_eq!(merges.extent(r, c), want, "row {r} cell {c}");
+            }
+        }
+    }
+}
+
+/// A long table whose columns are merged down all its rows is tagged with each merged cell's
+/// full `RowSpan`. Working out each cell's merge by walking its column took time growing with
+/// the square of the rows: about 1.8 s for this table in a test build, against 0.16 s now.
+#[test]
+fn a_large_table_of_long_merges_is_tagged_with_its_row_spans() {
+    use wordcraft_doc::props::VMerge;
+    let (rows, cols) = (600, 30);
+    let mut t = Table::new(rows, cols, 450.0);
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        // The first column is a cell in every row, so each row keeps its `TR`.
+        for cell in row.cells.iter_mut().skip(1) {
+            cell.props.vmerge = if r == 0 { VMerge::Restart } else { VMerge::Continue };
+        }
+    }
+    t.rows[0].cells[0].blocks = text_cell("Top");
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(t))];
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    let spans = raw.matches("/RowSpan 600").count() + raw.matches("/RowSpan/600").count();
+    assert_eq!(spans, cols - 1, "every merged column is one cell spanning the table's rows");
+}
