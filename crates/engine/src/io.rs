@@ -18,8 +18,12 @@ pub const OPEN_EXTS: &[&str] = &[
     "markdown",
     "html",
     "htm",
+    "mht",
+    "mhtml",
     "rtf",
     "odt",
+    "ott",
+    "fodt",
     "tex",
     "latex",
     "ltx",
@@ -28,7 +32,8 @@ pub const OPEN_EXTS: &[&str] = &[
     "json",
 ];
 /// Formats WordCraft saves (Save As).
-pub const SAVE_EXTS: &[&str] = &["docx", "docm", "dotx", "dotm", "pdf", "txt", "md", "html", "rtf", "odt", "tex", "png", "json", "xml"];
+pub const SAVE_EXTS: &[&str] =
+    &["docx", "docm", "dotx", "dotm", "pdf", "txt", "md", "html", "rtf", "odt", "ott", "fodt", "tex", "png", "json", "xml"];
 
 /// Magic number for ZIP package signatures (used by .docx/.docm/.dotx/.dotm).
 const ZIP_SIG: &[u8] = b"PK\x03\x04";
@@ -48,7 +53,7 @@ pub fn is_word_package(ext: &str) -> bool {
 }
 
 /// How a copy in another format is written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
     /// Print Markup: PDFs show tracked changes marked up and, with `comments`, each page scaled
     /// down beside a markup area with the comments in balloons (page images get the area too);
@@ -61,6 +66,13 @@ pub struct ExportOptions {
     pub word2003: bool,
     /// How digits look in PDFs and page images (the Numeral setting, `System` resolved).
     pub numeral: wordcraft_layout::NumeralMode,
+    /// How tracked changes are marked in PDFs and page images (Track Changes Options): the
+    /// insertion and deletion marks and colours the screen shows (#5232).
+    pub revisions: wordcraft_layout::display::MarkupOptions,
+    /// A PDF or page image is written only if nothing in it is silently missing (a character no
+    /// face can draw, a picture that is missing or can't be decoded); else the save fails with
+    /// `strict: …` (#6005). Ignored for other formats.
+    pub strict: bool,
 }
 
 /// A document password: wiped from memory when dropped, never printed (`Debug` shows `***`).
@@ -127,9 +139,25 @@ pub(crate) fn canonical(_path: &std::path::Path) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Can files with this extension be saved with a password (Word's packages)?
+/// Can files with this extension be saved with a password (Word's packages, ODT)?
 pub fn can_encrypt(name: &str) -> bool {
-    is_word_package(&ext_of(name))
+    let ext = ext_of(name);
+    is_word_package(&ext) || ext == "odt" || ext == "ott"
+}
+
+/// Open a password-protected ODT package (ODF 1.3 Part 2 §3.4). The errors for a missing or
+/// wrong password are the `.docx` reader's texts, so [`needs_password`] and [`wrong_password`]
+/// recognise them.
+fn open_encrypted_odt(bytes: &[u8], password: Option<&str>, page: &wordcraft_doc::SectionProps) -> Result<Document, String> {
+    let pw = password.ok_or_else(|| format!("ODT: {}", wordcraft_docx::PASSWORD_REQUIRED))?;
+    let plain = wordcraft_formats::odt::decrypt(bytes, pw).map_err(|e| match e {
+        wordcraft_formats::odt::CryptError::WrongPassword => format!("ODT: {}", wordcraft_docx::WRONG_PASSWORD),
+        other => other.to_string(),
+    })?;
+    match crate::io_ext::open("odt", &plain, page) {
+        Some(r) => r,
+        None => Err("ODT: no reader".into()),
+    }
 }
 
 /// Finish a document just read from a file: never leave it empty, and bring its unlocked
@@ -231,10 +259,15 @@ fn read_bytes(
 ) -> Result<(Document, bool), String> {
     let ext = ext_of(name);
     if matches!(ext.as_str(), "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot") && wordcraft_docx::is_encrypted(bytes) {
-        let mut doc = wordcraft_docx::read_with_password(bytes, password).map_err(|e| e.to_string())?;
+        let mut doc = read_docx(bytes, password).map_err(|e| e.to_string())?;
         if convert_bijoy {
             normalize_bijoy_fonts(&mut doc);
         }
+        opened(&mut doc);
+        return Ok((doc, true));
+    }
+    if (ext == "odt" || ext == "ott") && wordcraft_formats::odt::is_encrypted(bytes) {
+        let mut doc = open_encrypted_odt(bytes, password, page)?;
         opened(&mut doc);
         return Ok((doc, true));
     }
@@ -260,6 +293,42 @@ fn read_bytes(
     }
     opened(&mut doc);
     Ok((doc, encrypted))
+}
+
+/// Read a Word package (decrypted with `password` if it is encrypted), bringing in its
+/// alternative format chunks (`w:altChunk`) as Word does when it opens one: see [`import_chunk`].
+pub(crate) fn read_docx(bytes: &[u8], password: Option<&str>) -> Result<Document, wordcraft_docx::DocxError> {
+    wordcraft_docx::read_with(bytes, &wordcraft_docx::ReadOptions { password, chunks: Some(&import_chunk) })
+}
+
+/// An alternative format chunk in a format the docx reader leaves to the format importers, as a
+/// document: an MHT web archive, HTML, RTF or plain text, told by its content type, its part's
+/// extension or what it holds. Its pictures fit the text width, as when the file is opened.
+fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
+    use wordcraft_formats::{html, mht, rtf, txt};
+    let full = c.content_type.to_ascii_lowercase();
+    let ct = full.split(';').next().unwrap_or("").trim();
+    let charset = full.split(';').skip(1).find_map(|p| p.trim().strip_prefix("charset=")).map(|v| v.trim_matches('"'));
+    let ext = ext_of(c.part);
+    let b = c.bytes;
+    let mut doc = if matches!(ct, "message/rfc822" | "application/x-mimearchive")
+        || ct.starts_with("multipart/")
+        || matches!(ext.as_str(), "mht" | "mhtml")
+        || mht::is_mht(b)
+    {
+        mht::import(b)
+    } else if ct.contains("rtf") || ext == "rtf" || b.starts_with(b"{\\rtf") {
+        rtf::import(b).ok()?
+    } else if ct.contains("html") || matches!(ext.as_str(), "html" | "htm" | "xhtml") {
+        html::import_page(&html::decode_as(b, charset), &|_| None)
+    } else if ct == "text/plain" || ext == "txt" {
+        txt::import(b)
+    } else {
+        return None;
+    };
+    // shortcut: pictures fit the chunk's default page, not the section it lands in; fit them there if wide pictures in chunks overflow narrow sections.
+    fit_pictures(&mut doc);
+    Some(doc)
 }
 
 /// The narrowest text width of the document's sections, points: what a picture must fit.
@@ -302,7 +371,7 @@ pub(crate) fn fit_pictures(doc: &mut Document) {
 /// Does the file hold a different document format than its Word or RTF extension says? An RTF
 /// file saved as `.doc` (as accounting systems and report generators often save their
 /// documents), a `.docx` package renamed `.doc`, a Word 97-2003 file renamed `.docx`, a Word XML
-/// Document (2003 or Flat OPC) or a web page saved as `.doc` (#2853): Word opens
+/// Document (2003 or Flat OPC) or a web page (HTML or MHT) saved as `.doc` (#2853): Word opens
 /// each by what it holds, so they go through [`open_by_content`] instead of failing.
 fn signature_contradicts(ext: &str, bytes: &[u8]) -> bool {
     let expected = match ext {
@@ -321,6 +390,8 @@ fn signature_contradicts(ext: &str, bytes: &[u8]) -> bool {
         "xml"
     } else if looks_like_web_page(bytes) {
         "html"
+    } else if wordcraft_formats::mht::is_mht(bytes) {
+        "mht"
     } else {
         return false;
     };
@@ -379,9 +450,9 @@ fn open_by_content(
     convert_bijoy: bool,
 ) -> Result<(Document, bool), String> {
     let (mut doc, encrypted) = if bytes.starts_with(OLE_SIG) && wordcraft_docx::is_encrypted(bytes) {
-        (wordcraft_docx::read_with_password(bytes, password).map_err(|e| e.to_string())?, true)
+        (read_docx(bytes, password).map_err(|e| e.to_string())?, true)
     } else if bytes.starts_with(ZIP_SIG) {
-        (wordcraft_docx::read(bytes).map_err(|e| format!("{name}: not a document WordCraft can open ({e})"))?, false)
+        (read_docx(bytes, None).map_err(|e| format!("{name}: not a document WordCraft can open ({e})"))?, false)
     } else if bytes.starts_with(OLE_SIG) {
         open_binary_doc(bytes, password)
             .map_err(|e| if needs_password(&e) || wrong_password(&e) { e } else { format!("{name}: not a document WordCraft can open ({e})") })?
@@ -391,6 +462,9 @@ fn open_by_content(
         (wordcraft_docx::read_xml(bytes).map_err(|e| format!("{name}: {e}"))?, false)
     } else if matches!(ext, "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf") && looks_like_web_page(bytes) {
         let opened = crate::io_ext::open("html", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web pages")));
+        (opened?, false)
+    } else if matches!(ext, "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf") && wordcraft_formats::mht::is_mht(bytes) {
+        let opened = crate::io_ext::open("mht", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web archives")));
         (opened?, false)
     } else if wordcraft_formats::txt::is_text(bytes) {
         (wordcraft_formats::txt::import_on(bytes, page), false)
@@ -429,10 +503,11 @@ pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Resu
 }
 
 /// [`save_bytes`], encrypted with `password` when there is one and the format is a Word package
-/// (other formats are copies and are written as they are).
+/// or OpenDocument text file (.odt, .ott); other formats are copies and are written as they are.
 pub fn save_bytes_with(name: &str, doc: &Document, password: Option<&str>, opts: &ExportOptions) -> Result<Vec<u8>, String> {
     let bytes = save_bytes_opts(name, doc, opts)?;
     match password {
+        Some(pw) if matches!(ext_of(name).as_str(), "odt" | "ott") => wordcraft_formats::odt::encrypt(&bytes, pw).map_err(|e| e.to_string()),
         Some(pw) if can_encrypt(name) => wordcraft_docx::encrypt(&bytes, pw).map_err(|e| e.to_string()),
         _ => Ok(bytes),
     }
@@ -705,6 +780,94 @@ pub fn read_file_head(path: &str, max: u64) -> Result<Vec<u8>, String> {
     Ok(head)
 }
 
+/// Web fallback for [`read_file_capped`] and [`read_file_head`], returning an error explaining
+/// that files are opened through the browser on the web.
+pub fn wasm_read_file_fallback(path: &str) -> Result<Vec<u8>, String> {
+    Err(format!("{path}: files are opened through the browser on the web"))
+}
+
+/// Web fallback for [`read_file_capped`].
+#[cfg(target_arch = "wasm32")]
+pub fn read_file_capped(path: &str, _max: u64, _what: &str) -> Result<Vec<u8>, String> {
+    wasm_read_file_fallback(path)
+}
+
+/// Web fallback for [`read_file_head`].
+#[cfg(target_arch = "wasm32")]
+pub fn read_file_head(path: &str, _max: u64) -> Result<Vec<u8>, String> {
+    wasm_read_file_fallback(path)
+}
+
+/// Classification of file validation errors for configuration settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileCheckError {
+    /// Automation access violation or I/O error.
+    Access(String),
+    /// The target path is a directory instead of a regular file.
+    IsDirectory(String),
+    /// The target path is a symbolic link instead of a regular file.
+    IsSymlink(String),
+    /// The path does not exist or is not a regular file.
+    NotFound(String),
+    /// The file exceeds the permitted size limit.
+    TooLarge(String),
+}
+
+impl std::fmt::Display for FileCheckError {
+    /// Format the file check error message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Access(s) | Self::IsDirectory(s) | Self::IsSymlink(s) | Self::NotFound(s) | Self::TooLarge(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Check that `path` is an accessible regular file within `max` bytes.
+///
+/// Ensures the path is within automation read and write roots, exists, is not a symbolic link,
+/// is not a directory, is a regular writable file, and does not exceed `max` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_regular_file_setting(path: &std::path::Path, max: u64, key: &str) -> Result<(), FileCheckError> {
+    crate::file_access::check_read(&path.to_string_lossy()).map_err(FileCheckError::Access)?;
+    crate::file_access::check_write(&path.to_string_lossy()).map_err(FileCheckError::Access)?;
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err(FileCheckError::Access(format!("{}: {e}", path.display()))),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(FileCheckError::IsSymlink(format!("`{key}`: {} is a symbolic link, not a regular file", path.display())));
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err(FileCheckError::Access(format!("{}: {e}", path.display()))),
+    };
+    if meta.is_dir() {
+        return Err(FileCheckError::IsDirectory(format!("`{key}`: {} is a folder, not a file", path.display())));
+    }
+    if !meta.is_file() {
+        return Err(FileCheckError::NotFound(format!("no file at {}", path.display())));
+    }
+    if meta.len() > max {
+        return Err(FileCheckError::TooLarge(format!("{} is larger than the custom dictionary limit", path.display())));
+    }
+    if meta.permissions().readonly() {
+        return Err(FileCheckError::Access(format!("{}: file is read-only", path.display())));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true);
+    // A named pipe swapped in after the metadata check would block `open`; non-blocking fails it at once.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    open.open(path).map_err(|e| FileCheckError::Access(format!("{}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Web fallback for [`check_regular_file_setting`].
+#[cfg(target_arch = "wasm32")]
+pub fn check_regular_file_setting(path: &std::path::Path, _max: u64, _key: &str) -> Result<(), FileCheckError> {
+    Err(FileCheckError::Access(format!("{}: files are opened through the browser on the web", path.display())))
+}
+
 /// An entry of [`list_dir`]: a file or folder (links followed).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
@@ -751,8 +914,8 @@ pub fn list_dir(path: &std::path::Path, max: usize) -> Result<(Vec<DirEntry>, bo
 #[cfg(not(target_arch = "wasm32"))]
 pub fn package_title(path: &std::path::Path, max_file: u64, max_part: u64) -> Option<String> {
     crate::file_access::check_read(&path.to_string_lossy()).ok()?;
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > max_file {
+    let (file, meta) = open_regular_file(path).ok()?;
+    if meta.len() > max_file {
         return None;
     }
     wordcraft_docx::package_title(std::io::BufReader::new(file), max_part)
@@ -837,8 +1000,22 @@ pub fn save_path_with(path: &std::path::Path, doc: &Document, password: Option<&
     safe_save::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Saves a document to `path` with optional password and export options on web targets.
 #[cfg(target_arch = "wasm32")]
 pub fn save_path_with(path: &std::path::Path, _doc: &Document, _password: Option<&str>, _opts: &ExportOptions) -> Result<(), String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
+}
+
+/// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> {
+    crate::file_access::check_write(&path.to_string_lossy())?;
+    safe_save::write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write `text` to `path` as it is (a Markdown file's own text), as safely as [`save_path_with`].
+#[cfg(target_arch = "wasm32")]
+pub fn save_text_path(path: &std::path::Path, _text: &str) -> Result<(), String> {
     Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
@@ -1420,10 +1597,11 @@ pub fn normalize_bijoy_fonts(doc: &mut Document) {
     }
 
     // Update style sheet default font and any named styles that referenced Bijoy
-    if char_props_has_bijoy(&doc.styles.default_chr) {
-        normalize_bijoy_char_props(&mut doc.styles.default_chr);
+    let styles = std::sync::Arc::make_mut(&mut doc.styles);
+    if char_props_has_bijoy(&styles.default_chr) {
+        normalize_bijoy_char_props(&mut styles.default_chr);
     }
-    for st in &mut doc.styles.styles {
+    for st in &mut styles.styles {
         // Styles whose own chain sets a Bijoy font, by nearest precedence: a style whose own font is
         // Bijoy but whose nearest Latin font is not is English and keeps its font, and a style that sets
         // no font (it shows the defaults, rewritten above) is left without one.
@@ -1529,8 +1707,8 @@ mod tests {
         };
 
         let mut doc = Document::new();
-        doc.styles.styles.push(st1);
-        doc.styles.styles.push(st2);
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(st1);
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(st2);
 
         // Paragraph using ChildBangla with no explicit font or size on runs
         let text = "evsjv‡`k".to_string();
@@ -1598,8 +1776,8 @@ mod tests {
     #[test]
     fn unused_bijoy_style_must_not_convert_plain_text() {
         let mut doc = Document::from_text("Hello world");
-        doc.styles.default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
-        doc.styles.styles.push(wordcraft_doc::Style {
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(wordcraft_doc::Style {
             id: "UnusedBanglaStyle".into(),
             name: "Unused Bangla Style".into(),
             chr: CharProps { font: Some("SutonnyMJ".into()), ..Default::default() },
@@ -1612,8 +1790,8 @@ mod tests {
     #[test]
     fn mixed_english_and_bijoy_import_preserves_english_and_converts_bijoy() {
         let mut doc = Document::default();
-        doc.styles.default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
-        doc.styles.styles.push(wordcraft_doc::Style {
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(wordcraft_doc::Style {
             id: "BanglaStyle".into(),
             name: "Bangla Style".into(),
             chr: CharProps { font: Some("SutonnyMJ".into()), ..Default::default() },
@@ -1644,7 +1822,7 @@ mod tests {
     /// only run, carrying no direct formatting.
     fn document_with_styled_paragraph(styles: Vec<wordcraft_doc::Style>, style_id: &str, text: &str) -> Document {
         let mut doc = Document::new();
-        doc.styles.styles = styles;
+        std::sync::Arc::make_mut(&mut doc.styles).styles = styles;
         let mut p = Paragraph::new();
         p.props.style = Some(style_id.into());
         p.text = text.into();
@@ -1744,7 +1922,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = Document::new();
-        doc.styles.styles = vec![english];
+        std::sync::Arc::make_mut(&mut doc.styles).styles = vec![english];
         let mut p = Paragraph::new();
         p.props.style = Some("English".into());
         p.text = "Hello world".into();
@@ -1827,7 +2005,7 @@ mod tests {
     /// A document whose one paragraph is the pieces joined, one run per piece, with no style.
     fn document_in_runs(pieces: &[(&str, CharProps)]) -> Document {
         let mut doc = Document::new();
-        doc.styles.default_chr = CharProps::default();
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps::default();
         let text: String = pieces.iter().map(|(t, _)| *t).collect();
         let runs = pieces.iter().map(|(t, props)| Run { len: t.len(), props: props.clone() }).collect();
         doc.body = vec![std::sync::Arc::new(Block::Para(Paragraph { text, runs, ..Default::default() }))];
@@ -1897,7 +2075,7 @@ mod tests {
         let a = Style { id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph, based_on: Some("B".into()), ..Default::default() };
         let b = Style { id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph, based_on: Some("A".into()), ..Default::default() };
         let mut doc = document_with_styled_paragraph(vec![a, b], "A", "Hello world");
-        doc.styles.default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
         doc.body.push(std::sync::Arc::new(Block::Para(Paragraph {
             text: "evsjv".into(),
             runs: vec![Run { len: 5, props: sutonny(CharProps::default()) }],
@@ -1920,16 +2098,16 @@ mod tests {
     #[test]
     fn latin_child_style_over_bijoy_ancestor_must_not_convert_plain_text() {
         let mut doc = Document::default();
-        doc.styles.default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
         // Grandparent/parent style has SutonnyMJ
-        doc.styles.styles.push(wordcraft_doc::Style {
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(wordcraft_doc::Style {
             id: "BanglaParent".into(),
             name: "Bangla Parent".into(),
             chr: CharProps { font: Some("SutonnyMJ".into()), ..Default::default() },
             ..Default::default()
         });
         // Child style explicitly overrides font with Latin Calibri
-        doc.styles.styles.push(wordcraft_doc::Style {
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(wordcraft_doc::Style {
             id: "LatinChild".into(),
             name: "Latin Child".into(),
             based_on: Some("BanglaParent".into()),
@@ -1955,16 +2133,16 @@ mod tests {
     #[test]
     fn intervening_latin_parent_breaks_bijoy_inheritance() {
         let mut doc = Document::default();
-        doc.styles.default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
         // Grandparent style has SutonnyMJ
-        doc.styles.styles.push(wordcraft_doc::Style {
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(wordcraft_doc::Style {
             id: "BanglaGrandparent".into(),
             name: "Bangla Grandparent".into(),
             chr: CharProps { font: Some("SutonnyMJ".into()), ..Default::default() },
             ..Default::default()
         });
         // Intervening parent style overrides with Latin Calibri
-        doc.styles.styles.push(wordcraft_doc::Style {
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(wordcraft_doc::Style {
             id: "LatinParent".into(),
             name: "Latin Parent".into(),
             based_on: Some("BanglaGrandparent".into()),
@@ -1972,7 +2150,7 @@ mod tests {
             ..Default::default()
         });
         // Child style specifies no explicit font, inherits from LatinParent
-        doc.styles.styles.push(wordcraft_doc::Style {
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(wordcraft_doc::Style {
             id: "ChildStyle".into(),
             name: "Child Style".into(),
             based_on: Some("LatinParent".into()),
@@ -2368,8 +2546,8 @@ mod tests {
     fn unstyled_paragraph_under_a_bijoy_normal_style_is_decoded() {
         // Word writes no pStyle for Normal paragraphs; the model resolves such a paragraph through Normal.
         let mut doc = Document::new();
-        doc.styles.default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
-        if let Some(normal) = doc.styles.get_mut("Normal") {
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
+        if let Some(normal) = std::sync::Arc::make_mut(&mut doc.styles).get_mut("Normal") {
             normal.chr.font = Some("SutonnyMJ".into());
         }
         let text = "Avgvi †mvbvi evsjv";
@@ -2419,7 +2597,7 @@ mod tests {
         };
         let cs_only = CharProps { font_cs: Some("SutonnyMJ".into()), ..Default::default() };
         let mut doc = Document::new();
-        doc.styles.styles = vec![english];
+        std::sync::Arc::make_mut(&mut doc.styles).styles = vec![english];
         let mut p = Paragraph::new();
         p.props.style = Some("English".into());
         p.text = "Hello world".into();
@@ -2441,7 +2619,7 @@ mod tests {
         // lengths are whatever the file says: here past the end of the text, then short of it.
         for runs in [vec![1, usize::MAX], vec![usize::MAX, usize::MAX], vec![1, 0]] {
             let mut doc = Document::new();
-            doc.styles.default_chr = CharProps::default();
+            std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps::default();
             let runs: Vec<Run> = runs.into_iter().map(|len| Run { len, props: sutonny(CharProps::default()) }).collect();
             doc.body = vec![std::sync::Arc::new(Block::Para(Paragraph { text: "evsjv".into(), runs, ..Default::default() }))];
             normalize_bijoy_fonts(&mut doc);
@@ -2474,8 +2652,8 @@ mod tests {
         };
         let link = Style { id: "Hyperlink".into(), name: "Hyperlink".into(), kind: StyleKind::Character, ..Default::default() };
         let mut doc = Document::new();
-        doc.styles.default_chr = CharProps { font: Some("SutonnyMJ".into()), ..Default::default() };
-        doc.styles.styles = vec![english, link];
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("SutonnyMJ".into()), ..Default::default() };
+        std::sync::Arc::make_mut(&mut doc.styles).styles = vec![english, link];
         let text = "www.example.com";
         let run = CharProps { style: Some("Hyperlink".into()), ..Default::default() };
         let mut p = Paragraph::new();
@@ -2506,7 +2684,7 @@ mod tests {
             ..Default::default()
         };
         let mut doc = document_with_styled_paragraph(vec![mixed], "Mixed", "Hello world");
-        doc.styles.default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("Calibri".into()), ..Default::default() };
         doc.body.push(std::sync::Arc::new(Block::Para(Paragraph {
             text: "evsjv".into(),
             runs: vec![Run { len: 5, props: sutonny(CharProps::default()) }],
@@ -2549,8 +2727,8 @@ mod tests {
         // Latin keystrokes are drawn at the Latin size: Normal sets only the complex-script size (14pt), so the
         // paragraph's text is the defaults' 11pt, less the 2pt.
         let mut doc = Document::new();
-        doc.styles.default_chr = CharProps { font: Some("SutonnyMJ".into()), size: Some(11.0), ..Default::default() };
-        if let Some(normal) = doc.styles.get_mut("Normal") {
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps { font: Some("SutonnyMJ".into()), size: Some(11.0), ..Default::default() };
+        if let Some(normal) = std::sync::Arc::make_mut(&mut doc.styles).get_mut("Normal") {
             normal.chr.size_cs = Some(14.0);
         }
         let text = "evsjv";
@@ -2569,7 +2747,7 @@ mod tests {
         // lost to the run after it.
         let text = "a€b";
         let mut doc = Document::new();
-        doc.styles.default_chr = CharProps::default();
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr = CharProps::default();
         let runs = vec![Run { len: 2, props: sutonny(CharProps::default()) }, Run { len: 2, props: sutonny(CharProps::default()) }];
         doc.body = vec![std::sync::Arc::new(Block::Para(Paragraph { text: text.into(), runs, ..Default::default() }))];
         normalize_bijoy_fonts(&mut doc);

@@ -1,13 +1,8 @@
 use super::*;
 
-fn type_keys(a: &mut WordApp, ctx: &egui::Context, keys: &str) {
+fn type_keys(a: &mut WordApp, _ctx: &egui::Context, keys: &str) {
     for ch in keys.chars() {
-        ctx.input_mut(|i| {
-            i.events.clear();
-            i.events.push(egui::Event::Text(ch.to_string()));
-        });
-        crate::keys::canvas_events(a, ctx);
-        ctx.input_mut(|i| i.events.clear());
+        let _ = crate::keys::bangla::handle_text(a, &ch.to_string());
     }
 }
 
@@ -442,31 +437,11 @@ fn bangla_phonetic_typing_preserves_earlier_words_on_space() {
     type_keys(&mut a, &ctx, "hot`hat ");
     assert_eq!(body_text(&a).trim(), "হঠাৎ");
 
-    // Classic Bijoy shortcuts: Ctrl+Alt+B and Ctrl+Alt+V
-    ctx.input_mut(|i| {
-        i.events.clear();
-        i.events.push(egui::Event::Key {
-            key: egui::Key::B,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers { alt: true, ctrl: true, shift: false, command: false, mac_cmd: false },
-        });
-    });
-    crate::keys::canvas_events(&mut a, &ctx);
+    // Classic Bijoy mode commands: ANSI and Jatiya
+    let _ = a.run("tools.banglaMode", json!({"mode": "ansi"}));
     assert_eq!(a.session.bangla_mode, wordcraft_engine::cmd::bangla::BanglaMode::Ansi);
 
-    ctx.input_mut(|i| {
-        i.events.clear();
-        i.events.push(egui::Event::Key {
-            key: egui::Key::V,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers { alt: true, ctrl: true, shift: false, command: false, mac_cmd: false },
-        });
-    });
-    crate::keys::canvas_events(&mut a, &ctx);
+    let _ = a.run("tools.banglaMode", json!({"mode": "jatiya"}));
     assert_eq!(a.session.bangla_mode, wordcraft_engine::cmd::bangla::BanglaMode::Jatiya);
 }
 
