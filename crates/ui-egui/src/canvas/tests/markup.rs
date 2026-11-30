@@ -423,6 +423,7 @@ fn escape_reverts_a_comment_draft() {
     let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
     click_fast(&mut h, page);
     h.app_frame();
+    assert_eq!(draft_text(h.state()), None, "the draft remains empty after clicking away");
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
 }
 
