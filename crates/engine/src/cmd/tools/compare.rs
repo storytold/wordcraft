@@ -555,6 +555,45 @@ fn compare_last_section(doc: &mut Document, revised_last: &wordcraft_doc::Sectio
     doc.last_section = wordcraft_doc::SectionProps { headers, footers, fmt_change, ..rev_clean };
 }
 
+/// Build a whole-paragraph alternative for tracked section reconciliation: clones `para`,
+/// optionally strips foreign revision metadata (for revised paragraphs), installs `section`, and
+/// marks every run and the paragraph mark via `mark_fn`.
+fn make_para_alt(
+    para: &Paragraph,
+    section: Option<wordcraft_doc::SectionProps>,
+    strip_revs: bool,
+    mark_fn: &dyn Fn(&mut CharProps),
+) -> Arc<Block> {
+    let mut blk = Block::Para(para.clone());
+    if strip_revs {
+        strip_block_revisions(&mut blk);
+    }
+    if let Block::Para(p) = &mut blk {
+        p.section = section.map(Box::new);
+    }
+    Arc::new(mark_block(&blk, mark_fn))
+}
+
+/// Section properties carried by the Accept-only alternative in an empty-carrier relocation
+/// (preserves `orig_s`'s headers/footers and honours `formatting`/`plain_revised`, counting a
+/// setup change in `ctx.changes` when page setup differs).
+fn relocated_accept_section(
+    ctx: &mut DiffCtx<'_>,
+    orig_s: &wordcraft_doc::SectionProps,
+    rev_s: &wordcraft_doc::SectionProps,
+) -> wordcraft_doc::SectionProps {
+    if ctx.plain_revised || !ctx.opts.formatting {
+        return orig_s.clone();
+    }
+    let orig_clean = strip_section(orig_s);
+    let rev_clean = strip_section(rev_s);
+    if orig_clean == rev_clean {
+        return orig_s.clone();
+    }
+    ctx.changes = ctx.changes.saturating_add(1);
+    wordcraft_doc::SectionProps { headers: orig_s.headers, footers: orig_s.footers, fmt_change: None, ..rev_clean }
+}
+
 /// Working state for [`reconcile_section_breaks`].
 struct SectionReconcile<'a> {
     out: Vec<Arc<Block>>,
@@ -566,19 +605,24 @@ struct SectionReconcile<'a> {
 
 impl<'a> SectionReconcile<'a> {
     /// Find the best break-carrying deleted paragraph in the contiguous deleted run right after
-    /// `after`: prefers the first candidate whose headers/footers match `rev_s`, else the first
-    /// break-carrying deleted paragraph (the section `after` originally belonged to).
-    fn find_relocated_deleted(&self, after: usize, rev_s: &wordcraft_doc::SectionProps) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
+    /// `after`: prefers the last candidate whose headers/footers match `rev_s` (so any earlier
+    /// deleted paragraphs stay before the surviving carrier), else the first break-carrying
+    /// deleted paragraph (the section `after` originally belonged to). Also returns the last index
+    /// of that contiguous deleted run.
+    fn find_relocated_deleted(&self, after: usize, rev_s: &wordcraft_doc::SectionProps) -> Option<(usize, &'a wordcraft_doc::SectionProps, usize)> {
         let mut first = None;
+        let mut matched = None;
+        let mut run_end = after;
         for (q, orig_q) in self.origins.iter().enumerate().skip(after + 1) {
             if self.handled.get(q).copied().unwrap_or(true) {
                 break;
             }
             match *orig_q {
                 BlockOrigin::DeletedPara { orig_sec } => {
+                    run_end = q;
                     if let Some(os) = orig_sec {
                         if self.hf_map.section_headers_match(os, rev_s) {
-                            return Some((q, os));
+                            matched = Some((q, os));
                         }
                         first.get_or_insert((q, os));
                     }
@@ -586,13 +630,14 @@ impl<'a> SectionReconcile<'a> {
                 _ => break,
             }
         }
-        first
+        matched.or(first).map(|(q, os)| (q, os, run_end))
     }
 
     /// Dual of [`Self::find_relocated_deleted`] for a break relocated forward onto following
     /// inserted paragraph(s).
     fn find_relocated_inserted(&self, after: usize, orig_s: &wordcraft_doc::SectionProps) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
         let mut first = None;
+        let mut matched = None;
         for (q, orig_q) in self.origins.iter().enumerate().skip(after + 1) {
             if self.handled.get(q).copied().unwrap_or(true) {
                 break;
@@ -601,7 +646,7 @@ impl<'a> SectionReconcile<'a> {
                 BlockOrigin::InsertedPara { rev_sec } => {
                     if let Some(rs) = rev_sec {
                         if self.hf_map.section_headers_match(orig_s, rs) {
-                            return Some((q, rs));
+                            matched = Some((q, rs));
                         }
                         first.get_or_insert((q, rs));
                     }
@@ -609,7 +654,7 @@ impl<'a> SectionReconcile<'a> {
                 _ => break,
             }
         }
-        first
+        matched.or(first)
     }
 
     fn reconcile_rev_only(
@@ -621,30 +666,46 @@ impl<'a> SectionReconcile<'a> {
         rev_para: &Paragraph,
         rev_s: &wordcraft_doc::SectionProps,
     ) {
-        if let Some((t_idx, orig_s)) = self.find_relocated_deleted(idx, rev_s) {
-            let merged = merge_section(doc, ctx, orig_s, rev_s);
-            if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
-                p.section = None;
-                p.mark.ins = None;
-                p.mark.del = Some(ctx.del);
-                p.touch();
-            }
-            if let Some(Block::Para(tp)) = self.out.get_mut(t_idx).map(Arc::make_mut) {
-                tp.mark.del = None;
-                tp.section = Some(Box::new(merged));
-                if rev_para.is_empty() && ctx.opts.formatting {
-                    let old_props = tp.props.formatting();
-                    tp.props = rev_para.props.formatting();
-                    tp.props.fmt_change = fmt_prop_change(doc, ctx, old_props, &tp.props);
-                    let old_mark = tp.mark.formatting();
-                    let mut new_mark = rev_para.mark.formatting();
-                    new_mark.fmt_change = fmt_prop_change(doc, ctx, old_mark, &new_mark);
-                    tp.mark = new_mark;
+        if let Some((t_idx, orig_s, run_end)) = self.find_relocated_deleted(idx, rev_s) {
+            if orig_para.is_empty() || rev_para.is_empty() || t_idx < run_end {
+                // Empty carrier or trailing deleted paragraphs after the matching donor: emit
+                // whole-paragraph alternatives (`orig` deleted, original deleted run kept intact,
+                // `rev` inserted with the surviving section after the run) so neither endpoint
+                // relies on deleting runs out of a surviving empty carrier or removing sectionless
+                // trailing paragraphs before a table, and trailing dropped sections never leak
+                // their headers onto the following section.
+                let accept_sec = relocated_accept_section(ctx, orig_s, rev_s);
+                if let Some(slot) = self.out.get_mut(idx) {
+                    *slot = make_para_alt(orig_para, None, false, &|c| {
+                        c.ins = None;
+                        c.del = Some(ctx.del);
+                    });
                 }
-                tp.touch();
-            }
-            if let Some(flag) = self.handled.get_mut(t_idx) {
-                *flag = true;
+                for flag in self.handled.get_mut(idx + 1..=run_end).into_iter().flatten() {
+                    *flag = true;
+                }
+                if let Some(slot) = self.sentinels.get_mut(run_end) {
+                    *slot = Some(make_para_alt(rev_para, Some(accept_sec), true, &|c| {
+                        c.del = None;
+                        c.ins = Some(ctx.ins);
+                    }));
+                }
+            } else {
+                let merged = merge_section(doc, ctx, orig_s, rev_s);
+                if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
+                    p.section = None;
+                    p.mark.ins = None;
+                    p.mark.del = Some(ctx.del);
+                    p.touch();
+                }
+                if let Some(Block::Para(tp)) = self.out.get_mut(t_idx).map(Arc::make_mut) {
+                    tp.mark.del = None;
+                    tp.section = Some(Box::new(merged));
+                    tp.touch();
+                }
+                if let Some(flag) = self.handled.get_mut(t_idx) {
+                    *flag = true;
+                }
             }
         } else if ctx.plain_revised || !ctx.opts.formatting {
             // Formatting comparison is disabled (or revised is plain text): keep original's
@@ -656,21 +717,22 @@ impl<'a> SectionReconcile<'a> {
                 p.touch();
             }
         } else {
-            // Genuinely added section break on a matched paragraph.
+            // Genuinely added section break on a matched paragraph: emit section-free original
+            // alternative first (always followed by a paragraph so standard removal handles it on
+            // Accept) and section-carrying revised alternative second (removed via the narrow
+            // sectioned-carrier path on Reject, without absorbing into the following section).
             let mapped = self.hf_map.strip_revised_section(rev_s);
-            if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
-                p.section = Some(Box::new(mapped));
-                p.mark.del = None;
-                p.mark.ins = Some(ctx.ins);
-                p.touch();
+            if let Some(slot) = self.out.get_mut(idx) {
+                *slot = make_para_alt(orig_para, None, false, &|c| {
+                    c.ins = None;
+                    c.del = Some(ctx.del);
+                });
             }
-            // If the carrier is empty, this sentinel becomes the surviving paragraph on Reject All,
-            // so copy the original paragraph and mark formatting onto it.
-            let mut sentinel = Paragraph::new();
-            sentinel.props = orig_para.props.formatting();
-            sentinel.mark = CharProps { del: Some(ctx.del), ..orig_para.mark.formatting() };
             if let Some(slot) = self.sentinels.get_mut(idx) {
-                *slot = Some(para_block(sentinel));
+                *slot = Some(make_para_alt(rev_para, Some(mapped), true, &|c| {
+                    c.del = None;
+                    c.ins = Some(ctx.ins);
+                }));
             }
             ctx.changes = ctx.changes.saturating_add(1);
         }
@@ -686,28 +748,45 @@ impl<'a> SectionReconcile<'a> {
         orig_s: &wordcraft_doc::SectionProps,
     ) {
         if let Some((t_idx, rev_s)) = (!ctx.plain_revised).then(|| self.find_relocated_inserted(idx, orig_s)).flatten() {
-            let merged = merge_section(doc, ctx, orig_s, rev_s);
-            if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
-                p.section = None;
-                p.mark.del = None;
-                p.mark.ins = Some(ctx.ins);
-                p.touch();
-            }
-            if let Some(Block::Para(tp)) = self.out.get_mut(t_idx).map(Arc::make_mut) {
-                tp.mark.ins = None;
-                tp.section = Some(Box::new(merged));
-                if orig_para.is_empty() && ctx.opts.formatting {
-                    let old_props = orig_para.props.formatting();
-                    let new_props = tp.props.formatting();
-                    tp.props.fmt_change = fmt_prop_change(doc, ctx, old_props, &new_props);
-                    let old_mark = orig_para.mark.formatting();
-                    let new_mark = tp.mark.formatting();
-                    tp.mark.fmt_change = fmt_prop_change(doc, ctx, old_mark, &new_mark);
+            if orig_para.is_empty() || rev_para.is_empty() {
+                // Empty carrier dual: section-free revised alternative, section-carrying deleted
+                // original alternative, and the inserted break-carrying paragraph intact.
+                let accept_sec = relocated_accept_section(ctx, orig_s, rev_s);
+                if let Some(slot) = self.out.get_mut(idx) {
+                    *slot = make_para_alt(rev_para, None, true, &|c| {
+                        c.del = None;
+                        c.ins = Some(ctx.ins);
+                    });
                 }
-                tp.touch();
-            }
-            if let Some(flag) = self.handled.get_mut(t_idx) {
-                *flag = true;
+                if let Some(slot) = self.sentinels.get_mut(idx) {
+                    *slot = Some(make_para_alt(orig_para, Some(orig_s.clone()), false, &|c| {
+                        c.ins = None;
+                        c.del = Some(ctx.del);
+                    }));
+                }
+                if let Some(Block::Para(tp)) = self.out.get_mut(t_idx).map(Arc::make_mut) {
+                    tp.section = Some(Box::new(accept_sec));
+                    tp.touch();
+                }
+                if let Some(flag) = self.handled.get_mut(t_idx) {
+                    *flag = true;
+                }
+            } else {
+                let merged = merge_section(doc, ctx, orig_s, rev_s);
+                if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
+                    p.section = None;
+                    p.mark.del = None;
+                    p.mark.ins = Some(ctx.ins);
+                    p.touch();
+                }
+                if let Some(Block::Para(tp)) = self.out.get_mut(t_idx).map(Arc::make_mut) {
+                    tp.mark.ins = None;
+                    tp.section = Some(Box::new(merged));
+                    tp.touch();
+                }
+                if let Some(flag) = self.handled.get_mut(t_idx) {
+                    *flag = true;
+                }
             }
         } else if ctx.plain_revised || !ctx.opts.formatting {
             // Keep the original section break untouched without structural marks or changes.
@@ -716,20 +795,21 @@ impl<'a> SectionReconcile<'a> {
                 p.touch();
             }
         } else {
-            // Genuinely removed section break from a matched paragraph.
-            if let Some(Block::Para(p)) = self.out.get_mut(idx).map(Arc::make_mut) {
-                p.section = Some(Box::new(orig_s.clone()));
-                p.mark.ins = None;
-                p.mark.del = Some(ctx.del);
-                p.touch();
+            // Genuinely removed section break from a matched paragraph: emit section-free revised
+            // alternative first (removed by standard `remove_empty_para` on Reject) and
+            // section-carrying original alternative second (removed via the narrow sectioned
+            // carrier path on Accept).
+            if let Some(slot) = self.out.get_mut(idx) {
+                *slot = make_para_alt(rev_para, None, true, &|c| {
+                    c.del = None;
+                    c.ins = Some(ctx.ins);
+                });
             }
-            // If the carrier is empty, this sentinel becomes the surviving paragraph on Accept All,
-            // so copy the revised paragraph and mark formatting onto it.
-            let mut sentinel = Paragraph::new();
-            sentinel.props = rev_para.props.formatting();
-            sentinel.mark = CharProps { ins: Some(ctx.ins), ..rev_para.mark.formatting() };
             if let Some(slot) = self.sentinels.get_mut(idx) {
-                *slot = Some(para_block(sentinel));
+                *slot = Some(make_para_alt(orig_para, Some(orig_s.clone()), false, &|c| {
+                    c.ins = None;
+                    c.del = Some(ctx.del);
+                }));
             }
             ctx.changes = ctx.changes.saturating_add(1);
         }
@@ -757,19 +837,21 @@ impl<'a> SectionReconcile<'a> {
 /// original section structures exactly:
 ///
 /// - Break relocated backward from deleted paragraph(s) onto a preceding matched paragraph
-///   (`#8146`): drop the cloned break from the matched paragraph, mark its paragraph mark deleted,
-///   and keep the single merged break on the matching (or first) deleted break-carrying paragraph
-///   with an unmarked paragraph mark. Accept All deletes the intermediate text and joins the
-///   matched paragraph onto the surviving break (even before a table); Reject All keeps the
-///   matched paragraph break-free and restores the deleted paragraph(s) with their original breaks.
+///   (`#8146`): for non-empty carriers whose matching donor ends the deleted run, drop the cloned
+///   break from the matched paragraph, mark its paragraph mark deleted, and keep the single merged
+///   break on the matching deleted carrier with an unmarked paragraph mark. For empty carriers or
+///   when trailing deleted paragraphs follow the matching donor, emit whole-paragraph alternatives
+///   (`orig` deleted, deleted run intact, `rev` inserted after the run) so empty-carrier
+///   formatting and link-to-previous headers survive both endpoints cleanly.
 /// - Break relocated forward from a matched paragraph onto following inserted paragraph(s): exact
-///   dual using an inserted paragraph mark on the matched paragraph and an unmarked mark carrying
-///   the merged break on the matching (or first) inserted break-carrying paragraph.
+///   dual (in-place unmarked break for non-empty carriers; whole-paragraph alternatives for empty
+///   carriers).
 /// - Break kept on the same matched paragraph (unchanged or `word_diff`): merge section properties
 ///   with `fmt_change`.
-/// - Break genuinely added to or removed from a matched paragraph: track with a paired empty
-///   sentinel paragraph (carrying the surviving endpoint's paragraph and mark formatting) so
-///   Accept All and Reject All add/remove the break cleanly.
+/// - Break genuinely added to or removed from a matched paragraph: emit paired whole-paragraph
+///   alternatives with the section-free alternative first and the section-carrying alternative
+///   second so Accept All and Reject All add/remove the break cleanly even before a table or at
+///   story end.
 fn reconcile_section_breaks(
     doc: &mut Document,
     out: Vec<Arc<Block>>,
