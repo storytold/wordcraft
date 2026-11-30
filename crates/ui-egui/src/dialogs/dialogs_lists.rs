@@ -152,6 +152,19 @@ impl LevelForm {
         }
     }
 
+    /// A number-style selection updates the format and its number text.
+    fn select_format(&mut self, k: &str, i: usize) {
+        if self.format != k {
+            self.custom_format.clear();
+        }
+        if k == "bullet" {
+            self.text = "•".into();
+        } else if self.format == "bullet" || !self.text.contains('%') {
+            self.text = format!("%{}.", i + 1);
+        }
+        self.format = k.to_string();
+    }
+
     /// The level as `list.define` takes it.
     pub fn params(&self, i: usize) -> Value {
         json!({
@@ -388,13 +401,7 @@ fn number_format(ui: &mut Ui, l: &mut LevelForm, i: usize, styles: &[(String, St
         .collect();
     let current = STYLES.iter().position(|(k, _)| *k == l.format);
     if let Some((k, _)) = pick(ui, "number-style", word(tl!("Number style for this level:")), &names, current, true).and_then(|at| STYLES.get(at)) {
-        // A new style puts this level's number in the text if it had none (a bullet its character).
-        if *k == "bullet" {
-            l.text = "•".into();
-        } else if l.format == "bullet" || !l.text.contains('%') {
-            l.text = format!("%{}.", i + 1);
-        }
-        l.format = k.to_string();
+        l.select_format(k, i);
     }
     let level_name = |n: usize| word(crate::i18n::fmt(tl!("Level {n}"), &[("n", &n.to_string())]));
     if i > 0 {
@@ -701,6 +708,20 @@ mod tests {
     /// handled its request, so the dialog is already open and a second `open` would stack another on it).
     fn opened(app: &WordApp, key: &str) -> craft::ui::dialog::DialogId {
         app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some(key)).map(|d| d.id).expect("the command opened the dialog")
+    }
+
+    #[test]
+    fn changing_number_style_back_does_not_restore_custom_format() {
+        let mut l = super::LevelForm::read(0, &json!({"format":"decimal", "text":"[%1]", "customFormat":"0001, 0002, 0003, ..."}));
+        assert_eq!(l.params(0)["customFormat"], "0001, 0002, 0003, ...");
+        l.start = 2;
+        assert_eq!(l.params(0)["customFormat"], "0001, 0002, 0003, ...", "unrelated edits keep the pattern");
+        l.select_format("decimal", 0);
+        assert_eq!(l.params(0)["customFormat"], "0001, 0002, 0003, ...", "same selection keeps the pattern");
+        l.select_format("lowerLetter", 0);
+        assert!(l.params(0)["customFormat"].is_null());
+        l.select_format("decimal", 0);
+        assert!(l.params(0)["customFormat"].is_null(), "returning to the original format must not restore the pattern");
     }
 
     /// #328: the ribbon opens Define New Multilevel List; OK defines the list and numbers the
