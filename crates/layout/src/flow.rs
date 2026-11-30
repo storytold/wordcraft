@@ -405,15 +405,21 @@ impl<'a> Flow<'a> {
         let closes_page = pb.next_starts_page && self.p.section.is_some();
         let need = height
             + if rp.keep_next && !closes_page {
-                let kept = (rp.style.clone(), rp.contextual_spacing, rp.space_after, rp.after_auto, self.label.is_some());
+                // A paragraph ending in a page-break mark leaves no space after (`finish`).
+                let after = if break_mark { 0.0 } else { rp.space_after };
+                let kept = (rp.style.clone(), rp.contextual_spacing, after, rp.after_auto, self.label.is_some());
                 next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone(), kept)
             } else {
                 0.0
             };
-        // (Against the whole column: balanced columns grow to hold it.)
+        // (Against the whole column: balanced columns grow to hold it.) When the paragraph and what
+        // it keeps with can't fit even an empty column, keep lines together still holds on its
+        // own: the paragraph moves whole if only its own lines fit there.
+        let room = pb.next_room(self.body_top);
+        let need = if need > room && rp.keep_lines { height } else { need };
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
-        if pb.y + need > pb.bottom + 0.01 && (!pb.fresh() || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) {
+        if pb.y + need > pb.bottom + 0.01 && (!pb.fresh() || Self::strict_widow_control(ctx, pb)) && need <= room {
             pb.advance(self.block, self.body_top);
             unjoin(ctx, self.p);
             pb.y += rp.space_before.min(0.0);
