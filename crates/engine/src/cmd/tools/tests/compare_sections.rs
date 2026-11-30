@@ -1079,3 +1079,138 @@ fn header_table_grid_width_change_adopts_revised_header_on_deleted_owner() {
     };
     assert_eq!(rej_tbl.grid, vec![100.0, 200.0], "Reject All must restore original column widths");
 }
+
+/// #6276 finding 2: moving an inline section break from paragraph A to paragraph B (and adding an
+/// inline section break to an existing paragraph) must track the added break as an insertion, count
+/// a change, and reproduce revised on Accept All and original on Reject All.
+#[test]
+fn moved_and_added_inline_section_break_roundtrips_accept_and_reject() {
+    let tmp = TempTestDir::new("wc-cmp-6276-moved-inline");
+
+    // Case A: inline section break moves from paragraph A to paragraph B.
+    let mut base = Document::new();
+    let h0 = add_hf(&mut base, false, "Section Zero Header");
+    let h1 = add_hf(&mut base, false, "Section One Header");
+    let s0 = SectionProps { headers: HeaderSet { default: Some(h0), ..Default::default() }, ..SectionProps::default() };
+    let mut pa = Paragraph::with_text("Alpha", CharProps::default());
+    pa.section = Some(Box::new(s0));
+    base.body = vec![Arc::new(Block::Para(pa)), text_para("Beta"), text_para("Gamma")];
+    base.last_section.headers.default = Some(h1);
+
+    let mut rev = Document::new();
+    let rh0 = add_hf(&mut rev, false, "Section Zero Header");
+    let rh1 = add_hf(&mut rev, false, "Section One Header");
+    let rs0 = SectionProps { headers: HeaderSet { default: Some(rh0), ..Default::default() }, ..SectionProps::default() };
+    let mut pb = Paragraph::with_text("Beta", CharProps::default());
+    pb.section = Some(Box::new(rs0));
+    rev.body = vec![text_para("Alpha"), Arc::new(Block::Para(pb)), text_para("Gamma")];
+    rev.last_section.headers.default = Some(rh1);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "moved", base.clone(), &rev);
+    for (label, doc) in [("moved-mem", &compared), ("moved-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        // The added break on Beta must be tracked (carried on an inserted separator paragraph).
+        assert!(
+            doc.body.iter().any(|b| b.as_para().is_some_and(|p| p.is_empty() && p.section.is_some() && p.mark.ins.is_some())),
+            "{label}: added inline section break must be tracked with ins"
+        );
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "moved", reopened.clone(), true);
+    assert_eq!(accepted.body.len(), 3, "Accept All preserves 3-paragraph body");
+    assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+    assert_eq!(accepted.sections().len(), 2, "Accept All has 2 sections");
+    assert!(accepted.body[0].as_para().unwrap().section.is_none(), "Accept All removes break from Alpha");
+    assert!(accepted.body[1].as_para().unwrap().section.is_some(), "Accept All places break on Beta");
+    assert!(accepted.body[2].as_para().unwrap().section.is_none(), "Gamma has no break");
+    assert_no_dangling_or_orphaned_hf(&accepted, "moved-acc");
+    assert_part_live(&accepted, accepted.sections()[0].1.headers.default.unwrap(), "Section Zero Header", "moved-acc-h0");
+    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "Section One Header", "moved-acc-h1");
+
+    let rejected = resolve_and_roundtrip(&tmp, "moved", reopened, false);
+    assert_eq!(rejected.body.len(), 3, "Reject All preserves 3-paragraph body");
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert_eq!(rejected.sections().len(), 2, "Reject All restores 2 sections (not 3)");
+    assert!(rejected.body[0].as_para().unwrap().section.is_some(), "Reject All restores break on Alpha");
+    assert!(rejected.body[1].as_para().unwrap().section.is_none(), "Reject All removes added break from Beta");
+    assert!(rejected.body[2].as_para().unwrap().section.is_none(), "Gamma has no break");
+    assert_no_dangling_or_orphaned_hf(&rejected, "moved-rej");
+    assert_part_live(&rejected, rejected.sections()[0].1.headers.default.unwrap(), "Section Zero Header", "moved-rej-h0");
+    assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "Section One Header", "moved-rej-h1");
+
+    // Case B: adding an inline section break to the sole (trailing) paragraph counts a change and
+    // round-trips both Accept All and Reject All without leaving a stray empty paragraph.
+    let mut base_add = Document::new();
+    base_add.body = vec![text_para("Only")];
+
+    let mut rev_add = Document::new();
+    let mut p_only = Paragraph::with_text("Only", CharProps::default());
+    p_only.section = Some(Box::new(SectionProps::default()));
+    rev_add.body = vec![Arc::new(Block::Para(p_only))];
+
+    let rev_add_path = tmp.path("add-inline-rev.docx");
+    crate::io::save_path(&rev_add_path, &rev_add).unwrap();
+    let mut s = Session::new(base_add.clone());
+    let res = s.run("review.compare", &json!({"path": rev_add_path.to_string_lossy(), "showIn": "new"})).unwrap();
+    assert!(res["changes"].as_u64().unwrap_or(0) >= 1, "adding an inline section break must count as a change");
+
+    let cmp_path = tmp.path("add-inline-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let reopened_add = crate::io::open_path(&cmp_path).unwrap();
+
+    let acc_add = resolve_and_roundtrip(&tmp, "add-inline", reopened_add.clone(), true);
+    assert_eq!(acc_add.body.len(), 1);
+    assert_eq!(acc_add.body[0].as_para().unwrap().plain_text(), "Only");
+    assert!(acc_add.body[0].as_para().unwrap().section.is_some(), "Accept All keeps added break on Only");
+    assert_eq!(acc_add.sections().len(), 2);
+
+    let rej_add = resolve_and_roundtrip(&tmp, "add-inline", reopened_add, false);
+    assert_eq!(rej_add.body.len(), 1);
+    assert_eq!(rej_add.body[0].as_para().unwrap().plain_text(), "Only");
+    assert!(rej_add.body[0].as_para().unwrap().section.is_none(), "Reject All removes added break from Only");
+    assert_eq!(rej_add.sections().len(), 1);
+}
+
+/// #6276: Final-section `sectPrChange` recorded when the original final section is deleted must
+/// honour `formatting: false` (no `fmt_change` or `Format` revision) while continuing to track it
+/// when `formatting: true`.
+#[test]
+fn deleted_final_section_respects_formatting_option_for_sect_pr_change() {
+    let tmp = TempTestDir::new("wc-cmp-6276-sectpr-fmt-opt");
+
+    let mut base = Document::new();
+    let h0 = add_hf(&mut base, false, "Keep Header");
+    let h1 = add_hf(&mut base, false, "Drop Header");
+    let s0 = SectionProps { title_page: true, headers: HeaderSet { default: Some(h0), ..Default::default() }, ..SectionProps::default() };
+    base.body = vec![text_para("Section one."), break_para(s0), text_para("Section two.")];
+    base.last_section = SectionProps { title_page: false, headers: HeaderSet { default: Some(h1), ..Default::default() }, ..SectionProps::default() };
+
+    let mut rev = Document::new();
+    let rh0 = add_hf(&mut rev, false, "Keep Header");
+    rev.body = vec![text_para("Section one."), text_para("Section two.")];
+    rev.last_section = SectionProps { title_page: true, headers: HeaderSet { default: Some(rh0), ..Default::default() }, ..SectionProps::default() };
+
+    let rev_path = tmp.path("sectpr-fmt-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    // With formatting: false, no sectPrChange or Format revision is recorded.
+    let mut s_off = Session::new(base.clone());
+    s_off.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "formatting": false, "showIn": "new"})).unwrap();
+    assert!(s_off.doc.last_section.fmt_change.is_none(), "formatting:false must not record final-section sectPrChange");
+    assert!(!s_off.doc.revisions.iter().any(|r| r.kind == RevisionKind::Format), "formatting:false must not create a Format revision");
+    assert!(s_off.doc.last_section.title_page, "last_section still adopts surviving title_page=true");
+    assert_part_wholly_deleted(&s_off.doc, s_off.doc.last_section.headers.default.unwrap(), "fmt-off-drop");
+    let acc_off = resolve_and_roundtrip(&tmp, "fmt-off", s_off.doc, true);
+    assert_eq!(acc_off.sections().len(), 1);
+    assert!(acc_off.last_section.title_page);
+    assert_part_live(&acc_off, acc_off.last_section.headers.default.unwrap(), "Keep Header", "fmt-off-acc");
+
+    // With formatting: true, sectPrChange is recorded and round-trips Accept/Reject.
+    let (_, reopened_on) = compare_and_roundtrip(&tmp, "fmt-on", base, &rev);
+    assert!(reopened_on.last_section.fmt_change.as_ref().is_some_and(|ch| !ch.old.title_page));
+    assert!(reopened_on.revisions.iter().any(|r| r.kind == RevisionKind::Format));
+    let acc_on = resolve_and_roundtrip(&tmp, "fmt-on", reopened_on.clone(), true);
+    assert!(acc_on.last_section.title_page);
+    let rej_on = resolve_and_roundtrip(&tmp, "fmt-on", reopened_on, false);
+    assert!(!rej_on.last_section.title_page);
+}

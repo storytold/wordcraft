@@ -435,6 +435,11 @@ fn merge_matched_section(doc: &mut Document, sa: &SectionProps, sb: &SectionProp
 /// Reject All drops the separator and restores the break on `p` itself, while Accept All joins `p`
 /// with the separator (absorbing `sa` into the following section without merging the next
 /// surviving paragraph into `p`).
+///
+/// Symmetrically, when `pb` adds an inline section break to a paragraph `pa` that had none, marks
+/// `p`'s paragraph mark deleted and returns a trailing empty separator paragraph carrying the
+/// inserted break with an inserted paragraph mark: Accept All joins `p` with the separator (placing
+/// the break on `p` itself), while Reject All drops the separator and leaves `p` without a break.
 fn apply_matched_section(
     doc: &mut Document,
     pa: &Paragraph,
@@ -466,8 +471,17 @@ fn apply_matched_section(
             Some(sep)
         }
         (None, Some(sb)) => {
-            p.section = Some(Box::new(sanitize_inserted_section(sb)));
-            None
+            p.section = None;
+            p.mark.ins = None;
+            p.mark.del = Some(ctx.del);
+            let mut sep = Paragraph::new();
+            sep.props = pb.props.formatting();
+            sep.mark = CharProps { ins: Some(ctx.ins), ..strip_char_revisions(&pb.mark) };
+            sep.section = Some(Box::new(sanitize_inserted_section(sb)));
+            if count_change {
+                ctx.changes = ctx.changes.saturating_add(1);
+            }
+            Some(sep)
         }
         (None, None) => {
             p.section = None;
@@ -1330,13 +1344,13 @@ fn reconcile_deleted_sections(
         if old_last_stripped != new_last_stripped {
             let headers = doc.last_section.headers;
             let footers = doc.last_section.footers;
-            let fmt_rev = format_revision(doc, ctx.author, ctx.date);
-            doc.last_section = SectionProps {
-                headers,
-                footers,
-                fmt_change: wordcraft_doc::props::PropChange::boxed(fmt_rev, old_last_stripped),
-                ..new_last_stripped
+            let fmt_change = if ctx.opts.formatting {
+                let fmt_rev = format_revision(doc, ctx.author, ctx.date);
+                wordcraft_doc::props::PropChange::boxed(fmt_rev, old_last_stripped)
+            } else {
+                None
             };
+            doc.last_section = SectionProps { headers, footers, fmt_change, ..new_last_stripped };
         }
     }
 }
