@@ -1504,3 +1504,175 @@ fn compare_ruby_base_respects_case_and_whitespace_options_in_word_diff() {
         assert_eq!(doc_rt.body[0].as_para().unwrap().objects.len(), 2, "{tag}: reading change must diff Ruby in word_diff");
     }
 }
+
+fn para_with_surrounding_text_and_ruby(prefix: &str, obj: InlineObject, suffix: &str) -> Paragraph {
+    let mut p = Paragraph::with_text(prefix, CharProps::default());
+    let at = p.len();
+    p.insert_object(at, obj, &CharProps::default()).unwrap();
+    if !suffix.is_empty() {
+        let end = p.len();
+        p.insert_text(end, suffix, &CharProps::default()).unwrap();
+    }
+    p
+}
+
+fn plain_text_after_review_cmd(doc: &Document, cmd: &str) -> String {
+    let mut s = Session::new(doc.clone());
+    s.run(cmd, &json!({})).unwrap();
+    assert_all_revision_indices_valid(&s.doc);
+    s.doc.body[0].as_para().unwrap().plain_text()
+}
+
+/// #8049 fix round 2: with `whiteSpace=false`, a leading or trailing space on a Ruby base that
+/// separates the base from adjacent text is preserved in comparison keys so `word_diff` and
+/// `same_objects` track the change and Reject restores the original word boundary.
+#[test]
+fn compare_ruby_boundary_space_preserved_when_separating_adjacent_text() {
+    // 1. Thread 4734671437: leading space on Ruby base separating it from prefix text in word_diff.
+    let (_, doc_lead) = compare_ruby_docs(
+        "ruby-boundary-lead-wd",
+        para_with_prefix_and_ruby("Before", ruby_with_text(" A", "read", false)),
+        para_with_prefix_and_ruby("After", ruby_with_text("A", "read", false)),
+        json!({"whiteSpace": false}),
+    );
+    assert_eq!(doc_lead.body[0].as_para().unwrap().objects.len(), 2, "leading boundary space change must be tracked");
+    assert_eq!(plain_text_after_review_cmd(&doc_lead, "review.rejectAll"), "Before A", "Reject must restore 'Before A'");
+    assert_eq!(plain_text_after_review_cmd(&doc_lead, "review.acceptAll"), "AfterA", "Accept must yield 'AfterA'");
+
+    // 2. Symmetric trailing boundary space separating Ruby base from following text in word_diff.
+    let (_, doc_trail) = compare_ruby_docs(
+        "ruby-boundary-trail-wd",
+        para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), "Before"),
+        para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), "After"),
+        json!({"whiteSpace": false}),
+    );
+    assert_eq!(doc_trail.body[0].as_para().unwrap().objects.len(), 2, "trailing boundary space change must be tracked");
+    assert_eq!(plain_text_after_review_cmd(&doc_trail, "review.rejectAll"), "A Before", "Reject must restore 'A Before'");
+    assert_eq!(plain_text_after_review_cmd(&doc_trail, "review.acceptAll"), "AAfter", "Accept must yield 'AAfter'");
+
+    // 3. same_objects path: moving a boundary space across the Ruby edge changes the Ruby key.
+    let (r_moved, doc_moved) = compare_ruby_docs(
+        "ruby-boundary-moved-same-obj",
+        para_with_prefix_and_ruby("Before", ruby_with_text(" A", "read", false)),
+        para_with_prefix_and_ruby("Before ", ruby_with_text("A", "read", false)),
+        json!({"whiteSpace": false}),
+    );
+    assert!(r_moved["changes"].as_u64().unwrap_or(0) >= 1, "moving boundary space out of Ruby must register");
+    assert_eq!(doc_moved.body[0].as_para().unwrap().objects.len(), 2, "Ruby with moved boundary space must diff");
+
+    // 4. Whitespace-only Ruby base separating surrounding text tokens.
+    let (_, doc_ws_only) = compare_ruby_docs(
+        "ruby-boundary-ws-only",
+        para_with_surrounding_text_and_ruby("Before", ruby_with_text(" ", "read", false), "After"),
+        para_with_surrounding_text_and_ruby("Before", ruby_with_text("", "read", false), "After"),
+        json!({"whiteSpace": false}),
+    );
+    assert_eq!(doc_ws_only.body[0].as_para().unwrap().objects.len(), 2, "whitespace-only separating Ruby must diff");
+    assert_eq!(plain_text_after_review_cmd(&doc_ws_only, "review.rejectAll"), "Before After");
+    assert_eq!(plain_text_after_review_cmd(&doc_ws_only, "review.acceptAll"), "BeforeAfter");
+
+    // 5. Adjacent Ruby objects carrying boundary spaces between them.
+    let mut orig_adj = Paragraph::new();
+    orig_adj.insert_object(0, ruby_with_text("A ", "r1", false), &CharProps::default()).unwrap();
+    let at_o = orig_adj.len();
+    orig_adj.insert_object(at_o, ruby_with_text(" B", "r2", false), &CharProps::default()).unwrap();
+    let mut rev_adj = Paragraph::new();
+    rev_adj.insert_object(0, ruby_with_text("A", "r1", false), &CharProps::default()).unwrap();
+    let at_r = rev_adj.len();
+    rev_adj.insert_object(at_r, ruby_with_text("B", "r2", false), &CharProps::default()).unwrap();
+    let (_, doc_adj) = compare_ruby_docs("ruby-boundary-adjacent", orig_adj, rev_adj, json!({"whiteSpace": false}));
+    assert_eq!(plain_text_after_review_cmd(&doc_adj, "review.rejectAll"), "A  B");
+    assert_eq!(plain_text_after_review_cmd(&doc_adj, "review.acceptAll"), "AB");
+}
+
+/// #8049 fix round 2: repeated boundary whitespace collapses to a single space, paragraph-edge
+/// Ruby whitespace trims like `CompareOptions::key` on ordinary text, and real reading changes
+/// still register alongside boundary whitespace.
+#[test]
+fn compare_ruby_boundary_whitespace_collapses_repeats_and_trims_paragraph_edges() {
+    // 1. Repeated boundary whitespace collapses in same_objects (leading, trailing, and ws-only).
+    for (tag, orig_p, rev_p, expected_base) in [
+        (
+            "ruby-boundary-repeat-lead",
+            para_with_prefix_and_ruby("Before", ruby_with_text("  A", "read", false)),
+            para_with_prefix_and_ruby("Before", ruby_with_text(" A", "read", false)),
+            " A",
+        ),
+        (
+            "ruby-boundary-repeat-trail",
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A  ", "read", false), "After"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A ", "read", false), "After"),
+            "A ",
+        ),
+        (
+            "ruby-boundary-repeat-ws-only",
+            para_with_surrounding_text_and_ruby("Before", ruby_with_text("  ", "read", false), "After"),
+            para_with_surrounding_text_and_ruby("Before", ruby_with_text(" ", "read", false), "After"),
+            " ",
+        ),
+    ] {
+        let (r, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert_eq!(r["changes"], 0, "{tag}: repeated boundary whitespace must report zero changes");
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects, vec![ruby_with_text(expected_base, "read", false)]);
+        assert!(p.runs.iter().all(|run| run.props.ins.is_none() && run.props.del.is_none()));
+    }
+
+    // 2. Repeated leading boundary whitespace collapses in word_diff while keeping the separator.
+    let (r_wd_rep, doc_wd_rep) = compare_ruby_docs(
+        "ruby-boundary-repeat-wd",
+        para_with_prefix_and_ruby("Before", ruby_with_text("  A", "read", false)),
+        para_with_prefix_and_ruby("After", ruby_with_text(" A", "read", false)),
+        json!({"whiteSpace": false}),
+    );
+    assert_eq!(r_wd_rep["changes"], 1);
+    let p_wd_rep = doc_wd_rep.body[0].as_para().unwrap();
+    assert_eq!(p_wd_rep.objects, vec![ruby_with_text(" A", "read", false)], "repeated boundary space matches as Op::Same");
+    let obj_off = p_wd_rep.text.find(wordcraft_doc::para::OBJ).unwrap();
+    let obj_props = p_wd_rep.props_of_char(obj_off);
+    assert!(obj_props.ins.is_none() && obj_props.del.is_none());
+    assert_eq!(plain_text_after_review_cmd(&doc_wd_rep, "review.rejectAll"), "Before A");
+
+    // 3. Paragraph-edge whitespace trims like CompareOptions::key on ordinary text (same_objects).
+    for (tag, orig_base, rev_base) in [("ruby-edge-lead", " A", "A"), ("ruby-edge-trail", "A ", "A"), ("ruby-edge-ws-only", "  ", "")] {
+        let (r, doc) = compare_ruby_docs(
+            tag,
+            ruby_para(ruby_with_text(orig_base, "read", false)),
+            ruby_para(ruby_with_text(rev_base, "read", false)),
+            json!({"whiteSpace": false}),
+        );
+        assert_eq!(r["changes"], 0, "{tag}: paragraph-edge Ruby whitespace must match ordinary text");
+        assert_eq!(doc.body[0].as_para().unwrap().objects, vec![ruby_with_text(rev_base, "read", false)]);
+    }
+
+    // 4. Paragraph-edge whitespace trims in word_diff too when the opposite side has edits.
+    for (tag, orig_p, rev_p) in [
+        (
+            "ruby-edge-lead-wd",
+            para_with_surrounding_text_and_ruby("", ruby_with_text(" A", "read", false), " Before"),
+            para_with_surrounding_text_and_ruby("", ruby_with_text("A", "read", false), " After"),
+        ),
+        (
+            "ruby-edge-trail-wd",
+            para_with_prefix_and_ruby("Before ", ruby_with_text("A ", "read", false)),
+            para_with_prefix_and_ruby("After ", ruby_with_text("A", "read", false)),
+        ),
+    ] {
+        let (r, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert_eq!(r["changes"], 1);
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects, vec![ruby_with_text("A", "read", false)], "{tag}: paragraph-edge Ruby matches as Op::Same");
+        let off = p.text.find(wordcraft_doc::para::OBJ).unwrap();
+        let props = p.props_of_char(off);
+        assert!(props.ins.is_none() && props.del.is_none(), "{tag}: matched Ruby must not carry ins/del");
+    }
+
+    // 5. Control: reading (rt) difference still registers when boundary whitespace collapses.
+    let (_, doc_rt) = compare_ruby_docs(
+        "ruby-boundary-rt-control",
+        para_with_prefix_and_ruby("Before", ruby_with_text("  A", "r1", false)),
+        para_with_prefix_and_ruby("After", ruby_with_text(" A", "r2", false)),
+        json!({"whiteSpace": false}),
+    );
+    assert_eq!(doc_rt.body[0].as_para().unwrap().objects.len(), 2, "reading change must still diff Ruby");
+}
