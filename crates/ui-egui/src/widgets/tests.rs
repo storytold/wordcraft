@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft::font_manager::Catalog;
-use craft::font_manager::craft_font_catalog::{Limits, Source};
+use craft::font_manager::craft_font_catalog::{FontEnv, Limits, Os, Source};
 use craft::font_manager::picker::FontPickerSettings;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, Props as _, Show as _};
@@ -232,7 +232,8 @@ fn drawn_buttons_fade_in_on_hover_and_darken_while_pressed() {
 /// on subsequent typing.
 #[test]
 fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
-    let catalog = Arc::new(Catalog::new(Default::default()).with_font_service(false));
+    let env = FontEnv { os: Os::None, ..Default::default() };
+    let catalog = Arc::new(Catalog::new(env).with_font_service(false));
     catalog.set_app_dirs(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]);
     catalog.rescan();
     assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
@@ -265,12 +266,12 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     let frames: [(Vec<egui::Event>, &[&str], &[&str]); 7] = [
         // Typing an unmatched query clears the list; one Backspace restores recents + all fonts on that frame.
         (vec![egui::Event::Text("x".into())], &[], &["Source Serif 4", "Inter", "JetBrains Mono"]),
-        (erase(), &["Source Serif 4"], &[]),
+        (erase(), &["Source Serif 4", "Inter", "JetBrains Mono"], &[]),
         // Typing narrows immediately on the keystroke frame and excludes non-matching families.
         (vec![egui::Event::Text("jet".into())], &["JetBrains Mono"], &["Inter", "Source Serif 4"]),
         (erase(), &["JetBrains Mono"], &["Inter"]),
         (erase(), &["JetBrains Mono"], &["Inter"]),
-        (erase(), &["Source Serif 4"], &[]),
+        (erase(), &["Source Serif 4", "Inter", "JetBrains Mono"], &[]),
         (vec![egui::Event::Text("int".into())], &["Inter"], &["JetBrains Mono"]),
     ];
 
