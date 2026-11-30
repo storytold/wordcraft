@@ -1197,7 +1197,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             None => None,
         };
         if let Some(form) = declared {
-            let role = classify_doctype_entry(pkg, &entry.name, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
+            let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
             match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
                 Some(cell) if cell.disposition == DoctypeDisposition::MeasuredAdverse => {
@@ -1235,10 +1235,14 @@ fn resolve_doctype_cell(table: &[DoctypeCell], role: Option<DoctypeRole>, form: 
     table.iter().find(|cell| cell.role == role && cell.form == form_key)
 }
 
-/// Classify a package entry into one of the 35 named roles in [`DOCTYPE_CELLS`].
+/// Classify a package entry into one of the 35 named roles in [`DOCTYPE_CELLS`], preserving the
+/// form-dependent precedence for parts that match more than one role (e.g. a header stored at
+/// `word/diagrams/layout1.xml`, an XHTML altChunk also targeted as `customXml`, or a `LabelInfo`
+/// part also targeted as `customXml`).
 fn classify_doctype_entry(
     pkg: &Package,
     entry_name: &str,
+    form: scan::DoctypeForm,
     roles: &mut Option<HashMap<String, scan::PartRole>>,
     alt_chunk_targets: &mut Option<HashSet<String>>,
     custom_xml_targets: &mut Option<HashSet<String>>,
@@ -1246,10 +1250,40 @@ fn classify_doctype_entry(
     observation_contract! {
         rules: "-";
         collections: "field.content_types*2,type.HashMap*1,type.HashSet*2";
-        scope: "part-role classification for XML-DOCTYPE matrix lookup; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
+        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets, or uniquely resolved relationships owners";
         loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
-        fallback: "unclassified parts and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
+        fallback: "unclassified parts, Other declaration forms, and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
+    }
+
+    use scan::{DoctypeForm, ExternalIdSyntax};
+
+    if form == DoctypeForm::Other {
+        return None;
+    }
+
+    let rels_owner = rels_owner_name(entry_name).filter(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(owner)));
+    let lower = entry_name.to_ascii_lowercase();
+    let entry_content_type = pkg.content_types.of(entry_name);
+
+    // Base `is_tolerated` precedence: internal forms on diagram definitions or footnotes rels,
+    // and external forms on XHTML altChunk targets, resolve to their tolerated/altChunk role
+    // before adverse role checks.
+    if matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist) {
+        if let Some(diagram_role) = diagram_definition_role(entry_name) {
+            return Some(diagram_role);
+        }
+        if let Some(owner) = rels_owner.as_deref()
+            && matches!(roles.get_or_insert_with(|| story_roles(pkg)).get(owner), Some(scan::PartRole::Footnotes))
+        {
+            return if has_unique_rels_owner(pkg, owner) { Some(DoctypeRole::FootnotesRels) } else { None };
+        }
+    }
+    if matches!(form, DoctypeForm::ExternalOnly(_))
+        && entry_content_type == Some("application/xhtml+xml")
+        && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
+    {
+        return Some(DoctypeRole::XhtmlAltChunk);
     }
 
     if entry_name.eq_ignore_ascii_case("_rels/.rels") {
@@ -1258,16 +1292,13 @@ fn classify_doctype_entry(
     let is_main_document = |name: &str, content_type| {
         content_type == Some(package::MAIN_CONTENT_TYPE) && matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
     };
-    let rels_owner = rels_owner_name(entry_name).filter(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(owner)));
+
     if let Some(owner) = rels_owner.as_deref() {
         if !has_unique_rels_owner(pkg, owner) {
             return None;
         }
-        if matches!(roles.get_or_insert_with(|| story_roles(pkg)).get(owner), Some(scan::PartRole::Footnotes)) {
-            return Some(DoctypeRole::FootnotesRels);
-        }
         let content_type = pkg.content_types.of(owner);
-        if is_main_document(owner, content_type) {
+        if form != DoctypeForm::InternalAttlist && is_main_document(owner, content_type) {
             return Some(DoctypeRole::MainDocumentRels);
         }
         if content_type == Some(package::CHART_CONTENT_TYPE) {
@@ -1276,37 +1307,52 @@ fn classify_doctype_entry(
         if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner) {
             return Some(DoctypeRole::CustomXmlItemRels);
         }
-        return match content_type {
-            Some(package::HEADER_CONTENT_TYPE) => Some(DoctypeRole::HeaderRels),
-            Some(package::FOOTER_CONTENT_TYPE) => Some(DoctypeRole::FooterRels),
-            Some(package::ENDNOTES_CONTENT_TYPE) => Some(DoctypeRole::EndnotesRels),
-            Some(package::COMMENTS_CONTENT_TYPE) => Some(DoctypeRole::CommentsRels),
-            _ => None,
-        };
+        match content_type {
+            Some(package::HEADER_CONTENT_TYPE) => return Some(DoctypeRole::HeaderRels),
+            Some(package::FOOTER_CONTENT_TYPE) => return Some(DoctypeRole::FooterRels),
+            Some(package::ENDNOTES_CONTENT_TYPE) => return Some(DoctypeRole::EndnotesRels),
+            Some(package::COMMENTS_CONTENT_TYPE) => return Some(DoctypeRole::CommentsRels),
+            _ => {}
+        }
+        if matches!(form, DoctypeForm::ExternalOnly(_))
+            && matches!(roles.get_or_insert_with(|| story_roles(pkg)).get(owner), Some(scan::PartRole::Footnotes))
+        {
+            return Some(DoctypeRole::FootnotesRels);
+        }
+        if is_main_document(owner, content_type) {
+            return Some(DoctypeRole::MainDocumentRels);
+        }
+        return None;
     }
 
-    if let Some(diagram_role) = diagram_definition_role(entry_name) {
-        return Some(diagram_role);
-    }
-    let lower = entry_name.to_ascii_lowercase();
-    let content_type = pkg.content_types.of(entry_name);
-    if content_type == Some("application/xhtml+xml")
-        && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
-    {
-        return Some(DoctypeRole::XhtmlAltChunk);
-    }
-    if is_main_document(entry_name, content_type) {
+    if is_main_document(entry_name, entry_content_type) {
         return Some(DoctypeRole::MainDocument);
     }
     // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
-    if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
+    if entry_content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
         return Some(DoctypeRole::Settings);
     }
-    if let Some(role) = content_type_doctype_role(content_type) {
-        return Some(role);
+    let ct_role = content_type_doctype_role(entry_content_type);
+    if let Some(role) = ct_role {
+        let public_tolerated =
+            matches!(role, DoctypeRole::LabelInfo | DoctypeRole::WebExtension) && form == DoctypeForm::ExternalOnly(ExternalIdSyntax::Public);
+        if !public_tolerated {
+            return Some(role);
+        }
     }
     if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(lower.as_str()) {
         return Some(DoctypeRole::CustomXmlItem);
+    }
+    if let Some(role) = ct_role {
+        return Some(role);
+    }
+    if let Some(diagram_role) = diagram_definition_role(entry_name) {
+        return Some(diagram_role);
+    }
+    if entry_content_type == Some("application/xhtml+xml")
+        && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
+    {
+        return Some(DoctypeRole::XhtmlAltChunk);
     }
     None
 }
@@ -10038,8 +10084,10 @@ mod round8_fallback_contributor_tests {
         let mut roles = None;
         let mut alt_chunk = None;
         let mut custom_xml = None;
-        let main_role = classify_doctype_entry(&pkg, "word/document.xml", &mut roles, &mut alt_chunk, &mut custom_xml);
-        let layout_role = classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", &mut roles, &mut alt_chunk, &mut custom_xml);
+        let main_role =
+            classify_doctype_entry(&pkg, "word/document.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
+        let layout_role =
+            classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
         assert!(main_role == Some(DoctypeRole::MainDocument));
         assert!(layout_role == Some(DoctypeRole::DiagramLayout));
 

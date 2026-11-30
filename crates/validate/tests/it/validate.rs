@@ -6590,3 +6590,98 @@ fn coderabbit_doctype_entities_and_unresolved_general_refs() {
     assert!(report.coverage_notes.iter().any(|note| note.contains("was not expanded")), "{report:?}");
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
+
+#[test]
+fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence() {
+    // Minimal header stored at word/diagrams/layout1.xml (Astra review reproduction):
+    // External SYSTEM and External PUBLIC consult the header content type and fail with the
+    // measured Error/Observed finding and measured-outcomes message suffix, while internal forms
+    // keep the diagram-definition Warning/ByConstruction precedence.
+    let header_rel = r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="diagrams/layout1.xml"/>"#;
+    let body = r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rId3"/></w:sectPr>"#;
+    let ct = content_types_xml(&[], &[("/word/diagrams/layout1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")]);
+
+    for (doctype, want_verdict, want_sev, want_ev, want_suffix) in [
+        (r#"<!DOCTYPE w:hdr SYSTEM "urn:astra:test">"#, Verdict::Fail, Severity::Error, wordcraft_validate::Evidence::Observed, true),
+        (
+            r#"<!DOCTYPE w:hdr PUBLIC "-//Review//DTD Example//EN" "urn:astra:test">"#,
+            Verdict::Fail,
+            Severity::Error,
+            wordcraft_validate::Evidence::Observed,
+            true,
+        ),
+        (r#"<!DOCTYPE w:hdr [<!ENTITY unused "x">]>"#, Verdict::Pass, Severity::Warning, wordcraft_validate::Evidence::ByConstruction, false),
+    ] {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", ct.clone());
+        d.set_doc_rels(header_rel);
+        d.set_document(body);
+        d.set(
+            "word/diagrams/layout1.xml",
+            format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{doctype}<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#),
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, want_verdict, "{doctype}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{doctype}: {report:?}");
+        assert!(report.coverage_notes.is_empty(), "{doctype}: {report:?}");
+        let f = assert_finding(&report, "XML-DOCTYPE", Some("word/diagrams/layout1.xml"));
+        assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
+        assert_eq!(f.message.ends_with("; see corpus/EVIDENCE.md for measured outcomes"), want_suffix, "{doctype}: {}", f.message);
+    }
+}
+
+#[test]
+fn doctype_overlapping_customxml_and_tolerated_roles_preserve_form_precedence() {
+    // LabelInfo + customXml target on External PUBLIC: customXml adverse wins over LabelInfo PUBLIC tolerance.
+    let mut label_pub = Doc::minimal();
+    label_pub
+        .set("[Content_Types].xml", content_types_xml(&[], &[("/docMetadata/LabelInfo.xml", "application/vnd.ms-office.classificationlabels+xml")]));
+    label_pub.set_doc_rels(
+        r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../docMetadata/LabelInfo.xml"/>"#,
+    );
+    label_pub.set(
+        "docMetadata/LabelInfo.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE clbl:labelList PUBLIC "-//Test//DTD//EN" "urn:test"><clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>"#,
+    );
+    let report = validate(&label_pub);
+    let f = assert_finding(&report, "XML-DOCTYPE", Some("docMetadata/LabelInfo.xml"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Observed));
+
+    // XHTML altChunk + customXml target: External PUBLIC keeps altChunk tolerance (Warning/ByConstruction),
+    // while InternalEntity falls through to customXml adverse (Error/Observed).
+    for (doctype, want_sev, want_ev) in [
+        (r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "urn:test">"#, Severity::Warning, wordcraft_validate::Evidence::ByConstruction),
+        (r#"<!DOCTYPE html [<!ENTITY unused "x">]>"#, Severity::Error, wordcraft_validate::Evidence::Observed),
+    ] {
+        let mut alt = Doc::minimal();
+        alt.set("[Content_Types].xml", content_types_xml(&[], &[("/word/chunk.xhtml", "application/xhtml+xml")]));
+        alt.set_doc_rels(concat!(
+            r#"<Relationship Id="rIdA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="chunk.xhtml"/>"#,
+            r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="chunk.xhtml"/>"#,
+        ));
+        alt.set(
+            "word/chunk.xhtml",
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>"#),
+        );
+        let report = validate(&alt);
+        let f = assert_finding(&report, "XML-DOCTYPE", Some("word/chunk.xhtml"));
+        assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
+    }
+
+    // Main document also targeted as customXml: document.xml.rels with InternalAttlist falls through
+    // to CustomXmlItemRels adverse (Error/Observed) rather than MainDocumentRels unmeasured Warning.
+    let mut doc_rels = Doc::minimal();
+    doc_rels.set(
+        "word/_rels/document.xml.rels",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<!DOCTYPE Relationships [<!ATTLIST Relationship extra CDATA #IMPLIED>]>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="document.xml"/>"#,
+            r#"</Relationships>"#,
+        ),
+    );
+    let report = validate(&doc_rels);
+    let f = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/document.xml.rels"));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Observed));
+}
