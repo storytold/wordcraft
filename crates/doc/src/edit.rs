@@ -27,15 +27,16 @@ pub struct Fragment {
 }
 
 impl Fragment {
-    /// Text box story IDs referenced by the fragment's objects in document order, falling
-    /// back to the parts map's keys if no inline objects reference them.
+    /// Text box story IDs referenced by the fragment's body objects in document order, falling
+    /// back to standalone `TextBox` parts (excluding text boxes owned only by header/footer
+    /// parts) if no body inline objects reference any text box.
     fn text_box_ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
         for b in &self.blocks {
             each_para(b, 0, &mut |p| {
                 for o in &p.objects {
                     for id in o.text_boxes() {
-                        if self.parts.get(&id).is_some_and(|part| part.kind == crate::PartKind::TextBox) {
+                        if self.parts.get(&id).is_some_and(|part| part.kind == PartKind::TextBox) {
                             ids.push(id);
                         }
                     }
@@ -43,7 +44,24 @@ impl Fragment {
             });
         }
         if ids.is_empty() {
-            ids.extend(self.parts.iter().filter(|(_, p)| p.kind == crate::PartKind::TextBox).map(|(id, _)| *id));
+            let mut hf_boxes = std::collections::HashSet::new();
+            let mut todo = Vec::new();
+            for part in self.parts.values().filter(|p| matches!(p.kind, PartKind::Header | PartKind::Footer)) {
+                for b in &part.blocks {
+                    each_para(b, 0, &mut |p| todo.extend(box_ids(p)));
+                }
+            }
+            while let Some(id) = todo.pop() {
+                if !hf_boxes.insert(id) {
+                    continue;
+                }
+                if let Some(part) = self.parts.get(&id).filter(|p| p.kind == PartKind::TextBox) {
+                    for b in &part.blocks {
+                        each_para(b, 0, &mut |p| todo.extend(box_ids(p)));
+                    }
+                }
+            }
+            ids.extend(self.parts.iter().filter(|(id, p)| p.kind == PartKind::TextBox && !hf_boxes.contains(id)).map(|(id, _)| *id));
         }
         ids
     }
