@@ -470,3 +470,76 @@ fn find_replace_and_go_to_keys_like_word() {
     assert_eq!(h.state().ui.nav_tab, "results", "Find leaves Pages to show the selected-text matches");
     assert_eq!(h.state().session.find.results.len(), 2);
 }
+
+/// Clicking a Navigation tab switches the pane, as Word's three tabs do.
+#[test]
+fn navigation_tabs_switch_on_a_click() {
+    use egui::accesskit::Role;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.event(egui::Event::Text("Kilns fire clay. Kilns cool.".into()));
+    h.step();
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.event(key(egui::Key::F, egui::Modifiers::COMMAND));
+    h.event(egui::Event::Key { key: egui::Key::F, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Text("Kilns".into()));
+    h.step();
+    h.step();
+    assert_eq!(h.state().ui.nav_tab, "results", "the search shows its results");
+    h.get_by_role_and_label(Role::Tab, "Pages").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().ui.nav_tab, "pages", "a click on Pages switches the pane");
+    h.get_by_role_and_label(Role::Tab, "Headings").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().ui.nav_tab, "headings", "a click on Headings switches the pane back");
+}
+
+/// The selected-text seed of Ctrl+F is applied once: afterwards the person can go back to Headings.
+#[test]
+fn nav_tab_stays_on_headings_after_a_selected_text_search() {
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.event(egui::Event::Text("Kilns fire clay. Kilns cool.".into()));
+    h.step();
+    h.state_mut().run("select.text", json!({"text": "Kilns"})).unwrap();
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.event(key(egui::Key::F, egui::Modifiers::COMMAND));
+    h.event(egui::Event::Key { key: egui::Key::F, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.step();
+    h.step();
+    assert_eq!(h.state().ui.nav_tab, "results");
+    h.state_mut().ui.nav_tab = "headings".into();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(h.state().ui.nav_tab, "headings", "the same selected text does not drag the tab back to Results");
+}
+
+/// Deleting a result leaves the other matches in the list, at their new places.
+#[test]
+fn find_results_refresh_after_a_result_is_deleted() {
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    for _ in 0..6 {
+        h.step();
+    }
+    h.event(egui::Event::Text("Kilns fire clay. Kilns cool.".into()));
+    h.step();
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.event(key(egui::Key::F, egui::Modifiers::COMMAND));
+    h.event(egui::Event::Key { key: egui::Key::F, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Text("Kilns".into()));
+    h.step();
+    h.step();
+    assert_eq!(h.state().session.find.results.len(), 2);
+    h.state_mut().run("text.delete", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.state().session.find.results.len(), 1, "the deleted match is gone from the results");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), " fire clay. Kilns cool.");
+}

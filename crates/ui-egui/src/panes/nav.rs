@@ -44,12 +44,17 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
 /// the user types; an edit event that carries the text already searched for runs nothing.
 fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     let qid = app.window_id("nav_query");
+    let rid = app.window_id("nav_query_rev");
     let field = app.window_id("nav_query_field");
     let stored = ui.data(|d| d.get_temp::<String>(qid)).unwrap_or_default();
+    let (rev, found_rev) = (app.session.rev(), ui.data(|d| d.get_temp::<u64>(rid)).unwrap_or(0));
     // Kept until a pass takes the focus request: a measuring run moves no focus (`focus::request` is `false` there),
     // and the pane's first drawing after Ctrl+F opened it may be one.
     let focus = app.nav_search_focus;
     let picked = focus.then(|| app.session.selected_text()).filter(|t| !t.is_empty() && !t.contains(['\n', '\r']) && t.chars().count() <= 255);
+    // Only a new picked text, or an edit of the field, reveals Results. Keeping the same selected text in the
+    // field must not drag the tab back from Headings every frame.
+    let fresh = picked.as_deref().is_some_and(|t| t != stored.as_str());
     let shown = picked.clone().unwrap_or_else(|| stored.clone());
     let mut text_field = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field);
     if focus {
@@ -67,14 +72,22 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
             _ => {}
         }
     }
-    if picked.is_some() || q != stored {
+    if fresh || q != stored {
         app.ui.nav_tab = "results".into();
-        ui.data_mut(|d| d.insert_temp(qid, q.clone()));
+        ui.data_mut(|d| {
+            d.insert_temp(qid, q.clone());
+            d.insert_temp(rid, rev);
+        });
         if !q.is_empty() {
             let _ = app.session.run("edit.find", &json!({"text": q}));
         } else {
             app.session.find.results.clear();
         }
+    } else if !q.is_empty() && rev != found_rev {
+        // Editing the document moves the recorded ranges. Find again without moving the caret, so a result that
+        // was deleted is gone from the list instead of showing whatever text slid into its old place.
+        let _ = app.session.run("edit.advancedFind", &json!({"text": q}));
+        ui.data_mut(|d| d.insert_temp(rid, rev));
     }
 }
 
@@ -86,6 +99,18 @@ fn tabs(app: &mut WordApp, ui: &mut Ui) {
         .shown(shown)
         .show_items(ui, &places(&labels), &mut |key, _| Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
 
+    // A click, Space or Enter on a tab is the collection's selection change; `picked` holds only a
+    // pick from the overflow menu, so reading it alone left the tabs unable to change the pane.
+    for event in &out.response.events {
+        let key = match event {
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
+            CollectionEvent::Activate(key) => Some(*key),
+            _ => None,
+        };
+        if let Some((tab, _)) = key.and_then(|k| TABS.get(k)) {
+            app.ui.nav_tab = (*tab).into();
+        }
+    }
     if let Some((key, _)) = out.picked.and_then(|k| TABS.get(k)) {
         app.ui.nav_tab = (*key).into();
     }
