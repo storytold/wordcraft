@@ -23,6 +23,28 @@ const MAX_ENTRIES: u64 = 20_000;
 pub(crate) const MAX_PART: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 256;
+const MAX_ATTRS: usize = 1024;
+
+/// Namespace URIs whose `mc:Choice/@Requires` prefixes `craft-docx` understands.
+/// Mirrors `KNOWN` in `craft_docx::read::story::children_of_choice` plus `xml::requirement_prefix`.
+const KNOWN_MC_REQUIRES_URIS: &[&str] = &[
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingInk",
+    "http://schemas.microsoft.com/office/word/2010/wordml",
+    "http://schemas.microsoft.com/office/word/2012/wordml",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
+    "http://schemas.microsoft.com/office/drawing/2010/main",
+    "http://schemas.microsoft.com/office/word/2015/wordml/symex",
+    "http://schemas.microsoft.com/office/word/2016/wordml/cid",
+    "http://schemas.microsoft.com/office/word/2018/wordml",
+    "http://schemas.microsoft.com/office/word/2018/wordml/cex",
+    "http://schemas.microsoft.com/office/word/2020/wordml/sdtdatahash",
+    "urn:schemas-microsoft-com:vml",
+    "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    "http://purl.oclc.org/ooxml/officeDocument/math",
+];
 
 /// Combined package and normalization limits for ZIP repair.
 #[derive(Clone, Copy)]
@@ -150,15 +172,26 @@ fn subtree_cost(el: &El) -> Option<Cost> {
     walk(el, 0, &mut acc).then_some(acc)
 }
 
-fn deep_text_len(el: &El) -> Option<usize> {
-    fn walk(el: &El, depth: usize, acc: &mut usize) -> bool {
+fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
+    fn walk(ns: &mut NsScope, el: &El, depth: usize, acc: &mut usize) -> bool {
         if depth > MAX_DEPTH {
             return false;
         }
+        if ns.mc_local_el(el) == Some("AlternateContent") {
+            let Some(branch) = select_mc_branch(ns, el) else {
+                return true;
+            };
+            ns.push(el);
+            let ok = walk(ns, branch, depth + 1, acc);
+            ns.pop();
+            return ok;
+        }
+        ns.push(el);
         for n in &el.children {
             match n {
                 Node::El(c) => {
-                    if !walk(c, depth + 1, acc) {
+                    if !walk(ns, c, depth + 1, acc) {
+                        ns.pop();
                         return false;
                     }
                 }
@@ -166,10 +199,40 @@ fn deep_text_len(el: &El) -> Option<usize> {
                 Node::Pi { .. } | Node::Comment(_) => {}
             }
         }
+        ns.pop();
         true
     }
     let mut acc = 0usize;
-    walk(el, 0, &mut acc).then_some(acc)
+    walk(ns, el, 0, &mut acc).then_some(acc)
+}
+
+fn collect_fallback_text(ns: &mut NsScope, el: &El) -> String {
+    fn walk(ns: &mut NsScope, el: &El, depth: usize, out: &mut String) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        if ns.mc_local_el(el) == Some("AlternateContent") {
+            let Some(branch) = select_mc_branch(ns, el) else {
+                return;
+            };
+            ns.push(el);
+            walk(ns, branch, depth + 1, out);
+            ns.pop();
+            return;
+        }
+        ns.push(el);
+        for n in &el.children {
+            match n {
+                Node::El(c) => walk(ns, c, depth + 1, out),
+                Node::Text(s) | Node::CData(s) => out.push_str(s),
+                Node::Pi { .. } | Node::Comment(_) => {}
+            }
+        }
+        ns.pop();
+    }
+    let mut out = String::new();
+    walk(ns, el, 0, &mut out);
+    out
 }
 
 /// Owned byte buffer that zeroizes itself on drop when holding decrypted plaintext.
@@ -308,7 +371,7 @@ fn parse_options_for_limit(max_part: u64) -> Options<'static> {
             max_depth: MAX_DEPTH,
             max_nodes: 2_000_000,
             max_elements: 8_000_000,
-            max_attrs: 1024,
+            max_attrs: MAX_ATTRS,
             max_attrs_total: 4_000_000,
         },
         names: Names::AsWritten,
@@ -366,7 +429,7 @@ fn flat_opc_scan_options() -> Options<'static> {
             max_depth: MAX_DEPTH + 4,
             max_nodes: 2_000_000,
             max_elements: 8_000_000,
-            max_attrs: 1024,
+            max_attrs: MAX_ATTRS,
             max_attrs_total: 4_000_000,
         },
         names: Names::AsWritten,
@@ -719,7 +782,7 @@ fn metadata_parse_options(max_part: u64) -> Options<'static> {
         max_depth: 16,
         max_nodes: 200_000,
         max_elements: 200_000,
-        max_attrs: 1024,
+        max_attrs: MAX_ATTRS,
         max_attrs_total: 400_000,
     })
 }
@@ -1061,6 +1124,110 @@ impl NsScope {
         let (prefix, local) = name.split_once(':').unwrap_or(("", name));
         matches!(local, "AlternateContent" | "Choice" | "Fallback") && self.uri_of(prefix) == Some(MC_NS)
     }
+
+    /// Local name if `el` is in the Markup Compatibility namespace, taking any `xmlns`
+    /// declarations on `el` itself into account.
+    fn mc_local_el<'a>(&self, el: &'a El) -> Option<&'a str> {
+        let (prefix, local) = el.name.split_once(':').unwrap_or(("", el.name.as_str()));
+        (self.uri_of_with_at_depth(el, prefix, self.frames.len()) == Some(MC_NS)).then_some(local)
+    }
+}
+
+fn choice_requires_known(ns: &NsScope, choice: &El) -> bool {
+    let req_val = choice.attrs.iter().find(|(k, _)| k == "Requires").map(|(_, v)| v.as_str()).unwrap_or("");
+    let reqs: Vec<&str> = req_val.split_whitespace().take(65).collect();
+    if reqs.len() > 64 || reqs.iter().any(|p| p.len() > 128) {
+        return false;
+    }
+    reqs.into_iter().all(|p| ns.uri_of_with_at_depth(choice, p, ns.frames.len()).is_some_and(|uri| KNOWN_MC_REQUIRES_URIS.contains(&uri)))
+}
+
+/// Select the single branch of an `mc:AlternateContent` element using the same precedence as
+/// `craft_docx::read::story::children_of_choice`: first supported `mc:Choice`, else `mc:Fallback`,
+/// else first `mc:Choice`.
+fn select_mc_branch<'a>(ns: &mut NsScope, ac: &'a El) -> Option<&'a El> {
+    ns.push(ac);
+    let mut first_choice: Option<&'a El> = None;
+    let mut fallback: Option<&'a El> = None;
+    let mut matched_choice: Option<&'a El> = None;
+    for node in &ac.children {
+        let Node::El(child) = node else {
+            continue;
+        };
+        match ns.mc_local_el(child) {
+            Some("Choice") => {
+                if first_choice.is_none() {
+                    first_choice = Some(child);
+                }
+                if matched_choice.is_none() && choice_requires_known(ns, child) {
+                    matched_choice = Some(child);
+                }
+            }
+            Some("Fallback") if fallback.is_none() => {
+                fallback = Some(child);
+            }
+            _ => {}
+        }
+    }
+    ns.pop();
+    matched_choice.or(fallback).or(first_choice)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McBranchKind {
+    Block,
+    Inline,
+    RunChild,
+    FallbackText,
+}
+
+fn classify_mc_alternate_content(ns: &mut NsScope, ac: &El, depth: usize) -> McBranchKind {
+    if depth > MAX_DEPTH {
+        return McBranchKind::FallbackText;
+    }
+    let Some(branch) = select_mc_branch(ns, ac) else {
+        return McBranchKind::FallbackText;
+    };
+    ns.push(ac);
+    ns.push(branch);
+    let mut has_el = false;
+    let mut has_text = false;
+    let mut all_block = true;
+    let mut all_run_child = true;
+    let mut all_inline = true;
+    for node in &branch.children {
+        match node {
+            Node::El(c) => {
+                has_el = true;
+                let (c_block, c_run_child, c_inline) = if ns.mc_local_el(c) == Some("AlternateContent") {
+                    let sub = classify_mc_alternate_content(ns, c, depth + 1);
+                    (sub == McBranchKind::Block, sub == McBranchKind::RunChild, sub == McBranchKind::Inline)
+                } else {
+                    (is_block_element_at_depth(ns, c, depth + 1), is_run_child_element(ns, c), is_inline_element(ns, c))
+                };
+                all_block &= c_block;
+                all_run_child &= c_run_child;
+                all_inline &= c_inline;
+            }
+            Node::Text(s) | Node::CData(s) if !is_xml_blank(s) => {
+                has_text = true;
+            }
+            _ => {}
+        }
+    }
+    ns.pop();
+    ns.pop();
+    if !has_el || has_text {
+        McBranchKind::FallbackText
+    } else if all_block {
+        McBranchKind::Block
+    } else if all_run_child {
+        McBranchKind::RunChild
+    } else if all_inline {
+        McBranchKind::Inline
+    } else {
+        McBranchKind::FallbackText
+    }
 }
 
 /// XML 1.0 §2.3 whitespace (`S`): space, tab, carriage return, line feed only.
@@ -1102,6 +1269,10 @@ fn merge_ns_decls(outer: &[(String, String)], inner: &[(String, String)]) -> Vec
 fn apply_ns_decls(el: &mut El, decls: &[(String, String)], budget: &mut Budget) -> bool {
     for (k, v) in decls {
         if !el.attrs.iter().any(|(ek, _)| ek == k) {
+            if el.attrs.len() >= MAX_ATTRS {
+                budget.fail();
+                return false;
+            }
             let cost = Cost { nodes: 0, bytes: k.len().saturating_add(v.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
             if !budget.charge(cost) {
                 return false;
@@ -1125,6 +1296,10 @@ fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowi
         };
         let orig_uri = ns.uri_of_at_depth(prefix, orig_depth).unwrap_or("");
         if orig_uri != new_uri.as_str() && !target.attrs.iter().any(|(ek, _)| ek == k) && (k == "xmlns" || !orig_uri.is_empty()) {
+            if target.attrs.len() >= MAX_ATTRS {
+                budget.fail();
+                return false;
+            }
             let cost = Cost { nodes: 0, bytes: k.len().saturating_add(orig_uri.len()).saturating_add(ATTR_BYTES_OVERHEAD) };
             if !budget.charge(cost) {
                 return false;
@@ -1135,15 +1310,39 @@ fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowi
     true
 }
 
+/// Count distinct outer `xmlns` declarations (excluding `xmlns:pkg`) that Flat OPC unpacking will
+/// hoist onto the part's root element when absent from `root.attrs`.
+fn outer_hoisted_ns_count(root: &El, outer_frames: &[Vec<(String, String)>]) -> usize {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut extra = 0usize;
+    for frame in outer_frames.iter().rev() {
+        for (prefix, _) in frame.iter().rev() {
+            if prefix == "pkg" || !seen.insert(prefix.as_str()) {
+                continue;
+            }
+            let declared = if prefix.is_empty() {
+                root.attrs.iter().any(|(k, _)| k == "xmlns")
+            } else {
+                root.attrs.iter().any(|(k, _)| k.strip_prefix("xmlns:") == Some(prefix.as_str()))
+            };
+            if !declared {
+                extra += 1;
+            }
+        }
+    }
+    extra
+}
+
 /// Verify that every prefixed element and attribute name in `root` resolves to an in-scope
-/// namespace declaration and that no element carries duplicate attribute names.
+/// namespace declaration, no element carries duplicate attribute names, and no element exceeds
+/// the reader's attribute limit (`MAX_ATTRS`).
 fn is_tree_ns_well_formed(root: &El) -> bool {
     is_tree_ns_well_formed_in_scope(root, &[])
 }
 
 fn is_tree_ns_well_formed_in_scope(root: &El, outer_frames: &[Vec<(String, String)>]) -> bool {
     fn check(el: &El, ns: &mut NsScope, depth: usize) -> bool {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || el.attrs.len() > MAX_ATTRS {
             return false;
         }
         for (i, (k, _)) in el.attrs.iter().enumerate() {
@@ -1170,6 +1369,9 @@ fn is_tree_ns_well_formed_in_scope(root: &El, outer_frames: &[Vec<(String, Strin
         ns.pop();
         children_ok
     }
+    if root.attrs.len().saturating_add(outer_hoisted_ns_count(root, outer_frames)) > MAX_ATTRS {
+        return false;
+    }
     let mut ns = NsScope { frames: outer_frames.to_vec(), preserve_space: vec![false; outer_frames.len()] };
     check(root, &mut ns, 0)
 }
@@ -1191,6 +1393,16 @@ fn has_element_child(el: &El) -> bool {
 }
 
 fn is_block_element(ns: &mut NsScope, el: &El) -> bool {
+    is_block_element_at_depth(ns, el, 0)
+}
+
+fn is_block_element_at_depth(ns: &mut NsScope, el: &El, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    if ns.mc_local_el(el) == Some("AlternateContent") {
+        return classify_mc_alternate_content(ns, el, depth) == McBranchKind::Block;
+    }
     ns.push(el);
     let res = match ns.w_local(&el.name) {
         Some("p" | "tbl") => true,
@@ -1507,6 +1719,9 @@ fn attach_sect_pr(out: &mut Vec<Node>, mut sect_pr: El, ppr_shell: PprShell, ptp
                     if restore_shadowed_ns(&mut sect_pr, &ctx.ns, ptpl.ns_depth, &shadow, &mut ctx.budget) {
                         existing_ppr.children.push(Node::El(sect_pr));
                     }
+                    ctx.ns.pop();
+                    ctx.ns.pop();
+                    return;
                 }
                 ctx.ns.pop();
             }
@@ -1518,9 +1733,10 @@ fn attach_sect_pr(out: &mut Vec<Node>, mut sect_pr: El, ppr_shell: PprShell, ptp
                     last_p.children.insert(0, Node::El(new_ppr));
                 }
             }
+            ctx.ns.pop();
+            return;
         }
         ctx.ns.pop();
-        return;
     }
 
     let cost = ptpl.shell_cost.add(el_shell_cost(&ppr_shell.name, &ppr_shell.attrs));
@@ -1839,13 +2055,14 @@ fn push_nested_inline_node(
     if ctx.budget.exhausted {
         return;
     }
-    if is_run_child_element(&ctx.ns, &inner) {
+    let mc_kind = (ctx.ns.mc_local_el(&inner) == Some("AlternateContent")).then(|| classify_mc_alternate_content(&mut ctx.ns, &inner, 0));
+    if is_run_child_element(&ctx.ns, &inner) || mc_kind == Some(McBranchKind::RunChild) {
         if apply_ns_decls(&mut inner, &tag.ns_decls, &mut ctx.budget)
             && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
         {
             out.push(Node::El(wrapped));
         }
-    } else if is_inline_element(&ctx.ns, &inner) {
+    } else if is_inline_element(&ctx.ns, &inner) || mc_kind == Some(McBranchKind::Inline) {
         if apply_ns_decls(&mut inner, run_t_ns, &mut ctx.budget) {
             inherit_run_props(&mut inner, rtpl, ctx, &[]);
             if !ctx.budget.exhausted {
@@ -1853,7 +2070,7 @@ fn push_nested_inline_node(
             }
         }
     } else {
-        let Some(len) = deep_text_len(&inner) else {
+        let Some(len) = fallback_text_len(&mut ctx.ns, &inner) else {
             ctx.budget.fail();
             return;
         };
@@ -1864,7 +2081,7 @@ fn push_nested_inline_node(
             ctx.budget.fail();
             return;
         }
-        let fallback = inner.deep_text();
+        let fallback = collect_fallback_text(&mut ctx.ns, &inner);
         if !fallback.is_empty()
             && let Some(run_el) = make_text_run(rtpl, tag, fallback, &mut ctx.budget)
         {
@@ -1874,11 +2091,51 @@ fn push_nested_inline_node(
 }
 
 fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx) {
-    if ctx.budget.exhausted || ctx.ns.w_local_el(blk) != Some("p") {
+    inherit_para_and_run_props_at_depth(blk, ptpl, rtpl, ctx, &[], 0);
+}
+
+fn inherit_para_and_run_props_at_depth(
+    blk: &mut El,
+    ptpl: &ParaTemplate,
+    rtpl: &RunTemplate,
+    ctx: &mut NormCtx,
+    ancestor_ns_decls: &[(String, String)],
+    depth: usize,
+) {
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
+        return;
+    }
+    if ctx.ns.mc_local_el(blk) == Some("AlternateContent") {
+        ctx.ns.push(blk);
+        let ac_ns = merge_ns_decls(ancestor_ns_decls, &collect_ns_decls(&blk.attrs));
+        for child in &mut blk.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            if let Node::El(branch) = child
+                && matches!(ctx.ns.mc_local_el(branch), Some("Choice" | "Fallback"))
+            {
+                ctx.ns.push(branch);
+                let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
+                for grand in &mut branch.children {
+                    if ctx.budget.exhausted {
+                        break;
+                    }
+                    if let Node::El(g) = grand {
+                        inherit_para_and_run_props_at_depth(g, ptpl, rtpl, ctx, &branch_ns, depth + 1);
+                    }
+                }
+                ctx.ns.pop();
+            }
+        }
+        ctx.ns.pop();
+        return;
+    }
+    if ctx.ns.w_local_el(blk) != Some("p") {
         return;
     }
     ctx.ns.push(blk);
-    let blk_ns_decls = collect_ns_decls(&blk.attrs);
+    let blk_ns_decls = merge_ns_decls(ancestor_ns_decls, &collect_ns_decls(&blk.attrs));
     if let Some(pr) = &ptpl.ppr
         && !blk.children.iter().any(|n| matches!(n, Node::El(c) if ctx.ns.w_local_el(c) == Some("pPr")))
     {
@@ -1907,10 +2164,43 @@ fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTempl
 }
 
 fn inherit_run_props(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx, parent_ns_decls: &[(String, String)]) {
+    inherit_run_props_at_depth(el, rtpl, ctx, parent_ns_decls, 0);
+}
+
+fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx, parent_ns_decls: &[(String, String)], depth: usize) {
     let Some(pr) = &rtpl.rpr else {
         return;
     };
-    if ctx.budget.exhausted || ctx.ns.w_local_el(el) != Some("r") {
+    if ctx.budget.exhausted || depth > MAX_DEPTH {
+        return;
+    }
+    if ctx.ns.mc_local_el(el) == Some("AlternateContent") {
+        ctx.ns.push(el);
+        let ac_ns = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
+        for child in &mut el.children {
+            if ctx.budget.exhausted {
+                break;
+            }
+            if let Node::El(branch) = child
+                && matches!(ctx.ns.mc_local_el(branch), Some("Choice" | "Fallback"))
+            {
+                ctx.ns.push(branch);
+                let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
+                for grand in &mut branch.children {
+                    if ctx.budget.exhausted {
+                        break;
+                    }
+                    if let Node::El(g) = grand {
+                        inherit_run_props_at_depth(g, rtpl, ctx, &branch_ns, depth + 1);
+                    }
+                }
+                ctx.ns.pop();
+            }
+        }
+        ctx.ns.pop();
+        return;
+    }
+    if ctx.ns.w_local_el(el) != Some("r") {
         return;
     }
     ctx.ns.push(el);
@@ -1945,6 +2235,10 @@ fn wrap_in_run(rtpl: &RunTemplate, child: El, budget: &mut Budget) -> Option<El>
 fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String, budget: &mut Budget) -> Option<El> {
     let add_space_attr =
         (text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace)) && !tag.attrs.iter().any(|(k, _)| k == "xml:space");
+    if add_space_attr && tag.attrs.len() >= MAX_ATTRS {
+        budget.fail();
+        return None;
+    }
     let extra_attr_bytes = if add_space_attr { "xml:space".len() + "preserve".len() + ATTR_BYTES_OVERHEAD } else { 0 };
     let text_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(text.len()).saturating_add(extra_attr_bytes) };
     if !budget.charge(tag.shell_cost.add(text_cost)) {
@@ -2243,5 +2537,30 @@ mod tests {
                 "pad_first={pad_first}: must return None when repair pushes story over max_part"
             );
         }
+    }
+
+    #[test]
+    fn lift_aborts_when_emitted_element_exceeds_max_attrs() {
+        let mut inner_attrs = String::new();
+        for i in 0..512 {
+            inner_attrs.push_str(&format!(r#" a{i}="{i}""#));
+        }
+        let mut ns_512 = String::new();
+        for i in 0..512 {
+            ns_512.push_str(&format!(r#" xmlns:n{i}="urn:n{i}""#));
+        }
+        let ns_513 = format!(r#"{ns_512} xmlns:n512="urn:n512""#);
+
+        // 512 ordinary attributes + 513 namespace declarations = 1,025 > MAX_ATTRS (1,024) -> abort.
+        let over =
+            format!(r#"{DOC_OPEN}<w:p><w:r><w:t{ns_513}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert!(normalize_xml(over.as_bytes()).is_none(), "emitted element over MAX_ATTRS must abort normalization");
+
+        // 512 ordinary attributes + 512 namespace declarations = 1,024 == MAX_ATTRS -> succeeds.
+        let exact =
+            format!(r#"{DOC_OPEN}<w:p><w:r><w:t{ns_512}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let fixed = normalize_xml(exact.as_bytes()).expect("exact MAX_ATTRS must succeed");
+        let _ = parse_strict_ns(&fixed);
+        assert!(String::from_utf8_lossy(&fixed).contains(">Lifted</w:t>"));
     }
 }

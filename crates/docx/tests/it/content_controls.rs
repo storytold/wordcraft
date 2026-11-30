@@ -825,3 +825,104 @@ fn split_paragraph_keeps_single_section_boundary_on_last_paragraph() {
     assert_eq!(paras2[0].props.align, Some(wordcraft_doc::props::Align::Center));
     assert_eq!(paras2[1].props.align, Some(wordcraft_doc::props::Align::Right));
 }
+
+/// When the last lifted paragraph already has its own `w:sectPr`, both explicit section boundaries
+/// survive: the lifted paragraph keeps its own section properties and a trailing paragraph carries
+/// the original enclosing paragraph's section boundary.
+#[test]
+fn split_paragraph_keeps_both_section_boundaries_when_lifted_last_para_has_sect_pr() {
+    let body = format!(
+        r#"<w:p><w:pPr><w:jc w:val="center"/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:pPr><w:r><w:t xml:space="preserve">Before<w:p><w:pPr><w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/></w:sectPr></w:pPr>{}</w:p></w:t></w:r></w:p>{}"#,
+        t("Landscape"),
+        p(&t("After")),
+    );
+    let d = read(&package(&body)).unwrap();
+    let paras: Vec<_> = d.body.iter().map(|b| b.as_para().expect("para")).collect();
+    assert_eq!(paras.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), vec!["Before", "Landscape", "", "After"]);
+    let section_indices: Vec<usize> = paras.iter().enumerate().filter(|(_, p)| p.section.is_some()).map(|(i, _)| i).collect();
+    assert_eq!(section_indices, vec![1, 2], "both the lifted paragraph's and the original paragraph's section boundaries must survive");
+    let inner_sec = paras[1].section.as_ref().expect("lifted section");
+    let outer_sec = paras[2].section.as_ref().expect("trailing original section");
+    assert!(inner_sec.landscape && inner_sec.page_w > inner_sec.page_h, "lifted paragraph keeps its landscape section");
+    assert!(!outer_sec.landscape && outer_sec.page_h > outer_sec.page_w, "trailing paragraph preserves the original portrait section");
+}
+
+/// Lifting an element whose combined attributes and inherited namespace declarations would exceed
+/// the reader's 1,024-attribute limit aborts normalization so the reader opens the original input
+/// instead of failing with `DocxError::Limit`.
+#[test]
+fn lifted_element_over_attr_limit_falls_back_to_original_input() {
+    let mut inner_attrs = String::new();
+    for i in 0..512 {
+        inner_attrs.push_str(&format!(r#" a{i}="{i}""#));
+    }
+    let mut ns_512 = String::new();
+    for i in 0..512 {
+        ns_512.push_str(&format!(r#" xmlns:n{i}="urn:n{i}""#));
+    }
+    let ns_513 = format!(r#"{ns_512} xmlns:n512="urn:n512""#);
+
+    // 512 ordinary attrs + 513 xmlns decls = 1,025 > 1,024 -> falls back cleanly to original input.
+    let over_body = format!(r#"<w:p><w:r><w:t{ns_513}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>"#);
+    let d_over = read(&package(&over_body)).expect("over-limit lift must fall back to original input, not Limit error");
+    assert_eq!(d_over.plain_text(StoryRef::Body), "Direct");
+
+    // 512 ordinary attrs + 512 xmlns decls = 1,024 <= 1,024 -> normalizes and recovers lifted text.
+    let exact_body = format!(r#"<w:p><w:r><w:t{ns_512}>Direct<w:p{inner_attrs}><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>"#);
+    let d_exact = read(&package(&exact_body)).expect("exact 1,024-attr lift must succeed");
+    assert_eq!(d_exact.plain_text(StoryRef::Body), "Direct\nLifted");
+}
+
+/// `mc:AlternateContent` directly inside `<w:t>` recovers text from only the selected branch
+/// (never concatenating both `mc:Choice` and `mc:Fallback`), across raw text, run-child, inline,
+/// and block shapes, for both supported and unsupported `Requires` prefixes.
+#[test]
+fn alternate_content_inside_text_recovers_only_selected_branch() {
+    let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:future="urn:future-word""#;
+
+    // 1. Plain text directly inside Choice/Fallback (fallback text-extraction path): no duplication.
+    let plain_choice = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14">Shared sentence</mc:Choice><mc:Fallback>Shared sentence</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&plain_choice)).unwrap().plain_text(StoryRef::Body), "Shared sentence");
+
+    let plain_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future">Future text</mc:Choice><mc:Fallback>Fallback text</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&plain_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback text");
+
+    // 2. Run-child `<w:t>` inside Choice/Fallback: preserved inside `<w:r>` so reader selects one branch.
+    let run_child_choice = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:t>Choice run child</w:t></mc:Choice><mc:Fallback><w:t>Fallback run child</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&run_child_choice)).unwrap().plain_text(StoryRef::Body), "Choice run child");
+
+    let run_child_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:t>Future run child</w:t></mc:Choice><mc:Fallback><w:t>Fallback run child</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&run_child_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback run child");
+
+    // 3. Inline `<w:r>` inside Choice/Fallback: preserved at paragraph level with inherited outer `<w:rPr>`.
+    let inline_choice = format!(
+        r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>Choice run</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>Fallback run</w:t></w:r></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    let d_inline = read(&package(&inline_choice)).unwrap();
+    assert_eq!(d_inline.plain_text(StoryRef::Body), "Choice run");
+    assert_eq!(d_inline.body[0].as_para().expect("para").runs[0].props.bold, Some(true));
+
+    let inline_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:r><w:t>Future run</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>Fallback run</w:t></w:r></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&inline_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback run");
+
+    // 4. Block `<w:p>` inside Choice/Fallback: lifted to block level so reader selects one branch.
+    let block_choice = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>Choice para</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback para</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&block_choice)).unwrap().plain_text(StoryRef::Body), "Choice para");
+
+    let block_fallback = format!(
+        r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:p><w:r><w:t>Future para</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback para</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    assert_eq!(read(&package(&block_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback para");
+}
