@@ -143,8 +143,8 @@ sudo apt-get install build-essential pkg-config libx11-dev libxkbcommon-dev libw
 ```
 
 On macOS, install the Xcode Command Line Tools; on Windows, the Visual Studio Build Tools with the
-MSVC toolchain. The desktop app needs a graphical session; on a headless machine use
-`wordcraft-cli` (below) or start the app with `--control PORT`.
+MSVC toolchain. The desktop app, including `--control PORT`, needs a graphical session; on a
+headless machine use `wordcraft-cli` (below).
 
 ```sh
 git clone https://github.com/storytold/wordcraft
@@ -166,7 +166,8 @@ git -C ../craft-i18n checkout "$(cat craft-i18n.rev)"
 CRAFT_I18N_DIR="$PWD/../craft-i18n" cargo run --release -p wordcraft -- --sample
 ```
 
-Command line:
+Command line: build `wordcraft-cli` once with `cargo install --path apps/wordcraft-cli`, or download it
+from [Downloads](#downloads).
 
 ```sh
 wordcraft-cli convert report.docx report.pdf        # docx, pdf, odt, rtf, html, md, tex, txt, png
