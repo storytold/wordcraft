@@ -129,6 +129,8 @@ struct Strings {
     numeral_id: String,
     proofing_language: String,
     autosave_reason: String,
+    /// The Initials box's placeholder: the initials an empty box falls back to (#8018).
+    initials_hint: String,
 }
 
 impl Strings {
@@ -199,6 +201,7 @@ impl Strings {
             numeral_id,
             proofing_language,
             autosave_reason: crate::AutoSaveBlock::Browser.reason().to_string(),
+            initials_hint: app.session.user_initials(),
         }
     }
 }
@@ -357,7 +360,7 @@ impl PreferencesModel for OptionsModel<'_> {
                     Some(tl!("Personalize")),
                     vec![
                         RowSpec::new("general.userName", tl!("User name:"), RowKind::Text(&app.session.author)).enabled(!protected),
-                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)),
+                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)).placeholder(&s.initials_hint),
                     ],
                 ),
             ],
@@ -908,6 +911,8 @@ fn language_name(lang: wordcraft_engine::proof::ProofLang) -> &'static str {
         ProofLang::EsMx => tl!("Spanish (Mexico)"),
         ProofLang::Es419 => tl!("Spanish (Latin America)"),
         ProofLang::EsUy => tl!("Spanish (Uruguay)"),
+        ProofLang::Gu => tl!("Gujarati"),
+        ProofLang::Hi => tl!("Hindi"),
         // English uses its bundled word list; Bulgarian and German have no dictionary yet.
         ProofLang::En
         | ProofLang::EnGb
