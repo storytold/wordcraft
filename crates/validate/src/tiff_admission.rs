@@ -6,19 +6,48 @@ use craft_image_codecs::CodecError;
 use craft_tiff::{ByteOrder, EntrySpan, FieldType, ParseOptions, Tiff, directory_entries, entry_span, tags};
 
 /// A bound of the validator's own admission (depth, directory count, entry count) was reached: the graph was not
-/// assessed, which is no evidence that it is malformed, so it is a lost assessment (`LimitExceeded`), never a grade.
-fn bound(what: &str) -> CodecError {
-    CodecError::LimitExceeded(format!("TIFF directory {what} bound"))
+/// fully assessed, which is no evidence that it is malformed, so alone it is a lost assessment (`Limited`), never a grade.
+fn bound_reason(what: &str) -> String {
+    format!("TIFF directory {what} bound")
+}
+
+/// Outcome of bounded TIFF directory-graph admission.
+pub(crate) enum Admission<'a> {
+    /// Complete acyclic directory graph within all bounds: payload slice and main-chain IFD offsets.
+    Admitted(&'a [u8], Vec<u64>),
+    /// A decisive defect (cycle or malformed directory/pointer) was established within the examined
+    /// subgraph. If a traversal bound was also hit on an unexplored branch, the payload names it so the
+    /// caller can disclose lost coverage without withdrawing the established defect.
+    MalformedOrCyclic(Option<String>),
+    /// No decisive defect was established within the examined subgraph, and a traversal bound
+    /// stopped further exploration.
+    Limited(String),
+}
+
+enum GraphOutcome {
+    Admitted(Vec<u64>),
+    MalformedOrCyclic(Option<String>),
+    Limited(String),
+}
+
+enum DirOutcome<T> {
+    Ok(T),
+    Malformed,
+    /// A per-branch bound (such as one directory's entry limit) stopped this directory without
+    /// exhausting the global walk budgets; other queued branches may still be examined.
+    BranchBound(String),
+    /// A global bound (directory count, total entries, or work/byte budget) stopped further parsing.
+    GlobalBound(String),
 }
 
 /// What the codec will read for a complete TIFF: everything up to its last referenced byte (bytes after that are
 /// padding of any content and any length), with the directories of its main chain in order: the first directory and
 /// each `next` target. This is the ONE authority for which directories are main-chain pages; the page the validator
 /// assesses is chosen from it (a directory first reached as a SubIFD stays a main-chain page).
-pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), CodecError>) -> Result<Option<(&[u8], Vec<u64>)>, CodecError> {
+pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), CodecError>) -> Result<Admission<'_>, CodecError> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashMap*2,type.Vec*1";
+        collections: "type.HashMap*2";
         scope: "the TIFF directory graph within the part byte and metadata limits";
         loss: "header failure, malformed directory or metadata budget";
         fallback: "leave the image unassessed";
@@ -43,12 +72,18 @@ pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), C
         || CodecError::Malformed { format: craft_image_codecs::Format::Tiff, message: "the first TIFF directory is missing or cut off".into() };
     let first = walk.offset(if big { 8 } else { 4 }).filter(|&offset| offset != 0).ok_or_else(malformed_root)?;
     directory_entries(bytes, first, order, big, walk.limits.max_entries).map_err(|_| malformed_root())?;
-    let Some(main_chain) = walk.admit(first)? else {
-        return Ok(None);
-    };
-    // Every range the codec reads is named by the walk, so what follows its end is padding of any content.
-    let end = usize::try_from(walk.end).unwrap_or(usize::MAX).min(bytes.len());
-    Ok(bytes.get(..end).map(|payload| (payload, main_chain)))
+    match walk.admit(first)? {
+        GraphOutcome::Admitted(main_chain) => {
+            // Every range the codec reads is named by the walk, so what follows its end is padding of any content.
+            let end = usize::try_from(walk.end).unwrap_or(usize::MAX).min(bytes.len());
+            Ok(match bytes.get(..end) {
+                Some(payload) => Admission::Admitted(payload, main_chain),
+                None => Admission::MalformedOrCyclic(None),
+            })
+        }
+        GraphOutcome::MalformedOrCyclic(bound) => Ok(Admission::MalformedOrCyclic(bound)),
+        GraphOutcome::Limited(reason) => Ok(Admission::Limited(reason)),
+    }
 }
 
 struct DirectoryWalk<'a, R> {
@@ -79,8 +114,10 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
     }
 
     /// The main chain of the directory graph reachable from `first` when it can be admitted: every directory reads,
-    /// the directory, entry and depth budgets hold, and no directory is reachable from itself. `None` when the graph is
-    /// malformed or cyclic; a budget that does not hold is `Err(LimitExceeded)`, a lost assessment.
+    /// the directory, entry and depth budgets hold, and no directory is reachable from itself. `MalformedOrCyclic`
+    /// when a decisive cycle or malformed directory/pointer is established within the examined subgraph (carrying any
+    /// traversal bound also hit on an unexplored branch so lost coverage stays disclosed); `Limited` when no decisive
+    /// defect was established and a traversal bound stopped further exploration.
     ///
     /// This is the ONLY cycle computation. The graph's edges are every SubIFD, Exif, GPS and Interop
     /// pointer, and the `next` pointer of every directory that is read as a chain member (the first
@@ -88,7 +125,7 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
     /// directories whose `next` nothing follows). Reaching a directory again is free whatever route
     /// it took, deeper routes included; only a directory that reaches itself rejects. Reachability is explored first, so
     /// the verdict depends on the graph and not on the order its edges are visited in.
-    fn admit(&mut self, first: u64) -> Result<Option<Vec<u64>>, CodecError> {
+    fn admit(&mut self, first: u64) -> Result<GraphOutcome, CodecError> {
         observation_contract! {
             rules: "-";
             collections: "field.parsed*1,type.HashMap*8,type.HashSet*1,type.Vec*3";
@@ -107,26 +144,65 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
         let mut nearest: HashMap<u64, usize> = HashMap::new();
         let mut children_of: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut chain_next: HashMap<u64, u64> = HashMap::new();
+        let mut malformed = false;
+        let mut bound_hit: Option<String> = None;
         while let Some((offset, chain, depth)) = queue.pop_front() {
             if !visited.insert((offset, chain)) {
                 continue;
             }
             if *nearest.entry(offset).or_insert(depth) > self.limits.max_depth {
-                return Err(bound("depth"));
+                bound_hit.get_or_insert_with(|| bound_reason("depth"));
+                continue;
             }
-            let Some((tags, next)) = self.directory(offset)? else { return Ok(None) };
+            let (tags, next) = match self.directory(offset)? {
+                DirOutcome::Ok(dir) => dir,
+                DirOutcome::Malformed => {
+                    malformed = true;
+                    continue;
+                }
+                DirOutcome::BranchBound(reason) => {
+                    bound_hit.get_or_insert(reason);
+                    continue;
+                }
+                DirOutcome::GlobalBound(reason) => {
+                    bound_hit.get_or_insert(reason);
+                    break;
+                }
+            };
             if let Entry::Vacant(slot) = children_of.entry(offset) {
-                self.record_image_data(&tags)?;
-                let Some(children) = self.children(&tags)? else { return Ok(None) };
-                slot.insert(children.iter().map(|&(child, _)| child).collect());
-                queue.extend(children.into_iter().map(|(child, chain)| (child, chain, depth + 1)));
+                match self.record_image_data(&tags) {
+                    Ok(()) => {}
+                    Err(CodecError::LimitExceeded(reason)) => {
+                        bound_hit.get_or_insert(reason);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+                match self.children(&tags) {
+                    Ok(Some(children)) => {
+                        slot.insert(children.iter().map(|&(child, _)| child).collect());
+                        queue.extend(children.into_iter().map(|(child, chain)| (child, chain, depth + 1)));
+                    }
+                    Ok(None) => {
+                        malformed = true;
+                        slot.insert(Vec::new());
+                    }
+                    Err(CodecError::LimitExceeded(reason)) => {
+                        bound_hit.get_or_insert(reason);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             if chain && next != 0 {
                 chain_next.insert(offset, next);
                 queue.push_front((next, true, depth));
             }
         }
-        // Phase 2: a directory with a path back to itself is a cycle (depth-first, three colours).
+        // Phase 2: a directory with a path back to itself in the examined subgraph is a cycle
+        // (depth-first, three colours). Run this even when a traversal bound stopped unexplored
+        // branches so an established cycle is never withdrawn by an unrelated bound hit.
+        let mut cyclic = false;
         let successors =
             |offset: u64| -> Vec<u64> { children_of.get(&offset).into_iter().flatten().copied().chain(chain_next.get(&offset).copied()).collect() };
         // `false`: open on the current path; `true`: finished, with no path back to itself.
@@ -135,7 +211,10 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
         while let Some((offset, rest)) = stack.last_mut() {
             let offset = *offset;
             match rest.next().map(|target| (target, colour.get(&target).copied())) {
-                Some((_, Some(false))) => return Ok(None),
+                Some((_, Some(false))) => {
+                    cyclic = true;
+                    break;
+                }
                 Some((target, None)) => {
                     colour.insert(target, false);
                     stack.push((target, successors(target).into_iter()));
@@ -147,6 +226,12 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
                 }
             }
         }
+        if malformed || cyclic {
+            return Ok(GraphOutcome::MalformedOrCyclic(bound_hit));
+        }
+        if let Some(reason) = bound_hit {
+            return Ok(GraphOutcome::Limited(reason));
+        }
         // The main chain: the first directory and each `next` target. The graph is acyclic here.
         let mut main_chain = vec![first];
         while let Some(&next) = main_chain.last().and_then(|at| chain_next.get(at)) {
@@ -155,10 +240,10 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
             }
             main_chain.push(next);
         }
-        Ok(Some(main_chain))
+        Ok(GraphOutcome::Admitted(main_chain))
     }
 
-    fn directory(&mut self, offset: u64) -> Result<Option<(BTreeMap<u16, EntrySpan>, u64)>, CodecError> {
+    fn directory(&mut self, offset: u64) -> Result<DirOutcome<(BTreeMap<u16, EntrySpan>, u64)>, CodecError> {
         observation_contract! {
             rules: "-";
             collections: "field.bytes*2,field.declared*5,field.entries*3,field.parsed*3,field.value_spans*1,type.BTreeMap*2";
@@ -169,33 +254,52 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
         }
 
         if let Some(known) = self.parsed.get(&offset) {
-            return Ok(Some(known.clone()));
+            return Ok(DirOutcome::Ok(known.clone()));
         }
         if self.parsed.len() >= self.limits.max_ifds {
-            return Err(bound("count"));
+            return Ok(DirOutcome::GlobalBound(bound_reason("count")));
         }
-        (self.reserve)(512)?;
-        let Ok(dir) = directory_entries(self.bytes, offset, self.order, self.big, self.limits.max_entries) else { return Ok(None) };
+        match (self.reserve)(512) {
+            Ok(()) => {}
+            Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
+            Err(err) => return Err(err),
+        }
+        let Ok(dir) = directory_entries(self.bytes, offset, self.order, self.big, self.limits.max_entries) else {
+            return Ok(DirOutcome::Malformed);
+        };
         self.entries = self.entries.saturating_add(dir.read());
-        if self.entries > self.limits.max_entries_total || (dir.read() >= self.limits.max_entries && dir.declared() > dir.read() as u64) {
-            return Err(bound("entry"));
+        if self.entries > self.limits.max_entries_total {
+            return Ok(DirOutcome::GlobalBound(bound_reason("entry")));
+        }
+        if dir.read() >= self.limits.max_entries && dir.declared() > dir.read() as u64 {
+            return Ok(DirOutcome::BranchBound(bound_reason("entry")));
         }
         if dir.declared() != dir.read() as u64 {
-            return Ok(None);
+            return Ok(DirOutcome::Malformed);
         }
         // Bound the indexes here and the directory inventory in the codec. Use actual
         // directory and entry counts, including overlaps, independently of payload size.
-        (self.reserve)(160 * dir.declared())?;
+        match (self.reserve)(160 * dir.declared()) {
+            Ok(()) => {}
+            Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
+            Err(err) => return Err(err),
+        }
         let mut tags = BTreeMap::new();
         for pos in dir.positions() {
-            let Some(value) = entry_span(self.bytes, pos, self.order, self.big, 0) else { return Ok(None) };
+            let Some(value) = entry_span(self.bytes, pos, self.order, self.big, 0) else {
+                return Ok(DirOutcome::Malformed);
+            };
             if tags.insert(value.tag, value).is_some() {
-                return Ok(None);
+                return Ok(DirOutcome::Malformed);
             }
             let held = self.value_spans.entry(value.start).or_default();
             // Alias ranges with the same origin share physical bytes. A wider view
             // extends the reservation by just the bytes not seen at that offset.
-            (self.reserve)(value.len.saturating_sub(*held).saturating_mul(8))?;
+            match (self.reserve)(value.len.saturating_sub(*held).saturating_mul(8)) {
+                Ok(()) => {}
+                Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
+                Err(err) => return Err(err),
+            }
             *held = (*held).max(value.len);
             self.end = self.end.max(value.start.saturating_add(value.len));
         }
@@ -203,14 +307,18 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
             // The codec describes each page separately and materializes its ExtraSamples.
             // Charge those vectors per page when several pages alias the same value bytes.
             let samples = tags.get(&tags::SAMPLES_PER_PIXEL).and_then(|span| self.uint(*span, 0)).unwrap_or(1).min(u64::from(u16::MAX));
-            (self.reserve)(16 * extra.count.min(samples))?;
+            match (self.reserve)(16 * extra.count.min(samples)) {
+                Ok(()) => {}
+                Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
+                Err(err) => return Err(err),
+            }
         }
         let table = if self.big { 8 + 20 * dir.declared() } else { 2 + 12 * dir.declared() };
-        let Some(next_at) = offset.checked_add(table) else { return Ok(None) };
-        let Some(next) = usize::try_from(next_at).ok().and_then(|at| self.offset(at)) else { return Ok(None) };
+        let Some(next_at) = offset.checked_add(table) else { return Ok(DirOutcome::Malformed) };
+        let Some(next) = usize::try_from(next_at).ok().and_then(|at| self.offset(at)) else { return Ok(DirOutcome::Malformed) };
         self.end = self.end.max(next_at.saturating_add(if self.big { 8 } else { 4 }));
         self.parsed.insert(offset, (tags.clone(), next));
-        Ok(Some((tags, next)))
+        Ok(DirOutcome::Ok((tags, next)))
     }
 
     fn record_image_data(&mut self, tags: &BTreeMap<u16, EntrySpan>) -> Result<(), CodecError> {

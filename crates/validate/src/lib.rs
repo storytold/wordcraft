@@ -4276,6 +4276,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let mut decode_bytes = acc.limits.total_bytes;
     let mut decode_limited_at = None;
     let mut tiff_directory_incomplete_at = None;
+    let mut tiff_directory_bound_at = None;
     let mut warnings = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
@@ -4301,8 +4302,11 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                         acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
                         false
                     }
-                    Ok(AlternateAssessment::IncompleteTiffDirectory) => {
+                    Ok(AlternateAssessment::IncompleteTiffDirectory(bound)) => {
                         tiff_directory_incomplete_at.get_or_insert(&e.name);
+                        if let Some(reason) = bound {
+                            tiff_directory_bound_at.get_or_insert((&e.name, reason));
+                        }
                         false
                     }
                     // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
@@ -4347,9 +4351,15 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         acc.set_incomplete();
     }
     if let Some(part) = tiff_directory_incomplete_at {
-        // Only a malformed or cyclic graph reaches here: every bound of the walk is a lost assessment above.
+        // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
         acc.note(format!(
             "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
+        ));
+        acc.set_incomplete();
+    }
+    if let Some((part, reason)) = tiff_directory_bound_at {
+        acc.note(format!(
+            "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
         ));
         acc.set_incomplete();
     }
@@ -4407,7 +4417,7 @@ enum AlternateAssessment {
     Usable,
     Unusable,
     Unassessed,
-    IncompleteTiffDirectory,
+    IncompleteTiffDirectory(Option<String>),
 }
 
 /// Verify the raster with a bounded decoder and charge the assessment even on failure.
@@ -4436,11 +4446,18 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
     let mut main_chain = Vec::new();
     let bytes = if format == Format::Tiff {
         reserve(8192)?;
-        let Some((payload, chain)) = tiff_admission::payload(bytes, reserve)? else {
-            return Ok(AlternateAssessment::IncompleteTiffDirectory);
-        };
-        main_chain = chain;
-        payload
+        match tiff_admission::payload(bytes, reserve)? {
+            tiff_admission::Admission::Admitted(payload, chain) => {
+                main_chain = chain;
+                payload
+            }
+            tiff_admission::Admission::MalformedOrCyclic(bound) => {
+                return Ok(AlternateAssessment::IncompleteTiffDirectory(bound));
+            }
+            tiff_admission::Admission::Limited(reason) => {
+                return Err(CodecError::LimitExceeded(reason));
+            }
+        }
     } else {
         let factor = match format {
             Format::Jpeg => 4,
@@ -4475,7 +4492,7 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
         }
         Format::Tiff => {
             let Some((index, page)) = probe_alternate_tiff(bytes, &main_chain)? else {
-                return Ok(AlternateAssessment::IncompleteTiffDirectory);
+                return Ok(AlternateAssessment::IncompleteTiffDirectory(None));
             };
             let dimensions = (page.width, page.height, 0);
             tiff_page = Some(page);
@@ -4962,7 +4979,7 @@ mod budget_tests {
         for index in 0..slots.len().pow(3) {
             let graph = [slots[index / slots.len() / slots.len()], slots[index / slots.len() % slots.len()], slots[index % slots.len()]];
             let bytes = build(&graph);
-            let admitted = tiff_admission::payload(&bytes, |_| Ok(())).unwrap().is_some();
+            let admitted = matches!(tiff_admission::payload(&bytes, |_| Ok(())).unwrap(), tiff_admission::Admission::Admitted(_, _));
             assert_eq!(admitted, !cyclic(&graph), "{graph:?}");
             // The report level is the same function: a sample of every shape.
             if index % 97 == 0 {
@@ -5056,7 +5073,7 @@ mod budget_tests {
                 Ok(AlternateAssessment::Usable) => "usable".to_string(),
                 Ok(AlternateAssessment::Unusable) => "unusable".to_string(),
                 Ok(AlternateAssessment::Unassessed) => "unassessed".to_string(),
-                Ok(AlternateAssessment::IncompleteTiffDirectory) => "directory".to_string(),
+                Ok(AlternateAssessment::IncompleteTiffDirectory(_)) => "directory".to_string(),
                 Err(error) => format!("{error:?}"),
             };
             (result, (1u64 << 20) - remaining)
@@ -5189,7 +5206,9 @@ mod budget_tests {
 
     /// The page the validator assesses, from the admission walk's main chain.
     fn probe_page(bytes: &[u8]) -> codecs::TiffPage {
-        let (_, chain) = tiff_admission::payload(bytes, |_| Ok(())).unwrap().unwrap();
+        let tiff_admission::Admission::Admitted(_, chain) = tiff_admission::payload(bytes, |_| Ok(())).unwrap() else {
+            panic!("expected admitted TIFF");
+        };
         probe_alternate_tiff(bytes, &chain).unwrap().unwrap().1
     }
 
@@ -5215,7 +5234,9 @@ mod budget_tests {
             for damaged in [None, Some(0), Some(1)] {
                 let strips = [pixel + u32::from(damaged == Some(0)), pixel + u32::from(damaged == Some(1))];
                 let bytes = layout(strips);
-                let (_, chain) = tiff_admission::payload(&bytes, |_| Ok(())).unwrap().unwrap();
+                let tiff_admission::Admission::Admitted(_, chain) = tiff_admission::payload(&bytes, |_| Ok(())).unwrap() else {
+                    panic!("expected admitted TIFF");
+                };
                 let (_, selected) = probe_alternate_tiff(&bytes, &chain).unwrap().unwrap();
                 assert_eq!(selected.ifd_offset, chain[1], "subifd {subifd}: the full-resolution main-chain page is selected");
                 let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
@@ -5254,12 +5275,100 @@ mod budget_tests {
         for (chain, back, admitted) in [(10, false, true), (10, true, true), (11, false, false), (11, true, false)] {
             let bytes = graph(chain, back);
             match tiff_admission::payload(&bytes, |_| Ok(())) {
-                Ok(admission) => assert!(admitted && admission.is_some(), "{chain} edges, back edge {back}"),
-                Err(error) => assert!(!admitted && matches!(error, CodecError::LimitExceeded(_)), "{chain} edges, back edge {back}: {error}"),
+                Ok(tiff_admission::Admission::Admitted(_, _)) => assert!(admitted, "{chain} edges, back edge {back}"),
+                Ok(tiff_admission::Admission::Limited(_)) => assert!(!admitted, "{chain} edges, back edge {back}"),
+                Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
+                    panic!("{chain} edges, back edge {back}: unexpected malformed/cyclic (bound={bound:?})")
+                }
+                Err(error) => panic!("{chain} edges, back edge {back}: {error}"),
             }
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
             assert_eq!(report.verdict == Verdict::Incomplete && report.findings.is_empty(), !admitted, "{chain} edges, back edge {back}: {report:?}");
         }
+    }
+
+    #[test]
+    fn probe_f08_2_tiff_cycle_visible_before_depth_11_must_not_be_discarded() {
+        // Complete 1x1 TIFF pages with valid pixel offsets:
+        // D0 -> SubIFD D1 (with optional back edge D1 -> SubIFD D0 forming a depth-1 cycle)
+        // and independent sibling branch D0 -> next B0 -> SubIFD B1 -> ... -> SubIFD B{depth}.
+        let page_dir = |sub: Option<usize>, next: Option<usize>| {
+            let mut entries = vec![
+                (256u16, 4u16, None, 1u32),
+                (257, 4, None, 1),
+                (258, 3, None, 8),
+                (259, 3, None, 1),
+                (262, 3, None, 1),
+                (273, 4, None, 0),
+                (277, 3, None, 1),
+                (278, 4, None, 1),
+                (279, 4, None, 1),
+            ];
+            entries.extend(sub.map(|to| (330, 4, Some(to), 0)));
+            entries.extend(next.map(|to| (0xffff, 4, Some(to), 0)));
+            entries
+        };
+        let build = |cyclic: bool, sibling_depth: usize| {
+            // 0 = D0, 1 = D1, 2 = B0, 3.. = B1..B{sibling_depth}
+            let mut dirs = vec![page_dir(Some(1), Some(2)), page_dir(cyclic.then_some(0), None), page_dir((sibling_depth > 0).then_some(3), None)];
+            for step in 1..=sibling_depth {
+                dirs.push(page_dir((step < sibling_depth).then_some(3 + step), None));
+            }
+            let strip = 8 + dirs.iter().map(|entries| 6 + 12 * entries.len() as u32).sum::<u32>();
+            for entry in dirs.iter_mut().flatten().filter(|entry| entry.0 == 273) {
+                entry.3 = strip;
+            }
+            graph_tiff(&dirs)
+        };
+        let run = |cyclic: bool, sibling_depth: usize| {
+            let bytes = build(cyclic, sibling_depth);
+            validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"))
+        };
+
+        // Acyclic controls at depth 0 and 10: Pass / MEDIA-MAGIC Warning, no coverage notes.
+        for depth in [0, 10] {
+            let report = run(false, depth);
+            assert_eq!(report.verdict, Verdict::Pass, "acyclic depth {depth}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "acyclic depth {depth}: {report:?}");
+            assert_eq!(
+                (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Warning, Evidence::Observed)
+            );
+            assert!(report.coverage_notes.is_empty(), "acyclic depth {depth}: {report:?}");
+        }
+        // Acyclic control at depth 11: Incomplete, zero findings, depth-bound note only.
+        let acyclic_11 = run(false, 11);
+        assert_eq!((acyclic_11.verdict, acyclic_11.findings.len()), (Verdict::Incomplete, 0), "{acyclic_11:?}");
+        assert!(acyclic_11.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "{acyclic_11:?}");
+
+        // Depth-1 cycle at sibling depth 0 and 10: Fail / MEDIA-MAGIC Error + malformed-or-cyclic note.
+        for depth in [0, 10] {
+            let report = run(true, depth);
+            assert_eq!(report.verdict, Verdict::Fail, "cyclic depth {depth}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "cyclic depth {depth}: {report:?}");
+            assert_eq!(
+                (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed)
+            );
+            assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "cyclic depth {depth}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "cyclic depth {depth}: {report:?}");
+        }
+        // Depth-1 cycle at sibling depth 11: cycle is already established within the examined subgraph,
+        // so Fail / MEDIA-MAGIC Error stands AND the depth bound on the unexplored branch is disclosed.
+        let cyclic_11 = run(true, 11);
+        assert_eq!(
+            (cyclic_11.verdict, cyclic_11.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.severity == Severity::Error)),
+            (Verdict::Fail, true),
+            "cycle visible at depth 1 must not be discarded by depth-11 branch: {cyclic_11:?}"
+        );
+        assert_eq!(cyclic_11.findings.len(), 1, "{cyclic_11:?}");
+        assert_eq!(cyclic_11.findings[0].evidence, Evidence::Observed, "{cyclic_11:?}");
+        assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{cyclic_11:?}");
+        assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "{cyclic_11:?}");
+        assert!(
+            !cyclic_11.coverage_notes.iter().any(|n| n.contains("was not graded")),
+            "graded signature mismatch must not claim it was not graded: {cyclic_11:?}"
+        );
     }
 
     #[test]
