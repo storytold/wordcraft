@@ -152,7 +152,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             changes: 0,
             plain_revised,
         };
-        let out = diff_body_blocks(&mut s.doc, &old, &new, &revised.parts, &mut ctx);
+        let out = diff_body_blocks(&mut s.doc, &old, &new, &mut ctx);
         compare_last_section(&mut s.doc, &revised.last_section, &mut ctx);
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
@@ -438,95 +438,6 @@ fn strip_section(s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps
     wordcraft_doc::SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
 }
 
-/// Matches header and footer parts between the original document and the revised document by full
-/// part content (`kind`, blocks, runs, paragraph/table/mark formatting) so unchanged
-/// headers/footers survive section-break relocation without collapsing same-text differently
-/// formatted parts, leaking foreign part IDs, or creating new header/footer parts.
-///
-/// Each header/footer part is serialized and matched once in [`Self::new`]; per-section remapping
-/// and slot equality use cached integer maps in O(1) time per reference.
-struct HeaderFooterMap {
-    rev_to_orig: std::collections::HashMap<(wordcraft_doc::PartKind, u32), u32>,
-    orig_class: std::collections::HashMap<(wordcraft_doc::PartKind, u32), u32>,
-    rev_class: std::collections::HashMap<(wordcraft_doc::PartKind, u32), u32>,
-}
-
-impl HeaderFooterMap {
-    fn new(orig_parts: &BTreeMap<u32, wordcraft_doc::Part>, rev_parts: &BTreeMap<u32, wordcraft_doc::Part>) -> Self {
-        let mut by_content: std::collections::HashMap<Vec<u8>, (u32, u32)> = std::collections::HashMap::new();
-        let mut rev_to_orig = std::collections::HashMap::new();
-        let mut orig_class = std::collections::HashMap::new();
-        let mut rev_class = std::collections::HashMap::new();
-        let mut next_class = 0u32;
-
-        for (&id, part) in orig_parts {
-            if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
-                continue;
-            }
-            let Ok(key) = serde_json::to_vec(part) else { continue };
-            let (class_id, _) = *by_content.entry(key).or_insert_with(|| {
-                let cid = next_class;
-                next_class = next_class.saturating_add(1);
-                (cid, id)
-            });
-            orig_class.insert((part.kind, id), class_id);
-        }
-        for (&id, part) in rev_parts {
-            if !matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer) {
-                continue;
-            }
-            let Ok(key) = serde_json::to_vec(part) else { continue };
-            if let Some(&(class_id, orig_id)) = by_content.get(&key) {
-                rev_to_orig.insert((part.kind, id), orig_id);
-                rev_class.insert((part.kind, id), class_id);
-            }
-        }
-        Self { rev_to_orig, orig_class, rev_class }
-    }
-
-    fn map_rev_set(&self, set: wordcraft_doc::section::HeaderSet, kind: wordcraft_doc::PartKind) -> wordcraft_doc::section::HeaderSet {
-        let map_id = |id: Option<u32>| -> Option<u32> {
-            let rid = id?;
-            self.rev_to_orig.get(&(kind, rid)).copied()
-        };
-        wordcraft_doc::section::HeaderSet { default: map_id(set.default), first: map_id(set.first), even: map_id(set.even) }
-    }
-
-    /// Strip foreign revision bookkeeping from a revised section and remap any header/footer part
-    /// whose full content already exists in `doc.parts` onto the original part ID (dropping parts
-    /// that only exist in `revised`).
-    fn strip_revised_section(&self, s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps {
-        wordcraft_doc::SectionProps {
-            fmt_change: None,
-            headers: self.map_rev_set(s.headers, wordcraft_doc::PartKind::Header),
-            footers: self.map_rev_set(s.footers, wordcraft_doc::PartKind::Footer),
-            ..s.clone()
-        }
-    }
-
-    fn slot_eq(&self, orig_id: Option<u32>, rev_id: Option<u32>, kind: wordcraft_doc::PartKind) -> bool {
-        match (orig_id, rev_id) {
-            (None, None) => true,
-            (Some(oid), Some(rid)) => {
-                let Some(oc) = self.orig_class.get(&(kind, oid)) else { return false };
-                self.rev_class.get(&(kind, rid)) == Some(oc)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether `orig` and `rev` reference identical header and footer content across all six slots.
-    fn section_headers_match(&self, orig: &wordcraft_doc::SectionProps, rev: &wordcraft_doc::SectionProps) -> bool {
-        use wordcraft_doc::PartKind::{Footer, Header};
-        self.slot_eq(orig.headers.default, rev.headers.default, Header)
-            && self.slot_eq(orig.headers.first, rev.headers.first, Header)
-            && self.slot_eq(orig.headers.even, rev.headers.even, Header)
-            && self.slot_eq(orig.footers.default, rev.footers.default, Footer)
-            && self.slot_eq(orig.footers.first, rev.footers.first, Footer)
-            && self.slot_eq(orig.footers.even, rev.footers.even, Footer)
-    }
-}
-
 /// Merge an original section break's properties with a revised section break's properties for the
 /// same section boundary. Header and footer part references stay on the original document's valid
 /// part IDs (headers/footers are not compared yet); page-setup differences are tracked via
@@ -614,18 +525,14 @@ struct SectionReconcile<'a> {
     origins: &'a [BlockOrigin<'a>],
     handled: Vec<bool>,
     sentinels: Vec<Option<Arc<Block>>>,
-    hf_map: HeaderFooterMap,
 }
 
 impl<'a> SectionReconcile<'a> {
-    /// Find the best break-carrying deleted paragraph in the contiguous deleted run right after
-    /// `after`: prefers the last candidate whose headers/footers match `rev_s` (so any earlier
-    /// deleted paragraphs stay before the surviving carrier), else the first break-carrying
-    /// deleted paragraph (the section `after` originally belonged to). Also returns the last index
-    /// of that contiguous deleted run.
-    fn find_relocated_deleted(&self, after: usize, rev_s: &wordcraft_doc::SectionProps) -> Option<(usize, &'a wordcraft_doc::SectionProps, usize)> {
+    /// Find the first break-carrying deleted paragraph in the contiguous deleted run right after
+    /// `after` (structural pairing without header-content search). Also returns the last index of
+    /// that contiguous deleted run.
+    fn find_relocated_deleted(&self, after: usize) -> Option<(usize, &'a wordcraft_doc::SectionProps, usize)> {
         let mut first = None;
-        let mut matched = None;
         let mut run_end = after;
         for (q, orig_q) in self.origins.iter().enumerate().skip(after + 1) {
             if self.handled.get(q).copied().unwrap_or(true) {
@@ -635,23 +542,18 @@ impl<'a> SectionReconcile<'a> {
                 BlockOrigin::DeletedPara { orig_sec } => {
                     run_end = q;
                     if let Some(os) = orig_sec {
-                        if self.hf_map.section_headers_match(os, rev_s) {
-                            matched = Some((q, os));
-                        }
                         first.get_or_insert((q, os));
                     }
                 }
                 _ => break,
             }
         }
-        matched.or(first).map(|(q, os)| (q, os, run_end))
+        first.map(|(q, os)| (q, os, run_end))
     }
 
     /// Dual of [`Self::find_relocated_deleted`] for a break relocated forward onto following
     /// inserted paragraph(s).
-    fn find_relocated_inserted(&self, after: usize, orig_s: &wordcraft_doc::SectionProps) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
-        let mut first = None;
-        let mut matched = None;
+    fn find_relocated_inserted(&self, after: usize) -> Option<(usize, &'a wordcraft_doc::SectionProps)> {
         for (q, orig_q) in self.origins.iter().enumerate().skip(after + 1) {
             if self.handled.get(q).copied().unwrap_or(true) {
                 break;
@@ -659,16 +561,13 @@ impl<'a> SectionReconcile<'a> {
             match *orig_q {
                 BlockOrigin::InsertedPara { rev_sec } => {
                     if let Some(rs) = rev_sec {
-                        if self.hf_map.section_headers_match(orig_s, rs) {
-                            matched = Some((q, rs));
-                        }
-                        first.get_or_insert((q, rs));
+                        return Some((q, rs));
                     }
                 }
                 _ => break,
             }
         }
-        matched.or(first)
+        None
     }
 
     fn reconcile_rev_only(
@@ -680,7 +579,7 @@ impl<'a> SectionReconcile<'a> {
         rev_para: &Paragraph,
         rev_s: &wordcraft_doc::SectionProps,
     ) {
-        if let Some((t_idx, orig_s, run_end)) = self.find_relocated_deleted(idx, rev_s) {
+        if let Some((t_idx, orig_s, run_end)) = self.find_relocated_deleted(idx) {
             if orig_para.is_empty() || rev_para.is_empty() || t_idx < run_end {
                 // Empty carrier or trailing deleted paragraphs after the matching donor: emit
                 // whole-paragraph alternatives (`orig` deleted, original deleted run kept intact,
@@ -731,11 +630,8 @@ impl<'a> SectionReconcile<'a> {
                 p.touch();
             }
         } else {
-            // Genuinely added section break on a matched paragraph: emit section-free original
-            // alternative first (always followed by a paragraph so standard removal handles it on
-            // Accept) and section-carrying revised alternative second (removed via the narrow
-            // sectioned-carrier path on Reject, without absorbing into the following section).
-            let mapped = self.hf_map.strip_revised_section(rev_s);
+            // Genuinely added section break on a matched paragraph.
+            let stripped = strip_section(rev_s);
             if let Some(slot) = self.out.get_mut(idx) {
                 *slot = make_para_alt(orig_para, None, false, &|c| {
                     c.ins = None;
@@ -743,7 +639,7 @@ impl<'a> SectionReconcile<'a> {
                 });
             }
             if let Some(slot) = self.sentinels.get_mut(idx) {
-                *slot = Some(make_para_alt(rev_para, Some(mapped), true, &|c| {
+                *slot = Some(make_para_alt(rev_para, Some(stripped), true, &|c| {
                     c.del = None;
                     c.ins = Some(ctx.ins);
                 }));
@@ -761,7 +657,7 @@ impl<'a> SectionReconcile<'a> {
         rev_para: &Paragraph,
         orig_s: &wordcraft_doc::SectionProps,
     ) {
-        if let Some((t_idx, rev_s)) = (!ctx.plain_revised).then(|| self.find_relocated_inserted(idx, orig_s)).flatten() {
+        if let Some((t_idx, rev_s)) = (!ctx.plain_revised).then(|| self.find_relocated_inserted(idx)).flatten() {
             if orig_para.is_empty() || rev_para.is_empty() {
                 // Empty carrier dual: section-free revised alternative, section-carrying deleted
                 // original alternative, and the inserted break-carrying paragraph intact.
@@ -866,19 +762,12 @@ impl<'a> SectionReconcile<'a> {
 ///   alternatives with the section-free alternative first and the section-carrying alternative
 ///   second so Accept All and Reject All add/remove the break cleanly even before a table or at
 ///   story end.
-fn reconcile_section_breaks(
-    doc: &mut Document,
-    out: Vec<Arc<Block>>,
-    origins: &[BlockOrigin<'_>],
-    rev_parts: &BTreeMap<u32, wordcraft_doc::Part>,
-    ctx: &mut DiffCtx<'_>,
-) -> Vec<Arc<Block>> {
+fn reconcile_section_breaks(doc: &mut Document, out: Vec<Arc<Block>>, origins: &[BlockOrigin<'_>], ctx: &mut DiffCtx<'_>) -> Vec<Arc<Block>> {
     if !origins.iter().any(BlockOrigin::has_section) {
         return out;
     }
     let len = out.len();
-    let hf_map = HeaderFooterMap::new(&doc.parts, rev_parts);
-    let mut state = SectionReconcile { out, origins, handled: vec![false; len], sentinels: vec![None; len], hf_map };
+    let mut state = SectionReconcile { out, origins, handled: vec![false; len], sentinels: vec![None; len] };
 
     for idx in 0..len {
         if state.handled.get(idx).copied().unwrap_or(true) {
@@ -899,10 +788,9 @@ fn reconcile_section_breaks(
                 (None, None) => {}
             },
             BlockOrigin::InsertedPara { rev_sec: Some(rev_s) } => {
-                // Strip foreign revision IDs and remap unchanged header/footer parts onto `doc.parts`.
-                let mapped = state.hf_map.strip_revised_section(rev_s);
+                let stripped = strip_section(rev_s);
                 if let Some(Block::Para(p)) = state.out.get_mut(idx).map(Arc::make_mut) {
-                    p.section = Some(Box::new(mapped));
+                    p.section = Some(Box::new(stripped));
                     p.touch();
                 }
             }
@@ -915,19 +803,13 @@ fn reconcile_section_breaks(
 
 /// Compare top-level body blocks (`old` vs `new`), reconciling section breaks across matched,
 /// deleted, and inserted paragraphs.
-fn diff_body_blocks(
-    doc: &mut Document,
-    old: &[Arc<Block>],
-    new: &[Arc<Block>],
-    rev_parts: &BTreeMap<u32, wordcraft_doc::Part>,
-    ctx: &mut DiffCtx<'_>,
-) -> Vec<Arc<Block>> {
-    diff_blocks_inner(doc, old, new, ctx, 0, Some(rev_parts))
+fn diff_body_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>) -> Vec<Arc<Block>> {
+    diff_blocks_inner(doc, old, new, ctx, 0, true)
 }
 
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
 fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
-    diff_blocks_inner(doc, old, new, ctx, depth, None)
+    diff_blocks_inner(doc, old, new, ctx, depth, false)
 }
 
 /// Core block differ shared by body, note, and table-cell comparisons.
@@ -937,9 +819,8 @@ fn diff_blocks_inner(
     new: &[Arc<Block>],
     ctx: &mut DiffCtx<'_>,
     depth: usize,
-    rev_parts: Option<&BTreeMap<u32, wordcraft_doc::Part>>,
+    reconcile_sections: bool,
 ) -> Vec<Arc<Block>> {
-    let reconcile_sections = rev_parts.is_some();
     let key = |b: &Arc<Block>| match &**b {
         Block::Para(p) => ctx.opts.key(&p.plain_text()),
         // Tables match as a whole, by their text.
@@ -1034,7 +915,7 @@ fn diff_blocks_inner(
             None => break,
         }
     }
-    if let Some(rev_parts) = rev_parts { reconcile_section_breaks(doc, out, &origins, rev_parts, ctx) } else { out }
+    if reconcile_sections { reconcile_section_breaks(doc, out, &origins, ctx) } else { out }
 }
 
 /// Collects the IDs of footnote or endnote parts in reading order: first walking all inline note
