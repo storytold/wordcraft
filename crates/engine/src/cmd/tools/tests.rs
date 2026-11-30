@@ -4679,3 +4679,309 @@ fn compare_gate_admits_just_inside_neighbours_exact() {
         &build_doc(&[Para("A", Some((90.0, None))), Para("Extra", None), Para("Z", None)], (108.0, None)),
     );
 }
+
+/// #8146 gate predicate correction (Fix 1 — High): the terminal-paragraph equality check compares
+/// the terminal paragraph's section header/footer slots modulo the document-local part-ID bijection
+/// already established by predicate 1, while still checking text, formatting, section setup, and
+/// revision state. Reordering `w:headerReference` elements in DOCX XML permutes local part IDs on
+/// import without changing header identity or sharing, and must remain admitted and exact in both
+/// directions (in-memory and reopened), along with both single-variable controls.
+#[test]
+fn compare_gate_terminal_para_respects_section_part_id_bijection() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps, SectionStart};
+
+    let swap_first_two_header_refs = |docx_bytes: &[u8]| -> Vec<u8> {
+        let mut zip = craft_zip::Archive::open(docx_bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        let names: Vec<String> = zip.names().map(|n| n.into_owned()).collect();
+        let mut out = craft_zip::Writer::new();
+        let mut swapped = false;
+        for name in names {
+            let mut buf = zip.read(&name, 16 << 20).unwrap().unwrap();
+            if name == "word/document.xml" {
+                let xml = String::from_utf8(buf).unwrap();
+                let first_start = xml.find("<w:headerReference ").expect("first headerReference");
+                let first_end = xml[first_start..].find("/>").expect("first headerReference end") + first_start + 2;
+                let second_start = first_end;
+                assert!(xml[second_start..].starts_with("<w:headerReference "), "expected adjacent second headerReference in {xml}");
+                let second_end = xml[second_start..].find("/>").expect("second headerReference end") + second_start + 2;
+                let mut reordered = String::with_capacity(xml.len());
+                reordered.push_str(&xml[..first_start]);
+                reordered.push_str(&xml[second_start..second_end]);
+                reordered.push_str(&xml[first_start..first_end]);
+                reordered.push_str(&xml[second_end..]);
+                assert_ne!(reordered, xml, "swapping headerReference elements must change document.xml");
+                buf = reordered.into_bytes();
+                swapped = true;
+            }
+            out.add(&name, &buf, craft_zip::Compression::Deflated).unwrap();
+        }
+        assert!(swapped, "word/document.xml must be present");
+        out.finish().unwrap()
+    };
+
+    let build_side = |moved_to_a: bool, z_margin: Option<f32>| -> Vec<u8> {
+        let mut doc = Document::new();
+        doc.body.clear();
+        let mut bold_hdr = Paragraph::with_text("Letter", CharProps::default());
+        bold_hdr.format(1, 2, &|c| c.bold = Some(true)).unwrap();
+        let h_bold = doc.add_part(PartKind::Header, vec![para_block(bold_hdr)]);
+        let mut italic_hdr = Paragraph::with_text("Letter", CharProps::default());
+        italic_hdr.format(1, 2, &|c| c.italic = Some(true)).unwrap();
+        let h_italic = doc.add_part(PartKind::Header, vec![para_block(italic_hdr)]);
+
+        let moved_sec = SectionProps {
+            margin_left: if moved_to_a { 90.0 } else { 54.0 },
+            start: if moved_to_a { SectionStart::Continuous } else { SectionStart::NextPage },
+            gutter: if moved_to_a { 12.0 } else { 0.0 },
+            headers: HeaderSet { default: Some(h_bold), first: Some(h_italic), even: None },
+            ..Default::default()
+        };
+        let mut z = Paragraph::with_text("Z", CharProps::default());
+        if let Some(zm) = z_margin {
+            z.section = Some(Box::new(SectionProps {
+                margin_left: zm,
+                headers: HeaderSet { default: Some(h_italic), ..Default::default() },
+                ..Default::default()
+            }));
+        }
+        if moved_to_a {
+            let mut a = Paragraph::with_text("A", CharProps::default());
+            a.section = Some(Box::new(moved_sec));
+            doc.body = vec![para_block(a), para_block(Paragraph::with_text("B", CharProps::default())), para_block(z)];
+            doc.last_section = SectionProps { margin_left: 108.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() };
+        } else {
+            let mut b = Paragraph::with_text("B", CharProps::default());
+            b.section = Some(Box::new(moved_sec));
+            doc.body = vec![para_block(Paragraph::with_text("A", CharProps::default())), para_block(b), para_block(z)];
+            doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+        }
+        crate::io::save_bytes("t.docx", &doc).unwrap()
+    };
+
+    let compare_raw = |tag: &str, lhs_bytes: &[u8], rhs_bytes: &[u8]| -> (Value, Document, Document, Document) {
+        let lhs_doc = crate::io::open_bytes("lhs.docx", lhs_bytes).unwrap();
+        let rhs_doc = crate::io::open_bytes("rhs.docx", rhs_bytes).unwrap();
+        let rhs_path = std::env::temp_dir().join(format!("wc-8146-perm-{tag}-{}.docx", std::process::id()));
+        std::fs::write(&rhs_path, rhs_bytes).unwrap();
+        let mut s = Session::new(lhs_doc.clone());
+        let res = s.run("review.compare", &json!({"path": rhs_path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&rhs_path);
+        (res, s.doc, lhs_doc, rhs_doc)
+    };
+
+    let assert_header_shapes = |label: &str, doc: &Document, has_z_section: bool| {
+        let secs = doc.sections();
+        let expected_secs = if has_z_section { 3 } else { 2 };
+        assert_eq!(secs.len(), expected_secs, "{label}: section count");
+        let moved_def = secs[0].1.headers.default.expect("moved default header");
+        let moved_first = secs[0].1.headers.first.expect("moved first header");
+        assert_ne!(moved_def, moved_first, "{label}: moved default and first are distinct parts");
+        let def_p = doc.parts[&moved_def].blocks[0].as_para().unwrap();
+        assert_eq!(def_p.props_of_char(1).bold, Some(true), "{label}: moved default header has bold 'e'");
+        assert_ne!(def_p.props_of_char(1).italic, Some(true), "{label}: moved default header is not italic");
+        let first_p = doc.parts[&moved_first].blocks[0].as_para().unwrap();
+        assert_eq!(first_p.props_of_char(1).italic, Some(true), "{label}: moved first header has italic 'e'");
+        assert_ne!(first_p.props_of_char(1).bold, Some(true), "{label}: moved first header is not bold");
+        if has_z_section {
+            let z_def = secs[1].1.headers.default.expect("Z default header");
+            assert_eq!(z_def, moved_first, "{label}: Z shares the italic header part with moved first");
+            assert_eq!(secs[2].1.headers.default, None, "{label}: trailing section stays linked");
+        } else {
+            assert_eq!(secs[1].1.headers.default, None, "{label}: trailing section stays linked");
+        }
+    };
+
+    // 1. Reproducer: permuted w:headerReference order with stationary Z^54 sharing the italic part.
+    let orig_z = build_side(false, Some(54.0));
+    let rev_z_same_order = build_side(true, Some(54.0));
+    let rev_z_permuted = swap_first_two_header_refs(&rev_z_same_order);
+
+    // Confirm import actually permutes the document-local IDs (default, first) and Z's default ID.
+    let orig_z_doc = crate::io::open_bytes("orig.docx", &orig_z).unwrap();
+    let rev_z_perm_doc = crate::io::open_bytes("rev.docx", &rev_z_permuted).unwrap();
+    let o_secs = orig_z_doc.sections();
+    let r_secs = rev_z_perm_doc.sections();
+    assert_eq!(o_secs[0].1.headers.default, r_secs[0].1.headers.first, "DOCX import must permute moved default/first IDs");
+    assert_eq!(o_secs[0].1.headers.first, r_secs[0].1.headers.default, "DOCX import must permute moved first/default IDs");
+    assert_ne!(o_secs[1].1.headers.default, r_secs[1].1.headers.default, "Z default header must have permuted local IDs");
+
+    for (label, tag, lhs, rhs, has_z) in [
+        ("permuted Z^54 forward", "perm-z-fwd", &orig_z, &rev_z_permuted, true),
+        ("permuted Z^54 reverse", "perm-z-rev", &rev_z_permuted, &orig_z, true),
+        // Control 1: same XML order on both sides.
+        ("same-order Z^54 forward", "same-z-fwd", &orig_z, &rev_z_same_order, true),
+        ("same-order Z^54 reverse", "same-z-rev", &rev_z_same_order, &orig_z, true),
+    ] {
+        let (res, marked, lhs_doc, rhs_doc) = compare_raw(tag, lhs, rhs);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_doc, &lhs_doc);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) accept"), &acc.doc, has_z);
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) reject"), &rej.doc, has_z);
+        }
+    }
+
+    // Control 2: permuted IDs with Z's stationary section break removed (both directions).
+    let orig_plain_z = build_side(false, None);
+    let rev_plain_z_permuted = swap_first_two_header_refs(&build_side(true, None));
+    for (label, tag, lhs, rhs) in [
+        ("permuted plain-Z forward", "perm-noz-fwd", &orig_plain_z, &rev_plain_z_permuted),
+        ("permuted plain-Z reverse", "perm-noz-rev", &rev_plain_z_permuted, &orig_plain_z),
+    ] {
+        let (res, marked, lhs_doc, rhs_doc) = compare_raw(tag, lhs, rhs);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_doc, &lhs_doc);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) accept"), &acc.doc, false);
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            assert_header_shapes(&format!("{label} ({mode}) reject"), &rej.doc, false);
+        }
+    }
+
+    // Negative control: changing Z's stationary page setup (54pt -> 60pt) must still fall back.
+    let rev_z_changed_setup = swap_first_two_header_refs(&build_side(true, Some(60.0)));
+    let (res, marked, orig_doc, _) = compare_raw("perm-z-setup", &orig_z, &rev_z_changed_setup);
+    let nh = res["notHonoured"].as_array().expect("notHonoured array");
+    assert!(nh.iter().any(|v| v == "sections"), "changed terminal section setup must still flag `sections` (got {nh:?})");
+    assert_eq!(marked.last_section.margin_left, orig_doc.last_section.margin_left, "fallback leaves last_section untouched");
+    assert!(marked.last_section.fmt_change.is_none(), "fallback adds no last_section fmt_change");
+}
+
+/// #8146 gate predicate correction (Fix 2 — Medium): an empty↔text transition at the relocation
+/// carrier must fall back at word level when the non-empty side contains a mixed-formatting token
+/// (whose mid-token formatting `word_diff` would drop), while keeping character-level comparison
+/// on the same files, separate-token mixed formatting (space before the bold run), and uniform
+/// tokens admitted and exact in both directions.
+#[test]
+fn compare_gate_empty_to_text_rejects_mixed_formatting_tokens() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::{Align, ParaProps};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+
+    let build_empty_side = || -> Document {
+        let mut orig = Document::new();
+        let mut empty = Paragraph::new();
+        empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+        orig
+    };
+
+    let build_text_side = |text: &str, bold_range: Option<(usize, usize)>| -> Document {
+        let mut rev = Document::new();
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        if let Some((a, b)) = bold_range {
+            p.format(a, b, &|c| c.bold = Some(true)).unwrap();
+        }
+        p.mark = CharProps::default();
+        p.props = ParaProps { align: Some(Align::Center), ..Default::default() };
+        p.section = Some(Box::new(SectionProps { margin_left: 90.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() }));
+        rev.body = vec![para_block(p), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        rev.last_section = SectionProps { margin_left: 108.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() };
+        rev
+    };
+
+    let assert_fallback = |label: &str, lhs: &Document, rhs: &Document| {
+        let (res, marked, lhs_rt, _) = run_compare_docs(lhs, rhs, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, lhs_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    let assert_admitted_runs =
+        |label: &str, lhs: &Document, rhs: &Document, opts: Value, empty_on_accept: bool, expected_runs: &[(&str, Option<bool>)]| {
+            let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, opts);
+            let nh = res["notHonoured"].as_array().expect("notHonoured array");
+            assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+            assert_endpoints(label, &marked, &rhs_rt, &lhs_rt);
+            let reopened = roundtrip_docx(&marked);
+            for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+                let mut acc = Session::new(base.clone());
+                acc.run("review.acceptAll", &json!({})).unwrap();
+                let mut rej = Session::new(base);
+                rej.run("review.rejectAll", &json!({})).unwrap();
+                let (empty_doc, text_doc) = if empty_on_accept { (&acc.doc, &rej.doc) } else { (&rej.doc, &acc.doc) };
+
+                let ep = empty_doc.body[0].as_para().unwrap();
+                assert!(ep.is_empty(), "{label} ({mode}): blank endpoint is empty");
+                assert_eq!(ep.props.align, Some(Align::Center), "{label} ({mode}): blank endpoint stays centered");
+                assert!(ep.mark.is_empty(), "{label} ({mode}): blank endpoint keeps default mark");
+
+                let tp = text_doc.body[0].as_para().unwrap();
+                assert_eq!(tp.props.align, Some(Align::Center), "{label} ({mode}): text endpoint stays centered");
+                assert!(tp.mark.is_empty(), "{label} ({mode}): text endpoint keeps default mark");
+                let actual_runs: Vec<(&str, Option<bool>)> = tp.run_ranges().map(|(r, c)| (&tp.text[r], c.bold)).collect();
+                assert_eq!(actual_runs, expected_runs, "{label} ({mode}): text endpoint run formatting mismatch");
+            }
+        };
+
+    let empty_doc = build_empty_side();
+
+    // Reproducer: ∅ · M^54 · Z /72 -> AB^90 · Z /108 with plain A and bold B in one word (word level).
+    let ab_mid_bold = build_text_side("AB", Some((1, 2)));
+    assert_fallback("empty -> AB (bold B) word-level forward", &empty_doc, &ab_mid_bold);
+    assert_fallback("AB (bold B) -> empty word-level reverse", &ab_mid_bold, &empty_doc);
+
+    // Mixed formatting in a later word ("A BC" with C bold) must also fall back at word level.
+    let a_bc_mid_bold = build_text_side("A BC", Some((3, 4)));
+    assert_fallback("empty -> A BC (bold C) word-level forward", &empty_doc, &a_bc_mid_bold);
+    assert_fallback("A BC (bold C) -> empty word-level reverse", &a_bc_mid_bold, &empty_doc);
+
+    // Control 1: character-level compare on the exact same AB (bold B) files stays admitted and exact.
+    assert_admitted_runs(
+        "empty -> AB (bold B) char-level forward",
+        &empty_doc,
+        &ab_mid_bold,
+        json!({"level": "character"}),
+        false,
+        &[("A", None), ("B", Some(true))],
+    );
+    assert_admitted_runs(
+        "AB (bold B) -> empty char-level reverse",
+        &ab_mid_bold,
+        &empty_doc,
+        json!({"level": "character"}),
+        true,
+        &[("A", None), ("B", Some(true))],
+    );
+
+    // Control 2: space before the bold run ("A B" with plain "A " and bold "B") stays admitted at word level.
+    let a_space_bold_b = build_text_side("A B", Some((2, 3)));
+    assert_admitted_runs(
+        "empty -> A B (bold B) word-level forward",
+        &empty_doc,
+        &a_space_bold_b,
+        json!({}),
+        false,
+        &[("A ", None), ("B", Some(true))],
+    );
+    assert_admitted_runs(
+        "A B (bold B) -> empty word-level reverse",
+        &a_space_bold_b,
+        &empty_doc,
+        json!({}),
+        true,
+        &[("A ", None), ("B", Some(true))],
+    );
+
+    // Control 3: uniform-formatting token ("AB" all plain) stays admitted at word level.
+    let ab_plain = build_text_side("AB", None);
+    assert_admitted_runs("empty -> AB (plain) word-level forward", &empty_doc, &ab_plain, json!({}), false, &[("AB", None)]);
+    assert_admitted_runs("AB (plain) -> empty word-level reverse", &ab_plain, &empty_doc, json!({}), true, &[("AB", None)]);
+}
