@@ -24,10 +24,28 @@ pub(crate) enum Admission<'a> {
     Limited(String),
 }
 
-enum GraphOutcome {
-    Admitted(Vec<u64>),
-    MalformedOrCyclic(Option<String>),
-    Limited(String),
+/// Outcome of starting a bounded TIFF directory-graph admission walk.
+pub(crate) enum AdmissionStep<'a> {
+    /// Admission completed within its initial pass.
+    Done(Admission<'a>),
+    /// The walk reached a continuation point (a malformed directory/pointer or per-branch bound)
+    /// while more queued directories remain. Callers assessing a multi-part package can defer
+    /// continuation until neighbouring parts finish their initial assessments so extra walk work
+    /// cannot starve unaffected parts of the package-wide decode budget.
+    Paused(PausedWalk<'a>),
+}
+
+/// Resumable state of a TIFF directory-graph walk paused at a continuation point.
+pub(crate) struct PausedWalk<'a> {
+    walk: DirectoryWalk<'a>,
+    root_offset: u64,
+    queue: VecDeque<(u64, bool, usize)>,
+    visited: HashSet<(u64, bool)>,
+    nearest: HashMap<u64, usize>,
+    children_of: HashMap<u64, Vec<u64>>,
+    chain_next: HashMap<u64, u64>,
+    malformed: bool,
+    bound_hit: Option<String>,
 }
 
 enum DirOutcome<T> {
@@ -56,9 +74,23 @@ enum FailedDir {
 /// each `next` target. This is the ONE authority for which directories are main-chain pages; the page the validator
 /// assesses is chosen from it (a directory first reached as a SubIFD stays a main-chain page).
 pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), CodecError>) -> Result<Admission<'_>, CodecError> {
+    let mut state = init_walk(bytes, ParseOptions::default())?;
+    state.run_phase1(&mut reserve, false)?;
+    Ok(state.finish_phase2())
+}
+
+/// Begin bounded TIFF directory-graph admission, pausing at the first continuation point if other
+/// queued branches remain so multi-part callers can finish initial assessments of neighbouring
+/// parts before spending shared budget on continuation work.
+pub(crate) fn start<'a>(bytes: &'a [u8], reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<AdmissionStep<'a>, CodecError> {
+    let mut state = init_walk(bytes, ParseOptions::default())?;
+    if state.run_phase1(reserve, true)? { Ok(AdmissionStep::Paused(state)) } else { Ok(AdmissionStep::Done(state.finish_phase2())) }
+}
+
+fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, CodecError> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashMap*3,type.HashSet*1";
+        collections: "type.HashMap*6,type.HashSet*2";
         scope: "the TIFF directory graph within the part byte and metadata limits";
         loss: "header failure, malformed directory or metadata budget";
         fallback: "leave the image unassessed";
@@ -68,163 +100,154 @@ pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), C
     let Some((order, big)) = Tiff::sniff(bytes) else {
         return Err(CodecError::Malformed { format: craft_image_codecs::Format::Tiff, message: "not a TIFF or BigTIFF header".into() });
     };
-    let mut walk = DirectoryWalk {
+    let walk = DirectoryWalk {
         bytes,
         order,
         big,
-        limits: ParseOptions::default(),
+        limits,
         parsed: HashMap::new(),
         examined_dirs: HashSet::new(),
         failed_dirs: HashMap::new(),
         value_spans: HashMap::new(),
         entries: 0,
         end: if big { 16 } else { 8 },
-        reserve: &mut reserve,
     };
     let malformed_root =
         || CodecError::Malformed { format: craft_image_codecs::Format::Tiff, message: "the first TIFF directory is missing or cut off".into() };
-    let first = walk.offset(if big { 8 } else { 4 }).filter(|&offset| offset != 0).ok_or_else(malformed_root)?;
-    directory_entries(bytes, first, order, big, walk.limits.max_entries).map_err(|_| malformed_root())?;
-    match walk.admit(first)? {
-        GraphOutcome::Admitted(main_chain) => {
-            // Every range the codec reads is named by the walk, so what follows its end is padding of any content.
-            let end = usize::try_from(walk.end).unwrap_or(usize::MAX).min(bytes.len());
-            Ok(match bytes.get(..end) {
-                Some(payload) => Admission::Admitted(payload, main_chain),
-                None => Admission::MalformedOrCyclic(None),
-            })
-        }
-        GraphOutcome::MalformedOrCyclic(bound) => Ok(Admission::MalformedOrCyclic(bound)),
-        GraphOutcome::Limited(reason) => Ok(Admission::Limited(reason)),
-    }
+    let root_offset = walk.offset(if big { 8 } else { 4 }).filter(|&offset| offset != 0).ok_or_else(malformed_root)?;
+    directory_entries(bytes, root_offset, order, big, walk.limits.max_entries).map_err(|_| malformed_root())?;
+    Ok(PausedWalk {
+        walk,
+        root_offset,
+        queue: VecDeque::from([(root_offset, true, 0usize)]),
+        visited: HashSet::new(),
+        nearest: HashMap::new(),
+        children_of: HashMap::new(),
+        chain_next: HashMap::new(),
+        malformed: false,
+        bound_hit: None,
+    })
 }
 
-struct DirectoryWalk<'a, R> {
-    bytes: &'a [u8],
-    order: ByteOrder,
-    big: bool,
-    limits: ParseOptions,
-    /// Directories already read and charged, with their tables and next pointers.
-    parsed: HashMap<u64, (BTreeMap<u16, EntrySpan>, u64)>,
-    /// Distinct in-range directories whose examination has started, independent of cache success.
-    examined_dirs: HashSet<u64>,
-    /// Cached non-Ok outcomes so revisiting an offset in another role does not re-charge budgets.
-    failed_dirs: HashMap<u64, FailedDir>,
-    value_spans: HashMap<u64, u64>,
-    entries: usize,
-    end: u64,
-    reserve: &'a mut R,
-}
-
-impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
-    fn offset(&self, at: usize) -> Option<u64> {
-        observation_contract! {
-            rules: "-";
-            collections: "field.bytes*2";
-            scope: "one classic TIFF or BigTIFF offset field";
-            loss: "offset bytes outside the payload";
-            fallback: "return no offset";
-            package_loss: "independent";
-        }
-
-        if self.big { self.order.read_u64(self.bytes, at) } else { self.order.read_u32(self.bytes, at).map(u64::from) }
+impl<'a> PausedWalk<'a> {
+    /// Whether this paused walk has already established a malformed defect before pausing.
+    pub(crate) fn has_established_defect(&self) -> bool {
+        self.malformed
     }
 
-    /// The main chain of the directory graph reachable from `first` when it can be admitted: every directory reads,
-    /// the directory, entry and depth budgets hold, and no directory is reachable from itself. `MalformedOrCyclic`
-    /// when a decisive cycle or malformed directory/pointer is established within the examined subgraph (carrying any
-    /// traversal bound also hit on an unexplored branch so lost coverage stays disclosed); `Limited` when no decisive
-    /// defect was established and a traversal bound stopped further exploration.
-    ///
-    /// This is the ONLY cycle computation. The graph's edges are every SubIFD, Exif, GPS and Interop
-    /// pointer, and the `next` pointer of every directory that is read as a chain member (the first
-    /// directory, a `next` target or a SubIFD target; Exif, GPS and Interop directories are single
-    /// directories whose `next` nothing follows). Reaching a directory again is free whatever route
-    /// it took, deeper routes included; only a directory that reaches itself rejects. Reachability is explored first, so
-    /// the verdict depends on the graph and not on the order its edges are visited in.
-    fn admit(&mut self, first: u64) -> Result<GraphOutcome, CodecError> {
+    /// Resume a paused walk to completion using the caller's remaining reservation budget.
+    pub(crate) fn resume(mut self, reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<Admission<'a>, CodecError> {
+        self.run_phase1(reserve, false)?;
+        Ok(self.finish_phase2())
+    }
+
+    /// Phase 1: reach every directory once per role (chain member or single), nearest first.
+    /// `next` keeps the depth (a chain is one level); a pointer to a child adds one.
+    /// Returns `Ok(true)` when paused at a continuation point with queued work remaining.
+    fn run_phase1(&mut self, reserve: &mut impl FnMut(u64) -> Result<(), CodecError>, pause_on_continuation: bool) -> Result<bool, CodecError> {
         observation_contract! {
             rules: "-";
-            collections: "field.parsed*1,type.HashMap*8,type.HashSet*1,type.Vec*2";
+            collections: "field.chain_next*1,field.children_of*1,field.nearest*1,field.queue*7,field.visited*1";
             scope: "the TIFF directory graph within the directory, entry, depth and work bounds";
             loss: "directory cycle, malformed directory or metadata budget";
             fallback: "leave the image unassessed";
             package_loss: "independent";
         }
 
-        // Phase 1: reach every directory once per role (chain member or single), nearest first.
-        // `next` keeps the depth (a chain is one level); a pointer to a child adds one.
-        let mut queue = VecDeque::from([(first, true, 0usize)]);
-        let mut visited = HashSet::new();
-        // The depth at which each directory was first reached in any role: the queue pops nearest first, so it is
-        // the directory's minimum depth, and the depth bound is decided on that alone.
-        let mut nearest: HashMap<u64, usize> = HashMap::new();
-        let mut children_of: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut chain_next: HashMap<u64, u64> = HashMap::new();
-        let mut malformed = false;
-        let mut bound_hit: Option<String> = None;
-        while let Some((offset, chain, depth)) = queue.pop_front() {
-            if !visited.insert((offset, chain)) {
+        while let Some((offset, chain, depth)) = self.queue.pop_front() {
+            if !self.visited.insert((offset, chain)) {
                 continue;
             }
-            if *nearest.entry(offset).or_insert(depth) > self.limits.max_depth {
-                bound_hit.get_or_insert_with(|| bound_reason("depth"));
+            if *self.nearest.entry(offset).or_insert(depth) > self.walk.limits.max_depth {
+                self.bound_hit.get_or_insert_with(|| bound_reason("depth"));
+                if pause_on_continuation && !self.queue.is_empty() {
+                    return Ok(true);
+                }
                 continue;
             }
-            let (tags, next) = match self.directory(offset)? {
+            let (tags, next) = match self.walk.directory(offset, reserve)? {
                 DirOutcome::Ok(dir) => dir,
                 DirOutcome::Malformed => {
-                    malformed = true;
+                    self.malformed = true;
+                    if pause_on_continuation && !self.queue.is_empty() {
+                        return Ok(true);
+                    }
                     continue;
                 }
                 DirOutcome::BranchBound(reason) => {
-                    bound_hit.get_or_insert(reason);
+                    self.bound_hit.get_or_insert(reason);
+                    if pause_on_continuation && !self.queue.is_empty() {
+                        return Ok(true);
+                    }
                     continue;
                 }
                 DirOutcome::GlobalBound(reason) => {
-                    bound_hit.get_or_insert(reason);
+                    self.bound_hit.get_or_insert(reason);
                     break;
                 }
             };
             // Preserve the decoded chain edge immediately so a later budget stop cannot erase it.
             if chain && next != 0 {
-                chain_next.insert(offset, next);
-                queue.push_front((next, true, depth));
+                self.chain_next.insert(offset, next);
+                self.queue.push_front((next, true, depth));
             }
-            if let Entry::Vacant(slot) = children_of.entry(offset) {
-                match self.record_image_data(&tags) {
+            if let Entry::Vacant(slot) = self.children_of.entry(offset) {
+                match self.walk.record_image_data(&tags, reserve) {
                     Ok(()) => {}
                     Err(CodecError::LimitExceeded(reason)) => {
-                        bound_hit.get_or_insert(reason);
+                        self.bound_hit.get_or_insert(reason);
                         break;
                     }
                     Err(err) => return Err(err),
                 }
-                let (children, status) = self.children(&tags)?;
+                let (children, status) = self.walk.children(&tags, reserve)?;
                 slot.insert(children.iter().map(|&(child, _)| child).collect());
                 match status {
                     ChildrenStatus::Complete => {
-                        queue.extend(children.into_iter().map(|(child, chain)| (child, chain, depth + 1)));
+                        self.queue.extend(children.into_iter().map(|(child, chain)| (child, chain, depth + 1)));
                     }
                     ChildrenStatus::Malformed => {
-                        malformed = true;
+                        self.malformed = true;
+                        if pause_on_continuation && !self.queue.is_empty() {
+                            return Ok(true);
+                        }
                     }
                     ChildrenStatus::Limited(reason) => {
-                        bound_hit.get_or_insert(reason);
+                        self.bound_hit.get_or_insert(reason);
                         break;
                     }
                 }
             }
         }
-        // Phase 2: a directory with a path back to itself in the examined subgraph is a cycle
-        // (depth-first, three colours). Run this even when a traversal bound stopped unexplored
-        // branches so an established cycle is never withdrawn by an unrelated bound hit.
+        Ok(false)
+    }
+
+    /// Phase 2: a directory with a path back to itself in the examined subgraph is a cycle
+    /// (depth-first, three colours). Runs even when a traversal bound stopped unexplored branches
+    /// so an established cycle is never withdrawn by an unrelated bound hit.
+    ///
+    /// This is the ONLY cycle computation. The graph's edges are every SubIFD, Exif, GPS and Interop
+    /// pointer, and the `next` pointer of every directory that is read as a chain member (the first
+    /// directory, a `next` target or a SubIFD target; Exif, GPS and Interop directories are single
+    /// directories whose `next` nothing follows). Reaching a directory again is free whatever route
+    /// it took, deeper routes included; only a directory that reaches itself rejects.
+    fn finish_phase2(self) -> Admission<'a> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.bytes*2,field.chain_next*2,field.children_of*1,field.parsed*1,type.HashMap*2,type.Vec*1";
+            scope: "the examined TIFF directory subgraph and its main chain";
+            loss: "directory cycle, malformed directory or metadata budget";
+            fallback: "leave the image unassessed";
+            package_loss: "independent";
+        }
+
         let mut cyclic = false;
-        let successors =
-            |offset: u64| -> Vec<u64> { children_of.get(&offset).into_iter().flatten().copied().chain(chain_next.get(&offset).copied()).collect() };
+        let successors = |offset: u64| -> Vec<u64> {
+            self.children_of.get(&offset).into_iter().flatten().copied().chain(self.chain_next.get(&offset).copied()).collect()
+        };
         // `false`: open on the current path; `true`: finished, with no path back to itself.
-        let mut colour: HashMap<u64, bool> = HashMap::from([(first, false)]);
-        let mut stack = vec![(first, successors(first).into_iter())];
+        let mut colour: HashMap<u64, bool> = HashMap::from([(self.root_offset, false)]);
+        let mut stack = vec![(self.root_offset, successors(self.root_offset).into_iter())];
         while let Some((offset, rest)) = stack.last_mut() {
             let offset = *offset;
             match rest.next().map(|target| (target, colour.get(&target).copied())) {
@@ -243,24 +266,64 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
                 }
             }
         }
-        if malformed || cyclic {
-            return Ok(GraphOutcome::MalformedOrCyclic(bound_hit));
+        if self.malformed || cyclic {
+            return Admission::MalformedOrCyclic(self.bound_hit);
         }
-        if let Some(reason) = bound_hit {
-            return Ok(GraphOutcome::Limited(reason));
+        if let Some(reason) = self.bound_hit {
+            return Admission::Limited(reason);
         }
         // The main chain: the first directory and each `next` target. The graph is acyclic here.
-        let mut main_chain = vec![first];
-        while let Some(&next) = main_chain.last().and_then(|at| chain_next.get(at)) {
-            if main_chain.len() > self.parsed.len() {
+        let mut main_chain = vec![self.root_offset];
+        while let Some(&next) = main_chain.last().and_then(|at| self.chain_next.get(at)) {
+            if main_chain.len() > self.walk.parsed.len() {
                 break;
             }
             main_chain.push(next);
         }
-        Ok(GraphOutcome::Admitted(main_chain))
+        // Every range the codec reads is named by the walk, so what follows its end is padding of any content.
+        let end = usize::try_from(self.walk.end).unwrap_or(usize::MAX).min(self.walk.bytes.len());
+        match self.walk.bytes.get(..end) {
+            Some(payload) => Admission::Admitted(payload, main_chain),
+            None => Admission::MalformedOrCyclic(None),
+        }
+    }
+}
+
+struct DirectoryWalk<'a> {
+    bytes: &'a [u8],
+    order: ByteOrder,
+    big: bool,
+    limits: ParseOptions,
+    /// Directories already read and charged, with their tables and next pointers.
+    parsed: HashMap<u64, (BTreeMap<u16, EntrySpan>, u64)>,
+    /// Distinct in-range directories whose examination has started, independent of cache success.
+    examined_dirs: HashSet<u64>,
+    /// Cached non-Ok outcomes so revisiting an offset in another role does not re-charge budgets.
+    failed_dirs: HashMap<u64, FailedDir>,
+    value_spans: HashMap<u64, u64>,
+    entries: usize,
+    end: u64,
+}
+
+impl DirectoryWalk<'_> {
+    fn offset(&self, at: usize) -> Option<u64> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.bytes*2";
+            scope: "one classic TIFF or BigTIFF offset field";
+            loss: "offset bytes outside the payload";
+            fallback: "return no offset";
+            package_loss: "independent";
+        }
+
+        if self.big { self.order.read_u64(self.bytes, at) } else { self.order.read_u32(self.bytes, at).map(u64::from) }
     }
 
-    fn directory(&mut self, offset: u64) -> Result<DirOutcome<(BTreeMap<u16, EntrySpan>, u64)>, CodecError> {
+    fn directory(
+        &mut self,
+        offset: u64,
+        reserve: &mut impl FnMut(u64) -> Result<(), CodecError>,
+    ) -> Result<DirOutcome<(BTreeMap<u16, EntrySpan>, u64)>, CodecError> {
         observation_contract! {
             rules: "-";
             collections: "field.bytes*2,field.declared*5,field.entries*3,field.examined_dirs*2,field.failed_dirs*8,field.parsed*2,field.value_spans*1,type.BTreeMap*2";
@@ -283,7 +346,7 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
             return Ok(DirOutcome::GlobalBound(bound_reason("count")));
         }
         self.examined_dirs.insert(offset);
-        match (self.reserve)(512) {
+        match reserve(512) {
             Ok(()) => {}
             Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
             Err(err) => return Err(err),
@@ -307,7 +370,7 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
         }
         // Bound the indexes here and the directory inventory in the codec. Use actual
         // directory and entry counts, including overlaps, independently of payload size.
-        match (self.reserve)(160 * dir.declared()) {
+        match reserve(160 * dir.declared()) {
             Ok(()) => {}
             Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
             Err(err) => return Err(err),
@@ -325,7 +388,7 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
             let held = self.value_spans.entry(value.start).or_default();
             // Alias ranges with the same origin share physical bytes. A wider view
             // extends the reservation by just the bytes not seen at that offset.
-            match (self.reserve)(value.len.saturating_sub(*held).saturating_mul(8)) {
+            match reserve(value.len.saturating_sub(*held).saturating_mul(8)) {
                 Ok(()) => {}
                 Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
                 Err(err) => return Err(err),
@@ -337,7 +400,7 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
             // The codec describes each page separately and materializes its ExtraSamples.
             // Charge those vectors per page when several pages alias the same value bytes.
             let samples = tags.get(&tags::SAMPLES_PER_PIXEL).and_then(|span| self.uint(*span, 0)).unwrap_or(1).min(u64::from(u16::MAX));
-            match (self.reserve)(16 * extra.count.min(samples)) {
+            match reserve(16 * extra.count.min(samples)) {
                 Ok(()) => {}
                 Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
                 Err(err) => return Err(err),
@@ -357,7 +420,11 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
         Ok(DirOutcome::Ok((tags, next)))
     }
 
-    fn record_image_data(&mut self, tags: &BTreeMap<u16, EntrySpan>) -> Result<(), CodecError> {
+    fn record_image_data(
+        &mut self,
+        tags: &BTreeMap<u16, EntrySpan>,
+        reserve: &mut impl FnMut(u64) -> Result<(), CodecError>,
+    ) -> Result<(), CodecError> {
         observation_contract! {
             rules: "-";
             collections: "type.BTreeMap*1";
@@ -375,7 +442,7 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
         ] {
             let (Some(offsets), Some(sizes)) = (tags.get(&offsets), tags.get(&sizes)) else { continue };
             let chunks = offsets.count.min(sizes.count);
-            (self.reserve)(chunks.saturating_mul(8))?;
+            reserve(chunks.saturating_mul(8))?;
             for index in 0..chunks {
                 if let (Some(start), Some(len)) = (self.uint(*offsets, index), self.uint(*sizes, index))
                     && len > 0
@@ -392,7 +459,11 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
     /// The directories a directory points at, each with whether it is read as a chain (SubIFD) or as a
     /// single directory (Exif, GPS, Interop). Preserves any decoded prefix even if a later child tag
     /// is malformed or exceeds the reservation budget.
-    fn children(&mut self, tags: &BTreeMap<u16, EntrySpan>) -> Result<(Vec<(u64, bool)>, ChildrenStatus), CodecError> {
+    fn children(
+        &mut self,
+        tags: &BTreeMap<u16, EntrySpan>,
+        reserve: &mut impl FnMut(u64) -> Result<(), CodecError>,
+    ) -> Result<(Vec<(u64, bool)>, ChildrenStatus), CodecError> {
         observation_contract! {
             rules: "-";
             collections: "type.BTreeMap*1,type.Vec*2";
@@ -408,7 +479,7 @@ impl<R: FnMut(u64) -> Result<(), CodecError>> DirectoryWalk<'_, R> {
             if tag != tags::SUB_IFDS && children.count != 1 {
                 return Ok((out, ChildrenStatus::Malformed));
             }
-            match (self.reserve)(children.count.saturating_mul(8)) {
+            match reserve(children.count.saturating_mul(8)) {
                 Ok(()) => {}
                 Err(CodecError::LimitExceeded(reason)) => return Ok((out, ChildrenStatus::Limited(reason))),
                 Err(err) => return Err(err),

@@ -4263,7 +4263,7 @@ fn report_missing_note(acc: &mut Acc, refs: &[(DecimalId, String)], defs: &Compl
 fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*1";
+        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*3";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
@@ -4277,6 +4277,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let mut decode_limited_at = None;
     let mut tiff_directory_incomplete_at = None;
     let mut tiff_directory_bound_at = None;
+    let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
     let mut warnings = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
@@ -4295,24 +4296,28 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
                     false
                 }
-                Some(format) => match decode_alternate_image(format, bytes, acc.limits.part_bytes, &mut decode_bytes) {
-                    Ok(AlternateAssessment::Usable) => true,
-                    Ok(AlternateAssessment::Unusable) => false,
-                    Ok(AlternateAssessment::Unassessed) => {
+                Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut decode_bytes, true) {
+                    Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
+                    Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
+                    Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
                         acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
                         false
                     }
-                    Ok(AlternateAssessment::IncompleteTiffDirectory(bound)) => {
-                        tiff_directory_incomplete_at.get_or_insert(&e.name);
+                    Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
+                        tiff_directory_incomplete_at.get_or_insert(e.name.as_str());
                         if let Some(reason) = bound {
-                            tiff_directory_bound_at.get_or_insert((&e.name, reason));
+                            tiff_directory_bound_at.get_or_insert((e.name.as_str(), reason));
                         }
                         false
+                    }
+                    Ok(AlternateStep::DeferredTiff(deferred)) => {
+                        deferred_tiffs.push((e.name.as_str(), kind, deferred));
+                        continue;
                     }
                     // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
                     // is made from it in either direction (neither the Error nor the Warning grade).
                     Err(CodecError::LimitExceeded(reason)) => {
-                        decode_limited_at.get_or_insert((&e.name, reason));
+                        decode_limited_at.get_or_insert((e.name.as_str(), reason));
                         continue;
                     }
                     // Compare variants without binding the external enum's named fields.
@@ -4342,6 +4347,39 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             }
         } else {
             acc.add("MEDIA-MAGIC", Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
+        }
+    }
+    // Pass 2: resume TIFF walks that paused at a continuation point after all neighbouring parts
+    // finished their initial assessments. Run undecided walks before already-malformed ones, and
+    // order by part name so continuation scheduling is independent of ZIP entry order.
+    deferred_tiffs.sort_by(|a, b| (a.2.walk.has_established_defect(), a.0).cmp(&(b.2.walk.has_established_defect(), b.0)));
+    for (part, kind, deferred) in deferred_tiffs {
+        let mut part_remaining = deferred.part_remaining;
+        let mut reserve = |cost: u64| {
+            if cost > part_remaining || cost > decode_bytes {
+                return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
+            }
+            part_remaining -= cost;
+            decode_bytes -= cost;
+            Ok(())
+        };
+        match deferred.walk.resume(&mut reserve) {
+            Ok(tiff_admission::Admission::Admitted(_, _)) => {
+                // A paused walk already hit a defect or traversal bound and cannot admit.
+            }
+            Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
+                tiff_directory_incomplete_at.get_or_insert(part);
+                if let Some(reason) = bound {
+                    tiff_directory_bound_at.get_or_insert((part, reason));
+                }
+                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
+            Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
+                decode_limited_at.get_or_insert((part, reason));
+            }
+            Err(_) => {
+                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
         }
     }
     if let Some((part, reason)) = decode_limited_at {
@@ -4420,8 +4458,36 @@ enum AlternateAssessment {
     IncompleteTiffDirectory(Option<String>),
 }
 
+struct DeferredTiff<'a> {
+    walk: tiff_admission::PausedWalk<'a>,
+    part_remaining: u64,
+}
+
+enum AlternateStep<'a> {
+    Done(AlternateAssessment),
+    DeferredTiff(DeferredTiff<'a>),
+}
+
 /// Verify the raster with a bounded decoder and charge the assessment even on failure.
+#[cfg(test)]
 fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining: &mut u64) -> Result<AlternateAssessment, CodecError> {
+    match decode_alternate_image_step(format, bytes, per_part, remaining, false)? {
+        AlternateStep::Done(assessment) => Ok(assessment),
+        AlternateStep::DeferredTiff(_) => Ok(AlternateAssessment::Unassessed),
+    }
+}
+
+/// Verify the raster with a bounded decoder and charge the assessment even on failure. When
+/// `defer_tiff_continuation` is set, a TIFF walk that reaches a continuation point with queued
+/// branches remaining returns [`AlternateStep::DeferredTiff`] so the caller can finish initial
+/// assessments of neighbouring parts before spending shared decode budget on continuation work.
+fn decode_alternate_image_step<'a>(
+    format: Format,
+    bytes: &'a [u8],
+    per_part: u64,
+    remaining: &mut u64,
+    defer_tiff_continuation: bool,
+) -> Result<AlternateStep<'a>, CodecError> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -4446,13 +4512,23 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
     let mut main_chain = Vec::new();
     let bytes = if format == Format::Tiff {
         reserve(8192)?;
-        match tiff_admission::payload(bytes, reserve)? {
+        let admission = if defer_tiff_continuation {
+            match tiff_admission::start(bytes, &mut reserve)? {
+                tiff_admission::AdmissionStep::Done(admission) => admission,
+                tiff_admission::AdmissionStep::Paused(walk) => {
+                    return Ok(AlternateStep::DeferredTiff(DeferredTiff { walk, part_remaining: per_part.saturating_sub(preflight) }));
+                }
+            }
+        } else {
+            tiff_admission::payload(bytes, reserve)?
+        };
+        match admission {
             tiff_admission::Admission::Admitted(payload, chain) => {
                 main_chain = chain;
                 payload
             }
             tiff_admission::Admission::MalformedOrCyclic(bound) => {
-                return Ok(AlternateAssessment::IncompleteTiffDirectory(bound));
+                return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound)));
             }
             tiff_admission::Admission::Limited(reason) => {
                 return Err(CodecError::LimitExceeded(reason));
@@ -4462,7 +4538,7 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
         let factor = match format {
             Format::Jpeg => 4,
             Format::Png | Format::Gif | Format::Bmp | Format::WebP => 2,
-            _ => return Ok(AlternateAssessment::Unassessed),
+            _ => return Ok(AlternateStep::Done(AlternateAssessment::Unassessed)),
         };
         let payload = media_boundary::coded_image(format, bytes);
         reserve((payload.len() as u64).saturating_mul(factor).max(8192))?;
@@ -4492,14 +4568,14 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
         }
         Format::Tiff => {
             let Some((index, page)) = probe_alternate_tiff(bytes, &main_chain)? else {
-                return Ok(AlternateAssessment::IncompleteTiffDirectory(None));
+                return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(None)));
             };
             let dimensions = (page.width, page.height, 0);
             tiff_page = Some(page);
             tiff_index = Some(index);
             dimensions
         }
-        _ => return Ok(AlternateAssessment::Unassessed),
+        _ => return Ok(AlternateStep::Done(AlternateAssessment::Unassessed)),
     };
     let pixels = u64::from(width) * u64::from(height);
     // Allow one output buffer plus decoder working space, encoded metadata and JPEG coefficients.
@@ -4520,7 +4596,7 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
     *remaining -= charge - preflight;
     if format == Format::Png {
         // The encoded-byte reserve covers raw ancillary chunks alongside pixel working space.
-        return decode_png_pixels(bytes, allocation.saturating_add(encoded)).map(|()| AlternateAssessment::Usable);
+        return decode_png_pixels(bytes, allocation.saturating_add(encoded)).map(|()| AlternateStep::Done(AlternateAssessment::Usable));
     }
     let side = width.max(height);
     let options = DecodeOptions { limits: CodecLimits::new(side, side, pixels, allocation.saturating_add(coefficients)), keep_orientation: true };
@@ -4533,10 +4609,10 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
     // is available once decoding succeeds, and a repaired scan cannot prove usability here.
     for warning in image.warnings {
         if warning == (DecodeWarning::Truncated { format }) {
-            return Ok(AlternateAssessment::Unusable);
+            return Ok(AlternateStep::Done(AlternateAssessment::Unusable));
         }
     }
-    Ok(AlternateAssessment::Usable)
+    Ok(AlternateStep::Done(AlternateAssessment::Usable))
 }
 
 /// The page to assess (its index in the codec's listing) and its description, for an image whose directory graph
