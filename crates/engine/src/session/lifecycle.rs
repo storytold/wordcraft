@@ -131,6 +131,7 @@ impl Session {
             untitled,
             made_rev,
             protect_facts: std::sync::Mutex::new(None),
+            format_state: std::sync::Mutex::new(None),
             revision_group: None,
             revision_depth: 0,
             ime_body_epoch,
