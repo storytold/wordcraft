@@ -3041,6 +3041,7 @@ fn compare_emits_numbering_change_for_numbering_only_differences() {
         author: "Tester".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let mut nc = wordcraft_doc::props::NumChange::for_numbering(0, Some(NumRef { num: 42, level: 3 }));
     nc.original = "1.".into();
@@ -3105,7 +3106,13 @@ fn numbering_change_review_edge_cases() {
     orig_para.props.numbering = Some(NumRef { num: 1, level: 1 });
     // orig_para had a prior revision where previous numbering was None
     orig_para.props.num_change = Some(Box::new(NumChange::for_numbering(0, None)));
-    revs.push(wordcraft_doc::Revision { kind: RevisionKind::Format, author: "Author".into(), date: "2026-01-01T00:00:00Z".into(), move_name: None });
+    revs.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Author".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
 
     let mut revised_para = Paragraph::with_text("Step", CharProps::default());
     revised_para.props.numbering = None; // Matches prior revision baseline, but differs from active numbering!
@@ -3146,12 +3153,14 @@ fn numbering_change_independent_resolution_and_coalescing() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_both.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "Bob".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let p = doc_both.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     p.props.numbering = Some(NumRef { num: 1, level: 1 });
@@ -3193,6 +3202,7 @@ fn numbering_change_independent_resolution_and_coalescing() {
         author: "Other".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let their_list = Arc::make_mut(&mut their_doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
     assert_eq!(their_list, our_list, "deliberate source and target list ID collision");
@@ -3255,6 +3265,7 @@ fn numbering_change_coalescing_and_opaque_legacy() {
         author: "Author".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let p_legacy = s_legacy.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
     p_legacy.props.numbering = Some(NumRef { num: 1, level: 0 });
@@ -3339,6 +3350,7 @@ fn numbering_change_snapshot_persistence_and_imported_ppr_change() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let prior_num = NumRef { num: Arc::make_mut(&mut doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered), level: 3 };
     let nc = NumChange::for_numbering(0, Some(prior_num));
@@ -3371,6 +3383,7 @@ fn numbering_change_snapshot_persistence_and_imported_ppr_change() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let empty_num = NumRef { num: Arc::make_mut(&mut doc_empty_orig.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered), level: 3 };
     doc_empty_orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.num_change =
@@ -3456,6 +3469,7 @@ fn numbering_change_reject_with_two_identically_formatted_lists() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     // 1. WordCraft round-trip: exact list2 identity survives save and reload.
@@ -3525,6 +3539,7 @@ fn numbering_change_edited_list_preserves_original_and_never_attaches_to_other_m
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s = Session::new(doc);
@@ -3563,6 +3578,7 @@ fn numbering_change_edited_list_preserves_original_and_never_attaches_to_other_m
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s2 = Session::new(doc2);
@@ -3655,8 +3671,13 @@ fn style_inherited_numbering_and_compare_fmt_change_preservation() {
     new_p.props.align = Some(wordcraft_doc::props::Align::Center);
     new_p.props.fmt_change = None;
 
-    let mut revs =
-        vec![wordcraft_doc::Revision { kind: RevisionKind::Format, author: "Author".into(), date: "2026-01-01T00:00:00Z".into(), move_name: None }];
+    let mut revs = vec![wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Author".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    }];
     crate::cmd::fmt_revisions::compare_formatting(&old_p, &mut new_p, &mut revs, None, "Reviewer", "2026-01-01T00:00:00Z");
     assert!(new_p.props.fmt_change.is_some(), "Compare preserves original fmt_change when revised formatting matches");
     assert_eq!(new_p.props.fmt_change.as_ref().unwrap().rev, 0);
@@ -3772,6 +3793,7 @@ fn single_paragraph_whole_body_selection_resolves_numbering_change() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     // 1. Partial selection inside single paragraph does not resolve numbering change
@@ -3813,12 +3835,14 @@ fn single_paragraph_whole_body_selection_resolves_numbering_change() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_both.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "Bob".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s_nav = Session::new(doc_both.clone());
@@ -3888,12 +3912,14 @@ fn empty_paragraph_coincident_revisions_navigation_and_resolution() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_empty.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "Bob".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s_nav_empty = Session::new(doc_empty.clone());
@@ -3938,12 +3964,14 @@ fn rejecting_format_and_numbering_restores_snapshot_numbering_not_formatting_bas
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_mixed.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "Bob".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s_mixed = Session::new(doc_mixed);
@@ -4004,12 +4032,14 @@ fn navigated_run_change_in_single_paragraph_preserves_numbering_change() {
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "Bob".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s = Session::new(doc);
@@ -4082,12 +4112,14 @@ fn empty_paragraph_navigated_mark_format_resolves_without_clobbering_numbering()
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "Bob".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s = Session::new(doc);
@@ -4126,12 +4158,14 @@ fn empty_paragraph_navigated_mark_ins_del_resolves_without_clobbering_numbering(
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Insert,
         author: "Bob".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s = Session::new(doc);
@@ -4165,6 +4199,7 @@ fn navigated_review_state_does_not_leak_across_documents_to_suppress_numbering()
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s = Session::new(doc_a);
@@ -4183,12 +4218,14 @@ fn navigated_review_state_does_not_leak_across_documents_to_suppress_numbering()
         author: "Alice".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_b.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Insert,
         author: "Bob".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     // Add and switch to Document B
@@ -4278,12 +4315,14 @@ fn review_navigation_and_formatting_edge_cases() {
         author: "A".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_overlap.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "B".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s_ov1 = Session::new(doc_overlap.clone());
@@ -4314,12 +4353,14 @@ fn review_navigation_and_formatting_edge_cases() {
         author: "A".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_break.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "B".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let mut s_break = Session::new(doc_break);
     s_break.run("review.nextChange", &json!({})).unwrap(); // selects mark ins (p0.end .. p1.0)
@@ -4341,12 +4382,14 @@ fn review_navigation_and_formatting_edge_cases() {
         author: "A".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     doc_m1.revisions.push(wordcraft_doc::Revision {
         kind: RevisionKind::Format,
         author: "B".into(),
         date: "2026-01-02T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
 
     let mut s_multi = Session::new(doc_m1);
@@ -4364,6 +4407,7 @@ fn review_navigation_and_formatting_edge_cases() {
         author: "A".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let id_2 = s_multi.add_document(doc_m2);
     s_multi.run("review.nextChange", &json!({})).unwrap();
