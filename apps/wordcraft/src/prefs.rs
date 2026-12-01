@@ -8,9 +8,9 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SectionError, SettingsStore, SharedSettings, Source};
+use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SettingsStore, SharedSettings, Source};
 use craft::window::restore::Store;
-use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json};
+use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json_slots};
 
 /// The most of an old `ui.json` read for its window entry; the file is a few kilobytes.
 const LEGACY_LIMIT: u64 = 8 << 20;
@@ -41,22 +41,13 @@ fn open_in(dir: Option<PathBuf>, placement: &mut Store) -> (SharedSettings<Prefs
         None => OpenOptions::new(Location::Memory),
     };
     if let Some(dir) = &dir {
-        options = options.legacy(vec![LegacyFile { paths: vec![dir.join("ui.json")], parse: parse_ui_json }]);
+        options = options.legacy(vec![LegacyFile { paths: vec![dir.join("ui.json")], parse: legacy_ui_json_slots }]);
     }
     let (store, report) = SettingsStore::<Prefs>::open_with(options);
     if let Source::Legacy(path) = &report.source {
         import_window(path, placement);
     }
     (SharedSettings::new(store), report)
-}
-
-/// `legacy_ui_json` over the one `ui.json` slot craft-libs hands the parse.
-fn parse_ui_json(slots: &[Result<Option<&[u8]>, &std::io::Error>]) -> Result<(Prefs, Vec<SectionError>), String> {
-    match slots.first() {
-        Some(Ok(Some(bytes))) => legacy_ui_json(bytes),
-        Some(Ok(None)) | None => Err("ui.json is missing".to_string()),
-        Some(Err(e)) => Err(e.to_string()),
-    }
 }
 
 /// Moves the window place of the legacy file at `path` into `placement` and saves it.
