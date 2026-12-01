@@ -1192,3 +1192,30 @@ fn custom_xml_doctype_grading_follows_the_rooted_walk_at_the_entry_boundary() {
         }
     }
 }
+
+#[test]
+fn case_variant_duplicate_preserves_the_scanned_owners_ct_mismatch() {
+    for total in [8, ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for reverse in [false, true] {
+            let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/customXml/item.xml", "text/xml")]);
+            let rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item.xml"/>"#));
+            let mut entries = vec![
+                ("[Content_Types].xml".into(), ct),
+                ("_rels/.rels".into(), common::package_rels_xml()),
+                ("word/document.xml".into(), common::document_xml("<w:p/>")),
+                ("word/_rels/case.xml.rels".into(), rels),
+                ("customXml/item.xml".into(), b"<root/>".to_vec()),
+                ("word/CASE.xml".into(), b"<root/>".to_vec()),
+                ("word/CASE.xmx".into(), b"<other/>".to_vec()),
+                ("word/case.xml".into(), b"<root/>".to_vec()),
+            ];
+            if reverse {
+                entries.swap(5, 6);
+            }
+            push_bin_fillers(&mut entries, total - 8);
+            let bytes = common::replace_all(&stored_zip(&entries), b"word/CASE.xmx", b"word/CASE.xml");
+            let report = validate_bytes(&bytes);
+            assert!(report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{total}: {report:?}");
+        }
+    }
+}

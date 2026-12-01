@@ -2530,7 +2530,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
     let Some(owner) = rels_owner_name(&rp.name) else { return Observed::complete(HashSet::new()) };
     if let Some(part) = xml.parts.get(&PartId::new(&owner)) {
         let mut observed = part.content.project(|ids| ids.iter().chain(part.exemptions.prefix()).cloned().collect());
-        if !part.exemptions.is_complete() || pkg.unexamined_reader_dups || pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&owner)) {
+        if !part.exemptions.is_complete() || pkg.unexamined_reader_dups || (pkg.entries_truncated && pkg.collapsed_names.contains(&part.name)) {
             observed.invalidate("contentPart exemptions incomplete");
         }
         return observed;
