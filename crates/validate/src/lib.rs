@@ -401,6 +401,11 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// hold a terminal paragraph, so their ending is treated as unknown. Desktop behaviour
 /// unrecorded.
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
+/// `STRUCT-TEXT-CHILD`: an element child inside a text-only container (`w:t`, `w:instrText`,
+/// `w:delText`, `a:t`). Observed (#8232): a corpus document carrying a namespace-less `<br/>`
+/// element inside `w:t` is refused by Word on Windows and Mac; removing that element opens the
+/// document clean.
+pub(crate) const STRUCT_TEXT_CHILD: RuleSpec = RuleSpec { id: "STRUCT-TEXT-CHILD", severity: Severity::Error, evidence: Evidence::Observed };
 /// `MATH-PLACEMENT`: math elements where Word refuses them — an `m:oMath` nested in
 /// another `m:oMath`, math content outside any `m:oMath`, an `m:oMath` or `m:oMathPara`
 /// outside any `w:p`, or an `m:oMathPara` descended from a math element. MS-OI29500
@@ -555,6 +560,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     XML_UNDECLARED_PREFIX,
     XML_INVALID_CHAR,
     STRUCT_END_P,
+    STRUCT_TEXT_CHILD,
     MATH_PLACEMENT,
     COMMENT_RANGE_COUNT,
     BOOKMARK_COUNT,
@@ -1547,7 +1553,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
-        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
+        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,STRUCT-TEXT-CHILD,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
         collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -1559,6 +1565,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("XML-UNDECLARED-PREFIX");
     acc.ran("XML-INVALID-CHAR");
     acc.ran("STRUCT-END-P");
+    acc.ran("STRUCT-TEXT-CHILD");
     acc.ran("MATH-PLACEMENT");
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");

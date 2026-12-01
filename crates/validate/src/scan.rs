@@ -661,7 +661,10 @@ enum TcEnd {
 struct Frame {
     /// Which ancestor roles this frame could play if its namespace is unresolved (`U_*`): decided by its LOCAL name,
     /// so an unresolved `q:vendor` is no unknown ancestor of anything (see `unresolved_roles`).
-    unresolved: u8,
+    unresolved: u16,
+    /// Canonical container name when this frame is a text-only container (`w:t`, `w:instrText`,
+    /// `w:delText`, `a:t`), which must not contain element children.
+    text_container: Option<&'static str>,
     is_tc: bool,
     /// A `w:p` frame: math placement is judged against paragraph ancestry.
     is_p: bool,
@@ -1517,12 +1520,30 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     is_alt
 }
 
+/// The canonical container name when `id` is a text-only container (`w:t`, `w:instrText`,
+/// `w:delText`, `a:t`), which must not contain element children.
+fn text_container_name(id: &ElemId) -> Option<&'static str> {
+    if id.w() {
+        match id.local.as_str() {
+            "t" => Some("w:t"),
+            "instrText" => Some("w:instrText"),
+            "delText" => Some("w:delText"),
+            _ => None,
+        }
+    } else if id.local_w(NS_A) && id.local == "t" {
+        Some("a:t")
+    } else {
+        None
+    }
+}
+
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
 fn frame_for(id: &ElemId) -> Frame {
     let w = id.w();
     let local = id.local.as_str();
     Frame {
         unresolved: unresolved_roles(id),
+        text_container: text_container_name(id),
         is_tc: w && local == "tc",
         is_p: w && local == "p",
         is_footnote_pr: w && local == "footnotePr",
@@ -1763,7 +1784,7 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     let in_parapr = state.frames.iter().any(|f| f.is_omath_parapr);
     let in_p = state.frames.iter().any(|f| f.is_p);
     // An ancestor whose namespace is unresolved withholds an absence only when its local name is the missing ancestor's.
-    let unresolved = |roles: u8| state.frames.iter().any(|f| f.unresolved & roles != 0);
+    let unresolved = |roles: u16| state.frames.iter().any(|f| f.unresolved & roles != 0);
     // A finding an unresolved ancestor could be hiding is reported as undecided, never dropped silently.
     let mut undecided = false;
     match id.local.as_str() {
@@ -2704,8 +2725,39 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
     }
 }
 
+/// `STRUCT-TEXT-CHILD` (#8232): text-only containers (`w:t`, `w:instrText`, `w:delText`, `a:t`)
+/// must not contain element children. Checked on both `Event::Start` and `Event::Empty` before the
+/// child's own frame is pushed, so `state.frames.last()` is the direct parent.
+fn check_text_container_child(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-TEXT-CHILD";
+        collections: "field.frames*1,field.withheld*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let Some(parent) = state.frames.last() else {
+        return;
+    };
+    if let Some(container) = parent.text_container {
+        let child = if id.w() {
+            format!("w:{}", id.local)
+        } else if id.local_w(NS_A) {
+            format!("a:{}", id.local)
+        } else {
+            id.local.clone()
+        };
+        acc.add("STRUCT-TEXT-CHILD", Some(part.to_string()), format!("text-only container {container} in {part} contains element child <{child}>"));
+    } else if parent.unresolved & U_TEXT_CONTAINER != 0 {
+        state.withheld.insert("STRUCT-TEXT-CHILD");
+    }
+}
+
 fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str, acc: &mut Acc) {
     mark_block_content(state, id);
+    check_text_container_child(state, id, part, acc);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
@@ -2731,6 +2783,7 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
     }
 
     mark_block_content(state, id);
+    check_text_container_child(state, id, part, acc);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
@@ -3495,19 +3548,22 @@ fn unresolved_pairing_pending(state: &State) -> bool {
 }
 
 /// Ancestor roles (`U_*`) an element of unresolved namespace could play, from its local name alone.
-const U_P: u8 = 1;
-const U_DEL: u8 = 2;
+const U_P: u16 = 1;
+const U_DEL: u16 = 2;
 /// A block container (or the `sdtContent`/`customXml` wrappers judged by context): the block level of a child is unknown.
-const U_BLOCK: u8 = 4;
+const U_BLOCK: u16 = 4;
 /// An unresolved element whose local name is an Office Math element: it may be the `m:*` ancestor of math content.
-const U_MATH: u8 = 8;
+const U_MATH: u16 = 8;
 /// An unresolved `mailMerge`: it may be the parent a `w:headerSource` is judged against.
-const U_MAILMERGE: u8 = 16;
+const U_MAILMERGE: u16 = 16;
 /// An unresolved `txbxContent`: comment ranges inside it may be ones Word ignores.
-const U_TXBX: u8 = 32;
+const U_TXBX: u16 = 32;
 /// An unresolved `footnotePr` / `endnotePr`: it may be the parent whose `w:footnote` / `w:endnote` children are listings.
-const U_FOOTNOTEPR: u8 = 64;
-const U_ENDNOTEPR: u8 = 128;
+const U_FOOTNOTEPR: u16 = 64;
+const U_ENDNOTEPR: u16 = 128;
+/// An unresolved `t` / `instrText` / `delText`: it may be a text-only container (`w:t`, `w:instrText`,
+/// `w:delText`, `a:t`) whose element children cannot be decided.
+const U_TEXT_CONTAINER: u16 = 256;
 
 /// Note collections left unestablished (`PartScan::note_loss`): the footnote listing, the endnote listing, and the
 /// special note definitions of the part.
@@ -3678,22 +3734,24 @@ fn is_omml_name(local: &str) -> bool {
     OMML_NAMES.binary_search(&local).is_ok()
 }
 
-fn unresolved_roles(id: &ElemId) -> u8 {
+fn unresolved_roles(id: &ElemId) -> u16 {
     if !id.unresolved {
         return 0;
     }
     let local = id.local.as_str();
     let math = if is_omml_name(local) { U_MATH } else { 0 };
-    math | match local {
-        "p" => U_P,
-        "del" => U_DEL,
-        "mailMerge" => U_MAILMERGE,
-        "footnotePr" => U_FOOTNOTEPR,
-        "endnotePr" => U_ENDNOTEPR,
-        "txbxContent" => U_BLOCK | U_TXBX,
-        "body" | "comment" | "docPartBody" | "endnote" | "footnote" | "ftr" | "hdr" | "tbl" | "tc" | "tr" | "sdtContent" | "customXml" => U_BLOCK,
-        _ => 0,
-    }
+    let text = if matches!(local, "t" | "instrText" | "delText") { U_TEXT_CONTAINER } else { 0 };
+    math | text
+        | match local {
+            "p" => U_P,
+            "del" => U_DEL,
+            "mailMerge" => U_MAILMERGE,
+            "footnotePr" => U_FOOTNOTEPR,
+            "endnotePr" => U_ENDNOTEPR,
+            "txbxContent" => U_BLOCK | U_TXBX,
+            "body" | "comment" | "docPartBody" | "endnote" | "footnote" | "ftr" | "hdr" | "tbl" | "tc" | "tr" | "sdtContent" | "customXml" => U_BLOCK,
+            _ => 0,
+        }
 }
 
 /// The value of an attribute as a parser delivers it, when it holds references only to predefined entities, characters
