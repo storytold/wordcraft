@@ -250,6 +250,7 @@ pub(crate) struct Package {
     pub collapsed_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
+    settings_in_entry_suffix: bool,
     pub rels: Vec<RelsPart>,
     pub main: Resolution<String>,
     /// Main target established by a complete, unambiguous root relationships source,
@@ -453,6 +454,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
 
+    // Use the reader's indexed name inventory: bodies outside the entry
+    // budget can still be classified by their effective manifest content type.
+    let settings_in_entry_suffix =
+        zip.file_names().skip(limit).any(|name| !name.ends_with(['/', '\\']) && content_types.of(name) == Some(SETTINGS_CONTENT_TYPE));
     let rels = load_rels(&entries, acc);
 
     // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
@@ -525,6 +530,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         collapsed_names,
         content_types,
         content_types_present,
+        settings_in_entry_suffix,
         rels,
         main,
         observed_main,
@@ -558,7 +564,8 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => pkg.observed_main.as_deref(),
     };
     if pkg.entries_truncated {
-        matches!(entry_by_name(pkg, "_rels/.rels"), Resolution::Unknown(_))
+        pkg.settings_in_entry_suffix
+            || matches!(entry_by_name(pkg, "_rels/.rels"), Resolution::Unknown(_))
             || observed_or_main.is_some_and(|m| {
                 let want = rels_part_name(m);
                 matches!(entry_by_name(pkg, &want), Resolution::Unknown(_))
