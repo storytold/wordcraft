@@ -57,11 +57,32 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let scale = out.pages.first().map_or(1.0, |p| p.scale as f32);
     let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw * scale) } else { (BalloonPlace::Floating, FLOAT_WIDTH * scale) };
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
+    let mut prior = PriorDraft {
+        editing: app.canvas.comments.editing.clone(),
+        reply_thread: app.canvas.comments.selected.lead,
+        reply: app.canvas.comments.reply.clone(),
+        escape: ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)),
+    };
     let shown =
         CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments).place(place).width(width).read_only(!editable).show(ui);
     app.canvas.balloon_rects = shown.cards.iter().filter_map(|(t, r)| Some((app_id(*t)?, *r))).collect();
+    if prior.escape
+        || prior.editing.as_ref().is_some_and(|(pt, ..)| {
+            shown.edits.iter().any(|e| matches!(e, CommentEdit::Edit { thread, .. } | CommentEdit::Delete { thread, .. } if thread == pt))
+        })
+    {
+        prior.editing = None;
+    }
+    if prior.escape
+        || prior.reply.trim().is_empty()
+        || prior.reply_thread.is_some_and(|pt| {
+            shown.edits.iter().any(|e| matches!(e, CommentEdit::Reply { thread, .. } | CommentEdit::Delete { thread, index: 0, .. } if *thread == pt))
+        })
+    {
+        prior.reply_thread = None;
+    }
     for edit in shown.edits {
-        apply(app, &cards, edit);
+        apply(app, &cards, edit, &mut prior);
     }
     open_edit_on_double_click(app, ui);
 }
@@ -81,16 +102,29 @@ fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
         return;
     }
     let Some(c) = app.session.doc.comments.get(&id) else { return };
-    let text = app.session.doc.plain_text(StoryRef::Part(c.part));
+    let text = app
+        .canvas
+        .comment_drafts
+        .get(&(app.session.document_id(), id))
+        .cloned()
+        .unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(c.part)));
     app.canvas.comments.edit(thread_id(id), 0, text);
 }
 
+struct PriorDraft {
+    editing: Option<(ThreadId, usize, String)>,
+    reply_thread: Option<ThreadId>,
+    reply: String,
+    escape: bool,
+}
+
 /// Applies what a card reported through the commands the Comments pane uses.
-fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
+fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit, prior: &mut PriorDraft) {
     match edit {
         CommentEdit::Select(threads) => {
             let Some(thread) = threads.first().copied() else { return };
             let Some(id) = app_id(thread) else { return };
+            flush_switched_drafts(app, thread, prior);
             focus_balloon(app, id);
             let pos = cards.iter().find_map(|c| match &c.what {
                 What::Thread(t) if t.id == thread => Some(c.pos.clone()),
@@ -103,11 +137,14 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
         CommentEdit::Edit { thread, index, text, .. } => {
             let Some(id) = app_id(thread).and_then(|t| message_id(app, t, index)) else { return };
             // An empty comment is deleted, as Word does.
-            let _ = if text.trim().is_empty() {
+            let res = if text.trim().is_empty() {
                 app.run("review.deleteComment", json!({"id": id}))
             } else {
                 app.run("review.editComment", json!({"id": id, "text": text}))
             };
+            if res.is_ok() {
+                clear_pane_draft(app, id);
+            }
         }
         CommentEdit::Reply { thread, text, .. } => {
             let Some(id) = app_id(thread) else { return };
@@ -125,7 +162,9 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit) {
             if index == 0 {
                 deselect_balloon(app);
             }
-            let _ = app.run("review.deleteComment", json!({"id": id}));
+            if app.run("review.deleteComment", json!({"id": id})).is_ok() {
+                clear_pane_draft(app, id);
+            }
         }
         // The balloon cards report no other edit.
         _ => {}
@@ -254,13 +293,47 @@ fn author_name(a: &str) -> String {
     if a.is_empty() { tl!("Author").to_string() } else { a.to_string() }
 }
 
-/// Writes back the drafts of the thread of comment `id`: each message's edit and the reply.
+/// Writes back the drafts of the thread of comment `id`: each message's balloon edit and the reply.
 fn write_back(app: &mut WordApp, id: u32) {
     for c in message_ids(app, id) {
         // A refusal is on the status line; the draft stays for when the balloon is selected again.
-        let _ = crate::panes::commit_comment(app, c);
+        let _ = crate::panes::commit_balloon_comment(app, c);
     }
     let _ = crate::panes::commit_reply(app, id);
+}
+
+/// Clears any matching Comments-pane draft once a balloon save or delete commits.
+fn clear_pane_draft(app: &mut WordApp, id: u32) {
+    let key = (app.session.document_id(), id);
+    app.canvas.comment_drafts.remove(&key);
+    app.canvas.new_comments.remove(&key);
+    if app.canvas.pending_comment_focus == Some(id) {
+        app.canvas.pending_comment_focus = None;
+    }
+}
+
+/// Restores an unsaved balloon edit or reply that `CommentBalloons::show` cleared when another card was clicked.
+fn flush_switched_drafts(app: &mut WordApp, next_thread: ThreadId, prior: &mut PriorDraft) {
+    if let Some((prev_t, prev_idx, prev_text)) = prior.editing.take().filter(|(t, ..)| *t != next_thread)
+        && app.canvas.comments.editing.is_none()
+    {
+        app.canvas.comments.editing = Some((prev_t, prev_idx, prev_text));
+    }
+    if let Some(prev_t) = prior.reply_thread.take().filter(|t| *t != next_thread)
+        && app.canvas.comments.reply.is_empty()
+        && let Some(prev_id) = app_id(prev_t)
+    {
+        if app.canvas.comments.editing.as_ref().is_some_and(|(t, ..)| *t == prev_t) {
+            app.canvas.comments.selected = craft::behavior::Selection::single(prev_t);
+            app.canvas.comments.reply = std::mem::take(&mut prior.reply);
+        } else {
+            let saved_selected = app.canvas.comments.selected.clone();
+            app.canvas.comments.selected = craft::behavior::Selection::single(prev_t);
+            app.canvas.comments.reply = std::mem::take(&mut prior.reply);
+            let _ = crate::panes::commit_reply(app, prev_id);
+            app.canvas.comments.selected = saved_selected;
+        }
+    }
 }
 
 /// Makes comment `id` the selected card, writing back the draft of the one edited before. As in Word, selecting a card

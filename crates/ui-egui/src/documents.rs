@@ -186,7 +186,7 @@ impl WordApp {
         if id == self.session.document_id() {
             return panes::has_comment_drafts(self);
         }
-        self.parked.get(&id).is_some_and(|p| panes::state_has_drafts(&p.comments))
+        self.parked.get(&id).is_some_and(|p| panes::state_has_drafts(&p.comments)) || self.canvas.comment_drafts.keys().any(|(doc, _)| *doc == id)
     }
 
     /// The open documents with work that would be lost on quitting: the shown one first, then

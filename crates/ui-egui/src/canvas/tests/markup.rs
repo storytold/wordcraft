@@ -551,6 +551,63 @@ fn comment_fields_are_read_only_where_comments_cant_change() {
     assert_eq!(comment_text(h.state(), id), "Original");
 }
 
+/// #8254: committing an edit through `CommentEdit::Edit` on a balloon clears any stale Comments-pane
+/// draft for that comment, while merely selecting the balloon preserves it.
+#[test]
+fn saving_a_balloon_edit_clears_a_stale_pane_draft() {
+    let (mut h, id) = comment_harness();
+    let doc = h.state().session.document_id();
+    h.state_mut().canvas.comment_drafts.insert((doc, id), "Stale pane draft".into());
+    click_balloon(&mut h, id);
+    assert_eq!(draft_text(h.state()).as_deref(), Some("Stale pane draft"));
+    assert!(h.state().canvas.comment_drafts.contains_key(&(doc, id)), "selecting preserves the pane draft");
+    type_in(&mut h, " -> saved");
+    // Clicking the balloon's Save button commits via `CommentEdit::Edit` without dismissing on canvas.
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("balloon rect");
+    let save = h.query_all_by_label_contains("Save").map(|n| n.rect()).find(|r| card.contains(r.center())).expect("balloon Save").center();
+    click_at(&mut h, save);
+    let saved = comment_text(h.state(), id);
+    assert!(saved.contains("-> saved"), "balloon edit committed: {saved:?}");
+    assert!(!h.state().canvas.comment_drafts.contains_key(&(doc, id)), "stale pane draft was cleared");
+    assert!(!crate::panes::has_comment_drafts(h.state()), "no leftover comment draft remains");
+    crate::panes::flush_comment_drafts(h.state_mut()).unwrap();
+    assert_eq!(comment_text(h.state(), id), saved, "flushing drafts does not restore the stale draft");
+}
+
+/// #8254: clicking another comment balloon while editing or replying in the current one saves
+/// the pending edit/reply instead of letting card selection wipe `comments.editing` / `reply`.
+#[test]
+fn switching_from_one_edited_balloon_to_another_commits_the_first() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("text.insert", json!({"text": "Alpha and Beta here"})).unwrap();
+    app.run("select.text", json!({"text": "Alpha"})).unwrap();
+    let a = app.run("review.newComment", json!({"text": "First"})).unwrap()["id"].as_u64().unwrap() as u32;
+    app.run("select.text", json!({"text": "Beta"})).unwrap();
+    let b = app.run("review.newComment", json!({"text": "Second"})).unwrap()["id"].as_u64().unwrap() as u32;
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = window_dt(app, Some(1.0 / 60.0));
+    steps(&mut h, 2);
+
+    click_balloon(&mut h, a);
+    type_in(&mut h, " edited");
+    assert_eq!(comment_text(h.state(), a), "First", "edit stays unsaved while typing");
+    let card_b = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == b).map(|(_, r)| *r).expect("second balloon");
+    click_at(&mut h, card_b.left_top() + vec2(30.0, 8.0));
+    assert_eq!(h.state().canvas.selected_balloon(), Some(b));
+    let a_text = comment_text(h.state(), a);
+    assert!(a_text.contains("edited"), "switching balloons committed first edit: {a_text:?}");
+
+    h.get_by_label("Reply").click();
+    steps(&mut h, 3);
+    type_in(&mut h, "Reply to B");
+    let card_a = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == a).map(|(_, r)| *r).expect("first balloon");
+    click_at(&mut h, card_a.left_top() + vec2(30.0, 8.0));
+    assert_eq!(h.state().canvas.selected_balloon(), Some(a));
+    let replies: Vec<u32> = h.state().session.doc.comments.iter().filter(|(_, c)| c.parent == Some(b)).map(|(k, _)| *k).collect();
+    assert_eq!(replies.len(), 1, "switching balloons posted the pending reply: {:?}", h.state().session.doc.comments);
+    assert_eq!(comment_text(h.state(), replies[0]), "Reply to B");
+}
+
 // ---------------------------------------------------------------------------------------
 // The context menu
 // ---------------------------------------------------------------------------------------
