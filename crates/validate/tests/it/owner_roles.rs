@@ -120,22 +120,25 @@ fn round9_notes_role_boundary_is_per_kind() {
                             "{report:?}"
                         );
                     }
-                    if note == "footnote" && !descendant && matches!(mode, "encoding" | "malformed") && !filled {
-                        // #8262: Settings references a footnote without a related footnotes part.
-                        // The unrelated relationships gap is still recorded in coverage.
+                    if !filled {
+                        // #8262: Established settings references need a matching notes part in
+                        // the document's own relationships. Orphan notes and unrelated relationship
+                        // damage do not change that evidence. The damage still appears in coverage.
                         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+                        assert_eq!(findings(&report, "NOTE-PR-MISSING-PART"), 1, "{report:?}");
+                        let missing_part = format!("no related {note}s part");
                         assert!(
                             report.findings.iter().any(|f| f.rule == "NOTE-PR-MISSING-PART"
                                 && f.severity == Severity::Error
                                 && f.evidence == Evidence::Observed
                                 && f.part.as_deref() == Some("word/settings.xml")
-                                && f.message.contains("no related footnotes part")),
+                                && f.message.contains(&missing_part)),
                             "{report:?}"
                         );
-                        let reasons: &[&str] = if mode == "encoding" {
-                            &["declarations could not be read", "unsupported encoding"]
-                        } else {
-                            &["declarations were not fully examined"]
+                        let reasons: &[&str] = match mode {
+                            "encoding" => &["declarations could not be read", "unsupported encoding"],
+                            "malformed" => &["declarations were not fully examined"],
+                            _ => &[],
                         };
                         for &reason in reasons {
                             assert!(
