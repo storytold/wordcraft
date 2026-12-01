@@ -417,12 +417,22 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
-    let (collapsed_names, unexplained, unexamined_reader_dups) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (mut collapsed_names, unexplained, unexamined_reader_dups) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
     }
     check_case_collisions(cd.as_ref(), &entries, acc);
+    if cd.as_ref().is_some_and(|dir| dir.truncated) {
+        // The reader can load both spellings even when the raw directory prefix
+        // misses one. Guard the same slash-normalized keys used by the checks.
+        let mut loaded_names = HashSet::new();
+        for entry in entries.iter().filter(|entry| !entry.is_dir) {
+            if !loaded_names.insert(entry.name.as_str()) {
+                collapsed_names.insert(entry.name.clone());
+            }
+        }
+    }
 
     let ct_at = entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
     acc.ran("PKG-NO-CONTENT-TYPES");
@@ -953,7 +963,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         *counts.entry(n.trim_start_matches('/')).or_default() += 1;
     }
     let reader_excess: u64 = reader_counts.values().map(|c| c.saturating_sub(1) as u64).sum();
-    let excess = counts.values().map(|c| c.saturating_sub(1) as u64).sum();
+    let complete_slash_ambiguity = !dir.truncated && counts.len() < reader_counts.len();
     let mut dups: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
     dups.sort_unstable();
     let mut collapsed_names = HashSet::new();
@@ -962,7 +972,9 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
         collapsed_names.insert(n.to_string());
     }
-    let unexplained = directory_residual(dir.total, unique_count, excess, dir.truncated).is_some_and(|n| n != 0);
+    // Preserve the existing complete-directory coverage for slash ambiguity.
+    // It is separate from the exact reader-count proof used for a capped directory.
+    let unexplained = complete_slash_ambiguity || directory_residual(dir.total, unique_count, reader_excess, dir.truncated).is_some_and(|n| n != 0);
     if unexplained {
         acc.note(
             "the zip directory record count disagrees with the reader after decoded duplicates; unaccounted records were not examined".to_string(),

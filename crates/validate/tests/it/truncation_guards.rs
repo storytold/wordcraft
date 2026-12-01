@@ -476,6 +476,32 @@ fn finding1_residual_separates_reader_multiplicity_and_package_name_ambiguity() 
     }
 }
 
+#[test]
+fn loaded_slash_spellings_guard_reference_ids_with_an_independent_duplicate() {
+    let empty = common::rels_xml("");
+    let full =
+        common::rels_xml(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/hyperlink" Target="https://example.invalid" TargetMode="External"/>"#));
+    for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for (first, slash) in [(&empty, &full), (&full, &empty)] {
+            let mut entries = vec![
+                ("[Content_Types].xml".into(), common::content_types_xml(&[("bin", "application/octet-stream")], &[])),
+                ("_rels/.rels".into(), common::package_rels_xml()),
+                ("word/document.xml".into(), common::document_xml(r#"<w:p><w:hyperlink r:id="rId1"/></w:p>"#)),
+                ("word/_rels/document.xml.rels".into(), first.clone()),
+                ("pad/first.bin".into(), Vec::new()),
+                ("pad/other.bin".into(), Vec::new()),
+            ];
+            push_bin_fillers(&mut entries, total - 7);
+            entries.push(("Xword/_rels/document.xml.rels".into(), slash.clone()));
+            let bytes = common::replace_all(&stored_zip(&entries), b"Xword/_rels/document.xml.rels", b"/word/_rels/document.xml.rels");
+            let bytes = common::replace_all(&bytes, b"pad/other.bin", b"pad/first.bin");
+            let report = validate_bytes(&bytes);
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+            assert!(!report.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{total}: {report:?}");
+        }
+    }
+}
+
 /// Finding 2: an unrelated duplicate at 20,001 (with all 20,000 distinct keys examined) must not
 /// suppress inventory-proven Errors (`PKG-NO-MAIN`, `CT-UNDECLARED`) or unrelated owner checks.
 #[test]
