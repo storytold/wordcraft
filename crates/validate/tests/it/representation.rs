@@ -4,7 +4,8 @@ use crate::common::{CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_NUMBERING,
 use wordcraft_validate::{Report, validate_bytes};
 
 fn rel(kind: &str, target: &str) -> String {
-    format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
+    let id = target.replace("../", "up_").replace('/', "_");
+    format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
 }
 
 fn without(report: &Report, rules: &[&str]) {
@@ -130,8 +131,8 @@ fn arbitrary_length_signed_decimal_values_pair_without_machine_integer_conversio
 #[test]
 fn relationship_ids_remain_lexical() {
     let mut d = Doc::minimal();
-    d.set_document(r#"<w:p><w:hyperlink r:id="01"/></w:p>"#);
-    d.set_doc_rels(r#"<Relationship Id="1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.invalid/" TargetMode="External"/>"#);
+    d.set_document(r#"<w:p><w:hyperlink r:id="r01"/></w:p>"#);
+    d.set_doc_rels(r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.invalid/" TargetMode="External"/>"#);
     let report = report_in_all_orders(&mut d);
     assert!(report.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{report:?}");
 }

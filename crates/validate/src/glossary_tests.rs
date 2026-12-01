@@ -12,7 +12,8 @@ const OFFICIAL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/re
 const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/glossaryDocument";
 
 fn rel(kind: &str, target: &str) -> String {
-    format!(r#"<Relationship Id="{target}" Type="{kind}" Target="{target}"/>"#)
+    let id = target.replace("../", "up_").replace('/', "_");
+    format!(r#"<Relationship Id="{id}" Type="{kind}" Target="{target}"/>"#)
 }
 
 fn role_rel(kind: &str, target: &str) -> String {

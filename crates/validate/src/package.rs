@@ -2237,6 +2237,9 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     }
 
     let id = attr_plain(e, b"Id")?;
+    // OPC CT_Relationship/@Id is xsd:ID (ECMA-376 Part 2, Annex C). Collapsing XML
+    // whitespace can only produce an NCName if all the whitespace was at the ends.
+    let id = id.trim_matches([' ', '\t', '\r', '\n']);
     let kind = attr_plain(e, b"Type").unwrap_or_default();
     let target = attr_plain(e, b"Target").unwrap_or_default();
     // A value this walk could not read (an entity it does not expand) is unknown, not absent: neither the mode nor the
@@ -2247,19 +2250,32 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     if unread(b"TargetMode") || unread(b"Target") {
         return None;
     }
-    // OPC CT_Relationship/@Id is an xsd:ID token (non-empty, no whitespace) and ST_TargetMode
-    // permits only absent, "Internal", or "External". An empty/whitespace-containing Id or
-    // unrecognized TargetMode cannot confer reachability or part roles.
-    let id_valid = !id.is_empty() && !id.chars().any(char::is_whitespace);
+    let mut chars = id.chars();
+    let id_valid = chars.next().is_some_and(ncname_start)
+        && chars.all(|c| ncname_start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}'));
+    if !id_valid {
+        return None;
+    }
     let (external, mode_valid) = match attr_plain(e, b"TargetMode").as_deref() {
         None | Some("Internal") => (false, true),
         Some("External") => (true, true),
         Some(_) => (false, false),
     };
-    let applicable = id_valid && !kind.trim().is_empty() && !target.trim().is_empty() && mode_valid;
+    let applicable = !kind.trim().is_empty() && !target.trim().is_empty() && mode_valid;
     let complete = applicable;
     let target_abs = (!external && mode_valid).then(|| resolve(dir, &target));
     Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external, applicable }, complete))
+}
+
+/// XML 1.0 Fifth Edition §2.3 NameStartChar, with the colon excluded for NCName.
+fn ncname_start(c: char) -> bool {
+    matches!(c,
+        'A'..='Z' | '_' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'
+        | '\u{F8}'..='\u{2FF}' | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}'
+        | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}'
+        | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+        | '\u{10000}'..='\u{EFFFF}'
+    )
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.

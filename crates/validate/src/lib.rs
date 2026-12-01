@@ -8198,9 +8198,8 @@ mod round5_completeness_tests {
 
     /// One internal relationship with a stable unique id per target.
     fn rel(kind: &str, target: &str) -> String {
-        format!(
-            r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#
-        )
+        let id = target.replace("../", "up_").replace('/', "_");
+        format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
     }
 
     /// Comment paragraphs use the same ids as the threading records.
@@ -8926,7 +8925,8 @@ mod round7_owner_discovery_tests {
 
     /// A unique internal relationship in the supported namespace.
     fn rel(kind: &str, target: &str) -> String {
-        format!(r#"<Relationship Id="{target}" Type="{NS_R}/{kind}" Target="{target}"/>"#)
+        let id = target.replace("../", "up_").replace('/', "_");
+        format!(r#"<Relationship Id="{id}" Type="{NS_R}/{kind}" Target="{target}"/>"#)
     }
 
     /// Build an entirely synthetic package with explicit content types.
@@ -9343,7 +9343,8 @@ mod round8_fallback_contributor_tests {
 
     /// A unique internal relationship in the supported namespace.
     fn rel(kind: &str, target: &str) -> String {
-        format!(r#"<Relationship Id="{target}" Type="{NS_R}/{kind}" Target="{target}"/>"#)
+        let id = target.replace("../", "up_").replace('/', "_");
+        format!(r#"<Relationship Id="{id}" Type="{NS_R}/{kind}" Target="{target}"/>"#)
     }
 
     /// Build an entirely synthetic package with explicit content types.

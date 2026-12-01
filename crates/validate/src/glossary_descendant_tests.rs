@@ -14,7 +14,8 @@ const CUSTOM: &str = "urn:custom/glossaryDocument";
 const HEADER: &str = "word/g2/header.xml";
 
 fn rel(kind: &str, target: &str) -> String {
-    format!(r#"<Relationship Id="{target}" Type="{kind}" Target="{target}"/>"#)
+    let id = target.replace("../", "up_").replace('/', "_");
+    format!(r#"<Relationship Id="{id}" Type="{kind}" Target="{target}"/>"#)
 }
 
 fn role(kind: &str, target: &str) -> String {
