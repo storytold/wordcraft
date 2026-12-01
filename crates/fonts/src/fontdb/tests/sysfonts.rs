@@ -1092,3 +1092,220 @@ fn diagram_fallback_skips_stale_cache_publish_when_add_font_arrives_between_sele
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The installed DejaVu Sans and Liberation Sans files copied into a fresh folder named for
+/// `tag`, with only the files `pick` keeps; `None` where they aren't installed.
+fn rtl_fonts(tag: &str, pick: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let src = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"];
+    if src.iter().any(|p| !Path::new(p).exists()) {
+        eprintln!("skipped: DejaVu Sans and Liberation Sans are not installed");
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("dc-sysfonts-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for p in src.iter().filter(|p| pick(p)) {
+        std::fs::copy(p, dir.join(Path::new(p).file_name().unwrap())).unwrap();
+    }
+    Some(dir)
+}
+
+/// Hebrew falls back to the same font whatever loaded before it (#4300): the ranked right-to-left
+/// family, not Liberation Sans because a document had asked for Arial first. Which family that is
+/// depends on the build (DejaVu Sans from the folder, or Noto Sans Hebrew when built with
+/// craft-fonts), so the test compares the two cases. Skipped where DejaVu Sans and Liberation Sans
+/// aren't installed.
+#[test]
+fn rtl_fallback_does_not_depend_on_what_loaded_before() {
+    let Some(dir) = rtl_fonts("rtl", |_| true) else { return };
+    let fallback = |liberation_first: bool| {
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let latin = db.face(FALLBACK_FAMILY, "Regular");
+        if liberation_first {
+            assert_eq!(db.face("Liberation Sans", "Regular").family, "Liberation Sans");
+        }
+        db.fallback_for('ש', latin.id()).map(|f| f.family.clone())
+    };
+    let fresh = fallback(false);
+    assert!(fresh.as_deref().is_some_and(|f| f != "Liberation Sans"), "{fresh:?}");
+    assert_eq!(fallback(true), fresh, "the same font after Liberation Sans loaded first");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The right-to-left families load once, at the first right-to-left character that needs a
+/// fallback: later characters (each a new search, missing the cache) load nothing more.
+#[test]
+fn rtl_fallback_families_load_once() {
+    let Some(dir) = rtl_fonts("rtl-once", |_| true) else { return };
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    assert!(db.fallback_for('ש', latin.id()).is_some());
+    assert!(db.is_loaded("DejaVu Sans"));
+    let n = db.read_faces().len();
+    for c in ['א', 'ב', 'ע', 'ب', 'ت'] {
+        assert!(db.fallback_for(c, latin.id()).is_some(), "{c}");
+    }
+    assert_eq!(db.read_faces().len(), n, "no family loaded again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A right-to-left family installed after the first search is not left out as tried: after a
+/// rescan, the next right-to-left search loads it.
+#[test]
+fn an_rtl_family_installed_later_loads_after_a_rescan() {
+    let Some(dir) = rtl_fonts("rtl-later", |p| p.contains("Liberation")) else { return };
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    assert!(db.fallback_for('ש', latin.id()).is_some());
+    assert!(!db.is_loaded("DejaVu Sans"), "not installed yet");
+    std::fs::copy("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", dir.join("DejaVuSans.ttf")).unwrap();
+    db.load_system_fonts();
+    assert!(db.fallback_for('א', latin.id()).is_some());
+    assert!(db.is_loaded("DejaVu Sans"), "installed since and cataloged by the rescan");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A run of Hebrew falls back to the same font whatever loaded before it, like a single
+/// character (#4300): the run search loads the ranked right-to-left families too, before it
+/// looks for a loaded face that covers the whole run. As in
+/// `rtl_fallback_does_not_depend_on_what_loaded_before`, a build with craft-fonts gives Noto Sans
+/// Hebrew either way; the build without them tells the two cases apart. Skipped where DejaVu Sans
+/// and Liberation Sans aren't installed.
+#[test]
+fn rtl_run_fallback_does_not_depend_on_what_loaded_before() {
+    let Some(dir) = rtl_fonts("rtl-run", |_| true) else { return };
+    let run = ['ש', 'ל', 'ו', 'ם'];
+    let fallback = |liberation_first: bool| {
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let latin = db.face(FALLBACK_FAMILY, "Regular");
+        if liberation_first {
+            assert_eq!(db.face("Liberation Sans", "Regular").family, "Liberation Sans");
+        }
+        db.fallback_for_run(&run, latin.id(), false, false).map(|f| f.family.clone())
+    };
+    let fresh = fallback(false);
+    assert!(fresh.as_deref().is_some_and(|f| f != "Liberation Sans"), "{fresh:?}");
+    assert_eq!(fallback(true), fresh, "the same font after Liberation Sans loaded first");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A character, and a run, whose fallback was chosen before a right-to-left family was
+/// installed get that family after a rescan, as a fresh database would give it: the rescan
+/// drops the cached choices, per character and per run. Each is checked on its own database, so
+/// the one looked up first doesn't load the family for the other. Skipped where DejaVu Sans and
+/// Liberation Sans aren't installed.
+#[test]
+fn a_cached_rtl_fallback_is_chosen_again_after_a_rescan() {
+    let run = ['ש', 'ל', 'ו', 'ם'];
+    let family = |f: Option<Arc<FontFace>>| f.map(|f| f.family.clone());
+    for by_run in [false, true] {
+        let Some(dir) = rtl_fonts(if by_run { "rtl-rescan-run" } else { "rtl-rescan" }, |p| p.contains("Liberation")) else { return };
+        let lookup = |db: &FontDb| {
+            let latin = db.face(FALLBACK_FAMILY, "Regular");
+            family(if by_run { db.fallback_for_run(&run, latin.id(), false, false) } else { db.fallback_for('ש', latin.id()) })
+        };
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        // Twice: the first lookup may catalog the fonts, and a choice made during a scan isn't
+        // cached; the second one is.
+        for _ in 0..2 {
+            assert!(lookup(&db).is_some(), "by run: {by_run}");
+        }
+        assert!(!db.is_loaded("DejaVu Sans"), "not installed yet");
+        std::fs::copy("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", dir.join("DejaVuSans.ttf")).unwrap();
+        db.load_system_fonts();
+        let fresh = FontDb::with_font_dirs(vec![dir.clone()]);
+        assert_eq!(lookup(&db), lookup(&fresh), "by run: {by_run}");
+        assert!(db.is_loaded("DejaVu Sans"), "installed since and cataloged by the rescan (by run: {by_run})");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The bundled Source Sans 3 Regular as `family`, mapping only `chars` (to glyphs 1, 2…): its
+/// `name` and `cmap` tables replaced, the others kept.
+fn font_mapping(family: &str, chars: &[char]) -> Vec<u8> {
+    let font = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let be16 = |v: usize| (v as u16).to_be_bytes();
+    // name: family (1) and style (2), Windows Unicode English.
+    let strings: Vec<Vec<u8>> = [family, "Regular"].iter().map(|s| s.encode_utf16().flat_map(u16::to_be_bytes).collect()).collect();
+    let mut name = [be16(0), be16(2), be16(6 + 12 * 2)].concat();
+    let mut at = 0;
+    for (id, s) in [1, 2].into_iter().zip(&strings) {
+        name.extend([be16(3), be16(1), be16(0x409), be16(id), be16(s.len()), be16(at)].concat());
+        at += s.len();
+    }
+    name.extend(strings.concat());
+    // cmap: one format 4 segment per char, then the closing 0xFFFF segment.
+    let mut cps: Vec<u16> = chars.iter().map(|c| u32::from(*c) as u16).collect();
+    cps.sort_unstable();
+    let segs = cps.len() + 1;
+    let ends: Vec<u16> = cps.iter().copied().chain([0xFFFF]).collect();
+    let deltas: Vec<u16> = cps.iter().enumerate().map(|(i, cp)| (i as u16 + 1).wrapping_sub(*cp)).chain([1]).collect();
+    let words = |v: &[u16]| v.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let sel = (usize::BITS - 1 - segs.leading_zeros()) as usize;
+    let mut sub = [be16(4), be16(16 + segs * 8), be16(0), be16(segs * 2), be16(2 << sel), be16(sel), be16(segs * 2 - (2 << sel))].concat();
+    sub.extend([words(&ends), vec![0, 0], words(&ends), words(&deltas), vec![0; segs * 2]].concat());
+    let cmap = [[be16(0), be16(1), be16(3), be16(1)].concat(), 12u32.to_be_bytes().to_vec(), sub].concat();
+    // Rebuild the file: the same table directory, `name` and `cmap` swapped, every table 4-aligned.
+    let n = u16::from_be_bytes([font[4], font[5]]) as usize;
+    let tables: Vec<([u8; 4], Vec<u8>)> = (0..n)
+        .map(|i| {
+            let e = &font[12 + i * 16..28 + i * 16];
+            let tag: [u8; 4] = e[..4].try_into().unwrap();
+            let (off, len) = (u32::from_be_bytes(e[8..12].try_into().unwrap()) as usize, u32::from_be_bytes(e[12..16].try_into().unwrap()) as usize);
+            let data = match &tag {
+                b"name" => name.clone(),
+                b"cmap" => cmap.clone(),
+                _ => font[off..off + len].to_vec(),
+            };
+            (tag, data)
+        })
+        .collect();
+    let mut out = font[..12].to_vec();
+    let mut off = 12 + n * 16;
+    let mut body = Vec::new();
+    for (tag, data) in &tables {
+        out.extend([tag.to_vec(), vec![0; 4], (off as u32).to_be_bytes().to_vec(), (data.len() as u32).to_be_bytes().to_vec()].concat());
+        let padded = data.len().div_ceil(4) * 4;
+        body.extend(data);
+        body.resize(body.len() + padded - data.len(), 0);
+        off += padded;
+    }
+    out.extend(body);
+    out
+}
+
+#[test]
+fn right_to_left_fallback_loads_a_font_for_the_script_over_one_that_only_maps_its_letters() {
+    // A math font maps Arabic letters for its alphabets but cannot draw Arabic text: once an
+    // equation had loaded it, Arabic fell back to it instead of an installed Arabic font, and drew
+    // unjoined and reversed (#6878).
+    let letters = ['ا', 'ب', 'ح', 'ر', 'م'];
+    let folder = |name: &str| {
+        let dir = std::env::temp_dir().join(format!("dc-sysfonts-{}-rtl-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Letters.ttf"), font_mapping("Zz Arabic Letters", &letters)).unwrap();
+        dir
+    };
+    let dir = folder("preferred");
+    std::fs::write(dir.join("Naskh.ttf"), font_mapping("Noto Naskh Arabic", &[letters.as_slice(), &['\u{64B}', '\u{64E}']].concat())).unwrap();
+    // The bundled fonts only: a craft-fonts Arabic face, embedded in official builds, would be
+    // preferred over both and hide the case.
+    let bundled = |dir: &Path| FontDb::with_static_fonts(vec![dir.to_path_buf()], crate::fontdb::face::BUNDLED.iter().copied());
+    let db = bundled(&dir);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    assert!(!db.read_faces().iter().any(|f| f.covers('م')), "no bundled face maps Arabic");
+    assert_eq!(db.face("Zz Arabic Letters", "Regular").family, "Zz Arabic Letters", "the math-like font is loaded first");
+    assert!(!db.is_loaded("Noto Naskh Arabic"));
+    assert_eq!(db.fallback_for('م', latin.id()).unwrap().family, "Noto Naskh Arabic");
+    assert_eq!(db.fallback_for_run(&letters, latin.id(), false, false).unwrap().family, "Noto Naskh Arabic");
+    // Without a font made for the script, the letters still draw in the one that maps them.
+    let alone = folder("alone");
+    let db = bundled(&alone);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    assert_eq!(db.face("Zz Arabic Letters", "Regular").family, "Zz Arabic Letters");
+    assert_eq!(db.fallback_for('م', latin.id()).unwrap().family, "Zz Arabic Letters");
+    assert_eq!(db.fallback_for_run(&letters, latin.id(), false, false).unwrap().family, "Zz Arabic Letters");
+    std::fs::remove_dir_all(alone).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
