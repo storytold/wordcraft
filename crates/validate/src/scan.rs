@@ -1413,12 +1413,12 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
-                let was_suppressed = note_alt_suppression(&mut state);
                 let decls = declarations(&attrs);
                 let raw_scope = UnresolvedNs::extract(&attrs);
                 state.declared.push(decls);
                 state.ns_raw.push(raw_scope);
                 note_unresolved_element(&mut state, &mut id, &[]);
+                let was_suppressed = note_alt_suppression(&mut state, &id);
                 let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
                 let alt_kind = state.ns_raw.classify_alt(&[], &id, raw_prefix.as_deref(), complete_entities.as_ref().map(|_| &entity_decls));
                 enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
@@ -1460,10 +1460,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 scan_attr_refs(part, &attrs, acc);
-                let was_suppressed = note_alt_suppression(&mut state);
                 let decls = declarations(&attrs);
                 let raw_scope = UnresolvedNs::extract(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
+                let was_suppressed = note_alt_suppression(&mut state, &id);
                 let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
                 let alt_kind = state.ns_raw.classify_alt(&raw_scope, &id, raw_prefix.as_deref(), complete_entities.as_ref().map(|_| &entity_decls));
                 enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
@@ -1777,10 +1777,12 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
 /// Record whether the opening element lies inside an established `mc:AlternateContent` or unresolved
 /// `AlternateContent` subtree, marking `unresolved_alt_content` when content is withheld only for an
 /// unresolved wrapper.
-fn note_alt_suppression(state: &mut State) -> bool {
+fn note_alt_suppression(state: &mut State, id: &ElemId) -> bool {
     let was_mc_suppressed = state.alt_depth > 0;
     if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
         state.unresolved_alt_content = true;
+        // An uncounted field delimiter can change the depth for later visible ends.
+        state.fld_state_unknown |= id.local == "fldChar" && (id.w() || id.unresolved);
     }
     was_mc_suppressed || state.unresolved_alt_depth > 0
 }
