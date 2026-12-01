@@ -136,9 +136,12 @@ impl ContentTypes {
     }
 
     /// The established effective content type of `part` (a package path, leading `/` ignored).
-    /// Returns `None` when the selecting declaration has disagreeing values so declaration
-    /// order never decides a role or measured grade. Agreeing duplicates keep their common value.
+    /// A complete manifest is required to establish the selecting value. Agreeing duplicates
+    /// keep their common value even though the duplicate declaration is still diagnosed.
     pub fn of(&self, part: &str) -> Option<&str> {
+        if self.incomplete {
+            return None;
+        }
         self.declaration_of(part).and_then(|decl| decl.established.as_deref())
     }
 
@@ -323,6 +326,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let limit = zip.len().min(limits.entries);
     let (cd, directory_note) = reader_checked_directory(bytes, &zip, acc.limits.entries);
+    if let Some(note) = directory_note {
+        acc.note(note.to_string());
+        // The reader may have retained an arbitrary decoded-name twin. Even a
+        // source-local finding would attribute that record's contents to an
+        // unproven part identity, so do not inspect the selected bodies.
+        acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
+        acc.set_unknown_unreadable();
+        acc.set_incomplete();
+        return None;
+    }
     let name_collisions = collect_name_collisions(cd.as_ref(), (0..limit).filter_map(|i| zip.name_for_index(i)));
     if !name_collisions.is_empty() {
         acc.set_incomplete();
@@ -374,18 +387,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         entries.push(load_entry_body(f, &mut total, acc));
     }
 
-    let directory_disagreement = directory_note.is_some();
-    unknown_unreadable |= directory_disagreement;
-    if let Some(note) = directory_note {
-        acc.note(note.to_string());
-        // The reader may have retained an arbitrary decoded-name twin. Even a
-        // source-local finding would attribute that record's contents to an
-        // unproven part identity, so do not inspect the selected bodies.
-        acc.note("the selected entry bodies were not checked because their directory identities could not be established".to_string());
-        acc.set_unknown_unreadable();
-        acc.set_incomplete();
-        return None;
-    }
     let (unindexed, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
