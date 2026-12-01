@@ -49,6 +49,15 @@ fn block_value_from_shared(source: craft_wordmodel::Block, graphics: &mut Graphi
     }
 }
 
+fn char_value_from_shared(mut source: craft_wordmodel::props::CharProps) -> Result<wordcraft_doc::CharProps, DocxError> {
+    // Keep the shared reader's allocation across runs of a hyperlink. Serializing each
+    // run through the model bridge would copy the same hint into every run.
+    let link_tooltip = source.link_tooltip.take();
+    let mut props: wordcraft_doc::CharProps = convert(source)?;
+    props.link_tooltip = link_tooltip;
+    Ok(props)
+}
+
 fn paragraph_value_from_shared(
     source: craft_wordmodel::para::Paragraph,
     graphics: &mut GraphicCache,
@@ -56,10 +65,12 @@ fn paragraph_value_from_shared(
     let craft_wordmodel::para::Paragraph { text, runs, props, mark, objects, section, .. } = source;
     let mut paragraph = wordcraft_doc::para::Paragraph::new();
     paragraph.text = text;
-    paragraph.runs =
-        runs.into_iter().map(|run| Ok(wordcraft_doc::para::Run { len: run.len, props: convert(run.props)? })).collect::<Result<_, DocxError>>()?;
+    paragraph.runs = runs
+        .into_iter()
+        .map(|run| Ok(wordcraft_doc::para::Run { len: run.len, props: char_value_from_shared(run.props)? }))
+        .collect::<Result<_, DocxError>>()?;
     paragraph.props = convert(props)?;
-    paragraph.mark = convert(mark)?;
+    paragraph.mark = char_value_from_shared(mark)?;
     paragraph.objects = objects.into_iter().map(|o| object_value_from_shared(o, graphics)).collect::<Result<_, _>>()?;
     paragraph.section = section.map(|section| convert(*section).map(Box::new)).transpose()?;
     Ok(paragraph)
@@ -286,7 +297,7 @@ fn sanitize_para_props(mut props: wordcraft_doc::ParaProps) -> wordcraft_doc::Pa
     props
 }
 
-fn sanitize_char_props(mut props: wordcraft_doc::CharProps) -> wordcraft_doc::CharProps {
+fn char_value_to_shared(mut props: wordcraft_doc::CharProps) -> Result<craft_wordmodel::props::CharProps, DocxError> {
     for field in [&mut props.size, &mut props.spacing] {
         if let Some(v) = field
             && !v.is_finite()
@@ -294,7 +305,10 @@ fn sanitize_char_props(mut props: wordcraft_doc::CharProps) -> wordcraft_doc::Ch
             *v = 0.0;
         }
     }
-    props
+    let link_tooltip = props.link_tooltip.take();
+    let mut shared: craft_wordmodel::props::CharProps = convert(props)?;
+    shared.link_tooltip = link_tooltip;
+    Ok(shared)
 }
 
 fn paragraph_value_to_shared(source: &wordcraft_doc::para::Paragraph) -> Result<craft_wordmodel::para::Paragraph, DocxError> {
@@ -303,10 +317,10 @@ fn paragraph_value_to_shared(source: &wordcraft_doc::para::Paragraph) -> Result<
     paragraph.runs = source
         .runs
         .iter()
-        .map(|run| Ok(craft_wordmodel::para::Run { len: run.len, props: convert(sanitize_char_props(run.props.clone()))? }))
+        .map(|run| Ok(craft_wordmodel::para::Run { len: run.len, props: char_value_to_shared(run.props.clone())? }))
         .collect::<Result<_, DocxError>>()?;
     paragraph.props = convert(sanitize_para_props(source.props.clone()))?;
-    paragraph.mark = convert(sanitize_char_props(source.mark.clone()))?;
+    paragraph.mark = char_value_to_shared(source.mark.clone())?;
     paragraph.objects = source.objects.iter().map(object_value_to_shared).collect::<Result<_, _>>()?;
     paragraph.section = source.section.as_ref().map(|section| convert_ref(section.as_ref()).map(Box::new)).transpose()?;
     Ok(paragraph)

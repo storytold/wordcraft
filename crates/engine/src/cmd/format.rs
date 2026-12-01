@@ -477,6 +477,7 @@ fn resize(s: &mut Session, next: &dyn Fn(f32) -> f32) -> CmdResult {
             if to == p.len() && (from == 0 || path != a.path) {
                 let style = p.mark.style.clone();
                 format(&mut p.mark);
+                p.mark.link_tooltip = None;
                 if p.mark.link.take().is_some() {
                     p.mark.style = style.filter(|s| s != "Hyperlink");
                 }
