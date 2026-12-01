@@ -104,7 +104,7 @@ impl PartGraph {
     fn with_budget(pkg: &Package, mut remaining: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.name_collisions*1,field.rels*2,type.BTreeMap*3,type.BTreeSet*3";
+            collections: "field.entries*1,field.unresolved_names*1,field.rels*2,type.BTreeMap*3,type.BTreeSet*3";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
             loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -113,7 +113,7 @@ impl PartGraph {
 
         let owners = owner_scopes(pkg);
         let fallback = owners == [OwnerContext::Fallback];
-        let complete = crate::ownership_discovery_complete(pkg) && (!fallback || pkg.name_collisions.is_empty());
+        let complete = crate::ownership_discovery_complete(pkg) && (!fallback || pkg.unresolved_names.is_empty());
         let mut unresolved_owners = BTreeSet::new();
         let names: BTreeMap<_, _> = pkg
             .entries
