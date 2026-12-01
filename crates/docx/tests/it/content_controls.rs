@@ -943,10 +943,10 @@ fn inline_mc_block_branch_preserves_breaks_and_formatting_while_cell_lifts_block
     let d_choice = read(&package(&link_choice)).unwrap();
     assert_eq!(d_choice.plain_text(StoryRef::Body), "A\nB");
     let para = d_choice.body[0].as_para().expect("hyperlink paragraph");
-    let run_a = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "A").map(|(_, run)| run).expect("run A");
-    let run_b = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "B").map(|(_, run)| run).expect("run B");
-    assert_eq!(run_a.props.bold, Some(true), "first paragraph bold formatting must survive");
-    assert_ne!(run_b.props.bold, Some(true), "second paragraph must remain plain");
+    let props_a = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "A").map(|(_, p)| p).expect("run A");
+    let props_b = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "B").map(|(_, p)| p).expect("run B");
+    assert_eq!(props_a.bold, Some(true), "first paragraph bold formatting must survive");
+    assert_ne!(props_b.bold, Some(true), "second paragraph must remain plain");
 
     // Fallback-selected block branch inside a hyperlink also preserves breaks and formatting.
     let link_fallback = format!(
@@ -955,10 +955,10 @@ fn inline_mc_block_branch_preserves_breaks_and_formatting_while_cell_lifts_block
     let d_fallback = read(&package(&link_fallback)).unwrap();
     assert_eq!(d_fallback.plain_text(StoryRef::Body), "X\nY");
     let p_fb = d_fallback.body[0].as_para().expect("fallback hyperlink paragraph");
-    let run_x = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "X").map(|(_, run)| run).expect("run X");
-    let run_y = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "Y").map(|(_, run)| run).expect("run Y");
-    assert_eq!(run_x.props.italic, Some(true));
-    assert_ne!(run_y.props.italic, Some(true));
+    let props_x = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "X").map(|(_, p)| p).expect("run X");
+    let props_y = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "Y").map(|(_, p)| p).expect("run Y");
+    assert_eq!(props_x.italic, Some(true));
+    assert_ne!(props_y.italic, Some(true));
 
     // In a table cell (block container), the same AlternateContent lifts to separate paragraphs.
     let cell_body = format!(
