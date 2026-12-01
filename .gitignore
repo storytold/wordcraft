@@ -12,3 +12,4 @@ plan/
 /.nightly-input
 /craft-i18n
 __pycache__/
+.workbuddy/
