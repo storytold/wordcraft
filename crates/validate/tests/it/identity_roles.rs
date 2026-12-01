@@ -5,6 +5,7 @@ use crate::common::{
     CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_ENDNOTES, CT_FONT_TABLE, CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MAIN,
     CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES, Doc, NS, content_types_xml, rels_xml,
 };
+use crate::raw_zip;
 use wordcraft_validate::{Evidence, Severity, Verdict, validate_bytes};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -850,4 +851,370 @@ fn finding7_observation_register_scope_matches_reached_owner_inventory() {
         .expect("observation-contracts.md must list lib.rs::complete_internal_targets");
     assert!(!row.contains("all package relationship declarations"), "register row overclaims scope beyond reached/established-owner filter: {row}");
     assert!(row.contains("reached") && row.contains("established-owner"), "register row should state reached and established-owner scope: {row}");
+}
+
+#[test]
+fn round2_finding1_ordinary_part_named_rels_keeps_outgoing_relationships() {
+    let item_xml = r#"<?xml version="1.0"?><!DOCTYPE item [<!ENTITY g "hi">]><item/>"#;
+    let build = |owner_file: &str| {
+        let mut d = Doc::minimal();
+        d.add_with_override(&format!("word/{owner_file}"), "application/xml", "<owner/>");
+        d.add_with_override("customXml/item1.xml", "application/xml", item_xml);
+        d.set_doc_rels(&format!(r#"<Relationship Id="rOwn" Type="urn:vendor/owner" Target="{owner_file}"/>"#));
+        d.set(
+            &format!("word/_rels/{owner_file}.rels"),
+            rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#)),
+        );
+        validate_bytes(&d.build())
+    };
+
+    // 1. Astra's exact shape: ordinary part named `word/owner.rels` (not inside `_rels/`) owns
+    //    `word/_rels/owner.rels.rels` and confers Error/Observed on customXml/item1.xml.
+    let rels_named = build("owner.rels");
+    assert_eq!(rels_named.verdict, Verdict::Fail, "word/owner.rels must keep its outgoing relationships: {rels_named:?}");
+    let f_rels = rels_named.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_rels.severity, f_rels.evidence), (Severity::Error, Evidence::Observed), "{rels_named:?}");
+    assert!(rels_named.coverage_notes.is_empty(), "unexpected coverage notes: {rels_named:?}");
+
+    // 2. Rename control: `word/owner.dat` produces the same verdict and measured DOCTYPE grade.
+    let dat_named = build("owner.dat");
+    assert_eq!(dat_named.verdict, Verdict::Fail, "{dat_named:?}");
+    let f_dat = dat_named.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_dat.severity, f_dat.evidence), (Severity::Error, Evidence::Observed), "{dat_named:?}");
+    assert_eq!(rels_named.findings, dat_named.findings, "word/owner.rels must match word/owner.dat findings");
+
+    // 3. Negative control: a genuine OPC relationships part (`word/_rels/document.xml.rels`) still
+    //    cannot own relationships via `word/_rels/_rels/document.xml.rels.rels`.
+    let mut nested = Doc::minimal();
+    nested.add_with_override("customXml/item1.xml", "application/xml", item_xml);
+    nested.set_doc_rels(r#"<Relationship Id="rMeta" Type="urn:vendor/rels" Target="_rels/document.xml.rels"/>"#);
+    nested.set(
+        "word/_rels/_rels/document.xml.rels.rels",
+        rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../../customXml/item1.xml"/>"#)),
+    );
+    let r_meta = validate_bytes(&nested.build());
+    assert_eq!(r_meta.verdict, Verdict::Pass, "OPC relationships part must remain ineligible as owner: {r_meta:?}");
+    let f_meta = r_meta.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_meta.severity, f_meta.evidence), (Severity::Warning, Evidence::ByConstruction), "{r_meta:?}");
+}
+
+#[test]
+fn round2_disposition2_unrecognized_target_mode_and_whitespace_id_cannot_confer_roles() {
+    let item_xml = r#"<?xml version="1.0"?><!DOCTYPE item [<!ENTITY g "hi">]><item/>"#;
+
+    // 1. Direct customXml edge with unrecognized TargetMode="Undecided" or whitespace-containing Id
+    //    must NOT confer Error/Observed.
+    for edge in [
+        format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml" TargetMode="Undecided"/>"#),
+        format!(r#"<Relationship Id="r 1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#),
+    ] {
+        let mut d = Doc::minimal();
+        d.add_with_override("customXml/item1.xml", "application/xml", item_xml);
+        d.set_doc_rels(&edge);
+        let r = validate_bytes(&d.build());
+        assert_ne!(r.verdict, Verdict::Fail, "inapplicable direct edge `{edge}` must not Fail: {r:?}");
+        let f = r.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "edge `{edge}`: {r:?}");
+    }
+
+    // 2. Through an intermediate owner: TargetMode="Undecided", TargetMode="External", and
+    //    whitespace-containing Id must NOT promote the downstream customXml item.
+    for edge in [
+        r#"<Relationship Id="rMid" Type="urn:vendor/mid" Target="mid.xml" TargetMode="Undecided"/>"#,
+        r#"<Relationship Id="rMid" Type="urn:vendor/mid" Target="mid.xml" TargetMode="External"/>"#,
+        r#"<Relationship Id="r mid" Type="urn:vendor/mid" Target="mid.xml"/>"#,
+    ] {
+        let mut d = Doc::minimal();
+        d.add_with_override("word/mid.xml", "application/xml", "<mid/>");
+        d.add_with_override("customXml/item1.xml", "application/xml", item_xml);
+        d.set_doc_rels(edge);
+        d.set("word/_rels/mid.xml.rels", rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#)));
+        let r = validate_bytes(&d.build());
+        assert_ne!(r.verdict, Verdict::Fail, "inapplicable hop `{edge}` must not Fail: {r:?}");
+        let f = r.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "hop `{edge}`: {r:?}");
+    }
+
+    // 3. Positive control: explicit TargetMode="Internal" with a valid Id retains Error/Observed.
+    let mut ok = Doc::minimal();
+    ok.add_with_override("customXml/item1.xml", "application/xml", item_xml);
+    ok.set_doc_rels(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml" TargetMode="Internal"/>"#));
+    let r_ok = validate_bytes(&ok.build());
+    assert_eq!(r_ok.verdict, Verdict::Fail, "{r_ok:?}");
+    let f_ok = r_ok.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_ok.severity, f_ok.evidence), (Severity::Error, Evidence::Observed), "{r_ok:?}");
+}
+
+#[test]
+fn round2_finding2_duplicate_rels_bodies_withhold_grade_in_both_orders() {
+    let glossary_xml = format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{W_NS}"><w:docParts/></w:glossaryDocument>"#);
+    let item_xml = r#"<?xml version="1.0"?><!DOCTYPE item [<!ENTITY g "hi">]><item/>"#;
+    let selecting_rels = rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let empty_rels = rels_xml("");
+
+    // 1. Astra's exact shape: unique established glossary `word/g.xml` with TWO ZIP records named
+    //    `word/_rels/g.xml.rels` (one selecting customXml/item1.xml, one empty). Both ZIP orders
+    //    must withhold Error/Observed (emit Warning/ByConstruction + PKG-DUP-ENTRY) and match identically.
+    let mut base = Doc::minimal();
+    base.add_with_override("word/g.xml", CT_GLOSSARY, glossary_xml.clone());
+    base.add_with_override("customXml/item1.xml", "application/xml", item_xml);
+    let base_records: Vec<raw_zip::Record> = base.entries.iter().map(|(k, v)| raw_zip::Record::new(k.as_bytes(), 0, v.as_slice())).collect();
+
+    let mut reports = Vec::new();
+    for pair in [[selecting_rels.as_slice(), empty_rels.as_slice()], [empty_rels.as_slice(), selecting_rels.as_slice()]] {
+        let mut recs: Vec<raw_zip::Record> =
+            base_records.iter().map(|r| raw_zip::Record::new(r.name.as_slice(), r.flags, r.body.as_slice())).collect();
+        recs.push(raw_zip::Record::new("word/_rels/g.xml.rels", 0, pair[0]));
+        recs.push(raw_zip::Record::new("word/_rels/g.xml.rels", 0, pair[1]));
+        let report = validate_bytes(&raw_zip::build(&recs));
+        assert_eq!(report.verdict, Verdict::Fail, "duplicate rels archive must Fail via PKG-DUP-ENTRY: {report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{report:?}");
+        let f = report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "duplicate word/_rels/g.xml.rels must withhold Error/Observed in both orders: {report:?}"
+        );
+        assert!(report.coverage_notes.iter().any(|n| n.contains("word/_rels/g.xml.rels")), "{report:?}");
+        reports.push(report);
+    }
+    assert_eq!(reports[0], reports[1], "duplicate word/_rels/g.xml.rels must produce identical reports in both ZIP orders");
+
+    // 2. General duplicate-body rule: duplicate `word/_rels/document.xml.rels` (one selecting item1,
+    //    one empty) must likewise withhold Error/Observed and match identically in both ZIP orders.
+    let mut main_base = Doc::minimal();
+    main_base.remove("word/_rels/document.xml.rels");
+    main_base.add_with_override("customXml/item1.xml", "application/xml", item_xml);
+    let main_base_records: Vec<raw_zip::Record> =
+        main_base.entries.iter().map(|(k, v)| raw_zip::Record::new(k.as_bytes(), 0, v.as_slice())).collect();
+    let mut main_reports = Vec::new();
+    for pair in [[selecting_rels.as_slice(), empty_rels.as_slice()], [empty_rels.as_slice(), selecting_rels.as_slice()]] {
+        let mut recs: Vec<raw_zip::Record> =
+            main_base_records.iter().map(|r| raw_zip::Record::new(r.name.as_slice(), r.flags, r.body.as_slice())).collect();
+        recs.push(raw_zip::Record::new("word/_rels/document.xml.rels", 0, pair[0]));
+        recs.push(raw_zip::Record::new("word/_rels/document.xml.rels", 0, pair[1]));
+        let report = validate_bytes(&raw_zip::build(&recs));
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{report:?}");
+        let f = report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "{report:?}");
+        main_reports.push(report);
+    }
+    assert_eq!(main_reports[0], main_reports[1], "duplicate word/_rels/document.xml.rels must produce identical reports in both ZIP orders");
+
+    // 3. Positive control: single non-duplicated `word/_rels/g.xml.rels` retains Error/Observed.
+    base.set("word/_rels/g.xml.rels", selecting_rels);
+    let ok = validate_bytes(&base.build());
+    let f_ok = ok.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_ok.severity, f_ok.evidence), (Severity::Error, Evidence::Observed), "{ok:?}");
+}
+
+#[test]
+fn round2_finding3_mixed_manifest_conflict_does_not_manufacture_ct_mismatch() {
+    let owner_xml = format!(r#"<?xml version="1.0"?><w:document {NS}><w:body><w:contentPart r:id="rC1"/></w:body></w:document>"#);
+    let build = |owner_overrides: &[(&str, &str)]| {
+        let mut d = Doc::minimal();
+        let mut overrides: Vec<(&str, &str)> = owner_overrides.to_vec();
+        overrides.push(("/customXml/item1.xml", "text/xml"));
+        d.set("[Content_Types].xml", content_types_xml(&[], &overrides));
+        d.set("word/owner.dat", owner_xml.clone());
+        d.set("customXml/item1.xml", "<item/>");
+        d.set_doc_rels(r#"<Relationship Id="rOwn" Type="urn:vendor/owner" Target="owner.dat"/>"#);
+        d.set("word/_rels/owner.dat.rels", rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#)));
+        validate_bytes(&d.build())
+    };
+
+    // 1. Positive control: single XML override -> w:contentPart consumes rC1, package passes.
+    let single_xml = build(&[("/word/owner.dat", "application/xml")]);
+    assert_eq!(single_xml.verdict, Verdict::Pass, "single XML override with contentPart consumption must Pass: {single_xml:?}");
+    assert!(!single_xml.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{single_xml:?}");
+
+    // 2. Astra's exact shape: mixed XML + binary overrides on owner.dat in BOTH declaration orders
+    //    must emit CT-DUP-OVERRIDE ONLY, never a spurious CT-MISMATCH, and match identically.
+    let mut mixed_reports = Vec::new();
+    for overrides in [
+        [("/word/owner.dat", "application/xml"), ("/word/owner.dat", "application/octet-stream")],
+        [("/word/owner.dat", "application/octet-stream"), ("/word/owner.dat", "application/xml")],
+    ] {
+        let r = build(&overrides);
+        assert_eq!(r.verdict, Verdict::Fail, "{overrides:?}: {r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "{overrides:?}: {r:?}");
+        assert!(
+            !r.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+            "mixed manifest conflict must not manufacture CT-MISMATCH in order {overrides:?}: {r:?}"
+        );
+        mixed_reports.push(r);
+    }
+    assert_eq!(mixed_reports[0], mixed_reports[1], "mixed manifest conflict must produce identical reports in both declaration orders");
+
+    // 3. Negative control: unambiguous single binary override still emits CT-MISMATCH on text/xml target.
+    let single_bin = build(&[("/word/owner.dat", "application/octet-stream")]);
+    assert!(
+        single_bin.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("customXml/item1.xml")),
+        "unambiguous binary owner cannot consume w:contentPart and should still emit CT-MISMATCH: {single_bin:?}"
+    );
+}
+
+#[test]
+fn round2_finding4_identical_duplicate_override_keeps_established_grade_and_roles() {
+    let settings_xml = format!(r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY g "hi">]><w:settings xmlns:w="{W_NS}"/>"#);
+
+    // 1. Astra's exact shape: vendor-linked settings part with TWO identical CT_SETTINGS overrides
+    //    draws CT-DUP-OVERRIDE AND keeps XML-DOCTYPE Error/Observed.
+    let mut dup_settings = Doc::minimal();
+    dup_settings.set("[Content_Types].xml", content_types_xml(&[], &[("/word/s.xml", CT_SETTINGS), ("/word/s.xml", CT_SETTINGS)]));
+    dup_settings.set("word/s.xml", settings_xml.clone());
+    dup_settings.set_doc_rels(r#"<Relationship Id="rV" Type="urn:vendor/extra" Target="s.xml"/>"#);
+    let r_settings = validate_bytes(&dup_settings.build());
+    assert_eq!(r_settings.verdict, Verdict::Fail, "{r_settings:?}");
+    assert!(r_settings.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "{r_settings:?}");
+    let f_settings = r_settings.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/s.xml")).unwrap();
+    assert_eq!(
+        (f_settings.severity, f_settings.evidence),
+        (Severity::Error, Evidence::Observed),
+        "identical duplicate settings override must keep Error/Observed: {r_settings:?}"
+    );
+
+    // 2. Adjacent shape: unlinked glossary with TWO identical CT_GLOSSARY overrides still gains
+    //    established-owner checks (header CT-MISMATCH) alongside CT-DUP-OVERRIDE.
+    let mut dup_gloss = Doc::minimal();
+    dup_gloss.set(
+        "[Content_Types].xml",
+        content_types_xml(
+            &[],
+            &[
+                ("/word/glossary/document.xml", CT_GLOSSARY),
+                ("/word/glossary/document.xml", CT_GLOSSARY),
+                ("/word/glossary/header1.xml", "application/xml"),
+            ],
+        ),
+    );
+    dup_gloss.set(
+        "word/glossary/document.xml",
+        format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{W_NS}"><w:docParts/></w:glossaryDocument>"#),
+    );
+    dup_gloss.set("word/glossary/header1.xml", format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#));
+    dup_gloss
+        .set("word/glossary/_rels/document.xml.rels", rels_xml(&format!(r#"<Relationship Id="rH1" Type="{R_NS}/header" Target="header1.xml"/>"#)));
+    let r_gloss = validate_bytes(&dup_gloss.build());
+    assert!(r_gloss.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "{r_gloss:?}");
+    assert!(
+        r_gloss.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/glossary/header1.xml")),
+        "identical duplicate glossary override must keep owner header CT-MISMATCH: {r_gloss:?}"
+    );
+
+    // 3. Adjacent shape: identical duplicate Default declarations keep the agreed content type.
+    let mut dup_def = Doc::minimal();
+    dup_def.set("[Content_Types].xml", content_types_xml(&[("sxml", CT_SETTINGS), ("sxml", CT_SETTINGS)], &[]));
+    dup_def.set("word/s.sxml", settings_xml);
+    dup_def.set_doc_rels(r#"<Relationship Id="rV" Type="urn:vendor/extra" Target="s.sxml"/>"#);
+    let r_def = validate_bytes(&dup_def.build());
+    assert!(r_def.findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT"), "{r_def:?}");
+    let f_def = r_def.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/s.sxml")).unwrap();
+    assert_eq!((f_def.severity, f_def.evidence), (Severity::Error, Evidence::Observed), "{r_def:?}");
+}
+
+#[test]
+fn round2_finding5_empty_unresolved_wrapper_and_unrelated_comment_attrs_do_not_suppress_checks() {
+    let w14_ns = "http://schemas.microsoft.com/office/word/2010/wordml";
+    let w15_ns = "http://schemas.microsoft.com/office/word/2012/wordml";
+
+    let build = |comments_ext_xml: String| {
+        let mut d = Doc::minimal();
+        d.set_document(r#"<w:p><w:r><w:commentReference w:id="1"/></w:r></w:p>"#);
+        d.add_with_override(
+            "word/comments.xml",
+            CT_COMMENTS,
+            format!(
+                r#"<?xml version="1.0"?><w:comments xmlns:w="{W_NS}" xmlns:w14="{w14_ns}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+            ),
+        );
+        d.add_with_override("word/commentsExtended.xml", CT_COMMENTS_EXT, comments_ext_xml);
+        d.set_doc_rels(&format!(
+            r#"<Relationship Id="rC" Type="{R_NS}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#
+        ));
+        validate_bytes(&d.build())
+    };
+
+    // 1. `thread_parent_outside` control: parent and child visible outside a paired empty wrapper
+    //    and a self-closing empty wrapper -> Pass, no unresolved-definition note.
+    for empty_wrapper in [r#"<x:AlternateContent xmlns:x="&ext;"></x:AlternateContent>"#, r#"<x:AlternateContent xmlns:x="&ext;"/>"#] {
+        let r = build(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx SYSTEM "ext.dtd"><w15:commentsEx xmlns:w15="{w15_ns}">{empty_wrapper}<w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        ));
+        assert_eq!(r.verdict, Verdict::Pass, "empty wrapper `{empty_wrapper}` with visible parent must Pass: {r:?}");
+        assert!(!r.coverage_notes.iter().any(|n| n.contains("not resolved")), "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{r:?}");
+    }
+
+    // 2. Empty wrapper alongside a genuinely missing parent MUST still emit COMMENTEX-LINK.
+    for empty_wrapper in [r#"<x:AlternateContent xmlns:x="&ext;"></x:AlternateContent>"#, r#"<x:AlternateContent xmlns:x="&ext;"/>"#] {
+        let r = build(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx SYSTEM "ext.dtd"><w15:commentsEx xmlns:w15="{w15_ns}">{empty_wrapper}<w15:commentEx w15:paraId="00000002" w15:paraIdParent="99999999"/></w15:commentsEx>"#
+        ));
+        assert!(
+            r.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent")),
+            "empty wrapper `{empty_wrapper}` must not suppress genuine missing-parent COMMENTEX-LINK: {r:?}"
+        );
+    }
+
+    // 3. Entity-spelled unrelated attributes (`w15:done` or vendor attribute) on a commentEx whose
+    //    `w15:paraId` and `w15:paraIdParent` are literal must NOT suppress genuine missing-parent warning.
+    for extra_attr in [r#"w15:done="&d;""#, r#"v:flag="&d;""#] {
+        let r = build(format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY d "1">]><w15:commentsEx xmlns:w15="{w15_ns}" xmlns:v="urn:vendor"><w15:commentEx w15:paraId="00000002" w15:paraIdParent="99999999" {extra_attr}/></w15:commentsEx>"#
+        ));
+        assert!(
+            r.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent")),
+            "unrelated attribute `{extra_attr}` must not suppress genuine missing-parent COMMENTEX-LINK: {r:?}"
+        );
+    }
+
+    // 4. Positive control: entity-spelled `w15:paraId` on the parent still withholds missing-parent warning.
+    let entity_parent = build(format!(
+        r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx SYSTEM "ext.dtd"><w15:commentsEx xmlns:w15="{w15_ns}"><w15:commentEx w15:paraId="&p;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+    ));
+    assert_eq!(entity_parent.verdict, Verdict::Incomplete, "{entity_parent:?}");
+    assert!(!entity_parent.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{entity_parent:?}");
+    assert!(entity_parent.coverage_notes.iter().any(|n| n.contains("commentEx definition absence was not checked")), "{entity_parent:?}");
+}
+
+#[test]
+fn round2_finding6_foreign_namespace_style_with_entity_attr_does_not_suppress_ref_style() {
+    let w15_ns = "http://schemas.microsoft.com/office/word/2012/wordml";
+    let w16cid_ns = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
+
+    let build = |styles_inner: &str| {
+        let mut d = Doc::minimal();
+        d.set_document(r#"<w:p><w:pPr><w:pStyle w:val="Missing"/></w:pPr></w:p>"#);
+        d.set_doc_rels(&format!(r#"<Relationship Id="rSt" Type="{R_NS}/styles" Target="styles.xml"/>"#));
+        d.add_with_override(
+            "word/styles.xml",
+            CT_STYLES,
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY e "x">]><w:styles xmlns:w="{W_NS}" xmlns:w15="{w15_ns}" xmlns:w16cid="{w16cid_ns}">{styles_inner}</w:styles>"#
+            ),
+        );
+        validate_bytes(&d.build())
+    };
+
+    // 1. Astra's exact shapes: foreign `w15:style` and `w16cid:style` with entity-spelled
+    //    attributes cannot define a WordprocessingML style and must NOT suppress REF-STYLE.
+    for foreign in [
+        r#"<w15:style w15:foo="&e;"/>"#,
+        r#"<w15:style w15:styleId="&e;"/>"#,
+        r#"<w16cid:style w16cid:paraId="&e;"/>"#,
+        r#"<w:style w:type="paragraph" w:styleId="A" w:customStyle="&e;"/>"#,
+    ] {
+        let r = build(foreign);
+        assert!(r.findings.iter().any(|f| f.rule == "REF-STYLE"), "foreign or unconsumed attribute `{foreign}` must not suppress REF-STYLE: {r:?}");
+        assert!(
+            !r.coverage_notes.iter().any(|n| n.contains("style-reference absence was not checked")),
+            "unexpected style-unresolved note for `{foreign}`: {r:?}"
+        );
+    }
+
+    // 2. Positive control: genuine `w:style` with entity-spelled `w:styleId` still withholds REF-STYLE.
+    let real_entity_style = build(r#"<w:style w:type="paragraph" w:styleId="&e;"/>"#);
+    assert!(!real_entity_style.findings.iter().any(|f| f.rule == "REF-STYLE"), "{real_entity_style:?}");
+    assert!(real_entity_style.coverage_notes.iter().any(|n| n.contains("style-reference absence was not checked")), "{real_entity_style:?}");
 }
