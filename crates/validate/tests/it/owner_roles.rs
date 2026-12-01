@@ -120,7 +120,7 @@ fn round9_notes_role_boundary_is_per_kind() {
                             "{report:?}"
                         );
                     }
-                    if note == "footnote" && !descendant && mode == "encoding" && !filled {
+                    if note == "footnote" && !descendant && matches!(mode, "encoding" | "malformed") && !filled {
                         // #8262: Settings references a footnote without a related footnotes part.
                         // The unrelated relationships gap is still recorded in coverage.
                         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
@@ -132,7 +132,12 @@ fn round9_notes_role_boundary_is_per_kind() {
                                 && f.message.contains("no related footnotes part")),
                             "{report:?}"
                         );
-                        for reason in ["declarations could not be read", "unsupported encoding"] {
+                        let reasons: &[&str] = if mode == "encoding" {
+                            &["declarations could not be read", "unsupported encoding"]
+                        } else {
+                            &["declarations were not fully examined"]
+                        };
+                        for &reason in reasons {
                             assert!(
                                 report.coverage_notes.iter().any(|n| n.starts_with("word/_rels/unrelated.xml.rels ") && n.contains(reason)),
                                 "{report:?}"
