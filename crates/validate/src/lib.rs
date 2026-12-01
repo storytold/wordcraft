@@ -3828,6 +3828,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("MEDIA-MAGIC");
     let image_targets = relationship_targets(pkg, "image");
     let mut drawing_targets = None;
+    let mut drawn_targets = None;
     let mut decode_bytes = acc.limits.total_bytes;
     let mut decode_limited_at = None;
     let mut tiff_directory_incomplete_at = None;
@@ -3838,11 +3839,16 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             continue;
         }
         let Some(bytes) = &e.bytes else { continue };
-        let Some(kind) = media_kind(&e.name, pkg.content_types.of(&e.name)) else { continue };
+        let ct = pkg.content_types.of(&e.name);
+        let Some(kind) = media_kind(&e.name, ct) else { continue };
         if magic_matches(kind, bytes) {
             continue;
         }
         let unused = drawing_targets.get_or_insert_with(|| possible_drawing_targets(pkg, xml)).as_ref().is_some_and(|targets| targets.missing(&l));
+        let probed_png_drawn = !unused
+            && kind == "png"
+            && manifest_media_kind(ct) == Some("png")
+            && drawn_targets.get_or_insert_with(|| positively_drawn_targets(pkg, xml)).contains(&l);
         let detected = if unused { None } else { codecs::detect(bytes) };
         let usable_alternate = if unused {
             false
@@ -3892,10 +3898,11 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         if unused || usable_alternate {
             // Save one extra Warning to exercise the existing overflow path. Emit Errors first
             // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
-            // Only drawn complete usable JPEGs in PNG-declared parts (`probe-media-drawn-jpeg`,
-            // corpus/EVIDENCE.md) have a verified clean-control Warning observation; unused
-            // mismatches and unprobed alternate codecs keep Warning severity with Inferred evidence.
-            let grade = if !unused && usable_alternate && kind == "png" && detected == Some(Format::Jpeg) {
+            // Only positively drawn complete usable JPEGs in manifest-declared PNG parts
+            // (`probe-media-drawn-jpeg`, corpus/EVIDENCE.md) have a verified clean-control Warning
+            // observation; unused mismatches, non-drawing references, manifest mismatches, and
+            // unprobed alternate codecs keep Warning severity with Inferred evidence.
+            let grade = if probed_png_drawn && usable_alternate && detected == Some(Format::Jpeg) {
                 &MEDIA_MAGIC_PROBED_WARN
             } else {
                 &MEDIA_MAGIC_UNPROBED_WARN
@@ -3903,11 +3910,12 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             if warnings.len() <= acc.limits.findings_per_rule {
                 warnings.push((e, kind, grade));
             }
-        } else if kind == "png" && (is_jpeg_signature_stub(bytes) || is_plain_text_media_payload(bytes, detected)) {
-            // Probed: drawn PNG-declared JPEG signature stub (`26-media-magic`,
-            // `probe-media-drawn-stub`) and plain-text payload (`probe-media-drawn-text`) lost the
-            // drawn picture on Word for the web. Arbitrary opaque binary and fall-through non-stub
-            // JPEGs fall into the unprobed Error branch below.
+        } else if probed_png_drawn && (is_jpeg_signature_stub(bytes) || is_plain_text_media_payload(bytes, detected)) {
+            // Probed: positively drawn, manifest-declared PNG parts holding a JPEG signature stub
+            // (`26-media-magic`, `probe-media-drawn-stub`) or plain-text payload
+            // (`probe-media-drawn-text`) lost the drawn picture on Word for the web. Hyperlink-only
+            // references, incomplete reference discovery, manifest mismatches, arbitrary opaque
+            // binary, and fall-through non-stub JPEGs fall into the unprobed Error branch below.
             acc.add(&MEDIA_MAGIC, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
         } else {
             acc.add_graded(&MEDIA_MAGIC_UNPROBED_ERROR, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
@@ -3982,6 +3990,60 @@ fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<
         }
     }
     Observed::complete(targets).into_complete_set()
+}
+
+/// Collect lowercased internal target paths positively established as consumed by a drawing
+/// (`a:blip` or `v:imagedata`) via an official `image` relationship from a uniquely owned source
+/// part. Used exclusively to gate `MEDIA-MAGIC` `Observed` evidence (absence from this set never
+/// downgrades severity or suppresses a finding; it withholds `Observed` in favour of `Inferred`).
+fn positively_drawn_targets(pkg: &Package, xml: &XmlScan) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.prefix*1,field.entries*1,field.parts*1,field.references*1,field.rels*2,type.HashMap*2,type.HashSet*3";
+        scope: "positive-only drawing consumption targets (`a:blip`/`v:imagedata` -> official `image` relationship) for uniquely owned source parts";
+        loss: "source missing or unexamined, duplicate owner identity, skipped markup, or reference budget";
+        fallback: "omitted targets are simply not positively established as drawn and withhold Observed evidence (keeping existing severity as Inferred)";
+        package_loss: "independent";
+    }
+
+    let mut sources: HashMap<String, Option<&PartFacts>> = HashMap::new();
+    for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.is_empty()) {
+        let facts = xml.parts.get(&PartId::new(&e.name));
+        sources.entry(rels_part_name(&e.name).to_ascii_lowercase()).and_modify(|source| *source = None).or_insert(facts);
+    }
+    let mut targets = HashSet::new();
+    for rp in &pkg.rels {
+        let Some(facts) = sources.get(&rp.name.to_ascii_lowercase()).copied().flatten() else {
+            continue;
+        };
+        let drawn_ids: HashSet<&RelId> = facts.references.prefix().iter().filter(|r| r.image).map(|r| &r.value).collect();
+        if drawn_ids.is_empty() {
+            continue;
+        }
+        for rel in &rp.rels {
+            if rel.role.kind() == Some("image")
+                && drawn_ids.contains(&rel.id)
+                && let Some(target) = &rel.target_abs
+            {
+                targets.insert(target.to_ascii_lowercase());
+            }
+        }
+    }
+    targets
+}
+
+/// Media kind established directly by the package manifest (`[Content_Types].xml`), taking
+/// precedence over the part's filename extension. Only a positive manifest declaration establishes
+/// the probed kind for `MEDIA-MAGIC` `Observed` grading.
+fn manifest_media_kind(ct: Option<&str>) -> Option<&'static str> {
+    match ct.map(str::to_ascii_lowercase).as_deref() {
+        Some("image/png") => Some("png"),
+        Some("image/jpeg") => Some("jpeg"),
+        Some("image/gif") => Some("gif"),
+        Some("image/bmp") => Some("bmp"),
+        Some("image/tiff") => Some("tiff"),
+        _ => None,
+    }
 }
 
 enum AlternateAssessment {

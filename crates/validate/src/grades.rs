@@ -339,11 +339,8 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
     ("stray-warn", &MATH_PLACEMENT_STRAY_WARN),
 ];
 
-// Compile-time registry invariants (also keeps the complete inventory live without #[cfg(test)]).
-const _: () = {
-    assert!(!RULES.is_empty());
-    assert!(!SITE_GRADES.is_empty());
-};
+// Keeps the complete inventory live without #[cfg(test)] surface widening.
+const _: usize = RULES.len() + SITE_GRADES.len();
 
 /// Every named part role in the 35-role × 4-form `XML-DOCTYPE` grading matrix.
 #[derive(Clone, Copy, PartialEq, Eq)]

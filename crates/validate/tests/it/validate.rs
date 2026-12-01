@@ -3741,11 +3741,13 @@ fn media_magic_calibration_retains_the_picture_error() {
 
 #[test]
 fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
+    let drawn_body = r#"<w:p><w:r><w:drawing><wp:inline><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rIdI"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+
     // Unprobed expected kind (JPEG declared, unusable text bytes, drawn) keeps Error severity
     // with an Inferred stamp rather than claiming an Observed probe.
     let mut drawn_jpg = Doc::minimal();
     drawn_jpg.set("[Content_Types].xml", content_types_xml(&[("jpg", "image/jpeg")], &[]));
-    drawn_jpg.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_jpg.set_document(drawn_body);
     drawn_jpg.set("word/media/pic.jpg", b"not a jpeg file".to_vec());
     drawn_jpg.set_doc_rels(
         r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.jpg"/>"#,
@@ -3771,7 +3773,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     // Inferred evidence — only JPEG signature stubs and plain-text payloads are Observed.
     let mut drawn_opaque = Doc::minimal();
     drawn_opaque.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
-    drawn_opaque.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_opaque.set_document(drawn_body);
     drawn_opaque.set("word/media/pic.png", vec![0x00, 0xfe, 0x00, 0x7f, 0x01, 0x02, 0x03, 0x04, 0x80, 0x81, 0x00, 0x05]);
     drawn_opaque.set_doc_rels(
         r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
@@ -3785,7 +3787,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     // signature stub) keeps Error severity with Inferred evidence.
     let mut drawn_bad_jpeg = Doc::minimal();
     drawn_bad_jpeg.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
-    drawn_bad_jpeg.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_bad_jpeg.set_document(drawn_body);
     drawn_bad_jpeg.set(
         "word/media/pic.png",
         vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9],
@@ -3798,10 +3800,10 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
 
-    // Drawn PNG-declared plain-text payload retains Error/Observed (`probe-media-drawn-text`).
+    // Positively drawn PNG-declared plain-text payload retains Error/Observed (`probe-media-drawn-text`).
     let mut drawn_text_png = Doc::minimal();
     drawn_text_png.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
-    drawn_text_png.set_document(r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>pic</w:t></w:r></w:hyperlink></w:p>"#);
+    drawn_text_png.set_document(drawn_body);
     drawn_text_png.set("word/media/pic.png", b"plain text payload".to_vec());
     drawn_text_png.set_doc_rels(
         r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#,
@@ -3823,6 +3825,89 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     assert_eq!(report.verdict, Verdict::Pass);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
+}
+
+#[test]
+fn media_magic_observed_requires_positive_drawing_and_manifest_png() {
+    let drawn_body = r#"<w:p><w:r><w:drawing><wp:inline><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rIdI"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+    let hyperlink_body = r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>"#;
+    let unknown_ref_body = r#"<w:p><w:r><w:t r:other="unrelated">text</w:t></w:r></w:p>"#;
+    let image_rel =
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/pic.png"/>"#;
+    let hyperlink_rel =
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="media/pic.png"/>"#;
+
+    let stub = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x00, 0x00, 0x00];
+    let text = b"plain text payload".to_vec();
+    let bad_jpeg =
+        vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9];
+    // Minimal 1x1 baseline JPEG (valid complete image).
+    let valid_jpeg: Vec<u8> = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00,
+        0x43, 0x00, 0x03, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x06, 0x04, 0x04, 0x04, 0x04, 0x04,
+        0x08, 0x06, 0x06, 0x05, 0x06, 0x09, 0x08, 0x0A, 0x0A, 0x09, 0x08, 0x09, 0x09, 0x0A, 0x0C, 0x0F, 0x0C, 0x0A, 0x0B, 0x0E, 0x0B, 0x09, 0x09,
+        0x0D, 0x11, 0x0D, 0x0E, 0x0F, 0x10, 0x10, 0x11, 0x10, 0x0A, 0x0C, 0x12, 0x13, 0x12, 0x10, 0x13, 0x0F, 0x10, 0x10, 0x10, 0xFF, 0xC0, 0x00,
+        0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xD2, 0xCF, 0x20, 0xFF,
+        0xD9,
+    ];
+
+    let build = |ct: &str, body: &str, rel: &str, payload: &[u8]| {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[("png", ct)], &[]));
+        d.set_document(body);
+        d.set("word/media/pic.png", payload.to_vec());
+        d.set_doc_rels(rel);
+        validate(&d)
+    };
+
+    // Baseline positively drawn + manifest image/png keeps Observed for all 3 probed shapes.
+    for (name, payload, want_sev) in
+        [("drawn-stub", &stub, Severity::Error), ("drawn-text", &text, Severity::Error), ("drawn-valid-jpeg", &valid_jpeg, Severity::Warning)]
+    {
+        let report = build("image/png", drawn_body, image_rel, payload);
+        let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Observed), "{name}: {report:?}");
+    }
+
+    // Hyperlink-only references (no drawing) keep their severity with Inferred evidence.
+    for (name, payload, rel, want_sev) in [
+        ("hyperlink-text-hyperlink-rel", &text, hyperlink_rel, Severity::Error),
+        ("hyperlink-text-image-rel", &text, image_rel, Severity::Error),
+        ("hyperlink-stub", &stub, hyperlink_rel, Severity::Error),
+        ("hyperlink-bad-jpeg", &bad_jpeg, hyperlink_rel, Severity::Error),
+        ("hyperlink-valid-jpeg", &valid_jpeg, hyperlink_rel, Severity::Warning),
+    ] {
+        let report = build("image/png", hyperlink_body, rel, payload);
+        let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{name}: {report:?}");
+    }
+
+    // Incomplete reference discovery (unrecognized r:other attr, no drawing) keeps severity with Inferred.
+    for (name, payload, want_sev) in [
+        ("unknown-ref-stub", &stub, Severity::Error),
+        ("unknown-ref-text", &text, Severity::Error),
+        ("unknown-ref-valid-jpeg", &valid_jpeg, Severity::Warning),
+    ] {
+        let report = build("image/png", unknown_ref_body, image_rel, payload);
+        let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{name}: {report:?}");
+    }
+
+    // Manifest declaration taking precedence over `.png` extension: `.png` declared `image/jpeg` or
+    // `application/octet-stream` keeps its severity with Inferred evidence (never Observed).
+    for ct in ["image/jpeg", "application/octet-stream"] {
+        for (name, payload, want_sev) in [
+            ("manifest-stub", &stub, Severity::Error),
+            ("manifest-text", &text, Severity::Error),
+            ("manifest-valid-jpeg", &valid_jpeg, Severity::Warning),
+        ] {
+            let report = build(ct, drawn_body, image_rel, payload);
+            let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
+            assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{ct}/{name}: {report:?}");
+        }
+    }
 }
 
 #[test]
