@@ -413,6 +413,8 @@ pub(crate) struct Package {
     pub reachable_trimmed: HashSet<String>,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
+    /// Lowercased custom XML targets selected by the same rooted walk.
+    pub reachable_custom_xml: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -824,7 +826,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
-    let reachable = reachability(&rels);
+    let (reachable, reachable_custom_xml) = reachability(&rels);
     let suffix_spelling_possible = entries_truncated || unexamined_reader_dups;
     Some(Package {
         entries,
@@ -842,6 +844,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         reachable,
         reachable_trimmed,
         entry_names,
+        reachable_custom_xml,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
@@ -2148,10 +2151,10 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
 }
 
 /// Compute the set of lowercased package paths reached by recorded root edges.
-fn reachability(rels: &[RelsPart]) -> HashSet<String> {
+fn reachability(rels: &[RelsPart]) -> (HashSet<String>, HashSet<String>) {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
+        collections: "field.rels*1,type.HashMap*1,type.HashSet*5,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2159,35 +2162,28 @@ fn reachability(rels: &[RelsPart]) -> HashSet<String> {
     }
 
     let by_name: HashMap<String, usize> = rels.iter().enumerate().map(|(i, r)| (r.name.to_ascii_lowercase(), i)).collect();
-    let mut seen = HashSet::new();
-    seen.insert("[content_types].xml".to_string());
-    seen.insert("_rels/.rels".to_string());
-    let mut queue: Vec<String> = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
-        for r in &rp.rels {
-            if let Some(t) = &r.target_abs {
-                seen.insert(t.to_ascii_lowercase());
-                queue.push(t.clone());
-            }
-        }
-    }
-    while let Some(part) = queue.pop() {
-        if !visited.insert(part.to_ascii_lowercase()) {
+    let mut seen = HashSet::from(["[content_types].xml".to_string(), "_rels/.rels".to_string()]);
+    let mut custom_xml = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut pending: Vec<usize> = rels.iter().enumerate().filter(|(_, rp)| rp.name.eq_ignore_ascii_case("_rels/.rels")).map(|(i, _)| i).collect();
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) {
             continue;
         }
-        let rname = rels_part_name(&part).to_ascii_lowercase();
-        if let Some(i) = by_name.get(&rname) {
-            let rp = &rels[*i];
-            for r in &rp.rels {
-                if let Some(t) = &r.target_abs {
-                    seen.insert(t.to_ascii_lowercase());
-                    queue.push(t.clone());
+        for rel in &rels[index].rels {
+            if let Some(target) = &rel.target_abs {
+                let key = target.to_ascii_lowercase();
+                if rel.role.kind() == Some("customXml") {
+                    custom_xml.insert(key.clone());
+                }
+                seen.insert(key);
+                if let Some(&next) = by_name.get(&rels_part_name(target).to_ascii_lowercase()) {
+                    pending.push(next);
                 }
             }
         }
     }
-    seen
+    (seen, custom_xml)
 }
 
 /// Rewrite each resolved internal target to the stored spelling of its entry when the entry
