@@ -218,6 +218,11 @@ pub fn new_revision(s: &mut Session, kind: RevisionKind) -> u32 {
     (s.doc.revisions.len() - 1) as u32
 }
 
+/// Whether another block (a paragraph or a table) follows `path` in the same container.
+pub fn has_next_block(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
+    path.last().checked_add(1).is_some_and(|next| s.doc.block(story, &path.with_last(next)).is_some())
+}
+
 /// Whether the paragraph at `path` is followed by another paragraph in the same container (so
 /// its paragraph mark can be removed by joining the two).
 pub fn has_next_para(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> bool {
@@ -242,12 +247,13 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     Ok(true)
 }
 
-/// Remove the paragraph at `path` when it is empty, carries no section break and another
-/// paragraph follows in the same container: the next paragraph keeps its own properties. Returns
-/// `false`, changing nothing, otherwise.
+/// Remove the paragraph at `path` when it is empty, carries no section break and another block
+/// (a paragraph or a table) follows in the same container: a following paragraph keeps its own
+/// properties, and a following table is an independent block. Returns `false`, changing nothing,
+/// otherwise (a story's or cell's last paragraph stays).
 pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
     let empty = s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none());
-    if !empty || !has_next_para(s, story, path) {
+    if !empty || !has_next_block(s, story, path) {
         return Ok(false);
     }
     s.doc.remove_block(story, path)?;

@@ -53,17 +53,29 @@ fn resolve_para(
     }
     // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
     // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
-    // whole, so the next one keeps its own style and numbering, as in Word. The mark at the end
-    // of a story or cell can't go, so it just stops being a revision. An empty paragraph whose
-    // mark carries a section break goes whole too: its section joins the following one, as when
-    // the break is deleted (#5667). Joining instead gave the next paragraph its properties.
+    // whole when another block follows in the same container: a following paragraph keeps its
+    // own style and numbering, as in Word, and a following table is an independent block so no
+    // empty paragraph stays before it. The mark at the end of a story or cell can't go, so it
+    // just stops being a revision. An empty paragraph whose mark carries a section break goes
+    // whole too: before a paragraph its section joins the following one via `remove_section_break`
+    // (`SectionProps::absorb`), as when the break is deleted (#5667); before a table the removed
+    // section is discarded outright instead of absorbing its headers/footers into the surviving
+    // section (#8093), so accepting a deleted section (or rejecting an inserted one) does not
+    // resurrect references the surviving section leaves unspecified.
     if (del.is_some() && accept) || (ins.is_some() && !accept) {
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
+            && crate::cmd::has_next_block(s, story, path);
         if sectioned {
-            s.doc.remove_section_break(path.last());
+            if crate::cmd::has_next_para(s, story, path) {
+                s.doc.remove_section_break(path.last());
+            } else {
+                let dropped = s.doc.para_mut(story, path).ok().and_then(|p| p.section.take());
+                if let Some(dropped) = dropped {
+                    prune_unreferenced_hf_parts(&mut s.doc, &dropped);
+                }
+            }
         }
         if crate::cmd::remove_empty_para(s, story, path)? || crate::cmd::join_next_para(s, story, path)? {
             return Ok(());
@@ -74,6 +86,32 @@ fn resolve_para(
     para.mark.del = None;
     para.touch();
     Ok(())
+}
+
+/// Remove header/footer parts that belonged to `dropped` when no remaining section in `doc`
+/// references them, so discarding a tracked section break before a table does not leave orphan
+/// header/footer parts behind.
+fn prune_unreferenced_hf_parts(doc: &mut wordcraft_doc::Document, dropped: &wordcraft_doc::SectionProps) {
+    let mut candidates = Vec::new();
+    for set in [&dropped.headers, &dropped.footers] {
+        candidates.extend([set.default, set.first, set.even].into_iter().flatten());
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let mut live = std::collections::HashSet::new();
+    for (_, sec) in doc.sections() {
+        for set in [&sec.headers, &sec.footers] {
+            live.extend([set.default, set.first, set.even].into_iter().flatten());
+        }
+    }
+    for id in candidates {
+        if !live.contains(&id)
+            && doc.parts.get(&id).is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        {
+            doc.parts.remove(&id);
+        }
+    }
 }
 
 /// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
@@ -385,7 +423,16 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
-    s.sel = Selection::caret(a);
+    // If removing an empty paragraph before a table replaced the selection's start path with that
+    // table, start from the first paragraph inside the table rather than letting `clamp` move
+    // backward into the preceding paragraph.
+    let mut after = a;
+    if matches!(s.doc.block(after.story, &after.path), Some(wordcraft_doc::Block::Table(_)))
+        && let Some(first) = s.doc.para_paths(after.story).into_iter().find(|p| p.0.starts_with(&after.path.0))
+    {
+        after = Pos { story: after.story, path: first, off: 0 };
+    }
+    s.sel = Selection::caret(after);
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
