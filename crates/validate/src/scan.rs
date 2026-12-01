@@ -418,8 +418,9 @@ pub(crate) struct PartScan {
     /// Ids listed by `w:footnotePr` / `w:endnotePr` elements in this part.
     pub note_listings: (Vec<DecimalId>, Vec<DecimalId>),
     /// Whether settings has a footnote or endnote listing element, even without an ID.
-    /// `None` if AlternateContent was skipped. XML and namespace completeness are tracked separately.
-    pub note_references: Option<[bool; 2]>,
+    /// For each family, `None` means a branch was skipped and no reference for that family was seen.
+    /// XML and namespace completeness are tracked separately.
+    pub note_references: [Option<bool>; 2],
     /// A note definition or listing was dropped at the fact budget.
     pub note_capped: bool,
     /// Which note collections an element or attribute of unresolved namespace left unestablished (`NOTE_*`): per
@@ -1081,7 +1082,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         compat_97_2003: false,
         special_notes: Vec::new(),
         note_listings: (Vec::new(), Vec::new()),
-        note_references: None,
+        note_references: [None; 2],
         note_capped: false,
         note_loss: 0,
         fact_capped: false,
@@ -1313,7 +1314,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     out.compat_97_2003 = state.compat_97;
     out.special_notes = std::mem::take(&mut state.special_notes);
     out.note_listings = (std::mem::take(&mut state.note_listings_f), std::mem::take(&mut state.note_listings_e));
-    out.note_references = (!skipped_content).then_some(state.note_references);
+    out.note_references = state.note_references.map(|present| (present || !skipped_content).then_some(present));
     out.note_capped = state.note_capped;
     out.content_part_unresolved = state.content_part_unresolved;
     out.fact_capped = state.fact_capped;

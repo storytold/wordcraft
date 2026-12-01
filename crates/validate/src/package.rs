@@ -251,6 +251,8 @@ pub(crate) struct Package {
     /// examined entry list is a prefix, so a part absent from
     /// `entries` is not proven absent from the archive.
     pub entries_truncated: bool,
+    /// The raw directory has unexamined records, including possible duplicates hidden by the reader.
+    directory_truncated: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
 }
@@ -488,6 +490,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         reachable,
         xml_parts,
         entries_truncated,
+        directory_truncated: cd.as_ref().is_some_and(|dir| dir.truncated),
         identity_incomplete: unknown_unreadable,
     })
 }
@@ -1569,6 +1572,33 @@ pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a 
         pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
         !pkg.entries_truncated && !pkg.identity_incomplete,
     )
+}
+
+/// Establish one record for this OPC part name, including records collapsed by the ZIP reader.
+pub(crate) fn unique_entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1";
+        scope: "one case-insensitive OPC name after leading-slash normalization";
+        loss: "entry or directory cap; unknown archive identities; duplicate or case-colliding records";
+        fallback: "report unestablished identity even when the reader retained an entry";
+        package_loss: "independent";
+    }
+
+    let complete = !pkg.entries_truncated && !pkg.directory_truncated && !pkg.identity_incomplete;
+    if !complete {
+        return Resolution::Unknown("the archive identities were not fully examined");
+    }
+    let name = name.trim_start_matches('/');
+    if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        return Resolution::Ambiguous("duplicate archive records compete");
+    }
+    let mut entries = pkg.entries.iter().filter(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(name));
+    let entry = entries.next();
+    if entries.next().is_some() {
+        return Resolution::Ambiguous("case-colliding archive records compete");
+    }
+    Resolution::discovered(entry, complete)
 }
 
 /// Whether the part at `name` is present in the package but its content could not be read. A

@@ -32,6 +32,9 @@
   "package.rs::entry_by_name": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
   ],
+  "package.rs::unique_entry_by_name": [
+    "! pkg . entries_truncated && ! pkg . directory_truncated && ! pkg . identity_incomplete"
+  ],
   "package.rs::content_unavailable": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
   ],
