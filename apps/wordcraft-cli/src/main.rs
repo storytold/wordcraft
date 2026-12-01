@@ -1035,16 +1035,22 @@ enum PathKind {
     Other,
 }
 
-/// Classify `path` without following directory symlinks (using `symlink_metadata`, and only
-/// resolving symlink targets to distinguish regular-file links from directory links).
+/// Strip trailing path separators and trailing `.` components without altering parent segments, so
+/// `symlink_metadata` inspects the link itself for spellings like `link/`, `link///`, `link/.`,
+/// and `link/./.` rather than following the symlink via POSIX trailing-slash resolution.
+fn strip_trailing_dot_and_sep(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() { path.to_path_buf() } else { normalized }
+}
+
+/// Classify `path` without following directory symlinks regardless of trailing `/` or `/.`
+/// spelling (using `symlink_metadata` on the normalized final component, and only resolving
+/// symlink targets to distinguish regular-file links from directory links).
 fn classify_path(path: &Path) -> std::io::Result<PathKind> {
-    let lmd = std::fs::symlink_metadata(path)?;
+    let probe = strip_trailing_dot_and_sep(path);
+    let lmd = std::fs::symlink_metadata(&probe)?;
     let ft = lmd.file_type();
-    if ft.is_dir() {
-        Ok(PathKind::RealDir)
-    } else if ft.is_file() {
-        Ok(PathKind::File)
-    } else if ft.is_symlink() {
+    if ft.is_symlink() {
         let md = std::fs::metadata(path)?;
         if md.is_dir() {
             Ok(PathKind::DirSymlink)
@@ -1053,6 +1059,22 @@ fn classify_path(path: &Path) -> std::io::Result<PathKind> {
         } else {
             Ok(PathKind::Other)
         }
+    } else if probe != path {
+        // Re-check the caller's exact spelling so trailing `/` or `/.` on a regular file still
+        // yields the OS's `ENOTDIR` error instead of classifying it as a readable file.
+        let md = std::fs::symlink_metadata(path)?;
+        let ft = md.file_type();
+        if ft.is_dir() {
+            Ok(PathKind::RealDir)
+        } else if ft.is_file() {
+            Ok(PathKind::File)
+        } else {
+            Ok(PathKind::Other)
+        }
+    } else if ft.is_dir() {
+        Ok(PathKind::RealDir)
+    } else if ft.is_file() {
+        Ok(PathKind::File)
     } else {
         Ok(PathKind::Other)
     }

@@ -242,22 +242,30 @@ fn sole_operand_directory_symlink_is_skipped_and_file_symlink_still_validates() 
     std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
     std::os::unix::fs::symlink(&sample, &file_link).unwrap();
 
-    // Sole operand: directory symlink -> skipped (0 files, 0 descendant reports, exit 0).
-    let out = cli().args(["validate", &dir_link.to_string_lossy()]).output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 1, "must emit only the 0-file summary line: {stdout}");
-    assert!(lines[0].starts_with("0 files: 0 passed, 0 failed, 0 incomplete, 0 errors"), "{stdout}");
+    // Sole operand: directory symlink under every spelling (bare, trailing `/`, `///`, `/.`, `/./`)
+    // -> skipped (0 files, 0 descendant reports, exit 0) in both text and --json modes.
+    for spelling in [
+        dir_link.to_string_lossy().into_owned(),
+        format!("{}/", dir_link.display()),
+        format!("{}///", dir_link.display()),
+        format!("{}/.", dir_link.display()),
+        format!("{}/./.", dir_link.display()),
+    ] {
+        let out = cli().args(["validate", &spelling]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "spelling `{spelling}` stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "spelling `{spelling}` must emit only the 0-file summary line: {stdout}");
+        assert!(lines[0].starts_with("0 files: 0 passed, 0 failed, 0 incomplete, 0 errors"), "spelling `{spelling}`: {stdout}");
 
-    // Same in --json mode: only the summary object with files == 0.
-    let json_out = cli().args(["validate", "--json", &dir_link.to_string_lossy()]).output().unwrap();
-    assert_eq!(json_out.status.code(), Some(0));
-    let json_stdout = String::from_utf8(json_out.stdout).unwrap();
-    let json_lines: Vec<&str> = json_stdout.lines().collect();
-    assert_eq!(json_lines.len(), 1, "must emit only the JSON summary: {json_stdout}");
-    let summary: serde_json::Value = serde_json::from_str(json_lines[0]).unwrap();
-    assert_eq!(summary["summary"]["files"], 0);
+        let json_out = cli().args(["validate", "--json", &spelling]).output().unwrap();
+        assert_eq!(json_out.status.code(), Some(0), "spelling `{spelling}` --json");
+        let json_stdout = String::from_utf8(json_out.stdout).unwrap();
+        let json_lines: Vec<&str> = json_stdout.lines().collect();
+        assert_eq!(json_lines.len(), 1, "spelling `{spelling}` must emit only the JSON summary: {json_stdout}");
+        let summary: serde_json::Value = serde_json::from_str(json_lines[0]).unwrap();
+        assert_eq!(summary["summary"]["files"], 0, "spelling `{spelling}`: {json_stdout}");
+    }
 
     // File symlink keeps single-file behaviour.
     let single = cli().args(["validate", &file_link.to_string_lossy()]).output().unwrap();

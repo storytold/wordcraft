@@ -1022,9 +1022,25 @@ fn collect_batch_files_skips_explicit_directory_symlink_operand() {
     std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
     std::os::unix::fs::symlink(&a, &file_link).unwrap();
 
-    let (files, errors) = collect_batch_files(std::slice::from_ref(&dir_link));
-    assert!(files.is_empty(), "explicit directory symlink must not be traversed: {files:?}");
-    assert!(errors.is_empty(), "directory symlink skip must not emit errors: {errors:?}");
+    for spelling in [
+        dir_link.clone(),
+        PathBuf::from(format!("{}/", dir_link.display())),
+        PathBuf::from(format!("{}///", dir_link.display())),
+        dir_link.join("."),
+        PathBuf::from(format!("{}/./", dir_link.display())),
+        dir_link.join(".").join("."),
+    ] {
+        let (files, errors) = collect_batch_files(std::slice::from_ref(&spelling));
+        assert!(files.is_empty(), "explicit directory symlink `{}` must not be traversed: {files:?}", spelling.display());
+        assert!(errors.is_empty(), "directory symlink `{}` skip must not emit errors: {errors:?}", spelling.display());
+    }
+
+    // Real directory with trailing `/` or `/.` is still traversed normally.
+    for spelling in [PathBuf::from(format!("{}/", real_dir.display())), real_dir.join(".")] {
+        let (files, errors) = collect_batch_files(std::slice::from_ref(&spelling));
+        assert_eq!(files.len(), 2, "real directory `{}` must still traverse: {files:?}", spelling.display());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 
     let (files, errors) = collect_batch_files(std::slice::from_ref(&file_link));
     assert_eq!(files, vec![file_link]);
