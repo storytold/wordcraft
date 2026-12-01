@@ -9,6 +9,7 @@ use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
 use crate::Acc;
+use crate::observed::{CompleteSet, Observed};
 use crate::resolution::Resolution;
 use crate::scan::ParseGuard;
 
@@ -278,9 +279,9 @@ pub(crate) struct Package {
     /// reader-collapsed duplicate records past the prefix (`dir.total != unique_count + reader_excess`),
     /// counted on exact decoded names before leading-slash removal.
     pub unexamined_reader_dups: bool,
-    /// Unexamined suffix records beyond the entry budget may supply either a competing exact-name
-    /// body (`unexamined_reader_dups`) or a leading-slash/case-variant spelling (`entries_truncated`).
-    pub suffix_spelling_possible: bool,
+    /// Canonical keys with repeated reader records past the reporting prefix.
+    /// Unknown when suffix metadata could not be reconciled with the reader.
+    unexamined_duplicate_names: Option<CompleteSet<String>>,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
 }
@@ -290,7 +291,7 @@ pub(crate) struct Package {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*2";
+        collections: "access.missing*1,field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -475,6 +476,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         }
     }
 
+    let unexamined_duplicate_names = cd.as_ref().filter(|_| unexamined_reader_dups).and_then(|dir| suffix_duplicate_names(bytes, dir, &zip));
+    let root_has_unexamined_duplicate =
+        unexamined_reader_dups && unexamined_duplicate_names.as_ref().is_none_or(|names| !names.missing(&"_rels/.rels".to_string()));
     acc.ran("PKG-NO-MAIN");
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
@@ -496,7 +500,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|t| canonical(&entries, t));
     let package_rels_present = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
-    let observed_main = main.clone().filter(|_| !main_ambiguous && !unexamined_reader_dups && package_rels.is_some_and(|rp| !rp.incomplete));
+    let observed_main = main
+        .clone()
+        .filter(|_| !unknown_unreadable && !main_ambiguous && !root_has_unexamined_duplicate && package_rels.is_some_and(|rp| !rp.incomplete));
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
     let main_discovery_complete = discovery_complete && !(package_rels_present && main.is_none() && unexamined_reader_dups);
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, main_discovery_complete);
@@ -524,7 +530,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
     let (reachable, reachable_custom_xml) = reachability(&rels);
-    let suffix_spelling_possible = entries_truncated || unexamined_reader_dups;
     Some(Package {
         entries,
         collapsed_names,
@@ -542,9 +547,25 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         xml_parts_complete,
         entries_truncated,
         unexamined_reader_dups,
-        suffix_spelling_possible,
+        unexamined_duplicate_names,
         identity_incomplete: unknown_unreadable,
     })
+}
+
+impl Package {
+    /// Whether an unexamined record can contribute a competing body for this part.
+    pub(crate) fn has_unexamined_duplicate(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "a single canonical source key in the raw directory suffix";
+            loss: "suffix metadata cannot be reconciled with the reader";
+            fallback: "treat an unreconciled suffix as possible competition";
+            package_loss: "independent";
+        }
+
+        self.unexamined_reader_dups && self.unexamined_duplicate_names.as_ref().is_none_or(|names| !names.missing(&name.to_ascii_lowercase()))
+    }
 }
 
 /// Whether archive entry truncation or unexamined reader-collapsed duplicates left settings-part
@@ -1100,6 +1121,7 @@ struct CentralDirectory<'a> {
     names: Vec<&'a [u8]>,
     /// Reader-equivalent decoded names, in the same bounded directory order.
     decoded_names: Vec<String>,
+    suffix_start: usize,
     /// The total raw record count the directory declares.
     total: u64,
     /// True when fewer than `total` records were examined because the entry budget stopped the
@@ -1202,26 +1224,64 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let mut decoded_names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut i = usize::try_from(cd_off).ok()?;
     for _ in 0..examined {
-        if u32_at(bytes, i)? != 0x0201_4B50 {
-            return None;
-        }
-        let name_len = usize::from(u16_at(bytes, i + 28)?);
-        let extra_len = usize::from(u16_at(bytes, i + 30)?);
-        let comment_len = usize::from(u16_at(bytes, i + 32)?);
-        let name = bytes.get(i + 46..i + 46 + name_len)?;
-        let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
-        let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
-        // Validate the name metadata against the reader before trusting this directory record.
-        decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
+        let (name, decoded, next) = central_record_name(bytes, i, cd_off)?;
+        decoded_names.push(decoded);
         names.push(name);
-        i = i.checked_add(46 + name_len + extra_len + comment_len)?;
-        bytes.get(..i)?;
+        i = next;
     }
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
     let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, total: count, truncated })
+    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, suffix_start: i, total: count, truncated })
+}
+
+/// Read one record's identity using the same decoder and metadata checks for both walks.
+fn central_record_name(bytes: &[u8], at: usize, directory_start: u64) -> Option<(&[u8], String, usize)> {
+    let header_end = at.checked_add(46)?;
+    let header = bytes.get(at..header_end)?;
+    if u32_at(header, 0)? != 0x0201_4B50 {
+        return None;
+    }
+    let name_end = header_end.checked_add(usize::from(u16_at(header, 28)?))?;
+    let extra_end = name_end.checked_add(usize::from(u16_at(header, 30)?))?;
+    let next = extra_end.checked_add(usize::from(u16_at(header, 32)?))?;
+    let name = bytes.get(header_end..name_end)?;
+    let extra = bytes.get(name_end..extra_end)?;
+    let comment = bytes.get(extra_end..next)?;
+    reader_accepts_central_record(header, extra, comment, directory_start)?;
+    let decoded = decode_zip_name(name, u16_at(header, 8)? & 0x800 != 0, extra)?;
+    Some((name, decoded, next))
+}
+
+/// Attribute exact reader duplicates to the parts they can affect. Inspect only
+/// record metadata, within the same directory count bound as the prefix parser.
+/// The duplicate reporting budget and the entry body budget stay independent.
+fn suffix_duplicate_names(bytes: &[u8], dir: &CentralDirectory<'_>, zip: &zip::ZipArchive<Cursor<&[u8]>>) -> Option<CompleteSet<String>> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*1,field.decoded_names*2,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
+        scope: "exact reader-key multiplicity in the unexamined raw suffix";
+        loss: "directory metadata cannot be reconciled with the reader";
+        fallback: "unknown competing source identities; suppress dependent absence findings";
+        package_loss: "independent";
+    }
+
+    let mut seen = vec![false; zip.len()];
+    for name in &dir.decoded_names {
+        seen[zip.index_for_name(name)?] = true;
+    }
+    let mut duplicates = HashSet::new();
+    let mut at = dir.suffix_start;
+    for _ in dir.decoded_names.len() as u64..dir.total {
+        let (_, name, next) = central_record_name(bytes, at, dir.start)?;
+        let was_seen = &mut seen[zip.index_for_name(&name)?];
+        if *was_seen {
+            duplicates.insert(name.trim_start_matches('/').to_ascii_lowercase());
+        }
+        *was_seen = true;
+        at = next;
+    }
+    if seen.into_iter().all(|seen| seen) { Observed::complete(duplicates).into_complete_set() } else { None }
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.

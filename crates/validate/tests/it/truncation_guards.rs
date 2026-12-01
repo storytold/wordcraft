@@ -450,9 +450,8 @@ fn finding1_residual_separates_reader_multiplicity_and_package_name_ambiguity() 
         assert!(r.findings.is_empty(), "variant 1C must have zero findings: {:?}", r.findings);
     }
 
-    // Prefix exact duplicate at 19,999 or 20,000 (20,001 raw records, 20,000 reader keys): every
-    // duplicate is accounted for and every key is examined, so a genuine missing ID survives.
-    for dup_pos_1based in [19_999usize, 20_000] {
+    // All reader keys are loaded, and the duplicate affects only padding.
+    for dup_pos_1based in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
         let mut entries = vec![
             ("[Content_Types].xml".to_string(), ct.clone()),
             ("_rels/.rels".to_string(), common::package_rels_xml()),
@@ -474,7 +473,7 @@ fn finding1_residual_separates_reader_multiplicity_and_package_name_ambiguity() 
         let r = validate_bytes(&bytes);
         assert!(
             r.findings.iter().any(|f| f.rule == "REL-REF-MISSING"),
-            "prefix unrelated dup at {dup_pos_1based} must retain genuine REL-REF-MISSING: {:?}",
+            "unrelated dup at {dup_pos_1based} must retain genuine REL-REF-MISSING: {:?}",
             r.findings
         );
     }
@@ -1252,6 +1251,43 @@ fn settings_default_has_the_same_discovery_coverage_as_an_override() {
                 position > ENTRY_LIMIT,
                 "{position}: {report:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn unrelated_padding_duplicate_keeps_owned_note_and_comment_checks() {
+    for position in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for reverse in [false, true] {
+            let mut rels = format!(r#"<Relationship Id="notes" Type="{R_NS}/footnotes" Target="footnotes.xml"/>"#);
+            rels.push_str(&format!(r#"<Relationship Id="comments" Type="{R_NS}/comments" Target="comments.xml"/>"#));
+            let mut entries = vec![
+                (
+                    "[Content_Types].xml".into(),
+                    common::content_types_xml(
+                        &[("bin", "application/octet-stream")],
+                        &[("/word/footnotes.xml", common::CT_FOOTNOTES), ("/word/comments.xml", common::CT_COMMENTS)],
+                    ),
+                ),
+                ("_rels/.rels".into(), common::package_rels_xml()),
+                (
+                    "word/document.xml".into(),
+                    common::document_xml(r#"<w:p><w:r><w:footnoteReference w:id="11"/><w:commentReference w:id="12"/></w:r></w:p>"#),
+                ),
+                ("word/_rels/document.xml.rels".into(), common::rels_xml(&rels)),
+                ("word/footnotes.xml".into(), format!("<w:footnotes {NS}/>").into_bytes()),
+                ("word/comments.xml".into(), format!("<w:comments {NS}/>").into_bytes()),
+                ("pad/first.bin".into(), vec![u8::from(reverse)]),
+            ];
+            push_bin_fillers(&mut entries, ENTRY_LIMIT - 7);
+            entries.insert(position - 1, ("pad/other.bin".into(), vec![u8::from(!reverse)]));
+            let bytes = common::replace_all(&stored_zip(&entries), b"pad/other.bin", b"pad/first.bin");
+            let report = validate_bytes(&bytes);
+            for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
+                let finding = report.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("{rule}: {report:?}"));
+                assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+                assert!(report.checks_run.contains(&rule), "{rule}: {report:?}");
+            }
         }
     }
 }

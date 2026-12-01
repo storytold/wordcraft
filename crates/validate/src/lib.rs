@@ -878,12 +878,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             }
 
             let is_main_document = |name: &str, content_type| {
-                content_type == Some(package::MAIN_CONTENT_TYPE)
-                    && match &pkg.main {
-                        Resolution::One(main) => main.eq_ignore_ascii_case(name),
-                        Resolution::Unknown(_) => pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name)),
-                        Resolution::Absent | Resolution::Ambiguous(_) => false,
-                    }
+                content_type == Some(package::MAIN_CONTENT_TYPE) && pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name))
             };
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
@@ -2109,11 +2104,7 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     }
 
     let lower = name.to_ascii_lowercase();
-    let proven_main = match &pkg.main {
-        Resolution::One(main) => main.eq_ignore_ascii_case(name),
-        Resolution::Unknown(_) => pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name)),
-        Resolution::Absent | Resolution::Ambiguous(_) => false,
-    };
+    let proven_main = pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name));
     let (severity, evidence) = if proven_main {
         (Severity::Corrupt, Evidence::ByConstruction)
     } else if pkg.reachable.contains(&lower) {
@@ -2287,7 +2278,8 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
             continue;
         };
         let values = facts.references.prefix();
-        if pkg.suffix_spelling_possible && !values.is_empty() {
+        if !values.is_empty() && (pkg.entries_truncated || pkg.has_unexamined_duplicate(part) || pkg.has_unexamined_duplicate(&rels_part_name(part)))
+        {
             // Unexamined reader-collapsed duplicates or suffix entries beyond the entry budget can
             // supply a competing body or leading-slash/case spelling of this part or its `.rels`.
             completion.skipped = true;
@@ -2890,10 +2882,16 @@ fn check_owned_ids(
             completion.skipped = true;
             continue;
         }
+        let discovery_name = owner.root().map_or_else(|| "[Content_Types].xml".to_string(), rels_part_name);
+        if pkg.has_unexamined_duplicate(&discovery_name) {
+            completion.skipped = true;
+            continue;
+        }
         let source = supporting_part(pkg, owner.root(), kind, ct, acc);
         let observed = match source {
             Resolution::One(entry) => {
-                if pkg.collapsed_names.contains(&entry.name) || pkg.unexamined_reader_dups || discovery_unavailable(pkg, owner.root()) {
+                if pkg.collapsed_names.contains(&entry.name) || pkg.has_unexamined_duplicate(&entry.name) || discovery_unavailable(pkg, owner.root())
+                {
                     completion.skipped = true;
                     continue;
                 }
@@ -2922,7 +2920,7 @@ fn check_owned_ids(
                 refs.append(part_refs);
                 // The retained copy cannot establish all references from a competing record.
                 // Keep its positive facts, but decide join completeness from the duplicate group.
-                if pkg.collapsed_names.contains(&facts.name) || (pkg.unexamined_reader_dups && !part_refs.prefix().is_empty()) {
+                if pkg.collapsed_names.contains(&facts.name) || (pkg.has_unexamined_duplicate(&facts.name) && !part_refs.prefix().is_empty()) {
                     refs.invalidate("duplicate story reference source");
                 }
             }
