@@ -549,6 +549,135 @@ fn selected(s: &Session) -> (usize, usize) {
     (a.off, b.off)
 }
 
+/// Two edits an hour apart in the repeated hour as daylight saving time ends are two changes,
+/// though both were made at 01:30 local time: each keeps its UTC time (#6851). Rejecting one at
+/// the caret leaves the other pending. Saved as DOCX or Word XML, both are dated 01:30, as Word
+/// dates them, with their UTC times beside it (`w16du:dateUtc`), so they reopen as two changes,
+/// and a second save writes them as read.
+#[test]
+fn edits_in_the_repeated_hour_stay_separate_changes() {
+    use crate::cmd::{TEST_NOW, TEST_ZONE};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NOW.with(|c| c.set(None));
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    TEST_ZONE.with(|z| z.set(Some(crate::io_ext::tests::new_york)));
+
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "Draft."})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    // 1 November 2026, 01:30 EDT (05:30 UTC) and then 01:30 EST (06:30 UTC).
+    for (now, text) in [(1_793_511_000, " One"), (1_793_514_600, " Two")] {
+        TEST_NOW.with(|c| c.set(Some(now)));
+        s.run("text.insert", &json!({"text": text})).unwrap();
+    }
+    assert_eq!(change_spans(&mut s), [("insert".into(), 6, 10), ("insert".into(), 10, 14)]);
+    let utc = ["2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"];
+    let instants = |d: &Document| d.revisions.iter().map(|r| r.instant().to_string()).collect::<Vec<_>>();
+    assert_eq!(instants(&s.doc), utc);
+    let listed = s.run("review.changes", &json!({})).unwrap();
+    assert_eq!(listed.as_array().map(|l| l.iter().map(|c| c["date"].clone()).collect::<Vec<_>>()), Some(vec![json!(utc[0]), json!(utc[1])]));
+
+    let local = |d: &Document| d.revisions.iter().map(|r| r.date.clone()).collect::<Vec<_>>();
+    for name in ["repeated.docx", "repeated.xml"] {
+        let bytes = crate::io::save_bytes(name, &s.doc).unwrap();
+        let read = |bytes: &[u8]| if name.ends_with(".xml") { wordcraft_docx::read_xml(bytes) } else { wordcraft_docx::read(bytes) }.unwrap();
+        let written = read(&bytes);
+        assert_eq!(local(&written), ["2026-11-01T01:30:00Z"; 2], "{name}");
+        assert_eq!(instants(&written), utc, "{name}");
+
+        let mut opened = Session::new(crate::io::open_bytes(name, &bytes).unwrap());
+        opened.view.proofing = false;
+        assert_eq!(change_spans(&mut opened), [("insert".into(), 6, 10), ("insert".into(), 10, 14)], "{name}");
+        // Saved again, the changes are written as read: their local time doesn't move.
+        let again = read(&crate::io::save_bytes(name, &opened.doc).unwrap());
+        assert_eq!((local(&again), instants(&again)), (local(&written), instants(&written)), "{name}");
+
+        opened.run("caret.set", &json!({"pos": {"block": 0, "off": 12}})).unwrap();
+        opened.run("review.reject", &json!({})).unwrap();
+        assert_eq!(opened.doc.plain_text(wordcraft_doc::StoryRef::Body), "Draft. One", "{name}");
+        assert_eq!(change_spans(&mut opened), [("insert".into(), 6, 10)], "{name}: the earlier insertion is still pending");
+    }
+    assert_eq!(instants(&s.doc), utc, "saving leaves the session's changes as they were");
+
+    s.run("caret.set", &json!({"pos": {"block": 0, "off": 12}})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body), "Draft. One");
+    assert_eq!(change_spans(&mut s), [("insert".into(), 6, 10)], "the earlier insertion is still pending");
+}
+
+/// A change made at 08:33 UTC at UTC+8 is dated 16:33 in a Word file, as Word dates it, and 08:33
+/// UTC in an OpenDocument file, whose `dc:date` is an instant (#6851).
+#[test]
+fn a_new_change_is_dated_in_utc_in_opendocument() {
+    use crate::cmd::{TEST_NOW, TEST_ZONE};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NOW.with(|c| c.set(None));
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    TEST_ZONE.with(|z| z.set(Some(|_| 8 * 3600)));
+    TEST_NOW.with(|c| c.set(Some(1_794_818_004)));
+
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "Draft."})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " One"})).unwrap();
+    let utc = "2026-11-16T08:33:24Z";
+    let dates = |d: &Document| d.revisions.iter().map(|r| r.date.clone()).collect::<Vec<_>>();
+    for (name, date) in [("new.odt", utc), ("new.fodt", utc), ("new.docx", "2026-11-16T16:33:24Z"), ("new.xml", "2026-11-16T16:33:24Z")] {
+        let opened = crate::io::open_bytes(name, &crate::io::save_bytes(name, &s.doc).unwrap()).unwrap();
+        assert_eq!(dates(&opened), [date], "{name}");
+        assert!(opened.revisions.iter().all(|r| r.instant() == utc), "{name}: {:?}", opened.revisions);
+    }
+}
+
+/// A tracked change read from a file keeps its `w:date` and `w16du:dateUtc` as read through open
+/// and save in another zone (#6851): one without a UTC time (an older Word, another program), whose
+/// zone WordCraft doesn't guess, and one written in UTC, where the two are the same.
+#[test]
+fn a_file_date_is_written_as_read() {
+    use crate::cmd::TEST_ZONE;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    TEST_ZONE.with(|z| z.set(Some(|_| 8 * 3600)));
+
+    let date = "2026-11-16T08:33:24Z";
+    for utc in [None, Some(date)] {
+        let mut doc = Document::from_text("Draft.");
+        let mut rev = wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Ada", date);
+        rev.date_utc = utc.map(String::from);
+        doc.revisions.push(rev);
+        doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.ins = Some(0);
+        let dates = |d: &Document| d.revisions.iter().map(|r| (r.date.clone(), r.date_utc.clone())).collect::<Vec<_>>();
+        let want = vec![(date.to_string(), utc.map(String::from))];
+        for name in ["file.docx", "file.xml"] {
+            let bytes = crate::io::save_bytes(name, &doc).unwrap();
+            let opened = crate::io::open_bytes(name, &bytes).unwrap();
+            assert_eq!(dates(&opened), want, "{name} {utc:?}: opened");
+            let saved = crate::io::save_bytes(name, &opened).unwrap();
+            let again = if name.ends_with(".xml") { wordcraft_docx::read_xml(&saved) } else { wordcraft_docx::read(&saved) }.unwrap();
+            assert_eq!(dates(&again), want, "{name} {utc:?}: saved again");
+        }
+    }
+}
+
 /// Accept and Move to Next, Reject and Move to Next: the change at the caret is resolved and
 /// the next one is selected; without `next` the caret stays where the change was.
 #[test]
@@ -794,6 +923,77 @@ fn deleting_a_comment_in_a_parent_cycle_ends() {
     s.doc.comments.get_mut(&a).unwrap().parent = Some(b);
     s.run("review.deleteComment", &json!({"id": a})).unwrap();
     assert!(s.doc.comments.is_empty());
+}
+
+/// Comments on "one", "two" and "three" with a reply on the first; the ids, in that order.
+fn three_commented_words(s: &mut Session) -> [u64; 4] {
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "one two three"})).unwrap();
+    let on = |s: &mut Session, word: &str| {
+        s.run("select.text", &json!({"text": word})).unwrap();
+        s.run("review.newComment", &json!({"text": word})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (one, two, three) = (on(s, "one"), on(s, "two"), on(s, "three"));
+    let reply = s.run("review.reply", &json!({"id": one, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+    [one, reply, two, three]
+}
+
+/// #7818: Review › Delete › Delete All Resolved Comments deletes each resolved comment with its
+/// replies and their text, and keeps the open ones with their anchors; Undo brings them back.
+#[test]
+fn delete_all_resolved_comments_keeps_the_open_ones() {
+    let mut s = Session::new(Document::new());
+    let [one, reply, two, three] = three_commented_words(&mut s);
+    for id in [one, three] {
+        s.run("review.resolveComment", &json!({"id": id, "value": true})).unwrap();
+    }
+    let part = |s: &Session, id: u64| s.doc.comments[&(id as u32)].part;
+    let kept_part = part(&s, two);
+    let gone_parts: Vec<u32> = [one, reply, three].iter().map(|id| part(&s, *id)).collect();
+    // The caret sits in the open comment, which Delete alone would take.
+    s.run("select.text", &json!({"text": "two"})).unwrap();
+    let depth = s.undo_depth();
+
+    let out = s.run("review.deleteComment", &json!({"resolved": true})).unwrap();
+
+    let mut deleted: Vec<u64> = out["deleted"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+    let mut want = vec![one, reply, three];
+    deleted.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(deleted, want, "the resolved comments and the reply below one of them");
+    assert_eq!(s.doc.comments.keys().map(|k| u64::from(*k)).collect::<Vec<_>>(), vec![two], "the open comment stays");
+    assert!(s.doc.parts.contains_key(&kept_part));
+    assert!(gone_parts.iter().all(|p| !s.doc.parts.contains_key(p)), "the deleted comments' text parts are gone");
+    assert_eq!(anchors(&s), vec![(wordcraft_doc::StoryRef::Body, two as u32); 2], "only the open comment's anchors are left");
+    assert_eq!(s.undo_depth(), depth + 1, "one undo step");
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.comments.len(), 4);
+    assert_eq!(anchors(&s).len(), 6);
+}
+
+/// #7818: with nothing resolved, Delete All Resolved Comments leaves every comment.
+#[test]
+fn delete_all_resolved_comments_without_resolved_ones_keeps_all() {
+    let mut s = Session::new(Document::new());
+    three_commented_words(&mut s);
+    let out = s.run("review.deleteComment", &json!({"resolved": true})).unwrap();
+    assert_eq!(out["deleted"], json!([]));
+    assert_eq!(s.doc.comments.len(), 4);
+    assert_eq!(anchors(&s).len(), 6);
+}
+
+/// #7818: Review › Delete › Delete All Comments in Document deletes every comment, reply and
+/// anchor, resolved or not.
+#[test]
+fn delete_all_comments_in_document_deletes_every_comment() {
+    let mut s = Session::new(Document::new());
+    let [one, ..] = three_commented_words(&mut s);
+    s.run("review.resolveComment", &json!({"id": one, "value": true})).unwrap();
+    s.run("review.deleteComment", &json!({"all": true})).unwrap();
+    assert!(s.doc.comments.is_empty());
+    assert!(s.doc.parts.is_empty(), "no comment text is left: {:?}", s.doc.parts.keys());
+    assert!(anchors(&s).is_empty());
 }
 
 /// A very long reply chain (as a hostile file could hold) is deleted in one pass over the
@@ -1120,5 +1320,89 @@ mod spelling_navigation_tests {
             s.run("edit.undo", &json!({})).unwrap();
             assert_eq!(s.doc.plain_text(StoryRef::Body), "A sentense sentense.");
         }
+    }
+}
+
+/// #6086 review: A pre-existing table whose cell paragraphs and runs are all redlined (including an
+/// empty cell with a deleted/inserted paragraph mark) is not a structural table revision; Accept
+/// All / Reject All and whole-table selection resolution must preserve the table shell.
+#[test]
+fn preexisting_table_with_redlined_cell_content_preserves_table_shell() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef, table::Table};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-preexisting-tbl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let make_redlined_table = |del: bool| -> Document {
+        let mut d = Document::new();
+        let kind = if del { RevisionKind::Delete } else { RevisionKind::Insert };
+        d.revisions.push(Revision::new(kind, "Alice", "2026-11-24T00:00:00Z"));
+        let rev = Some(0);
+        let mark_props = if del { CharProps { del: rev, ..Default::default() } } else { CharProps { ins: rev, ..Default::default() } };
+
+        let mut p0 = Paragraph::with_text("Cell text", mark_props.clone());
+        p0.mark = mark_props.clone();
+        let mut p1 = Paragraph::new();
+        p1.mark = mark_props;
+
+        let mut t = Table::new(1, 2, 240.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(p0))];
+        t.rows[0].cells[1].blocks = vec![Arc::new(Block::Para(p1))];
+        d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
+        d
+    };
+
+    let assert_shell_preserved = |doc: &Document, label: &str| {
+        let tables: Vec<&Table> = doc.body.iter().filter_map(|b| b.as_table()).collect();
+        assert_eq!(tables.len(), 1, "{label}: pre-existing table shell must remain");
+        assert_eq!(tables[0].rows.len(), 1, "{label}: row count must remain 1");
+        assert_eq!(tables[0].rows[0].cells.len(), 2, "{label}: cell count must remain 2");
+        assert_eq!(tables[0].rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "", "{label}: cell 0 text cleared");
+        assert_eq!(tables[0].rows[0].cells[1].blocks[0].as_para().unwrap().plain_text(), "", "{label}: cell 1 stays empty");
+    };
+
+    for (del, all_cmd, sel_cmd, label) in [
+        (true, "review.acceptAll", "review.accept", "deleted cell content + Accept"),
+        (false, "review.rejectAll", "review.reject", "inserted cell content + Reject"),
+    ] {
+        let doc = make_redlined_table(del);
+
+        // Global Accept All / Reject All in memory.
+        let mut s_all = Session::new(doc.clone());
+        s_all.run(all_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_all.doc, &format!("{label} (in-memory all)"));
+        assert!(s_all.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+
+        // Whole-body selection Accept / Reject.
+        let mut s_body = Session::new(doc.clone());
+        s_body.run("select.all", &json!({})).unwrap();
+        s_body.run(sel_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_body.doc, &format!("{label} (whole-body sel)"));
+
+        // Whole-table selection Accept / Reject.
+        let mut s_tbl = Session::new(doc.clone());
+        s_tbl.sel = crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 0 },
+        };
+        s_tbl.run(sel_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_tbl.doc, &format!("{label} (whole-table sel)"));
+
+        // DOCX save/open round-trip followed by Accept All / Reject All.
+        let path = dir.join(format!("preexisting-{del}.docx"));
+        crate::io::save_path(&path, &doc).unwrap();
+        let reopened = crate::io::open_path(&path).unwrap();
+        let mut s_rt = Session::new(reopened);
+        s_rt.run(all_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_rt.doc, &format!("{label} (DOCX round-trip all)"));
+        assert!(s_rt.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
     }
 }
