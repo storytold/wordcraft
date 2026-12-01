@@ -100,18 +100,35 @@ fn object_value_from_shared(
             float: convert(float)?,
             ch_w,
             ch_h,
-            children: children.into_iter().map(|c| group_child_value_from_shared(c, graphics)).collect::<Result<_, _>>()?,
+            children: group_children_from_shared(children, graphics)?,
             canvas: canvas.map(convert).transpose()?,
         }),
         other => convert(other),
     }
 }
 
-fn group_child_value_from_shared(
-    source: craft_wordmodel::para::GroupChild,
+/// A group's members. The shared reader keeps a hyperlinked nested group whole; WordCraft's
+/// text box, layout and edit code looks one level deep, so lift its members into this group
+/// (their offsets composed, scaled from the nested group's child space), as the reader does for
+/// an unlinked one. The nested group's own link is dropped.
+// lean: nested groups are flattened until WordCraft supports them (follow-up issue).
+fn group_children_from_shared(
+    children: Vec<craft_wordmodel::para::GroupChild>,
     graphics: &mut GraphicCache,
-) -> Result<wordcraft_doc::para::GroupChild, DocxError> {
-    Ok(wordcraft_doc::para::GroupChild { x: source.x, y: source.y, obj: object_value_from_shared(source.obj, graphics)? })
+) -> Result<Vec<wordcraft_doc::para::GroupChild>, DocxError> {
+    let mut out = Vec::with_capacity(children.len());
+    for c in children {
+        let (x, y) = (c.x, c.y);
+        match object_value_from_shared(c.obj, graphics)? {
+            wordcraft_doc::para::InlineObject::Group { w, h, ch_w, ch_h, children, .. } => {
+                let (kx, ky) = (if ch_w > 0.0 { w / ch_w } else { 1.0 }, if ch_h > 0.0 { h / ch_h } else { 1.0 });
+                // `children` is already flat: the recursion converted the nested group first.
+                out.extend(children.into_iter().map(|m| wordcraft_doc::para::GroupChild { x: x + m.x * kx, y: y + m.y * ky, obj: m.obj }));
+            }
+            obj => out.push(wordcraft_doc::para::GroupChild { x, y, obj }),
+        }
+    }
+    Ok(out)
 }
 
 fn table_value_from_shared(source: craft_wordmodel::table::Table, graphics: &mut GraphicCache) -> Result<wordcraft_doc::table::Table, DocxError> {

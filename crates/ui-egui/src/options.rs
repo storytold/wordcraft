@@ -9,7 +9,7 @@ use craft::behavior::{EditEvent, MotionMode, keyed};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show, ShowCollection, ShowContainer};
 use craft::ui::display::{Elide, Shade, Text};
-use craft::ui::form::{SliderField, SliderFieldLayout};
+use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
@@ -129,6 +129,8 @@ struct Strings {
     numeral_id: String,
     proofing_language: String,
     autosave_reason: String,
+    /// The Initials box's placeholder: the initials an empty box falls back to (#8018).
+    initials_hint: String,
 }
 
 impl Strings {
@@ -199,6 +201,7 @@ impl Strings {
             numeral_id,
             proofing_language,
             autosave_reason: crate::AutoSaveBlock::Browser.reason().to_string(),
+            initials_hint: app.session.user_initials(),
         }
     }
 }
@@ -357,7 +360,7 @@ impl PreferencesModel for OptionsModel<'_> {
                     Some(tl!("Personalize")),
                     vec![
                         RowSpec::new("general.userName", tl!("User name:"), RowKind::Text(&app.session.author)).enabled(!protected),
-                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)),
+                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)).placeholder(&s.initials_hint),
                     ],
                 ),
             ],
@@ -775,6 +778,7 @@ impl OptionsModel<'_> {
         let rate = f64::from(self.app.session.read_aloud.rate());
         let out = SliderField::new(tl!("Speed"), Bind::given(rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
             .step(0.05)
+            .field_decimals(FieldDecimals::Fixed(2))
             .layout(SliderFieldLayout::Inline)
             .short(true)
             .unit(tl!("×"))
