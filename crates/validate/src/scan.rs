@@ -503,16 +503,26 @@ pub(crate) struct ParseGuard {
     /// The definitions (namespace, element local name, consumed attribute local names) this parse
     /// collects (empty: none are watched).
     watch: &'static [WatchSpec],
-    /// A watched definition element or one of its consumed attributes could not be resolved (or
-    /// was skipped inside an unresolved `AlternateContent` subtree), so the collected set cannot
-    /// establish an absence.
+    /// A watched element or consumed attribute could not be read.
     unresolved: bool,
+    /// A reference in the collected region may supply additional facts.
+    opaque_reference: bool,
 }
 
 impl ParseGuard {
     /// Create a new parse guard with the given event and depth limits.
     pub(crate) fn new(max_events: usize, max_depth: usize) -> ParseGuard {
-        ParseGuard { max_events, max_depth, events: 0, depth: 0, exhausted: false, reason: None, watch: &[], unresolved: false }
+        ParseGuard {
+            max_events,
+            max_depth,
+            events: 0,
+            depth: 0,
+            exhausted: false,
+            reason: None,
+            watch: &[],
+            unresolved: false,
+            opaque_reference: false,
+        }
     }
 
     /// Name the definition elements (and their consumed attributes) this parse collects: one of
@@ -522,9 +532,26 @@ impl ParseGuard {
         self
     }
 
-    /// Whether a watched definition element could not be collected because its namespace is unresolved.
+    /// Whether unresolved XML may conceal facts in the collected region.
     pub(crate) fn unresolved(&self) -> bool {
-        self.unresolved
+        self.unresolved || self.opaque_reference
+    }
+
+    pub(crate) fn definition_loss(&self, definition: &str) -> String {
+        if self.opaque_reference {
+            "contains an unexpanded entity reference in the collection".to_string()
+        } else {
+            format!("has {definition} whose namespace is not resolved")
+        }
+    }
+
+    /// An opaque replacement within the collected region may contain a definition.
+    /// Established MC branches are outside that region, even if they contain references.
+    fn auxiliary_event<'a>(&mut self, event: quick_xml::Result<Event<'a>>, alt: &AltSuppress) -> quick_xml::Result<Event<'a>> {
+        if self.depth > 0 && alt.depth == 0 && matches!(&event, Ok(Event::GeneralRef(_))) {
+            self.opaque_reference = true;
+        }
+        event
     }
 
     /// Count one event; returns `false` once a budget is spent, before another event is read.
@@ -739,12 +766,10 @@ impl UnresolvedNs {
 enum AltOpen {
     /// Element is outside any MC or unresolved `AlternateContent` subtree.
     Process,
-    /// Element is or lies inside an established `mc:AlternateContent` subtree, or is the
-    /// unresolved `AlternateContent` wrapper element itself (an empty wrapper leaves nothing
-    /// unresolved).
-    SkipSilent,
-    /// Element is a descendant inside an unresolved `AlternateContent` subtree.
-    SkipUnresolvedChild,
+    /// Element is or lies inside an established `mc:AlternateContent` subtree.
+    SkipMc,
+    /// Element is or lies inside an unresolved `AlternateContent` subtree.
+    SkipUnresolved,
 }
 
 /// Frame kind pushed on [`AltSuppress`] for each open `Start` element.
@@ -823,23 +848,23 @@ impl AltSuppress {
                     self.depth += 1;
                     self.frames.push(AltFrame::Mc);
                 }
-                AltOpen::SkipSilent
+                AltOpen::SkipMc
             }
             AltKind::Unresolved => {
                 if !empty {
                     self.unresolved_depth += 1;
                     self.frames.push(AltFrame::Unresolved);
                 }
-                AltOpen::SkipSilent
+                if self.depth > 0 { AltOpen::SkipMc } else { AltOpen::SkipUnresolved }
             }
             AltKind::NotAlt => {
                 if !empty {
                     self.frames.push(AltFrame::Normal);
                 }
                 if self.depth > 0 {
-                    AltOpen::SkipSilent
+                    AltOpen::SkipMc
                 } else if self.unresolved_depth > 0 {
-                    AltOpen::SkipUnresolvedChild
+                    AltOpen::SkipUnresolved
                 } else {
                     AltOpen::Process
                 }
@@ -4347,8 +4372,10 @@ fn aux_open<'a>(
     }
     let id = resolve_elem(res, e.name());
     match alt.open(&id, e, empty) {
-        AltOpen::SkipSilent => return Some(AuxOpen::Skip),
-        AltOpen::SkipUnresolvedChild => {
+        AltOpen::SkipMc => return Some(AuxOpen::Skip),
+        AltOpen::SkipUnresolved => {
+            // An unresolved wrapper alone contains no definition. Only a skipped
+            // definition element or an opaque replacement can hide one.
             if guard.watch.iter().any(|spec| spec.elem == id.local && (id.unknown.is_some() || id.local_w(spec.ns))) {
                 guard.unresolved = true;
             }
@@ -4412,7 +4439,7 @@ pub(crate) fn parse_numbering(text: &str, cap: usize, guard: &mut ParseGuard) ->
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
@@ -4537,7 +4564,7 @@ pub(crate) fn parse_style_num_ids(text: &str, cap: usize, guard: &mut ParseGuard
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
@@ -4612,7 +4639,7 @@ pub(crate) fn parse_style_ids(text: &str, cap: usize, guard: &mut ParseGuard) ->
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
@@ -4693,7 +4720,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => {
                 // An unclosed style, or any unbalanced frame, means the
@@ -4859,7 +4886,7 @@ fn parse_part_names(text: &str, cap: usize, guard: &mut ParseGuard, ns: &str, el
                 }
             }
         };
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => {
                 if depth != 0 {
@@ -4938,7 +4965,7 @@ pub(crate) fn parse_attached_schemas(text: &str, cap: usize, guard: &mut ParseGu
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
@@ -5013,7 +5040,7 @@ pub(crate) fn parse_custom_xml_schemas(text: &str, cap: usize, guard: &mut Parse
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return (Vec::new(), false),
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
@@ -5092,7 +5119,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
@@ -5169,7 +5196,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
         if !guard.tick() {
             break;
         }
-        match reader.read_event_into(&mut buf) {
+        match guard.auxiliary_event(reader.read_event_into(&mut buf), &alt) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {

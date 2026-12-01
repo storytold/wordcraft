@@ -3310,7 +3310,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_STYLES);
         let parsed = entry.decoded.as_deref().map(|text| scan::parse_style_ids(text, cap, &mut guard));
         if !guard.exhausted() && guard.unresolved() {
-            acc.note(format!("{} has a style definition whose namespace is not resolved; style-reference absence was not checked", entry.name));
+            acc.note(format!("{} {}; style-reference absence was not checked", entry.name, guard.definition_loss("a style definition")));
             acc.set_incomplete();
             per_owner.push(None);
             continue;
@@ -3450,6 +3450,10 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
         acc.set_incomplete();
         return;
     };
+    if guard.unresolved() {
+        acc.note(format!("{part} contains an unresolved reference; the style vocabulary may be incomplete"));
+        acc.set_incomplete();
+    }
     if capped {
         acc.note(format!("{part} exceeded the {cap}-entry budget; later style definitions were not recorded"));
         acc.set_incomplete();
@@ -3560,6 +3564,10 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
         acc.set_incomplete();
         return;
     };
+    if guard.unresolved() {
+        acc.note(format!("{part} contains an unresolved reference; the name collection for {rule} may be incomplete"));
+        acc.set_incomplete();
+    }
     if capped {
         acc.note(format!("{part} exceeded the {cap}-entry budget; later names were not recorded"));
         acc.set_incomplete();
@@ -3705,7 +3713,7 @@ fn process_numbering_part(pkg: &Package, xml: &XmlScan, name: &str, cap: usize, 
     let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_NUMBERING);
     let defs = scan::parse_numbering(text, cap, &mut guard);
     if !guard.exhausted() && guard.unresolved() {
-        acc.note(format!("{name} has a numbering definition whose namespace is not resolved; list numbering absence was not checked"));
+        acc.note(format!("{name} {}; list numbering absence was not checked", guard.definition_loss("a numbering definition")));
         acc.set_incomplete();
         return None;
     }
@@ -3783,6 +3791,10 @@ fn report_style_num_refs(
         acc.note(format!("{styles_name} does not parse; style numbering references were not checked"));
         return;
     };
+    if guard.unresolved() {
+        acc.note(format!("{styles_name} contains an unresolved reference; the style numbering references may be incomplete"));
+        acc.set_incomplete();
+    }
     if capped {
         acc.note(format!("{styles_name} exceeded the {cap}-entry budget; later numbering references were not recorded"));
         acc.set_incomplete();
@@ -4027,7 +4039,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     };
     let unresolved = guard.unresolved();
     if unresolved {
-        acc.note(format!("{name} has a commentEx definition whose namespace is not resolved; commentEx definition absence was not checked"));
+        acc.note(format!("{name} {}; commentEx definition absence was not checked", guard.definition_loss("a commentEx definition")));
         acc.set_incomplete();
     }
     if ext.capped {
@@ -4069,7 +4081,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     let (ids, capped) = parsed?;
     let unresolved = guard.unresolved();
     if unresolved {
-        acc.note(format!("{name} has a commentId definition whose namespace is not resolved; commentsIds definition absence was not checked"));
+        acc.note(format!("{name} {}; commentsIds definition absence was not checked", guard.definition_loss("a commentId definition")));
         acc.set_incomplete();
     }
     if capped {
@@ -4182,10 +4194,7 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_ATTACHED_SCHEMAS);
         let parsed = scan::parse_attached_schemas(text, cap, &mut guard);
         if parsed.is_some() && !guard.exhausted() && guard.unresolved() {
-            acc.note(format!(
-                "{} has an attached-schema element whose namespace is not resolved; attached-schema absence was not checked",
-                entry.name
-            ));
+            acc.note(format!("{} {}; attached-schema absence was not checked", entry.name, guard.definition_loss("an attached-schema element")));
             acc.set_incomplete();
             per_owner.push(None);
             continue;
@@ -4232,6 +4241,10 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             acc.note(format!("{} exceeded the XML {} budget; custom XML schema references were not checked", e.name, guard.budget()));
             acc.set_incomplete();
             continue;
+        }
+        if guard.unresolved() {
+            acc.note(format!("{} contains an unresolved reference; the custom XML schema references may be incomplete", e.name));
+            acc.set_incomplete();
         }
         if capped {
             acc.note(format!("{} exceeded the {cap}-entry budget; later schema references were not recorded", e.name));
