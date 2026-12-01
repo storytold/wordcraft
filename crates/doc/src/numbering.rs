@@ -379,8 +379,7 @@ impl Numbering {
     /// The definition of list `num`'s `level`, taking any level override on the list instance first.
     pub fn level(&self, num: u32, level: u8) -> Option<&Level> {
         let n = self.num(num)?;
-        let abs = self.abstract_of(num)?;
-        level_for(n, abs, level)
+        n.level(self.abstract_of(num), level)
     }
     /// The previous numbering definition cached in `w:numberingChange`'s `w:original`
     /// (ECMA-376 Part 1 §17.3.1.19 / Part 4 §14.7.1.2): one `%level:value:format:text` segment per level the label shows.
