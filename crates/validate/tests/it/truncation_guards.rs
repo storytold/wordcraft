@@ -1219,3 +1219,39 @@ fn case_variant_duplicate_preserves_the_scanned_owners_ct_mismatch() {
         }
     }
 }
+
+#[test]
+fn settings_default_has_the_same_discovery_coverage_as_an_override() {
+    let mut bookmarks = format!(r#"<w:hdr {NS}><w:p>"#);
+    for i in 0..16_381 {
+        bookmarks.push_str(&format!(r#"<w:bookmarkStart w:id="{i}" w:name="b{i}"/><w:bookmarkEnd w:id="{i}"/>"#));
+    }
+    bookmarks.push_str("</w:p></w:hdr>");
+    for position in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for enabled in [true, false] {
+            let mut entries = vec![
+                (
+                    "[Content_Types].xml".into(),
+                    common::content_types_xml(
+                        &[("bin", "application/octet-stream"), ("settings", common::CT_SETTINGS)],
+                        &[("/word/header.xml", common::CT_HEADER)],
+                    ),
+                ),
+                ("_rels/.rels".into(), common::package_rels_xml()),
+                ("word/document.xml".into(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".into(), common::rels_xml("")),
+                ("word/header.xml".into(), bookmarks.as_bytes().to_vec()),
+            ];
+            push_bin_fillers(&mut entries, ENTRY_LIMIT - 5);
+            let flag = if enabled { "<w:uiCompat97to2003/>" } else { "" };
+            entries.insert(position - 1, ("word/compat.settings".into(), format!("<w:settings {NS}>{flag}</w:settings>").into_bytes()));
+            let report = validate_bytes(&stored_zip(&entries));
+            assert_eq!(report.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), enabled && position <= ENTRY_LIMIT, "{report:?}");
+            assert_eq!(
+                report.coverage_notes.iter().any(|note| note.contains("settings part discovery was incomplete")),
+                position > ENTRY_LIMIT,
+                "{position}: {report:?}"
+            );
+        }
+    }
+}

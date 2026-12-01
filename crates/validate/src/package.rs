@@ -396,6 +396,7 @@ pub(crate) struct Package {
     collapsed_names_lower: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
+    settings_in_entry_suffix: bool,
     pub rels: Vec<RelsPart>,
     /// Case-insensitive index of `rels` by part name, built once at load time.
     rels_index: HashMap<String, RelIndices>,
@@ -747,6 +748,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
 
+    // Use the reader's indexed name inventory: bodies outside the entry
+    // budget can still be classified by their effective manifest content type.
+    let settings_in_entry_suffix =
+        zip.file_names().skip(limit).any(|name| !name.ends_with(['/', '\\']) && content_types.of(name) == Some(SETTINGS_CONTENT_TYPE));
     let mut rels = load_rels(&entries, acc);
     align_targets_with_entries(&entries, &mut rels, !entries_truncated && !unknown_unreadable);
 
@@ -835,6 +840,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         collapsed_names_lower,
         content_types,
         content_types_present,
+        settings_in_entry_suffix,
         rels,
         rels_index,
         main,
@@ -872,7 +878,8 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => pkg.observed_main.as_deref(),
     };
     if pkg.entries_truncated {
-        matches!(entry_by_name(pkg, "_rels/.rels"), Resolution::Unknown(_))
+        pkg.settings_in_entry_suffix
+            || matches!(entry_by_name(pkg, "_rels/.rels"), Resolution::Unknown(_))
             || observed_or_main.is_some_and(|m| {
                 let want = rels_part_name(m);
                 matches!(entry_by_name(pkg, &want), Resolution::Unknown(_))
