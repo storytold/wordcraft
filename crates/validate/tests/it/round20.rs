@@ -1,9 +1,7 @@
 //! Round 20 binding H6 probes; raw metadata is patched only in synthetic ZIP headers.
 #![allow(dead_code)]
-#[path = "../common/raw_zip.rs"]
-mod raw_zip;
 use crate::common::*;
-use raw_zip::Record;
+use crate::raw_zip::Record;
 use std::io::{Cursor, Write};
 use wordcraft_validate::{Report, Severity, Verdict, validate_bytes, validate_path};
 
@@ -302,7 +300,7 @@ fn h6_p15_duplicate_package_rels_unproven_main() {
     }
 }
 #[test]
-fn h6_p10_malformed_main_survivor_keeps_positive_finding() {
+fn h6_p10_malformed_main_twin_cannot_supply_a_body_finding() {
     let mut d = Doc::minimal();
     d.remove("word/document.xml");
     d.remove("word/_rels/document.xml.rels");
@@ -310,23 +308,18 @@ fn h6_p10_malformed_main_survivor_keeps_positive_finding() {
     d.set("_rels/.rels", rels_xml(&edge("main", "officeDocument", "word/dü.xml")));
     let good = document_xml("<w:p/>");
     let bad = format!(r#"<w:document {NS}><w:body><w:p>"#);
-    let reports = [false, true].map(|reverse| {
-        let mut base = records(Doc { entries: d.entries.clone() });
-        let mut pair = vec![Record::new("word/dü.xml", 0x800, &good), Record::new(b"word/d\x81.xml", 0, bad.as_bytes())];
-        if reverse {
-            pair.reverse();
-        }
-        base.extend(pair);
-        let report = validate_bytes(&zipit(&base));
-        assert_eq!(report.verdict, Verdict::Fail);
-        exact_rules(&report, if reverse { &["PKG-DUP-ENTRY"] } else { &["PKG-DUP-ENTRY", "XML-MALFORMED"] });
-        assert!(report.checks_run.contains(&"XML-MALFORMED"));
-        if !reverse {
-            assert_eq!(report.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap().part.as_deref(), Some("word/dü.xml"));
-        }
-        report
-    });
-    stable(&reports[0], &reports[1]);
+    let reports = duplicate_orders(
+        records(Doc { entries: d.entries.clone() }),
+        vec![Record::new("word/dü.xml", 0x800, &good), Record::new(b"word/d\x81.xml", 0, bad.as_bytes())],
+        &["word/dü.xml"],
+        &[],
+    );
+    assert_eq!(reports[0], reports[1]);
+    d.set("word/dü.xml", bad);
+    let unique = validate_bytes(&d.build());
+    let finding = unique.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap();
+    assert_eq!(finding.part.as_deref(), Some("word/dü.xml"));
+    assert_eq!(finding.severity, Severity::Corrupt);
 }
 
 #[test]

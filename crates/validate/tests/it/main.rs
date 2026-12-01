@@ -1,8 +1,11 @@
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/raw_zip.rs"]
+mod raw_zip;
 
 mod ambiguous_sources;
 mod entry_point_profiles;
+mod identity_roles;
 mod owner_roles;
 mod partial_glossary_discovery;
 mod partial_root_discovery;

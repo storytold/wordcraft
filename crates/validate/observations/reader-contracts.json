@@ -504,6 +504,11 @@
           },
           {
             "attributes": [],
+            "name": "unresolved_owners",
+            "type": "std::collections::BTreeSet < OwnerId >"
+          },
+          {
+            "attributes": [],
             "name": "memberships_complete",
             "type": "bool"
           }

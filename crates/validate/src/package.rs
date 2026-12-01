@@ -86,14 +86,25 @@ pub(crate) struct Entry {
     pub content_unavailable: bool,
 }
 
+/// Content-type declaration state for one Override part name or Default extension.
+/// Order-independent: agreeing duplicate declarations keep `established` at their common value
+/// (still reported by `CT-DUP-OVERRIDE`/`CT-DUP-DEFAULT`), while any disagreeing declaration
+/// clears `established` and intersects `all_xml`.
+struct DeclaredType {
+    /// Unambiguous content type, or `None` when disagreeing declarations conflict.
+    established: Option<String>,
+    /// Whether every recorded declaration for this key denotes XML text.
+    all_xml: bool,
+}
+
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
-    overrides: HashMap<String, String>,
+    overrides: HashMap<String, DeclaredType>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
-    defaults: HashMap<String, String>,
+    defaults: HashMap<String, DeclaredType>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -101,8 +112,8 @@ pub(crate) struct ContentTypes {
 }
 
 impl ContentTypes {
-    /// The effective content type of `part` (a package path, leading `/` ignored).
-    pub fn of(&self, part: &str) -> Option<&str> {
+    /// Resolve the selecting Override (else Default when complete) record for `part`.
+    fn declaration_of(&self, part: &str) -> Option<&DeclaredType> {
         observation_contract! {
             rules: "-";
             collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
@@ -113,15 +124,37 @@ impl ContentTypes {
         }
 
         let part = part.trim_start_matches('/').to_ascii_lowercase();
-        if let Some(t) = self.overrides.get(&part) {
-            return Some(t);
+        if let Some(decl) = self.overrides.get(&part) {
+            return Some(decl);
         }
         // An unexamined Override can supersede any recorded Default.
         if self.incomplete {
             return None;
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.defaults.get(ext).map(String::as_str)
+        self.defaults.get(ext)
+    }
+
+    /// The established effective content type of `part` (a package path, leading `/` ignored).
+    /// Returns `None` when the selecting declaration has disagreeing values so declaration
+    /// order never decides a role or measured grade. Agreeing duplicates keep their common value.
+    pub fn of(&self, part: &str) -> Option<&str> {
+        self.declaration_of(part).and_then(|decl| decl.established.as_deref())
+    }
+
+    /// Whether `part` has at least one matching Override or Default declaration, even if conflicted.
+    pub fn has_declaration(&self, part: &str) -> bool {
+        self.declaration_of(part).is_some()
+    }
+
+    /// Whether the selecting declaration for `part` has disagreeing (conflicted) values.
+    pub fn is_conflicted(&self, part: &str) -> bool {
+        self.declaration_of(part).is_some_and(|decl| decl.established.is_none())
+    }
+
+    /// Whether every recorded declaration for `part`'s selecting key denotes XML text (order-independent).
+    pub fn is_xml(&self, part: &str) -> bool {
+        self.declaration_of(part).is_some_and(|decl| decl.all_xml)
     }
 }
 
@@ -159,6 +192,9 @@ pub(crate) struct Rel {
     /// Resolved package path for internal targets; `None` for external ones.
     pub target_abs: Option<String>,
     pub external: bool,
+    /// Whether this declaration carries non-empty required OPC attributes (`Id`, `Type`, `Target`)
+    /// so it is applicable for traversal and role conferral.
+    pub applicable: bool,
 }
 
 /// Bind lexical relationship IDs consistently: the first declaration in XML order wins.
@@ -232,18 +268,25 @@ pub(crate) struct RelsPart {
 /// Everything loaded from a package once.
 pub(crate) struct Package {
     pub entries: Vec<Entry>,
-    /// Decoded, leading-slash-trimmed names with unexamined competing records.
-    pub collapsed_names: HashSet<String>,
+    /// OPC name keys with competing directory records.
+    pub name_collisions: HashSet<String>,
+    /// The ZIP reader omitted at least one record for an XML part from its index.
+    pub unindexed_xml_records: bool,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
     pub rels: Vec<RelsPart>,
     pub main: Resolution<String>,
+    /// A uniquely declared main relationship scope whose named body has a known twin.
+    pub main_declaration_owner: Option<String>,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
     pub roots_ambiguous: bool,
-    /// Lowercased names of parts reachable from the package root.
+    /// Lowercased names of parts reachable from the package root or an established owner.
     pub reachable: HashSet<String>,
+    /// Lowercased names of existing eligible owner roots established affirmatively by the package
+    /// (resolved main, resolved glossary, or an unambiguous glossary-content-typed part).
+    pub established_owners: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -260,7 +303,7 @@ pub(crate) struct Package {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -279,6 +322,12 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let limit = zip.len().min(limits.entries);
+    let (cd, directory_note) = reader_checked_directory(bytes, &zip, acc.limits.entries);
+    let name_collisions = collect_name_collisions(cd.as_ref(), (0..limit).filter_map(|i| zip.name_for_index(i)));
+    if !name_collisions.is_empty() {
+        acc.set_incomplete();
+    }
+
     let mut entries = Vec::new();
     let mut total: u64 = 0;
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
@@ -289,7 +338,14 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
         // the same index, so the recovered name can never disagree with the entry that failed.
         let name = zip.name_for_index(i).map(|n| n.trim_start_matches('/').to_string());
-        let mut f = match zip.by_index(i) {
+        if let Some(name) = &name
+            && is_identity_unresolved(&name_collisions, name)
+        {
+            // Keep the name in the inventory without reading either competing body.
+            entries.push(blank_entry(name.clone(), false));
+            continue;
+        }
+        let f = match zip.by_index(i) {
             Ok(f) => f,
             Err(_) => {
                 let described = match &name {
@@ -315,60 +371,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 continue;
             }
         };
-        let name = f.name().trim_start_matches('/').to_string();
-        if f.is_dir() {
-            entries.push(blank_entry(name, true));
-            continue;
-        }
-        let size = f.size();
-        if size > limits.part_bytes {
-            acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
-            acc.set_incomplete();
-            entries.push(blank_entry(name, false));
-            continue;
-        }
-        if total.saturating_add(size) > limits.total_bytes {
-            acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
-            acc.set_incomplete();
-            entries.push(blank_entry(name, false));
-            continue;
-        }
-        let remaining_total = limits.total_bytes.saturating_sub(total);
-        let read_cap = limits.part_bytes.min(remaining_total);
-        let mut buf = Vec::with_capacity(size.min(read_cap).min(1 << 20) as usize);
-        match (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
-            Ok(_) if buf.len() as u64 > limits.part_bytes => {
-                total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-            Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
-                total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-            Ok(_) => {
-                total = total.saturating_add(buf.len() as u64);
-                entries.push(text_entry(name, buf));
-            }
-            Err(_) => {
-                // Count partially decompressed bytes from corrupt streams against the package
-                // decompression budget so repeated failing entries cannot exceed total_bytes.
-                total = total.saturating_add(buf.len() as u64);
-                // Any part whose content could not be read leaves the run INCOMPLETE: a check that
-                // depended on it could not run. (This subsumes the old main-part special case.)
-                acc.note(format!("part {name} could not be decompressed and was not checked"));
-                acc.set_incomplete();
-                entries.push(blank_entry(name, false));
-            }
-        }
+        entries.push(load_entry_body(f, &mut total, acc));
     }
 
-    let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
+    let directory_disagreement = directory_note.is_some();
     unknown_unreadable |= directory_disagreement;
-    if directory_disagreement {
+    if let Some(note) = directory_note {
+        acc.note(note.to_string());
         // The reader may have retained an arbitrary decoded-name twin. Even a
         // source-local finding would attribute that record's contents to an
         // unproven part identity, so do not inspect the selected bodies.
@@ -377,7 +386,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (unindexed, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -392,8 +401,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.add("PKG-NO-CONTENT-TYPES", None, "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string());
     }
     let mut content_types = ContentTypes { incomplete: !content_types_present && entries_truncated, ..ContentTypes::default() };
+    let ct_unresolved = is_identity_unresolved(&name_collisions, "[Content_Types].xml");
+    content_types.incomplete |= ct_unresolved;
     let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
-    if let Some(e) = ct_at.and_then(|i| entries.get(i))
+    if !ct_unresolved
+        && let Some(e) = ct_at.and_then(|i| entries.get(i))
         && let Some(text) = &e.decoded
         && parse_content_types(text, &mut content_types, limits.entries, &mut ct_guard)
     {
@@ -414,27 +426,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
 
-    let rels = load_rels(&entries, acc);
-
-    // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
-    // supporting or story part with an unconventional name still has its checks run (H5). The
-    // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
-    // role.
-    let xml_parts = classified_xml_parts(&entries, &content_types, &rels);
-    for e in entries.iter_mut().filter(|e| !e.is_dir) {
-        if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
-            continue;
-        }
-        if xml_parts.contains(&e.name.to_ascii_lowercase()) {
-            decode_entry(e);
-        }
-    }
+    let rels = load_rels(&entries, &name_collisions, acc);
 
     acc.ran("PKG-NO-MAIN");
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
-    let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
-    let main_ambiguous = package_rels_collapsed || competing_targets(package_rels, is_office_document_relationship);
-    let main_loss = match (package_rels_collapsed, main_ambiguous) {
+    let package_rels_unresolved = is_identity_unresolved(&name_collisions, "_rels/.rels");
+    let main_ambiguous = package_rels_unresolved || competing_targets(package_rels, is_office_document_relationship);
+    let main_loss = match (package_rels_unresolved, main_ambiguous) {
         (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
         (false, true) => Some(
             "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
@@ -445,13 +443,22 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.note(note.to_string());
         acc.set_incomplete();
     }
-    let main = package_rels
-        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
-        .and_then(|r| r.target_abs.as_deref())
-        .and_then(|t| canonical(&entries, t));
+    let main_target = package_rels
+        .and_then(|rp| rp.rels.iter().find(|r| r.applicable && !r.external && is_office_document_relationship(&r.kind)))
+        .and_then(|r| r.target_abs.as_deref());
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
-    let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
+    let main = match main_target {
+        Some(name) => resolve_part_name(&name_collisions, name, canonical(&entries, name), discovery_complete),
+        None => Resolution::discovered(None, discovery_complete),
+    };
+    let main = main_selection(main, package_rels_unresolved, main_ambiguous, discovery_complete);
+    // The single officeDocument declaration names the same relationship namespace regardless
+    // of which body appears first. That can select independent supporting sources without
+    // promoting the unresolved body to an established root or traversing it for part roles.
+    let main_declaration_owner = main_target
+        .filter(|name| discovery_complete && !main_ambiguous && is_eligible_rel_owner(name) && is_identity_unresolved(&name_collisions, name))
+        .map(str::to_owned);
     if matches!(main, Resolution::Absent) {
         acc.add("PKG-NO-MAIN", None, no_main_message(package_rels));
     }
@@ -462,7 +469,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable)
+        glossary_part(&entries, &name_collisions, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable)
     };
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
@@ -475,25 +482,92 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let reachable = reachability(&rels, main_name);
+    let established_owners = established_owner_roots(&entries, &name_collisions, &content_types, main_name, &glossary);
+    let reachable = reachability(&entries, &rels, &name_collisions, main_name, &established_owners);
+
+    // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
+    // supporting or story part with an unconventional name still has its checks run (H5). The
+    // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
+    // role from a reached or established-owner relationships part.
+    let xml_parts = classified_xml_parts(&entries, &content_types, &rels, &name_collisions, &reachable, &established_owners);
+    for e in entries.iter_mut().filter(|e| !e.is_dir) {
+        if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
+            continue;
+        }
+        if xml_parts.contains(&part_name_key(&e.name)) {
+            decode_entry(e);
+        }
+    }
+    let unindexed_xml_records = unindexed.iter().any(|name| xml_parts.contains(&part_name_key(name)));
     Some(Package {
         entries,
-        collapsed_names,
+        name_collisions,
+        unindexed_xml_records,
         content_types,
         content_types_present,
         rels,
         main,
+        main_declaration_owner,
         glossary,
         roots_ambiguous,
         reachable,
+        established_owners,
         xml_parts,
         entries_truncated,
         identity_incomplete: unknown_unreadable,
     })
 }
 
-fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambiguous: bool, discovery_complete: bool) -> Resolution<String> {
-    if package_rels_collapsed {
+/// Read one established entry while charging decompression against the package budget.
+fn load_entry_body(mut file: zip::read::ZipFile<'_, Cursor<&[u8]>>, total: &mut u64, acc: &mut Acc) -> Entry {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "readable archive entry with an unambiguous name";
+        loss: "unavailable entry bytes or per-part or package decompression budget";
+        fallback: "retain the name as present with unavailable content";
+        package_loss: "independent";
+    }
+
+    let name = file.name().trim_start_matches('/').to_owned();
+    if file.is_dir() {
+        return blank_entry(name, true);
+    }
+    let limits = acc.limits;
+    let size = file.size();
+    if size > limits.part_bytes {
+        acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
+        acc.set_incomplete();
+        return blank_entry(name, false);
+    }
+    if total.saturating_add(size) > limits.total_bytes {
+        acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+        acc.set_incomplete();
+        return blank_entry(name, false);
+    }
+
+    let read_cap = limits.part_bytes.min(limits.total_bytes.saturating_sub(*total));
+    let mut buf = Vec::with_capacity(size.min(read_cap).min(1 << 20) as usize);
+    let read = (&mut file).take(read_cap.saturating_add(1)).read_to_end(&mut buf);
+    // Charge even partial bytes from a corrupt stream against the package budget.
+    *total = total.saturating_add(buf.len() as u64);
+    let note = match read {
+        Ok(_) if buf.len() as u64 > limits.part_bytes => {
+            format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes)
+        }
+        Ok(_) if *total > limits.total_bytes => {
+            format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes)
+        }
+        Ok(_) => return text_entry(name, buf),
+        Err(_) => format!("part {name} could not be decompressed and was not checked"),
+    };
+    acc.note(note);
+    acc.set_incomplete();
+    blank_entry(name, false)
+}
+
+fn main_selection(main: Resolution<String>, package_rels_unresolved: bool, main_ambiguous: bool, discovery_complete: bool) -> Resolution<String> {
+    if package_rels_unresolved {
         Resolution::Unknown("_rels/.rels is duplicated")
     } else if main_ambiguous {
         Resolution::Ambiguous("distinct official targets compete")
@@ -502,7 +576,7 @@ fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambig
         // may select a competing document owner.
         Resolution::Unknown("officeDocument selection was not fully examined")
     } else {
-        Resolution::discovered(main, discovery_complete)
+        main
     }
 }
 
@@ -537,10 +611,17 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
 
 /// Select the main document's official glossary target, else the unique glossary-content-typed
 /// part. Multiple fallback candidates are unknown selection, never a ZIP-order tie-break.
-fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: Option<&str>, entries_complete: bool) -> Resolution<String> {
+fn glossary_part(
+    entries: &[Entry],
+    name_collisions: &HashSet<String>,
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    main: Option<&str>,
+    entries_complete: bool,
+) -> Resolution<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*3,field.rels*1";
+        collections: "field.incomplete*3,field.rels*1,type.HashSet*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -557,11 +638,15 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
             return Resolution::Unknown("glossaryDocument relationships were not fully examined");
         }
         if let Some(rp) = rp
-            && let Some(r) = rp.rels.iter().find(|r| !r.external && r.role.kind() == Some("glossaryDocument"))
+            && let Some(r) = rp.rels.iter().find(|r| r.applicable && !r.external && r.role.kind() == Some("glossaryDocument"))
             && let Some(t) = &r.target_abs
-            && let Some(name) = canonical(entries, t)
         {
-            return Resolution::One(name);
+            // With no observed target, keep looking for the typed fallback below.
+            // A known competing body, however, makes the official selection unresolved.
+            let target = resolve_part_name(name_collisions, t, canonical(entries, t), true);
+            if !matches!(target, Resolution::Absent) {
+                return target;
+            }
         }
     }
     let mut candidates = entries.iter().filter(|e| !e.is_dir && ct.of(&e.name) == Some(GLOSSARY_CONTENT_TYPE));
@@ -579,7 +664,7 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
     if candidates.next().is_some() {
         return Resolution::Ambiguous("multiple glossary-content-typed fallback candidates compete");
     }
-    Resolution::One(first.name.clone())
+    resolve_part_name(name_collisions, &first.name, Some(first.name.clone()), entries_complete)
 }
 
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
@@ -643,7 +728,104 @@ pub(crate) fn is_xml_content_type(ct: &str) -> bool {
 /// Whether a part is XML text (a part the XML pass decodes and parses).
 pub(crate) fn is_text_part(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
-    l.ends_with(".xml") || l.ends_with(".rels")
+    l.ends_with(".xml") || is_rels_part(&l)
+}
+
+/// Whether `name` is an OPC relationships part by the part-naming rule (ISO/IEC 29500-2 §6.5.2.3):
+/// immediate parent directory `_rels` and filename ending in `.rels` (`_rels/.rels` or
+/// `[<dir>/]_rels/<source>.rels`). A bare `.rels` suffix on an ordinary part such as
+/// `word/owner.rels` does not establish relationships-part metadata identity.
+pub(crate) fn is_rels_part(name: &str) -> bool {
+    let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    let Some((dir, file)) = lower.rsplit_once('/') else {
+        return false;
+    };
+    let parent = dir.rsplit_once('/').map_or(dir, |(_, seg)| seg);
+    parent == "_rels" && file.ends_with(".rels")
+}
+
+/// OPC names compare case-insensitively in ASCII and ignore the ZIP spelling's leading slash.
+fn part_name_key(name: &str) -> String {
+    name.trim_start_matches('/').to_ascii_lowercase()
+}
+
+/// Resolve one part identity. A known twin prevents any body from establishing identity.
+fn resolve_part_name<T>(name_collisions: &HashSet<String>, name: &str, candidate: Option<T>, complete: bool) -> Resolution<T> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "part identity under exact, ASCII-case and leading-slash equivalence";
+        loss: "competing directory records or incomplete identity discovery";
+        fallback: "known twins yield Unknown; absence requires complete discovery";
+        package_loss: "independent";
+    }
+
+    if name_collisions.contains(&part_name_key(name)) {
+        Resolution::Unknown("part name has competing ZIP records")
+    } else {
+        Resolution::discovered(candidate, complete)
+    }
+}
+
+/// Check identity when the caller already has a named candidate.
+fn is_identity_unresolved(name_collisions: &HashSet<String>, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "identity of one observed package record";
+        loss: "competing directory records";
+        fallback: "withhold evidence from a named record with a known twin";
+        package_loss: "independent";
+    }
+
+    !matches!(resolve_part_name(name_collisions, name, Some(()), true), Resolution::One(()))
+}
+
+pub(crate) fn part_name_is_unambiguous(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.name_collisions*1";
+        scope: "identity of one observed package record";
+        loss: "competing directory records";
+        fallback: "withhold evidence from a named record with a known twin";
+        package_loss: "independent";
+    }
+
+    !is_identity_unresolved(&pkg.name_collisions, name)
+}
+
+/// Find known twins in each bounded inventory independently; both may list the same record.
+fn collect_name_collisions<'a>(dir: Option<&CentralDirectory>, reader_names: impl Iterator<Item = &'a str>) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.decoded_names*1,type.HashSet*4";
+        scope: "known competing records in the ZIP directory and observed reader inventories";
+        loss: "unexamined records outside either bounded inventory";
+        fallback: "record positive collisions only";
+        package_loss: "independent";
+    }
+
+    let mut collisions = HashSet::new();
+    let mut names = HashSet::new();
+    let mut record = |seen: &mut HashSet<String>, name: &str| {
+        if !name.ends_with('/') {
+            let key = part_name_key(name);
+            if !seen.insert(key.clone()) {
+                collisions.insert(key);
+            }
+        }
+    };
+    if let Some(dir) = dir {
+        for name in &dir.decoded_names {
+            record(&mut names, name);
+        }
+    }
+    // The inventories overlap, so start a fresh set before counting reader records.
+    names.clear();
+    for name in reader_names {
+        record(&mut names, name);
+    }
+    collisions
 }
 
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
@@ -673,12 +855,19 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 
 /// The single classification of XML parts (J4), used by loading, decoding and `check_xml`: a part
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
-/// relationship part, or a part reached through a recognised XML relationship role. Returns the
-/// lowercased names.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart]) -> HashSet<String> {
+/// relationship part, or a part reached through a recognised XML relationship role from a reached
+/// or established-owner relationships part. Returns the lowercased names.
+fn classified_xml_parts(
+    entries: &[Entry],
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    name_collisions: &HashSet<String>,
+    reachable: &HashSet<String>,
+    established_owners: &HashSet<String>,
+) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.HashSet*5";
+        collections: "field.rels*1,type.HashSet*8";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -687,8 +876,12 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
 
     let mut role_targets: HashSet<String> = HashSet::new();
     for rp in rels {
+        if !is_rels_reached_in(reachable, established_owners, name_collisions, &rp.name) {
+            continue;
+        }
         for r in &rp.rels {
-            if is_xml_relationship_kind(&r.kind)
+            if r.applicable
+                && is_xml_relationship_kind(&r.kind)
                 && let Some(t) = &r.target_abs
             {
                 role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
@@ -702,11 +895,135 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     let mut set: HashSet<String> = HashSet::from(["[content_types].xml".to_string()]);
     for e in entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
-        if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
+        if ct.is_xml(&e.name) || is_rels_part(&e.name) || role_targets.contains(&l) {
             set.insert(l);
         }
     }
     set
+}
+
+/// Whether a part path is eligible to act as a relationship owner (excludes `[Content_Types].xml`
+/// and OPC relationships parts, which OPC does not allow to own relationships).
+pub(crate) fn is_eligible_rel_owner(name: &str) -> bool {
+    let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    lower != "[content_types].xml" && !is_rels_part(&lower)
+}
+
+/// Collect existing eligible owner roots affirmatively established by the package's own records
+/// (resolved main, resolved glossary, and any entry with an unambiguous glossary content type).
+fn established_owner_roots(
+    entries: &[Entry],
+    name_collisions: &HashSet<String>,
+    ct: &ContentTypes,
+    main: Option<&str>,
+    glossary: &Resolution<String>,
+) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*4";
+        scope: "existing eligible owner roots affirmatively established by resolved selection or unambiguous manifest content type";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "positive establishment only; conflicted or absent records never establish an owner";
+        package_loss: "independent";
+    }
+
+    let existing: HashSet<String> =
+        entries.iter().filter(|e| !e.is_dir && !is_identity_unresolved(name_collisions, &e.name)).map(|e| e.name.to_ascii_lowercase()).collect();
+    let mut owners = HashSet::new();
+    let glossary_name = match glossary {
+        Resolution::One(name) => Some(name.as_str()),
+        Resolution::Absent => None,
+        Resolution::Ambiguous(_) => None,
+        Resolution::Unknown(_) => None,
+    };
+    for root in [main, glossary_name].into_iter().flatten() {
+        let lower = root.trim_start_matches('/').to_ascii_lowercase();
+        if existing.contains(&lower) && is_eligible_rel_owner(&lower) {
+            owners.insert(lower);
+        }
+    }
+    for e in entries.iter().filter(|e| !e.is_dir && !is_identity_unresolved(name_collisions, &e.name)) {
+        if ct.of(&e.name) == Some(GLOSSARY_CONTENT_TYPE) {
+            let lower = e.name.to_ascii_lowercase();
+            if is_eligible_rel_owner(&lower) {
+                owners.insert(lower);
+            }
+        }
+    }
+    owners
+}
+
+/// Whether `name` is a non-metadata part reachable from `_rels/.rels` or an established owner
+/// through existing eligible owners via applicable relationships.
+fn is_part_reached_in(reachable: &HashSet<String>, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "positive reachability from _rels/.rels or an established owner through existing eligible parts";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "positive reachability only; unreached or unknown parts never receive reached-part roles";
+        package_loss: "independent";
+    }
+
+    let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    is_eligible_rel_owner(&lower) && reachable.contains(&lower)
+}
+
+/// Whether `rels_name` is `_rels/.rels` or belongs to an existing eligible part that is reachable
+/// or affirmatively established as an owner, and is not duplicated/collapsed in the archive.
+fn is_rels_reached_in(reachable: &HashSet<String>, established_owners: &HashSet<String>, name_collisions: &HashSet<String>, rels_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*3";
+        scope: "positive reachability or affirmative establishment of a non-collapsed relationships part's eligible owner";
+        loss: "source unavailable, malformed, or duplicated/collapsed; XML event/depth budget; category allocation cap";
+        fallback: "positive reachability or owner establishment only; orphan, unreached, or collapsed relationships parts never confer roles";
+        package_loss: "independent";
+    }
+
+    if is_identity_unresolved(name_collisions, rels_name) {
+        return false;
+    }
+    if rels_name.eq_ignore_ascii_case("_rels/.rels") {
+        return true;
+    }
+    let Some(owner) = crate::rels_owner_name(rels_name) else {
+        return false;
+    };
+    let lower = owner.trim_start_matches('/').to_ascii_lowercase();
+    rels_name.eq_ignore_ascii_case(&rels_part_name(&owner))
+        && is_eligible_rel_owner(&lower)
+        && (reachable.contains(&lower) || established_owners.contains(&lower))
+}
+
+/// Whether `name` is an existing non-metadata part reachable via applicable relationships from
+/// `_rels/.rels` or an established owner.
+pub(crate) fn is_part_reached(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.reachable*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    is_part_reached_in(&pkg.reachable, name)
+}
+
+/// Whether `rels_name` is `_rels/.rels` or belongs to an existing eligible part that is reachable
+/// or affirmatively established as an owner, and is not duplicated/collapsed in the archive.
+pub(crate) fn is_rels_reached(pkg: &Package, rels_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.name_collisions*1,field.established_owners*1,field.reachable*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    is_rels_reached_in(&pkg.reachable, &pkg.established_owners, &pkg.name_collisions, rels_name)
 }
 
 /// Whether `name` is an XML part, by the classification stored on the package (J4).
@@ -752,10 +1069,10 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
 }
 
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
+fn check_duplicate_entries<'a>(dir: Option<&'a CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<&'a str>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*4,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -773,17 +1090,23 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
     };
     acc.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    for n in &dir.decoded_names {
-        *counts.entry(n.trim_start_matches('/')).or_default() += 1;
+    let mut indexed = HashSet::new();
+    let mut unindexed = HashSet::new();
+    let mut excess = 0;
+    for name in &dir.decoded_names {
+        *counts.entry(name.trim_start_matches('/')).or_default() += 1;
+        // The reader omits exact decoded repeats only. Slash-equivalent records
+        // still appear separately in its index.
+        if !indexed.insert(name.as_str()) {
+            excess += 1;
+            unindexed.insert(name.as_str());
+        }
     }
-    let excess = counts.values().map(|c| c.saturating_sub(1) as u64).sum();
     let mut dups: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
     dups.sort_unstable();
-    let mut collapsed_names = HashSet::new();
     for n in dups {
         acc.add("PKG-DUP-ENTRY", None, format!("the entry {n} appears more than once in the archive"));
         acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
-        collapsed_names.insert(n.to_string());
     }
     let unexplained = directory_residual(dir.total, unique_count, excess, dir.truncated).is_some_and(|n| n != 0);
     if unexplained {
@@ -805,7 +1128,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         ));
         acc.set_incomplete();
     }
-    (collapsed_names, unexplained)
+    (unindexed, unexplained)
 }
 
 /// A complete directory must account for every reader entry and decoded duplicate.
@@ -982,8 +1305,7 @@ fn reader_checked_directory<'a>(
     bytes: &'a [u8],
     zip: &zip::ZipArchive<Cursor<&[u8]>>,
     limit: usize,
-    acc: &mut Acc,
-) -> (Option<CentralDirectory<'a>>, bool) {
+) -> (Option<CentralDirectory<'a>>, Option<&'static str>) {
     let selection = find_eocd(bytes);
     let cd = selection.as_ref().and_then(|selected| central_directory(bytes, limit, selected));
     let structural_disagreement = selection.as_ref().is_some_and(|selected| {
@@ -997,15 +1319,18 @@ fn reader_checked_directory<'a>(
     if structural_disagreement || cd.as_ref().is_some_and(|dir| !dir.consistent || !directory_matches_reader(dir, zip)) {
         // A different directory or an inconsistent count can invent duplicates even when
         // decoded names and the residual agree. No finding may rely on those identities.
-        acc.note("the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped".to_string());
-        (None, true)
+        (
+            None,
+            Some(
+                "the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped",
+            ),
+        )
     } else if cd.is_none() {
         // Retain the unsupported-layout path, including trailing data and prepended stubs.
         // Unknown multiplicity can conceal a competing source, so suppress absence too.
-        acc.note("the zip central directory could not be parsed; duplicate entry names were not checked".to_string());
-        (None, true)
+        (None, Some("the zip central directory could not be parsed; duplicate entry names were not checked"))
     } else {
-        (cd, false)
+        (cd, None)
     }
 }
 
@@ -1231,7 +1556,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
                 if decoded_trimmed.ends_with('/') {
                     continue;
                 }
-                groups.entry(decoded_trimmed.to_ascii_lowercase()).or_default().push((decoded_trimmed, trim_leading_slash(raw)));
+                groups.entry(part_name_key(decoded_trimmed)).or_default().push((decoded_trimmed, trim_leading_slash(raw)));
             }
             groups
                 .into_values()
@@ -1245,7 +1570,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
         None => {
             let mut groups: HashMap<String, Vec<&str>> = HashMap::new();
             for e in entries.iter().filter(|e| !e.is_dir) {
-                groups.entry(e.name.to_ascii_lowercase()).or_default().push(e.name.as_str());
+                groups.entry(part_name_key(&e.name)).or_default().push(e.name.as_str());
             }
             groups
                 .into_values()
@@ -1264,13 +1589,13 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
 }
 
 /// Parse all `.rels` relationship parts within the package entries up to configured resource limits.
-fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
+fn load_rels(entries: &[Entry], name_collisions: &HashSet<String>, acc: &mut Acc) -> Vec<RelsPart> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1,parser.parse_rels*1,type.Vec*3";
+        collections: "field.entries*1,parser.parse_rels*1,type.HashSet*1,type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        loss: "source unavailable, malformed, or duplicated/collapsed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; withhold declarations from collapsed relationship records; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
@@ -1278,10 +1603,17 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
     let limits = acc.limits;
     let mut rels = Vec::new();
     for e in entries.iter().filter(|e| !e.is_dir) {
-        if !e.name.to_ascii_lowercase().ends_with(".rels") {
+        if !is_rels_part(&e.name) {
             continue;
         }
         let Some(dir) = rels_dir(&e.name) else { continue };
+        if is_identity_unresolved(name_collisions, &e.name) {
+            // Competing ZIP records cannot supply a relationship inventory. Preserve the
+            // incomplete source so dependent absence checks still see the loss.
+            acc.set_incomplete();
+            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, inventory_complete: false });
+            continue;
+        }
         let Some(text) = &e.decoded else {
             // An unreadable declaration source disables relationship-dependent joins too.
             acc.note(format!("{} declarations could not be read; dependent absence checks were skipped", e.name));
@@ -1315,14 +1647,15 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
 
 /// The source directory of a `.rels` part, or `None` when it is not a relationship part.
 pub(crate) fn rels_dir(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    if lower == "_rels/.rels" {
-        return Some(String::new());
+    let trimmed = name.trim_start_matches('/');
+    if !is_rels_part(trimmed) {
+        return None;
     }
-    if let Some(i) = lower.rfind("/_rels/") {
-        return Some(name.get(..i).unwrap_or("").to_string());
+    let (dir, _) = trimmed.rsplit_once('/')?;
+    match dir.rsplit_once('/') {
+        Some((parent, _)) => Some(parent.to_string()),
+        None => Some(String::new()),
     }
-    lower.starts_with("_rels/").then(String::new)
 }
 
 /// The `.rels` part name that holds `part`'s relationships.
@@ -1354,14 +1687,14 @@ fn canonical(entries: &[Entry], name: &str) -> Option<String> {
 pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1";
+        collections: "field.entries*1,field.name_collisions*1";
         scope: "package entry identity and stored spelling; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
-        fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
+        fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown, including known twins";
         package_loss: "independent";
     }
 
-    Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)
+    resolve_part_name(&pkg.name_collisions, name, canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)
 }
 
 /// The entry at `name` (case-insensitive, leading `/` ignored), with entry-identity completeness.
@@ -1369,15 +1702,17 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1";
+        collections: "field.entries*1,field.name_collisions*1";
         scope: "package entry identity and retained entry reference; named unreadable entries remain present";
         loss: "archive entry cap or unreadable entry with unrecoverable identity; named byte/decode loss preserves presence";
-        fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown";
+        fallback: "One for observed identity; Absent only after complete entry discovery; otherwise Unknown, including known twins";
         package_loss: "independent";
     }
 
     let n = name.trim_start_matches('/');
-    Resolution::discovered(
+    resolve_part_name(
+        &pkg.name_collisions,
+        name,
         pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
         !pkg.entries_truncated && !pkg.identity_incomplete,
     )
@@ -1407,43 +1742,82 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
     }
 }
 
-/// Compute the set of lowercased package part paths reachable from the package relationships root and main document.
-fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
+/// Compute the set of lowercased existing package part paths reachable via applicable
+/// relationships from `_rels/.rels`, the main document, and any affirmatively established owner
+/// roots. Metadata parts (`[Content_Types].xml`, `.rels`) are never traversed as owners.
+fn reachability(
+    entries: &[Entry],
+    rels: &[RelsPart],
+    name_collisions: &HashSet<String>,
+    main: Option<&str>,
+    established_owners: &HashSet<String>,
+) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
+        collections: "field.rels*2,type.HashMap*1,type.HashSet*7,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        loss: "source unavailable, malformed, or duplicated/collapsed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; never traverse collapsed relationship records; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    let existing: HashSet<String> =
+        entries.iter().filter(|e| !e.is_dir && !is_identity_unresolved(name_collisions, &e.name)).map(|e| e.name.to_ascii_lowercase()).collect();
     let by_name: HashMap<String, usize> = rels.iter().enumerate().map(|(i, r)| (r.name.to_ascii_lowercase(), i)).collect();
     let mut seen = HashSet::new();
     seen.insert("[content_types].xml".to_string());
     seen.insert("_rels/.rels".to_string());
     let mut queue: Vec<String> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
-    for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
-        for r in &rp.rels {
-            if let Some(t) = &r.target_abs {
-                seen.insert(t.to_ascii_lowercase());
-                queue.push(t.clone());
+    if !is_identity_unresolved(name_collisions, "_rels/.rels") {
+        for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
+            for r in &rp.rels {
+                if r.applicable
+                    && let Some(t) = &r.target_abs
+                {
+                    let lower = t.trim_start_matches('/').to_ascii_lowercase();
+                    if existing.contains(&lower) && is_eligible_rel_owner(&lower) {
+                        seen.insert(lower);
+                        queue.push(t.clone());
+                    }
+                }
             }
         }
     }
     if let Some(m) = main {
-        queue.push(m.to_string());
+        let lower = m.trim_start_matches('/').to_ascii_lowercase();
+        if existing.contains(&lower) && is_eligible_rel_owner(&lower) {
+            seen.insert(lower);
+            queue.push(m.to_string());
+        }
+    }
+    // Traverse outgoing relationships of affirmatively established owners (such as a glossary
+    // established by a unique manifest override) without conferring incoming reachability on an
+    // unlinked owner part itself.
+    for owner in established_owners {
+        if existing.contains(owner) && is_eligible_rel_owner(owner) {
+            queue.push(owner.clone());
+        }
     }
     while let Some(part) = queue.pop() {
-        if !visited.insert(part.to_ascii_lowercase()) {
+        let lower_part = part.trim_start_matches('/').to_ascii_lowercase();
+        if !is_eligible_rel_owner(&lower_part) || !visited.insert(lower_part) {
             continue;
         }
-        if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
+        let rels_name = rels_part_name(&part);
+        if is_identity_unresolved(name_collisions, &rels_name) {
+            continue;
+        }
+        if let Some(i) = by_name.get(&rels_name.to_ascii_lowercase()) {
             for r in &rels[*i].rels {
-                if let Some(t) = &r.target_abs {
-                    seen.insert(t.to_ascii_lowercase());
-                    queue.push(t.clone());
+                if r.applicable
+                    && let Some(t) = &r.target_abs
+                {
+                    let lower = t.trim_start_matches('/').to_ascii_lowercase();
+                    if existing.contains(&lower) && is_eligible_rel_owner(&lower) {
+                        seen.insert(lower);
+                        queue.push(t.clone());
+                    }
                 }
             }
         }
@@ -1913,9 +2287,20 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
+    let xml = is_xml_content_type(&value);
     let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
-    if map.insert(key.clone(), value).is_some() {
-        dups.insert(key);
+    match map.entry(key.clone()) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(DeclaredType { established: Some(value), all_xml: xml });
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            let decl = slot.get_mut();
+            if decl.established.as_deref() != Some(value.as_str()) {
+                decl.established = None;
+            }
+            decl.all_xml &= xml;
+            dups.insert(key);
+        }
     }
 }
 
@@ -1977,6 +2362,9 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     }
 
     let id = attr_plain(e, b"Id")?;
+    // OPC CT_Relationship/@Id is xsd:ID (ECMA-376 Part 2, Annex C). Collapsing XML
+    // whitespace can only produce an NCName if all the whitespace was at the ends.
+    let id = id.trim_matches([' ', '\t', '\r', '\n']);
     let kind = attr_plain(e, b"Type").unwrap_or_default();
     let target = attr_plain(e, b"Target").unwrap_or_default();
     // A value this walk could not read (an entity it does not expand) is unknown, not absent: neither the mode nor the
@@ -1987,10 +2375,32 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     if unread(b"TargetMode") || unread(b"Target") {
         return None;
     }
-    let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
-    let target_abs = (!external).then(|| resolve(dir, &target));
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external }, complete))
+    let mut chars = id.chars();
+    let id_valid = chars.next().is_some_and(ncname_start)
+        && chars.all(|c| ncname_start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}'));
+    if !id_valid {
+        return None;
+    }
+    let (external, mode_valid) = match attr_plain(e, b"TargetMode").as_deref() {
+        None | Some("Internal") => (false, true),
+        Some("External") => (true, true),
+        Some(_) => (false, false),
+    };
+    let applicable = !kind.trim().is_empty() && !target.trim().is_empty() && mode_valid;
+    let complete = applicable;
+    let target_abs = (!external && mode_valid).then(|| resolve(dir, &target));
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external, applicable }, complete))
+}
+
+/// XML 1.0 Fifth Edition §2.3 NameStartChar, with the colon excluded for NCName.
+fn ncname_start(c: char) -> bool {
+    matches!(c,
+        'A'..='Z' | '_' | 'a'..='z' | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}'
+        | '\u{F8}'..='\u{2FF}' | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}'
+        | '\u{200C}'..='\u{200D}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}'
+        | '\u{3001}'..='\u{D7FF}' | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+        | '\u{10000}'..='\u{EFFFF}'
+    )
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.

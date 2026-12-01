@@ -5,7 +5,8 @@ use crate::common::{CT_COMMENTS, CT_CUSTOM_PROPS, CT_GLOSSARY, CT_HEADER, Doc, N
 use wordcraft_validate::{Report, Verdict, validate_bytes};
 
 fn rel(kind: &str, target: &str) -> String {
-    format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
+    let id = target.replace("../", "up_").replace('/', "_");
+    format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
 }
 
 fn glossary(body: &str) -> String {

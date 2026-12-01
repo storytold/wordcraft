@@ -273,28 +273,28 @@ fn zip64_sentinel_cd_size_must_not_read_a_different_directory() {
     );
     let bad = format!(r#"<w:document {NS}><w:body><w:p>"#).into_bytes();
     let good = doc("<w:p/>");
-    let mut seen = Vec::new();
-    for reverse in [false, true] {
-        let mut pair = vec![Rec::new(b"word/d\x81.xml", 0, &bad), Rec::new("word/dü.xml", 0x800, &good)];
+    let metadata = [Rec::new("[Content_Types].xml", 0, &ct_xml), Rec::new("_rels/.rels", 0, pkg_rels("word/dü.xml"))];
+    let decoy = [metadata[0].clone(), metadata[1].clone(), Rec::new("word/dü.xml", 0x800, &good)];
+    let seen = [false, true].map(|reverse| {
+        let mut pair = [Rec::new(b"word/d\x81.xml", 0, &bad), Rec::new("word/dü.xml", 0x800, &good)];
         if reverse {
             pair.reverse();
         }
-        let mut real = vec![Rec::new("[Content_Types].xml", 0, &ct_xml), Rec::new("_rels/.rels", 0, pkg_rels("word/dü.xml"))];
-        real.extend(pair);
-        let decoy = vec![
-            Rec::new("[Content_Types].xml", 0, &ct_xml),
-            Rec::new("_rels/.rels", 0, pkg_rels("word/dü.xml")),
-            Rec::new("word/dü.xml", 0x800, &good),
-        ];
+        let real = [metadata[0].clone(), metadata[1].clone(), pair[0].clone(), pair[1].clone()];
         let report = validate_bytes(&build_decoy(&real, &decoy));
         assert_eq!(report.verdict, Verdict::Fail, "reverse={reverse}: {}", show(&report));
         assert_eq!(count(&report, "PKG-DUP-ENTRY"), 1, "{}", show(&report));
-        assert_eq!(count(&report, "XML-MALFORMED"), usize::from(reverse), "{}", show(&report));
-        assert_eq!(report.findings.len(), 1 + usize::from(reverse), "{}", show(&report));
+        assert_eq!(report.findings.len(), 1, "{}", show(&report));
         assert!(!ran(&report, "REF-NOTE"), "{}", show(&report));
-        seen.push((messages(&report, "PKG-DUP-ENTRY"), report.checks_run));
-    }
+        report
+    });
     assert_eq!(seen[0], seen[1]);
+
+    // A unique malformed body in the real directory still supplies its finding.
+    let real = [metadata[0].clone(), metadata[1].clone(), Rec::new(b"word/d\x81.xml", 0, &bad)];
+    let report = validate_bytes(&build_decoy(&real, &decoy));
+    assert_eq!(count(&report, "XML-MALFORMED"), 1, "{}", show(&report));
+    assert_eq!(report.findings.len(), 1, "{}", show(&report));
 }
 
 #[test]
