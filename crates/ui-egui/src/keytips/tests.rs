@@ -417,7 +417,7 @@ fn alt_then_q_opens_search() {
 
     // On non-macOS, a bare Alt tap followed by Q opens Search without typing into the document.
     if !cfg!(target_os = "macos") {
-        h.state_mut().chrome.search = false;
+        h.state_mut().chrome_open.search = false;
         let ctx = h.ctx.clone();
         h.state_mut().canvas.focus_page(&ctx);
         crate::test_harness::frame(&mut h);
@@ -437,7 +437,7 @@ fn alt_then_q_opens_search() {
     }
 
     // With Backstage open, Q does not open Search behind it.
-    h.state_mut().chrome.search = false;
+    h.state_mut().chrome_open.search = false;
     h.state_mut().run("ui.backstage", serde_json::json!({"value": true})).unwrap();
     crate::test_harness::frame(&mut h);
     assert!(h.state().ui.backstage, "Backstage is open");

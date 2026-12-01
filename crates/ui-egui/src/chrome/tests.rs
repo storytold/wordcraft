@@ -623,9 +623,9 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
     let child_vp = out.trees.iter().map(|(id, _)| *id).find(|id| *id != ViewportId::ROOT).expect("child viewport rendered");
 
     assert!(a.enter_window(win1));
-    let fit1 = a.chrome.status_fit.clone();
+    let fit1 = a.chrome_open.status_fit.clone();
     assert!(a.enter_window(win2));
-    let fit2 = a.chrome.status_fit.clone();
+    let fit2 = a.chrome_open.status_fit.clone();
 
     assert_eq!(fit1.step(), 0, "wide window stays at full controls step: {fit1:?}");
     assert!(fit2.step() >= 1, "narrow window compacts controls (step >= 1): {fit2:?}");
@@ -642,9 +642,9 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
     assert!(has_zoom_slider(&frame_out, ViewportId::ROOT), "child-focused frame: wide window keeps Zoom slider");
     assert!(!has_zoom_slider(&frame_out, child_vp), "child-focused frame: narrow window keeps compact controls");
     assert!(a.enter_window(win1));
-    assert_eq!(a.chrome.status_fit, fit1, "wide window 1 settled without changes");
+    assert_eq!(a.chrome_open.status_fit, fit1, "wide window 1 settled without changes");
     assert!(a.enter_window(win2));
-    assert_eq!(a.chrome.status_fit, fit2, "narrow window 2 settled without changes");
+    assert_eq!(a.chrome_open.status_fit, fit2, "narrow window 2 settled without changes");
 
     // 2. Direct single-pass inspection (`ctx.run_ui`): reuse `a` with one window, verify narrow (400 pt)
     // and wide (1200 pt) layouts settle to distinct steps and run in 1 pass with no immediate repaint loop.
@@ -669,12 +669,12 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
         };
         for _ in 0..4 {
             let (_, delay) = run_pass(app);
-            let step_ok = if expect_compact { app.chrome.status_fit.step() >= 1 } else { app.chrome.status_fit.step() == 0 };
+            let step_ok = if expect_compact { app.chrome_open.status_fit.step() >= 1 } else { app.chrome_open.status_fit.step() == 0 };
             if delay > Duration::ZERO && step_ok {
                 break;
             }
         }
-        let settled = app.chrome.status_fit.clone();
+        let settled = app.chrome_open.status_fit.clone();
         if expect_compact {
             assert!(settled.step() >= 1, "width {width}: settled at compact step: {settled:?}");
         } else {
@@ -683,7 +683,7 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
         let (passes, delay) = run_pass(app);
         assert_eq!(passes, 1, "width {width}: completed in 1 pass (no discard loop)");
         assert!(delay > Duration::ZERO, "width {width}: requested no immediate repaint (delay {delay:?})");
-        assert_eq!(app.chrome.status_fit, settled, "width {width}: status_fit remained unchanged");
+        assert_eq!(app.chrome_open.status_fit, settled, "width {width}: status_fit remained unchanged");
         settled
     };
 
