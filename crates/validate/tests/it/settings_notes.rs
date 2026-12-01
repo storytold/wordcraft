@@ -1,9 +1,7 @@
 //! Synthetic settings and notes packages built in memory with the shared DOCX builder.
 
-#[path = "../common/raw_zip.rs"]
-mod raw_zip;
-
 use crate::common::{CT_FOOTNOTES, CT_SETTINGS, Doc, NS, corrupt_entry_data, rels_xml};
+use crate::raw_zip;
 use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 const RULE: &str = "NOTE-PR-MISSING-PART";
@@ -124,6 +122,8 @@ fn skipped_alternate_settings_content_withholds_the_finding() {
 fn assert_colliding_records_withhold(doc: &Doc, part: &str, other: &[u8]) {
     let original = doc.get(part);
     for spelling in [part.to_string(), part.to_ascii_uppercase(), format!("/{part}")] {
+        // A slash alias can make the archive identities incomplete before owner selection runs.
+        let coverage = if spelling.starts_with('/') { format!("duplicate records for {part}") } else { "archive records compete".to_string() };
         for (first, second) in [(original, other), (other, original)] {
             let mut records: Vec<_> =
                 doc.entries.iter().map(|(name, data)| raw_zip::Record::new(name, 0, if name == part { first } else { data })).collect();
@@ -131,7 +131,7 @@ fn assert_colliding_records_withhold(doc: &Doc, part: &str, other: &[u8]) {
             let report = validate_bytes(&raw_zip::build(&records));
             assert_no_missing_part(&report, Verdict::Fail);
             assert!(report.findings.iter().any(|f| matches!(f.rule, "PKG-DUP-ENTRY" | "PKG-CASE-COLLISION")), "{report:?}");
-            assert!(report.coverage_notes.iter().any(|note| note.contains("archive records compete")), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|note| note.contains(&coverage)), "{spelling}: {report:?}");
         }
     }
 }
