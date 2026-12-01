@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::{CT_COMMENTS, CT_COMMENTS_EXT, CT_ENDNOTES, CT_FOOTNOTES, CT_HEADER, CT_SETTINGS, Doc, NS, rels_xml};
-use wordcraft_validate::{Report, Severity, Verdict, validate_bytes};
+use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 fn rel(kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
@@ -120,7 +120,18 @@ fn round9_notes_role_boundary_is_per_kind() {
                             "{report:?}"
                         );
                     }
-                    assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                    let expected_grade = if filled { (Severity::Warning, Evidence::Inferred) } else { (Severity::Error, Evidence::Observed) };
+                    assert!(report.findings.iter().any(|f| f.rule == "NOTE-PR-DANGLING" && (f.severity, f.evidence) == expected_grade), "{report:?}");
+                    // An orphan notes part cannot supply this owner. Its absence now has
+                    // measured impact even when unrelated relationship discovery is incomplete.
+                    let expected = if !filled {
+                        Verdict::Fail
+                    } else if mode == "complete" {
+                        Verdict::Pass
+                    } else {
+                        Verdict::Incomplete
+                    };
+                    assert_eq!(report.verdict, expected, "{report:?}");
                 }
             }
         }

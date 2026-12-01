@@ -478,9 +478,10 @@ pub(crate) const MOVE_RANGE_COUNT: RuleSpec = RuleSpec { id: "MOVE-RANGE-COUNT",
 /// consumers, so the rule reports at Error.
 pub(crate) const NOTE_PR_LISTING: RuleSpec = RuleSpec { id: "NOTE-PR-LISTING", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NOTE-PR-DANGLING`: a `footnotePr` / `endnotePr` listing names a note
-/// id that no footnote/endnote defines. Nothing documents Word loading or
-/// rejecting such a listing; it is dead configuration, reported at the
-/// lowest grade.
+/// id that no footnote/endnote defines. When the owner's corresponding notes
+/// part is established to be absent, Word for Windows refuses the package
+/// (#8262, bisection batches 24–25): Error/Observed. A missing id in a present
+/// part is not covered by that measurement and retains Warning/Inferred.
 pub(crate) const NOTE_PR_DANGLING: RuleSpec = RuleSpec { id: "NOTE-PR-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
 /// `STRUCT-DELTEXT`: a `w:t` inside `w:del`, or a `w:delText` outside one. Observed (web): lenient
 /// recovery, the text renders as a tracked deletion anyway, so Warning.
@@ -1990,7 +1991,7 @@ fn check_owner_note_pr(
 ) {
     observation_contract! {
         rules: "NOTE-PR-DANGLING,NOTE-PR-LISTING";
-        collections: "access.into_complete_set*2,access.missing*2,access.prefix*2,field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1,type.HashSet*3,type.Observed*3";
+        collections: "access.into_complete_set*2,access.missing*2,access.prefix*2,field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1,type.HashSet*3,type.Observed*4";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -2033,13 +2034,25 @@ fn check_owner_note_pr(
         if complete {
             let defined = Observed::complete(defs.iter().filter(|(_, part)| owned(part, role + 1)).map(|(id, _)| id.clone()).collect::<HashSet<_>>())
                 .into_complete_set();
-            for (id, _) in listings.iter().filter(|(_, part)| owned(part, 0)) {
+            for (id, part) in listings.iter().filter(|(_, part)| owned(part, 0)) {
                 if defined.as_ref().is_some_and(|set| set.missing(id)) {
-                    acc.add(
-                        "NOTE-PR-DANGLING",
-                        None,
-                        format!("a {note}Pr lists {note} id {id}, but no {note} with that id is defined for its owner"),
-                    );
+                    // The complete reverse join excludes unknown/ambiguous selections: only
+                    // here does an established owner's missing selected source prove absence.
+                    if selected.is_some_and(|sources| sources[role + 1].is_none()) {
+                        acc.add_graded(
+                            "NOTE-PR-DANGLING",
+                            Severity::Error,
+                            Evidence::Observed,
+                            Some(part.clone()),
+                            format!("a {note}Pr lists {note} id {id}, but its owner has no {note}s part"),
+                        );
+                    } else {
+                        acc.add(
+                            "NOTE-PR-DANGLING",
+                            None,
+                            format!("a {note}Pr lists {note} id {id}, but no {note} with that id is defined for its owner"),
+                        );
+                    }
                 }
             }
         }

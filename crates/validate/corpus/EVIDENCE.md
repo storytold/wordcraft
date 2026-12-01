@@ -4,6 +4,27 @@ One row per (fixture × consumer). An `observed` evidence grade in the checker
 traces to a row here. New consumers add rows; a result for one consumer is
 never silently promoted to a claim about another.
 
+## Settings references with no notes part — reported Windows oracle, 2026-12-01
+
+[Issue #8262](https://github.com/storytold/wordcraft/issues/8262) records
+control-gated Windows transplant bisection batches 24–25. The consumer is
+Word for Windows; the report does not specify its version. These are the
+reporter's observations, not a new consumer run performed for this change.
+
+| Shape | Reported outcome |
+|---|---|
+| Settings `footnotePr` lists only separator id −1; no footnotes part | refuses to open, HRESULT 0x800A16A0 |
+| Settings `endnotePr` lists references; no endnotes part | refuses to open |
+| Empty `footnotePr`, no references and no footnotes part | opens |
+| Same footnote settings with the notes part present, declared and document-related | opens |
+
+`NOTE-PR-DANGLING` therefore reports Error/Observed when an established
+owner's settings list a note and its corresponding notes part is proven
+absent. Missing IDs in an existing part were not measured and retain
+Warning/Inferred. Unknown, ambiguous or incomplete sources withhold the
+dependent conclusion. The regression packages are synthetic XML/ZIP
+fixtures assembled in `tests/it/settings_note_parts.rs`.
+
 **Consumer for the original calibration:** Word for the web (Microsoft 365 web
 build; exact build/version not exposed by the product UI).
 **Dates:** 2026-11-06. **Protocol:** file uploaded, opened, editing attempted
