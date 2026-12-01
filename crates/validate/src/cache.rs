@@ -1309,7 +1309,8 @@ mod tests {
         assert!(!small.insert(&blob, "p.xml", 1, 1, key, &f));
         assert_eq!((small.stats().inserts, small.stats().rejected), (0, 1));
         let roomy = PartCache::new();
-        assert!(!roomy.insert(&blob, "p.xml", 1, 1, key, &bloated(1_500_000)));
+        let over_fragment_cap = FRAGMENT_CAP / std::mem::size_of::<String>() + 1;
+        assert!(!roomy.insert(&blob, "p.xml", 1, 1, key, &bloated(over_fragment_cap)));
         let original = Arc::get_mut(&mut f).unwrap();
         assert!(original.scan.unknown_prefixes.capacity() >= 100_000);
         original.compact();
