@@ -61,6 +61,18 @@ pub(super) fn save_as(ui: &mut Ui, app: &mut WordApp) {
     heading(ui, "Save As");
     if let Some(error) = app.backstage_state.save_as_error.clone() {
         error_line(ui, &error);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !app.browser_saves()
+            && wordcraft_engine::io::needs_mail_merge_consent(&error)
+            && clicked(
+                &Button::new(label("Save a Word Copy Without Unusable Mail Merge…"))
+                    .id_salt("save-word-copy-without-unusable-mail-merge")
+                    .tooltip(tl!("Omits the unusable mail-merge settings from the copy. Your original document stays open.").to_owned())
+                    .show(ui),
+            )
+        {
+            app.save_word_copy_without_unusable_mail_merge();
+        }
     }
     if clicked(&Button::new(label("Browse…")).id_salt("save-as-browse").show(ui)) {
         app.save_as_dialog();

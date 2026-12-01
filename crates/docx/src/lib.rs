@@ -9,8 +9,8 @@ mod model_bridge;
 
 pub use craft_docx::{
     DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
-    WRONG_PASSWORD, XmlKind, check_password, check_protection_password, encrypt, encrypt_standard_for_tests, encrypt_with_spin_count, package_title,
-    protection_hash, sniff_xml,
+    WRONG_PASSWORD, WriteOptions, XmlKind, check_password, check_protection_password, encrypt, encrypt_standard_for_tests, encrypt_with_spin_count,
+    package_title, protection_hash, sniff_xml,
 };
 
 pub fn decrypt(bytes: &[u8], password: Option<&str>) -> Result<Vec<u8>, DocxError> {
@@ -81,8 +81,13 @@ pub fn write(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, DocxError> {
 
 /// Write a document with a specific package flavor.
 pub fn write_as(doc: &wordcraft_doc::Document, flavor: Flavor) -> Result<Vec<u8>, DocxError> {
+    write_as_with_options(doc, flavor, WriteOptions::default())
+}
+
+/// Write a Word package with an explicit policy for unusable mail-merge settings.
+pub fn write_as_with_options(doc: &wordcraft_doc::Document, flavor: Flavor, options: WriteOptions) -> Result<Vec<u8>, DocxError> {
     let shared = to_shared_model(doc)?;
-    craft_docx::write_as(&shared, flavor)
+    craft_docx::write_as_with_options(&shared, flavor, options)
 }
 
 /// Write a document as a Flat OPC XML file.

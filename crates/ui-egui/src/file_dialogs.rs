@@ -62,6 +62,9 @@ pub(crate) enum AfterPick {
     Picture,
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
+    /// Save a separate Word package after the user consents to omitting unusable mail merge.
+    #[cfg(not(target_arch = "wasm32"))]
+    WordCopyWithoutUnusableMailMerge { document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
@@ -346,6 +349,26 @@ impl WordApp {
                 }
                 r
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::WordCopyWithoutUnusableMailMerge { document } => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                if document != self.session.document_id() {
+                    return Err(tl!("The document for this save is no longer active.").to_owned());
+                }
+                let result = self.run("file.saveWordCopyWithoutUnusableMailMerge", json!({"path": path}));
+                match &result {
+                    Ok(_) => {
+                        self.clear_save_as_error();
+                        self.ui.backstage = false;
+                        if let Some(ctx) = self.ctx.clone() {
+                            self.canvas.focus_page(&ctx);
+                        }
+                        self.status(crate::i18n::fmt(tl!("Saved Word copy to {path}"), &[("path", &interface_path(&path))]));
+                    }
+                    Err(error) => self.fail_save_as(error),
+                }
+                result
+            }
             AfterPick::SaveAs { after, document } => {
                 // The document it was for may wait behind another one: it is shown and saved.
                 if document != self.session.document_id() {
@@ -393,6 +416,21 @@ impl WordApp {
     /// Ask where to save, then save there (File › Save As).
     pub fn save_as_dialog(&mut self) {
         let _ = self.save_as(AfterSave::Nothing);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_word_copy_without_unusable_mail_merge(&mut self) {
+        let name = self.default_save_name();
+        let path = std::path::Path::new(&name);
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(&name);
+        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("docx").to_ascii_lowercase();
+        let ext = if wordcraft_engine::io::is_word_package(&ext) { ext.as_str() } else { "docx" };
+        let copy = crate::i18n::fmt(tl!("{name} - Copy"), &[("name", stem)]);
+        let req = PickRequest::save("document")
+            .file_name(format!("{copy}.{ext}"))
+            .save_as(true)
+            .filter(tl!("Word packages"), &["docx", "docm", "dotx", "dotm"]);
+        let _ = self.ask_file(req, AfterPick::WordCopyWithoutUnusableMailMerge { document: self.session.document_id() });
     }
 
     /// A plain Save As (Backstage's Browse…, AutoSave) failed to write: say so on the status bar,

@@ -52,6 +52,11 @@ pub fn is_word_package(ext: &str) -> bool {
     wordcraft_docx::Flavor::from_ext(ext).is_some()
 }
 
+/// Does the Word package writer require explicit consent to omit unusable mail-merge settings?
+pub fn needs_mail_merge_consent(error: &str) -> bool {
+    error.starts_with(&wordcraft_docx::DocxError::MailMerge(String::new()).to_string())
+}
+
 /// How a copy in another format is written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
@@ -73,6 +78,8 @@ pub struct ExportOptions {
     /// face can draw, a picture that is missing or can't be decoded); else the save fails with
     /// `strict: …` (#6005). Ignored for other formats.
     pub strict: bool,
+    /// Explicit consent to omit unusable mail-merge settings when writing a Word copy.
+    pub discard_unusable_mail_merge: bool,
 }
 
 /// A document password: wiped from memory when dropped, never printed (`Debug` shows `***`).
@@ -932,6 +939,12 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, _region: &wo
 
 pub fn save_path(path: &std::path::Path, doc: &Document) -> Result<(), String> {
     save_path_with(path, doc, None, &ExportOptions::default())
+}
+
+/// Check whether a new save would replace the currently open path, including aliases.
+pub(crate) fn save_path_matches(path: &std::path::Path, source: &std::path::Path) -> Result<bool, String> {
+    crate::file_access::check_write(&path.to_string_lossy())?;
+    Ok(path == source || std::fs::canonicalize(source).ok().is_some_and(|source| std::fs::canonicalize(path).is_ok_and(|dest| dest == source)))
 }
 
 /// [`save_path`], encrypted with `password` as [`save_bytes_with`] does.

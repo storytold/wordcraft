@@ -378,6 +378,33 @@ fn a_failed_save_as_says_so_and_keeps_the_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn explicit_word_copy_keeps_the_active_path_and_unsaved_edits() {
+    let dir = scratch("word-copy");
+    let original = dir.join("original.docx");
+    let copy = dir.join("copy.docx");
+    let (mut app, files) = async_app();
+    typed(&mut app);
+    app.run("file.save", json!({"path": original.to_string_lossy()})).unwrap();
+    let original_bytes = std::fs::read(&original).unwrap();
+    app.run("text.insert", json!({"text": " Revised."})).unwrap();
+    let edited = body_text(&app);
+
+    app.save_word_copy_without_unusable_mail_merge();
+    answer(&files, None);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["cancelled"], true);
+    assert!(!copy.exists());
+    app.save_word_copy_without_unusable_mail_merge();
+    assert_eq!(request(&files, 1).file_name.as_deref(), Some("original - Copy.docx"));
+    answer(&files, Some(&copy.to_string_lossy()));
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["copy"], true);
+    assert_eq!(app.session.path.as_deref(), Some(original.as_path()));
+    assert!(app.session.dirty);
+    assert_eq!(std::fs::read(original).unwrap(), original_bytes);
+    assert_eq!(saved_text(&copy), edited);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The AutoSave switch's own Save As goes through the same `AfterPick::SaveAs` arm as
 /// Backstage's, under `AfterSave::AutoSave`: a write failure there must reach the status bar
 /// too, and AutoSave must stay off rather than claim coverage it doesn't have.
