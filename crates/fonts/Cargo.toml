@@ -20,5 +20,6 @@ wuff = { workspace = true }
 brotli-decompressor = { workspace = true }
 unicode-bidi = { workspace = true }
 unicode-script = { workspace = true }
+unicode-normalization = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }

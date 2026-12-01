@@ -1525,13 +1525,77 @@ fn stale_postscript_and_mac_local_names_do_not_hijack_parent() {
     let _ = std::fs::remove_dir_all(ps_local_dir);
 }
 
+fn file_match_win_id1s(path: &Path, targets: &[&str], found: &mut [bool]) {
+    use crate::fontdb::names::COLOR_BITMAP_TABLES;
+    use crate::ui_fallback::OUTLINE_TABLES;
+    use skrifa::raw::TableProvider;
+    let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"));
+    if !is_font {
+        return;
+    }
+    let Some(mut reader) = crate::fontdb::names::TableReader::open(path) else { return };
+    for face in 0..reader.faces.len() {
+        if !OUTLINE_TABLES.iter().chain(&COLOR_BITMAP_TABLES).any(|t| reader.locate(face, t).is_some()) {
+            continue;
+        }
+        let Some(at) = reader.locate(face, b"name") else { continue };
+        let Some(name_bytes) = reader.read(at, 1 << 20) else { continue };
+        let font_bytes = mini_font(&[(*b"name", name_bytes)]);
+        let Ok(font) = skrifa::FontRef::new(&font_bytes) else { continue };
+        let Ok(table) = font.name() else { continue };
+        let data = table.string_data();
+        for rec in table.name_record().iter().filter(|r| r.platform_id() == 3 && r.name_id() == StringId::FAMILY_NAME && r.language_id() == 0x0409) {
+            let Ok(decoded) = rec.string(data) else { continue };
+            let text: String = decoded.chars().collect();
+            let trimmed = text.trim();
+            for (slot, target) in found.iter_mut().zip(targets) {
+                if !*slot && trimmed == *target {
+                    *slot = true;
+                }
+            }
+            if found.iter().all(|&ok| ok) {
+                return;
+            }
+        }
+    }
+}
+
+fn host_has_font_id1s<const N: usize>(targets: [&str; N]) -> [bool; N] {
+    let mut found = [false; N];
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = system_font_dirs().into_iter().map(|d| (d, 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited.insert(canon) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 8 {
+                    stack.push((path, depth + 1));
+                }
+            } else {
+                file_match_win_id1s(&path, &targets, &mut found);
+                if found.iter().all(|&ok| ok) {
+                    return found;
+                }
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn installed_th_sarabun_it9_resolves_and_shapes_thai_digits() {
-    let db = FontDb::global();
-    if !db.has_family("TH SarabunIT๙") {
+    let [has_it9, has_psk] = host_has_font_id1s(["TH SarabunIT๙", "TH SarabunPSK"]);
+    if !has_it9 {
         eprintln!("skipped: TH SarabunIT๙ is not installed on this host");
         return;
     }
+    let db = FontDb::global();
+    assert!(db.has_family("TH SarabunIT๙"), "TH SarabunIT๙ is installed on host but Wordcraft discovery missed it");
     let it9 = crate::word::resolve("TH SarabunIT๙", false, false);
     assert!(!it9.substituted, "TH SarabunIT๙ must resolve without substitution");
     assert_eq!(it9.face.family, "TH SarabunIT๙");
@@ -1548,7 +1612,8 @@ fn installed_th_sarabun_it9_resolves_and_shapes_thai_digits() {
     assert!(!outline_ascii_2.elements().is_empty());
     assert_eq!(outline_ascii_2.elements(), outline_thai_2.elements(), "TH SarabunIT๙ must draw ASCII '2' with Thai '๒' outline");
 
-    if db.has_family("TH SarabunPSK") {
+    if has_psk {
+        assert!(db.has_family("TH SarabunPSK"), "TH SarabunPSK is installed on host but Wordcraft discovery missed it");
         let psk = crate::word::resolve("TH SarabunPSK", false, false);
         assert!(!psk.substituted, "TH SarabunPSK must resolve without substitution");
         assert_eq!(psk.face.family, "TH SarabunPSK");
@@ -1566,9 +1631,9 @@ fn installed_th_sarabun_it9_resolves_and_shapes_thai_digits() {
     }
 }
 
-fn synthetic_var_font_no_id17(id1: &str, id16: &str) -> Vec<u8> {
+fn synthetic_var_font_no_id17_with_id2(id1: &str, id2: &str, id16: &str, instances: (&str, &str)) -> Vec<u8> {
     let mut records: Vec<(u16, u16, &str)> =
-        vec![(0x0409, 1, id1), (0x0409, 2, "Regular"), (0x0409, 4, id1), (0x0409, 16, id16), (0x0409, 256, "Light"), (0x0409, 257, "Regular")];
+        vec![(0x0409, 1, id1), (0x0409, 2, id2), (0x0409, 4, id1), (0x0409, 16, id16), (0x0409, 256, instances.0), (0x0409, 257, instances.1)];
     records.sort_by_key(|&(l, id, _)| (l, id));
     let mut name = vec![0, 0];
     name.extend_from_slice(&(records.len() as u16).to_be_bytes());
@@ -1597,6 +1662,10 @@ fn synthetic_var_font_no_id17(id1: &str, id16: &str) -> Vec<u8> {
         fvar.extend_from_slice(&(w << 16).to_be_bytes());
     }
     mini_font(&[(*b"fvar", fvar), (*b"name", name)])
+}
+
+fn synthetic_var_font_no_id17(id1: &str, id16: &str) -> Vec<u8> {
+    synthetic_var_font_no_id17_with_id2(id1, "Regular", id16, ("Light", "Regular"))
 }
 
 #[test]
@@ -1753,4 +1822,261 @@ fn abbreviation_guards_reject_shorter_or_hyphenated_forks_and_keep_omitted_id17_
         (3, 1, 0x0409, 17, "Regular"),
     ]);
     assert_eq!(stale_semilight.postscript, None);
+}
+
+#[test]
+fn canonical_nfc_family_matching_and_mac_local_targets() {
+    let parse_one = |records: &[(u16, u16, u16, u16, &str)]| {
+        let bytes = with_name_records("SourceSans3-Regular.ttf", records);
+        let font = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+        let faces = crate::fontdb::names::font_faces(&font, 0);
+        assert_eq!(faces.len(), 1);
+        faces.into_iter().next().unwrap()
+    };
+
+    // Canonical NFC equivalence: NFD id1 matches NFC id16, and NFD prefix matches NFC id16.
+    let nfc_exact = parse_one(&[
+        (3, 1, 0x0409, 1, "Cafe\u{0301} Sans"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Café Sans"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!((nfc_exact.family.as_str(), nfc_exact.style.as_str()), ("Café Sans", "Regular"));
+
+    let nfc_prefix = parse_one(&[
+        (3, 1, 0x0409, 1, "Cafe\u{0301} Sans Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Café Sans"),
+        (3, 1, 0x0409, 17, "Light"),
+    ]);
+    assert_eq!((nfc_prefix.family.as_str(), nfc_prefix.style.as_str()), ("Café Sans", "Light"));
+
+    // Distinct Thai tone marks still stay separate under NFC.
+    let thai_tone = parse_one(&[(3, 1, 0x0409, 1, "ก่า"), (3, 1, 0x0409, 2, "Regular"), (3, 1, 0x0409, 16, "กา"), (3, 1, 0x0409, 17, "Regular")]);
+    assert_eq!(thai_tone.family, "ก่า");
+
+    // Mac localizations on distinct id16 and id1 targets both survive.
+    let mac_both = parse_one(&[
+        (1, 0, 0, 1, "Example Sans Light"),
+        (1, 0, 1, 1, "Exemple Sans Leger"),
+        (1, 0, 0, 16, "Example Sans"),
+        (1, 0, 1, 16, "Exemple Sans"),
+        (3, 1, 0x0409, 1, "Example Sans Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Example Sans"),
+        (3, 1, 0x0409, 17, "Light"),
+    ]);
+    assert_eq!(mac_both.family, "Example Sans");
+    assert!(mac_both.local.iter().any(|n| n.lang == "fr" && n.name == "Exemple Sans" && n.english == "Example Sans"));
+    assert!(mac_both.local.iter().any(|n| n.lang == "fr" && n.name == "Exemple Sans Leger" && n.english == "Example Sans Light"));
+
+    // Unicode French on id16 overrides Mac French on id16, while Mac French on id1 still survives.
+    let unicode_beats_mac = parse_one(&[
+        (1, 0, 0, 1, "Example Sans Light"),
+        (1, 0, 1, 1, "Exemple Sans Leger"),
+        (1, 0, 0, 16, "Example Sans"),
+        (1, 0, 1, 16, "Exemple Sans Mac"),
+        (3, 1, 0x0409, 1, "Example Sans Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Example Sans"),
+        (3, 1, 0x0409, 17, "Light"),
+        (3, 1, 0x040C, 16, "Exemple Sans Win"),
+    ]);
+    assert!(unicode_beats_mac.local.iter().any(|n| n.name == "Exemple Sans Win" && n.english == "Example Sans"));
+    assert!(!unicode_beats_mac.local.iter().any(|n| n.name == "Exemple Sans Mac"));
+    assert!(unicode_beats_mac.local.iter().any(|n| n.lang == "fr" && n.name == "Exemple Sans Leger" && n.english == "Example Sans Light"));
+}
+
+#[test]
+fn round2_typographic_guards_and_fork_postscript_aliases() {
+    let parse_with_loaded = |records: &[(u16, u16, u16, u16, &str)]| {
+        let bytes = with_name_records("SourceSans3-Regular.ttf", records);
+        let font = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+        let faces = crate::fontdb::names::font_faces(&font, 0);
+        assert_eq!(faces.len(), 1);
+        let found = faces.into_iter().next().unwrap();
+        let loaded = crate::fontdb::names::make_face(
+            crate::fontdb::face::FontBytes::Owned(Arc::new(bytes)),
+            0,
+            found.family.clone(),
+            found.style.clone(),
+            found.legacy.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        (found, loaded)
+    };
+
+    // Numeric hyphen tail with arbitrary trailing letters ("55Fork") is rejected, while "55Rg" stays accepted.
+    let (digit_fork, _) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "NHaasGroteskTXPro-55Fork"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "NHaasGroteskTXPro-55Fork Regular"),
+        (3, 1, 0x0409, 16, "Neue Haas Grotesk Text Pro"),
+        (3, 1, 0x0409, 17, "55 Roman"),
+    ]);
+    assert_eq!((digit_fork.family.as_str(), digit_fork.style.as_str()), ("NHaasGroteskTXPro-55Fork", "Regular"));
+
+    let (digit_valid, _) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "NHaasGroteskTXPro-55Rg"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "NHaasGroteskTXPro-55Rg Regular"),
+        (3, 1, 0x0409, 16, "Neue Haas Grotesk Text Pro"),
+        (3, 1, 0x0409, 17, "55 Roman"),
+    ]);
+    assert_eq!((digit_valid.family.as_str(), digit_valid.style.as_str()), ("Neue Haas Grotesk Text Pro", "55 Roman"));
+
+    // Variable font omitting id17 accepts exact id2 match ("W3"), while fork suffix still rejects stale id16.
+    let var_w3 = synthetic_var_font_no_id17_with_id2("Test Gothic W3", "W3", "Test Gothic", ("W3", "W6"));
+    let var_w3_faces = font_faces(&skrifa::FontRef::new(&var_w3).unwrap(), 0);
+    assert_eq!(var_w3_faces.len(), 2);
+    assert!(var_w3_faces.iter().all(|f| f.family == "Test Gothic"));
+
+    let var_fork = synthetic_var_font_no_id17("MyVarIT9 Light", "MyVar");
+    let var_fork_faces = font_faces(&skrifa::FontRef::new(&var_fork).unwrap(), 0);
+    assert_eq!(var_fork_faces.len(), 2);
+    assert!(var_fork_faces.iter().all(|f| f.family == "MyVarIT9 Light"));
+
+    // 31-unit GDI truncation respects contradicting id4, accepts supporting id4 and absent id4.
+    let (gdi_contradicted, _) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Acme Studio Professional Family"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Acme Studio Professional Family Regular"),
+        (3, 1, 0x0409, 16, "Acme Studio Professional Family Pro"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(gdi_contradicted.family, "Acme Studio Professional Family");
+
+    let (gdi_supported, _) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Acme Studio Professional Family"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Acme Studio Professional Family Pro Regular"),
+        (3, 1, 0x0409, 16, "Acme Studio Professional Family Pro"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(gdi_supported.family, "Acme Studio Professional Family Pro");
+
+    let (gdi_no_id4, _) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Acme Studio Professional Family"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Acme Studio Professional Family Pro"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(gdi_no_id4.family, "Acme Studio Professional Family Pro");
+
+    // Missing id4 must not unconditionally accept mismatched id16/id17 ("TH Sarabun Light" vs "TH SarabunPSK").
+    let (missing_id4_fork, _) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "TH Sarabun Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "TH SarabunPSK"),
+        (3, 1, 0x0409, 17, "Light"),
+    ]);
+    assert_eq!((missing_id4_fork.family.as_str(), missing_id4_fork.style.as_str()), ("TH Sarabun Light", "Regular"));
+
+    // Resolved fork PostScript names survive in both `font_faces` and `make_face`, while stale parent ones drop.
+    let (acme_kept, acme_kept_loaded) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Acme-Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Acme-Light"),
+        (3, 1, 0x0409, 6, "Acme-Light"),
+        (3, 1, 0x0409, 16, "Acme"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(acme_kept.family, "Acme-Light");
+    assert_eq!(acme_kept.postscript.as_deref(), Some("Acme-Light"));
+    assert_eq!(acme_kept_loaded.postscript.as_deref(), Some("Acme-Light"));
+
+    let (acme_dropped, acme_dropped_loaded) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Acme-Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Acme-Light"),
+        (3, 1, 0x0409, 6, "Acme-Regular"),
+        (3, 1, 0x0409, 16, "Acme"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(acme_dropped.family, "Acme-Light");
+    assert_eq!(acme_dropped.postscript, None);
+    assert_eq!(acme_dropped_loaded.postscript, None);
+
+    let (garuda_book, garuda_book_loaded) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Garuda Book"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "Garuda Book Regular"),
+        (3, 1, 0x0409, 6, "GarudaBook-Regular"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(garuda_book.family, "Garuda Book");
+    assert_eq!(garuda_book.postscript.as_deref(), Some("GarudaBook-Regular"));
+    assert_eq!(garuda_book_loaded.postscript.as_deref(), Some("GarudaBook-Regular"));
+}
+
+#[test]
+fn stale_alias_synonyms_multirecord_fallback_and_thai_combining_vowels() {
+    let parse_with_loaded = |records: &[(u16, u16, u16, u16, &str)]| {
+        let bytes = with_name_records("SourceSans3-Regular.ttf", records);
+        let font = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+        let faces = crate::fontdb::names::font_faces(&font, 0);
+        assert_eq!(faces.len(), 1);
+        let found = faces.into_iter().next().unwrap();
+        let loaded = crate::fontdb::names::make_face(
+            crate::fontdb::face::FontBytes::Owned(Arc::new(bytes)),
+            0,
+            found.family.clone(),
+            found.style.clone(),
+            found.legacy.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        (found, loaded)
+    };
+
+    // Canonical style synonyms: resolved fork keeps Oblique for Italic (and BoldOblique/Roman),
+    // while stale parent Oblique is still dropped.
+    let (book_oblique, book_oblique_loaded) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Garuda Book"),
+        (3, 1, 0x0409, 2, "Italic"),
+        (3, 1, 0x0409, 4, "Garuda Book Oblique"),
+        (3, 1, 0x0409, 6, "GarudaBook-Oblique"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "Italic"),
+    ]);
+    assert_eq!(book_oblique.family, "Garuda Book");
+    assert_eq!(book_oblique.postscript.as_deref(), Some("GarudaBook-Oblique"));
+    assert_eq!(book_oblique_loaded.postscript.as_deref(), Some("GarudaBook-Oblique"));
+
+    let (stale_oblique, stale_oblique_loaded) = parse_with_loaded(&[
+        (3, 1, 0x0409, 1, "Garuda Book"),
+        (3, 1, 0x0409, 2, "Italic"),
+        (3, 1, 0x0409, 4, "Garuda Book Italic"),
+        (3, 1, 0x0409, 6, "Garuda-Oblique"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "Italic"),
+    ]);
+    assert_eq!(stale_oblique.family, "Garuda Book");
+    assert_eq!(stale_oblique.postscript, None);
+    assert_eq!(stale_oblique_loaded.postscript, None);
+
+    // Multi-record stale fallback: stale Windows ID 6 falls back to non-stale Mac ID 6 in both paths.
+    let (multirec, multirec_loaded) = parse_with_loaded(&[
+        (1, 0, 0, 6, "GarudaIT9-Regular"),
+        (3, 1, 0x0409, 1, "GarudaIT๙"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "GarudaIT๙"),
+        (3, 1, 0x0409, 6, "Garuda-Regular"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(multirec.family, "GarudaIT๙");
+    assert_eq!(multirec.postscript.as_deref(), Some("GarudaIT9-Regular"));
+    assert_eq!(multirec_loaded.postscript.as_deref(), Some("GarudaIT9-Regular"));
+
+    // Thai combining vowels distinguish distinct family names ("กิ" != "กี" != "ก").
+    let (vowel_vs_base, _) =
+        parse_with_loaded(&[(3, 1, 0x0409, 1, "กิ"), (3, 1, 0x0409, 2, "Regular"), (3, 1, 0x0409, 16, "ก"), (3, 1, 0x0409, 17, "Regular")]);
+    assert_eq!(vowel_vs_base.family, "กิ");
+
+    let (vowel_vs_vowel, _) =
+        parse_with_loaded(&[(3, 1, 0x0409, 1, "กิ"), (3, 1, 0x0409, 2, "Regular"), (3, 1, 0x0409, 16, "กี"), (3, 1, 0x0409, 17, "Regular")]);
+    assert_eq!(vowel_vs_vowel.family, "กิ");
 }
