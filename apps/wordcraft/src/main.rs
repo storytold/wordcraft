@@ -729,7 +729,9 @@ fn main() -> eframe::Result {
                     .lang(lang.craft_lang())
                     .build(),
             );
-            let shell = ShellInfo::current().backend(backend);
+            // A double click on WordCraft's own bar does what the desktop's setting says (GNOME's
+            // `action-double-click-titlebar`; zoom elsewhere).
+            let shell = ShellInfo::current().backend(backend).double_click(craft::window::desktop::double_click());
             let spec = InstallSpec::new(shell, Arc::new(SystemWindows))
                 .frame(frame)
                 .app_id(wordcraft_ui_egui::os_window::app_id())
