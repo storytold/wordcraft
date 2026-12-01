@@ -9433,6 +9433,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "zip 3.0.0",
 ]
 

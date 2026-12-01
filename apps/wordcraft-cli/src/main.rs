@@ -51,7 +51,9 @@ USAGE:
                                               documents and with {\"id\": N} makes one active
   wordcraft-cli commands [--json]             list every command
   wordcraft-cli parity [--markdown]           feature-catalog parity
-  wordcraft-cli validate <file> [--json]      structural integrity check (exit 0 pass, 1 fail, 2 incomplete, 3 usage/IO)
+  wordcraft-cli validate <file>... [--json] [--jobs N] [--quiet]
+                                              structural integrity check; multiple files or a directory run
+                                              as a batch (exit 0 pass, 1 fail, 2 incomplete, 3 usage/IO)
   wordcraft-cli mcp --automation-read-root DIR --automation-write-root DIR [--author NAME]
                                               MCP server on stdio, with a headless session.
                                               Both roots are required: the agent's commands read
@@ -130,11 +132,13 @@ fn text_args<S: AsRef<OsStr>>(raw: &[S]) -> Result<(Vec<String>, Option<PathBuf>
     let specs = match cmd {
         "convert" => CONVERT_OPTIONS,
         "render" => RENDER_OPTIONS,
+        "validate" => VALIDATE_OPTIONS,
         "zotero" => ZOTERO_OPTIONS,
         _ => PASSWORD_OPTIONS,
     };
+    let pos_indices: Vec<usize> = positional_indices(args.get(1..).unwrap_or_default(), specs).into_iter().map(|i| i + 1).collect();
     let file_at = match OPENS_FILE.iter().find(|(c, _)| *c == cmd) {
-        Some((_, n)) => positional_indices(args.get(1..).unwrap_or_default(), specs).get(*n).map(|i| i + 1),
+        Some((_, n)) => pos_indices.get(*n).copied(),
         None if cmd == "run" => args.iter().position(|a| a == "--file").map(|i| i + 1),
         None => None,
     };
@@ -143,7 +147,8 @@ fn text_args<S: AsRef<OsStr>>(raw: &[S]) -> Result<(Vec<String>, Option<PathBuf>
     let mut file = None;
     for (i, a) in raw.iter().map(AsRef::as_ref).enumerate() {
         if a.to_str().is_none() {
-            if Some(i) != file_at && Some(i) != script_at {
+            let allowed_validate_operand = cmd == "validate" && pos_indices.contains(&i);
+            if Some(i) != file_at && Some(i) != script_at && !allowed_validate_operand {
                 return Err(format!("argument {} is not valid Unicode: {}", i + 1, a.to_string_lossy()));
             }
             if Some(i) == file_at {
@@ -368,7 +373,11 @@ const RUN_OPTIONS: &[OptionSpec] = &[
 ];
 const COMMANDS_OPTIONS: &[OptionSpec] = &[OptionSpec { name: "--json", takes_value: false }];
 const PARITY_OPTIONS: &[OptionSpec] = &[OptionSpec { name: "--markdown", takes_value: false }];
-const VALIDATE_OPTIONS: &[OptionSpec] = &[OptionSpec { name: "--json", takes_value: false }];
+const VALIDATE_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { name: "--json", takes_value: false },
+    OptionSpec { name: "--jobs", takes_value: true },
+    OptionSpec { name: "--quiet", takes_value: false },
+];
 
 /// Why `mcp` won't start unconfined (shared rule 18, #7124).
 const MCP_NEEDS_ROOTS: &str = "mcp: give both --automation-read-root DIR and --automation-write-root DIR: an agent's \
@@ -445,6 +454,11 @@ fn write_stdout(write: impl FnOnce(&mut std::io::StdoutLock<'static>) -> std::io
 fn script_operand<S: AsRef<OsStr>>(raw: &[S]) -> Option<PathBuf> {
     let at = raw.iter().position(|a| a.as_ref() == OsStr::new("--script"))?;
     raw.get(at + 1).map(|a| PathBuf::from(a.as_ref()))
+}
+
+/// All positional operands of `validate`, preserving their native OS paths.
+fn validate_operands<S: AsRef<OsStr>>(raw: &[S], rest: &[String]) -> Vec<PathBuf> {
+    positional_indices(rest, VALIDATE_OPTIONS).into_iter().filter_map(|i| raw.get(i + 1).map(|a| PathBuf::from(a.as_ref()))).collect()
 }
 
 /// A failed `--strict` export: a strict refusal becomes [`Failure::Strict`] carrying what stderr
@@ -563,9 +577,9 @@ fn run_source_paths(rest: &[String], script: Option<&script::Script>) -> (Option
 
 /// Run the subcommand named by `args` (the command line after the program name). Files named
 /// there are opened by their real names, which may not be valid Unicode.
-fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
-    let script_path = script_operand(args);
-    let (args, file) = text_args(args)?;
+fn run<S: AsRef<OsStr>>(raw: &[S]) -> Result<(), Failure> {
+    let script_path = script_operand(raw);
+    let (args, file) = text_args(raw)?;
     // Opens the file by its real name, which its text in `args` may have lost, and with the
     // password of a protected document (`password_from`).
     let open = |text: &str, password: Option<&str>| open(file.as_deref().unwrap_or(Path::new(text)), password);
@@ -737,7 +751,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 write_stdout(|o| writeln!(o, "{}", serde_json::to_string_pretty(&p).unwrap_or_default()))
             }
         }
-        "validate" => run_validate(file.as_deref(), &rest),
+        "validate" => run_validate(&validate_operands(raw, &rest), &rest),
         "mcp" => {
             let (roots, rest) = automation_roots("mcp", &rest)?;
             // Refused with or without a value, before the option check, so `--connect=…` gets this refusal rather than
@@ -915,20 +929,72 @@ fn parity_markdown(p: &Value) -> String {
     s
 }
 
-/// `validate`: exactly one positional path (batch mode does not exist yet, so a surplus operand is
-/// a usage error rather than a silently ignored second file). `file` is the preserved operand, so a
-/// file name that is not valid Unicode still reaches the validator.
-fn run_validate(file: Option<&Path>, rest: &[String]) -> Result<(), Failure> {
+/// Worst-case per-file safety memory budget in MiB (`input_bytes` 512 MiB + `total_bytes` 512 MiB).
+const VALIDATE_PER_FILE_BUDGET_MIB: usize = 1024;
+
+/// Default worker memory envelope in MiB (excluding the 256 MiB shared `PartCache` budget):
+/// bounds the default worker pool by `4096 / 1024 = 4` workers so total worst-case memory stays
+/// bounded by memory arithmetic rather than scaling unboundedly with core count (#8120).
+const VALIDATE_DEFAULT_MEMORY_MIB: usize = 4096;
+
+/// Upper bound on default batch worker count derived from the memory arithmetic above.
+const VALIDATE_MAX_DEFAULT_JOBS: usize = VALIDATE_DEFAULT_MEMORY_MIB / VALIDATE_PER_FILE_BUDGET_MIB;
+
+/// `validate`: a single non-directory file without batch flags runs the original single-file
+/// report byte-for-byte unchanged; multiple operands, a directory operand, `--jobs`, or `--quiet`
+/// run batch mode with a shared part cache, deterministic sorted output, and worst-outcome exit
+/// status (FAIL 1, else INCOMPLETE 2, else per-file IO error 3, else 0).
+fn run_validate(operands: &[PathBuf], rest: &[String]) -> Result<(), Failure> {
     if let Err(e) = validate_options("validate", rest, VALIDATE_OPTIONS) {
         eprintln!("wordcraft-cli: {e}");
         return Err(Failure::Status(3));
     }
-    let paths = positionals(rest, VALIDATE_OPTIONS);
-    if paths.len() != 1 {
-        eprintln!("wordcraft-cli: validate takes exactly one file\n\n{USAGE}");
+    let jobs = match parse_jobs(rest) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("wordcraft-cli: {e}");
+            return Err(Failure::Status(3));
+        }
+    };
+    if operands.is_empty() {
+        eprintln!("wordcraft-cli: validate takes at least one file\n\n{USAGE}");
         return Err(Failure::Status(3));
     }
-    let path = file.unwrap_or_else(|| Path::new(paths[0]));
+    let batch = operands.len() > 1
+        || operands.iter().any(|p| matches!(classify_path(p), Ok(PathKind::RealDir | PathKind::DirSymlink)))
+        || jobs.is_some()
+        || rest.iter().any(|a| a == "--quiet");
+    if !batch {
+        return run_validate_single(&operands[0], rest);
+    }
+    run_validate_batch(operands, jobs.unwrap_or_else(default_jobs), rest)
+}
+
+/// Parse `--jobs N`: a single positive worker-pool bound.
+fn parse_jobs(rest: &[String]) -> Result<Option<usize>, String> {
+    match find_option_arg(rest, "--jobs") {
+        OptionArg::Absent => Ok(None),
+        OptionArg::Duplicate => Err("validate: duplicate --jobs option".to_string()),
+        OptionArg::MissingValue => Err("validate: --jobs requires a positive integer".to_string()),
+        OptionArg::Value(raw) => match raw.parse::<usize>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => Err(format!("validate: --jobs needs a positive number, got '{raw}'")),
+        },
+    }
+}
+
+/// Default batch worker count bounded by memory arithmetic (`min(cores, 4)`), not core count alone.
+fn default_jobs_for(cores: usize) -> usize {
+    cores.clamp(1, VALIDATE_MAX_DEFAULT_JOBS)
+}
+
+/// Default batch pool size for this host.
+fn default_jobs() -> usize {
+    default_jobs_for(std::thread::available_parallelism().map_or(VALIDATE_MAX_DEFAULT_JOBS, |n| n.get()))
+}
+
+/// The original single-file `validate` behaviour, byte-for-byte unchanged.
+fn run_validate_single(path: &Path, rest: &[String]) -> Result<(), Failure> {
     let report = match wordcraft_validate::validate_path(path) {
         Ok(report) => report,
         Err(e) => {
@@ -955,6 +1021,583 @@ fn run_validate(file: Option<&Path>, rest: &[String]) -> Result<(), Failure> {
         wordcraft_validate::Verdict::Fail => Err(Failure::Status(1)),
         wordcraft_validate::Verdict::Incomplete => Err(Failure::Status(2)),
     }
+}
+
+/// Classification of a filesystem operand or walked entry under one shared link policy:
+/// - Real directories are traversed recursively.
+/// - Directory symlinks are never traversed (skipped at both explicit operand and walk sites).
+/// - Regular files and symlinks to regular files are validated.
+/// - Broken symlinks and metadata failures yield per-path IO errors.
+enum PathKind {
+    RealDir,
+    DirSymlink,
+    File,
+    Other,
+}
+
+/// Strip trailing path separators and trailing `.` components without altering parent segments, so
+/// `symlink_metadata` inspects the link itself for spellings like `link/`, `link///`, `link/.`,
+/// and `link/./.` rather than following the symlink via POSIX trailing-slash resolution.
+fn strip_trailing_dot_and_sep(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() { path.to_path_buf() } else { normalized }
+}
+
+/// Classify `path` without following directory symlinks regardless of trailing `/` or `/.`
+/// spelling (using `symlink_metadata` on the normalized final component, and only resolving
+/// symlink targets to distinguish regular-file links from directory links).
+fn classify_path(path: &Path) -> std::io::Result<PathKind> {
+    let probe = strip_trailing_dot_and_sep(path);
+    let lmd = std::fs::symlink_metadata(&probe)?;
+    let ft = lmd.file_type();
+    if ft.is_symlink() {
+        let md = std::fs::metadata(path)?;
+        if md.is_dir() {
+            Ok(PathKind::DirSymlink)
+        } else if md.is_file() {
+            Ok(PathKind::File)
+        } else {
+            Ok(PathKind::Other)
+        }
+    } else if probe.as_os_str() != path.as_os_str() {
+        // Re-check the caller's exact spelling so trailing `/` or `/.` on a regular file still
+        // yields the OS's `ENOTDIR` error instead of classifying it as a readable file.
+        let md = std::fs::symlink_metadata(path)?;
+        let ft = md.file_type();
+        if ft.is_dir() {
+            Ok(PathKind::RealDir)
+        } else if ft.is_file() {
+            Ok(PathKind::File)
+        } else {
+            Ok(PathKind::Other)
+        }
+    } else if ft.is_dir() {
+        Ok(PathKind::RealDir)
+    } else if ft.is_file() {
+        Ok(PathKind::File)
+    } else {
+        Ok(PathKind::Other)
+    }
+}
+
+/// Render a native filesystem path as an injective UTF-8 identifier for batch text and JSONL rows:
+/// - Literal `\` is always escaped as `\\` (even on valid UTF-8 paths) so a valid filename
+///   containing literal `\xfe` or `\u{d800}` never collides with an escaped invalid byte or
+///   unpaired surrogate, and never collides with control-character escapes in text mode.
+/// - Valid UTF-8 paths without `\` are returned verbatim.
+/// - On Unix, each invalid UTF-8 byte is escaped as `\xHH`.
+/// - On Windows, each unpaired UTF-16 surrogate code unit is escaped as `\u{HHHH}`.
+fn format_native_path(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return if s.contains('\\') { s.replace('\\', "\\\\") } else { s.to_string() };
+        }
+        let mut out = String::with_capacity(bytes.len());
+        for chunk in bytes.utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                if ch == '\\' {
+                    out.push_str("\\\\");
+                } else {
+                    out.push(ch);
+                }
+            }
+            for &b in chunk.invalid() {
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }
+        out
+    }
+    #[cfg(windows)]
+    {
+        use std::fmt::Write as _;
+        use std::os::windows::ffi::OsStrExt;
+        if let Some(s) = path.to_str() {
+            return if s.contains('\\') { s.replace('\\', "\\\\") } else { s.to_string() };
+        }
+        let mut out = String::new();
+        for decoded in std::char::decode_utf16(path.as_os_str().encode_wide()) {
+            match decoded {
+                Ok('\\') => out.push_str("\\\\"),
+                Ok(c) => out.push(c),
+                Err(unpaired) => {
+                    let _ = write!(out, "\\u{{{:04x}}}", unpaired.unpaired_surrogate());
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.display().to_string()
+    }
+}
+
+/// One batch file's outcome: its report, or the IO error that kept it from being validated.
+#[cfg(test)]
+type BatchOutcome = (PathBuf, Result<wordcraft_validate::Report, String>);
+
+/// A per-path collection error captured before validation begins.
+type BatchError = (PathBuf, String);
+
+/// Expand batch operands into the sorted work list plus per-operand errors under the single
+/// directory-link policy ([`classify_path`]): real directories contribute every `*.docx` under
+/// them recursively (case-insensitive extension); directory symlinks are skipped without
+/// traversal; regular files and symlinks to regular files contribute themselves; unreadable,
+/// broken-symlink, or missing operands become error entries that never abort the batch.
+fn collect_batch_files(operands: &[PathBuf]) -> (Vec<PathBuf>, Vec<BatchError>) {
+    let mut files = Vec::new();
+    let mut errors: Vec<BatchError> = Vec::new();
+    for op in operands {
+        match classify_path(op) {
+            Ok(PathKind::RealDir) => collect_docx(op, 0, &mut files, &mut errors),
+            Ok(PathKind::DirSymlink) => {}
+            Ok(PathKind::File) => files.push(op.clone()),
+            Ok(PathKind::Other) => errors.push((op.clone(), "not a regular file or directory".to_string())),
+            Err(e) => errors.push((op.clone(), e.to_string())),
+        }
+    }
+    files.sort();
+    errors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    (files, errors)
+}
+
+/// Recursively collect `*.docx` files under `dir`. Directory symlinks are never followed (so link
+/// cycles terminate); a symlinked regular `*.docx` file is collected. Unreadable directories and
+/// metadata errors become error outcomes rather than silent skips.
+fn collect_docx(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<BatchError>) {
+    if depth > 64 {
+        errors.push((dir.to_path_buf(), "directory nesting limit exceeded".to_string()));
+        return;
+    }
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            errors.push((dir.to_path_buf(), format!("cannot read directory: {e}")));
+            return;
+        }
+    };
+    for entry in read {
+        let entry = match entry {
+            Ok(en) => en,
+            Err(e) => {
+                errors.push((dir.to_path_buf(), format!("cannot read directory entry: {e}")));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let kind = match entry.file_type() {
+            Ok(k) => k,
+            Err(e) => {
+                errors.push((path.clone(), format!("cannot read file metadata: {e}")));
+                continue;
+            }
+        };
+        if kind.is_dir() {
+            collect_docx(&path, depth + 1, out, errors);
+        } else if kind.is_symlink() {
+            match std::fs::metadata(&path) {
+                Ok(md) if md.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("docx")) => out.push(path),
+                Ok(_) => {}
+                Err(e) => errors.push((path.clone(), format!("cannot read file metadata: {e}"))),
+            }
+        } else if kind.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("docx")) {
+            out.push(path);
+        }
+    }
+}
+
+/// One deterministic item in the sorted batch emission schedule.
+enum BatchItem {
+    Error(PathBuf, String),
+    File(PathBuf),
+}
+
+/// Merge pre-sorted collection errors and files into one deterministic emission order matching
+/// stable sorting by native `PathBuf` (with errors before files on an identical path).
+fn merge_batch_items(files: Vec<PathBuf>, errors: Vec<BatchError>) -> Vec<BatchItem> {
+    let mut items = Vec::with_capacity(files.len() + errors.len());
+    let mut f_iter = files.into_iter().peekable();
+    let mut e_iter = errors.into_iter().peekable();
+    while let (Some(e), Some(f)) = (e_iter.peek(), f_iter.peek()) {
+        if e.0 <= *f {
+            let (p, msg) = e_iter.next().unwrap_or_default();
+            items.push(BatchItem::Error(p, msg));
+        } else if let Some(p) = f_iter.next() {
+            items.push(BatchItem::File(p));
+        }
+    }
+    items.extend(e_iter.map(|(p, msg)| BatchItem::Error(p, msg)));
+    items.extend(f_iter.map(BatchItem::File));
+    items
+}
+
+/// Incremental summary counts and worst-outcome exit code for a batch run.
+#[derive(Default)]
+struct BatchSummary {
+    passed: usize,
+    failed: usize,
+    incomplete: usize,
+    errors: usize,
+}
+
+impl BatchSummary {
+    fn total(&self) -> usize {
+        self.passed + self.failed + self.incomplete + self.errors
+    }
+
+    /// The batch exit code: worst outcome present (FAIL 1 > INCOMPLETE 2 > IO error 3 > PASS 0).
+    fn exit_code(&self) -> u8 {
+        if self.failed > 0 {
+            1
+        } else if self.incomplete > 0 {
+            2
+        } else if self.errors > 0 {
+            3
+        } else {
+            0
+        }
+    }
+
+    fn record_status(&mut self, status: BatchStatus) {
+        match status {
+            BatchStatus::Verdict(wordcraft_validate::Verdict::Pass) => self.passed += 1,
+            BatchStatus::Verdict(wordcraft_validate::Verdict::Fail) => self.failed += 1,
+            BatchStatus::Verdict(wordcraft_validate::Verdict::Incomplete) => self.incomplete += 1,
+            BatchStatus::Error => self.errors += 1,
+        }
+    }
+
+    fn write_summary<W: Write>(&self, out: &mut W, json: bool, elapsed: f64) -> std::io::Result<()> {
+        let total = self.total();
+        let rate = if elapsed > 0.0 { total as f64 / elapsed } else { 0.0 };
+        if json {
+            let summary = json!({
+                "summary": {
+                    "files": total,
+                    "passed": self.passed,
+                    "failed": self.failed,
+                    "incomplete": self.incomplete,
+                    "errors": self.errors,
+                    "seconds": (elapsed * 100.0).round() / 100.0,
+                    "files_per_second": (rate * 10.0).round() / 10.0,
+                }
+            });
+            writeln!(out, "{summary}")
+        } else {
+            writeln!(
+                out,
+                "{total} files: {} passed, {} failed, {} incomplete, {} errors in {elapsed:.2}s ({rate:.1} files/s)",
+                self.passed, self.failed, self.incomplete, self.errors
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BatchStatus {
+    Verdict(wordcraft_validate::Verdict),
+    Error,
+}
+
+/// Compact per-file output ready for ordered emission; full [`wordcraft_validate::Report`] values
+/// are released immediately after formatting so peak batch memory stays independent of file count.
+struct PreparedOutcome {
+    status: BatchStatus,
+    /// Formatted line including trailing `\n`, or `None` when suppressed by `--quiet`.
+    line: Option<String>,
+}
+
+/// Format one validation outcome into a [`PreparedOutcome`] so the caller can drop the `Report`
+/// immediately.
+fn format_batch_outcome(path: &Path, outcome: &Result<wordcraft_validate::Report, String>, quiet: bool, json: bool) -> PreparedOutcome {
+    let path_id = format_native_path(path);
+    match outcome {
+        Ok(report) => {
+            let verdict = report.verdict;
+            if quiet && verdict == wordcraft_validate::Verdict::Pass {
+                return PreparedOutcome { status: BatchStatus::Verdict(verdict), line: None };
+            }
+            let line = if json {
+                let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
+                if let Value::Object(map) = &mut value {
+                    map.insert("path".to_string(), Value::String(path_id));
+                }
+                format!("{value}\n")
+            } else {
+                let shown = escape_report_text(&path_id);
+                let word = verdict_label(verdict);
+                let n = report.findings.len();
+                let noun = if n == 1 { "finding" } else { "findings" };
+                format!("{shown}: {word} ({n} {noun})\n")
+            };
+            PreparedOutcome { status: BatchStatus::Verdict(verdict), line: Some(line) }
+        }
+        Err(e) => format_batch_error(path, e, json),
+    }
+}
+
+/// Format one pre-collected or validation IO error row.
+fn format_batch_error(path: &Path, err: &str, json: bool) -> PreparedOutcome {
+    let path_id = format_native_path(path);
+    let line = if json {
+        format!("{}\n", json!({"path": path_id, "error": err}))
+    } else {
+        format!("{}: ERROR {}\n", escape_report_text(&path_id), escape_report_text(err))
+    };
+    PreparedOutcome { status: BatchStatus::Error, line: Some(line) }
+}
+
+/// Bounded-window coordination between worker threads and the ordered emitter.
+struct WindowState {
+    next_dispatch: usize,
+    next_emit: usize,
+    ready: std::collections::BTreeMap<usize, PreparedOutcome>,
+    aborted: bool,
+}
+
+/// Releases waiters if a worker ever unwinds unexpectedly.
+struct WorkerAbortGuard<'a> {
+    state: &'a std::sync::Mutex<WindowState>,
+    can_dispatch: &'a std::sync::Condvar,
+    can_emit: &'a std::sync::Condvar,
+    armed: bool,
+}
+
+impl Drop for WorkerAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut st) = self.state.lock() {
+                st.aborted = true;
+            }
+            self.can_dispatch.notify_all();
+            self.can_emit.notify_all();
+        }
+    }
+}
+
+/// Whether batch validation uses a shared part cache, given `WORDCRAFT_VALIDATE_PART_CACHE`: on
+/// unless explicitly `off` or `0` (for cached-vs-uncached equivalence testing).
+fn part_cache_enabled(setting: Option<&OsStr>) -> bool {
+    !matches!(setting.and_then(|v| v.to_str()), Some("off" | "0"))
+}
+
+/// Run batch mode: validate collected files on a bounded worker pool sharing one [`PartCache`],
+/// stream deterministic sorted output through a bounded window while releasing each report once
+/// emitted, accumulate summary counts incrementally, and return the worst outcome's exit code.
+fn run_validate_batch(operands: &[PathBuf], jobs: usize, rest: &[String]) -> Result<(), Failure> {
+    let quiet = rest.iter().any(|a| a == "--quiet");
+    let json = rest.iter().any(|a| a == "--json");
+    let use_cache = part_cache_enabled(std::env::var_os("WORDCRAFT_VALIDATE_PART_CACHE").as_deref());
+    let stdout = std::io::stdout();
+    let mut writer = std::io::BufWriter::new(stdout.lock());
+    run_validate_batch_to(
+        operands,
+        jobs,
+        quiet,
+        json,
+        use_cache,
+        &mut writer,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Core streaming batch runner parameterized over its output sink (used by `run_validate_batch`
+/// and unit tests).
+fn run_validate_batch_to<W: Write>(
+    operands: &[PathBuf],
+    jobs: usize,
+    quiet: bool,
+    json: bool,
+    use_cache: bool,
+    out: &mut W,
+    #[cfg(test)] spawn_error_at: Option<usize>,
+) -> Result<(), Failure> {
+    let started = std::time::Instant::now();
+    let (files, errors) = collect_batch_files(operands);
+    let workers = jobs.min(files.len());
+    let items = merge_batch_items(files, errors);
+    let window = workers.saturating_mul(2).max(1);
+    let cache = use_cache.then(wordcraft_validate::PartCache::new);
+
+    let state = std::sync::Mutex::new(WindowState { next_dispatch: 0, next_emit: 0, ready: std::collections::BTreeMap::new(), aborted: false });
+    let can_dispatch = std::sync::Condvar::new();
+    let can_emit = std::sync::Condvar::new();
+
+    let mut summary = BatchSummary::default();
+    let mut stdout_closed = false;
+    let mut io_error: Option<std::io::Error> = None;
+
+    let mut emit_one = |prepared: PreparedOutcome| {
+        summary.record_status(prepared.status);
+        if let Some(line) = prepared.line
+            && !stdout_closed
+            && io_error.is_none()
+            && let Err(e) = out.write_all(line.as_bytes())
+        {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                stdout_closed = true;
+            } else {
+                io_error = Some(e);
+            }
+        }
+    };
+
+    if workers == 0 {
+        for item in &items {
+            if let BatchItem::Error(path, msg) = item {
+                emit_one(format_batch_error(path, msg, json));
+            }
+        }
+    } else {
+        std::thread::scope(|scope| -> std::io::Result<()> {
+            // If startup fails, wake already-started workers before the scope joins them.
+            let mut startup = WorkerAbortGuard { state: &state, can_dispatch: &can_dispatch, can_emit: &can_emit, armed: true };
+            for _index in 0..workers {
+                #[cfg(test)]
+                if spawn_error_at == Some(_index) {
+                    return Err(std::io::Error::other("injected worker spawn failure"));
+                }
+                std::thread::Builder::new().spawn_scoped(scope, || {
+                    let mut guard = WorkerAbortGuard { state: &state, can_dispatch: &can_dispatch, can_emit: &can_emit, armed: true };
+                    loop {
+                        let idx = {
+                            let Ok(mut st) = state.lock() else { break };
+                            loop {
+                                if st.aborted {
+                                    guard.armed = false;
+                                    return;
+                                }
+                                if st.next_dispatch < st.next_emit {
+                                    st.next_dispatch = st.next_emit;
+                                }
+                                while st.next_dispatch < items.len() && matches!(items[st.next_dispatch], BatchItem::Error(..)) {
+                                    st.next_dispatch += 1;
+                                }
+                                if st.next_dispatch >= items.len() {
+                                    guard.armed = false;
+                                    return;
+                                }
+                                if st.next_dispatch < st.next_emit.saturating_add(window) {
+                                    let claimed = st.next_dispatch;
+                                    st.next_dispatch += 1;
+                                    break claimed;
+                                }
+                                let Ok(next_st) = can_dispatch.wait(st) else { return };
+                                st = next_st;
+                            }
+                        };
+                        let BatchItem::File(path) = &items[idx] else { continue };
+                        let validated = match &cache {
+                            Some(cache) => wordcraft_validate::validate_path_with_cache(path, cache),
+                            None => wordcraft_validate::validate_path(path),
+                        };
+                        let outcome = validated.map_err(|e| e.to_string());
+                        let prepared = format_batch_outcome(path, &outcome, quiet, json);
+                        drop(outcome);
+                        if let Ok(mut st) = state.lock() {
+                            st.ready.insert(idx, prepared);
+                            can_emit.notify_one();
+                        }
+                    }
+                    guard.armed = false;
+                })?;
+            }
+            startup.armed = false;
+
+            // Single ordered emitter on the main thread: emits each slot in sorted order as soon
+            // as it completes, frees the window slot for workers, and releases every report.
+            loop {
+                let next_ready = {
+                    let Ok(mut st) = state.lock() else { break };
+                    loop {
+                        if st.next_emit >= items.len() {
+                            break None;
+                        }
+                        match &items[st.next_emit] {
+                            BatchItem::Error(path, msg) => {
+                                let prepared = format_batch_error(path, msg, json);
+                                st.next_emit += 1;
+                                can_dispatch.notify_all();
+                                break Some(prepared);
+                            }
+                            BatchItem::File(_) => {
+                                let idx = st.next_emit;
+                                if let Some(prepared) = st.ready.remove(&idx) {
+                                    st.next_emit += 1;
+                                    can_dispatch.notify_all();
+                                    break Some(prepared);
+                                }
+                                if st.aborted {
+                                    break None;
+                                }
+                                let Ok(next_st) = can_emit.wait(st) else { break None };
+                                st = next_st;
+                            }
+                        }
+                    }
+                };
+                match next_ready {
+                    Some(prepared) => emit_one(prepared),
+                    None => break,
+                }
+            }
+            Ok(())
+        })
+        .map_err(|error| {
+            eprintln!("wordcraft-cli: could not start a batch validation worker: {error}");
+            Failure::Status(3)
+        })?;
+    }
+
+    let elapsed = started.elapsed().as_secs_f64();
+    if !stdout_closed && io_error.is_none() {
+        let finish = summary.write_summary(out, json, elapsed).and_then(|()| out.flush());
+        if let Err(e) = finish
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            io_error = Some(e);
+        }
+    }
+    if let Some(error) = io_error {
+        eprintln!("wordcraft-cli: {error}");
+        return Err(Failure::Status(3));
+    }
+    match summary.exit_code() {
+        0 => Ok(()),
+        code => Err(Failure::Status(code)),
+    }
+}
+
+#[cfg(test)]
+fn batch_exit_code(outcomes: &[BatchOutcome]) -> u8 {
+    let mut summary = BatchSummary::default();
+    for (_, r) in outcomes {
+        match r {
+            Ok(report) => summary.record_status(BatchStatus::Verdict(report.verdict)),
+            Err(_) => summary.record_status(BatchStatus::Error),
+        }
+    }
+    summary.exit_code()
+}
+
+#[cfg(test)]
+fn render_batch(outcomes: &[BatchOutcome], quiet: bool, json: bool, elapsed: f64) -> String {
+    let mut out = Vec::new();
+    let mut summary = BatchSummary::default();
+    for (path, r) in outcomes {
+        let prepared = format_batch_outcome(path, r, quiet, json);
+        summary.record_status(prepared.status);
+        if let Some(line) = prepared.line {
+            let _ = out.write_all(line.as_bytes());
+        }
+    }
+    let _ = summary.write_summary(&mut out, json, elapsed);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Write a `validate` report for people: the verdict, then one line per finding

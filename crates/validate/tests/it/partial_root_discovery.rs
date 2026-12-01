@@ -1,6 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used)]
 use crate::common::{Doc, document_xml, rels_xml};
-use wordcraft_validate::validate_bytes;
+use crate::validate_bytes;
 #[test]
 fn retained_root_with_hidden_competitor_cannot_prove_absence() {
     let mut d = Doc::minimal();

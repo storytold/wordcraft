@@ -765,6 +765,45 @@
         ]
       },
       "type": "scan.rs::DecodeError"
+    },
+    {
+      "derive": "Debug",
+      "generics": "",
+      "shape": {
+        "struct": [
+          {
+            "attributes": [],
+            "name": "hits",
+            "type": "u64"
+          },
+          {
+            "attributes": [],
+            "name": "inflate_skips",
+            "type": "u64"
+          },
+          {
+            "attributes": [],
+            "name": "inserts",
+            "type": "u64"
+          },
+          {
+            "attributes": [],
+            "name": "rejected",
+            "type": "u64"
+          },
+          {
+            "attributes": [],
+            "name": "waited",
+            "type": "u64"
+          },
+          {
+            "attributes": [],
+            "name": "bypassed",
+            "type": "u64"
+          }
+        ]
+      },
+      "type": "cache.rs::PartCacheStats"
     }
   ]
 }
