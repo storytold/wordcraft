@@ -112,9 +112,31 @@ pub fn names_in(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc
     out
 }
 
+/// Update `pos` after `super::join_next_para(s, story, path)` joined the paragraph at
+/// `path.with_last(path.last() + 1)` onto the end of `path` (which had length `pre_len` before
+/// the join), removing the following block from their shared container.
+fn remap_after_join(pos: &mut Pos, story: StoryRef, path: &wordcraft_doc::Path, pre_len: usize) {
+    if pos.story != story {
+        return;
+    }
+    let Some((&idx, parent)) = path.0.split_last() else { return };
+    let depth = parent.len();
+    if pos.path.0.len() <= depth || &pos.path.0[..depth] != parent {
+        return;
+    }
+    let Some(next) = idx.checked_add(1) else { return };
+    if pos.path.0[depth] == next && pos.path.0.len() == path.0.len() {
+        pos.path.0[depth] = idx;
+        pos.off = pos.off.saturating_add(pre_len);
+    } else if pos.path.0[depth] > next {
+        pos.path.0[depth] -= 1;
+    }
+}
+
 /// Accept or reject every end of the moves named `names`: accepting removes the source and
-/// keeps the destination, rejecting removes the destination and restores the source.
-pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Result<(), CmdError> {
+/// keeps the destination, rejecting removes the destination and restores the source. If `anchor`
+/// is given, remap it through any deletions and paragraph joins performed while resolving moves.
+pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool, mut anchor: Option<&mut Pos>) -> Result<(), CmdError> {
     if names.is_empty() {
         return Ok(());
     }
@@ -132,6 +154,16 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
             for (a, b, ins, del) in ranges.into_iter().rev() {
                 if (del && accept) || (ins && !accept) {
                     para.delete(a, b)?;
+                    if let Some(pos) = anchor.as_deref_mut()
+                        && pos.story == st
+                        && pos.path == path
+                    {
+                        if pos.off > b {
+                            pos.off -= b - a;
+                        } else if pos.off > a {
+                            pos.off = a;
+                        }
+                    }
                 } else {
                     para.format(a, b, &|c| {
                         if ins {
@@ -147,7 +179,11 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
                 continue;
             }
             // A moved paragraph mark that goes away joins the next paragraph to this one.
+            let pre_len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
             if ((mark_del && accept) || (mark_ins && !accept)) && super::join_next_para(s, st, &path)? {
+                if let Some(pos) = anchor.as_deref_mut() {
+                    remap_after_join(pos, st, &path, pre_len);
+                }
                 continue;
             }
             let para = s.doc.para_mut(st, &path)?;

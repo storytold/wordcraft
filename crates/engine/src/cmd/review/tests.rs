@@ -1890,3 +1890,89 @@ fn copied_sectioned_para_before_table_survives_copy_accept_paste() {
     assert_eq!(s_no_paste.doc.last_section.footers, HeaderSet::default());
     assert!(s_no_paste.doc.parts.values().all(|p| !matches!(p.kind, PartKind::Header | PartKind::Footer)));
 }
+
+/// #8093 (review thread 4734880859): when Accept/Reject and Move to Next removes an empty tracked
+/// paragraph before a table and linked-move resolution subsequently joins earlier paragraphs, the
+/// post-resolution navigation anchor must track that index shift so the next-change search lands
+/// on a pending change inside the table rather than skipping to the paragraph after the table.
+#[test]
+fn accept_and_move_next_remaps_table_anchor_through_linked_move_join() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let build_doc = |move_del: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision {
+            kind: if move_del { RevisionKind::Delete } else { RevisionKind::Insert },
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+        });
+        doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+
+        let mut p0 = Paragraph::with_text("P0", CharProps::default());
+        let p1 = Paragraph::with_text("P1", CharProps::default());
+        let mut p2 = Paragraph::new();
+        if move_del {
+            p0.mark.del = Some(0);
+            p2.mark.del = Some(0);
+        } else {
+            p0.mark.ins = Some(0);
+            p2.mark.ins = Some(0);
+        }
+
+        let mut table = sample_table_2x2();
+        let mut cell0 = Paragraph::with_text("T ", CharProps::default());
+        cell0.insert_text(cell0.len(), "tbl", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+        table.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(cell0))];
+
+        let mut p4 = Paragraph::with_text("End ", CharProps::default());
+        p4.insert_text(p4.len(), "p4", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Para(p1)),
+            Arc::new(Block::Para(p2)),
+            Arc::new(Block::Table(table)),
+            Arc::new(Block::Para(p4)),
+        ];
+        doc
+    };
+
+    // Accept and Move to Next at empty P2: P2 is removed, then linked-move resolution joins P0
+    // with P1, shifting the table from [2] to [1]. Next-change search must land on "tbl" in the
+    // table at [1, 0, 0, 0], not skip to "p4" in P4 at [2].
+    let mut s_acc = Session::new(build_doc(true));
+    s_acc.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2]), off: 0 });
+    s_acc.run("review.accept", &json!({"next": true})).unwrap();
+    assert_eq!(block_shapes(&s_acc.doc.body), ["P:P0P1", "T:2x2", "P:End p4"]);
+    let (a, b) = s_acc.sel.ordered();
+    assert_eq!(a, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 2 });
+    assert_eq!(b, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 5 });
+
+    // Symmetric Reject and Move to Next when P0 and P2 belong to a tracked move insertion.
+    let mut s_rej = Session::new(build_doc(false));
+    s_rej.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2]), off: 0 });
+    s_rej.run("review.reject", &json!({"next": true})).unwrap();
+    assert_eq!(block_shapes(&s_rej.doc.body), ["P:P0P1", "T:2x2", "P:End p4"]);
+    let (a, b) = s_rej.sel.ordered();
+    assert_eq!(a, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 2 });
+    assert_eq!(b, Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 5 });
+
+    // With next: false and the earlier join, the remapped caret itself lands at [1, 0, 0, 0].
+    let mut s_acc_stay = Session::new(build_doc(true));
+    s_acc_stay.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2]), off: 0 });
+    s_acc_stay.run("review.accept", &json!({"next": false})).unwrap();
+    assert_eq!(block_shapes(&s_acc_stay.doc.body), ["P:P0P1", "T:2x2", "P:End p4"]);
+    assert_eq!(s_acc_stay.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 }));
+
+    // Without an earlier join, the post-resolution position still lands on the table at the
+    // vacated index [2, 0, 0, 0] (with next: false, caret sits at start of the table's first cell).
+    let mut no_join = build_doc(true);
+    no_join.para_mut(StoryRef::Body, &Path(vec![0])).unwrap().mark.del = None;
+    let mut s_no_join = Session::new(no_join);
+    s_no_join.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2]), off: 0 });
+    s_no_join.run("review.accept", &json!({"next": false})).unwrap();
+    assert_eq!(block_shapes(&s_no_join.doc.body), ["P:P0", "P:P1", "T:2x2", "P:End p4"]);
+    assert_eq!(s_no_join.sel, crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![2, 0, 0, 0]), off: 0 }));
+}
