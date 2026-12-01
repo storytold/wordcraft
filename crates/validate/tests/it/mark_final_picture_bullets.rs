@@ -9,6 +9,7 @@ const PROPERTIES: &str = "properties/flags.xml";
 const CUSTOM_REL: &str = r#"<Relationship Id="rProps" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="properties/flags.xml"/>"#;
 const MAIN_REL: &str = r#"<Relationship Id="rMain" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#;
 const TRUE: &str = "<vt:bool>true</vt:bool>";
+const FALSE: &str = "<vt:bool>false</vt:bool>";
 
 fn property(name: &str, value: &str) -> String {
     format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="{name}">{value}</property>"#)
@@ -73,8 +74,20 @@ fn assert_clean(doc: Doc) {
 
 fn assert_withheld(report: &Report) {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert_rule_skipped(report);
+}
+
+fn assert_rule_skipped(report: &Report) {
     assert!(!report.findings.iter().any(|finding| finding.rule == RULE), "{report:?}");
     assert!(!report.checks_run.contains(&RULE), "{report:?}");
+    assert!(report.coverage_notes.iter().any(|note| note.starts_with(RULE)), "{report:?}");
+}
+
+fn assert_independent_failure(doc: Doc, rule: &str) {
+    let report = validate_bytes(&doc.build());
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(report.findings.iter().any(|finding| finding.rule == rule), "{report:?}");
+    assert_rule_skipped(&report);
 }
 
 #[test]
@@ -104,7 +117,7 @@ fn two_picture_bullets_without_mark_as_final_pass() {
 
 #[test]
 fn two_picture_bullets_and_boolean_false_pass() {
-    assert_clean(package(2, true, Some(&property("_MarkAsFinal", "<vt:bool>false</vt:bool>")), true));
+    assert_clean(package(2, true, Some(&property("_MarkAsFinal", FALSE)), true));
 }
 
 #[test]
@@ -146,13 +159,15 @@ fn competing_package_custom_properties_targets_withhold_the_check() {
 
 #[test]
 fn competing_main_numbering_targets_withhold_the_check() {
-    let mut doc = marked(2, true);
-    doc.add_with_override("word/lists/other.xml", CT_NUMBERING, format!("<w:numbering {NS}/>"));
-    doc.set_doc_rels(concat!(
-        r#"<Relationship Id="rNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists/data.xml"/>"#,
-        r#"<Relationship Id="rOther" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists/other.xml"/>"#,
-    ));
-    assert_withheld(&validate_bytes(&doc.build()));
+    for value in [TRUE, FALSE] {
+        let mut doc = package(2, true, Some(&property("_MarkAsFinal", value)), true);
+        doc.add_with_override("word/lists/other.xml", CT_NUMBERING, format!("<w:numbering {NS}/>"));
+        doc.set_doc_rels(concat!(
+            r#"<Relationship Id="rNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists/data.xml"/>"#,
+            r#"<Relationship Id="rOther" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists/other.xml"/>"#,
+        ));
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
 }
 
 #[test]
@@ -175,4 +190,106 @@ fn the_custom_properties_media_type_is_case_insensitive() {
     let manifest = std::str::from_utf8(doc.get("[Content_Types].xml")).unwrap().replace(CT_CUSTOM_PROPS, &CT_CUSTOM_PROPS.to_ascii_uppercase());
     doc.set("[Content_Types].xml", manifest);
     assert_observed_error(doc);
+}
+
+#[test]
+fn an_override_without_part_name_cannot_declare_custom_properties() {
+    let mut doc = marked(2, true);
+    let manifest = std::str::from_utf8(doc.get("[Content_Types].xml"))
+        .unwrap()
+        .replace(&format!(r#"PartName="/{PROPERTIES}""#), &format!(r#"Extension="/{PROPERTIES}""#));
+    doc.set("[Content_Types].xml", manifest);
+    assert_withheld(&validate_bytes(&doc.build()));
+}
+
+#[test]
+fn a_custom_properties_default_requires_the_extension_attribute() {
+    for (attribute, should_establish) in [("Extension", true), ("PartName", false)] {
+        let mut doc = marked(2, true);
+        let props = doc.get(PROPERTIES).to_vec();
+        doc.remove(PROPERTIES);
+        doc.set("properties/flags.props", props);
+        let manifest = std::str::from_utf8(doc.get("[Content_Types].xml")).unwrap().replace(
+            &format!(r#"<Override PartName="/{PROPERTIES}" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+            &format!(r#"<Default {attribute}="props" ContentType="{CT_CUSTOM_PROPS}"/>"#),
+        );
+        doc.set("[Content_Types].xml", manifest);
+        let custom_rel = CUSTOM_REL.replace("flags.xml", "flags.props");
+        doc.set("_rels/.rels", rels_xml(&format!("{MAIN_REL}{custom_rel}")));
+        if should_establish {
+            assert_observed_error(doc);
+        } else {
+            assert_withheld(&validate_bytes(&doc.build()));
+        }
+    }
+}
+
+#[test]
+fn equivalent_xml_whitespace_before_the_boolean_gives_the_same_finding() {
+    for space in [" ", "&#x20;", "&#32;", "<![CDATA[ ]]>"] {
+        let value = format!("{space}{TRUE}");
+        assert_observed_error(package(2, true, Some(&property("_MarkAsFinal", &value)), true));
+    }
+}
+
+#[test]
+fn an_unexpected_numbering_root_withholds_regardless_of_the_flag() {
+    for value in [TRUE, FALSE] {
+        let mut doc = package(2, true, Some(&property("_MarkAsFinal", value)), true);
+        doc.set(NUMBERING, format!("<w:styles {NS}/>"));
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
+}
+
+#[test]
+fn a_colliding_custom_properties_id_withholds_in_either_relationship_order() {
+    let competing_id = CUSTOM_REL.replace("rProps", "rAmb");
+    let unrelated = r#"<Relationship Id="rAmb" Type="urn:other" Target="word/document.xml"/>"#;
+    for [first, second] in [[CUSTOM_REL, competing_id.as_str()], [competing_id.as_str(), CUSTOM_REL]] {
+        let mut doc = marked(2, true);
+        doc.set("_rels/.rels", rels_xml(&format!("{MAIN_REL}{first}{second}{unrelated}")));
+        assert_independent_failure(doc, "REL-DUP-ID");
+    }
+}
+
+#[test]
+fn different_relationship_ids_to_the_same_properties_part_establish_one_target() {
+    let mut doc = marked(2, true);
+    let repeat = CUSTOM_REL.replace("rProps", "rOther");
+    doc.set("_rels/.rels", rels_xml(&format!("{MAIN_REL}{CUSTOM_REL}{repeat}")));
+    assert_observed_error(doc);
+}
+
+#[test]
+fn conflicting_mark_as_final_properties_withhold_the_check() {
+    let other = property("_MarkAsFinal", FALSE).replace(r#"pid="2""#, r#"pid="3""#);
+    let children = format!("{}{other}", property("_MarkAsFinal", TRUE));
+    assert_independent_failure(package(2, true, Some(&children), true), "PROP-DUP-NAME");
+}
+
+#[test]
+fn a_repeated_custom_properties_relationship_withholds_the_check() {
+    let mut doc = marked(2, true);
+    doc.set("_rels/.rels", rels_xml(&format!("{MAIN_REL}{CUSTOM_REL}{CUSTOM_REL}")));
+    assert_independent_failure(doc, "REL-DUP-ID");
+}
+
+#[test]
+fn a_foreign_num_pic_bullet_does_not_reach_the_threshold() {
+    let mut doc = marked(1, true);
+    let numbering =
+        std::str::from_utf8(doc.get(NUMBERING)).unwrap().replace("</w:numbering>", r#"<other:numPicBullet xmlns:other="urn:other"/></w:numbering>"#);
+    doc.set(NUMBERING, numbering);
+    let report = validate_bytes(&doc.build());
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(report.checks_run.contains(&RULE), "{report:?}");
+}
+
+#[test]
+fn a_malformed_suffix_withholds_even_after_two_picture_bullets() {
+    let mut doc = marked(2, true);
+    let numbering = std::str::from_utf8(doc.get(NUMBERING)).unwrap().replace("</w:numbering>", "<w:num></w:other></w:numbering>");
+    doc.set(NUMBERING, numbering);
+    assert_independent_failure(doc, "XML-MALFORMED");
 }
