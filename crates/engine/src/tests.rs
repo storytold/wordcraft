@@ -17,6 +17,7 @@ mod find_apostrophes;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
+mod home_borders_cells;
 mod ime_noop;
 mod page_number_formats_in_lists;
 mod para_tools;
@@ -15446,7 +15447,7 @@ fn sectioned_revision(delete: bool) -> Session {
     run(&mut s, "caret.set", json!({"pos": {"block": 2, "off": 0}}));
     run(&mut s, "para.style", json!({"style": "Heading1"}));
     let kind = if delete { RevisionKind::Delete } else { RevisionKind::Insert };
-    s.doc.revisions.push(Revision { kind, author: "Ada".into(), date: String::new(), move_name: None });
+    s.doc.revisions.push(Revision { kind, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     s.doc.last_section.margin_left = 72.0;
     let mut sect = s.doc.last_section.clone();
     sect.margin_left = 144.0;
@@ -15650,4 +15651,64 @@ fn a_range_paste_formatting_keeps_the_targets_link_and_tracked_marks() {
     let c = at_start(&s);
     assert!(c.ins.is_some(), "Paste Formatting kept the insertion mark");
     assert_eq!(c.bold, Some(true));
+}
+
+/// #8068: A text box reachable only inside nested shape groups survives mutating Session commands
+/// (which call `prune_text_boxes`) and copy/paste adoption, while an unreachable box is pruned.
+#[test]
+fn nested_group_text_box_survives_mutating_session_commands() {
+    use wordcraft_doc::para::{GroupChild, InlineObject, ShapeKind};
+    use wordcraft_doc::{CharProps, Document, Paragraph, PartKind, Path, para_block};
+
+    let mut d = Document::from_text("body");
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let nested_tb = d.add_part(PartKind::TextBox, para_of("nested group box"));
+    let orphan_tb = d.add_part(PartKind::TextBox, para_of("orphan box"));
+
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(nested_tb),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let group = |obj: InlineObject| InlineObject::Group {
+        w: 100.0,
+        h: 100.0,
+        float: Default::default(),
+        ch_w: 100.0,
+        ch_h: 100.0,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj }],
+        canvas: None,
+    };
+    d.insert_object(&Pos::body(0, 0), group(group(shape)), &CharProps::default()).unwrap();
+
+    let mut s = Session::new(d);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": " edited"}));
+
+    assert!(s.doc.parts.contains_key(&nested_tb), "nested group text box must survive prune");
+    assert!(!s.doc.parts.contains_key(&orphan_tb), "unreachable text box must still be pruned");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(nested_tb)), "nested group box");
+    let objs = &s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects;
+    assert_eq!(objs.len(), 1);
+    assert_eq!(objs[0].text_boxes(), vec![nested_tb]);
+
+    // Copy/paste adopts the nested-group text box into a fresh story via text_box_slots() and survives prune.
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    let ids: Vec<u32> = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.iter().flat_map(InlineObject::text_boxes).collect();
+    assert_eq!(ids.len(), 2, "original and pasted nested groups each hold a text box");
+    assert_ne!(ids[0], ids[1], "pasted nested group box gets its own story id");
+    for id in ids {
+        assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "nested group box");
+    }
 }
