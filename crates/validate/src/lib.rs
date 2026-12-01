@@ -6505,6 +6505,39 @@ mod budget_tests {
     }
 
     #[test]
+    fn auxiliary_parser_entity_limit_matches_configured_facts_limit() {
+        let build = |n_decls: usize| {
+            let mut dtd = String::from(r#"<!DOCTYPE w:styles [<!ENTITY other "urn:other">"#);
+            for i in 1..n_decls {
+                dtd.push_str(&format!(r#"<!ENTITY e{i} "v">"#));
+            }
+            dtd.push_str("]>");
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_override("word/styles.xml", package::STYLES_CONTENT_TYPE)),
+                ("_rels/.rels", package_rels()),
+                (
+                    "word/document.xml",
+                    format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="Missing"/></w:pPr></w:p></w:body></w:document>"#)
+                        .into_bytes(),
+                ),
+                ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rSt" Type="{NS_R}/styles" Target="styles.xml"/>"#))),
+                (
+                    "word/styles.xml",
+                    format!(
+                        r#"<?xml version="1.0"?>{dtd}<w:styles xmlns:w="{NS_W}"><x:AlternateContent xmlns:x="&other;"><w:style w:type="paragraph" w:styleId="A"/></x:AlternateContent></w:styles>"#
+                    )
+                    .into_bytes(),
+                ),
+            ])
+        };
+        let limits = Limits { facts: 16, ..Limits::default() };
+        let at_cap = validate_bytes_limited(&build(16), limits);
+        assert!(at_cap.findings.iter().any(|f| f.rule == "REF-STYLE"), "16 declarations at facts=16 should fire REF-STYLE: {at_cap:?}");
+        let over_cap = validate_bytes_limited(&build(17), limits);
+        assert!(!over_cap.findings.iter().any(|f| f.rule == "REF-STYLE"), "17 declarations at facts=16 should withhold REF-STYLE: {over_cap:?}");
+    }
+
+    #[test]
     fn auxiliary_joins_are_decided_per_family_and_per_value() {
         let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
         let dtd = |root: &str| format!(r#"<!DOCTYPE {root} [<!ENTITY year "2006"><!ENTITY a "A"><!ENTITY one "1">]>"#);
