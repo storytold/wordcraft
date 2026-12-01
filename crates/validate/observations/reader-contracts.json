@@ -274,7 +274,7 @@
           {
             "attributes": [],
             "name": "findings",
-            "type": "Vec < Finding >"
+            "type": "grades::Findings"
           },
           {
             "attributes": [],
@@ -303,7 +303,7 @@
           {
             "attributes": [],
             "name": "findings",
-            "type": "Vec < Finding >"
+            "type": "grades::Findings"
           },
           {
             "attributes": [],

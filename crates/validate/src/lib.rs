@@ -185,8 +185,9 @@ pub struct Finding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub verdict: Verdict,
-    /// Deterministic order: by part, then rule id, then message.
-    pub findings: Vec<Finding>,
+    /// Deterministic order: by part, then rule id, then message. Sealed against post-finish
+    /// mutation via [`Findings`].
+    pub findings: Findings,
     /// Informational notes about skipped checks and observations from completed checks,
     /// such as unattached custom XML schemas.
     pub coverage_notes: Vec<String>,
@@ -195,6 +196,7 @@ pub struct Report {
 }
 
 mod grades;
+pub use grades::Findings;
 pub(crate) use grades::{
     Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT,
     CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA,

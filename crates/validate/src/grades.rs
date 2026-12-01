@@ -1,15 +1,71 @@
 //! Sealed grade registry and report accumulator for `wordcraft-validate`.
 //!
-//! `RuleSpec`, `SiteGrade`, `DoctypeCell`, and `Acc` all live in this private module with private
-//! fields (`Acc.findings` is unreachable directly or via any accessor outside this module) and no
-//! grade constructors outside this module. Neither production code nor test code outside `grades`
-//! (`lib.rs`, `ownership.rs`, `package.rs`, `scan.rs`, or tests) can construct a grade value or
-//! append a finding except through `Acc::add`, `Acc::add_proven`, `Acc::add_graded`, and
-//! `Acc::add_doctype_cell` carrying registered `&'static` instances exported here.
+//! `RuleSpec`, `SiteGrade`, `DoctypeCell`, `Acc`, and `Findings` all live in this private module
+//! with private fields (`Acc.findings` and `Findings.0` are unreachable directly or via any
+//! mutable accessor outside this module) and no grade or `Findings` constructors outside this
+//! module. Neither production code nor test code outside `grades` (`lib.rs`, `ownership.rs`,
+//! `package.rs`, `scan.rs`, tests, or external callers) can construct a grade value, append a
+//! finding, or mutate finalized findings after [`Acc::finish`].
 
 use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
+
+use serde::Serialize;
 
 use crate::{Evidence, Finding, Limits, Report, Severity, Verdict, contracts_generated};
+
+/// Sealed, read-only list of finalized validation findings produced by [`Acc::finish`].
+///
+/// External callers and crate modules outside `grades` can inspect findings via slice methods
+/// ([`Deref<Target = [Finding]>`](Deref)) or by iterating `&report.findings`, but cannot push,
+/// remove, construct, or mutate finalized findings through the public API:
+///
+/// ```compile_fail,E0599
+/// let mut report = wordcraft_validate::validate_bytes(b"not a zip");
+/// let forged = report.findings[0].clone();
+/// report.findings.push(forged);
+/// ```
+///
+/// ```compile_fail,E0596
+/// let mut report = wordcraft_validate::validate_bytes(b"not a zip");
+/// report.findings[0].severity = wordcraft_validate::Severity::Warning;
+/// ```
+///
+/// ```compile_fail,E0423
+/// let _forged = wordcraft_validate::Findings(Vec::new());
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Findings(Vec<Finding>);
+
+impl Deref for Findings {
+    type Target = [Finding];
+
+    fn deref(&self) -> &[Finding] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Findings {
+    type Item = &'a Finding;
+    type IntoIter = std::slice::Iter<'a, Finding>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl fmt::Debug for Findings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for Findings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
 
 /// A rule's default severity and evidence. [`crate::Acc::add`] reads the grade directly from
 /// this sealed registry entry. Rules whose grade depends on the observation use
@@ -870,7 +926,7 @@ impl Acc {
         } else {
             Verdict::Pass
         };
-        Report { verdict, findings: self.findings, coverage_notes: self.coverage, checks_run: self.checks }
+        Report { verdict, findings: Findings(self.findings), coverage_notes: self.coverage, checks_run: self.checks }
     }
 }
 

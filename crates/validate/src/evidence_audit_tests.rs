@@ -1991,6 +1991,9 @@ fn source_sealing_forbids_unregistered_specs_or_direct_finding_construction() {
     assert_eq!(prod_grades.matches("pub(crate) findings").count(), 0, "Acc.findings must remain private to grades.rs");
     assert_eq!(prod_grades.matches("pub findings").count(), 0, "Acc.findings must remain private to grades.rs");
     assert_eq!(prod_grades.matches("fn findings(").count(), 0, "Acc must not expose a findings accessor outside grades.rs");
+    assert_eq!(prod_grades.matches("pub struct Findings(Vec<Finding>);").count(), 1, "Findings must wrap a private Vec<Finding> inside grades.rs");
+    assert_eq!(prod_grades.matches("DerefMut").count(), 0, "Findings must not implement DerefMut");
+    assert_eq!(prod_grades.matches("IndexMut").count(), 0, "Findings must not implement IndexMut");
     assert_eq!(prod_grades.matches("const XML_DOCTYPE:").count(), 0, "XML-DOCTYPE must have no RuleSpec in production or test builds");
     assert!(!prod_grades.contains("#[cfg(test)]"), "grades.rs must not expose any #[cfg(test)] items outside its private mod tests");
     assert!(!LIB_RS.contains("#[cfg(test)]\npub(crate) use grades::"), "lib.rs must not have any test-only re-exports from grades");
