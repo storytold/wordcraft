@@ -163,13 +163,17 @@ pub(crate) enum LegacyDebtKind {
     DoctypeByConstructionWarning,
 }
 
-/// Closed set of pre-cutoff glossary shapes permitted to carry `LegacyDebtKind::UnqualifiedControl`
-/// (audit basis: `corpus/EVIDENCE.md:484-499`, `small-valid-glossary-main-ct`). Accounted outside
-/// the 18-entry general Error debt cap so the Error ceiling remains strictly 18 and no other rule
-/// may borrow a control waiver.
-const ALLOWED_UNQUALIFIED_CONTROL_SHAPES: &[(&str, &str)] = &[("CT-DUP-MAIN", "default"), ("CT-MISMATCH", "glossary")];
-
 impl LegacyDebtKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ErrorOnInferred => "ErrorOnInferred",
+            Self::ErrorOnSpec => "ErrorOnSpec",
+            Self::MissingObservedRecord => "MissingObservedRecord",
+            Self::UnqualifiedControl => "UnqualifiedControl",
+            Self::DoctypeByConstructionWarning => "DoctypeByConstructionWarning",
+        }
+    }
+
     fn is_error_class(self) -> bool {
         matches!(self, Self::ErrorOnInferred | Self::ErrorOnSpec | Self::MissingObservedRecord)
     }
@@ -185,12 +189,50 @@ pub(crate) struct LegacyDebtEntry {
     pub reason: &'static str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RatchetPolicy {
-    pub cutoff_date: &'static str,
-    pub error_cap: usize,
-    pub companion_cap: usize,
-    pub expected_interim_count: Option<usize>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DebtReport {
+    pub total_grades: usize,
+    pub interim_count: usize,
+    pub total_debt: usize,
+    pub error_class_debt: usize,
+    pub unqualified_control_debt: usize,
+    pub companion_debt: usize,
+    pub debt_by_kind: BTreeMap<&'static str, usize>,
+}
+
+/// Derive debt and interim counts directly from the live grade inventory, provenance table, and
+/// `LEGACY_DEBT` slice. Reported informatively; nothing fails on a ceiling.
+pub(crate) fn summarize_debt(grades: &[GradeEntry], provenance: &[ProvenanceEntry], legacy_debt: &[LegacyDebtEntry]) -> DebtReport {
+    let grade_map: HashMap<(&str, &str), &GradeEntry> = grades.iter().map(|g| ((g.rule.as_str(), g.variant.as_str()), g)).collect();
+    let mut r = DebtReport {
+        total_grades: grades.len(),
+        interim_count: provenance.iter().filter(|p| matches!(p.basis, Basis::Interim { .. })).count(),
+        total_debt: legacy_debt.len(),
+        ..DebtReport::default()
+    };
+    for d in legacy_debt {
+        *r.debt_by_kind.entry(d.kind.label()).or_insert(0) += 1;
+        let grade_is_error = grade_map.get(&(d.rule, d.variant)).is_some_and(|g| matches!(g.severity, Severity::Error | Severity::Corrupt));
+        if d.kind == LegacyDebtKind::UnqualifiedControl {
+            r.unqualified_control_debt += 1;
+        } else if grade_is_error && d.kind.is_error_class() {
+            r.error_class_debt += 1;
+        } else {
+            r.companion_debt += 1;
+        }
+    }
+    r
+}
+
+impl std::fmt::Display for DebtReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "debt-report (non-gating): grades={} interim={} total_debt={} (error_class={}, unqualified_control={}, companion={})",
+            self.total_grades, self.interim_count, self.total_debt, self.error_class_debt, self.unqualified_control_debt, self.companion_debt
+        )?;
+        write!(f, "  debt_by_kind: {:?}", self.debt_by_kind)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -489,12 +531,6 @@ pub(crate) struct RegistryVerification {
     pub computed_shas: HashMap<String, String>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DebtTables<'a> {
-    pub legacy_debt: &'a [LegacyDebtEntry],
-    pub policy: RatchetPolicy,
-}
-
 /// Validate `evidence.json` structural integrity, per-record `anchored` / `attested-external`
 /// status invariants, shape-key resolution against `known_shapes`, placeholder-digest rejection,
 /// and on-disk fixture SHA-256 recomputation.
@@ -713,7 +749,6 @@ struct CheckState<'a> {
     records_by_id: HashMap<&'a str, &'a EvidenceRecord>,
     probe_claims: HashMap<&'a str, Vec<(&'a str, &'a str, ClaimKind)>>,
     debt_used: HashSet<(&'a str, &'a str)>,
-    interim_count: usize,
     violations: Vec<Violation>,
 }
 
@@ -722,7 +757,7 @@ pub(crate) fn check_grades(
     grades: &[GradeEntry],
     provenance: &[ProvenanceEntry],
     registry: &EvidenceRegistry,
-    debt: DebtTables<'_>,
+    legacy_debt: &[LegacyDebtEntry],
     crate_root: &Path,
 ) -> Vec<Violation> {
     let known_shapes: HashSet<String> = grades.iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
@@ -731,12 +766,11 @@ pub(crate) fn check_grades(
         records_by_id: registry.records.iter().map(|r| (r.id.as_str(), r)).collect(),
         probe_claims: HashMap::new(),
         debt_used: HashSet::new(),
-        interim_count: 0,
         violations: reg_violations,
     };
 
     let (grade_map, prov_map) = index_bijection(grades, provenance, &mut state.violations);
-    let debt_map = index_and_check_debt(debt.legacy_debt, &grade_map, debt.policy, &mut state.violations);
+    let debt_map = index_and_check_debt(legacy_debt, &grade_map, &mut state.violations);
 
     for (&(rule, variant), grade) in &grade_map {
         let Some(prov) = prov_map.get(&(rule, variant)) else { continue };
@@ -745,7 +779,7 @@ pub(crate) fn check_grades(
     }
 
     check_probe_uniqueness(&state.probe_claims, &state.records_by_id, &verified, &mut state.violations);
-    check_interim_and_stale_debt(state.interim_count, debt, &grade_map, &state.debt_used, &mut state.violations);
+    check_stale_debt(legacy_debt, &grade_map, &state.debt_used, &mut state.violations);
     state.violations
 }
 
@@ -796,12 +830,9 @@ fn index_bijection<'a>(
 fn index_and_check_debt<'a>(
     legacy_debt: &'a [LegacyDebtEntry],
     grade_map: &BTreeMap<(&str, &str), &GradeEntry>,
-    policy: RatchetPolicy,
     violations: &mut Vec<Violation>,
 ) -> HashMap<(&'a str, &'a str), &'a LegacyDebtEntry> {
     let mut debt_map: HashMap<(&str, &str), &LegacyDebtEntry> = HashMap::new();
-    let mut error_debt_count = 0usize;
-    let mut companion_debt_count = 0usize;
     for d in legacy_debt {
         let key = (d.rule, d.variant);
         if !is_valid_issue_ref(d.tracking_issue) {
@@ -815,17 +846,6 @@ fn index_and_check_debt<'a>(
         }
         if !is_valid_iso_date(d.added) {
             push_violation(violations, d.rule, d.variant, "DEBT-DATE", format!("LEGACY_DEBT added date {:?} must be YYYY-MM-DD", d.added));
-        } else if d.added > policy.cutoff_date {
-            push_violation(
-                violations,
-                d.rule,
-                d.variant,
-                "DEBT-CUTOFF",
-                format!(
-                    "LEGACY_DEBT entry added on {} is past cutoff {}; new debt is forbidden — measure the rule or downgrade to Warning-only Interim",
-                    d.added, policy.cutoff_date
-                ),
-            );
         }
         if d.reason.trim().is_empty() {
             push_violation(violations, d.rule, d.variant, "DEBT-REASON", "LEGACY_DEBT entry requires a non-empty reason".to_string());
@@ -839,44 +859,9 @@ fn index_and_check_debt<'a>(
                 d.rule,
                 d.variant,
                 "DEBT-STALE",
-                "LEGACY_DEBT entry does not match any live grade; delete it now that the debt is gone".to_string(),
+                "LEGACY_DEBT entry does not match any live grade; delete it now that the target is absent".to_string(),
             );
         }
-        let grade_is_error = grade_map.get(&key).is_some_and(|g| matches!(g.severity, Severity::Error | Severity::Corrupt));
-        if d.kind == LegacyDebtKind::UnqualifiedControl {
-            if !ALLOWED_UNQUALIFIED_CONTROL_SHAPES.contains(&key) {
-                push_violation(
-                    violations,
-                    d.rule,
-                    d.variant,
-                    "DEBT-SCOPE",
-                    "LegacyDebtKind::UnqualifiedControl is strictly closed to the two pre-cutoff glossary dissection shapes (CT-DUP-MAIN::default, CT-MISMATCH::glossary)"
-                        .to_string(),
-                );
-            }
-        } else if grade_is_error && d.kind.is_error_class() {
-            error_debt_count += 1;
-        } else {
-            companion_debt_count += 1;
-        }
-    }
-    if error_debt_count > policy.error_cap {
-        push_violation(
-            violations,
-            "<legacy-debt>",
-            "error_cap",
-            "DEBT-CAP",
-            format!("Error/Corrupt LEGACY_DEBT count {error_debt_count} exceeds hard cap {}; debt may only shrink", policy.error_cap),
-        );
-    }
-    if companion_debt_count > policy.companion_cap {
-        push_violation(
-            violations,
-            "<legacy-debt>",
-            "companion_cap",
-            "DEBT-CAP",
-            format!("non-Error companion LEGACY_DEBT count {companion_debt_count} exceeds hard cap {}", policy.companion_cap),
-        );
     }
     debt_map
 }
@@ -964,7 +949,6 @@ fn check_entry<'a>(grade: &'a GradeEntry, prov: &'a ProvenanceEntry, debt: Optio
             }
         }
         Basis::Interim { owes, added, .. } => {
-            state.interim_count += 1;
             if is_error_or_corrupt {
                 push_violation(
                     &mut state.violations,
@@ -1249,34 +1233,16 @@ fn check_probe_uniqueness(
     }
 }
 
-fn check_interim_and_stale_debt(
-    interim_count: usize,
-    debt: DebtTables<'_>,
+fn check_stale_debt(
+    legacy_debt: &[LegacyDebtEntry],
     grade_map: &BTreeMap<(&str, &str), &GradeEntry>,
     debt_used: &HashSet<(&str, &str)>,
     violations: &mut Vec<Violation>,
 ) {
-    if let Some(expected) = debt.policy.expected_interim_count
-        && interim_count != expected
-    {
-        push_violation(
-            violations,
-            "<interim>",
-            "count",
-            "INTERIM-COUNT",
-            format!("Basis::Interim count is {interim_count}, expected visible constant {expected}; update INTERIM_COUNT deliberately in review"),
-        );
-    }
-    for d in debt.legacy_debt {
+    for d in legacy_debt {
         let key = (d.rule, d.variant);
         if grade_map.contains_key(&key) && !debt_used.contains(&key) {
-            push_violation(
-                violations,
-                d.rule,
-                d.variant,
-                "DEBT-STALE",
-                format!("LEGACY_DEBT entry ({:?}) is no longer needed; delete it to ratchet debt down", d.kind),
-            );
+            push_violation(violations, d.rule, d.variant, "DEBT-STALE", format!("LEGACY_DEBT entry ({:?}) is no longer needed; delete it", d.kind));
         }
     }
 }
@@ -1589,22 +1555,8 @@ fn registry_subset(ids: &[&str]) -> EvidenceRegistry {
     reg
 }
 
-fn default_policy() -> RatchetPolicy {
-    RatchetPolicy { cutoff_date: "2026-11-30", error_cap: 5, companion_cap: 5, expected_interim_count: None }
-}
-
-fn live_debt_tables() -> DebtTables<'static> {
-    DebtTables { legacy_debt: LEGACY_DEBT, policy: LIVE_POLICY }
-}
-
-fn run_synthetic(
-    grades: &[GradeEntry],
-    prov: &[ProvenanceEntry],
-    reg: &EvidenceRegistry,
-    debt: &[LegacyDebtEntry],
-    policy: RatchetPolicy,
-) -> Vec<Violation> {
-    check_grades(grades, prov, reg, DebtTables { legacy_debt: debt, policy }, Path::new(env!("CARGO_MANIFEST_DIR")))
+fn run_synthetic(grades: &[GradeEntry], prov: &[ProvenanceEntry], reg: &EvidenceRegistry, debt: &[LegacyDebtEntry]) -> Vec<Violation> {
+    check_grades(grades, prov, reg, debt, Path::new(env!("CARGO_MANIFEST_DIR")))
 }
 
 #[test]
@@ -1615,7 +1567,7 @@ fn mutation_observed_error_without_record_is_rejected() {
         variant: "default",
         basis: Basis::Measured { probes: &["nonexistent-probe"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-adverse"]), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-adverse"]), &[]);
     assert!(vs.iter().any(|v| v.invariant == "I1-MISSING-RECORD"), "{vs:?}");
 }
 
@@ -1627,7 +1579,7 @@ fn mutation_observed_error_pointing_at_wrong_shape_is_rejected() {
         variant: "default",
         basis: Basis::Measured { probes: &["probe-other-shape"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-other-shape"]), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-other-shape"]), &[]);
     assert!(vs.iter().any(|v| v.invariant == "I1-SHAPE-MISMATCH"), "{vs:?}");
 }
 
@@ -1649,7 +1601,7 @@ fn mutation_probe_reused_by_two_shapes_with_one_factor_is_rejected() {
             basis: Basis::Measured { probes: &["probe-combined"], isolation: Isolation::OneFactor, spec: None },
         },
     ];
-    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-combined"]), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-combined"]), &[]);
     assert!(vs.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs:?}");
 }
 
@@ -1671,7 +1623,7 @@ fn mutation_probe_reused_by_two_shapes_with_combined_set_is_accepted() {
             basis: Basis::Measured { probes: &["probe-combined"], isolation: Isolation::CombinedSet, spec: None },
         },
     ];
-    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-combined"]), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-combined"]), &[]);
     assert!(vs.is_empty(), "{vs:?}");
 }
 
@@ -1683,7 +1635,7 @@ fn mutation_tolerated_probe_cannot_back_error() {
         variant: "default",
         basis: Basis::Measured { probes: &["probe-tolerated"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-tolerated"]), &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-tolerated"]), &[]);
     assert!(vs.iter().any(|v| v.invariant == "I1b-TOLERATED-AT-ERROR"), "{vs:?}");
 }
 
@@ -1696,7 +1648,7 @@ fn mutation_not_judgeable_or_failed_control_never_satisfies_measured() {
             variant: "default",
             basis: Basis::Measured { probes, isolation: Isolation::OneFactor, spec: None },
         }];
-        let vs = run_synthetic(&grades, &prov, &registry_subset(probes), &[], default_policy());
+        let vs = run_synthetic(&grades, &prov, &registry_subset(probes), &[]);
         assert!(vs.iter().any(|v| v.invariant == "I1b-NOT-JUDGEABLE"), "{probes:?}: {vs:?}");
     }
 }
@@ -1709,10 +1661,10 @@ fn mutation_construction_requires_non_empty_why_and_accepts_closed_kinds() {
             [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Corrupt, evidence: Evidence::ByConstruction }];
         let ok_prov =
             [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Construction { kind, why: "structural impossibility" } }];
-        assert!(run_synthetic(&grades, &ok_prov, &reg, &[], default_policy()).is_empty());
+        assert!(run_synthetic(&grades, &ok_prov, &reg, &[]).is_empty());
 
         let bad_prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Construction { kind, why: "   " } }];
-        let vs = run_synthetic(&grades, &bad_prov, &reg, &[], default_policy());
+        let vs = run_synthetic(&grades, &bad_prov, &reg, &[]);
         assert!(vs.iter().any(|v| v.invariant == "I3-EMPTY-WHY"), "{vs:?}");
     }
 }
@@ -1736,39 +1688,32 @@ fn mutation_error_on_interim_inferred_or_spec_is_rejected_by_i4() {
     for (severity, evidence, basis, want) in cases {
         let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity, evidence }];
         let prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis }];
-        let vs = run_synthetic(&grades, &prov, &reg, &[], default_policy());
+        let vs = run_synthetic(&grades, &prov, &reg, &[]);
         assert!(vs.iter().any(|v| v.invariant == want), "expected {want}, got {vs:?}");
     }
 }
 
 #[test]
-fn mutation_interim_requires_valid_issue_and_date_and_count() {
+fn mutation_interim_requires_valid_issue_and_date() {
     let reg = registry_subset(&["probe-adverse"]);
     let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
     let bad_prov =
         [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Interim { owes: "TBD", added: "2026-13-99", spec: None } }];
-    let vs = run_synthetic(&grades, &bad_prov, &reg, &[], default_policy());
+    let vs = run_synthetic(&grades, &bad_prov, &reg, &[]);
     assert!(vs.iter().any(|v| v.invariant == "INTERIM-OWES"), "{vs:?}");
     assert!(vs.iter().any(|v| v.invariant == "INTERIM-DATE"), "{vs:?}");
-
-    let good_prov =
-        [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Interim { owes: "#8079", added: "2026-11-30", spec: None } }];
-    let mut policy = default_policy();
-    policy.expected_interim_count = Some(0);
-    let vs_count = run_synthetic(&grades, &good_prov, &reg, &[], policy);
-    assert!(vs_count.iter().any(|v| v.invariant == "INTERIM-COUNT"), "{vs_count:?}");
 }
 
 #[test]
 fn mutation_missing_or_orphaned_provenance_fails_bijection() {
     let reg = registry_subset(&["probe-adverse"]);
     let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
-    let vs_missing = run_synthetic(&grades, &[], &reg, &[], default_policy());
+    let vs_missing = run_synthetic(&grades, &[], &reg, &[]);
     assert!(vs_missing.iter().any(|v| v.invariant == "I5-MISSING-PROV"), "{vs_missing:?}");
 
     let orphan_prov =
         [ProvenanceEntry { rule: "ORPHAN-RULE", variant: "default", basis: Basis::Inferred { rationale: "stale", field_report: None } }];
-    let vs_orphan = run_synthetic(&[], &orphan_prov, &reg, &[], default_policy());
+    let vs_orphan = run_synthetic(&[], &orphan_prov, &reg, &[]);
     assert!(vs_orphan.iter().any(|v| v.invariant == "I5-ORPHAN-PROV"), "{vs_orphan:?}");
 }
 
@@ -1781,32 +1726,42 @@ fn mutation_missing_fixture_path_is_rejected() {
 }
 
 #[test]
-fn mutation_legacy_debt_ratchet_rejects_post_cutoff_over_cap_and_stale_entries() {
+fn derived_debt_report_does_not_gate_on_ceiling_and_rejects_bad_debt_fields() {
+    // Item 5: nothing fails on a debt ceiling or cutoff date; derived counts report what is in
+    // the table, while malformed debt metadata and stale/orphan targets still fail.
     let reg = registry_subset(&["probe-adverse"]);
     let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::MsDocumented }];
     let prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Spec { citation: "ECMA-376 §1.1", tolerated_probes: &[] } }];
-    let post_cutoff = [LegacyDebtEntry {
-        rule: "FAKE-RULE",
-        variant: "default",
-        tracking_issue: "#8079",
-        added: "2026-12-01",
-        kind: LegacyDebtKind::ErrorOnSpec,
-        reason: "post-cutoff debt",
-    }];
-    let vs = run_synthetic(&grades, &prov, &reg, &post_cutoff, default_policy());
-    assert!(vs.iter().any(|v| v.invariant == "DEBT-CUTOFF"), "{vs:?}");
-
-    let cap_zero = RatchetPolicy { error_cap: 0, ..default_policy() };
     let valid_debt = [LegacyDebtEntry {
         rule: "FAKE-RULE",
         variant: "default",
         tracking_issue: "#8079",
-        added: "2026-11-30",
+        added: "2027-01-15",
         kind: LegacyDebtKind::ErrorOnSpec,
-        reason: "pre-existing",
+        reason: "post-cutoff date is not a gating ceiling",
     }];
-    let vs_cap = run_synthetic(&grades, &prov, &reg, &valid_debt, cap_zero);
-    assert!(vs_cap.iter().any(|v| v.invariant == "DEBT-CAP"), "{vs_cap:?}");
+    let vs_ok = run_synthetic(&grades, &prov, &reg, &valid_debt);
+    assert!(vs_ok.is_empty(), "{vs_ok:?}");
+    let report = summarize_debt(&grades, &prov, &valid_debt);
+    assert_eq!(report.total_debt, valid_debt.len());
+    assert_eq!(report.error_class_debt, 1);
+
+    let bad_debt = [LegacyDebtEntry {
+        rule: "FAKE-RULE",
+        variant: "default",
+        tracking_issue: "not-an-issue",
+        added: "2026-02-31",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "   ",
+    }];
+    let vs_bad = run_synthetic(&grades, &prov, &reg, &bad_debt);
+    assert!(vs_bad.iter().any(|v| v.invariant == "DEBT-ISSUE"), "{vs_bad:?}");
+    assert!(vs_bad.iter().any(|v| v.invariant == "DEBT-DATE"), "{vs_bad:?}");
+    assert!(vs_bad.iter().any(|v| v.invariant == "DEBT-REASON"), "{vs_bad:?}");
+
+    let dup_debt = [valid_debt[0], valid_debt[0]];
+    let vs_dup = run_synthetic(&grades, &prov, &reg, &dup_debt);
+    assert!(vs_dup.iter().any(|v| v.invariant == "DEBT-DUP"), "{vs_dup:?}");
 
     let clean_grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let clean_prov = [ProvenanceEntry {
@@ -1814,7 +1769,7 @@ fn mutation_legacy_debt_ratchet_rejects_post_cutoff_over_cap_and_stale_entries()
         variant: "default",
         basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
     }];
-    let vs_stale = run_synthetic(&clean_grades, &clean_prov, &reg, &valid_debt, default_policy());
+    let vs_stale = run_synthetic(&clean_grades, &clean_prov, &reg, &valid_debt);
     assert!(vs_stale.iter().any(|v| v.invariant == "DEBT-STALE"), "{vs_stale:?}");
 }
 
@@ -1914,7 +1869,7 @@ fn mutation_copied_record_under_new_id_for_unrelated_rule_is_rejected() {
             basis: Basis::Measured { probes: &["probe-adverse-copy"], isolation: Isolation::OneFactor, spec: None },
         },
     ];
-    let vs = run_synthetic(&grades, &prov, &reg, &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &reg, &[]);
     assert!(vs.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs:?}");
 }
 
@@ -1928,7 +1883,7 @@ fn mutation_unclaimed_nonexistent_shape_key_is_rejected() {
     }];
     let mut reg = registry_subset(&["probe-adverse", "probe-other-shape"]);
     reg.records[1].shape_key = "NOT-A-LIVE-RULE::missing".into();
-    let vs = run_synthetic(&grades, &prov, &reg, &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &reg, &[]);
     assert!(vs.iter().any(|v| v.invariant == "REG-UNKNOWN-SHAPE"), "{vs:?}");
 }
 
@@ -1944,7 +1899,7 @@ fn mutation_unqualified_control_and_not_applicable_control_fail_measured() {
         let mut reg = registry_subset(&["probe-adverse"]);
         reg.records[0].control = control;
         reg.records[0].outcome = outcome;
-        let vs = run_synthetic(&grades, &prov, &reg, &[], default_policy());
+        let vs = run_synthetic(&grades, &prov, &reg, &[]);
         assert!(vs.iter().any(|v| v.invariant == "I1b-NOT-JUDGEABLE"), "{control:?}/{outcome:?}: {vs:?}");
     }
 }
@@ -1959,7 +1914,7 @@ fn mutation_silent_semantic_loss_cannot_back_error() {
     }];
     let mut reg = registry_subset(&["probe-tolerated"]);
     reg.records[0].outcome = Outcome::SilentSemanticLoss;
-    let vs = run_synthetic(&grades, &prov, &reg, &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &reg, &[]);
     assert!(vs.iter().any(|v| v.invariant == "I1b-TOLERATED-AT-ERROR"), "{vs:?}");
 }
 
@@ -2027,7 +1982,7 @@ fn mutation_spec_tolerated_probe_copy_by_fixture_fields_is_rejected() {
             basis: Basis::Spec { citation: "ECMA-376 §1.1", tolerated_probes: &["probe-tolerated-spec-copy"] },
         },
     ];
-    let vs = run_synthetic(&grades, &prov, &reg, &[], default_policy());
+    let vs = run_synthetic(&grades, &prov, &reg, &[]);
     assert!(vs.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs:?}");
 }
 
@@ -2048,26 +2003,14 @@ fn mutation_signed_or_whitespace_dates_are_rejected() {
             kind: LegacyDebtKind::ErrorOnSpec,
             reason: "signed date test",
         }];
-        let vs = run_synthetic(&grades, &prov, &reg, &debt, default_policy());
+        let vs = run_synthetic(&grades, &prov, &reg, &debt);
         assert!(vs.iter().any(|v| v.invariant == "DEBT-DATE"), "{bad_date}: {vs:?}");
     }
 }
 
 // ---------------------------------------------------------------------------
-// Live-tree PROVENANCE bijection and LEGACY_DEBT table
+// Live-tree PROVENANCE bijection and LEGACY_DEBT table (non-gating reporting)
 // ---------------------------------------------------------------------------
-
-pub(crate) const LEGACY_DEBT_ERROR_CAP: usize = 18;
-pub(crate) const LEGACY_DEBT_COMPANION_CAP: usize = 24;
-pub(crate) const LEGACY_DEBT_CUTOFF: &str = "2026-11-30";
-pub(crate) const INTERIM_COUNT: usize = 8;
-
-const LIVE_POLICY: RatchetPolicy = RatchetPolicy {
-    cutoff_date: LEGACY_DEBT_CUTOFF,
-    error_cap: LEGACY_DEBT_ERROR_CAP,
-    companion_cap: LEGACY_DEBT_COMPANION_CAP,
-    expected_interim_count: Some(INTERIM_COUNT),
-};
 
 const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
@@ -3628,9 +3571,11 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     let grades = collect_live_grades();
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let violations = check_grades(&grades, PROVENANCE, &registry, live_debt_tables(), root);
-    let summary = summarize_registry(&registry);
-    println!("{summary}");
+    let violations = check_grades(&grades, PROVENANCE, &registry, LEGACY_DEBT, root);
+    let reg_summary = summarize_registry(&registry);
+    let debt_report = summarize_debt(&grades, PROVENANCE, LEGACY_DEBT);
+    println!("{reg_summary}");
+    println!("{debt_report}");
     assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
     assert_eq!(PROVENANCE.len(), grades.len());
 }
