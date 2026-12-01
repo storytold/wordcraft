@@ -189,7 +189,7 @@ fn zip_versions(mut bytes: Vec<u8>, versions: impl Fn(usize) -> (u16, u16, u16))
 
 #[test]
 fn pkg_zip_version_needed_detects_either_header_on_one_entry() {
-    for (local, central, header) in [(0x0314, 0x0314, "central"), (0x0314, 20, "local"), (20, 0x0314, "central")] {
+    for (local, central, header) in [(0x0314, 0x0314, "central"), (0x0314, 20, "local"), (20, 0x0314, "central"), (0x0100, 20, "local")] {
         let broken = zip_versions(Doc::minimal().build(), |index| if index == 2 { (local, central, 0x0314) } else { (20, 20, 0x0314) });
         let report = validate_bytes(&broken);
         assert_eq!(report.verdict, Verdict::Fail);
@@ -207,13 +207,15 @@ fn pkg_zip_version_needed_cure_and_near_misses_preserve_the_report() {
     let expected = validate_bytes(&original);
     assert_eq!(expected.verdict, Verdict::Pass);
     let broken = zip_versions(original, |_| (0x0314, 0x0314, 0x0314));
-    for (local, central) in [(20, 20), (45, 45), (20, 45)] {
+    let broken_report = validate_bytes(&broken);
+    assert_eq!(broken_report.verdict, Verdict::Fail);
+    let finding = assert_finding(&broken_report, "PKG-ZIP-VERSION-NEEDED", Some("[Content_Types].xml"));
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(finding.evidence, Evidence::Observed);
+    for (local, central) in [(20, 20), (45, 45), (20, 45), (0xff, 0xff)] {
         let clean = zip_versions(broken.clone(), |_| (local, central, 0x0314));
         let report = validate_bytes(&clean);
-        assert_eq!(report.verdict, expected.verdict);
-        assert_eq!(report.findings, expected.findings);
-        assert_eq!(report.coverage_notes, expected.coverage_notes);
-        assert_eq!(report.checks_run, expected.checks_run);
+        assert_eq!(report, expected);
     }
 }
 
