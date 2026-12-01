@@ -385,6 +385,106 @@ fn a_programmatic_second_close_waits_for_the_original_prompt() {
     assert_eq!(text(&a), "Kept draft");
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RepeatedClose {
+    User,
+    Guard,
+    Direct,
+}
+
+fn repeat_close(a: &mut WordApp, call: RepeatedClose) -> serde_json::Value {
+    match call {
+        RepeatedClose::User => a.run("file.close", json!({})),
+        RepeatedClose::Guard => a.begin_closing(craft::quit::CloseScope::Close, vec![a.session.document_id()], "file.close".into(), json!({})),
+        RepeatedClose::Direct => a.execute("file.close", json!({})),
+    }
+    .unwrap()
+}
+
+fn close_waiting_in_another_window() -> (WordApp, u64, u64, u64) {
+    let mut a = app("Original draft");
+    let (owner, original) = (a.windows.shown(), a.session.document_id());
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Other draft"})).unwrap();
+    let (other, document) = (a.windows.shown(), a.session.document_id());
+    a.close_window(owner);
+    a.show_window(other);
+    (a, original, other, document)
+}
+
+fn assert_stale_close_reports_cancelled(call: RepeatedClose) {
+    let (mut a, original, _, document) = close_waiting_in_another_window();
+    // An external close can arrive before the next frame reconciles the parked prompt.
+    a.session.close_document(original).unwrap();
+    assert!(a.closing.is_some());
+    let result = repeat_close(&mut a, call);
+    assert!(a.closing.is_none(), "{call:?}: the obsolete operation ended");
+    assert_eq!(result["done"], false, "{call:?}: {result}");
+    assert!(result.get("pending").is_none(), "{call:?}: a cancelled operation cannot still be pending: {result}");
+    assert_eq!(a.session.document_id(), document);
+    assert!(a.session.is_open(document) && a.session.dirty, "{call:?}: the unrelated draft stays open and unsaved");
+    assert_eq!(text(&a), "Other draft");
+    let next = a.run("file.close", json!({})).unwrap();
+    assert_eq!(next["pending"], "saveChanges", "{call:?}: a later close can ask normally");
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&document));
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(a.closing.is_none() && a.session.dirty);
+}
+
+#[test]
+fn a_stale_user_close_reports_cancellation_without_closing_the_other_draft() {
+    assert_stale_close_reports_cancelled(RepeatedClose::User);
+}
+
+#[test]
+fn a_stale_guard_close_reports_cancellation_without_closing_the_other_draft() {
+    assert_stale_close_reports_cancelled(RepeatedClose::Guard);
+}
+
+#[test]
+fn a_stale_direct_close_reports_cancellation_without_closing_the_other_draft() {
+    assert_stale_close_reports_cancelled(RepeatedClose::Direct);
+}
+
+#[test]
+fn repeated_close_callers_report_pending_only_for_a_live_operation() {
+    for call in [RepeatedClose::User, RepeatedClose::Guard, RepeatedClose::Direct] {
+        let (mut a, original, other, document) = close_waiting_in_another_window();
+        let prompt = a.closing.as_ref().unwrap().prompt;
+        let result = repeat_close(&mut a, call);
+        assert_eq!(result["done"], false, "{call:?}: {result}");
+        assert_eq!(result["pending"], "close", "{call:?}: {result}");
+        assert_eq!(a.closing.as_ref().unwrap().prompt, prompt, "{call:?}: keep the original prompt");
+        assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&original));
+        assert!(a.session.is_open(original) && a.session.is_open(document));
+        a.show_window(other);
+        assert_eq!(text(&a), "Other draft");
+        assert!(a.session.dirty);
+        a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+        assert!(a.closing.is_none());
+    }
+}
+
+#[test]
+fn native_close_entries_consume_a_stale_operation_without_closing_another_window() {
+    for root in [false, true] {
+        let (mut a, original, other, document) = close_waiting_in_another_window();
+        let mut rig = Rig::new();
+        rig.frames(&mut a, 2);
+        a.show_window(other);
+        a.session.close_document(original).unwrap();
+        if root {
+            assert!(matches!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Hold));
+        } else {
+            a.close_window(a.windows.shown());
+        }
+        assert!(a.closing.is_none(), "the stale operation was consumed");
+        assert_eq!(a.session.document_id(), document);
+        assert_eq!(text(&a), "Other draft");
+        assert!(a.session.is_open(document) && a.session.dirty, "neither native entry closes the unrelated draft");
+    }
+}
+
 #[test]
 fn an_answer_from_another_view_closes_only_the_recorded_prompt_window() {
     let mut a = app("Shared draft");

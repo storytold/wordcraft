@@ -633,7 +633,7 @@ impl WordApp {
     /// The close button of window `key` (not the last one): File › Close in that window, which
     /// asks about unsaved changes first.
     pub(crate) fn close_window(&mut self, key: u64) {
-        if self.raise_closing() {
+        if self.raise_closing().is_some() {
             return;
         }
         if !self.enter_window(key) {

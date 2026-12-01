@@ -53,8 +53,8 @@ impl WordApp {
     /// Start a close operation over `documents` (asked in this order) that ends by running `then`
     /// (or, for a quit, by quitting), and ask about the first one.
     pub(crate) fn begin_closing(&mut self, scope: CloseScope, documents: Vec<u64>, then: String, params: Value) -> Result<Value, String> {
-        if self.raise_closing() {
-            return Ok(json!({"done": false, "pending": "close"}));
+        if let Some(result) = self.raise_closing() {
+            return Ok(result);
         }
         let guard = CloseGuard::new(scope, documents);
         let step = guard.current().copied().map_or(GuardStep::Finished, GuardStep::Ask);
@@ -203,15 +203,18 @@ impl WordApp {
         self.enter_window(window) && self.session.switch_document(document).is_ok()
     }
 
-    /// A second close must not replace a prompt or close an unrelated clean window.
-    pub(crate) fn raise_closing(&mut self) -> bool {
-        let Some((window, document)) = self.closing.as_ref().map(|c| (c.window, c.document)) else { return false };
+    /// Consume a repeated close and raise its prompt when its owner still exists. `None`
+    /// permits a new close; either existing outcome consumes this request, so cancelling an
+    /// obsolete operation cannot close an unrelated window or report that it is still pending.
+    pub(crate) fn raise_closing(&mut self) -> Option<Value> {
+        let (window, document) = self.closing.as_ref().map(|c| (c.window, c.document))?;
         if self.activate_close_owner(window, document) {
             self.focus_window(window);
+            Some(json!({"done": false, "pending": "close"}))
         } else {
             self.cancel_closing();
+            Some(json!({"done": false}))
         }
-        true
     }
 
     /// Release obsolete guards before pruning their hosts, even if the shown document did not
@@ -279,7 +282,7 @@ impl WordApp {
     /// Whether the window may close now, for the platform's close request: `Hold` while a close
     /// operation runs or only one window of several closes, else as [`Self::close_requested`].
     pub fn close_decision(&mut self) -> CloseDecision {
-        if self.raise_closing() {
+        if self.raise_closing().is_some() {
             return CloseDecision::Hold;
         }
         if self.closes_a_window() {
@@ -535,8 +538,8 @@ impl WordApp {
     /// changes are never discarded unasked: a dirty document closes only with `{"force": true}`
     /// (Don't Save in the prompt passes it).
     pub(super) fn close_document(&mut self, params: &Value) -> Result<Value, String> {
-        if self.raise_closing() {
-            return Ok(json!({"done": false, "pending": "close"}));
+        if let Some(result) = self.raise_closing() {
+            return Ok(result);
         }
         if self.closes_only_its_window("file.close", params) && self.close_window_only() {
             return Ok(json!({"closed": true, "window": true}));
