@@ -318,6 +318,47 @@ mod office {
         assert!(crate::unload(&id));
     }
 
+    /// The manifest the host refuses: an id that isn't a GUID, no permission (or an unknown one),
+    /// no host, a clear-text page, a DOCTYPE, and an entity it doesn't know (which would silently
+    /// change the add-in's own text).
+    #[test]
+    fn malformed_add_in_manifests_are_refused() {
+        const ID: &str = "0d5c7a1e-9999-4bcd-9eaf-0123456789ab";
+        let base = MANIFEST.replace("0d5c7a1e-2222-4bcd-9eaf-0123456789ab", ID);
+        assert!(parse_manifest(&base, "wordcraft").is_ok());
+        let id = "<Id>0d5c7a1e-9999-4bcd-9eaf-0123456789ab</Id>";
+        let cases = [
+            base.replace(id, "<Id>not-a-guid</Id>"),
+            base.replace(id, "<Id>0d5c7a1e9999-4bcd-9eaf-0123456789ab</Id>"),
+            base.replace("<Permissions>ReadWriteDocument</Permissions>", "<Permissions>ReadWriteDocuments</Permissions>"),
+            base.replace("<Permissions>ReadWriteDocument</Permissions>", ""),
+            base.replace("<Hosts><Host Name=\"Document\"/></Hosts>", "<Hosts></Hosts>"),
+            base.replace(
+                "<DefaultSettings><SourceLocation DefaultValue=\"https://acme.example/pane.html\"/></DefaultSettings>",
+                "<DefaultSettings><SourceLocation DefaultValue=\"http://acme.example/pane.html\"/></DefaultSettings>",
+            ),
+            base.replace("<OfficeApp ", "<!DOCTYPE OfficeApp [<!ENTITY x \"x\">]><OfficeApp "),
+            base.replace("<Description DefaultValue=\"Citations from the web.\"/>", "<Description>Citations &madeUp; from the web.</Description>"),
+        ];
+        for (i, bad) in cases.into_iter().enumerate() {
+            assert!(parse_manifest(&bad, "wordcraft").is_err(), "case {i}: {}", &bad[..bad.len().min(160)]);
+        }
+    }
+
+    /// `<AppDomain>`s are navigation destinations: only `https` ones are kept, and the others are
+    /// dropped rather than widening where the page may go.
+    #[test]
+    fn app_domains_keep_only_https_destinations() {
+        let xml = MANIFEST
+            .replace("0d5c7a1e-2222-4bcd-9eaf-0123456789ab", "0d5c7a1e-8888-4bcd-9eaf-0123456789ab")
+            .replace(
+                "<Permissions>ReadWriteDocument</Permissions>",
+                "<AppDomains><AppDomain>https://login.example/</AppDomain><AppDomain>*.acme.example</AppDomain><AppDomain>http://clear.example</AppDomain><AppDomain>javascript:alert(1)</AppDomain></AppDomains><Permissions>ReadWriteDocument</Permissions>",
+            );
+        let m = parse_manifest(&xml, "wordcraft").unwrap();
+        assert_eq!(m.office.unwrap().app_domains, ["https://login.example/", "*.acme.example"]);
+    }
+
     /// A function command (a menu item whose action is `ExecuteFunction`) carries the function's
     /// name, the function file, and the control id the function reads as `event.source.id`.
     #[test]

@@ -78,7 +78,7 @@ pub const MANIFEST: &str = "plugin.json";
 /// Environment variable listing extra plugin folders (the platform's path-list separator).
 pub const PATH_ENV: &str = "WORDCRAFT_PLUGIN_PATH";
 
-const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const MAX_DECLARATIONS: usize = 1_000;
 /// Commands run on request, so they may take a while (a web lookup, a long document).
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
