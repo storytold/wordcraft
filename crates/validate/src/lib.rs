@@ -2553,8 +2553,10 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
         }
         return observed;
     }
+    // A conflicted declared content type (e.g., XML + binary overrides) leaves XML consumption
+    // possible and must not ground a "complete and empty" non-consumption claim (`CT-MISMATCH`).
     let unknown = match entry_by_name(pkg, &owner) {
-        Resolution::One(_) => package::is_xml_part(pkg, &owner) || !pkg.content_types.has_declaration(&owner),
+        Resolution::One(_) => package::is_xml_part(pkg, &owner) || pkg.content_types.of(&owner).is_none(),
         Resolution::Absent => package::is_xml_part(pkg, &owner),
         Resolution::Unknown(_) => true,
         Resolution::Ambiguous(_) => true,

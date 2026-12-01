@@ -87,9 +87,11 @@ pub(crate) struct Entry {
 }
 
 /// Content-type declaration state for one Override part name or Default extension.
-/// Order-independent: any duplicate declaration clears `established` and intersects `all_xml`.
+/// Order-independent: agreeing duplicate declarations keep `established` at their common value
+/// (still reported by `CT-DUP-OVERRIDE`/`CT-DUP-DEFAULT`), while any disagreeing declaration
+/// clears `established` and intersects `all_xml`.
 struct DeclaredType {
-    /// Unambiguous content type, or `None` when duplicated/conflicted.
+    /// Unambiguous content type, or `None` when disagreeing declarations conflict.
     established: Option<String>,
     /// Whether every recorded declaration for this key denotes XML text.
     all_xml: bool,
@@ -134,8 +136,8 @@ impl ContentTypes {
     }
 
     /// The established effective content type of `part` (a package path, leading `/` ignored).
-    /// Returns `None` when the selecting declaration itself is duplicated/conflicted so declaration
-    /// order never decides a role or measured grade.
+    /// Returns `None` when the selecting declaration has disagreeing values so declaration
+    /// order never decides a role or measured grade. Agreeing duplicates keep their common value.
     pub fn of(&self, part: &str) -> Option<&str> {
         self.declaration_of(part).and_then(|decl| decl.established.as_deref())
     }
@@ -145,7 +147,7 @@ impl ContentTypes {
         self.declaration_of(part).is_some()
     }
 
-    /// Whether the selecting declaration for `part` is itself duplicated/conflicted.
+    /// Whether the selecting declaration for `part` has disagreeing (conflicted) values.
     pub fn is_conflicted(&self, part: &str) -> bool {
         self.declaration_of(part).is_some_and(|decl| decl.established.is_none())
     }
@@ -2168,7 +2170,9 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
         }
         std::collections::hash_map::Entry::Occupied(mut slot) => {
             let decl = slot.get_mut();
-            decl.established = None;
+            if decl.established.as_deref() != Some(value.as_str()) {
+                decl.established = None;
+            }
             decl.all_xml &= xml;
             dups.insert(key);
         }
