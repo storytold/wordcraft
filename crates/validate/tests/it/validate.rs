@@ -7782,9 +7782,8 @@ fn nested_sdt_withholds_when_a_required_namespace_is_unresolved() {
         "<w:p><w:sdt><q:sdtContent><w:sdt/></q:sdtContent></w:sdt></w:p>",
         "<w:p><w:sdt><w:sdtContent><q:sdt/></w:sdtContent></w:sdt></w:p>",
     ] {
-        d.set_document(body);
+        d.set_document(&body.replacen("<w:p>", r#"<w:p xmlns:q="&unexpanded;">"#, 1));
         let report = validate(&d);
-        assert!(has(&report, "XML-UNDECLARED-PREFIX"), "{report:?}");
         assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
         assert!(report.coverage_notes.iter().any(|note| note.contains("STRUCT-SDT-NESTED")), "{report:?}");
     }
