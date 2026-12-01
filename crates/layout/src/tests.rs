@@ -15,6 +15,7 @@ mod grid;
 mod header_legacy_float;
 mod joined;
 mod keep_next_section;
+mod language;
 mod ligature;
 pub(crate) mod linear;
 mod missing_glyphs;
