@@ -1003,3 +1003,60 @@ fn render_batch_lines_quiet_and_jsonl_summary() {
     let summary_q: Value = serde_json::from_str(quiet_lines[2]).unwrap();
     assert_eq!(summary_q["summary"]["passed"], 1);
 }
+
+/// An explicit directory symlink operand follows the exact walk policy: it is skipped (0 files,
+/// 0 errors), while a file symlink operand is still collected.
+#[cfg(unix)]
+#[test]
+fn collect_batch_files_skips_explicit_directory_symlink_operand() {
+    let scratch = Scratch::new("batch-dir-symlink");
+    let root = scratch.0.clone();
+    let real_dir = root.join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let a = real_dir.join("a.docx");
+    let b = real_dir.join("b.docx");
+    std::fs::write(&a, b"x").unwrap();
+    std::fs::write(&b, b"x").unwrap();
+    let dir_link = root.join("dir-link");
+    let file_link = root.join("file-link.docx");
+    std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+    std::os::unix::fs::symlink(&a, &file_link).unwrap();
+
+    let (files, errors) = collect_batch_files(std::slice::from_ref(&dir_link));
+    assert!(files.is_empty(), "explicit directory symlink must not be traversed: {files:?}");
+    assert!(errors.is_empty(), "directory symlink skip must not emit errors: {errors:?}");
+
+    let (files, errors) = collect_batch_files(std::slice::from_ref(&file_link));
+    assert_eq!(files, vec![file_link]);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Native path formatting stays byte-identical for valid UTF-8 paths and losslessly distinguishes
+/// distinct non-UTF-8 byte sequences (and the Unicode replacement character U+FFFD).
+#[cfg(unix)]
+#[test]
+fn format_native_path_distinguishes_non_utf8_operands_and_preserves_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+
+    // Ordinary UTF-8 paths (including Unicode and backslashes) remain byte-identical.
+    for s in ["a/b.docx", "dir/café.docx", r"dir/a\b.docx", "dir/bad-\u{FFFD}.docx"] {
+        assert_eq!(format_native_path(Path::new(s)), s);
+    }
+
+    let p_fe = PathBuf::from(OsString::from_vec(b"dir/bad-\xfe.docx".to_vec()));
+    let p_ff = PathBuf::from(OsString::from_vec(b"dir/bad-\xff.docx".to_vec()));
+    let p_fffd = PathBuf::from("dir/bad-\u{FFFD}.docx");
+    let s_fe = format_native_path(&p_fe);
+    let s_ff = format_native_path(&p_ff);
+    let s_fffd = format_native_path(&p_fffd);
+    assert_eq!(s_fe, r"dir/bad-\xfe.docx");
+    assert_eq!(s_ff, r"dir/bad-\xff.docx");
+    assert_ne!(s_fe, s_ff);
+    assert_ne!(s_fe, s_fffd);
+    assert_ne!(s_ff, s_fffd);
+
+    // Escaping literal `\` inside non-UTF-8 paths keeps mixed backslash/raw-byte pairs distinct.
+    let p_lit_bs = PathBuf::from(OsString::from_vec(b"dir/\\xfe\xff.docx".to_vec()));
+    let p_two_raw = PathBuf::from(OsString::from_vec(b"dir/\xfe\xff.docx".to_vec()));
+    assert_ne!(format_native_path(&p_lit_bs), format_native_path(&p_two_raw));
+}

@@ -222,3 +222,170 @@ fn batch_calibration_corpus_cached_matches_uncached() {
     assert_eq!(code_on_1, code_on_4);
     assert_eq!(code_on_4, Some(1));
 }
+
+/// An explicit directory symlink passed as the sole operand follows the exact walk policy
+/// (skipped with zero descendant reports), while a symlink to a regular `.docx` file keeps
+/// single-file validation behaviour.
+#[cfg(unix)]
+#[test]
+fn sole_operand_directory_symlink_is_skipped_and_file_symlink_still_validates() {
+    let scratch = Scratch::new("dir-symlink");
+    let real_dir = scratch.0.join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let sample = real_dir.join("one.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &sample.to_string_lossy()]).status().unwrap().success());
+    std::fs::copy(&sample, real_dir.join("two.docx")).unwrap();
+    std::fs::copy(&sample, real_dir.join("three.docx")).unwrap();
+
+    let dir_link = scratch.0.join("dir-link");
+    let file_link = scratch.0.join("file-link.docx");
+    std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+    std::os::unix::fs::symlink(&sample, &file_link).unwrap();
+
+    // Sole operand: directory symlink -> skipped (0 files, 0 descendant reports, exit 0).
+    let out = cli().args(["validate", &dir_link.to_string_lossy()]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "must emit only the 0-file summary line: {stdout}");
+    assert!(lines[0].starts_with("0 files: 0 passed, 0 failed, 0 incomplete, 0 errors"), "{stdout}");
+
+    // Same in --json mode: only the summary object with files == 0.
+    let json_out = cli().args(["validate", "--json", &dir_link.to_string_lossy()]).output().unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let json_stdout = String::from_utf8(json_out.stdout).unwrap();
+    let json_lines: Vec<&str> = json_stdout.lines().collect();
+    assert_eq!(json_lines.len(), 1, "must emit only the JSON summary: {json_stdout}");
+    let summary: serde_json::Value = serde_json::from_str(json_lines[0]).unwrap();
+    assert_eq!(summary["summary"]["files"], 0);
+
+    // File symlink keeps single-file behaviour.
+    let single = cli().args(["validate", &file_link.to_string_lossy()]).output().unwrap();
+    assert_eq!(single.status.code(), Some(0));
+    assert_eq!(String::from_utf8(single.stdout).unwrap(), "PASS\n");
+}
+
+/// Distinct non-UTF-8 native operands (plus a valid UTF-8 file using the replacement character
+/// U+FFFD) emit distinct path identifiers in both text and JSONL batch outputs.
+#[cfg(unix)]
+#[test]
+fn non_utf8_native_operands_emit_distinct_report_identifiers() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let scratch = Scratch::new("non-utf8");
+    let valid_fffd = scratch.0.join("doc-\u{FFFD}.docx");
+    assert!(cli().args(["run", "--template", "sample", "--save", &valid_fffd.to_string_lossy()]).status().unwrap().success());
+    let missing_fe = scratch.0.join(OsString::from_vec(b"doc-\xfe.docx".to_vec()));
+    let missing_ff = scratch.0.join(OsString::from_vec(b"doc-\xff.docx".to_vec()));
+
+    // JSONL mode: three rows with three strictly distinct `path` strings.
+    let json_out = cli().arg("validate").arg("--json").arg(&valid_fffd).arg(&missing_fe).arg(&missing_ff).output().unwrap();
+    assert_eq!(json_out.status.code(), Some(3));
+    let json_stdout = String::from_utf8(json_out.stdout).unwrap();
+    let json_lines: Vec<&str> = json_stdout.lines().collect();
+    assert_eq!(json_lines.len(), 4, "3 item rows + summary: {json_stdout}");
+    let mut paths: Vec<String> =
+        json_lines[..3].iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["path"].as_str().unwrap().to_string()).collect();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 3, "all three native operands must have distinct JSON path identifiers: {json_stdout}");
+
+    // Text mode: three rows with three strictly distinct displayed prefixes.
+    let text_out = cli().arg("validate").arg(&valid_fffd).arg(&missing_fe).arg(&missing_ff).output().unwrap();
+    assert_eq!(text_out.status.code(), Some(3));
+    let text_stdout = String::from_utf8(text_out.stdout).unwrap();
+    let text_lines: Vec<&str> = text_stdout.lines().collect();
+    assert_eq!(text_lines.len(), 4, "3 item rows + summary: {text_stdout}");
+    let mut labels: Vec<&str> = text_lines[..3].iter().map(|l| l.split(": ").next().unwrap()).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(labels.len(), 3, "all three native operands must have distinct text path identifiers: {text_stdout}");
+}
+
+/// Build a finding-heavy `.docx` whose `Report` hits the 5,000-finding and 10,000-note limits.
+fn finding_heavy_docx() -> Vec<u8> {
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut body = String::with_capacity(15_100 * 32);
+    for _ in 0..15_050 {
+        body.push_str("<w:p><w:r><w:t>&#x1;</w:t></w:r></w:p>");
+    }
+    let mut w = craft_zip::Writer::new();
+    let parts: Vec<(&str, String)> = vec![
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_string(),
+        ),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{W}"><w:body>{body}</w:body></w:document>"#)),
+    ];
+    for (name, content) in parts {
+        w.add(name, content.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+/// Measure peak RSS (in bytes) of running `wordcraft-cli validate` via `/usr/bin/time`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn measure_batch_peak_rss_bytes(args: &[String]) -> (u64, String, Option<i32>) {
+    let flag = if cfg!(target_os = "macos") { "-l" } else { "-v" };
+    let out = Command::new("/usr/bin/time").arg(flag).arg(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("validate").args(args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let rss_bytes = if cfg!(target_os = "macos") {
+        // macOS `/usr/bin/time -l` reports bytes: `   33554432  maximum resident set size`
+        stderr
+            .lines()
+            .find(|l| l.contains("maximum resident set size"))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .expect("parse macOS maximum resident set size")
+    } else {
+        // GNU `/usr/bin/time -v` reports kilobytes: `Maximum resident set size (kbytes): 32768`
+        stderr
+            .lines()
+            .find(|l| l.contains("Maximum resident set size"))
+            .and_then(|l| l.split(':').nth(1))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .map(|kb| kb * 1024)
+            .expect("parse Linux Maximum resident set size")
+    };
+    (rss_bytes, String::from_utf8(out.stdout).unwrap(), out.status.code())
+}
+
+/// Repeating a finding-heavy file 8× vs 64× in text mode must keep peak RSS bounded independently
+/// of file count (bounded-window streaming releases each `Report` once emitted). On de9c5070,
+/// peak RSS grew from ~32 MiB to ~168 MiB (+136 MiB); with streaming, growth stays well under
+/// 32 MiB.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn many_file_batch_peak_rss_stays_bounded() {
+    let scratch = Scratch::new("rss-bound");
+    let heavy = scratch.0.join("heavy.docx");
+    std::fs::write(&heavy, finding_heavy_docx()).unwrap();
+    let heavy_s = heavy.to_string_lossy().into_owned();
+
+    let mut args_8 = vec!["--jobs".to_string(), "4".to_string()];
+    args_8.extend(std::iter::repeat_n(heavy_s.clone(), 8));
+    let (rss_8, out_8, code_8) = measure_batch_peak_rss_bytes(&args_8);
+    assert_eq!(code_8, Some(1));
+    assert!(out_8.contains("8 files: 0 passed, 8 failed, 0 incomplete, 0 errors"), "{out_8}");
+
+    let mut args_64 = vec!["--jobs".to_string(), "4".to_string()];
+    args_64.extend(std::iter::repeat_n(heavy_s, 64));
+    let (rss_64, out_64, code_64) = measure_batch_peak_rss_bytes(&args_64);
+    assert_eq!(code_64, Some(1));
+    assert!(out_64.contains("64 files: 0 passed, 64 failed, 0 incomplete, 0 errors"), "{out_64}");
+
+    let growth = rss_64.saturating_sub(rss_8);
+    let max_allowed_growth = 32 * 1024 * 1024;
+    assert!(
+        growth <= max_allowed_growth,
+        "64-file batch peak RSS ({rss_64} bytes) grew by {growth} bytes over 8-file peak RSS ({rss_8} bytes), exceeding {max_allowed_growth}-byte bound"
+    );
+}
