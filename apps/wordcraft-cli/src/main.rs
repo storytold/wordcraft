@@ -1394,12 +1394,29 @@ fn run_validate_batch(operands: &[PathBuf], jobs: usize, rest: &[String]) -> Res
     let use_cache = part_cache_enabled(std::env::var_os("WORDCRAFT_VALIDATE_PART_CACHE").as_deref());
     let stdout = std::io::stdout();
     let mut writer = std::io::BufWriter::new(stdout.lock());
-    run_validate_batch_to(operands, jobs, quiet, json, use_cache, &mut writer)
+    run_validate_batch_to(
+        operands,
+        jobs,
+        quiet,
+        json,
+        use_cache,
+        &mut writer,
+        #[cfg(test)]
+        None,
+    )
 }
 
 /// Core streaming batch runner parameterized over its output sink (used by `run_validate_batch`
 /// and unit tests).
-fn run_validate_batch_to<W: Write>(operands: &[PathBuf], jobs: usize, quiet: bool, json: bool, use_cache: bool, out: &mut W) -> Result<(), Failure> {
+fn run_validate_batch_to<W: Write>(
+    operands: &[PathBuf],
+    jobs: usize,
+    quiet: bool,
+    json: bool,
+    use_cache: bool,
+    out: &mut W,
+    #[cfg(test)] spawn_error_at: Option<usize>,
+) -> Result<(), Failure> {
     let started = std::time::Instant::now();
     let (files, errors) = collect_batch_files(operands);
     let workers = jobs.min(files.len());
@@ -1437,9 +1454,15 @@ fn run_validate_batch_to<W: Write>(operands: &[PathBuf], jobs: usize, quiet: boo
             }
         }
     } else {
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
+        std::thread::scope(|scope| -> std::io::Result<()> {
+            // If startup fails, wake already-started workers before the scope joins them.
+            let mut startup = WorkerAbortGuard { state: &state, can_dispatch: &can_dispatch, can_emit: &can_emit, armed: true };
+            for _index in 0..workers {
+                #[cfg(test)]
+                if spawn_error_at == Some(_index) {
+                    return Err(std::io::Error::other("injected worker spawn failure"));
+                }
+                std::thread::Builder::new().spawn_scoped(scope, || {
                     let mut guard = WorkerAbortGuard { state: &state, can_dispatch: &can_dispatch, can_emit: &can_emit, armed: true };
                     loop {
                         let idx = {
@@ -1482,8 +1505,9 @@ fn run_validate_batch_to<W: Write>(operands: &[PathBuf], jobs: usize, quiet: boo
                         }
                     }
                     guard.armed = false;
-                });
+                })?;
             }
+            startup.armed = false;
 
             // Single ordered emitter on the main thread: emits each slot in sorted order as soon
             // as it completes, frees the window slot for workers, and releases every report.
@@ -1522,7 +1546,12 @@ fn run_validate_batch_to<W: Write>(operands: &[PathBuf], jobs: usize, quiet: boo
                     None => break,
                 }
             }
-        });
+            Ok(())
+        })
+        .map_err(|error| {
+            eprintln!("wordcraft-cli: could not start a batch validation worker: {error}");
+            Failure::Status(3)
+        })?;
     }
 
     let elapsed = started.elapsed().as_secs_f64();

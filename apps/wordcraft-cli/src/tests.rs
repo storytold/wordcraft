@@ -938,6 +938,21 @@ fn part_cache_switch() {
     assert!(!part_cache_enabled(Some(OsStr::new("0"))));
 }
 
+#[test]
+fn batch_worker_spawn_failure_returns_an_error_without_emitting_a_summary() {
+    let scratch = Scratch::new("batch-spawn-failure");
+    let file = scratch.0.join("one.docx");
+    std::fs::write(&file, b"x").unwrap();
+    // Eight items exceed the dispatch window for two workers. If the second spawn fails,
+    // the first worker must exit even though the emitter never starts.
+    let operands = vec![file; 8];
+    for failed_index in [0, 1] {
+        let mut out = Vec::new();
+        assert_eq!(run_validate_batch_to(&operands, 2, false, false, false, &mut out, Some(failed_index)), Err(Failure::Status(3)));
+        assert!(out.is_empty(), "startup failure must not emit successful batch results");
+    }
+}
+
 /// The batch exit code is the worst outcome: FAIL (1) > INCOMPLETE (2) > IO error (3) > PASS (0).
 #[test]
 fn batch_exit_code_is_the_worst_outcome() {
