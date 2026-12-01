@@ -157,8 +157,10 @@ impl PartGraph {
                             break 'owners;
                         };
                         remaining = next;
-                        if let Some(target) = &rel.target_abs
+                        if rel.applicable
+                            && let Some(target) = &rel.target_abs
                             && let Some(&name) = names.get(&PartId::new(target))
+                            && package::is_eligible_rel_owner(name)
                         {
                             queue.push(name);
                         }

@@ -1064,7 +1064,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
 fn check_content_types(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-MAIN,CT-DUP-OVERRIDE,CT-MAIN-TYPE,CT-UNDECLARED";
-        collections: "access.missing*1,field.bytes*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.entries*1,field.incomplete*2,lookup.content_unavailable*1";
+        collections: "access.missing*1,field.bytes*1,field.content_types*8,field.dup_defaults*1,field.dup_overrides*1,field.entries*1,field.incomplete*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1091,7 +1091,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         if l == "[content_types].xml" || l.ends_with(".rels") {
             continue;
         }
-        if !pkg.content_types.incomplete && pkg.content_types.of(&e.name).is_none() {
+        if !pkg.content_types.incomplete && !pkg.content_types.has_declaration(&e.name) {
             let message = format!("part {} has no effective content type", e.name);
             if is_tombstone_name(&e.name)
                 && e.bytes.as_deref().is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
@@ -1107,6 +1107,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     }
     acc.ran("CT-MAIN-TYPE");
     if let Resolution::One(main) = &pkg.main
+        && !pkg.content_types.is_conflicted(main)
         && (!pkg.content_types.incomplete || pkg.content_types.of(main).is_some())
         && !is_main_typed(pkg, main)
     {
@@ -1139,14 +1140,16 @@ fn is_tombstone_name(name: &str) -> bool {
         .is_some_and(|digits| digits.len() == 4 && digits.as_bytes().iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// Inventory every internal target only after complete relationship discovery. A `w:contentPart`
-/// can consume a part only through a relationship. Inspect every declaration, including those
-/// outside root reachability and those that do not win first-ID binding.
+/// Inventory every internal target declared by reached or established-owner relationships parts,
+/// only after complete relationship discovery. A `w:contentPart` or other consumer can reach a part
+/// only through an eligible owner's relationship, so unreached/orphan `.rels` parts are excluded;
+/// within eligible `.rels` parts, inspect every declaration, including those that do not win
+/// first-ID binding.
 fn complete_internal_targets(pkg: &Package) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
         collections: "access.into_complete_set*1,field.collapsed_names*1,field.rels*3,type.CompleteSet*1,type.Observed*1";
-        scope: "all package relationship declarations; conservative superset of explicit and implicit consumers";
+        scope: "reached and established-owner package relationship declarations (excludes unreached/orphan .rels); conservative superset of explicit and implicit consumers";
         loss: "entry discovery incomplete, collapsed relationship records, or a malformed, unrecognized or incomplete relationship source";
         fallback: "withhold all non-consumption conclusions";
         package_loss: "independent";
@@ -2151,6 +2154,9 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
             continue;
         }
         for r in &rp.rels {
+            if !r.applicable {
+                continue;
+            }
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
             if let Resolution::One(name) = package::canonical_entry(pkg, target) {
@@ -2342,12 +2348,14 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                 // depends on the manifest: when its content could not be read the target's declared
                 // type is unknown, not absent, so it is skipped. (The non-image-relationship and
                 // external-relationship conclusions above and below do not depend on the manifest.)
-                if !(match package::content_unavailable(pkg, "[Content_Types].xml") {
-                    Resolution::One(unavailable) => unavailable,
-                    Resolution::Absent => false,
-                    Resolution::Unknown(_) => true,
-                    Resolution::Ambiguous(_) => true,
-                }) {
+                if !pkg.content_types.is_conflicted(target)
+                    && !(match package::content_unavailable(pkg, "[Content_Types].xml") {
+                        Resolution::One(unavailable) => unavailable,
+                        Resolution::Absent => false,
+                        Resolution::Unknown(_) => true,
+                        Resolution::Ambiguous(_) => true,
+                    })
+                {
                     let ct = pkg.content_types.of(target);
                     if (!pkg.content_types.incomplete || ct.is_some()) && !ct.is_some_and(|c| c.starts_with("image/")) {
                         let msg = format!(
@@ -2401,7 +2409,7 @@ fn part_rel_ids(pkg: &Package, part: &str) -> HashSet<RelId> {
 fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "REL-TYPED";
-        collections: "field.content_types*2,field.incomplete*1,field.rels*2,lookup.content_unavailable*1";
+        collections: "field.content_types*3,field.incomplete*1,field.rels*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2426,7 +2434,13 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         return;
     };
     for r in &rp.rels {
+        if !r.applicable {
+            continue;
+        }
         let Some(target) = &r.target_abs else { continue };
+        if pkg.content_types.is_conflicted(target) {
+            continue;
+        }
         let ct = pkg.content_types.of(target);
         if ct.is_none() && pkg.content_types.incomplete {
             continue;
@@ -2533,7 +2547,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
         return observed;
     }
     let unknown = match entry_by_name(pkg, &owner) {
-        Resolution::One(_) => package::is_xml_part(pkg, &owner) || pkg.content_types.of(&owner).is_none(),
+        Resolution::One(_) => package::is_xml_part(pkg, &owner) || !pkg.content_types.has_declaration(&owner),
         Resolution::Absent => package::is_xml_part(pkg, &owner),
         Resolution::Unknown(_) => true,
         Resolution::Ambiguous(_) => true,
@@ -2593,6 +2607,9 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let consumed = content_consumption(pkg, xml, rp).into_complete_set();
         let bindings = package::relationship_bindings(rp);
         for r in &rp.rels {
+            if !r.applicable {
+                continue;
+            }
             let first_with_id = bindings.is_first(r);
             let Some(target) = &r.target_abs else { continue };
             let Some(kind) = r.role.kind() else { continue };
@@ -3010,7 +3027,7 @@ fn report_unreferenced_comments(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut Acc) {
     observation_contract! {
         rules: "REF-HEADER";
-        collections: "access.prefix*4,field.content_types*2,field.footer_refs*2,field.header_refs*2,field.incomplete*1,field.rels*1,type.HashSet*2";
+        collections: "access.prefix*4,field.content_types*3,field.footer_refs*2,field.header_refs*2,field.incomplete*1,field.rels*1,type.HashSet*2";
         scope: "main-only header/footer reference category, enforced at extraction; first XML declaration binds duplicate relationship IDs";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3060,7 +3077,9 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
                     format!("w:{element} r:id {id} in {part} resolves to an external relationship with no internal target"),
                 ),
                 Resolution::One(rel) => {
-                    if let Some(target) = &rel.target_abs {
+                    if let Some(target) = &rel.target_abs
+                        && !pkg.content_types.is_conflicted(target)
+                    {
                         let ct = pkg.content_types.of(target);
                         if (!pkg.content_types.incomplete || ct.is_some()) && ct != Some(want_ct) {
                             acc.add(
@@ -3094,7 +3113,7 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     };
     let mut target: Option<&str> = None;
     for r in &rp.rels {
-        if r.external || r.role.kind() != Some(kind) {
+        if !r.applicable || r.external || r.role.kind() != Some(kind) {
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
@@ -4387,7 +4406,7 @@ fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<
     observation_contract! {
         rules: "-";
         collections: "access.into_complete_set*2,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*1,field.entries*1,field.parts*1,field.references*2,field.rels*2,type.CompleteSet*1,type.HashMap*2,type.HashSet*1,type.Observed*2";
-        scope: "package relationship targets possibly consumed by drawings; join complete per-story reference sets by owning relationship part";
+        scope: "reached and established-owner package relationship targets possibly consumed by drawings (excludes unreached/orphan .rels); join complete per-story reference sets by owning relationship part";
         loss: "package relationship discovery incomplete; source missing or unexamined, duplicate owner identity, skipped markup, unmodeled relationship attributes, or reference budget";
         fallback: "unknown owner usage leaves every internal target of its declarations possible; incomplete package discovery withholds non-consumption entirely";
         package_loss: "independent";
@@ -4605,7 +4624,8 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
             continue;
         }
         for r in &rp.rels {
-            if r.role.kind() == Some(kind)
+            if r.applicable
+                && r.role.kind() == Some(kind)
                 && let Some(t) = &r.target_abs
             {
                 set.insert(t.to_ascii_lowercase());
