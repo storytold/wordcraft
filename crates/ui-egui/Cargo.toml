@@ -17,7 +17,7 @@ craft = { workspace = true, features = [
     "text-find", "web-api", "web-host", "window",
 ] }
 # Temporary fork pin for Word 2010 numbering; restore upstream after craft-libs PR #1267 merges.
-craft-fonts-build = { git = "https://github.com/hshamilt/craft-libs", rev = "9a8f22a885431e367742662d2a8979a6a7272108" }
+craft-fonts-build = { git = "https://github.com/hshamilt/craft-libs", rev = "49c6a4fe0dfe560d4c814a54824f195d1cf87258" }
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }
 wordcraft-fonts = { workspace = true }
@@ -78,7 +78,7 @@ craft = { workspace = true, features = ["ui-testing"] }
 
 [build-dependencies]
 # Keep this build dependency on the same temporary fork pin as the normal dependency above.
-craft-fonts-build = { git = "https://github.com/hshamilt/craft-libs", rev = "9a8f22a885431e367742662d2a8979a6a7272108", features = ["subset"] }
+craft-fonts-build = { git = "https://github.com/hshamilt/craft-libs", rev = "49c6a4fe0dfe560d4c814a54824f195d1cf87258", features = ["subset"] }
 serde_json = { workspace = true }
 toml = "1"
 
