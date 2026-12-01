@@ -8,6 +8,7 @@
 //! WordprocessingML structure.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, Writer};
 use craft_zip::{Archive, Compression, Limits as ZipLimits, Writer as ZipWriter};
@@ -457,18 +458,35 @@ fn flat_opc_scan_options() -> Options<'static> {
     }
 }
 
+struct PendingFlatSpan {
+    range: std::ops::Range<usize>,
+    xml_data_ns: NsFrame,
+    preserve_space: bool,
+}
+
 struct FlatPartState {
     key: String,
     keep: bool,
     xml_data_start: Option<usize>,
     got_data: bool,
+    pending_span: Option<PendingFlatSpan>,
 }
 
+/// Descriptor for a candidate Flat OPC XML part.
+/// Retains only part-specific bindings (`<pkg:part>` and `<pkg:xmlData>`); inherited
+/// `<pkg:package>` bindings are stored once and combined only after story selection.
 struct FlatOpcPartSpan {
     key: String,
     range: std::ops::Range<usize>,
-    ns_frames: Vec<Vec<(String, String)>>,
+    part_ns: NsFrame,
+    xml_data_ns: NsFrame,
     preserve_space: bool,
+}
+
+impl FlatOpcPartSpan {
+    fn materialize_scope(&self, pkg_ns: &NsFrame) -> [NsFrame; 3] {
+        [pkg_ns.clone(), self.part_ns.clone(), self.xml_data_ns.clone()]
+    }
 }
 
 /// Normalize only the WordprocessingML story parts inside a Flat OPC (`pkg:package`) XML file,
@@ -492,6 +510,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
     let mut depth = 0usize;
     let mut part_entries = 0u64;
     let mut ns = NsScope::default();
+    let mut pkg_ns = NsFrame::default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut ct_stories: Vec<String> = Vec::new();
     let mut rels_map: HashMap<String, Vec<RelEntry>> = HashMap::new();
@@ -526,7 +545,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                             if keep && attrs_local(&attrs, "contentType").is_some_and(is_story_content_type) {
                                 ct_stories.push(norm);
                             }
-                            cur_part = Some(FlatPartState { key, keep, xml_data_start: None, got_data: false });
+                            cur_part = Some(FlatPartState { key, keep, xml_data_start: None, got_data: false, pending_span: None });
                         }
                     }
                     3 => {
@@ -547,6 +566,8 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
             }
             craft_xml::Event::End { .. } => {
                 let span = events.span();
+                let preserve_space = ns.preserve_space();
+                let popped_ns = if depth <= 3 { ns.pop_frame().unwrap_or_default() } else { NsFrame::default() };
                 if depth == 3
                     && let Some(p) = cur_part.as_mut()
                     && let Some(start) = p.xml_data_start.take()
@@ -558,20 +579,24 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
                             if let Ok(root) = metadata_parse_options(pkg_limits.max_part).parse(frag) {
                                 rels_map.insert(p.key.clone(), parse_rels_from_el(&root));
                             }
-                        } else {
-                            part_spans.push(FlatOpcPartSpan {
-                                key: p.key.clone(),
-                                range,
-                                ns_frames: ns.frames.clone(),
-                                preserve_space: ns.preserve_space(),
-                            });
+                        } else if frag.len() as u64 <= pkg_limits.max_part && might_have_element_inside_text_tag_utf8(frag) {
+                            p.pending_span = Some(PendingFlatSpan { range, xml_data_ns: popped_ns, preserve_space });
                         }
                     }
                 } else if depth == 2 {
-                    cur_part = None;
-                }
-                if depth <= 3 {
-                    ns.pop();
+                    if let Some(p) = cur_part.take()
+                        && let Some(pending) = p.pending_span
+                    {
+                        part_spans.push(FlatOpcPartSpan {
+                            key: p.key,
+                            range: pending.range,
+                            part_ns: popped_ns,
+                            xml_data_ns: pending.xml_data_ns,
+                            preserve_space: pending.preserve_space,
+                        });
+                    }
+                } else if depth == 1 {
+                    pkg_ns = popped_ns;
                 }
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -600,22 +625,20 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
         let Some(frag) = src.get(part_span.range.clone()) else {
             continue;
         };
-        if frag.len() as u64 > pkg_limits.max_part || !might_have_element_inside_text_tag_utf8(frag) {
-            continue;
-        }
         let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part, pkg_limits.max_attrs_total).parse(frag) else {
             continue;
         };
+        let outer_frames = part_span.materialize_scope(&pkg_ns);
         let shared = std::mem::replace(&mut budget, Budget::new(0, 0));
         let mut ctx = NormCtx::with_budget(shared);
-        ctx.ns.frames = part_span.ns_frames.clone();
+        ctx.ns.frames = outer_frames.to_vec();
         ctx.ns.preserve_space = vec![part_span.preserve_space; ctx.ns.frames.len()];
         normalize_el(&mut story_root, &mut ctx, false, 0);
         budget = ctx.budget;
         if budget.exhausted {
             return None;
         }
-        if !ctx.changed || !is_tree_ns_well_formed_in_scope_with_limit(&story_root, &part_span.ns_frames, pkg_limits.max_attrs_total) {
+        if !ctx.changed || !is_tree_ns_well_formed_in_scope_with_limit(&story_root, &outer_frames, pkg_limits.max_attrs_total) {
             continue;
         }
         let mut w = Writer::new();
@@ -1031,10 +1054,25 @@ fn find_slice(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle).map(|o| from + o)
 }
 
+/// Shared, immutable namespace declaration frame for one XML element level.
+/// Empty frames stay `None` (no heap allocation), while non-empty frames share one `Rc` buffer.
+#[derive(Clone, Default)]
+struct NsFrame(Option<Rc<[(String, String)]>>);
+
+impl NsFrame {
+    fn from_vec(bindings: Vec<(String, String)>) -> Self {
+        if bindings.is_empty() { Self(None) } else { Self(Some(Rc::from(bindings))) }
+    }
+
+    fn as_slice(&self) -> &[(String, String)] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+}
+
 /// Active XML namespace declarations and `xml:space` state as we walk the element tree.
 #[derive(Default)]
 struct NsScope {
-    frames: Vec<Vec<(String, String)>>,
+    frames: Vec<NsFrame>,
     preserve_space: Vec<bool>,
 }
 
@@ -1059,13 +1097,17 @@ impl NsScope {
                 }
             }
         }
-        self.frames.push(bindings);
+        self.frames.push(NsFrame::from_vec(bindings));
         self.preserve_space.push(space);
     }
 
     fn pop(&mut self) {
-        let _ = self.frames.pop();
+        let _ = self.pop_frame();
+    }
+
+    fn pop_frame(&mut self) -> Option<NsFrame> {
         let _ = self.preserve_space.pop();
+        self.frames.pop()
     }
 
     fn depth(&self) -> usize {
@@ -1082,7 +1124,7 @@ impl NsScope {
 
     fn uri_of_at_depth(&self, prefix: &str, depth: usize) -> Option<&str> {
         for frame in self.frames.get(..depth).unwrap_or(&self.frames).iter().rev() {
-            for (p, u) in frame.iter().rev() {
+            for (p, u) in frame.as_slice().iter().rev() {
                 if p == prefix {
                     return (!u.is_empty()).then_some(u.as_str());
                 }
@@ -1323,11 +1365,11 @@ fn restore_shadowed_ns(target: &mut El, ns: &NsScope, orig_depth: usize, shadowi
 
 /// Count distinct outer `xmlns` declarations (excluding `xmlns:pkg`) that Flat OPC unpacking will
 /// hoist onto the part's root element when absent from `root.attrs`.
-fn outer_hoisted_ns_count(root: &El, outer_frames: &[Vec<(String, String)>]) -> usize {
+fn outer_hoisted_ns_count(root: &El, outer_frames: &[NsFrame]) -> usize {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut extra = 0usize;
     for frame in outer_frames.iter().rev() {
-        for (prefix, _) in frame.iter().rev() {
+        for (prefix, _) in frame.as_slice().iter().rev() {
             if prefix == "pkg" || !seen.insert(prefix.as_str()) {
                 continue;
             }
@@ -1356,7 +1398,7 @@ fn is_tree_ns_well_formed_with_limit(root: &El, max_attrs_total: usize) -> bool 
     is_tree_ns_well_formed_in_scope_with_limit(root, &[], max_attrs_total)
 }
 
-fn is_tree_ns_well_formed_in_scope_with_limit(root: &El, outer_frames: &[Vec<(String, String)>], max_attrs_total: usize) -> bool {
+fn is_tree_ns_well_formed_in_scope_with_limit(root: &El, outer_frames: &[NsFrame], max_attrs_total: usize) -> bool {
     fn check(el: &El, ns: &mut NsScope, depth: usize, total_attrs: &mut usize, max_attrs_total: usize) -> bool {
         if depth > MAX_DEPTH || el.attrs.len() > MAX_ATTRS {
             return false;
@@ -2651,5 +2693,52 @@ mod tests {
         assert!(
             normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_attrs_total: repaired_attrs, ..PackageLimits::DEFAULT }).is_some()
         );
+    }
+
+    #[test]
+    fn flat_opc_shares_package_ns_and_preserves_part_level_overrides() {
+        // Two part descriptors materializing against one package frame share the same Rc allocation.
+        let pkg_ns = NsFrame::from_vec(vec![("w".into(), W_NS.into()), ("q".into(), "urn:pkg".into())]);
+        let s1 = FlatOpcPartSpan {
+            key: "word/document.xml".into(),
+            range: 0..1,
+            part_ns: NsFrame::from_vec(vec![("q".into(), W_NS.into())]),
+            xml_data_ns: NsFrame::default(),
+            preserve_space: false,
+        };
+        let s2 = FlatOpcPartSpan {
+            key: "word/header1.xml".into(),
+            range: 1..2,
+            part_ns: NsFrame::default(),
+            xml_data_ns: NsFrame::from_vec(vec![("z".into(), W_NS.into())]),
+            preserve_space: true,
+        };
+        let m1 = s1.materialize_scope(&pkg_ns);
+        let m2 = s2.materialize_scope(&pkg_ns);
+        let (Some(r0), Some(r1), Some(r2)) = (&pkg_ns.0, &m1[0].0, &m2[0].0) else {
+            panic!("expected non-empty package namespace frame");
+        };
+        assert!(Rc::ptr_eq(r0, r1) && Rc::ptr_eq(r0, r2), "inherited package namespace frame must be shared without cloning strings");
+        assert_eq!(m1[1].as_slice(), &[("q".to_string(), W_NS.to_string())]);
+        assert_eq!(m2[2].as_slice(), &[("z".to_string(), W_NS.to_string())]);
+
+        // End-to-end Flat OPC: many package-level xmlns decls + many non-story parts + part/xmlData overrides.
+        let mut pkg_decls = String::new();
+        for i in 0..200 {
+            pkg_decls.push_str(&format!(r#" xmlns:p{i}="urn:p{i}""#));
+        }
+        let mut non_story_parts = String::new();
+        for i in 0..50 {
+            non_story_parts.push_str(&format!(
+                r#"<pkg:part pkg:name="/customXml/item{i}.xml" pkg:contentType="application/xml"><pkg:xmlData><item id='{i}'><w:t><w:p/></w:t></item></pkg:xmlData></pkg:part>"#
+            ));
+        }
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}" xmlns:q="urn:pkg"{pkg_decls}><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships></pkg:xmlData></pkg:part>{non_story_parts}<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" xmlns:q="{W_NS}"><pkg:xmlData xmlns:z="{W_NS}" xml:space="preserve"><w:document><w:body><w:p><w:r><w:t> <q:p><z:r><z:t>Scoped</z:t></z:r></q:p> </w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part></pkg:package>"#
+        );
+        let fixed = normalize_flat_opc(flat.as_bytes()).expect("Flat OPC story must normalize");
+        let fixed_str = String::from_utf8(fixed).expect("utf-8");
+        assert!(fixed_str.contains("<q:p><z:r><z:t>Scoped</z:t></z:r></q:p>"), "part/xmlData overrides must lift paragraph: {fixed_str}");
+        assert!(fixed_str.contains(r#"<item id='49'><w:t><w:p/></w:t></item>"#), "non-story parts must remain byte-for-byte intact");
     }
 }
