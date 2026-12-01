@@ -2286,7 +2286,6 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
         if pkg.collapsed_names.contains(part)
             || pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(&rels_part_name(part)))
             || package::relationships_incomplete(pkg, part)
-            || !facts.references.is_complete()
         {
             completion.skipped = true;
             continue;
@@ -2296,7 +2295,11 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
             continue;
         };
         let values = facts.references.prefix();
-        completion.active |= !values.is_empty() || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&rels_part_name(part)));
+        if facts.references.is_complete() {
+            completion.active |= !values.is_empty() || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&rels_part_name(part)));
+        } else {
+            completion.skipped = true;
+        }
         let mut reported: HashSet<&str> = HashSet::new();
         for r in values {
             if ids.missing(&r.value) && reported.insert(r.value.as_str()) {
@@ -3920,17 +3923,17 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         .into_complete_set();
         let ext_source = supporting_part(pkg, owner.root(), "commentsExtended", package::COMMENTS_EXTENDED_CONTENT_TYPE, acc);
         let ext = match ext_source {
-            Resolution::One(entry) => read_comments_ext(entry, xml, cap, acc).map(|e| (entry.name.clone(), e)),
+            Resolution::One(entry) => read_comments_ext(entry, xml, cap, acc).map(|(e, complete)| (entry.name.clone(), e, complete)),
             Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
         };
-        let ex_para = ext.as_ref().and_then(|(_, e)| {
+        let ex_para = ext.as_ref().and_then(|(_, e, complete)| {
             Observed::with_status(
                 e.entries.iter().map(|(p, _)| p.clone()).collect::<HashSet<_>>(),
-                if e.capped { Completeness::Incomplete("commentEx budget") } else { Completeness::Complete },
+                if *complete { Completeness::Complete } else { Completeness::Incomplete("commentEx incomplete") },
             )
             .into_complete_set()
         });
-        if let Some((name, e)) = &ext {
+        if let Some((name, e, _)) = &ext {
             for (para, parent) in &e.entries {
                 if comment_para.as_ref().is_some_and(|set| set.missing(para)) {
                     acc.add(
@@ -3972,7 +3975,7 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 acc.add("COMMENTEX-LINK", Some(cid_name.clone()), format!("commentsIds paraId {id} has no commentEx counterpart"));
             }
         }
-        if let Some((name, e)) = &ext {
+        if let Some((name, e, _)) = &ext {
             for (para, _) in &e.entries {
                 if cid_set.as_ref().is_some_and(|set| set.missing(para)) {
                     acc.add("COMMENTEX-LINK", Some(name.clone()), format!("commentEx paraId {para} has no commentsIds paraId counterpart"));
@@ -3982,9 +3985,10 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     }
 }
 
-/// Parse a commentsExtended part, recording a note (and INCOMPLETE for a budget exhaustion) when it
-/// cannot be checked. `None` when the part's link checks must be skipped.
-fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> Option<scan::CommentEx> {
+/// Parse a commentsExtended part, recording a note (and INCOMPLETE for a budget exhaustion or
+/// unresolved element/wrapper) when its definition set is incomplete. `None` when the part's link
+/// checks must be skipped. The returned boolean says whether the definition set is complete.
+fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> Option<(scan::CommentEx, bool)> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_extended*1";
@@ -4004,7 +4008,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} could not be read; comment-threading links were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentEx"]);
     let ext = scan::parse_comments_extended(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -4015,13 +4019,19 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} does not parse; comment-threading links were not checked"));
         return None;
     };
+    let unresolved = guard.unresolved();
+    if unresolved {
+        acc.note(format!("{name} has a commentEx definition whose namespace is not resolved; commentEx definition absence was not checked"));
+        acc.set_incomplete();
+    }
     if ext.capped {
         acc.note(format!(
             "{name} exceeded the {cap}-entry budget; later commentEx entries were not recorded and commentEx definition absence was not checked"
         ));
         acc.set_incomplete();
     }
-    Some(ext)
+    let complete = !ext.capped && !unresolved;
+    Some((ext, complete))
 }
 
 /// Parse a commentsIds part, returning its part name and `w16cid:paraId` values. `None` when the part's link
@@ -4043,7 +4053,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let text = entry.decoded.as_deref()?;
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentId"]);
     let parsed = scan::parse_comments_ids(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -4051,13 +4061,18 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let (ids, capped) = parsed?;
+    let unresolved = guard.unresolved();
+    if unresolved {
+        acc.note(format!("{name} has a commentId definition whose namespace is not resolved; commentsIds definition absence was not checked"));
+        acc.set_incomplete();
+    }
     if capped {
         acc.note(format!(
             "{name} exceeded the {cap}-entry budget; later paraIds were not recorded and commentsIds definition absence was not checked"
         ));
         acc.set_incomplete();
     }
-    Some((entry.name.clone(), ids, !capped))
+    Some((entry.name.clone(), ids, !capped && !unresolved))
 }
 
 /// Report custom XML item-properties schema references missing from settings.xml as coverage.

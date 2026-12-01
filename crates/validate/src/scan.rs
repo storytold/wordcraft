@@ -762,7 +762,7 @@ impl AltSuppress {
     }
 
     /// Record internal DOCTYPE entity declarations for resolving entity-spelled `xmlns` on `AlternateContent`.
-    fn on_doctype(&mut self, raw: &[u8]) {
+    fn on_doctype(&mut self, raw: &[u8], cap: usize) {
         observation_contract! {
             rules: "-";
             collections: "access.is_complete*1,field.entities*1,parser.parse_doctype_entities*1";
@@ -772,7 +772,7 @@ impl AltSuppress {
             package_loss: "independent";
         }
 
-        let (declared, decls) = parse_doctype_entities(raw, 4096);
+        let (declared, decls) = parse_doctype_entities(raw, cap);
         self.entities = declared.is_complete().then_some(decls);
     }
 
@@ -4336,7 +4336,7 @@ fn aux_open<'a>(
     // The identifier of a definition is a join input: one this parse cannot read (an unresolved prefix, or a value
     // spelled through an entity) is an unknown definition, never an absent one.
     guard.unresolved |= watched
-        && id.w()
+        && (id.w() || id.local_w(NS_W15) || id.local_w(NS_W16CID))
         && attrs.iter().any(|a| {
             a.key.as_namespace_binding().is_none()
                 && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_))
@@ -4399,7 +4399,7 @@ pub(crate) fn parse_numbering(text: &str, cap: usize, guard: &mut ParseGuard) ->
                     in_num = None;
                 }
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -4517,7 +4517,7 @@ pub(crate) fn parse_style_num_ids(text: &str, cap: usize, guard: &mut ParseGuard
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -4592,7 +4592,7 @@ pub(crate) fn parse_style_ids(text: &str, cap: usize, guard: &mut ParseGuard) ->
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -4736,7 +4736,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                 }
                 depth = depth.saturating_sub(1);
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -4844,7 +4844,7 @@ fn parse_part_names(text: &str, cap: usize, guard: &mut ParseGuard, ns: &str, el
                 guard.leave();
                 depth = depth.saturating_sub(1);
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -4918,7 +4918,7 @@ pub(crate) fn parse_attached_schemas(text: &str, cap: usize, guard: &mut ParseGu
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -4991,7 +4991,7 @@ pub(crate) fn parse_custom_xml_schemas(text: &str, cap: usize, guard: &mut Parse
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -5072,7 +5072,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
@@ -5149,7 +5149,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
             }
-            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref()),
+            Ok(Event::DocType(e)) => alt.on_doctype(e.as_ref(), cap),
             _ => {}
         }
         buf.clear();
