@@ -907,13 +907,21 @@ impl AltSuppress {
     }
 }
 
-/// The last observed direct block child of a table cell.
+/// Possible terminal-block outcomes for STRUCT-END-P.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TcEnd {
-    /// A paragraph satisfies the cell's terminal-block requirement.
-    Paragraph,
-    /// A nested table: the one non-paragraph ending calibration shows Word rejecting.
-    Other,
+    /// Every interpretation leaves no known terminal table.
+    NoKnownTable,
+    /// Every interpretation leaves a terminal table.
+    Table,
+    /// Whether the cell ends in a table depends on an unresolved element.
+    PossibleTable,
+}
+
+impl TcEnd {
+    fn with_unresolved_block(self, if_recognized: Self) -> Self {
+        if self == if_recognized { self } else { Self::PossibleTable }
+    }
 }
 
 struct Frame {
@@ -960,11 +968,7 @@ struct Frame {
     tc_known_block: bool,
     /// A direct child of unresolved namespace named like a block element (or unresolved `AlternateContent`) was seen in this cell.
     tc_unresolved_candidate: bool,
-    /// An unresolved `AlternateContent` appeared after a known non-paragraph terminal block (`TcEnd::Other`),
-    /// leaving `STRUCT-END-P` undecided unless a later known block follows.
-    tc_unresolved_end: bool,
-    /// None also represents an unknown last block in skipped AlternateContent.
-    tc_last_block: Option<TcEnd>,
+    tc_end: TcEnd,
     is_del: bool,
     is_wrapper: bool,
     /// Classification of this frame as an `AlternateContent` element (`NotAlt`, `Mc`, or `Unresolved`).
@@ -1751,8 +1755,7 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
                 f.tc_has_block = true;
                 f.tc_known_block = true;
                 // The skipped branch may end in a paragraph; do not infer its terminal kind.
-                f.tc_last_block = None;
-                f.tc_unresolved_end = false;
+                f.tc_end = TcEnd::NoKnownTable;
             }
         }
         AltKind::Unresolved => {
@@ -1763,12 +1766,9 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
                 && let Some(f) = state.frames.last_mut()
                 && f.is_tc
             {
-                if f.tc_last_block == Some(TcEnd::Other) {
-                    f.tc_unresolved_end = true;
-                }
                 f.tc_has_block = true;
                 f.tc_unresolved_candidate = true;
-                f.tc_last_block = None;
+                f.tc_end = f.tc_end.with_unresolved_block(TcEnd::NoKnownTable);
             }
         }
     }
@@ -1850,8 +1850,7 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
-        tc_unresolved_end: false,
-        tc_last_block: None,
+        tc_end: TcEnd::NoKnownTable,
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
         alt_kind: AltKind::NotAlt,
@@ -1877,8 +1876,12 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
     if !f.is_tc || !role.is_main() {
         return;
     }
-    if f.tc_has_block && f.tc_last_block == Some(TcEnd::Other) {
-        acc.add("STRUCT-END-P", Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
+    match f.tc_end {
+        TcEnd::Table => acc.add("STRUCT-END-P", Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph")),
+        TcEnd::PossibleTable => {
+            state.withheld.insert("STRUCT-END-P");
+        }
+        TcEnd::NoKnownTable => {}
     }
     if !f.tc_has_block {
         acc.add("STRUCT-TC-NO-P", Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
@@ -1886,9 +1889,6 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
     // A cell whose only block-level candidate is an element of unresolved namespace was not judged.
     if f.tc_unresolved_candidate && !f.tc_known_block {
         state.withheld.insert("STRUCT-TC-NO-P");
-    }
-    if f.tc_unresolved_end && f.tc_last_block.is_none() {
-        state.withheld.insert("STRUCT-END-P");
     }
 }
 
@@ -1926,38 +1926,23 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
         package_loss: "independent";
     }
 
-    if id.unresolved {
-        // It may be a paragraph or a table (by its local name): the cell has block content, of unknown last kind.
-        if matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk")
-            && let Some(f) = state.frames.last_mut().filter(|f| f.is_tc)
-        {
-            if f.tc_last_block == Some(TcEnd::Other) {
-                f.tc_unresolved_end = true;
-            }
-            f.tc_has_block = true;
-            f.tc_unresolved_candidate = true;
-            f.tc_last_block = None;
-        }
-        return;
-    }
-    if !id.w() || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
+    if !(id.w() || id.unresolved) || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
         return;
     }
     if let Some(f) = state.frames.last_mut()
         && f.is_tc
     {
         f.tc_has_block = true;
-        f.tc_known_block = true;
-        // Only a nested table is a *known* non-paragraph ending (calibration fixture 32).
-        // The wrapper kinds (sdt, customXml, altChunk) can hold a terminal paragraph the
-        // scanner does not descend into, so they leave the terminal kind unknown — the
-        // same treatment a skipped AlternateContent branch gets in enter_alt.
-        f.tc_last_block = match id.local.as_str() {
-            "p" => Some(TcEnd::Paragraph),
-            "tbl" => Some(TcEnd::Other),
-            _ => None,
-        };
-        f.tc_unresolved_end = false;
+        // A nested table is the only calibrated non-paragraph ending. A wrapper
+        // can contain a terminal paragraph that this check does not inspect.
+        let end = if id.local == "tbl" { TcEnd::Table } else { TcEnd::NoKnownTable };
+        if id.unresolved {
+            f.tc_unresolved_candidate = true;
+            f.tc_end = f.tc_end.with_unresolved_block(end);
+        } else {
+            f.tc_known_block = true;
+            f.tc_end = end;
+        }
     }
 }
 
