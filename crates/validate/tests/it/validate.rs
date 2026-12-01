@@ -3735,7 +3735,7 @@ fn media_magic_calibration_retains_the_picture_error() {
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/image1.png"));
     assert_eq!(f.severity, Severity::Error);
-    assert_eq!(f.evidence, wordcraft_validate::Evidence::Observed);
+    assert_eq!(f.evidence, wordcraft_validate::Evidence::Inferred);
     assert!(has(&report, "NOTE-PR-LISTING"));
 }
 
@@ -3800,7 +3800,8 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
     assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
 
-    // Positively drawn PNG-declared plain-text payload retains Error/Observed (`probe-media-drawn-text`).
+    // Positively drawn PNG-declared plain-text payload retains Error severity with Inferred evidence
+    // until drawing target selection is one predicate over resolved relationship state.
     let mut drawn_text_png = Doc::minimal();
     drawn_text_png.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
     drawn_text_png.set_document(drawn_body);
@@ -3811,7 +3812,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     let report = validate(&drawn_text_png);
     assert_eq!(report.verdict, Verdict::Fail);
     let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
-    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Observed));
+    assert_eq!((f.severity, f.evidence), (Severity::Error, wordcraft_validate::Evidence::Inferred));
 
     // Unused PNG-declared complete valid GIF keeps Warning severity with Inferred evidence.
     let valid_gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
@@ -3862,13 +3863,14 @@ fn media_magic_observed_requires_positive_drawing_and_manifest_png() {
         validate(&d)
     };
 
-    // Baseline positively drawn + manifest image/png keeps Observed for all 3 probed shapes.
+    // All drawn PNG shapes (stub, text, valid JPEG) downgrade Observed -> Inferred while retaining
+    // their existing Error/Warning severities.
     for (name, payload, want_sev) in
         [("drawn-stub", &stub, Severity::Error), ("drawn-text", &text, Severity::Error), ("drawn-valid-jpeg", &valid_jpeg, Severity::Warning)]
     {
         let report = build("image/png", drawn_body, image_rel, payload);
         let f = assert_finding(&report, "MEDIA-MAGIC", Some("word/media/pic.png"));
-        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Observed), "{name}: {report:?}");
+        assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{name}: {report:?}");
     }
 
     // Hyperlink-only references (no drawing) keep their severity with Inferred evidence.

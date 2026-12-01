@@ -419,7 +419,7 @@
     },
     {
       "id": "probe-media-drawn-jpeg",
-      "shape_key": "MEDIA-MAGIC::probed-warn",
+      "shape_key": "MEDIA-MAGIC::warn",
       "combined_shapes": [],
       "consumer": "WordWeb",
       "build": null,
@@ -467,7 +467,7 @@
     },
     {
       "id": "probe-mediamagic-bin",
-      "shape_key": "MEDIA-MAGIC::unprobed-warn",
+      "shape_key": "MEDIA-MAGIC::warn",
       "combined_shapes": [],
       "consumer": "WordWeb",
       "build": null,

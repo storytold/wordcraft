@@ -283,9 +283,9 @@ pub(crate) const STRUCT_DELTEXT: RuleSpec = RuleSpec { id: "STRUCT-DELTEXT", sev
 pub(crate) const STRUCT_MOVE_UNPAIRED: RuleSpec = RuleSpec { id: "STRUCT-MOVE-UNPAIRED", severity: Severity::Warning, evidence: Evidence::Observed };
 /// `CUSTOMXML-SCHEMA`: inline `w:customXml` inside a revision or move wrapper.
 pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA", severity: Severity::Error, evidence: Evidence::MsDocumented };
-/// `MEDIA-MAGIC`: drawn PNG-declared JPEG signature stub or plain-text payload (measured adverse
-/// on Word for the web).
-pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Observed };
+/// `MEDIA-MAGIC`: media payload magic bytes do not match the declared image kind. Downgraded to
+/// `Inferred` until drawing target selection is one predicate over resolved relationship state.
+pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
 /// Every default-graded rule (all 58 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
@@ -363,15 +363,10 @@ pub(crate) const CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATC
 /// `CT-MISMATCH` on the three MS-DOCX extension pairings (`commentsExtended`, `commentsIds`, `people`)
 /// backed by the combined A/B probe (`spelling-msword.docx` vs `spelling-ooxml.docx`).
 pub(crate) const CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::Observed };
-/// `MEDIA-MAGIC` probed Warning branch: drawn complete usable JPEG payloads in PNG-declared parts
-/// (`probe-media-drawn-jpeg`).
-pub(crate) const MEDIA_MAGIC_PROBED_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `MEDIA-MAGIC` unprobed Warning branch: unused media mismatches and unprobed usable alternate
-/// raster encodings (`Gif`/`Bmp`/`WebP`/`Tiff` or non-PNG expected kinds).
-pub(crate) const MEDIA_MAGIC_UNPROBED_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Inferred };
-/// `MEDIA-MAGIC` unprobed Error branch: drawn unusable payloads outside the probed PNG
-/// signature-stub / plain-text shapes.
-pub(crate) const MEDIA_MAGIC_UNPROBED_ERROR: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
+/// `MEDIA-MAGIC` Warning branch: unused media mismatches and usable alternate raster encodings
+/// (downgraded to `Inferred` until target selection is one predicate over resolved relationship
+/// state).
+pub(crate) const MEDIA_MAGIC_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Inferred };
 /// `MATH-PLACEMENT` Error branch for `m:oMath` / `m:oMathPara` direct child of a prohibited parent
 /// (unprobed even in Batch b6; MS-OI29500 Part 1 §22.1.2.77/78).
 pub(crate) const MATH_PLACEMENT_PROHIBITED_PARENT: SiteGrade =
@@ -388,9 +383,7 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
     ("unused", &XML_MALFORMED_UNUSED),
     ("glossary", &CT_MISMATCH_GLOSSARY),
     ("extension", &CT_MISMATCH_EXTENSION),
-    ("probed-warn", &MEDIA_MAGIC_PROBED_WARN),
-    ("unprobed-warn", &MEDIA_MAGIC_UNPROBED_WARN),
-    ("unprobed-error", &MEDIA_MAGIC_UNPROBED_ERROR),
+    ("warn", &MEDIA_MAGIC_WARN),
     ("prohibited-parent", &MATH_PLACEMENT_PROHIBITED_PARENT),
     ("stray-warn", &MATH_PLACEMENT_STRAY_WARN),
 ];

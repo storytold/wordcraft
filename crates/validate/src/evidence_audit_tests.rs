@@ -3245,10 +3245,9 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "MEDIA-MAGIC",
         variant: "default",
-        basis: Basis::Measured {
-            probes: &["26-media-magic", "probe-media-drawn-stub", "probe-media-drawn-text"],
-            isolation: Isolation::OneFactor,
-            spec: None,
+        basis: Basis::Inferred {
+            rationale: "downgraded to Inferred until drawing target selection is one predicate over resolved relationship state (#8079)",
+            field_report: None,
         },
     },
     ProvenanceEntry {
@@ -3278,19 +3277,9 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     },
     ProvenanceEntry {
         rule: "MEDIA-MAGIC",
-        variant: "probed-warn",
-        basis: Basis::Measured { probes: &["probe-media-drawn-jpeg"], isolation: Isolation::OneFactor, spec: None },
-    },
-    ProvenanceEntry {
-        rule: "MEDIA-MAGIC",
-        variant: "unprobed-warn",
-        basis: Basis::Inferred { rationale: "unused media mismatches and unprobed usable alternate raster encodings", field_report: None },
-    },
-    ProvenanceEntry {
-        rule: "MEDIA-MAGIC",
-        variant: "unprobed-error",
+        variant: "warn",
         basis: Basis::Inferred {
-            rationale: "drawn unusable payloads outside the measured PNG signature-stub and plain-text shapes",
+            rationale: "unused media mismatches and usable alternate raster encodings; downgraded to Inferred pending resolved relationship-state predicate (#8079)",
             field_report: None,
         },
     },
@@ -4306,11 +4295,11 @@ const LEGACY_DEBT: &[LegacyDebtEntry] = &[
     },
     LegacyDebtEntry {
         rule: "MEDIA-MAGIC",
-        variant: "unprobed-error",
+        variant: "default",
         tracking_issue: "#8079",
         added: "2026-11-30",
         kind: LegacyDebtKind::ErrorOnInferred,
-        reason: "audit §4A #18: drawn unusable payloads outside measured PNG stub/text shapes; PR3 measure or downgrade",
+        reason: "MEDIA-MAGIC downgraded Observed -> Inferred until drawing target selection is one predicate over resolved relationship state",
     },
     LegacyDebtEntry {
         rule: "CT-DUP-MAIN",
@@ -4529,7 +4518,7 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let violations = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
     assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
-    assert_eq!(PROVENANCE.len(), 208);
+    assert_eq!(PROVENANCE.len(), grades.len());
 }
 
 #[test]
