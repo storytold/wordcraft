@@ -90,6 +90,11 @@ fn assert_independent_failure(doc: Doc, rule: &str) {
     assert_rule_skipped(&report);
 }
 
+fn assert_ambiguous_owner(report: &Report) {
+    assert_rule_skipped(report);
+    assert!(report.coverage_notes.iter().any(|note| note.starts_with(RULE) && note.contains("main document owner is ambiguous")), "{report:?}");
+}
+
 #[test]
 fn two_picture_bullets_and_boolean_true_fail() {
     assert_observed_error(marked(2, true));
@@ -250,6 +255,69 @@ fn a_colliding_custom_properties_id_withholds_in_either_relationship_order() {
         doc.set("_rels/.rels", rels_xml(&format!("{MAIN_REL}{first}{second}{unrelated}")));
         assert_independent_failure(doc, "REL-DUP-ID");
     }
+}
+
+#[test]
+fn a_colliding_office_document_id_withholds_in_either_order_for_both_flag_values() {
+    let collision = r#"<Relationship Id="rMain" Type="urn:other" Target="properties/flags.xml"/>"#;
+    for value in [TRUE, FALSE] {
+        let mut doc = package(2, true, Some(&property("_MarkAsFinal", value)), true);
+        let control = validate_bytes(&doc.build());
+        assert!(control.checks_run.contains(&RULE), "{control:?}");
+        assert!(control.coverage_notes.is_empty(), "{control:?}");
+        for [first, second] in [[MAIN_REL, collision], [collision, MAIN_REL]] {
+            doc.set("_rels/.rels", rels_xml(&format!("{first}{second}{CUSTOM_REL}")));
+            let report = validate_bytes(&doc.build());
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(
+                report.findings.first().map(|finding| (finding.rule, finding.severity, finding.evidence)),
+                Some(("REL-DUP-ID", Severity::Error, Evidence::Observed)),
+                "{report:?}"
+            );
+            assert_ambiguous_owner(&report);
+            assert_eq!(report.findings.len(), 1, "{report:?}");
+        }
+    }
+}
+
+#[test]
+fn all_office_document_ids_selecting_the_same_target_must_be_unambiguous() {
+    let alias = MAIN_REL.replace("rMain", "rAlias").replace("word/document.xml", "word/./document.xml");
+    for rels in [format!("{MAIN_REL}{alias}"), format!("{alias}{MAIN_REL}")] {
+        let mut doc = marked(2, true);
+        doc.set("_rels/.rels", rels_xml(&format!("{rels}{CUSTOM_REL}")));
+        assert_observed_error(Doc { entries: doc.entries.clone() });
+
+        // Repeating the alias makes its ID ambiguous even though another ID selects the same part.
+        doc.set("_rels/.rels", rels_xml(&format!("{rels}{CUSTOM_REL}{alias}")));
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|finding| finding.rule == "REL-DUP-ID"), "{report:?}");
+        assert_ambiguous_owner(&report);
+    }
+}
+
+#[test]
+fn competing_office_document_targets_withhold_with_an_owner_note() {
+    let mut doc = marked(2, true);
+    doc.set("word/other.xml", doc.get("word/document.xml").to_vec());
+    let other = MAIN_REL.replace("rMain", "rOther").replace("word/document.xml", "word/other.xml");
+    doc.set("_rels/.rels", rels_xml(&format!("{MAIN_REL}{other}{CUSTOM_REL}")));
+    let report = validate_bytes(&doc.build());
+    assert_ambiguous_owner(&report);
+}
+
+#[test]
+fn an_ambiguous_office_document_id_is_disclosed_when_the_profile_is_unsupported() {
+    let mut doc = marked(2, true);
+    let strict = MAIN_REL
+        .replace("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "http://purl.oclc.org/ooxml/officeDocument/relationships");
+    let collision = r#"<Relationship Id="rMain" Type="urn:other" Target="properties/flags.xml"/>"#;
+    doc.set("_rels/.rels", rels_xml(&format!("{strict}{collision}{CUSTOM_REL}")));
+    let report = validate_bytes(&doc.build());
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(report.coverage_notes.iter().any(|note| note.contains("Strict OOXML profile is unsupported")), "{report:?}");
+    assert_ambiguous_owner(&report);
 }
 
 #[test]

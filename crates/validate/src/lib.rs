@@ -805,6 +805,11 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         package_loss: "independent";
     }
 
+    // Disclose a known owner conflict even when the package profile prevents an XML scan.
+    let mark_final_owner_ambiguity = mark_final_main_relationship_ambiguity(pkg);
+    if let Some(reason) = mark_final_owner_ambiguity {
+        note_mark_final_picture_bullets_skipped(acc, reason);
+    }
     if !pkg.roots_ambiguous {
         match package::entry_point_profile(pkg) {
             Resolution::Ambiguous(_) => {
@@ -832,7 +837,9 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
-    check_mark_final_picture_bullets(pkg, &xml, acc);
+    if mark_final_owner_ambiguity.is_none() {
+        check_mark_final_picture_bullets(pkg, &xml, acc);
+    }
     if !pkg.roots_ambiguous {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -3568,6 +3575,19 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
     Resolution::discovered(first, !discovery_unavailable(pkg, None))
 }
 
+/// Identify conflicts in the selection of the numbering owner before examining its relationships.
+fn mark_final_main_relationship_ambiguity(pkg: &Package) -> Option<&'static str> {
+    if part_identity_competes(pkg, "_rels/.rels") {
+        Some("the main document owner is ambiguous because the package relationships part is duplicated")
+    } else if matches!(pkg.main, Resolution::Ambiguous(_)) {
+        Some("the main document owner is ambiguous because distinct officeDocument targets compete")
+    } else if package::main_relationship_ids_compete(pkg) {
+        Some("the main document owner is ambiguous because an officeDocument relationship ID is duplicated")
+    } else {
+        None
+    }
+}
+
 /// Check the package-level flag against the main document's numbering part.
 fn check_mark_final_picture_bullets(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
@@ -3580,9 +3600,13 @@ fn check_mark_final_picture_bullets(pkg: &Package, xml: &XmlScan, acc: &mut Acc)
     }
 
     if let Err(reason) = check_mark_final_picture_bullets_inner(pkg, xml, acc) {
-        acc.note(format!("NUM-MARK-FINAL-PICTURE-BULLETS was skipped because {reason}"));
-        acc.set_incomplete();
+        note_mark_final_picture_bullets_skipped(acc, reason);
     }
+}
+
+fn note_mark_final_picture_bullets_skipped(acc: &mut Acc, reason: &str) {
+    acc.note(format!("NUM-MARK-FINAL-PICTURE-BULLETS was skipped because {reason}"));
+    acc.set_incomplete();
 }
 
 fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> Result<(), &'static str> {
@@ -3618,7 +3642,7 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
     // A complete source can establish absence before we require a unique owner for a positive match.
     let entry = match numbering {
         Resolution::One(entry) if !part_identity_competes(pkg, main) => entry,
-        Resolution::One(_) => return Err("the main document identity could not be established"),
+        Resolution::One(_) => return Err("the main document owner is ambiguous because the selected part has competing records"),
         Resolution::Absent => {
             acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
             return Ok(());
@@ -3651,7 +3675,7 @@ fn established_role_part<'a>(
 ) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.incomplete*1,field.rels*3,lookup.entry_by_name*2,type.HashMap*1";
+        collections: "field.content_types*1,field.incomplete*1,field.rels*2,lookup.entry_by_name*2";
         scope: "singleton selected by its owning relationships part and the target's effective content type";
         loss: "unexamined entry identities, an incomplete relationships inventory, competing sources or declarations, or an untyped or missing target";
         fallback: "report established absence only after complete relationship discovery; never use a typed orphan or an observed prefix to select the singleton";
@@ -3668,23 +3692,16 @@ fn established_role_part<'a>(
     if rp.incomplete || !rp.inventory_complete {
         return Resolution::Unknown("the relationships inventory was not fully examined");
     }
-    let mut candidates = rp.rels.iter().filter(|rel| !rel.external && rel.kind == relationship_type);
+    let matches_kind = |kind: &str| kind == relationship_type;
+    let mut candidates = rp.rels.iter().filter(|rel| !rel.external && matches_kind(&rel.kind));
     let Some(rel) = candidates.next() else { return Resolution::discovered(None, rp.inventory_complete) };
     let Some(target) = rel.target_abs.as_deref() else { return Resolution::Unknown("the related part has no resolved target") };
-    let mut candidate_id_counts = HashMap::new();
-    candidate_id_counts.insert(rel.id.as_str(), 0usize);
     for other in candidates {
         if !other.target_abs.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(target)) {
             return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
         }
-        candidate_id_counts.insert(other.id.as_str(), 0);
     }
-    for relationship in &rp.rels {
-        if let Some(count) = candidate_id_counts.get_mut(relationship.id.as_str()) {
-            *count += 1;
-        }
-    }
-    if candidate_id_counts.values().any(|&count| count != 1) || part_identity_competes(pkg, target) {
+    if package::selected_relationship_ids_compete(rp, matches_kind) || part_identity_competes(pkg, target) {
         return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
     }
     let declaration = "[Content_Types].xml";

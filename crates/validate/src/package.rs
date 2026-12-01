@@ -269,6 +269,32 @@ pub(crate) struct RelsPart {
     pub inventory_complete: bool,
 }
 
+/// Check the IDs of all internal candidates against every declaration in their relationships part.
+pub(crate) fn selected_relationship_ids_compete(rp: &RelsPart, matches_kind: impl Fn(&str) -> bool) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashMap*1";
+        scope: "every lexical ID selecting one role, compared with all declarations in the same relationships part";
+        loss: "an incomplete inventory may hide another declaration";
+        fallback: "prove observed collisions only; callers separately require complete discovery";
+        package_loss: "independent";
+    }
+
+    let mut selected_ids = HashMap::new();
+    for rel in rp.rels.iter().filter(|rel| !rel.external && matches_kind(&rel.kind)) {
+        selected_ids.insert(rel.id.as_str(), false);
+    }
+    for rel in &rp.rels {
+        if let Some(seen) = selected_ids.get_mut(rel.id.as_str()) {
+            if *seen {
+                return true;
+            }
+            *seen = true;
+        }
+    }
+    false
+}
+
 /// Everything loaded from a package once.
 pub(crate) struct Package {
     pub entries: Vec<Entry>,
@@ -1758,6 +1784,23 @@ fn is_office_document_relationship(kind: &str) -> bool {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
             | "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
     )
+}
+
+/// Whether a package-level entry point uses an ID repeated in the package relationships part.
+pub(crate) fn main_relationship_ids_compete(pkg: &Package) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1";
+        scope: "the package-level Transitional and Strict officeDocument declarations used to select the main document";
+        loss: "unavailable, partial or competing relationship sources may hide a collision";
+        fallback: "report observed collisions; callers separately require complete discovery";
+        package_loss: "independent";
+    }
+
+    pkg.rels
+        .iter()
+        .find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"))
+        .is_some_and(|rp| selected_relationship_ids_compete(rp, is_office_document_relationship))
 }
 
 /// Whether an owner's relationship declarations are unavailable or only partially examined.
