@@ -350,20 +350,24 @@ fn finding_heavy_docx() -> Vec<u8> {
     w.finish().unwrap()
 }
 
-/// Measure peak RSS (in bytes) of running `wordcraft-cli validate` via `/usr/bin/time`.
+/// Measure peak RSS (in bytes) of running `wordcraft-cli validate`. This requires the native
+/// `/usr/bin/time` on macOS or GNU `time` at that path on Linux.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn measure_batch_peak_rss_bytes(args: &[String]) -> (u64, String, Option<i32>) {
-    let flag = if cfg!(target_os = "macos") { "-l" } else { "-v" };
-    let out = Command::new("/usr/bin/time").arg(flag).arg(env!("CARGO_BIN_EXE_wordcraft-cli")).arg("validate").args(args).output().unwrap();
+    let time = "/usr/bin/time";
+    let (flag, profiler) = if cfg!(target_os = "macos") { ("-l", "macOS time") } else { ("-v", "GNU time") };
+    let out = Command::new(time)
+        .env("LC_ALL", "C")
+        .arg(flag)
+        .arg(env!("CARGO_BIN_EXE_wordcraft-cli"))
+        .arg("validate")
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("RSS measurement requires {profiler} at {time} ({flag}): {error}"));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let rss_bytes = if cfg!(target_os = "macos") {
         // macOS `/usr/bin/time -l` reports bytes: `   33554432  maximum resident set size`
-        stderr
-            .lines()
-            .find(|l| l.contains("maximum resident set size"))
-            .and_then(|l| l.split_whitespace().next())
-            .and_then(|n| n.parse::<u64>().ok())
-            .expect("parse macOS maximum resident set size")
+        stderr.lines().find(|l| l.contains("maximum resident set size")).and_then(|l| l.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok())
     } else {
         // GNU `/usr/bin/time -v` reports kilobytes: `Maximum resident set size (kbytes): 32768`
         stderr
@@ -372,8 +376,8 @@ fn measure_batch_peak_rss_bytes(args: &[String]) -> (u64, String, Option<i32>) {
             .and_then(|l| l.split(':').nth(1))
             .and_then(|n| n.trim().parse::<u64>().ok())
             .map(|kb| kb * 1024)
-            .expect("parse Linux Maximum resident set size")
-    };
+    }
+    .unwrap_or_else(|| panic!("{profiler} at {time} ({flag}) did not report maximum resident set size ({}):\n{stderr}", out.status));
     (rss_bytes, String::from_utf8(out.stdout).unwrap(), out.status.code())
 }
 
