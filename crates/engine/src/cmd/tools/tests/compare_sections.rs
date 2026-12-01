@@ -1973,3 +1973,179 @@ fn header_picture_identity_compares_by_content_for_adoption_and_reuse() {
     assert_eq!(rej_c.last_section.headers.default, None);
     assert_eq!(header_image_bytes(&rej_c, rej_c.sections()[0].1.headers.default.unwrap()), png_a);
 }
+
+/// Builds a paragraph containing a single text-box shape referencing `story_id`.
+fn textbox_para(story_id: u32) -> Arc<Block> {
+    let mut p = Paragraph::new();
+    let shape = wordcraft_doc::para::InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 120.0,
+        h: 60.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(story_id),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    p.insert_object(0, shape, &CharProps::default()).unwrap();
+    Arc::new(Block::Para(p))
+}
+
+/// Returns the bytes of the first inline image found inside a text box referenced by header/footer
+/// part `part_id`.
+fn header_textbox_image_bytes(doc: &Document, part_id: u32) -> Vec<u8> {
+    let part = doc.parts.get(&part_id).expect("header part exists");
+    let story_id = part
+        .blocks
+        .iter()
+        .filter_map(|b| b.as_para())
+        .flat_map(|p| p.objects.iter())
+        .find_map(|o| match o {
+            wordcraft_doc::para::InlineObject::Shape { story: Some(id), .. } => Some(*id),
+            _ => None,
+        })
+        .expect("header contains text box");
+    header_image_bytes(doc, story_id)
+}
+
+/// #6276 (PR #8096 thread 4754436753): Media canonicalization caches per `(side, source_key)` so
+/// 100 references to one media blob per side hash the blob once per side rather than per
+/// reference, while still distinguishing different bytes under the same key across sides.
+#[test]
+fn header_media_interner_caches_canonical_ids_per_source_key_and_side() {
+    let blob_a = vec![0x89, b'P', b'N', b'G', 10, 20, 30, 40];
+    let blob_b = vec![0x89, b'P', b'N', b'G', 90, 80, 70, 60];
+
+    let mut orig = Document::new();
+    let k_orig = orig.add_media(blob_a.clone(), "png");
+    let mut rev_diff = Document::new();
+    let k_rev_diff = rev_diff.add_media(blob_b, "png");
+    assert_eq!(k_orig, k_rev_diff, "both sides use the same raw key");
+
+    let mut rev_same_diff_key = Document::new();
+    let _k_pad = rev_same_diff_key.add_media(vec![1, 2, 3], "png");
+    let k_rev_same = rev_same_diff_key.add_media(blob_a, "png");
+    assert_ne!(k_orig, k_rev_same, "equal bytes under a different source key");
+
+    // 100 distinct headers on each side, each referencing the same media key (100 references/side).
+    for i in 0..100usize {
+        let ho = orig.add_part(PartKind::Header, vec![text_para(&format!("H{i}")), image_para(k_orig.clone())]);
+        orig.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(ho), ..Default::default() }, ..Default::default() }));
+        let hr = rev_diff.add_part(PartKind::Header, vec![text_para(&format!("H{i}")), image_para(k_rev_diff.clone())]);
+        rev_diff.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(hr), ..Default::default() }, ..Default::default() }));
+        let hs = rev_same_diff_key.add_part(PartKind::Header, vec![text_para(&format!("H{i}")), image_para(k_rev_same.clone())]);
+        rev_same_diff_key
+            .body
+            .push(break_para(SectionProps { headers: HeaderSet { default: Some(hs), ..Default::default() }, ..Default::default() }));
+    }
+    orig.body.push(text_para("End"));
+    rev_diff.body.push(text_para("End"));
+    rev_same_diff_key.body.push(text_para("End"));
+
+    let stats_diff = super::super::compare::test_section_sig_stats(&orig, &rev_diff, false);
+    assert_eq!(stats_diff.built_parts, 200);
+    assert_eq!(stats_diff.media_blob_hashes, 2, "100 references per side must hash each source key once per side");
+    assert_ne!(stats_diff.orig_eff_sigs[0][0], stats_diff.rev_eff_sigs[0][0], "same key with different bytes across sides must differ");
+
+    let stats_same = super::super::compare::test_section_sig_stats(&orig, &rev_same_diff_key, false);
+    assert_eq!(stats_same.media_blob_hashes, 2, "100 references per side must still hash each key once per side");
+    assert_eq!(stats_same.orig_eff_sigs[0][0], stats_same.rev_eff_sigs[0][0], "equal bytes under different keys must canonicalize equal");
+}
+
+/// #6276 (PR #8096 thread 4754436768): Header/footer signatures must include the structural and
+/// content-keyed media signature of referenced text-box stories (with a cycle guard), so a
+/// changed picture inside a header's text box is adopted while equal bytes under different keys
+/// still reuse and cyclic text-box links terminate cleanly.
+#[test]
+fn header_textbox_picture_identity_adopts_changes_reuses_equal_and_guards_cycles() {
+    let tmp = TempTestDir::new("wc-cmp-6276-hf-tb-pic");
+    let png_a = vec![0x89, b'P', b'N', b'G', 11, 22, 33, 44];
+    let png_b = vec![0x89, b'P', b'N', b'G', 99, 88, 77, 66];
+    let png_other = vec![0x89, b'P', b'N', b'G', 55, 55, 55, 55];
+
+    // Case A: changed picture inside a header's text box under the same key ("image1.png").
+    let mut base = Document::new();
+    let ka = base.add_media(png_a.clone(), "png");
+    let tb_a = base.add_part(PartKind::TextBox, vec![text_para("Box"), image_para(ka)]);
+    let h_a = base.add_part(PartKind::Header, vec![textbox_para(tb_a)]);
+    base.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }),
+        text_para("Body"),
+    ];
+
+    let mut rev = Document::new();
+    let rkb = rev.add_media(png_b.clone(), "png");
+    let rtb_b = rev.add_part(PartKind::TextBox, vec![text_para("Box"), image_para(rkb)]);
+    let rh_b = rev.add_part(PartKind::Header, vec![textbox_para(rtb_b)]);
+    rev.body = vec![text_para("Body")];
+    rev.last_section.headers.default = Some(rh_b);
+
+    let (cmp_a, rt_a) = compare_and_roundtrip(&tmp, "tb-pic-changed", base.clone(), &rev);
+    for (label, doc) in [("tb-a-mem", &cmp_a), ("tb-a-rt", &rt_a)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let old_id = doc.sections()[0].1.headers.default.expect("cover keeps old header");
+        let new_id = doc.last_section.headers.default.expect("survivor adopts header with changed text-box picture");
+        assert_ne!(old_id, new_id, "{label}: changed picture inside text box must be adopted as a distinct header");
+        assert_eq!(header_textbox_image_bytes(doc, old_id), png_a, "{label}: deleted cover retains original text-box picture");
+        assert_eq!(header_textbox_image_bytes(doc, new_id), png_b, "{label}: adopted header carries revised text-box picture");
+    }
+
+    let acc_a = resolve_and_roundtrip(&tmp, "tb-pic-changed", rt_a.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_a, "tb-a-acc");
+    assert_eq!(acc_a.sections().len(), 1);
+    assert_eq!(header_textbox_image_bytes(&acc_a, acc_a.last_section.headers.default.unwrap()), png_b);
+
+    let rej_a = resolve_and_roundtrip(&tmp, "tb-pic-changed", rt_a, false);
+    assert_no_dangling_or_orphaned_hf(&rej_a, "tb-a-rej");
+    assert_eq!(rej_a.sections().len(), 2);
+    assert_eq!(rej_a.last_section.headers.default, None);
+    assert_eq!(header_textbox_image_bytes(&rej_a, rej_a.sections()[0].1.headers.default.unwrap()), png_a);
+
+    // Case B: equal picture bytes inside a header's text box under a different media key reuse.
+    let mut rev_reuse = Document::new();
+    let rk_other = rev_reuse.add_media(png_other, "png");
+    let rk_same = rev_reuse.add_media(png_a.clone(), "png");
+    assert_ne!(rk_other, rk_same);
+    let rtb_same = rev_reuse.add_part(PartKind::TextBox, vec![text_para("Box"), image_para(rk_same)]);
+    let rh_same = rev_reuse.add_part(PartKind::Header, vec![textbox_para(rtb_same)]);
+    rev_reuse.body = vec![text_para("Body"), image_para(rk_other)];
+    rev_reuse.last_section.headers.default = Some(rh_same);
+
+    let (cmp_b, rt_b) = compare_and_roundtrip(&tmp, "tb-pic-reuse", base, &rev_reuse);
+    for (label, doc) in [("tb-b-mem", &cmp_b), ("tb-b-rt", &rt_b)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_eq!(doc.last_section.headers.default, None, "{label}: equal text-box picture under different key must reuse");
+        let kept_id = doc.sections()[0].1.headers.default.expect("cover header stays live for reuse");
+        assert!(doc.parts.get(&kept_id).unwrap().blocks[0].as_para().unwrap().mark.del.is_none());
+        assert_eq!(header_textbox_image_bytes(doc, kept_id), png_a);
+    }
+
+    let acc_b = resolve_and_roundtrip(&tmp, "tb-pic-reuse", rt_b, true);
+    assert_no_dangling_or_orphaned_hf(&acc_b, "tb-b-acc");
+    assert_eq!(header_textbox_image_bytes(&acc_b, acc_b.last_section.headers.default.unwrap()), png_a);
+
+    // Case C: cyclic text-box references terminate cleanly and compare equal across distinct part IDs.
+    let mut cyc1 = Document::new();
+    let c1_a = cyc1.add_part(PartKind::TextBox, vec![text_para("Cycle")]);
+    let c1_b = cyc1.add_part(PartKind::TextBox, vec![textbox_para(c1_a)]);
+    cyc1.parts.get_mut(&c1_a).unwrap().blocks.push(textbox_para(c1_b));
+    let h_c1 = cyc1.add_part(PartKind::Header, vec![textbox_para(c1_a)]);
+    cyc1.last_section.headers.default = Some(h_c1);
+
+    let mut cyc2 = Document::new();
+    let _pad = cyc2.add_part(PartKind::TextBox, vec![text_para("Unused")]);
+    let c2_a = cyc2.add_part(PartKind::TextBox, vec![text_para("Cycle")]);
+    let c2_b = cyc2.add_part(PartKind::TextBox, vec![textbox_para(c2_a)]);
+    cyc2.parts.get_mut(&c2_a).unwrap().blocks.push(textbox_para(c2_b));
+    let h_c2 = cyc2.add_part(PartKind::Header, vec![textbox_para(c2_a)]);
+    cyc2.last_section.headers.default = Some(h_c2);
+    assert_ne!(c1_a, c2_a);
+
+    let cyc_stats = super::super::compare::test_section_sig_stats(&cyc1, &cyc2, true);
+    assert!(cyc_stats.direct_eq_matches_interned);
+    assert_eq!(cyc_stats.orig_eff_sigs[0][0], cyc_stats.rev_eff_sigs[0][0], "isomorphic text-box cycles must sign equal across distinct IDs");
+}
