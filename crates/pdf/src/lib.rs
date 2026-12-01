@@ -13,6 +13,10 @@
 //! - **Interactive:** link annotations for hyperlinked runs (URLs and internal `#bookmark`
 //!   links) and a document outline built from the headings (outline levels).
 //! - **Metadata:** title, author, subject, keywords, language, creation date.
+//! - **PDF/UA (optional):** [`PdfOptions::pdfua`] writes PDF/UA-1: krilla adds the XMP
+//!   identification and `DisplayDocTitle` and checks what it can (a title, every character mapped
+//!   to Unicode, alt text on figures and links, an outline, embeddable fonts). A document that
+//!   can't conform fails with [`PdfError::Conformance`] instead of writing a PDF that claims to.
 //! - **Tagged PDF (best effort):** one structure element per paragraph (`H1`–`H6` for headings,
 //!   `P` otherwise), `Figure` for pictures with their alt text; headers, footers, decorations and
 //!   the watermark are artifacts.
@@ -54,6 +58,7 @@ use wordcraft_layout::display::{Draw, ItemDisplay, Stroke as LineStyle};
 use wordcraft_layout::para::{ClKind, LineEnd};
 use wordcraft_layout::{DocLayout, LayoutCache, NumeralMode, Page, Placed, layout};
 
+mod conformance;
 mod export;
 mod exporter;
 mod glyphs;
@@ -72,7 +77,7 @@ use exporter::Exporter;
 use glyphs::{baseline, cluster_ends, left_to_right, split_clusters, visual_order};
 #[cfg(test)]
 use metadata::{civil, parse_iso};
-pub use options::{PdfError, PdfOptions, WATERMARK_MAX_CHARS};
+pub use options::{PdfError, PdfOptions, PdfUa, WATERMARK_MAX_CHARS};
 #[cfg(test)]
 use paint::shape_path;
 #[cfg(test)]
@@ -83,3 +88,6 @@ mod tests;
 
 #[cfg(test)]
 mod fill_alpha_tests;
+
+#[cfg(test)]
+mod pdfua_tests;

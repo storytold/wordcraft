@@ -9223,6 +9223,22 @@ fn border_sides_apply_exactly() {
     assert!(s.doc.last_section.page_borders.is_none());
 }
 
+/// A save refused for its `pdfua` (a PDF/UA request on a non-.pdf output) changes nothing:
+/// the new `password` it also carried isn't taken on, and the old one still holds.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_pdfua_save_leaves_the_password_as_it_was() {
+    let dir = scratch_dir("pdfua-password");
+    let path = dir.join("secret.docx");
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Quarterly numbers"}));
+    run(&mut a, "file.encrypt", json!({"password": "hunter2"}));
+    let r = a.run("file.save", &json!({"path": path.to_string_lossy(), "pdfua": "1", "password": "changed"}));
+    assert!(matches!(r, Err(crate::CmdError::Params(_))), "{r:?}");
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("hunter2"));
+    assert!(!path.exists());
+}
+
 /// Encrypt with Password (#55): a document saved with a password opens only with it, keeps it
 /// for the next save, and saves unencrypted once the password is removed.
 #[cfg(not(target_arch = "wasm32"))]
@@ -15650,4 +15666,27 @@ fn a_range_paste_formatting_keeps_the_targets_link_and_tracked_marks() {
     let c = at_start(&s);
     assert!(c.ins.is_some(), "Paste Formatting kept the insertion mark");
     assert_eq!(c.bold, Some(true));
+}
+
+/// `pdfua` on the PDF commands: an accessible PDF titled after its file when the document has no
+/// title, refused for other outputs and for parts that don't exist, never quietly a plain PDF.
+#[test]
+fn export_pdf_pdfua_writes_an_accessible_pdf_or_refuses() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Minutes of the meeting."}));
+    let dir = std::env::temp_dir().join(format!("wordcraft-pdfua-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("board-minutes.pdf");
+    let r = s.run("file.exportPdf", &json!({"path": path.to_string_lossy(), "pdfua": "1"})).unwrap();
+    assert_eq!(r["pdfua"], "1");
+    let raw = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+    assert!(raw.contains("board-minutes"), "the file name is the title of an untitled document");
+    // file.save to a .pdf takes it too; any other output, or an unknown part, is a parameter error.
+    let saved = dir.join("saved.pdf");
+    assert!(s.run("file.save", &json!({"path": saved.to_string_lossy(), "pdfua": 1})).is_ok());
+    let docx = dir.join("copy.docx");
+    assert!(matches!(s.run("file.save", &json!({"path": docx.to_string_lossy(), "pdfua": "1"})), Err(crate::CmdError::Params(_))));
+    assert!(matches!(s.run("file.exportPdf", &json!({"path": path.to_string_lossy(), "pdfua": "2"})), Err(crate::CmdError::Params(_))));
+    assert!(!docx.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

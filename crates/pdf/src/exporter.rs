@@ -145,7 +145,10 @@ impl Exporter<'_> {
                 let id: Identifier = s.start_tagged(ContentTag::Other);
                 f(self, s);
                 s.end_tagged();
-                let alt = alt.map(str::to_string).filter(|a| !a.is_empty()).or_else(|| Some("picture".to_string()));
+                // A plain PDF names a picture without alt text "picture"; PDF/UA leaves it without, so
+                // the validator refuses it instead of passing a description that says nothing.
+                let placeholder = self.opts.pdfua.is_none().then(|| "picture".to_string());
+                let alt = alt.map(str::to_string).filter(|a| !a.is_empty()).or(placeholder);
                 let g = TagGroup::with_children(Tag::Figure(alt), vec![Node::Leaf(id)]);
                 self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], at: self.at });
             }

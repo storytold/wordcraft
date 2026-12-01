@@ -199,6 +199,8 @@ pub(crate) fn pdf_options(opts: &ExportOptions) -> wordcraft_pdf::PdfOptions {
         numeral: opts.numeral,
         revisions: opts.revisions.clone(),
         bookmark_error: crate::locale::bookmark_error(),
+        pdfua: opts.pdfua,
+        fallback_title: opts.fallback_title.clone(),
         ..Default::default()
     }
 }

@@ -73,6 +73,11 @@ pub struct ExportOptions {
     /// face can draw, a picture that is missing or can't be decoded); else the save fails with
     /// `strict: …` (#6005). Ignored for other formats.
     pub strict: bool,
+    /// A PDF is written as PDF/UA at this part, or not at all (`pdfua: "1"`). Ignored for other
+    /// formats.
+    pub pdfua: Option<wordcraft_pdf::PdfUa>,
+    /// The PDF's title when the document properties have none (the file name): PDF/UA requires one.
+    pub fallback_title: Option<String>,
 }
 
 /// A document password: wiped from memory when dropped, never printed (`Debug` shows `***`).

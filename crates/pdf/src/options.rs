@@ -8,6 +8,44 @@ pub enum PdfError {
     BadPage(usize),
     #[error("PDF writing failed: {0}")]
     Write(String),
+    /// The document can't be written to the requested standard (PDF/UA): why, readably. Nothing
+    /// is written, rather than a file that claims a conformance it does not have.
+    #[error("{0}")]
+    Conformance(String),
+}
+
+/// A PDF/UA (universal accessibility, ISO 14289) part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PdfUa {
+    /// PDF/UA-1 (ISO 14289-1), on PDF 1.7.
+    Ua1,
+}
+
+impl PdfUa {
+    /// Every part, in the order they are listed to people.
+    pub const ALL: [PdfUa; 1] = [PdfUa::Ua1];
+
+    /// The short id used by commands and the CLI: `1`.
+    pub fn id(self) -> &'static str {
+        match self {
+            PdfUa::Ua1 => "1",
+        }
+    }
+
+    /// The display name: `PDF/UA-1`.
+    pub fn name(self) -> &'static str {
+        match self {
+            PdfUa::Ua1 => "PDF/UA-1",
+        }
+    }
+
+    /// Parse `1`, `ua1`, `UA-1`, `PDF/UA-1`… (any case, surrounding spaces ignored).
+    pub fn parse(s: &str) -> Option<PdfUa> {
+        let s = s.trim().to_ascii_lowercase();
+        let s = s.strip_prefix("pdf/ua").or_else(|| s.strip_prefix("pdfua")).or_else(|| s.strip_prefix("ua")).unwrap_or(&s);
+        let s = s.strip_prefix('-').unwrap_or(s);
+        PdfUa::ALL.into_iter().find(|part| part.id() == s)
+    }
 }
 
 impl From<WriteError> for PdfError {
@@ -30,8 +68,15 @@ pub struct PdfOptions {
     /// Title / author overrides (default: the document properties).
     pub title: Option<String>,
     pub author: Option<String>,
+    /// The title written when neither `title` nor the document properties give one (the file
+    /// name, say): PDF/UA requires a title.
+    pub fallback_title: Option<String>,
     /// Write a structure tree (tagged PDF, best effort).
     pub tagged: bool,
+    /// Write PDF/UA at this part: krilla's validator writes the identification and
+    /// `DisplayDocTitle` and checks what it can; a document that can't conform fails with
+    /// [`PdfError::Conformance`]. Implies `tagged`.
+    pub pdfua: Option<PdfUa>,
     /// Show tracked changes as markup (coloured, underlined / struck through).
     pub include_markup: bool,
     /// Print Markup's comments: each page is scaled down to make room on its right for the
@@ -103,7 +148,9 @@ impl Default for PdfOptions {
             pages: None,
             title: None,
             author: None,
+            fallback_title: None,
             tagged: true,
+            pdfua: None,
             include_markup: false,
             comments: false,
             compress: true,

@@ -7,6 +7,8 @@ pub(crate) fn metadata(doc: &Document, opts: &PdfOptions) -> Metadata {
     let title = opts.title.clone().unwrap_or_else(|| c.title.clone());
     if !title.trim().is_empty() {
         m.title = Some(title);
+    } else if let Some(fallback) = opts.fallback_title.as_ref().filter(|t| !t.trim().is_empty()) {
+        m.title = Some(fallback.clone());
     }
     // "Remove personal information from file properties on save" covers the PDF's author too:
     // the document's creator is left out (an author the caller names is still written).
