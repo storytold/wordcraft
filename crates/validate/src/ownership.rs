@@ -8,7 +8,7 @@ pub(crate) struct PartId(String);
 impl PartId {
     /// Package paths compare case-insensitively, after relationship target normalization.
     pub(crate) fn new(path: &str) -> Self {
-        Self(path.trim_start_matches('/').to_ascii_lowercase())
+        Self(package::part_name_key(path))
     }
     /// The normalized identity, never a file-system path.
     pub(crate) fn as_str(&self) -> &str {

@@ -407,21 +407,134 @@ fn facts_weight(f: &StoryFacts) -> usize {
     w.saturating_add(observed_weight(&f.num_ids, DecimalId::heap_capacity))
 }
 
+/// Conservative upper bound on the heap bytes allocated by a `HashMap<K, V>` with `cap` capacity.
+fn hashmap_table_bytes<K, V>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    // Rust's `HashMap` (hashbrown) allocates a power-of-two bucket count `B` such that
+    // `cap == B - 1` for `B < 8` and `cap == B * 7 / 8` for `B >= 8`.
+    let buckets = if cap < 4 { 4 } else { cap.saturating_mul(8).saturating_add(6).saturating_div(7).next_power_of_two() };
+    let entry_bytes = buckets.saturating_mul(std::mem::size_of::<(K, V)>());
+    // Control bytes (1 per bucket) plus one SIMD group width and table alignment (conservatively
+    // 32 bytes to cover 16-byte SSE2/NEON and 32-byte AVX2 groups).
+    let align = std::mem::align_of::<(K, V)>().max(32);
+    let data_padded = entry_bytes.saturating_add(align - 1) & !(align - 1);
+    data_padded.saturating_add(buckets).saturating_add(align)
+}
+
+/// Conservative upper bound on the `HashMap<K, V>` table heap after inserting one new key when
+/// the map currently has `len` entries and `cap` capacity.
+fn hashmap_next_table_bytes<K, V>(len: usize, cap: usize) -> usize {
+    if len < cap {
+        return hashmap_table_bytes::<K, V>(cap);
+    }
+    let next_cap = if cap == 0 { 3 } else { cap.saturating_mul(2).max(7) };
+    hashmap_table_bytes::<K, V>(next_cap)
+}
+
+/// Spare-slot bytes of `in_flight` not already covered by per-element `Identity::weight()` in
+/// `reserved`.
+fn in_flight_spare_bytes(len: usize, cap: usize) -> usize {
+    cap.saturating_sub(len).saturating_mul(std::mem::size_of::<Identity>())
+}
+
+/// Spare-slot bytes of `in_flight` after pushing one more identity.
+fn in_flight_next_spare_bytes(len: usize, cap: usize) -> usize {
+    let next_len = len.saturating_add(1);
+    let next_cap = if len < cap {
+        cap
+    } else if cap == 0 {
+        4
+    } else {
+        cap.saturating_mul(2)
+    };
+    in_flight_spare_bytes(next_len, next_cap)
+}
+
 /// One cached entry identity: the exactly-compared header and name fields under a digest, the
 /// decompressed length (for the package's total-bytes budget), and the fragments scanned from it
 /// under each distinct [`FragKey`].
+///
+/// The first fragment is stored inline and additional [`FragKey`] variants live in an exact-length
+/// boxed slice (`Box<[_]>`, zero heap when empty), avoiding per-record `Vec` spare capacity.
 struct Record {
     blob: BlobId,
-    name: String,
+    name: Box<str>,
     part_bytes: u64,
     decompressed_len: u64,
-    fragments: Vec<(FragKey, Arc<Fragment>)>,
+    head: (FragKey, Arc<Fragment>),
+    more: Box<[(FragKey, Arc<Fragment>)]>,
 }
 
 impl Record {
     /// Whether this record is the one for `blob` stored as `name` under `part_bytes`.
     fn is(&self, blob: &BlobId, name: &str, part_bytes: u64) -> bool {
-        self.blob == *blob && self.name == name && self.part_bytes == part_bytes
+        self.blob == *blob && &*self.name == name && self.part_bytes == part_bytes
+    }
+
+    /// The fragment stored for `key`, if any.
+    fn find_fragment(&self, key: &FragKey) -> Option<Arc<Fragment>> {
+        if self.head.0 == *key {
+            return Some(Arc::clone(&self.head.1));
+        }
+        self.more.iter().find(|(k, _)| *k == *key).map(|(_, f)| Arc::clone(f))
+    }
+
+    /// Append a distinct `(key, fragment)` pair into an exact-sized slice.
+    fn push_fragment(&mut self, key: FragKey, fragment: Arc<Fragment>) {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "exact-sized overflow fragment storage in PartCache";
+            loss: "none";
+            fallback: "retains all stored fragments without spare capacity";
+            package_loss: "independent";
+        }
+
+        let mut next = Vec::with_capacity(self.more.len().saturating_add(1));
+        next.extend(std::mem::take(&mut self.more).into_vec());
+        next.push((key, fragment));
+        self.more = next.into_boxed_slice();
+    }
+}
+
+/// All records stored under one 32-byte SHA-256 digest. The first record lives inline in the
+/// heap-boxed bucket; additional records live in an exact-length boxed slice.
+struct Bucket {
+    head: Record,
+    more: Box<[Record]>,
+}
+
+impl Bucket {
+    fn find(&self, blob: &BlobId, name: &str, part_bytes: u64) -> Option<&Record> {
+        if self.head.is(blob, name, part_bytes) {
+            return Some(&self.head);
+        }
+        self.more.iter().find(|r| r.is(blob, name, part_bytes))
+    }
+
+    fn find_mut(&mut self, blob: &BlobId, name: &str, part_bytes: u64) -> Option<&mut Record> {
+        if self.head.is(blob, name, part_bytes) {
+            return Some(&mut self.head);
+        }
+        self.more.iter_mut().find(|r| r.is(blob, name, part_bytes))
+    }
+
+    fn push_record(&mut self, record: Record) {
+        observation_contract! {
+            rules: "-";
+            collections: "type.Vec*1";
+            scope: "exact-sized overflow record storage in PartCache";
+            loss: "none";
+            fallback: "retains all stored records without spare capacity";
+            package_loss: "independent";
+        }
+
+        let mut next = Vec::with_capacity(self.more.len().saturating_add(1));
+        next.extend(std::mem::take(&mut self.more).into_vec());
+        next.push(record);
+        self.more = next.into_boxed_slice();
     }
 }
 
@@ -444,37 +557,47 @@ impl Identity {
 /// The cache's mutable state.
 #[derive(Default)]
 struct State {
-    records: HashMap<[u8; 32], Vec<Record>>,
+    records: HashMap<[u8; 32], Box<Bucket>>,
     /// Identities some validation has claimed and is scanning now; a concurrent validation that
     /// needs one waits for it rather than scanning the same part again.
     in_flight: Vec<Identity>,
-    /// Charged weight of the stored fragments.
-    weight: usize,
+    /// Charged weight of all stored buckets, records, names, overflow slices, and fragments.
+    entries_weight: usize,
+    /// Charged weight of the `records` hash table's own allocation.
+    table_weight: usize,
     /// Budget promised to outstanding claims (released when each settles).
     reserved: usize,
     stats: PartCacheStats,
 }
 
 impl State {
+    /// Total currently charged retained heap across stored entries, hash table, and `in_flight`
+    /// spare capacity (live `in_flight` elements are charged inside `reserved`).
+    fn retained_weight(&self) -> usize {
+        observation_contract! {
+            rules: "-";
+            collections: "field.in_flight*2";
+            scope: "cache memory accounting across stored entries, hash table, and in-flight buffer capacity";
+            loss: "none";
+            fallback: "saturating arithmetic avoids overflow";
+            package_loss: "independent";
+        }
+
+        self.entries_weight.saturating_add(self.table_weight).saturating_add(in_flight_spare_bytes(self.in_flight.len(), self.in_flight.capacity()))
+    }
+
     /// The stored fragment for `id`, if any.
     fn find(&self, id: &Identity) -> Option<Arc<Fragment>> {
         observation_contract! {
             rules: "-";
-            collections: "field.fragments*1,field.records*1";
+            collections: "field.records*1";
             scope: "exact-key lookup in PartCache; returns only fragments matching every keyed input";
             loss: "none";
             fallback: "cache miss falls back to scanning the part directly";
             package_loss: "independent";
         }
 
-        self.records
-            .get(&id.blob.digest)?
-            .iter()
-            .find(|r| r.is(&id.blob, &id.name, id.part_bytes))?
-            .fragments
-            .iter()
-            .find(|(k, _)| *k == id.key)
-            .map(|(_, f)| Arc::clone(f))
+        self.records.get(&id.blob.digest)?.find(&id.blob, &id.name, id.part_bytes)?.find_fragment(&id.key)
     }
 
     /// Whether `id` is currently claimed by another worker.
@@ -502,39 +625,74 @@ impl State {
         }
     }
 
-    /// Store `fragment` for `id` (with `decompressed_len`) if it fits beside the stored fragments
-    /// and every outstanding reservation. Returns whether it was stored.
+    /// Store `fragment` for `id` (with `decompressed_len`) if it and any index growth fit beside
+    /// the stored allocations and every outstanding reservation. Returns whether it was stored.
     fn admit(&mut self, budget: usize, id: &Identity, decompressed_len: u64, fragment: &Arc<Fragment>) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.fragments*2,field.records*1,type.Vec*1";
-            scope: "budget-bounded fragment admission in PartCache";
+            collections: "field.records*5";
+            scope: "budget-bounded fragment admission in PartCache, charging actual index and payload allocations";
             loss: "none";
-            fallback: "fragments exceeding per-fragment cap or cache budget are rejected and scanned uncached";
+            fallback: "fragments exceeding per-fragment cap or cache budget are rejected without growing index structures";
             package_loss: "independent";
         }
 
-        let mut owned_name = id.name.clone();
-        owned_name.shrink_to_fit();
-        let weight = fragment.weight().saturating_add(owned_name.capacity()).saturating_add(128);
-        if weight > FRAGMENT_CAP || self.weight.saturating_add(self.reserved).saturating_add(weight) > budget {
+        let frag_weight = fragment.weight();
+        let current_used = self.retained_weight().saturating_add(self.reserved);
+
+        if let Some(bucket) = self.records.get_mut(&id.blob.digest) {
+            if let Some(record) = bucket.find_mut(&id.blob, &id.name, id.part_bytes) {
+                if record.find_fragment(&id.key).is_some() {
+                    return false;
+                }
+                let added = frag_weight.saturating_add(std::mem::size_of::<(FragKey, Arc<Fragment>)>());
+                if added > FRAGMENT_CAP || current_used.saturating_add(added) > budget {
+                    self.stats.rejected = self.stats.rejected.saturating_add(1);
+                    return false;
+                }
+                record.push_fragment(id.key, Arc::clone(fragment));
+                self.entries_weight = self.entries_weight.saturating_add(added);
+                self.stats.inserts = self.stats.inserts.saturating_add(1);
+                return true;
+            }
+            let owned_name: Box<str> = id.name.as_str().into();
+            let added = frag_weight.saturating_add(std::mem::size_of::<Record>()).saturating_add(owned_name.len());
+            if added > FRAGMENT_CAP || current_used.saturating_add(added) > budget {
+                self.stats.rejected = self.stats.rejected.saturating_add(1);
+                return false;
+            }
+            bucket.push_record(Record {
+                blob: id.blob.clone(),
+                name: owned_name,
+                part_bytes: id.part_bytes,
+                decompressed_len,
+                head: (id.key, Arc::clone(fragment)),
+                more: Box::default(),
+            });
+            self.entries_weight = self.entries_weight.saturating_add(added);
+            self.stats.inserts = self.stats.inserts.saturating_add(1);
+            return true;
+        }
+
+        let owned_name: Box<str> = id.name.as_str().into();
+        let added = frag_weight.saturating_add(std::mem::size_of::<Bucket>()).saturating_add(owned_name.len());
+        let next_table = hashmap_next_table_bytes::<[u8; 32], Box<Bucket>>(self.records.len(), self.records.capacity());
+        let table_delta = next_table.saturating_sub(self.table_weight);
+        if added > FRAGMENT_CAP || current_used.saturating_add(added).saturating_add(table_delta) > budget {
             self.stats.rejected = self.stats.rejected.saturating_add(1);
             return false;
         }
-        let records = self.records.entry(id.blob.digest).or_default();
-        let at = match records.iter().position(|r| r.is(&id.blob, &id.name, id.part_bytes)) {
-            Some(at) => at,
-            None => {
-                records.push(Record { blob: id.blob.clone(), name: owned_name, part_bytes: id.part_bytes, decompressed_len, fragments: Vec::new() });
-                records.len() - 1
-            }
+        let record = Record {
+            blob: id.blob.clone(),
+            name: owned_name,
+            part_bytes: id.part_bytes,
+            decompressed_len,
+            head: (id.key, Arc::clone(fragment)),
+            more: Box::default(),
         };
-        let Some(record) = records.get_mut(at) else { return false };
-        if record.fragments.iter().any(|(k, _)| *k == id.key) {
-            return false;
-        }
-        record.fragments.push((id.key, Arc::clone(fragment)));
-        self.weight = self.weight.saturating_add(weight);
+        self.records.insert(id.blob.digest, Box::new(Bucket { head: record, more: Box::default() }));
+        self.entries_weight = self.entries_weight.saturating_add(added);
+        self.table_weight = hashmap_table_bytes::<[u8; 32], Box<Bucket>>(self.records.capacity());
         self.stats.inserts = self.stats.inserts.saturating_add(1);
         true
     }
@@ -646,7 +804,7 @@ impl PartCache {
     pub(crate) fn decompressed_len(&self, blob: &BlobId, name: &str, part_bytes: u64) -> Option<u64> {
         observation_contract! {
             rules: "-";
-            collections: "field.fragments*1,field.records*1";
+            collections: "field.records*1";
             scope: "read-only lookup of recorded decompressed length for deferred-inflate eligibility";
             loss: "none";
             fallback: "None causes normal decompression";
@@ -654,8 +812,8 @@ impl PartCache {
         }
 
         let state = self.state.lock().ok()?;
-        let records = state.records.get(&blob.digest)?;
-        records.iter().find(|r| r.is(blob, name, part_bytes) && !r.fragments.is_empty()).map(|r| r.decompressed_len)
+        let bucket = state.records.get(&blob.digest)?;
+        bucket.find(blob, name, part_bytes).map(|r| r.decompressed_len)
     }
 
     /// The fragment for `blob` stored as `name`, scanned under `key`. `skipped_inflate` records
@@ -671,11 +829,11 @@ impl PartCache {
     /// `reserve` bytes of budget (clamped to `MIN_RESERVE..=FRAGMENT_CAP`) for its fragment, plus
     /// the storage of both retained identities and their owned names until released. `None` —
     /// the caller scans without the cache — when no such reservation fits beside the stored
-    /// fragments and the other reservations, or the cache's lock is poisoned.
+    /// fragments, index allocations, and other reservations, or the cache's lock is poisoned.
     pub(crate) fn lookup_or_claim(&self, blob: &BlobId, name: &str, part_bytes: u64, key: &FragKey, reserve: usize) -> Option<Lookup<'_>> {
         observation_contract! {
             rules: "-";
-            collections: "field.in_flight*1";
+            collections: "field.in_flight*5";
             scope: "single-flight lookup/claim with upfront budget reservation in PartCache";
             loss: "none";
             fallback: "returns None on budget exhaustion so caller scans uncached";
@@ -693,7 +851,10 @@ impl PartCache {
         }
         let in_flight = id.clone();
         let reserve = reserve.clamp(MIN_RESERVE, FRAGMENT_CAP).saturating_add(id.weight()).saturating_add(in_flight.weight());
-        if state.weight.saturating_add(state.reserved).saturating_add(reserve) > self.budget {
+        let next_spare = in_flight_next_spare_bytes(state.in_flight.len(), state.in_flight.capacity());
+        let current_spare = in_flight_spare_bytes(state.in_flight.len(), state.in_flight.capacity());
+        let spare_delta = next_spare.saturating_sub(current_spare);
+        if state.retained_weight().saturating_add(spare_delta).saturating_add(state.reserved).saturating_add(reserve) > self.budget {
             state.stats.bypassed = state.stats.bypassed.saturating_add(1);
             return None;
         }
@@ -727,7 +888,7 @@ impl PartCache {
     fn settle(&self, id: Identity, reserve: usize, store: Option<(u64, &Arc<Fragment>)>) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.in_flight*1";
+            collections: "field.in_flight*3,type.Vec*1";
             scope: "atomic claim settlement and reservation release in PartCache";
             loss: "none";
             fallback: "releases claim and wakes waiters even if admission rejects or lock fails";
@@ -737,6 +898,9 @@ impl PartCache {
         let stored = match self.state.lock() {
             Ok(mut state) => {
                 state.in_flight.retain(|x| x != &id);
+                if state.in_flight.is_empty() {
+                    state.in_flight = Vec::new();
+                }
                 let remaining = id.weight();
                 state.reserved = state.reserved.saturating_sub(reserve.saturating_sub(remaining));
                 let stored = store.is_some_and(|(len, f)| state.admit(self.budget, &id, len, f));
@@ -877,20 +1041,58 @@ pub(crate) fn capture_raw_span(zip: &mut zip::ZipArchive<SliceTap<'_>>, index: u
 mod tests {
     use super::*;
 
+    /// Independently measure the cache state's retained heap bytes directly from its live container
+    /// capacities and owned allocations, without reading `entries_weight` or `table_weight`.
+    fn measure_state_retained_bytes(state: &State) -> usize {
+        let mut total = 0usize;
+        // 1. HashMap bucket table allocation (power-of-two buckets × (entry + ctrl byte) + group).
+        let cap = state.records.capacity();
+        if cap > 0 {
+            let buckets = if cap < 4 { 4 } else { (cap * 8).div_ceil(7).next_power_of_two() };
+            let entry_bytes = buckets * std::mem::size_of::<([u8; 32], Box<Bucket>)>();
+            let align = std::mem::align_of::<([u8; 32], Box<Bucket>)>().max(16);
+            let data_padded = entry_bytes.div_ceil(align) * align;
+            total += data_padded + buckets + align;
+        }
+        // 2. Every Box<Bucket>, Record, overflow slice, owned name, and Arc<Fragment>.
+        for bucket in state.records.values() {
+            total += std::mem::size_of::<Bucket>();
+            total += bucket.more.len() * std::mem::size_of::<Record>();
+            for record in std::iter::once(&bucket.head).chain(bucket.more.iter()) {
+                total += record.name.len();
+                total += record.more.len() * std::mem::size_of::<(FragKey, Arc<Fragment>)>();
+                for (_, frag) in std::iter::once(&record.head).chain(record.more.iter()) {
+                    // ArcInner<Fragment> header (2 × usize) + Fragment + every heap allocation.
+                    total += frag.weight();
+                }
+            }
+        }
+        // 3. `in_flight` Vec backing allocation and every retained `Identity` name.
+        total += state.in_flight.capacity() * std::mem::size_of::<Identity>();
+        for id in &state.in_flight {
+            total += id.name.capacity();
+        }
+        total
+    }
+
     impl PartCache {
         /// Whether this exact fragment is retained in the cache, whose stored allocations are
         /// fully charged and whose total charge (including pending claims) stays within budget.
         pub(crate) fn retains_charged(&self, fragment: &Arc<Fragment>) -> bool {
             self.state.lock().is_ok_and(|state| {
                 let mut retained = false;
-                let mut charged = 0usize;
-                for record in state.records.values().flatten() {
-                    for (_, f) in &record.fragments {
-                        retained |= Arc::ptr_eq(f, fragment);
-                        charged = charged.saturating_add(f.weight().saturating_add(record.name.capacity()).saturating_add(128));
+                for bucket in state.records.values() {
+                    for record in std::iter::once(&bucket.head).chain(bucket.more.iter()) {
+                        for (_, f) in std::iter::once(&record.head).chain(record.more.iter()) {
+                            retained |= Arc::ptr_eq(f, fragment);
+                        }
                     }
                 }
-                retained && charged == state.weight && charged.saturating_add(state.reserved) <= self.budget
+                let measured = measure_state_retained_bytes(&state);
+                let live_in_flight = state.in_flight.iter().map(Identity::weight).sum::<usize>();
+                retained
+                    && measured <= state.retained_weight().saturating_add(live_in_flight)
+                    && state.retained_weight().saturating_add(state.reserved) <= self.budget
             })
         }
 
@@ -1005,7 +1207,8 @@ mod tests {
         assert!(none.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0).is_none());
         assert_eq!(none.stats().bypassed, 1);
 
-        let two = PartCache::with_budget(2 * (MIN_RESERVE + 2 * (std::mem::size_of::<Identity>() + "a.xml".len())));
+        let two =
+            PartCache::with_budget(2 * (MIN_RESERVE + 2 * (std::mem::size_of::<Identity>() + "a.xml".len())) + 3 * std::mem::size_of::<Identity>());
         let Some(Lookup::Claimed(a)) = two.lookup_or_claim(&blob(b"a"), "a.xml", 1, &key, 0) else { panic!("room for one") };
         let Some(Lookup::Claimed(b)) = two.lookup_or_claim(&blob(b"b"), "b.xml", 1, &key, 0) else { panic!("room for two") };
         assert!(two.lookup_or_claim(&blob(b"c"), "c.xml", 1, &key, 0).is_none());
@@ -1017,6 +1220,7 @@ mod tests {
         let state = two.state.lock().unwrap();
         assert_eq!(state.reserved, 0);
         assert!(state.in_flight.is_empty());
+        assert_eq!(state.in_flight.capacity(), 0);
         assert_eq!((state.stats.inserts, state.stats.bypassed), (1, 2));
     }
 
@@ -1042,13 +1246,14 @@ mod tests {
             let identities = state.in_flight.iter().chain(claims.iter().filter_map(|c| c.id.as_ref()));
             let retained = identities.map(|id| std::mem::size_of::<Identity>() + id.name.capacity()).sum::<usize>();
             assert!(retained <= state.reserved);
-            assert!(state.weight + state.reserved <= cache.budget);
+            assert!(state.retained_weight() + state.reserved <= cache.budget);
             assert_eq!(state.in_flight.len(), claims.len());
         }
         drop(claims);
         let state = cache.state.lock().unwrap();
         assert_eq!(state.reserved, 0);
         assert!(state.in_flight.is_empty());
+        assert_eq!(state.in_flight.capacity(), 0);
     }
 
     #[test]
@@ -1080,8 +1285,9 @@ mod tests {
             let state = cache.state.lock().unwrap();
             assert_eq!(state.reserved, 0, "exit {exit}");
             assert!(state.in_flight.is_empty(), "exit {exit}");
+            assert_eq!(state.in_flight.capacity(), 0, "exit {exit}");
             assert_eq!(state.stats.inserts, u64::from(exit == 0));
-            assert!(state.weight <= cache.budget);
+            assert!(state.retained_weight() <= cache.budget);
         }
     }
 
@@ -1126,5 +1332,79 @@ mod tests {
         assert!(k != FragKey::new(PartRole::default(), &Limits { events: 9, ..limits }, false));
         assert!(k != FragKey::new(PartRole::default(), &Limits { notes: 9, ..limits }, false));
         assert!(k == FragKey::new(PartRole::default(), &Limits { total_bytes: 5, ..limits }, false));
+    }
+
+    #[test]
+    /// Saturating the default 256 MiB cache with hundreds of thousands of small distinct parts must
+    /// keep actual retained allocations (hash table + buckets + records + names + fragments +
+    /// in-flight buffer) strictly within the default budget.
+    fn default_budget_bounds_actual_retained_allocations_under_small_entry_saturation() {
+        let cache = PartCache::new();
+        let limits = Limits::default();
+        let key = FragKey::new(PartRole::default(), &limits, false);
+        let template = empty_fragment();
+        let mut idx = 0u64;
+        loop {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&idx.to_le_bytes());
+            let blob = BlobId { digest, method: zip::CompressionMethod::Deflated, crc32: idx as u32 };
+            let name = format!("word/part_{}.xml", idx % 144);
+            if let Some(Lookup::Claimed(claim)) = cache.lookup_or_claim(&blob, &name, limits.part_bytes, &key, 64) {
+                let _ = claim.fulfil(64, &Arc::new(template.clone()));
+            }
+            idx += 1;
+            if cache.stats().bypassed >= 1000 || idx >= 600_000 {
+                break;
+            }
+        }
+        let stats = cache.stats();
+        assert!(stats.inserts > 100_000, "cache should admit many small entries before saturating: {stats:?}");
+        assert!(stats.bypassed >= 1000, "cache should saturate and bypass excess claims: {stats:?}");
+        let state = cache.state.lock().unwrap();
+        let actual_retained = measure_state_retained_bytes(&state);
+        assert_eq!(state.reserved, 0);
+        assert_eq!(state.in_flight.capacity(), 0);
+        assert!(
+            actual_retained <= DEFAULT_BUDGET,
+            "actual retained allocations ({actual_retained} bytes) exceeded default budget ({DEFAULT_BUDGET} bytes); charged={}, table={}, entries={}, records.len()={}, records.cap()={}",
+            state.retained_weight(),
+            state.table_weight,
+            state.entries_weight,
+            state.records.len(),
+            state.records.capacity()
+        );
+        assert!(
+            actual_retained <= state.retained_weight(),
+            "charged weight ({}) must conservatively cover actual retained allocations ({actual_retained})",
+            state.retained_weight()
+        );
+    }
+
+    #[test]
+    /// Multi-record buckets (same digest, distinct names) and multi-key records (same record,
+    /// distinct `FragKey`s) charge their exact overflow allocations and never exceed budget.
+    fn multi_record_and_multi_key_index_growth_stays_within_budget() {
+        let budget = 64 << 10;
+        let cache = PartCache::with_budget(budget);
+        let limits = Limits::default();
+        let shared_blob = BlobId::of(b"<w:p/>", zip::CompressionMethod::Stored, 42);
+        let template = empty_fragment();
+        // Same digest under multiple names -> exercises Bucket::more.
+        for i in 0..200 {
+            let name = format!("word/dup_{i:03}.xml");
+            let key = FragKey::new(PartRole::default(), &limits, false);
+            let _ = cache.insert(&shared_blob, &name, limits.part_bytes, 6, key, &Arc::new(template.clone()));
+        }
+        // Same digest and name under multiple FragKeys -> exercises Record::more.
+        for events in 1..200usize {
+            let key = FragKey::new(PartRole::default(), &Limits { events, ..limits }, false);
+            let _ = cache.insert(&shared_blob, "word/dup_000.xml", limits.part_bytes, 6, key, &Arc::new(template.clone()));
+        }
+        let state = cache.state.lock().unwrap();
+        let actual_retained = measure_state_retained_bytes(&state);
+        assert!(state.stats.inserts > 0 && state.stats.rejected > 0, "{:?}", state.stats);
+        assert!(actual_retained <= budget, "actual {actual_retained} > budget {budget}");
+        assert!(actual_retained <= state.retained_weight(), "actual {actual_retained} > charged {}", state.retained_weight());
+        assert!(state.retained_weight() <= budget, "charged {} > budget {budget}", state.retained_weight());
     }
 }

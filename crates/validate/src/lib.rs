@@ -1363,7 +1363,7 @@ fn complete_internal_targets(pkg: &Package) -> Option<CompleteSet<String>> {
     if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() || pkg.rels.iter().any(|rp| !rp.inventory_complete) {
         return None;
     }
-    let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(str::to_ascii_lowercase));
+    let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(package::part_name_key));
     Observed::complete(targets.collect()).into_complete_set()
 }
 
@@ -1711,7 +1711,7 @@ pub(crate) fn scan_only_part(pkg: &Package, name: &str) -> bool {
     for rp in &pkg.rels {
         for r in &rp.rels {
             let allowed = r.role.kind().is_some_and(is_scan_only_kind);
-            if !allowed && r.target_abs.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)) {
+            if !allowed && r.target_abs.as_deref().is_some_and(|t| package::same_part_name(t, name)) {
                 return false;
             }
         }
@@ -1746,7 +1746,7 @@ fn prepare_scans<'c>(
         .entries
         .iter()
         .map(|e| {
-            if e.is_dir || !package::is_xml_part(pkg, &e.name) || e.decode_error.is_some() {
+            if e.is_dir || !package::is_xml_part(pkg, &e.name) || package::is_media_part(pkg, &e.name) || e.decode_error.is_some() {
                 return None;
             }
             if let Some(fragment) = &e.cached {
@@ -1754,7 +1754,7 @@ fn prepare_scans<'c>(
             }
             let (blob, _) = e.blob.as_ref()?;
             let text = e.decoded.as_ref()?;
-            let role = roles.get(&e.name.to_ascii_lowercase()).copied().unwrap_or_default();
+            let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
             cache.lookup_or_claim(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed), text.len())
         })
         .collect();
@@ -1766,7 +1766,7 @@ fn prepare_scans<'c>(
             Some(Lookup::Hit(fragment)) => *slot = Some(fragment),
             Some(Lookup::Claimed(claim)) => {
                 let (Some(text), Some((_, len))) = (&e.decoded, &e.blob) else { continue };
-                let role = roles.get(&e.name.to_ascii_lowercase()).copied().unwrap_or_default();
+                let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
                 let (scanned, frag) = scan_fragment(e, text, role, limits, seed);
                 let fragment = std::sync::Arc::new(fragment_of(scanned, frag, text, limits.events));
                 if claim.fulfil(*len, &fragment) {
@@ -1781,7 +1781,7 @@ fn prepare_scans<'c>(
         if let (Some(Lookup::InFlight), Some(e), Some(slot)) = (plan, pkg.entries.get(idx), ready.get_mut(idx))
             && let Some((blob, _)) = &e.blob
         {
-            let role = roles.get(&e.name.to_ascii_lowercase()).copied().unwrap_or_default();
+            let role = roles.get(&package::part_name_key(&e.name)).copied().unwrap_or_default();
             *slot = cache.wait_for(blob, &e.name, limits.part_bytes, &FragKey::new(role, &limits, seed));
         }
     }
@@ -2528,11 +2528,11 @@ pub(crate) fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
 
     let mut roles = HashMap::new();
     if let Resolution::One(main) = &pkg.main {
-        roles.insert(main.to_ascii_lowercase(), scan::PartRole::Main);
+        roles.insert(package::part_name_key(main), scan::PartRole::Main);
     }
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if let Some(role) = content_type_role(pkg.content_types.of(&e.name)) {
-            roles.entry(e.name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
+            roles.entry(package::part_name_key(&e.name)).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
         }
     }
     for rp in &pkg.rels {
@@ -2540,7 +2540,7 @@ pub(crate) fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
             if let Resolution::One(name) = package::canonical_entry(pkg, target) {
-                roles.entry(name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
+                roles.entry(package::part_name_key(&name)).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
             }
         }
     }
@@ -3481,7 +3481,7 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
-            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+            if target.is_some_and(|first| !package::same_part_name(first, t)) {
                 return Resolution::Ambiguous("distinct official targets compete");
             }
             target = Some(t);
@@ -4985,7 +4985,7 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
             if r.role.kind() == Some(kind)
                 && let Some(t) = &r.target_abs
             {
-                set.insert(t.to_ascii_lowercase());
+                set.insert(package::part_name_key(t));
             }
         }
     }
@@ -10109,6 +10109,36 @@ mod cache_tests {
         assert!(doc.cached.is_some() && doc.decoded.is_none());
     }
 
+    /// A text-reading relationship whose resolved target retains a leading slash (via percent-
+    /// decoded segments such as `/%2fword/header1.xml` or `sub/%2e%2e/%2fWORD/Header1.xml`) agrees
+    /// with package lookup: `scan_only_part` must return false so the styles reader still gets
+    /// decoded text on a warm cache hit and cached/uncached reports match byte-for-byte.
+    #[test]
+    fn text_read_target_with_percent_decoded_leading_slash_never_skips_inflate() {
+        let styles_in_header = format!(
+            r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Custom"><w:name w:val="Custom"/></w:style></w:styles>"#
+        );
+        let body = r#"<w:p><w:pPr><w:pStyle w:val="Custom"/></w:pPr><w:r><w:t>ok</w:t></w:r></w:p>"#;
+        for target in ["/%2fword/header1.xml", "/%2f%2fWORD/Header1.xml", "../%2fword/header%31.xml", "/a/%2e%2e/%2fword/header1.xml"] {
+            let mut entries = package(body, &styles_in_header, package::HEADER_CONTENT_TYPE, "");
+            for (name, bytes) in entries.iter_mut() {
+                if name == "word/_rels/document.xml.rels" {
+                    *bytes =
+                        String::from_utf8(bytes.clone()).unwrap().replace(r#"Target="styles.xml""#, &format!(r#"Target="{target}""#)).into_bytes();
+                }
+            }
+            let zip = zip_of(&entries, false);
+            let cache = assert_equivalent(&[zip.clone(), zip.clone()], Limits::default());
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc, Some(&cache)).unwrap();
+            let hdr = pkg.entries.iter().find(|e| e.name == "word/header1.xml").unwrap();
+            assert!(hdr.cached.is_none() && hdr.decoded.is_some(), "target {target} must keep decoded text on warm cache hit");
+            assert!(!scan_only_part(&pkg, &hdr.name), "scan_only_part must reject target {target}");
+            let doc = pkg.entries.iter().find(|e| e.name == "word/document.xml").unwrap();
+            assert!(doc.cached.is_some() && doc.decoded.is_none(), "main document still skips inflate for target {target}");
+        }
+    }
+
     /// Repeated undeclared prefixes are compacted before cache storage.
     #[test]
     fn repeated_undeclared_prefixes_are_cached_compacted() {
@@ -10236,6 +10266,49 @@ mod cache_tests {
         assert_eq!(cache.stats().inserts, 6, "media parts must never be inserted into PartCache: {:?}", cache.stats());
         let plain = validate_bytes(&a);
         assert!(plain.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"));
+    }
+
+    /// Semantic media parts outside `word/media/` — e.g. an SVG stored at `pictures/icon.xml`
+    /// declared `image/svg+xml` and targeted by an official image relationship, an untargeted
+    /// `image/svg+xml` XML part, or an `application/xml` part targeted by an official image
+    /// relationship (even via a percent-decoded leading slash) — are never inserted into or hit
+    /// from `PartCache`.
+    #[test]
+    fn xml_media_outside_conventional_folder_is_never_cached() {
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#.to_vec();
+        let make_doc = |body: &str| {
+            let mut entries = package(body, &header("h"), package::HEADER_CONTENT_TYPE, "");
+            entries[0].1 = format!(
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{}"/><Override PartName="/word/theme/theme1.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{}"/><Override PartName="/pictures/icon.xml" ContentType="image/svg+xml"/><Override PartName="/graphics/untargeted.xml" ContentType="image/svg+xml"/></Types>"#,
+                package::MAIN_CONTENT_TYPE,
+                package::HEADER_CONTENT_TYPE,
+                package::STYLES_CONTENT_TYPE,
+                package::THEME_CONTENT_TYPE,
+                package::FOOTNOTES_CONTENT_TYPE
+            )
+            .into_bytes();
+            for (name, bytes) in &mut entries {
+                if name == "word/_rels/document.xml.rels" {
+                    let s = String::from_utf8(bytes.clone()).unwrap().replace(
+                        "</Relationships>",
+                        &format!(
+                            r#"<Relationship Id="rSvg" Type="{NS_R}/image" Target="../pictures/icon.xml"/><Relationship Id="rRoleOnly" Type="{NS_R}/image" Target="/%2fcustom/role-only.xml"/></Relationships>"#
+                        ),
+                    );
+                    *bytes = s.into_bytes();
+                }
+            }
+            entries.push(("pictures/icon.xml".to_string(), svg.clone()));
+            entries.push(("graphics/untargeted.xml".to_string(), svg.clone()));
+            entries.push(("custom/role-only.xml".to_string(), svg.clone()));
+            zip_of(&entries, true)
+        };
+        let a = make_doc("<w:p><w:r><w:t>one</w:t></w:r></w:p>");
+        let b = make_doc("<w:p><w:r><w:t>two</w:t></w:r></w:p>");
+        let cache = assert_equivalent(&[a.clone(), b.clone(), a.clone()], Limits::default());
+        // Only the 5 non-media XML parts per package (4 shared + 2 distinct document.xml = 6) may
+        // enter the cache; none of the 3 XML media parts outside `word/media/` may be inserted.
+        assert_eq!(cache.stats().inserts, 6, "semantic XML media parts must never enter PartCache: {:?}", cache.stats());
     }
 
     /// Deferred cache lookup never bypasses `limits.total_bytes`: a package with a smaller

@@ -118,7 +118,7 @@ impl ContentTypes {
             package_loss: "independent";
         }
 
-        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        let part = part_name_key(part);
         if let Some(t) = self.overrides.get(&part) {
             return Some(t);
         }
@@ -517,12 +517,58 @@ struct Deferred {
     len: u64,
 }
 
-/// Names eligible for the part cache: `*.xml` parts other than `[Content_Types].xml`, and never
-/// anything under `word/media/`. `.rels` and all media files (images, binaries, SVGs) bypass the
-/// cache completely.
+/// Whether `ct` is a media content type (`image/*`, `audio/*`, `video/*`, or `model/*`),
+/// case-insensitive and ignoring any MIME parameters.
+pub(crate) fn is_media_content_type(ct: &str) -> bool {
+    let base = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+    base.starts_with("image/") || base.starts_with("audio/") || base.starts_with("video/") || base.starts_with("model/")
+}
+
+/// Whether a relationship targets a media part by official role (`image`, `audio`, `video`,
+/// `media`, `hdphoto`, or package `thumbnail`).
+pub(crate) fn is_media_relationship(r: &Rel) -> bool {
+    matches!(r.role.kind(), Some("image" | "audio" | "video" | "media" | "hdphoto"))
+        || r.kind.eq_ignore_ascii_case("http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail")
+}
+
+/// Whether `name` is conventionally a media path (under any `media/` directory segment or an `.svg` file).
+pub(crate) fn is_conventional_media_name(name: &str) -> bool {
+    let l = part_name_key(name);
+    l.ends_with(".svg") || l.rsplit_once('/').is_some_and(|(dir, _)| dir.split('/').any(|seg| seg == "media"))
+}
+
+/// Whether `name` is a media part by conventional path, effective content type, or targeting
+/// relationship role. Media parts never enter or hit [`PartCache`].
+pub(crate) fn is_media_part(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.rels*2";
+        scope: "semantic media exclusion for PartCache by conventional path, effective content type, and relationship role";
+        loss: "none";
+        fallback: "returns true for any part matching a media path, media content type, or media relationship role so it bypasses the cache";
+        package_loss: "independent";
+    }
+
+    if is_conventional_media_name(name) || pkg.content_types.of(name).is_some_and(is_media_content_type) {
+        return true;
+    }
+    for rp in &pkg.rels {
+        for r in &rp.rels {
+            if is_media_relationship(r) && r.target_abs.as_deref().is_some_and(|t| same_part_name(t, name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Names eligible for the part cache's pre-classification hash/defer path: `*.xml` parts other
+/// than `[Content_Types].xml`, and never conventional media paths. Semantic media exclusion (by
+/// effective content type and relationship role) runs once content types and relationships are
+/// loaded, before any cache lookup or claim.
 fn cacheable_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    l.ends_with(".xml") && l != "[content_types].xml" && !l.starts_with("word/media/")
+    let l = part_name_key(name);
+    l.ends_with(".xml") && l != "[content_types].xml" && !is_conventional_media_name(name)
 }
 
 /// Decompress one entry within the per-part and package-total byte limits and push it to `entries`.
@@ -679,8 +725,8 @@ fn resolve_deferred(
     let roles = crate::story_roles(pkg);
     for d in deferred {
         let Some(name) = pkg.entries.get(d.pos).map(|e| e.name.clone()) else { continue };
-        if is_xml_part(pkg, &name) && crate::scan_only_part(pkg, &name) {
-            let role = roles.get(&name.to_ascii_lowercase()).copied().unwrap_or_default();
+        if is_xml_part(pkg, &name) && !is_media_part(pkg, &name) && crate::scan_only_part(pkg, &name) {
+            let role = roles.get(&part_name_key(&name)).copied().unwrap_or_default();
             let key = FragKey::new(role, &limits, acc.unknown_unreadable_seed());
             if let Some(fragment) = cache.lookup(&d.blob, &name, limits.part_bytes, &key, true)
                 && let Some(e) = pkg.entries.get_mut(d.pos)
@@ -744,7 +790,7 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
-            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+            if target.is_some_and(|first| !same_part_name(first, t)) {
                 return true;
             }
             target = Some(t);
@@ -909,7 +955,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
             if is_xml_relationship_kind(&r.kind)
                 && let Some(t) = &r.target_abs
             {
-                role_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
+                role_targets.insert(part_name_key(t));
             }
         }
     }
@@ -919,7 +965,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     // inside it would go unreported.
     let mut set: HashSet<String> = HashSet::from(["[content_types].xml".to_string()]);
     for e in entries.iter().filter(|e| !e.is_dir) {
-        let l = e.name.to_ascii_lowercase();
+        let l = part_name_key(&e.name);
         if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
             set.insert(l);
         }
@@ -938,7 +984,7 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
         package_loss: "independent";
     }
 
-    pkg.xml_parts.contains(&name.to_ascii_lowercase())
+    pkg.xml_parts.contains(&part_name_key(name))
 }
 
 /// Format an explanatory error message when the package lacks a valid main document part.
@@ -1543,16 +1589,39 @@ pub(crate) fn rels_dir(name: &str) -> Option<String> {
     lower.starts_with("_rels/").then(String::new)
 }
 
+/// Normalise a package part name for identity comparison by stripping any leading slashes.
+///
+/// Stored archive entries strip leading `/` on load, while resolved relationship targets can
+/// retain a leading `/` when a percent-encoded segment decodes to one (e.g.
+/// `%2fword/styles.xml` → `/word/styles.xml`). Stripping leading `/` on both sides ensures
+/// package lookups and the cache's inflate-skip guard share one reflexive, symmetric identity.
+pub(crate) fn part_name_norm(name: &str) -> &str {
+    name.trim_start_matches('/')
+}
+
+/// The single package-name equivalence operation (OPC §6.2.2.3): leading slashes ignored and
+/// ASCII case-insensitive. Every consumer lookup (`canonical`, `entry_by_name`) and the cache's
+/// inflate-skip and media-exclusion guards call this so no two code paths can disagree on part
+/// identity.
+pub(crate) fn same_part_name(a: &str, b: &str) -> bool {
+    part_name_norm(a).eq_ignore_ascii_case(part_name_norm(b))
+}
+
+/// Lowercased canonical lookup key corresponding to [`same_part_name`].
+pub(crate) fn part_name_key(name: &str) -> String {
+    part_name_norm(name).to_ascii_lowercase()
+}
+
 /// The `.rels` part name that holds `part`'s relationships.
 pub(crate) fn rels_part_name(part: &str) -> String {
-    let p = part.trim_start_matches('/');
+    let p = part_name_norm(part);
     match p.rsplit_once('/') {
         Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
         None => format!("_rels/{p}.rels"),
     }
 }
 
-/// Find the stored case-preserving entry name matching `name` (case-insensitive, leading slash stripped).
+/// Find the stored case-preserving entry name matching `name` via [`same_part_name`].
 fn canonical(entries: &[Entry], name: &str) -> Option<String> {
     observation_contract! {
         rules: "-";
@@ -1563,8 +1632,7 @@ fn canonical(entries: &[Entry], name: &str) -> Option<String> {
         package_loss: "independent";
     }
 
-    let n = name.trim_start_matches('/');
-    entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(|e| e.name.clone())
+    entries.iter().find(|e| !e.is_dir && same_part_name(&e.name, name)).map(|e| e.name.clone())
 }
 
 /// The stored spelling of the part at `name` (case-insensitive, leading `/` ignored).
@@ -1582,7 +1650,7 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
     Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)
 }
 
-/// The entry at `name` (case-insensitive, leading `/` ignored), with entry-identity completeness.
+/// The entry at `name` via [`same_part_name`], with entry-identity completeness.
 /// Named unreadable entries remain One; an unexamined suffix or unnamed entry prevents Absent.
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
@@ -1594,9 +1662,8 @@ pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a 
         package_loss: "independent";
     }
 
-    let n = name.trim_start_matches('/');
     Resolution::discovered(
-        pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
+        pkg.entries.iter().find(|e| !e.is_dir && same_part_name(&e.name, name)),
         !pkg.entries_truncated && !pkg.identity_incomplete,
     )
 }
@@ -1645,7 +1712,7 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
         for r in &rp.rels {
             if let Some(t) = &r.target_abs {
-                seen.insert(t.to_ascii_lowercase());
+                seen.insert(part_name_key(t));
                 queue.push(t.clone());
             }
         }
@@ -1654,13 +1721,13 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
         queue.push(m.to_string());
     }
     while let Some(part) = queue.pop() {
-        if !visited.insert(part.to_ascii_lowercase()) {
+        if !visited.insert(part_name_key(&part)) {
             continue;
         }
         if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
             for r in &rels[*i].rels {
                 if let Some(t) = &r.target_abs {
-                    seen.insert(t.to_ascii_lowercase());
+                    seen.insert(part_name_key(t));
                     queue.push(t.clone());
                 }
             }
