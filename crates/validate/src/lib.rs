@@ -1148,14 +1148,14 @@ fn is_tombstone_name(name: &str) -> bool {
 fn complete_internal_targets(pkg: &Package) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*1,field.collapsed_names*1,field.rels*3,type.CompleteSet*1,type.Observed*1";
+        collections: "access.into_complete_set*1,field.name_collisions*1,field.rels*3,type.CompleteSet*1,type.Observed*1";
         scope: "reached and established-owner package relationship declarations (excludes unreached/orphan .rels); conservative superset of explicit and implicit consumers";
         loss: "entry discovery incomplete, collapsed relationship records, or a malformed, unrecognized or incomplete relationship source";
         fallback: "withhold all non-consumption conclusions";
         package_loss: "independent";
     }
 
-    if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() || pkg.rels.iter().any(|rp| !rp.inventory_complete) {
+    if !ownership_discovery_complete(pkg) || !pkg.name_collisions.is_empty() || pkg.rels.iter().any(|rp| !rp.inventory_complete) {
         return None;
     }
     let targets = pkg
@@ -1200,7 +1200,12 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     let main_typed: Vec<&str> = pkg
         .entries
         .iter()
-        .filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml") && is_main_typed(pkg, &e.name))
+        .filter(|e| {
+            !e.is_dir
+                && !e.name.eq_ignore_ascii_case("[Content_Types].xml")
+                && package::part_name_is_unambiguous(pkg, &e.name)
+                && is_main_typed(pkg, &e.name)
+        })
         .map(|e| e.name.as_str())
         .collect();
     if main_typed.len() <= 1 {
@@ -2088,6 +2093,9 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
             let Some(target) = &rel.target_abs else { continue };
+            if !package::part_name_is_unambiguous(pkg, target) {
+                continue;
+            }
             let Some(ct) = pkg.content_types.of(target) else { continue };
             if !ct.eq_ignore_ascii_case("text/xml") {
                 acc.add(
@@ -2144,7 +2152,7 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     if let Resolution::One(main) = &pkg.main {
         roles.insert(main.to_ascii_lowercase(), scan::PartRole::Main);
     }
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in pkg.entries.iter().filter(|e| !e.is_dir && package::part_name_is_unambiguous(pkg, &e.name)) {
         if let Some(role) = content_type_role(pkg.content_types.of(&e.name)) {
             roles.entry(e.name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
         }
@@ -2267,7 +2275,7 @@ fn report_duplicate_rel_ids(rp: &RelsPart, acc: &mut Acc) {
 fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletion {
     observation_contract! {
         rules: "REL-REF-MISSING";
-        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*2,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2277,16 +2285,14 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
     let mut completion = JoinCompletion::vacuous();
     // An unreadable selected document is absent from xml.parts, but still owes a reference
     // observation. Seed its skipped scope; independently completed parts retain their credit.
-    completion.skipped = owner_scopes(pkg).iter().any(|owner| owner_document_unreadable(pkg, owner));
-    // Empty reference sets are obligations too: they cannot launder a skipped active part.
+    completion.skipped = pkg.unindexed_xml_records || owner_scopes(pkg).iter().any(|owner| owner_document_unreadable(pkg, owner));
+    // A record missing from the ZIP index is also a skipped observation. Empty
+    // reference sets cannot count as coverage for an omitted record.
     for facts in xml.parts.values() {
         let part = &facts.name;
         // The part's own `.rels` could not be read: which relationships it declares is unknown, so
         // its `r:id`/`r:embed`/`r:link` values are not established as unresolved.
-        if pkg.collapsed_names.contains(part)
-            || pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(&rels_part_name(part)))
-            || package::relationships_incomplete(pkg, part)
-        {
+        if package::relationships_incomplete(pkg, part) {
             completion.skipped = true;
             continue;
         }
@@ -2351,7 +2357,8 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                 // depends on the manifest: when its content could not be read the target's declared
                 // type is unknown, not absent, so it is skipped. (The non-image-relationship and
                 // external-relationship conclusions above and below do not depend on the manifest.)
-                if !pkg.content_types.is_conflicted(target)
+                if package::part_name_is_unambiguous(pkg, target)
+                    && !pkg.content_types.is_conflicted(target)
                     && !(match package::content_unavailable(pkg, "[Content_Types].xml") {
                         Resolution::One(unavailable) => unavailable,
                         Resolution::Absent => false,
@@ -2441,7 +2448,7 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
             continue;
         }
         let Some(target) = &r.target_abs else { continue };
-        if pkg.content_types.is_conflicted(target) {
+        if !package::part_name_is_unambiguous(pkg, target) || pkg.content_types.is_conflicted(target) {
             continue;
         }
         let ct = pkg.content_types.of(target);
@@ -2621,6 +2628,9 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             }
             let first_with_id = bindings.is_first(r);
             let Some(target) = &r.target_abs else { continue };
+            if !package::part_name_is_unambiguous(pkg, target) {
+                continue;
+            }
             let Some(kind) = r.role.kind() else { continue };
             let Some(want) = fixed_rel_content_type(kind) else { continue };
             if matches!(kind, "header" | "footer") && !is_non_main_owner {
@@ -2879,7 +2889,7 @@ fn check_owned_ids(
 ) -> JoinCompletion {
     observation_contract! {
         rules: "ID-COMMENT-REF,REF-NOTE";
-        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.collapsed_names*2,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
+        collections: "access.append*1,access.into_complete_set*1,access.is_complete*1,access.prefix*1,access.project*1,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -2907,10 +2917,13 @@ fn check_owned_ids(
             completion.skipped = true;
             continue;
         }
+        // A declaration scope may still supply a complete definition source. Omitting its
+        // unresolved story body cannot, by itself, count as a completed reference join.
+        completion.skipped |= owner.root().is_some_and(|root| !package::part_name_is_unambiguous(pkg, root));
         let source = supporting_part(pkg, owner.root(), kind, ct, acc);
         let observed = match source {
             Resolution::One(entry) => {
-                if pkg.collapsed_names.contains(&entry.name) || discovery_unavailable(pkg, owner.root()) {
+                if discovery_unavailable(pkg, owner.root()) {
                     completion.skipped = true;
                     continue;
                 }
@@ -2936,11 +2949,6 @@ fn check_owned_ids(
                 // A mid-scan stop invalidates every contributed category. Never-loaded supporting
                 // parts contribute nothing; selected unreadable document roots were skipped above.
                 refs.append(references(&facts.facts));
-                // The retained copy cannot establish all references from a competing record.
-                // Keep its positive facts, but decide join completeness from the duplicate group.
-                if pkg.collapsed_names.contains(&facts.name) {
-                    refs.invalidate("duplicate story reference source");
-                }
             }
         }
         if !refs.is_complete() {
@@ -3087,6 +3095,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
                 ),
                 Resolution::One(rel) => {
                     if let Some(target) = &rel.target_abs
+                        && package::part_name_is_unambiguous(pkg, target)
                         && !pkg.content_types.is_conflicted(target)
                     {
                         let ct = pkg.content_types.of(target);
@@ -3267,7 +3276,7 @@ fn descendant_discovery_incomplete(pkg: &Package, graph: &PartGraph, owner: Owne
     if owner_scopes(pkg) == [OwnerContext::Fallback] {
         return !ownership_discovery_complete(pkg);
     }
-    graph.parts(owner).any(|part| package::relationships_incomplete(pkg, part))
+    graph.has_unresolved_descendant(owner) || graph.parts(owner).any(|part| package::relationships_incomplete(pkg, part))
 }
 
 /// Verify that style references in story parts resolve to a defined style in their owner scope.
@@ -3599,7 +3608,7 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
 fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1";
+        collections: "field.content_types*1,field.entries*1,lookup.entry_by_name*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3611,7 +3620,10 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
     if candidates.next().is_some() {
         return Resolution::Ambiguous("multiple content-type candidates compete");
     }
-    Resolution::discovered(first, !discovery_unavailable(pkg, None))
+    match first {
+        Some(entry) => entry_by_name(pkg, &entry.name),
+        None => Resolution::discovered(None, !discovery_unavailable(pkg, None)),
+    }
 }
 
 /// Verify numbering definitions and references in story and styles parts for each owner scope.
@@ -4439,14 +4451,14 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*2,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*1,field.entries*1,field.parts*1,field.references*2,field.rels*2,type.CompleteSet*1,type.HashMap*2,type.HashSet*1,type.Observed*2";
+        collections: "access.into_complete_set*2,access.is_complete*1,access.missing*1,access.prefix*1,field.name_collisions*1,field.entries*1,field.parts*1,field.references*2,field.rels*2,type.CompleteSet*1,type.HashMap*2,type.HashSet*1,type.Observed*2";
         scope: "reached and established-owner package relationship targets possibly consumed by drawings (excludes unreached/orphan .rels); join complete per-story reference sets by owning relationship part";
         loss: "package relationship discovery incomplete; source missing or unexamined, duplicate owner identity, skipped markup, unmodeled relationship attributes, or reference budget";
         fallback: "unknown owner usage leaves every internal target of its declarations possible; incomplete package discovery withholds non-consumption entirely";
         package_loss: "independent";
     }
 
-    if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() {
+    if !ownership_discovery_complete(pkg) || !pkg.name_collisions.is_empty() {
         return None;
     }
     let mut sources: HashMap<String, Option<&PartFacts>> = HashMap::new();

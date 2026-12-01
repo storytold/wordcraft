@@ -3,7 +3,7 @@
 
 use crate::common::{
     CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_ENDNOTES, CT_FONT_TABLE, CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER, CT_MAIN,
-    CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES, Doc, NS, content_types_xml, rels_xml,
+    CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES, Doc, NS, content_types_xml, document_xml, rels_xml,
 };
 use crate::raw_zip;
 use wordcraft_validate::{Evidence, Severity, Verdict, validate_bytes};
@@ -1370,4 +1370,65 @@ fn round3_duplicate_owner_bodies_withhold_ct_mismatch_in_both_orders() {
     let reverse = with_zip_twins(&doc, twins, true);
     assert_eq!(mismatch(&forward), mismatch(&reverse), "ZIP order decided target CT-MISMATCH");
     assert!(!mismatch(&forward), "{forward:?}");
+}
+
+#[test]
+fn round3_manifest_twins_withhold_type_in_both_orders() {
+    let mut doc = Doc::minimal();
+    doc.set_doc_rels(r#"<Relationship Id="rV" Type="urn:vendor/settings" Target="settings.xml"/>"#);
+    doc.set("word/settings.xml", format!(r#"<!DOCTYPE w:settings [<!ENTITY g "hi">]><w:settings xmlns:w="{W_NS}"/>"#));
+    let typed = content_types_xml(&[], &[("/word/settings.xml", CT_SETTINGS)]);
+    let generic = content_types_xml(&[], &[("/word/settings.xml", "application/xml")]);
+    doc.set("[Content_Types].xml", typed.clone());
+    let established = validate_bytes(&doc.build());
+    assert!(established.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.evidence == Evidence::Observed), "{established:?}");
+    doc.remove("[Content_Types].xml");
+    for alias in ["[Content_Types].xml", "[content_types].xml", "/[Content_Types].xml"] {
+        let twins = [("[Content_Types].xml", typed.as_slice()), (alias, generic.as_slice())];
+        let forward = with_zip_twins(&doc, twins, false);
+        let reverse = with_zip_twins(&doc, twins, true);
+        assert_eq!(forward, reverse, "{alias}: ZIP order changed the report");
+        assert!(!forward.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.evidence == Evidence::Observed), "{alias}: {forward:?}");
+    }
+}
+
+#[test]
+fn round3_target_twins_withhold_body_findings_and_type_pairing() {
+    let mut doc = Doc::minimal();
+    doc.set_doc_rels(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item.xml"/>"#));
+    let declaration = b"<!DOCTYPE item [<!ENTITY g 'hi'>]><item/>";
+    let clean = b"<item/>";
+    doc.add_with_override("customXml/item.xml", "text/xml", declaration.to_vec());
+    let unique = validate_bytes(&doc.build());
+    for rule in ["CT-MISMATCH", "XML-DOCTYPE"] {
+        assert!(unique.findings.iter().any(|f| f.rule == rule && f.part.as_deref() == Some("customXml/item.xml")), "{unique:?}");
+    }
+    doc.remove("customXml/item.xml");
+    for alias in ["customXml/item.xml", "customXml/ITEM.xml", "/customXml/item.xml"] {
+        let twins = [("customXml/item.xml", declaration.as_slice()), (alias, clean.as_slice())];
+        let forward = with_zip_twins(&doc, twins, false);
+        let reverse = with_zip_twins(&doc, twins, true);
+        assert_eq!(forward, reverse, "{alias}: ZIP order changed the report");
+        assert!(!forward.findings.iter().any(|f| matches!(f.rule, "CT-MISMATCH" | "XML-DOCTYPE")), "{alias}: {forward:?}");
+    }
+}
+
+#[test]
+fn round3_main_twins_keep_independent_supporting_declarations() {
+    let mut doc = Doc::minimal();
+    doc.add_with_override(
+        "word/footnotes.xml",
+        CT_FOOTNOTES,
+        format!(r#"<w:footnotes {NS}><w:footnote w:id="0" w:type="separator"><w:p/></w:footnote></w:footnotes>"#),
+    );
+    doc.set_doc_rels(&format!(r#"<Relationship Id="rF" Type="{R_NS}/footnotes" Target="footnotes.xml"/>"#));
+    doc.remove("word/document.xml");
+    let valid = document_xml(r#"<w:p><w:hyperlink r:id="rMissing"/></w:p>"#);
+    let malformed = format!(r#"<w:document {NS}><w:body><w:p>"#);
+    let twins = [("word/document.xml", valid.as_slice()), ("word/Document.xml", malformed.as_bytes())];
+    let forward = with_zip_twins(&doc, twins, false);
+    let reverse = with_zip_twins(&doc, twins, true);
+    assert_eq!(forward, reverse);
+    assert!(!forward.findings.iter().any(|f| matches!(f.rule, "XML-MALFORMED" | "REL-REF-MISSING")), "{forward:?}");
+    assert!(forward.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING" && f.part.as_deref() == Some("word/footnotes.xml")), "{forward:?}");
 }

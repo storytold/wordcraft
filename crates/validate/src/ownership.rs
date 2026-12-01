@@ -28,7 +28,7 @@ pub(crate) enum OwnerContext {
     Fallback,
 }
 impl OwnerContext {
-    /// The established story root, or no root for the explicit fallback context.
+    /// The source of these relationships, or no root for the explicit fallback context.
     pub(crate) fn root(&self) -> Option<&str> {
         match self {
             Self::Main(name) | Self::Glossary(name) => Some(name),
@@ -59,6 +59,8 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
     let mut scopes = Vec::new();
     if let Resolution::One(main) = &pkg.main {
         scopes.push(OwnerContext::Main(main.clone()));
+    } else if let Some(main) = &pkg.main_declaration_owner {
+        scopes.push(OwnerContext::Main(main.clone()));
     }
     if let Resolution::One(glossary) = &pkg.glossary
         && !scopes.iter().any(|o| o.root().is_some_and(|r| r.eq_ignore_ascii_case(glossary)))
@@ -68,7 +70,9 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
     let roots: BTreeSet<_> = pkg
         .entries
         .iter()
-        .filter(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(package::GLOSSARY_CONTENT_TYPE))
+        .filter(|e| {
+            !e.is_dir && package::part_name_is_unambiguous(pkg, &e.name) && pkg.content_types.of(&e.name) == Some(package::GLOSSARY_CONTENT_TYPE)
+        })
         .map(|e| e.name.clone())
         .collect();
     for root in roots {
@@ -87,6 +91,7 @@ pub(crate) fn owner_scopes(pkg: &Package) -> Vec<OwnerContext> {
 pub(crate) struct PartGraph {
     memberships: BTreeMap<PartId, Membership>,
     budget_exhausted: bool,
+    unresolved_owners: BTreeSet<OwnerId>,
     memberships_complete: bool,
 }
 impl PartGraph {
@@ -99,7 +104,7 @@ impl PartGraph {
     fn with_budget(pkg: &Package, mut remaining: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.rels*2,type.BTreeMap*3,type.BTreeSet*2";
+            collections: "field.entries*1,field.name_collisions*1,field.rels*2,type.BTreeMap*3,type.BTreeSet*3";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
             loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -107,30 +112,47 @@ impl PartGraph {
         }
 
         let owners = owner_scopes(pkg);
-        let complete = crate::ownership_discovery_complete(pkg);
-        let names: BTreeMap<_, _> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| (PartId::new(&e.name), e.name.as_str())).collect();
+        let fallback = owners == [OwnerContext::Fallback];
+        let complete = crate::ownership_discovery_complete(pkg) && (!fallback || pkg.name_collisions.is_empty());
+        let mut unresolved_owners = BTreeSet::new();
+        let names: BTreeMap<_, _> = pkg
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && package::part_name_is_unambiguous(pkg, &e.name))
+            .map(|e| (PartId::new(&e.name), e.name.as_str()))
+            .collect();
         let relationships: BTreeMap<_, _> = pkg.rels.iter().map(|rp| (PartId::new(&rp.name), rp)).collect();
         let mut memberships: BTreeMap<_, _> =
             names.keys().cloned().map(|id| (id, if complete { Membership::Unowned } else { Membership::Unknown })).collect();
-        if owners == [OwnerContext::Fallback] {
+        if fallback {
             if complete {
                 for member in memberships.values_mut() {
                     *member = Membership::Owned(vec![OwnerId(0)]);
                 }
             }
-            return Self { memberships, budget_exhausted: false, memberships_complete: complete };
+            return Self { memberships, budget_exhausted: false, unresolved_owners, memberships_complete: complete };
         }
-        let roots: BTreeSet<_> = owners.iter().filter_map(OwnerContext::root).map(PartId::new).collect();
-        // Root ownership itself is established even if descendant traversal later exhausts its allowance.
+        let mut roots = BTreeSet::new();
+        // A selected declaration namespace can supply supporting sources even when its own
+        // body is unresolvable. Only an established root can contribute story membership.
         for (index, owner) in owners.iter().enumerate() {
             if let Some(root) = owner.root() {
-                memberships.insert(PartId::new(root), Membership::Owned(vec![OwnerId(index)]));
+                if package::part_name_is_unambiguous(pkg, root) {
+                    let id = PartId::new(root);
+                    roots.insert(id.clone());
+                    memberships.insert(id, Membership::Owned(vec![OwnerId(index)]));
+                } else {
+                    unresolved_owners.insert(OwnerId(index));
+                }
             }
         }
         let mut budget_exhausted = false;
         'owners: for (index, owner) in owners.iter().enumerate() {
             let Some(root) = owner.root() else { continue };
             let root_id = PartId::new(root);
+            if !roots.contains(&root_id) {
+                continue;
+            }
             // Borrow canonical entry names: repeated edges must not multiply path-string allocations.
             let mut queue = vec![root];
             let mut visited = BTreeSet::new();
@@ -159,23 +181,40 @@ impl PartGraph {
                         remaining = next;
                         if rel.applicable
                             && let Some(target) = &rel.target_abs
-                            && let Some(&name) = names.get(&PartId::new(target))
-                            && package::is_eligible_rel_owner(name)
+                            && package::is_eligible_rel_owner(target)
                         {
-                            queue.push(name);
+                            if let Some(&name) = names.get(&PartId::new(target)) {
+                                queue.push(name);
+                            } else if !package::part_name_is_unambiguous(pkg, target) {
+                                unresolved_owners.insert(OwnerId(index));
+                            }
                         }
                     }
                 }
             }
         }
-        if budget_exhausted {
+        let memberships_complete = complete && !budget_exhausted && unresolved_owners.is_empty();
+        if !memberships_complete {
             for state in memberships.values_mut() {
                 if matches!(state, Membership::Unowned) {
                     *state = Membership::Unknown;
                 }
             }
         }
-        Self { memberships, budget_exhausted, memberships_complete: complete && !budget_exhausted }
+        Self { memberships, budget_exhausted, unresolved_owners, memberships_complete }
+    }
+    /// Whether a known name collision prevents traversal through this owner's relationship targets.
+    pub(crate) fn has_unresolved_descendant(&self, owner: OwnerId) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.unresolved_owners*1";
+            scope: "owners whose traversal encountered a target with a known name collision";
+            loss: "a known competing record prevents resolving the target identity";
+            fallback: "withhold negative conclusions that require complete descendant discovery";
+            package_loss: "independent";
+        }
+
+        self.unresolved_owners.contains(&owner)
     }
     /// Whether ownership coverage was limited by graph fanout, independent of XML/ZIP loss.
     pub(crate) fn budget_exhausted(&self) -> bool {

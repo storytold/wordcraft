@@ -3355,8 +3355,8 @@ fn corrupt_non_main_story_part_is_incomplete() {
 /// §1 canary (a): an unreadable entry's identity must come from the zip crate, not a second parse
 /// matched by index. The archive lists a real styles part twice (so a parser that keeps both records
 /// shifts every later index) followed by an unsupported-method `word/comments.xml`. The recovered
-/// name must be the unsupported part's own name, the duplicated part's real content must stay
-/// intact, and the relationship to the unreadable part must not read as dangling.
+/// name must be the unsupported part's own name, the competing styles bodies cannot supply
+/// numbering facts, and the relationship to the unreadable part must not read as dangling.
 #[test]
 fn unreadable_entry_after_a_duplicate_keeps_its_own_identity() {
     let mut d = Doc::minimal();
@@ -3398,9 +3398,10 @@ fn unreadable_entry_after_a_duplicate_keeps_its_own_identity() {
         "the unreadable part is present-but-unchecked, never dangling: {:?}",
         report.findings
     );
-    // The duplicated part's retained CONTENT survived the index hazard: the real styles part's
-    // dangling `numId` still produces its finding. A lost or blanked duplicated entry could not.
-    assert_finding(&report, "NUM-DANGLING", Some("word/styles.xml"));
+    assert!(!report.findings.iter().any(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")), "{report:?}");
+    d.remove("word/style0.xml");
+    let unique = validate_bytes(&claim_entry_method(&d.build(), "word/comments.xml", 12));
+    assert_finding(&unique, "NUM-DANGLING", Some("word/styles.xml"));
 }
 
 /// §2 canary: an unreadable part-level `.rels` must not make the part's `r:id` values look
