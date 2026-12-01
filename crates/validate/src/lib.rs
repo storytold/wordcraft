@@ -181,22 +181,7 @@ pub struct Finding {
     pub message: String,
 }
 
-/// The result of validating one document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Report {
-    pub verdict: Verdict,
-    /// Deterministic order: by part, then rule id, then message. Sealed against post-finish
-    /// mutation via [`Findings`].
-    pub findings: Findings,
-    /// Informational notes about skipped checks and observations from completed checks,
-    /// such as unattached custom XML schemas.
-    pub coverage_notes: Vec<String>,
-    /// Every rule id that executed, in the documented order.
-    pub checks_run: Vec<&'static str>,
-}
-
 mod grades;
-pub use grades::Findings;
 pub(crate) use grades::{
     Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT,
     CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA,
@@ -209,6 +194,7 @@ pub(crate) use grades::{
     STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED, XML_MALFORMED_REACHABLE, XML_MALFORMED_UNUSED,
     XML_UNDECLARED_PREFIX,
 };
+pub use grades::{Findings, Report};
 
 /// Validate a document held in memory. Never fails: every problem becomes a finding.
 pub fn validate_bytes(bytes: &[u8]) -> Report {

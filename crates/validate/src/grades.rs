@@ -11,9 +11,66 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 
-use serde::Serialize;
+use serde::{Serialize, ser::SerializeStruct};
 
-use crate::{Evidence, Finding, Limits, Report, Severity, Verdict, contracts_generated};
+use crate::{Evidence, Finding, Limits, Severity, Verdict, contracts_generated};
+
+/// The result of validating one document.
+///
+/// Findings are available through a shared view and stay attached to their finalized report.
+///
+/// ```compile_fail,E0594
+/// let mut report = wordcraft_validate::validate_bytes(b"not a zip");
+/// let other = wordcraft_validate::validate_bytes(b"another invalid zip");
+/// report.findings = other.findings.clone();
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Report {
+    pub verdict: Verdict,
+    findings_view: ReportFindings,
+    /// Informational notes about skipped checks and observations from completed checks,
+    /// such as unattached custom XML schemas.
+    pub coverage_notes: Vec<String>,
+    /// Every rule id that executed, in the documented order.
+    pub checks_run: Vec<&'static str>,
+}
+
+/// Shared field access to a report's finalized findings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReportFindings {
+    /// Deterministic order: by part, then rule id, then message.
+    pub findings: Findings,
+}
+
+impl Deref for Report {
+    type Target = ReportFindings;
+
+    fn deref(&self) -> &ReportFindings {
+        &self.findings_view
+    }
+}
+
+impl fmt::Debug for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Report")
+            .field("verdict", &self.verdict)
+            .field("findings", &self.findings)
+            .field("coverage_notes", &self.coverage_notes)
+            .field("checks_run", &self.checks_run)
+            .finish()
+    }
+}
+
+impl Serialize for Report {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut report = serializer.serialize_struct("Report", 4)?;
+        report.serialize_field("verdict", &self.verdict)?;
+        report.serialize_field("findings", &self.findings)?;
+        report.serialize_field("coverage_notes", &self.coverage_notes)?;
+        report.serialize_field("checks_run", &self.checks_run)?;
+        report.end()
+    }
+}
 
 /// Sealed, read-only list of finalized validation findings produced by [`Acc::finish`].
 ///
@@ -919,7 +976,12 @@ impl Acc {
         } else {
             Verdict::Pass
         };
-        Report { verdict, findings: Findings(self.findings), coverage_notes: self.coverage, checks_run: self.checks }
+        Report {
+            verdict,
+            findings_view: ReportFindings { findings: Findings(self.findings) },
+            coverage_notes: self.coverage,
+            checks_run: self.checks,
+        }
     }
 }
 

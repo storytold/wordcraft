@@ -1449,8 +1449,9 @@ fn check_source_sealing(src_files: &[(&str, &str)], grades_rs: &str, lib_rs: &st
     if finding_literals != 4 {
         errs.push(format!("expected 4 Finding literals in grades.rs, got {finding_literals}"));
     }
-    if prod_grades.matches("pub(crate) findings").count() != 0 || prod_grades.matches("pub findings").count() != 0 {
-        errs.push("Acc.findings must remain private to grades.rs".to_string());
+    match prod_grades.split_once("struct Acc {").and_then(|(_, rest)| rest.split_once('}')) {
+        Some((fields, _)) if fields.lines().any(|line| line.trim_start().starts_with("findings:")) => {}
+        _ => errs.push("Acc.findings must remain private to grades.rs".to_string()),
     }
     if prod_grades.matches("fn findings(").count() != 0 {
         errs.push("Acc must not expose a findings accessor outside grades.rs".to_string());
