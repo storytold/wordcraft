@@ -275,13 +275,15 @@ pub(crate) struct Package {
     /// examined entry list is a prefix, so a part absent from
     /// `entries` is not proven absent from the archive.
     pub entries_truncated: bool,
+    /// The raw directory prefix ended before the declared record count.
+    pub directory_truncated: bool,
     /// The raw zip central directory held more records than the entry budget and has unexamined
     /// reader-collapsed duplicate records past the prefix (`dir.total != unique_count + reader_excess`),
     /// counted on exact decoded names before leading-slash removal.
     pub unexamined_reader_dups: bool,
     /// Canonical keys with repeated reader records past the reporting prefix.
     /// Unknown when suffix metadata could not be reconciled with the reader.
-    unexamined_duplicate_names: Option<CompleteSet<String>>,
+    unexamined_duplicate_names: Option<SuffixDuplicates>,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
 }
@@ -414,7 +416,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_unknown_unreadable();
     }
     check_case_collisions(cd.as_ref(), &entries, acc);
-    if cd.as_ref().is_some_and(|dir| dir.truncated) {
+    let directory_truncated = cd.as_ref().is_some_and(|dir| dir.truncated);
+    if directory_truncated {
         // The reader can load both spellings even when the raw directory prefix
         // misses one. Guard the same slash-normalized keys used by the checks.
         let mut loaded_names = HashSet::new();
@@ -478,7 +481,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     let unexamined_duplicate_names = cd.as_ref().filter(|_| unexamined_reader_dups).and_then(|dir| suffix_duplicate_names(bytes, dir, &zip));
     let root_has_unexamined_duplicate =
-        unexamined_reader_dups && unexamined_duplicate_names.as_ref().is_none_or(|names| !names.missing(&"_rels/.rels".to_string()));
+        unexamined_reader_dups && unexamined_duplicate_names.as_ref().is_none_or(|names| !names.folded.missing(&"_rels/.rels".to_string()));
     acc.ran("PKG-NO-MAIN");
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
@@ -546,6 +549,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         xml_parts,
         xml_parts_complete,
         entries_truncated,
+        directory_truncated,
         unexamined_reader_dups,
         unexamined_duplicate_names,
         identity_incomplete: unknown_unreadable,
@@ -564,7 +568,21 @@ impl Package {
             package_loss: "independent";
         }
 
-        self.unexamined_reader_dups && self.unexamined_duplicate_names.as_ref().is_none_or(|names| !names.missing(&name.to_ascii_lowercase()))
+        self.unexamined_reader_dups && self.unexamined_duplicate_names.as_ref().is_none_or(|names| !names.folded.missing(&name.to_ascii_lowercase()))
+    }
+
+    /// XML consumption reads the selected facts for this exact stored spelling.
+    pub(crate) fn has_unexamined_scanned_duplicate(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "the exact stored spelling of the scanned XML source";
+            loss: "suffix metadata cannot be reconciled with the reader";
+            fallback: "treat an unreconciled suffix as possible competition";
+            package_loss: "independent";
+        }
+
+        self.unexamined_reader_dups && self.unexamined_duplicate_names.as_ref().is_none_or(|names| !names.exact.missing(&name.to_string()))
     }
 }
 
@@ -1253,13 +1271,18 @@ fn central_record_name(bytes: &[u8], at: usize, directory_start: u64) -> Option<
     Some((name, decoded, next))
 }
 
+struct SuffixDuplicates {
+    exact: CompleteSet<String>,
+    folded: CompleteSet<String>,
+}
+
 /// Attribute exact reader duplicates to the parts they can affect. Inspect only
 /// record metadata, within the same directory count bound as the prefix parser.
 /// The duplicate reporting budget and the entry body budget stay independent.
-fn suffix_duplicate_names(bytes: &[u8], dir: &CentralDirectory<'_>, zip: &zip::ZipArchive<Cursor<&[u8]>>) -> Option<CompleteSet<String>> {
+fn suffix_duplicate_names(bytes: &[u8], dir: &CentralDirectory<'_>, zip: &zip::ZipArchive<Cursor<&[u8]>>) -> Option<SuffixDuplicates> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*1,field.decoded_names*2,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
+        collections: "access.into_complete_set*2,field.decoded_names*2,type.HashSet*2,type.Observed*2";
         scope: "exact reader-key multiplicity in the unexamined raw suffix";
         loss: "directory metadata cannot be reconciled with the reader";
         fallback: "unknown competing source identities; suppress dependent absence findings";
@@ -1271,17 +1294,23 @@ fn suffix_duplicate_names(bytes: &[u8], dir: &CentralDirectory<'_>, zip: &zip::Z
         seen[zip.index_for_name(name)?] = true;
     }
     let mut duplicates = HashSet::new();
+    let mut folded = HashSet::new();
     let mut at = dir.suffix_start;
     for _ in dir.decoded_names.len() as u64..dir.total {
         let (_, name, next) = central_record_name(bytes, at, dir.start)?;
         let was_seen = &mut seen[zip.index_for_name(&name)?];
         if *was_seen {
-            duplicates.insert(name.trim_start_matches('/').to_ascii_lowercase());
+            let name = name.trim_start_matches('/');
+            duplicates.insert(name.to_string());
+            folded.insert(name.to_ascii_lowercase());
         }
         *was_seen = true;
         at = next;
     }
-    if seen.into_iter().all(|seen| seen) { Observed::complete(duplicates).into_complete_set() } else { None }
+    if !seen.into_iter().all(|seen| seen) {
+        return None;
+    }
+    Some(SuffixDuplicates { exact: Observed::complete(duplicates).into_complete_set()?, folded: Observed::complete(folded).into_complete_set()? })
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.
