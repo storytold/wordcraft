@@ -3307,7 +3307,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             per_owner.push(None);
             continue;
         }
-        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["style"]);
+        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_STYLES);
         let parsed = entry.decoded.as_deref().map(|text| scan::parse_style_ids(text, cap, &mut guard));
         if !guard.exhausted() && guard.unresolved() {
             acc.note(format!("{} has a style definition whose namespace is not resolved; style-reference absence was not checked", entry.name));
@@ -3702,7 +3702,7 @@ fn process_numbering_part(pkg: &Package, xml: &XmlScan, name: &str, cap: usize, 
         acc.note(format!("{name} could not be read; list numbering references were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["num", "abstractNum", "abstractNumId"]);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_NUMBERING);
     let defs = scan::parse_numbering(text, cap, &mut guard);
     if !guard.exhausted() && guard.unresolved() {
         acc.note(format!("{name} has a numbering definition whose namespace is not resolved; list numbering absence was not checked"));
@@ -4014,7 +4014,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} could not be read; comment-threading links were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentEx"]);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_COMMENTS_EXT);
     let ext = scan::parse_comments_extended(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -4059,7 +4059,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let text = entry.decoded.as_deref()?;
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentId"]);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_COMMENTS_IDS);
     let parsed = scan::parse_comments_ids(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -4179,7 +4179,7 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             per_owner.push(None);
             continue;
         };
-        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["attachedSchema"]);
+        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(scan::WATCH_ATTACHED_SCHEMAS);
         let parsed = scan::parse_attached_schemas(text, cap, &mut guard);
         if parsed.is_some() && !guard.exhausted() && guard.unresolved() {
             acc.note(format!(

@@ -468,6 +468,25 @@ enum Exhaustion {
     Depth,
 }
 
+/// One definition element kind watched by an auxiliary parser's [`ParseGuard`]: its XML namespace,
+/// local element name, and the attribute local names (in that same namespace) that the collecting
+/// reader consumes.
+pub(crate) struct WatchSpec {
+    pub(crate) ns: &'static str,
+    pub(crate) elem: &'static str,
+    pub(crate) attrs: &'static [&'static [u8]],
+}
+
+pub(crate) const WATCH_STYLES: &[WatchSpec] = &[WatchSpec { ns: NS_W, elem: "style", attrs: &[b"styleId"] }];
+pub(crate) const WATCH_NUMBERING: &[WatchSpec] = &[
+    WatchSpec { ns: NS_W, elem: "num", attrs: &[b"numId"] },
+    WatchSpec { ns: NS_W, elem: "abstractNum", attrs: &[b"abstractNumId"] },
+    WatchSpec { ns: NS_W, elem: "abstractNumId", attrs: &[b"val"] },
+];
+pub(crate) const WATCH_COMMENTS_EXT: &[WatchSpec] = &[WatchSpec { ns: NS_W15, elem: "commentEx", attrs: &[b"paraId", b"paraIdParent"] }];
+pub(crate) const WATCH_COMMENTS_IDS: &[WatchSpec] = &[WatchSpec { ns: NS_W16CID, elem: "commentId", attrs: &[b"paraId"] }];
+pub(crate) const WATCH_ATTACHED_SCHEMAS: &[WatchSpec] = &[WatchSpec { ns: NS_W, elem: "attachedSchema", attrs: &[b"val"] }];
+
 /// A shared event/depth bound for the auxiliary parsers (H1). The main scan bounds itself inline,
 /// but every auxiliary parser re-reads its part, so each must be bounded too. Exhaustion (event OR
 /// depth) is terminal: [`tick`] stops the loop before another read and [`enter`] refuses the
@@ -481,10 +500,12 @@ pub(crate) struct ParseGuard {
     depth: usize,
     exhausted: bool,
     reason: Option<Exhaustion>,
-    /// The local names of the definitions this parse collects (empty: none are watched).
-    watch: &'static [&'static str],
-    /// An element of unknown namespace with a watched local name was met: it may be a definition the parse
-    /// could not collect, so the collected set cannot establish an absence.
+    /// The definitions (namespace, element local name, consumed attribute local names) this parse
+    /// collects (empty: none are watched).
+    watch: &'static [WatchSpec],
+    /// A watched definition element or one of its consumed attributes could not be resolved (or
+    /// was skipped inside an unresolved `AlternateContent` subtree), so the collected set cannot
+    /// establish an absence.
     unresolved: bool,
 }
 
@@ -494,9 +515,10 @@ impl ParseGuard {
         ParseGuard { max_events, max_depth, events: 0, depth: 0, exhausted: false, reason: None, watch: &[], unresolved: false }
     }
 
-    /// Name the definition elements this parse collects: one of unresolved namespace may be another of them.
-    pub(crate) fn watching(mut self, locals: &'static [&'static str]) -> ParseGuard {
-        self.watch = locals;
+    /// Name the definition elements (and their consumed attributes) this parse collects: one of
+    /// unresolved namespace or unreadable consumed attribute may be another of them.
+    pub(crate) fn watching(mut self, specs: &'static [WatchSpec]) -> ParseGuard {
+        self.watch = specs;
         self
     }
 
@@ -717,10 +739,12 @@ impl UnresolvedNs {
 enum AltOpen {
     /// Element is outside any MC or unresolved `AlternateContent` subtree.
     Process,
-    /// Element is or lies inside an established `mc:AlternateContent` subtree.
-    SkipMc,
-    /// Element is or lies inside an unresolved `AlternateContent` subtree.
-    SkipUnresolved,
+    /// Element is or lies inside an established `mc:AlternateContent` subtree, or is the
+    /// unresolved `AlternateContent` wrapper element itself (an empty wrapper leaves nothing
+    /// unresolved).
+    SkipSilent,
+    /// Element is a descendant inside an unresolved `AlternateContent` subtree.
+    SkipUnresolvedChild,
 }
 
 /// Frame kind pushed on [`AltSuppress`] for each open `Start` element.
@@ -799,23 +823,23 @@ impl AltSuppress {
                     self.depth += 1;
                     self.frames.push(AltFrame::Mc);
                 }
-                AltOpen::SkipMc
+                AltOpen::SkipSilent
             }
             AltKind::Unresolved => {
                 if !empty {
                     self.unresolved_depth += 1;
                     self.frames.push(AltFrame::Unresolved);
                 }
-                if self.depth > 0 { AltOpen::SkipMc } else { AltOpen::SkipUnresolved }
+                AltOpen::SkipSilent
             }
             AltKind::NotAlt => {
                 if !empty {
                     self.frames.push(AltFrame::Normal);
                 }
                 if self.depth > 0 {
-                    AltOpen::SkipMc
+                    AltOpen::SkipSilent
                 } else if self.unresolved_depth > 0 {
-                    AltOpen::SkipUnresolved
+                    AltOpen::SkipUnresolvedChild
                 } else {
                     AltOpen::Process
                 }
@@ -4323,25 +4347,44 @@ fn aux_open<'a>(
     }
     let id = resolve_elem(res, e.name());
     match alt.open(&id, e, empty) {
-        AltOpen::SkipMc => return Some(AuxOpen::Skip),
-        AltOpen::SkipUnresolved => {
-            guard.unresolved = true;
+        AltOpen::SkipSilent => return Some(AuxOpen::Skip),
+        AltOpen::SkipUnresolvedChild => {
+            if guard.watch.iter().any(|spec| spec.elem == id.local && (id.unknown.is_some() || id.local_w(spec.ns))) {
+                guard.unresolved = true;
+            }
             return Some(AuxOpen::Skip);
         }
         AltOpen::Process => {}
     }
-    let watched = guard.watch.iter().any(|w| *w == id.local);
-    guard.unresolved |= id.unknown.is_some() && watched;
     let attrs = attrs_of(e)?;
-    // The identifier of a definition is a join input: one this parse cannot read (an unresolved prefix, or a value
-    // spelled through an entity) is an unknown definition, never an absent one.
-    guard.unresolved |= watched
-        && (id.w() || id.local_w(NS_W15) || id.local_w(NS_W16CID))
-        && attrs.iter().any(|a| {
-            a.key.as_namespace_binding().is_none()
-                && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_))
-                    || a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err())
-        });
+    // Scope the guard to the caller's watched namespace(s), definition local name(s), and consumed
+    // attribute(s): an unresolved element or unreadable consumed attribute may hide a definition,
+    // while foreign-namespace elements and unconsumed attributes cannot.
+    for spec in guard.watch {
+        if spec.elem != id.local {
+            continue;
+        }
+        if id.unknown.is_some() {
+            guard.unresolved = true;
+            break;
+        }
+        if id.local_w(spec.ns)
+            && attrs.iter().any(|a| {
+                a.key.as_namespace_binding().is_none()
+                    && spec.attrs.iter().any(|&watched_attr| watched_attr == a.key.local_name().as_ref())
+                    && match res.resolve_attribute(a.key).0 {
+                        ResolveResult::Unknown(_) => true,
+                        ResolveResult::Bound(Namespace(ns)) if ns == spec.ns.as_bytes() => {
+                            a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err()
+                        }
+                        _ => false,
+                    }
+            })
+        {
+            guard.unresolved = true;
+            break;
+        }
+    }
     Some(AuxOpen::Process(id, attrs))
 }
 
