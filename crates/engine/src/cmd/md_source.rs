@@ -118,6 +118,40 @@ pub(crate) fn text_to_save(s: &Session, path: &std::path::Path, markup: bool) ->
     exact_text(s)
 }
 
+/// What `file.reload` (#5623) keeps of a Markdown document across the reload: see
+/// [`before_reload`] and [`after_reload`].
+pub(crate) struct BeforeReload {
+    /// The Markdown Source view was open.
+    view_open: bool,
+    /// The kept text that stood for the content as it was, if one did.
+    text: Option<String>,
+}
+
+/// Before `file.reload` replaces the content of the Markdown file's document: what
+/// [`after_reload`] needs of the content as it was.
+pub(crate) fn before_reload(s: &Session) -> BeforeReload {
+    BeforeReload { view_open: s.md_source.is_some(), text: if is_markdown_path(s) { exact_text(s) } else { None } }
+}
+
+/// After `file.reload` replaced the content with the file's: `file` is the file's own text as
+/// it is now, which Save writes back and the view shows, not the text read before another
+/// program rewrote the file. The text that stood for the content as it was is kept beside it,
+/// so an Undo of the reload finds it again and saves it unchanged. A Markdown Source view that
+/// was open is open again on the new text, where it still can be: left with the old text, its
+/// next edit would put the old content back over the other program's.
+pub(crate) fn after_reload(s: &mut Session, before: BeforeReload, file: FileText) {
+    // Without the file's text as it is now nothing is kept: the old text is tried last, and
+    // only while the new one is there to be tried first.
+    s.md_file = match file.saved {
+        Some(now) => FileText { saved: before.text, latest: Some(now), cached_exact: RefCell::new(None) },
+        None => FileText::default(),
+    };
+    if before.view_open && can_toggle(s).is_none() {
+        // A text too long for the view leaves the formatted view, which shows the new content.
+        let _ = enter(s);
+    }
+}
+
 /// Command specifications for Markdown Source view toggling and text inspection.
 pub fn specs() -> Vec<CommandSpec> {
     vec![

@@ -408,3 +408,349 @@ fn a_window_view_put_back_follows_the_spelling_setting() {
     s.put_view(held);
     assert!(s.view.proofing);
 }
+
+/// #5623: a file another program changed while it was open is read again by `file.reload`. The
+/// document keeps its id, is not dirty, and its selection stays where the new text still has
+/// it; the content as it was is an undo step.
+#[test]
+fn reload_reads_the_file_again_under_the_same_id() {
+    let dir = temp_dir("reload");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha beta").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    let id = s.document_id();
+    assert!(!s.changed_on_disk(), "just opened: the file is as it was read");
+    run(&mut s, "select.text", json!({"text": "beta"}));
+    std::fs::write(&path, "alpha beta gamma").unwrap();
+    assert!(s.changed_on_disk(), "another program wrote the file");
+    assert_eq!(run(&mut s, "file.info", json!({}))["changedOnDisk"], true);
+    let r = run(&mut s, "file.reload", json!({}));
+    assert_eq!((r["reloaded"].as_bool(), r["id"].as_u64()), (Some(true), Some(id)));
+    assert_eq!(text(&s), "alpha beta gamma");
+    assert_eq!(s.document_id(), id, "the same document, for windows and agents");
+    assert!(!s.dirty && !s.changed_on_disk(), "the file as it is now is what the next change is measured against");
+    assert_eq!(s.undo_label(), Some("Reload from Disk"), "the old content is one Undo away");
+    assert_eq!(s.selected_text(), "beta", "the selection stays where the new text still has it");
+    // A caret past the end of the shorter new text is pulled back inside it.
+    run(&mut s, "select.text", json!({"text": "gamma"}));
+    std::fs::write(&path, "al").unwrap();
+    run(&mut s, "file.reload", json!({}));
+    assert_eq!(text(&s), "al");
+    assert!(s.sel.focus.off <= 2 && s.sel.anchor.off <= 2, "clamped: {:?}", s.sel);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unsaved changes are never thrown away silently: `file.reload` refuses them unless forced.
+#[test]
+fn reload_refuses_unsaved_changes_unless_forced() {
+    let dir = temp_dir("reload-dirty");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    std::fs::write(&path, "alpha beta").unwrap();
+    let e = s.run("file.reload", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("unsaved changes"), "{e}");
+    assert_eq!(text(&s), "Xalpha", "nothing was lost");
+    assert!(s.dirty);
+    run(&mut s, "file.reload", json!({"force": true}));
+    assert_eq!(text(&s), "alpha beta");
+    assert!(!s.dirty);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The document's own save is not a change on disk, and a document without a file has nothing
+/// to reload (or to watch).
+#[test]
+fn own_save_is_not_a_change_on_disk_and_a_new_document_has_no_file() {
+    let mut s = s();
+    assert!(!s.changed_on_disk());
+    let e = s.run("file.reload", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no file"), "{e}");
+    let dir = temp_dir("reload-save");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    run(&mut s, "file.save", json!({}));
+    assert!(!s.changed_on_disk(), "our own write is the file we know");
+    assert_eq!(run(&mut s, "file.info", json!({}))["changedOnDisk"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.reload {"id"}` reads a document that isn't the active one, and leaves the active one
+/// active.
+#[test]
+fn reload_by_id_reads_a_parked_document() {
+    let dir = temp_dir("reload-parked");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    let a = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    let b = s.document_id();
+    std::fs::write(&path, "alpha beta").unwrap();
+    let r = run(&mut s, "file.reload", json!({"id": a}));
+    assert_eq!(r["id"].as_u64(), Some(a));
+    assert_eq!(s.document_id(), b, "the active document stays active");
+    s.activate(a).unwrap();
+    assert_eq!(text(&s), "alpha beta");
+    assert!(s.run("file.reload", &json!({"id": 999_999})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The stamp a reload (or an open) measures the next change against is the file as it was
+/// before it was read: a write that lands during the read is still a change afterwards.
+#[test]
+fn reload_measures_the_next_change_against_the_file_as_it_was_before_reading() {
+    let dir = temp_dir("reload-stamp");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    let before = crate::io::disk_stamp(&path);
+    std::fs::write(&path, "alpha beta").unwrap();
+    let mut doc = crate::io::open_path(&path).unwrap();
+    doc.ensure_nonempty();
+    // What `file.reload` does, with the file changing between the stamp and the swap.
+    std::fs::write(&path, "alpha beta gamma").unwrap();
+    s.reload_document(doc, before);
+    assert_eq!(text(&s), "alpha beta");
+    assert!(s.changed_on_disk(), "the write after the stamp is still a change");
+    run(&mut s, "file.reload", json!({}));
+    assert_eq!(text(&s), "alpha beta gamma");
+    assert!(!s.changed_on_disk());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A password set but never saved (`file.encrypt`) does not survive a forced reload of a file
+/// that isn't encrypted: the next save would otherwise encrypt it by surprise.
+#[test]
+fn reload_of_an_unencrypted_file_drops_an_unsaved_password() {
+    let dir = temp_dir("reload-password");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "file.encrypt", json!({"password": "secret-1"}));
+    assert!(s.password.is_some() && s.dirty);
+    let r = run(&mut s, "file.reload", json!({"force": true}));
+    assert_eq!(r["encrypted"], false);
+    assert!(s.password.is_none(), "the file isn't encrypted, so the document isn't either");
+    assert_eq!(run(&mut s, "file.info", json!({}))["encrypted"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reload keeps the document's undo history and versions, and adds the content as it was as
+/// a step: Undo brings it back (the document then differs from its file, so it is unsaved), and
+/// Redo takes the file's content again. Nothing a person typed is lost by a reload, even a
+/// forced one.
+#[test]
+fn reload_keeps_the_undo_history_and_undo_brings_the_old_content_back() {
+    let dir = temp_dir("reload-undo");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    run(&mut s, "file.save", json!({}));
+    s.versions.push(("mine".into(), "2026-11-10".into(), s.doc.clone()));
+    std::fs::write(&path, "alpha beta").unwrap();
+    run(&mut s, "file.reload", json!({}));
+    assert_eq!(text(&s), "alpha beta");
+    assert_eq!(s.undo_depth(), 2, "the typing and the reload");
+    assert_eq!(s.versions.len(), 1, "the versions are this document's still");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "Xalpha", "Undo brings the content back as it was before the reload");
+    assert!(s.dirty, "the document differs from its file again");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(text(&s), "alpha beta");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "alpha", "and the typing is undone in turn");
+    // Forced over unsaved changes: they are one Undo away too.
+    run(&mut s, "text.insert", json!({"text": "Y"}));
+    std::fs::write(&path, "alpha beta gamma").unwrap();
+    run(&mut s, "file.reload", json!({"force": true}));
+    assert_eq!(text(&s), "alpha beta gamma");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "Yalpha");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save never writes over a file another program changed since it was read (#5623): the save
+/// is an error and the file keeps the other program's content, until the document is reloaded
+/// or the save says `overwrite`. A save to another path is a copy and writes as ever.
+#[test]
+fn save_refuses_to_write_over_a_file_changed_on_disk_unless_told_to() {
+    let dir = temp_dir("save-changed");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    std::fs::write(&path, "theirs").unwrap();
+    let e = s.run("file.save", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("changed on disk"), "{e}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs", "nothing was written over");
+    assert!(s.dirty && s.changed_on_disk());
+    let e = s.run("file.save", &json!({"path": path.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("changed on disk"), "the own file named: {e}");
+    let copy = dir.join("copy.txt");
+    run(&mut s, "file.save", json!({"path": copy.to_string_lossy()}));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap().trim_end(), "Xalpha", "a copy elsewhere writes");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+    run(&mut s, "file.save", json!({"overwrite": true}));
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), "Xalpha", "told to, it writes over");
+    assert!(!s.dirty && !s.changed_on_disk(), "and the file written is the one we know");
+    // Reloaded instead, the next save writes as ever.
+    std::fs::write(&path, "theirs again").unwrap();
+    run(&mut s, "file.reload", json!({}));
+    run(&mut s, "text.insert", json!({"text": "Z"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), text(&s), "written, the caret where the reload left it: {}", text(&s));
+    assert!(text(&s).contains('Z') && !s.dirty && !s.changed_on_disk());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every open document's file is watched, not only the active one's (#5623):
+/// `changed_on_disk_ids` names the documents whose file changed, parked ones included.
+#[test]
+fn every_open_document_is_asked_about_its_file() {
+    let dir = temp_dir("changed-ids");
+    let a_path = dir.join("a.txt");
+    let b_path = dir.join("b.txt");
+    std::fs::write(&a_path, "a").unwrap();
+    std::fs::write(&b_path, "b").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": a_path.to_string_lossy()}));
+    let a = s.document_id();
+    run(&mut s, "file.open", json!({"path": b_path.to_string_lossy()}));
+    let b = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    assert!(s.changed_on_disk_ids().is_empty());
+    std::fs::write(&a_path, "a changed").unwrap();
+    assert_eq!(s.changed_on_disk_ids(), vec![a], "the parked document's file changed");
+    assert!(s.document_changed_on_disk(a) && !s.document_changed_on_disk(b));
+    assert!(!s.document_changed_on_disk(999_999), "not open: nothing to say");
+    std::fs::write(&b_path, "b changed").unwrap();
+    assert_eq!(s.changed_on_disk_ids(), vec![a, b], "in the order they were opened");
+    run(&mut s, "file.reload", json!({"id": a}));
+    assert_eq!(s.changed_on_disk_ids(), vec![b]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Markdown file's own text is read again with the document (#5623): the next Save writes
+/// what the other program wrote, front matter and comment included, not the document written
+/// out again or the text kept from before. An Undo of the reload finds the old text again.
+#[test]
+fn reload_of_a_markdown_file_reads_its_own_text_again() {
+    let dir = temp_dir("reload-md");
+    let path = dir.join("notes.md");
+    let one = "---\ntitle: One\n---\n\n<!-- keep me -->\n\n# One\n\nFirst.\n";
+    let two = "---\ntitle: Two\n---\n\n<!-- keep me too -->\n\n# Two\n\nSecond, and longer.\n";
+    std::fs::write(&path, one).unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    std::fs::write(&path, two).unwrap();
+    run(&mut s, "file.reload", json!({}));
+    let r = run(&mut s, "file.save", json!({}));
+    assert_eq!(r["rewritten"], false, "the file's own text still stands for the document");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), two, "saved as the other program wrote it");
+    // Rewritten once more and reloaded, then Undo: back to the content as it was, whose own
+    // text is the one written.
+    std::fs::write(&path, one).unwrap();
+    run(&mut s, "file.reload", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "file.save", json!({}));
+    assert_eq!(r["rewritten"], false);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), two, "the content as it was, with its own text");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open Markdown Source view shows the file's new text after a reload (#5623): left with
+/// the old text, an edit there would put the old content back over the other program's.
+#[test]
+fn reload_shows_the_new_text_in_an_open_markdown_source_view() {
+    let dir = temp_dir("reload-md-view");
+    let path = dir.join("notes.md");
+    std::fs::write(&path, "# One\n\nFirst.\n").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "view.markdownSource", json!({"value": true}));
+    let two = "# Two\n\nSecond, and longer.\n";
+    std::fs::write(&path, two).unwrap();
+    run(&mut s, "file.reload", json!({}));
+    assert_eq!(run(&mut s, "view.markdownSourceText", json!({}))["text"], two, "the view is on the new text");
+    // An edit in the view and leaving it keep the other program's change.
+    run(&mut s, "view.markdownSourceText", json!({"text": format!("{two}\nMine.\n")}));
+    run(&mut s, "view.markdownSource", json!({"value": false}));
+    assert!(text(&s).contains("Second, and longer.") && text(&s).contains("Mine."), "{}", text(&s));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rename is not a look at the file (#5623): a file another program changed is still a
+/// changed file under its new name, and Save still refuses to write over it.
+#[test]
+fn rename_keeps_a_change_on_disk_to_ask_about() {
+    let dir = temp_dir("rename-changed");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "file.rename", json!({"name": "quiet"}));
+    assert!(!s.changed_on_disk(), "renamed only: the file is as it was read");
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    std::fs::write(dir.join("quiet.txt"), "theirs, longer").unwrap();
+    run(&mut s, "file.rename", json!({"name": "renamed"}));
+    assert!(s.changed_on_disk(), "the rename didn't take the other program's content as read");
+    assert!(s.run("file.save", &json!({})).is_err(), "Save still asks");
+    assert_eq!(std::fs::read_to_string(dir.join("renamed.txt")).unwrap(), "theirs, longer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The document's own file under another spelling is still its own file (#5623): a save there
+/// is refused like one without a path while another program's change is unread.
+#[test]
+fn save_knows_the_documents_own_file_under_another_spelling() {
+    let dir = temp_dir("save-spelling");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    std::fs::write(&path, "theirs").unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let other = dir.join("sub").join("..").join("notes.txt");
+    assert_ne!(other, path, "another spelling");
+    let e = s.run("file.save", &json!({"path": other.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("changed on disk"), "{e}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs", "nothing was written over");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `watched_files` lists every open document that has a file, with the stamp its next change
+/// is measured against, and asks nothing of the file system.
+#[test]
+fn watched_files_lists_every_open_document_with_a_file() {
+    let dir = temp_dir("watched");
+    let a_path = dir.join("a.txt");
+    let b_path = dir.join("b.txt");
+    std::fs::write(&a_path, "a").unwrap();
+    std::fs::write(&b_path, "b").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": a_path.to_string_lossy()}));
+    let a = s.document_id();
+    run(&mut s, "file.open", json!({"path": b_path.to_string_lossy()}));
+    let b = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    let watched = s.watched_files();
+    assert_eq!(watched.iter().map(|(id, path, _)| (*id, path.clone())).collect::<Vec<_>>(), vec![(a, a_path.clone()), (b, b_path)]);
+    std::fs::write(&a_path, "a changed").unwrap();
+    assert_eq!(s.watched_files(), watched, "the stamps are the ones taken at the read, whatever the files are now");
+    assert_ne!(crate::io::disk_stamp(&a_path), Some(watched[0].2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
