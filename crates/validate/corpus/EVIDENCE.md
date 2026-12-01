@@ -589,3 +589,15 @@ schema type's bounds (`ST_PositiveCoordinate`: `0..=27273042316900`,
 path dimensions) are graded `Warning`
 with `MsDocumented` evidence and do not fail a package. In-range integers, guide names,
 and unit-qualified coordinate measures are preserved.
+
+## ZIP entry version needed to extract (#8233)
+
+| Fixture | Consumer | Outcome |
+|---|---|---|
+| Private corpus package measured in #8233, with version needed `0x0314` in both header copies | Desktop Word on Windows (census) | Refused to open |
+| Same package | Desktop Word on macOS (recovery class) | Refused to open |
+
+The reported controls kept the part bytes fixed. Normalizing both copies opened
+the package. Normalizing one copy still left a refusal, and a single entry with
+the malformed value sufficed. A uniform version needed of 45 opened. The
+integration tests generate their own minimal packages in memory.

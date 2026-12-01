@@ -165,6 +165,58 @@ fn pkg_not_zip() {
     assert_eq!(report.findings[0].severity, Severity::Corrupt);
 }
 
+/// Patch the original synthetic minimal document's ZIP32 headers in directory order.
+fn zip_versions(mut bytes: Vec<u8>, versions: impl Fn(usize) -> (u16, u16, u16)) -> Vec<u8> {
+    let footer = bytes.len() - 22;
+    assert_eq!(&bytes[footer..footer + 4], b"PK\x05\x06");
+    let count = u16::from_le_bytes(bytes[footer + 10..footer + 12].try_into().unwrap());
+    let mut central = u32::from_le_bytes(bytes[footer + 16..footer + 20].try_into().unwrap()) as usize;
+    for index in 0..usize::from(count) {
+        assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+        let local = u32::from_le_bytes(bytes[central + 42..central + 46].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[local..local + 4], b"PK\x03\x04");
+        let (local_needed, central_needed, made_by) = versions(index);
+        bytes[local + 4..local + 6].copy_from_slice(&local_needed.to_le_bytes());
+        bytes[central + 4..central + 6].copy_from_slice(&made_by.to_le_bytes());
+        bytes[central + 6..central + 8].copy_from_slice(&central_needed.to_le_bytes());
+        let variable_len: usize =
+            bytes[central + 28..central + 34].chunks_exact(2).map(|len| usize::from(u16::from_le_bytes(len.try_into().unwrap()))).sum();
+        central += 46 + variable_len;
+    }
+    assert_eq!(central, footer);
+    bytes
+}
+
+#[test]
+fn pkg_zip_version_needed_detects_either_header_on_one_entry() {
+    for (local, central, header) in [(0x0314, 0x0314, "central"), (0x0314, 20, "local"), (20, 0x0314, "central")] {
+        let broken = zip_versions(Doc::minimal().build(), |index| if index == 2 { (local, central, 0x0314) } else { (20, 20, 0x0314) });
+        let report = validate_bytes(&broken);
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        let finding = assert_finding(&report, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.evidence, Evidence::Observed);
+        assert!(finding.message.contains(header));
+    }
+}
+
+#[test]
+fn pkg_zip_version_needed_cure_and_near_misses_preserve_the_report() {
+    let original = Doc::minimal().build();
+    let expected = validate_bytes(&original);
+    assert_eq!(expected.verdict, Verdict::Pass);
+    let broken = zip_versions(original, |_| (0x0314, 0x0314, 0x0314));
+    for (local, central) in [(20, 20), (45, 45), (20, 45)] {
+        let clean = zip_versions(broken.clone(), |_| (local, central, 0x0314));
+        let report = validate_bytes(&clean);
+        assert_eq!(report.verdict, expected.verdict);
+        assert_eq!(report.findings, expected.findings);
+        assert_eq!(report.coverage_notes, expected.coverage_notes);
+        assert_eq!(report.checks_run, expected.checks_run);
+    }
+}
+
 #[test]
 fn pkg_dup_entry() {
     let mut d = Doc::minimal();

@@ -203,6 +203,10 @@ pub(crate) struct RuleSpec {
 
 /// `PKG-NOT-ZIP`: the input is not a readable zip archive.
 pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
+/// `PKG-ZIP-VERSION-NEEDED`: a raw entry version-needed field has a nonzero high byte.
+/// Observed in desktop Word on Windows and macOS, with either header copy sufficient (#8233).
+pub(crate) const PKG_ZIP_VERSION_NEEDED: RuleSpec =
+    RuleSpec { id: "PKG-ZIP-VERSION-NEEDED", severity: Severity::Error, evidence: Evidence::Observed };
 /// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
 /// corruption banner.
 pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::Observed };
@@ -541,6 +545,7 @@ pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity:
 /// Every rule, in the documented order; [`Acc::add`] grades findings from this table.
 pub(crate) const RULES: &[RuleSpec] = &[
     PKG_NOT_ZIP,
+    PKG_ZIP_VERSION_NEEDED,
     PKG_DUP_ENTRY,
     PKG_CASE_COLLISION,
     PKG_NO_CONTENT_TYPES,

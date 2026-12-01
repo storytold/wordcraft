@@ -108,7 +108,7 @@ impl ContentTypes {
             collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            fallback: "retain the first malformed version field, proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
             package_loss: "independent";
         }
 
@@ -381,7 +381,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     }
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained) = check_directory_records(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -756,11 +756,11 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
     b
 }
 
-/// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
+/// Report raw ZIP header findings and determine which decoded names have duplicate records.
+fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
     observation_contract! {
-        rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        rules: "PKG-DUP-ENTRY,PKG-ZIP-VERSION-NEEDED";
+        collections: "field.decoded_names*2,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -776,6 +776,16 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         acc.set_incomplete();
         return (HashSet::new(), false);
     };
+    if let Some((index, header, version)) = dir.malformed_version {
+        // This positive-evidence check records execution when the malformed field is present,
+        // preserving existing serialized reports for archives without the defect.
+        acc.ran("PKG-ZIP-VERSION-NEEDED");
+        acc.add(
+            "PKG-ZIP-VERSION-NEEDED",
+            dir.decoded_names.get(index).cloned(),
+            format!("the {header} ZIP header's version needed to extract is {version:#06x} (nonzero high byte)"),
+        );
+    }
     acc.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for n in &dir.decoded_names {
@@ -976,6 +986,8 @@ struct CentralDirectory<'a> {
     names: Vec<&'a [u8]>,
     /// Reader-equivalent decoded names, in the same bounded directory order.
     decoded_names: Vec<String>,
+    /// The first malformed version-needed field, with its decoded-name index and header kind.
+    malformed_version: Option<(usize, &'static str, u16)>,
     /// The total raw record count the directory declares.
     total: u64,
     /// True when fewer than `total` records were examined because the entry budget stopped the
@@ -1084,6 +1096,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let mut names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut decoded_names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut i = usize::try_from(cd_off).ok()?;
+    let mut malformed_version = None;
     for _ in 0..examined {
         if u32_at(bytes, i)? != 0x0201_4B50 {
             return None;
@@ -1094,7 +1107,15 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         let name = bytes.get(i + 46..i + 46 + name_len)?;
         let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
+        let (local, _) = reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
+        if malformed_version.is_none() {
+            let central_version = u16_at(bytes, i + 6)?;
+            if central_version > 0xff {
+                malformed_version = Some((names.len(), "central", central_version));
+            } else if let Some(version) = local_version_needed(bytes, local, cd_off).filter(|&version| version > 0xff) {
+                malformed_version = Some((names.len(), "local", version));
+            }
+        }
         // Validate the name metadata against the reader before trusting this directory record.
         decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
         names.push(name);
@@ -1104,7 +1125,21 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
     let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, total: count, truncated })
+    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, malformed_version, total: count, truncated })
+}
+
+/// Read a local file header's version-needed field before the reader masks its high byte.
+fn local_version_needed(bytes: &[u8], offset: u64, directory_start: u64) -> Option<u16> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(30)?;
+    if end > usize::try_from(directory_start).ok()? {
+        return None;
+    }
+    let header = bytes.get(start..end)?;
+    if u32_at(header, 0)? != 0x0403_4b50 {
+        return None;
+    }
+    u16_at(header, 4)
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.
