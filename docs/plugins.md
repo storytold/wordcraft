@@ -1,6 +1,6 @@
 # Add-ins (plugins)
 
-> **Last reviewed:** 2026-10-16 · **Last updated:** 2026-11-04 · **Change:** trivial (the introduction says VBA runs through a macro add-in; `requires.features` lists all eight names; previously minor: protocol 2.2: documents carry an `id`, multi-line form fields, `text.insert {literal: true}`; previously minor: Office add-ins: `office.js` defused, function commands, colour names, more of the Word API; [officejs.md](officejs.md); previously minor: manifest 1.3: add-ins that require other add-ins, with version ranges; previously minor: protocol 2: the push channel, transports and live sessions; previously minor: protocol 1.2: dialogs WordCraft draws, opening local files, document events, `context.document`; previously minor: ribbon buttons that run macros: `macros/run` gets the button; previously minor: protocol 1.1: host requests, VBA macros through an add-in, the Developer tab's Code group; Office add-ins; previously major: first version: out-of-process add-ins, protocol 1, File › Options › Add-ins, install from GitHub) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
+> **Last reviewed:** 2026-12-01 · **Last updated:** 2026-12-01 · **Change:** minor (Office add-ins: manifest validation refuses non-GUID ids, a missing or unknown `<Permissions>`, no host, clear-text pages, a `DOCTYPE`, unknown entities and over 1 MiB; permissions bound each action — `ReadDocument` may move the selection, `Restricted` reads the selected text and settings, `WriteDocument` is write-only, `save()` needs document access; only the add-in's own page reaches the document; a sync the host never answers times out); previously trivial (the introduction says VBA runs through a macro add-in; `requires.features` lists all eight names; previously minor: protocol 2.2: documents carry an `id`, multi-line form fields, `text.insert {literal: true}`; previously minor: Office add-ins: `office.js` defused, function commands, colour names, more of the Word API; [officejs.md](officejs.md); previously minor: manifest 1.3: add-ins that require other add-ins, with version ranges; previously minor: protocol 2: the push channel, transports and live sessions; previously minor: protocol 1.2: dialogs WordCraft draws, opening local files, document events, `context.document`; previously minor: ribbon buttons that run macros: `macros/run` gets the button; previously minor: protocol 1.1: host requests, VBA macros through an add-in, the Developer tab's Code group; Office add-ins; previously major: first version: out-of-process add-ins, protocol 1, File › Options › Add-ins, install from GitHub) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
 
 An add-in adds **commands** that people and agents run, and can put them on the ribbon (a group
 on a built-in tab, or a tab of its own) and in the right-click menu. It's a separate program,
@@ -432,7 +432,18 @@ add-in `office.<its Id>`: its default task pane is the command `taskpane`, and e
 (buttons on Office tabs — `TabHome`, `TabInsert`, `TabDraw`, `TabDesign`, `TabPageLayoutWord`,
 `TabReferences`, `TabMailings`, `TabReview`, `TabView`, `TabDeveloper`, `TabHelp` — or custom tabs,
 menus, the text right-click menu `ContextMenuText`) is a command of its own. Its `<Permissions>`
-bound what the page may do.
+bound what the page may do: `Restricted` has settings and the selected text, `ReadDocument` reads
+the document and may move the selection, `WriteDocument` writes without reading, and
+`ReadWriteDocument` does both; a write outside the permission fails the whole sync before the
+document changes ([officejs.md](officejs.md#security) has the table).
+
+The manifest is validated before the add-in is listed: `<Id>` must be a GUID (8-4-4-4-12
+hexadecimal digits, braces allowed), `<Permissions>` must be present and one of Office's values,
+`<Hosts>` must name at least one host, a `<SourceLocation>` or command page that is present must be
+`https://`, and a manifest over 1 MiB is refused. The parser refuses a `DOCTYPE` and an entity it
+doesn't know (both would change what the manifest means), and keeps only `https` `<AppDomain>`s.
+Those domains bound where the page may navigate; only the add-in's own page may send document
+messages.
 
 The task pane is the system web view (WKWebView on macOS, WebView2 on Windows) over a right-hand
 panel (`apps/wordcraft/src/office_web.rs`). Before the page's scripts run it gets
@@ -604,6 +615,7 @@ in the zip are kept.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | Office add-ins: strict manifest validation (GUID ids, required and known permissions, a host, `https` pages, DOCTYPE and unknown entities refused, 1 MiB cap, `https`-only `<AppDomain>`s); permissions bound each action (`select()` with `ReadDocument`, selected text and settings with `Restricted`, `WriteDocument` write-only, `save()` needs document access); only the add-in's own origin reaches the document; a sync the host never answers fails with `Timeout` |
 | 2026-11-04 | trivial | The introduction no longer says VBA is out of scope (it runs through a macro add-in); `requires.features` lists `multiline` and `literalValues` too |
 | 2026-10-16 | minor | Protocol 2.2 (shared, craft-collab `docs/protocol-2.2.md`): `host.protocol` `"2.2"`; `id` in `context.document` and the document events; multi-line and code form fields (`multiline`); `text.insert {literal: true}` (`literalValues`); the formula-function features don't apply |
 | 2026-10-15 | minor | Office add-ins ([officejs.md](officejs.md)): Microsoft's `office.js` defused in the page and the globals made irreplaceable; function commands run end to end (`Office.actions.associate`, the control id as `event.source.id`, `event.completed()`, a 5-minute limit); CSS colour names; `set()`, `insertBreak`, strikethrough and sub/superscript; `DocumentSelectionChanged`; common-API enums; late `Office.initialize` |

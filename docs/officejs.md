@@ -1,6 +1,6 @@
 # Office add-ins (Office.js)
 
-> **Last reviewed:** 2026-10-15 · **Last updated:** 2026-10-15 · **Change:** major (first version: what WordCraft's Office.js covers, the bridge, Microsoft's `office.js` neutralised in the page, function commands, colour names, events, limits) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
+> **Last reviewed:** 2026-12-01 · **Last updated:** 2026-12-01 · **Change:** minor (add-in manifests are validated strictly; permissions bound each action including `Restricted` and `WriteDocument`; only the add-in's own origin reaches the document; a sync the host never answers fails with `Timeout`) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
 
 WordCraft runs **Office add-ins**, the web add-ins built with the Office JavaScript API
 (`Office.js`), on top of its own add-ins ([plugins.md](plugins.md#office-add-ins)). An Office
@@ -159,9 +159,32 @@ step of its own).
 ## Security
 
 The page runs in the system web view, navigates only to `https://` pages, and opens links that
-want a new window in the system browser. What it may do to the document is bounded by the
-manifest's `<Permissions>` (`Restricted`, `ReadDocument`, `ReadWriteDocument`…), checked for every
-action. Settings are kept per add-in and per open document.
+want a new window in the system browser. Only the add-in's own page (the origin of its
+`<SourceLocation>`) may send document messages: an `<AppDomain>` the page navigated to — an
+identity flow, say — is a place to go, not a second page that gets the document.
+
+What it may do is bounded by the manifest's `<Permissions>`, checked for every action before the
+document changes:
+
+| Permission | Reads the document | Changes the document | Also allowed |
+|---|---|---|---|
+| `Restricted` | no | no | `Settings`, the selected text (`getSelectedDataAsync`) |
+| `ReadDocument` | yes | no | selection changes (`select()`), `document.save()` |
+| `ReadAllDocument` | yes | no | as `ReadDocument` |
+| `WriteDocument` | no | yes | `document.save()` |
+| `ReadWriteDocument` | yes | yes | `document.save()` |
+
+A refused action fails its whole `context.sync()` with `AccessDenied`, one undo step, with the
+document as it was. A sync the host never answers (its pane was closed or crashed, or its page
+navigated away) fails with `Timeout` after 30 seconds instead of leaving the page's `await` hanging.
+
+Manifests are validated before the add-in is listed: `<Id>` is a GUID, `<Permissions>` is one of
+Office's values, `<Hosts>` names a host, the default task pane and every add-in command page are
+`https://`, and a `DOCTYPE`, an unknown entity or a manifest over 1 MiB is refused. `<AppDomain>`s
+are kept only when they are `https` (or domain names), and they bound navigation, not document
+access.
+
+Settings are kept per add-in and per open document.
 
 ## Limits and next steps
 
@@ -188,4 +211,5 @@ inserts "ExecuteFunction works. Button ID=…" in blue); that the task pane's `i
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | Manifest validation (GUID ids, required permissions, a host, `https` pages, DOCTYPE and unknown entities refused, 1 MiB cap); permissions per action (`ReadDocument` may `select()`, `Restricted` reads the selected text and settings, `WriteDocument` is write-only, `save()` needs document access); only the add-in's own origin reaches the document (`<AppDomain>`s bound navigation); a sync the host never answers fails with `Timeout` |
 | 2026-10-15 | major | First version: the API WordCraft's Office.js covers (WordApi 1.3 reported, subset listed; `set()`, `insertBreak`, strikethrough, sub/superscript), CSS colour names, the bridge's messages, Microsoft's `office.js` turned off in the page (and unresolvable on Windows) and the globals protected, function commands end to end (`Office.actions.associate`, `event.completed()`, 5-minute limit), `DocumentSelectionChanged`, common-API enums, `NotSupported`/`NotImplemented` for the rest, late `Office.initialize`, limits; aligned with GridCraft and DeckCraft |
