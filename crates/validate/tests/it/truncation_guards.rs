@@ -1170,10 +1170,16 @@ fn custom_xml_doctype_grading_follows_the_rooted_walk_at_the_entry_boundary() {
                     let selection = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item.xml"/>"#));
                     let rels_name = "word/_rels/document.xml.rels";
                     let mut entries = vec![
-                        ("[Content_Types].xml".into(), common::content_types_xml(&[("bin", "application/octet-stream")], &[])),
+                        (
+                            "[Content_Types].xml".into(),
+                            common::content_types_xml(&[("bin", "application/octet-stream")], &[("/customXml/item.xml", "application/xml")]),
+                        ),
                         ("_rels/.rels".into(), common::package_rels_xml()),
                         ("word/document.xml".into(), common::document_xml("<w:p/>")),
-                        ("customXml/item.xml".into(), b"<root/>".to_vec()),
+                        (
+                            "customXml/item.xml".into(),
+                            if dtd.starts_with("<!ENTITY") { format!("<!DOCTYPE root [{dtd}]><root/>").into_bytes() } else { b"<root/>".to_vec() },
+                        ),
                         ("customXml/_rels/item.xml.rels".into(), doctype),
                         (rels_name.into(), if on_graph { selection.clone() } else { common::rels_xml("") }),
                     ];
@@ -1186,9 +1192,10 @@ fn custom_xml_doctype_grading_follows_the_rooted_walk_at_the_entry_boundary() {
                         entries.push(("word/_rels/off-graph.xml.rels".into(), selection));
                     }
                     let report = validate_bytes(&stored_zip(&entries));
-                    let finding = report.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
+                    let findings: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-DOCTYPE").collect();
+                    assert_eq!(findings.len(), if dtd.starts_with("<!ENTITY") { 2 } else { 1 }, "{total}: {report:?}");
                     let grade = if on_graph { (Severity::Error, Evidence::Observed) } else { (Severity::Warning, Evidence::ByConstruction) };
-                    assert_eq!((finding.severity, finding.evidence), grade, "{total}: {finding:?}");
+                    assert!(findings.iter().all(|f| (f.severity, f.evidence) == grade), "{total}: {findings:?}");
                 }
             }
         }
