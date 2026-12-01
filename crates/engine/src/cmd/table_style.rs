@@ -487,8 +487,14 @@ fn region(r: &Value, f: &mut PartFormat) -> Result<(), CmdError> {
     match r.get("font") {
         None => {}
         // Null or empty: the part's font is inherited again.
-        Some(Value::Null) => chr.font = None,
-        Some(Value::String(n)) => chr.font = Some(n.trim()).filter(|n| !n.is_empty()).map(|n| n.chars().take(256).collect()),
+        Some(Value::Null) => {
+            chr.font = None;
+            chr.font_cs = None;
+        }
+        Some(Value::String(n)) => {
+            chr.font = Some(n.trim()).filter(|n| !n.is_empty()).map(|n| n.chars().take(256).collect());
+            chr.font_cs = chr.font.clone();
+        }
         Some(_) => return Err(CmdError::Params("`font` is a name or null".into())),
     }
     let name = |k: &str| -> Result<Option<Option<&str>>, CmdError> {
