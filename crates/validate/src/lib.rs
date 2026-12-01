@@ -435,8 +435,8 @@ pub(crate) const PROTECTION_PASSWORD: RuleSpec =
 /// — observed.
 pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
 /// `DML-COORDINATE`: a non-integer literal in an integer-typed DrawingML
-/// geometry coordinate or angle attribute (`ST_Coordinate`,
-/// `ST_PositiveCoordinate`, `ST_AdjCoordinate`, `ST_Angle`, `ST_AdjAngle`).
+/// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
+/// `ST_AdjCoordinate`, `ST_AdjAngle`).
 /// Observed (#8231): Word on Windows and Mac refused a document whose
 /// `a:arcTo` elements carried decimal `wR`/`hR` values, and opened the
 /// full document clean after rounding only those values to integers.
@@ -577,6 +577,7 @@ pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
     checks: Vec<&'static str>,
+    dml_coordinate_checked: bool,
     incomplete: bool,
     limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
@@ -603,6 +604,22 @@ impl Acc {
         }
 
         self.checks.push(rule);
+    }
+
+    /// Record that a custom geometry scope was reached, once per package.
+    fn ran_dml_coordinate(&mut self) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "report applicability for custom geometry";
+            loss: "custom geometry may be absent from the scanned XML prefix";
+            fallback: "record the rule once when the scanner reaches custom geometry";
+            package_loss: "independent";
+        }
+        if !self.dml_coordinate_checked {
+            self.ran(DML_COORDINATE.id);
+            self.dml_coordinate_checked = true;
+        }
     }
 
     /// Record that the archive holds an entry whose identity could not be recovered. Absence
@@ -1450,7 +1467,6 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("MATH-PLACEMENT");
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
-    acc.ran("DML-COORDINATE");
     let roles = story_roles(pkg);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {

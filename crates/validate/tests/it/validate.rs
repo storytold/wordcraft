@@ -21,7 +21,7 @@ const W16CID_NS: &str = "http://schemas.microsoft.com/office/word/2016/wordml/ci
 const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
 
 /// Every rule id a minimal, fully checkable package runs, in the documented order.
-/// `COMMENTEX-LINK` is absent: it only runs when commentsExtended.xml exists.
+/// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
     "PKG-DUP-ENTRY",
@@ -41,7 +41,6 @@ const ALL_CHECKS: &[&str] = &[
     "MATH-PLACEMENT",
     "PROTECTION-PASSWORD",
     "HEADERSOURCE-PRESENT",
-    "DML-COORDINATE",
     "REL-DUP-ID",
     "REL-DANGLING",
     "REL-TYPED",
@@ -6117,4 +6116,96 @@ fn coderabbit_doctype_entities_and_unresolved_general_refs() {
     assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
     assert!(report.coverage_notes.iter().any(|note| note.contains("was not expanded")), "{report:?}");
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// Generate an original in-memory WordprocessingML fixture with optional compatibility wrapping.
+fn geometry_report(geometry: &str, alternate: bool) -> Report {
+    let shape = format!(
+        r#"<w:drawing><wp:inline><wp:extent cx="100" cy="100"/><wp:docPr id="1" name="Shape"/>
+        <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+        <wps:wsp><wps:spPr>{geometry}
+        <a:gradFill><a:path path="shape"><a:fillToRect l="12.5%"/></a:path></a:gradFill>
+        </wps:spPr><wps:bodyPr/></wps:wsp>
+        </a:graphicData></a:graphic></wp:inline></w:drawing>"#
+    );
+    let drawing = if alternate {
+        format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{shape}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#)
+    } else {
+        shape
+    };
+    let mut doc = Doc::minimal();
+    doc.set(
+        "word/document.xml",
+        document_xml(&format!(
+            r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:r>{drawing}</w:r></w:p>"#
+        )),
+    );
+    validate(&doc)
+}
+
+#[test]
+fn dml_coordinate_arc_radii_inside_alternate_content() {
+    let custom = |radius: &str| {
+        format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        )
+    };
+    let report = geometry_report(&custom("12.5"), true);
+    assert_eq!(report.verdict, Verdict::Fail);
+    for attr in ["wR", "hR"] {
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.rule == "DML-COORDINATE"
+                    && finding.part.as_deref() == Some("word/document.xml")
+                    && finding.severity == Severity::Error
+                    && finding.evidence == Evidence::Observed
+                    && finding.message.contains(attr)
+            }),
+            "{:?}",
+            report.findings
+        );
+    }
+    for (geometry, alternate) in [
+        (custom("13"), true),
+        (custom("13"), false),
+        (custom("1.5pt"), false),
+        (r#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#.into(), true),
+    ] {
+        let report = geometry_report(&geometry, alternate);
+        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+#[test]
+fn dml_coordinate_checks_sibling_geometry_attributes() {
+    let geometry = r#"<a:custGeom>
+        <a:ahLst><a:ahXY minX="1.5"><a:pos x="2.5" y="b"/></a:ahXY>
+        <a:ahPolar minAng="3.5"><a:pos x="r" y="b"/></a:ahPolar></a:ahLst>
+        <a:cxnLst><a:cxn ang="4.5"><a:pos x="r" y="b"/></a:cxn></a:cxnLst>
+        <a:rect l="5.5" t="t" r="r" b="b"/>
+        <a:pathLst><a:path w="6.5"><a:moveTo><a:pt x="0" y="7.5"/></a:moveTo>
+        <a:arcTo wR="10" hR="10" stAng="8.5" swAng="3cd4"></a:arcTo></a:path></a:pathLst>
+        </a:custGeom>"#;
+    let report = geometry_report(geometry, false);
+    let invalid = [
+        "ahXY attribute minX",
+        "pos attribute x",
+        "ahPolar attribute minAng",
+        "cxn attribute ang",
+        "rect attribute l",
+        "path attribute w",
+        "pt attribute y",
+        "arcTo attribute stAng",
+    ];
+    let findings: Vec<_> = report.findings.iter().filter(|finding| finding.rule == "DML-COORDINATE").collect();
+    assert_eq!(findings.len(), invalid.len(), "{:?}", report.findings);
+    for attr in invalid {
+        assert!(findings.iter().any(|finding| finding.message.contains(attr)), "missing {attr}: {findings:?}");
+    }
+    let report = geometry_report(&geometry.replace(".5", ""), false);
+    assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
