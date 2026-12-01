@@ -1879,7 +1879,8 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
         return note_ref_positions(a, opts) == note_ref_positions(b, opts);
     }
-    true}
+    true
+}
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
 /// between them. Objects with text (fields, ruby…) count as their text; equations are kept whole.
@@ -2102,7 +2103,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let fallback =
         a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, sym_font: None, ..r.props.clone() }).unwrap_or_default();
     let fallback_b =
-        b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, sym_font: None, ..r.props.clone() }).unwrap_or_default();    let (mut i, mut j) = (0, 0);
+        b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, sym_font: None, ..r.props.clone() }).unwrap_or_default();
+    let (mut i, mut j) = (0, 0);
     for op in ops {
         match op {
             Op::Same => {
