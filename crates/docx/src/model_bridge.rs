@@ -1057,6 +1057,7 @@ mod tests {
             author: "Alice".into(),
             date: "2026-01-01T00:00:00Z".into(),
             move_name: None,
+            date_utc: None,
         });
         doc.body = (0..10_001)
             .map(|i| {
