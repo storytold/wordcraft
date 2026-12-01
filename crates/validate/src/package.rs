@@ -806,9 +806,14 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
-    let observed_main = main
-        .clone()
-        .filter(|_| !unknown_unreadable && !main_ambiguous && !root_has_unexamined_duplicate && package_rels.is_some_and(|rp| !rp.incomplete));
+    let root_in_entry_suffix = zip.file_names().skip(limit).any(|name| name.trim_start_matches('/').eq_ignore_ascii_case("_rels/.rels"));
+    let observed_main = main.clone().filter(|_| {
+        !unknown_unreadable
+            && !main_ambiguous
+            && !root_has_unexamined_duplicate
+            && !root_in_entry_suffix
+            && package_rels.is_some_and(|rp| !rp.incomplete)
+    });
     let main_discovery_complete = discovery_complete && !(package_rels_present && main.is_none() && unexamined_reader_dups);
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, main_discovery_complete);
     if matches!(main, Resolution::Absent) {

@@ -1158,6 +1158,27 @@ fn partial_root_never_upgrades_a_visible_main_candidate() {
 }
 
 #[test]
+fn an_unexamined_root_spelling_cannot_establish_unique_main_selection() {
+    for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for (first, second) in [("document.xml", "other.xml"), ("other.xml", "document.xml")] {
+            let root = |target| common::rels_xml(&format!(r#"<Relationship Id="main" Type="{R_NS}/officeDocument" Target="word/{target}"/>"#));
+            let mut entries = vec![
+                ("[Content_Types].xml".into(), common::content_types_xml(&[("bin", "application/octet-stream")], &[])),
+                ("_rels/.rels".into(), root(first)),
+                (format!("word/{first}"), b"<document>".to_vec()),
+                (format!("word/{second}"), common::document_xml("<w:p/>")),
+            ];
+            push_bin_fillers(&mut entries, total - 5);
+            entries.push(("X_rels/.rels".into(), root(second)));
+            let bytes = common::replace_all(&stored_zip(&entries), b"X_rels/.rels", b"/_rels/.rels");
+            let report = validate_bytes(&bytes);
+            let finding = report.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap();
+            assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Inferred), "{total}: {finding:?}");
+        }
+    }
+}
+
+#[test]
 fn custom_xml_doctype_grading_follows_the_rooted_walk_at_the_entry_boundary() {
     for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
         for (dtd, root) in [(r#"<!ENTITY greeting "hello">"#, "Relationships"), (r#"<!ATTLIST Relationships value CDATA "hello">"#, "Relationships")]
