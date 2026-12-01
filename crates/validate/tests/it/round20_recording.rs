@@ -16,7 +16,7 @@ fn notes() -> Doc {
     d
 }
 fn depth_bomb(tail: &str) -> String {
-    "<w:sdt><w:sdtContent>".repeat(300) + tail + &"</w:sdtContent></w:sdt>".repeat(300)
+    "<w:customXml>".repeat(600) + tail + &"</w:customXml>".repeat(600)
 }
 fn exact(report: &Report, verdict: Verdict, findings: &[(&str, &str)], yes: &[&str], no: &[&str]) {
     assert_eq!(report.verdict, verdict, "{report:?}");

@@ -661,7 +661,7 @@ enum TcEnd {
 struct Frame {
     /// Which ancestor roles this frame could play if its namespace is unresolved (`U_*`): decided by its LOCAL name,
     /// so an unresolved `q:vendor` is no unknown ancestor of anything (see `unresolved_roles`).
-    unresolved: u8,
+    unresolved: u16,
     is_tc: bool,
     /// A `w:p` frame: math placement is judged against paragraph ancestry.
     is_p: bool,
@@ -1761,7 +1761,7 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     let in_parapr = state.frames.iter().any(|f| f.is_omath_parapr);
     let in_p = state.frames.iter().any(|f| f.is_p);
     // An ancestor whose namespace is unresolved withholds an absence only when its local name is the missing ancestor's.
-    let unresolved = |roles: u8| state.frames.iter().any(|f| f.unresolved & roles != 0);
+    let unresolved = |roles: u16| state.frames.iter().any(|f| f.unresolved & roles != 0);
     // A finding an unresolved ancestor could be hiding is reported as undecided, never dropped silently.
     let mut undecided = false;
     match id.local.as_str() {
@@ -1820,6 +1820,35 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     }
     if undecided {
         state.withheld.insert("MATH-PLACEMENT");
+    }
+}
+
+/// `STRUCT-SDT-NESTED`: a `w:sdt` nested inside another `w:sdt`'s `w:sdtContent`.
+/// Applies at every level the scanner walks SDTs (run, block, row, cell, and across
+/// story parts). Runs before the element's own frame is pushed.
+fn check_sdt_nesting(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.frames*2,field.withheld*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if id.local != "sdt" {
+        return;
+    }
+    let in_sdt_content = state.frames.iter().any(|f| f.is_sdt_content);
+    let unresolved_sdt_content = state.frames.iter().any(|f| f.unresolved & U_SDT_CONTENT != 0);
+    if id.w() {
+        if in_sdt_content {
+            acc.add("STRUCT-SDT-NESTED", Some(part.to_string()), format!("w:sdt in {part} is nested inside another w:sdt's w:sdtContent"));
+        } else if unresolved_sdt_content {
+            state.withheld.insert("STRUCT-SDT-NESTED");
+        }
+    } else if id.unresolved && (in_sdt_content || unresolved_sdt_content) {
+        state.withheld.insert("STRUCT-SDT-NESTED");
     }
 }
 
@@ -2705,6 +2734,7 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
 fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str, acc: &mut Acc) {
     mark_block_content(state, id);
     check_math_placement(state, id, role, part, acc);
+    check_sdt_nesting(state, id, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
     check_para_ids(state, id, attrs, res, role, part, acc);
@@ -2730,6 +2760,7 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
 
     mark_block_content(state, id);
     check_math_placement(state, id, role, part, acc);
+    check_sdt_nesting(state, id, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
     check_para_ids(state, id, attrs, res, role, part, acc);
@@ -3489,19 +3520,21 @@ fn unresolved_pairing_pending(state: &State) -> bool {
 }
 
 /// Ancestor roles (`U_*`) an element of unresolved namespace could play, from its local name alone.
-const U_P: u8 = 1;
-const U_DEL: u8 = 2;
+const U_P: u16 = 1;
+const U_DEL: u16 = 2;
 /// A block container (or the `sdtContent`/`customXml` wrappers judged by context): the block level of a child is unknown.
-const U_BLOCK: u8 = 4;
+const U_BLOCK: u16 = 4;
 /// An unresolved element whose local name is an Office Math element: it may be the `m:*` ancestor of math content.
-const U_MATH: u8 = 8;
+const U_MATH: u16 = 8;
 /// An unresolved `mailMerge`: it may be the parent a `w:headerSource` is judged against.
-const U_MAILMERGE: u8 = 16;
+const U_MAILMERGE: u16 = 16;
 /// An unresolved `txbxContent`: comment ranges inside it may be ones Word ignores.
-const U_TXBX: u8 = 32;
+const U_TXBX: u16 = 32;
 /// An unresolved `footnotePr` / `endnotePr`: it may be the parent whose `w:footnote` / `w:endnote` children are listings.
-const U_FOOTNOTEPR: u8 = 64;
-const U_ENDNOTEPR: u8 = 128;
+const U_FOOTNOTEPR: u16 = 64;
+const U_ENDNOTEPR: u16 = 128;
+/// An unresolved `sdtContent`: an SDT inside it may be nested inside another SDT's content.
+const U_SDT_CONTENT: u16 = 256;
 
 /// Note collections left unestablished (`PartScan::note_loss`): the footnote listing, the endnote listing, and the
 /// special note definitions of the part.
@@ -3672,7 +3705,7 @@ fn is_omml_name(local: &str) -> bool {
     OMML_NAMES.binary_search(&local).is_ok()
 }
 
-fn unresolved_roles(id: &ElemId) -> u8 {
+fn unresolved_roles(id: &ElemId) -> u16 {
     if !id.unresolved {
         return 0;
     }
@@ -3685,7 +3718,8 @@ fn unresolved_roles(id: &ElemId) -> u8 {
         "footnotePr" => U_FOOTNOTEPR,
         "endnotePr" => U_ENDNOTEPR,
         "txbxContent" => U_BLOCK | U_TXBX,
-        "body" | "comment" | "docPartBody" | "endnote" | "footnote" | "ftr" | "hdr" | "tbl" | "tc" | "tr" | "sdtContent" | "customXml" => U_BLOCK,
+        "sdtContent" => U_BLOCK | U_SDT_CONTENT,
+        "body" | "comment" | "docPartBody" | "endnote" | "footnote" | "ftr" | "hdr" | "tbl" | "tc" | "tr" | "customXml" => U_BLOCK,
         _ => 0,
     }
 }

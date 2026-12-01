@@ -589,3 +589,17 @@ schema type's bounds (`ST_PositiveCoordinate`: `0..=27273042316900`,
 path dimensions) are graded `Warning`
 with `MsDocumented` evidence and do not fail a package. In-range integers, guide names,
 and unit-qualified coordinate measures are preserved.
+
+## Nested structured document tags (`STRUCT-SDT-NESTED`, issue #8234)
+
+**Consumers:** Word for Windows (census) and Word for Mac (recovery class).
+**Date:** 2026-11-30.
+
+| Probe | Shape | Outcome |
+| --- | --- | --- |
+| Corpus defect (`ff29101e6e25`) | Block 1 holds two plain-text placeholder `w:sdt` elements, one nested inside the other's `w:sdtContent` | Word for Windows refused; Word for Mac prompted recovery |
+| Cured corpus variants | Both SDTs removed, or either SDT kept alone (including with negative `w:id`) | Opened clean |
+| Minimal synthetic nested SDT | One run-level `w:sdt` nested inside another `w:sdt`'s `w:sdtContent` in the clean control | Word for Mac refused |
+| Minimal synthetic single SDT | One single run-level `w:sdt` in the clean control | Opened clean |
+
+Negative `w:id` values were exonerated. Nesting a `w:sdt` inside another `w:sdt`'s `w:sdtContent` is graded `Error` / `Observed` (`STRUCT-SDT-NESTED`).
