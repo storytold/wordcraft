@@ -293,3 +293,372 @@ fn a_preset_takes_its_gradient_from_the_shapetype() {
         assert_eq!((kind, fill), (ShapeKind::Diamond, Some(want.clone())));
     }
 }
+
+#[test]
+fn text_only_edit_in_vml_shape_keeps_vml_without_spurious_fill() {
+    // #6257: editing the textbox text (including tracked revisions) of a VML shape must keep the
+    // shape as `<w:pict>` without converting it to DrawingML (`wps:wsp`) or adding fill/stroke
+    // attributes absent from the input.
+    let body = pict(concat!(
+        r#"<v:rect id="Rect1" o:spid="_x0000_s1026" style="width:200pt;height:40pt" filled="f" stroked="t">"#,
+        r#"<v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">Status pending</w:t></w:r></w:p></w:txbxContent></v:textbox>"#,
+        r#"</v:rect>"#,
+    ));
+    let mut d = read_body(&body);
+    let story_id = objects(&d)[0].text_box().expect("vml textbox story");
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Reviewer".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: None,
+    });
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Insert,
+        author: "Reviewer".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: None,
+    });
+    let mut p = Paragraph::new();
+    let _ = p.insert_text(0, "Status ", &wordcraft_doc::CharProps::default());
+    let at = p.len();
+    let _ = p.insert_text(at, "pending", &wordcraft_doc::CharProps { del: Some(0), ..Default::default() });
+    let at = p.len();
+    let _ = p.insert_text(at, "approved", &wordcraft_doc::CharProps { ins: Some(1), ..Default::default() });
+    d.parts.get_mut(&story_id).unwrap().blocks = vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))];
+
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(xml.contains("<w:pict>"), "must stay VML: {xml}");
+    assert!(!xml.contains("wps:wsp") && !xml.contains("<w:drawing"), "must not convert to DrawingML: {xml}");
+    assert!(!xml.contains("000000") && !xml.contains("a:solidFill"), "must not gain spurious fill/color: {xml}");
+    assert!(xml.contains(r#"id="Rect1""#) && xml.contains(r#"filled="f""#) && xml.contains(r#"stroked="t""#), "{xml}");
+    assert!(xml.contains("<w:delText") && xml.contains("pending") && xml.contains("<w:ins") && xml.contains("approved"), "{xml}");
+
+    let again = wordcraft_docx::read(&saved).unwrap();
+    let again_id = objects(&again)[0].text_box().expect("round-tripped textbox story");
+    let again_p = again.parts.get(&again_id).unwrap().blocks[0].as_para().unwrap();
+    assert_eq!(again_p.final_text(), "Status approved");
+    assert!(again_p.run_ranges().any(|(r, c)| &again_p.text[r] == "pending" && c.del.is_some()));
+    assert!(again_p.run_ranges().any(|(r, c)| &again_p.text[r] == "approved" && c.ins.is_some()));
+}
+
+#[test]
+fn header_and_footer_vml_shapes_preserve_vml_on_save() {
+    // #6257: VML preservation extends to header and footer stories (including when the main body
+    // has no VML shapes of its own).
+    let rect = r#"<w:p><w:r><w:pict><v:rect style="width:80pt;height:30pt" filled="f"><v:textbox><w:txbxContent><w:p><w:r><w:t>Status pending</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"#;
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml""#;
+    let hdr = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr {ns}>{rect}</w:hdr>"#);
+    let ftr = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:ftr {ns}>{rect}</w:ftr>"#);
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="hdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="ftr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>"#;
+    let sect = r#"<w:sectPr><w:headerReference w:type="default" r:id="hdr"/><w:footerReference w:type="default" r:id="ftr"/></w:sectPr>"#;
+
+    for (label, body_content, expect_body_pict) in [("all-stories", rect, true), ("hf-only", "<w:p><w:r><w:t>Body text</w:t></w:r></w:p>", false)] {
+        let doc_xml = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:document {ns}><w:body>{body_content}{sect}</w:body></w:document>"#);
+        let bytes = zip(&[
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/header1.xml", hdr.as_bytes()),
+            ("word/footer1.xml", ftr.as_bytes()),
+        ]);
+        let d = wordcraft_docx::read(&bytes).unwrap();
+        let saved = wordcraft_docx::write(&d).unwrap();
+        let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        let saved_doc = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+        if expect_body_pict {
+            assert!(saved_doc.contains("<w:pict>") && !saved_doc.contains("<w:drawing"), "{label} body: {saved_doc}");
+        }
+        for part_name in ["word/header1.xml", "word/footer1.xml"] {
+            let xml = String::from_utf8(z.read(part_name, 16 << 20).unwrap().unwrap()).unwrap();
+            assert!(xml.contains("<w:pict>"), "{label} {part_name} must stay VML: {xml}");
+            assert!(!xml.contains("<w:drawing") && !xml.contains("wps:wsp"), "{label} {part_name} must not convert to DrawingML: {xml}");
+            assert!(!xml.contains("000000") && !xml.contains("strokeweight"), "{label} {part_name} must not gain fallback stroke: {xml}");
+        }
+    }
+}
+
+#[test]
+fn relationship_carrying_vml_shell_falls_back_without_template_or_dangling_rels() {
+    // #6257: a VML shell carrying a relationship attribute (`v:fill r:id="..."`) is outside the
+    // relationship-free preservation scope; it does not attach a template and falls back cleanly
+    // to `craft-docx` while keeping textbox hyperlinks valid.
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml""#;
+    let doc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document {ns}><w:body><w:p><w:r><w:pict><v:rect style="width:80pt;height:30pt" filled="t"><v:fill type="frame" r:id="img"/><v:textbox><w:txbxContent><w:p><w:r><w:t>Old</w:t></w:r><w:hyperlink r:id="url"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p></w:body></w:document>"#
+    );
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="img" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/probe.png"/><Relationship Id="url" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/" TargetMode="External"/></Relationships>"#;
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0bIDATx\xdac\xfc\xff\x1f\x00\x03\x03\x02\x00\xee\x8d\x19\x99\x00\x00\x00\x00IEND\xaeB`\x82";
+    let bytes = zip(&[
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/media/probe.png", png),
+    ]);
+
+    let d = wordcraft_docx::read(&bytes).unwrap();
+    let InlineObject::Shape { extra, .. } = &objects(&d)[0] else { panic!("{:?}", objects(&d)) };
+    assert!(extra.vml.is_none(), "relationship-carrying VML shell must not attach a splicing template");
+
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let saved_rels = String::from_utf8(z.read("word/_rels/document.xml.rels", 16 << 20).unwrap().unwrap()).unwrap();
+    let saved_doc = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(saved_rels.contains("https://example.org/"), "textbox hyperlink target preserved: {saved_rels}");
+    assert!(!saved_doc.contains(r#"r:id="img""#), "must not leave dangling VML image rel ref: {saved_doc}");
+}
+
+#[test]
+fn canonical_vml_shell_matches_equivalent_spellings_and_distinguishes_real_edits() {
+    let shell_of = |rect_xml: &str| -> String {
+        let d = read_body(&pict(&format!(
+            "{rect_xml}<v:textbox><w:txbxContent><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect>"
+        )));
+        let InlineObject::Shape { extra, .. } = &objects(&d)[0] else { panic!() };
+        let vml = extra.vml.as_ref().expect("vml template");
+        assert!(!vml.canonical_shell.is_empty());
+        vml.canonical_shell.clone()
+    };
+
+    let base = shell_of(r#"<v:rect style="width:80pt;height:30pt" filled="f">"#);
+    let reordered = shell_of(r#"<v:rect filled="f" style="height:30pt; width:80pt;">"#);
+    let numeric = shell_of(r#"<v:rect style="width:80.0pt;height:30.00pt" filled="false">"#);
+    let stroked_off = shell_of(r#"<v:rect style="width:80.0pt; height:30pt" filled="f" stroked="f">"#);
+    let with_title = shell_of(r#"<v:rect style="width:80pt;height:30pt" filled="f" title="Live title">"#);
+    let wider = shell_of(r#"<v:rect style="width:96pt;height:30pt" filled="f">"#);
+
+    assert_eq!(base, reordered, "attribute and CSS property order must canonicalize identically");
+    assert_eq!(base, numeric, "numeric and boolean spellings must canonicalize identically");
+    assert_ne!(base, stroked_off, "real stroke switch change must remain distinct");
+    assert_ne!(base, with_title, "real attribute addition (title) must remain distinct");
+    assert_ne!(base, wider, "real width change must remain distinct");
+}
+
+#[test]
+fn duplicate_vml_shape_ids_are_uniquified_on_save() {
+    let body = pict(concat!(
+        r#"<v:rect id="Rect1" o:spid="_x0000_s1026" style="width:80pt;height:30pt" filled="f">"#,
+        r#"<v:textbox><w:txbxContent><w:p><w:r><w:t>First</w:t></w:r></w:p></w:txbxContent></v:textbox>"#,
+        r#"</v:rect>"#,
+    ));
+    let mut d = read_body(&body);
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Delete,
+        author: "Reviewer".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: None,
+    });
+    d.revisions.push(wordcraft_doc::Revision {
+        kind: wordcraft_doc::RevisionKind::Insert,
+        author: "Reviewer".into(),
+        date: "2026-11-29T00:00:00Z".into(),
+        move_name: None,
+    });
+    // Duplicate the shape with one copy deleted and one copy inserted, sharing the same VML id/spid.
+    let orig = objects(&d)[0].clone();
+    let mut copy = orig.clone();
+    let second_story = d.add_part(
+        wordcraft_doc::PartKind::TextBox,
+        vec![std::sync::Arc::new(wordcraft_doc::Block::Para(Paragraph::with_text("Second", Default::default())))],
+    );
+    if let InlineObject::Shape { story, .. } = &mut copy {
+        *story = Some(second_story);
+    }
+    let mut p = Paragraph::new();
+    let _ = p.insert_object(0, orig, &wordcraft_doc::CharProps { del: Some(0), ..Default::default() });
+    let at = p.len();
+    let _ = p.insert_object(at, copy, &wordcraft_doc::CharProps { ins: Some(1), ..Default::default() });
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))];
+
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    let root = craft_xml::Options::default().parse(xml.as_bytes()).unwrap();
+    let mut ids = Vec::new();
+    let mut spids = Vec::new();
+    fn collect(el: &craft_xml::El, ids: &mut Vec<String>, spids: &mut Vec<String>) {
+        if el.name == "v:rect" {
+            if let Some(id) = el.attr("id") {
+                ids.push(id.to_string());
+            }
+            if let Some(spid) = el.attr("o:spid") {
+                spids.push(spid.to_string());
+            }
+        }
+        for c in el.elements() {
+            collect(c, ids, spids);
+        }
+    }
+    collect(&root, &mut ids, &mut spids);
+    assert_eq!(ids.len(), 2, "two rects expected: {xml}");
+    assert_ne!(ids[0], ids[1], "saved document must not carry duplicate shape IDs: {ids:?}");
+    assert_eq!(ids[1], "Rect1", "live/inserted copy should retain original id: {ids:?}");
+    assert_eq!(spids.len(), 2, "two spids expected: {xml}");
+    assert_ne!(spids[0], spids[1], "saved document must not carry duplicate o:spid: {spids:?}");
+    assert_eq!(spids[1], "_x0000_s1026", "live/inserted copy should retain original o:spid: {spids:?}");
+}
+
+#[test]
+fn duplicate_u64_max_vml_spid_terminates_with_fallback_id() {
+    // Two shapes sharing the maximum numeric VML SPID (`_x0000_s18446744073709551615`) must not
+    // loop infinitely during deduplication; the colliding copy must fall back to a unique suffix.
+    let max_spid = format!("_x0000_s{}", u64::MAX);
+    let body = pict(&format!(
+        r#"<v:rect id="MaxRect" o:spid="{max_spid}" style="width:80pt;height:30pt" filled="f"><v:textbox><w:txbxContent><w:p><w:r><w:t>First</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect>"#
+    ));
+    let mut d = read_body(&body);
+    let orig = objects(&d)[0].clone();
+    let mut copy = orig.clone();
+    let second_story = d.add_part(
+        wordcraft_doc::PartKind::TextBox,
+        vec![std::sync::Arc::new(wordcraft_doc::Block::Para(Paragraph::with_text("Second", Default::default())))],
+    );
+    if let InlineObject::Shape { story, .. } = &mut copy {
+        *story = Some(second_story);
+    }
+    let mut p = Paragraph::new();
+    let _ = p.insert_object(0, orig, &Default::default());
+    let at = p.len();
+    let _ = p.insert_object(at, copy, &Default::default());
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))];
+
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    let root = craft_xml::Options::default().parse(xml.as_bytes()).unwrap();
+    let mut spids = Vec::new();
+    fn collect_spids(el: &craft_xml::El, spids: &mut Vec<String>) {
+        if el.name == "v:rect"
+            && let Some(spid) = el.attr("o:spid")
+        {
+            spids.push(spid.to_string());
+        }
+        for c in el.elements() {
+            collect_spids(c, spids);
+        }
+    }
+    collect_spids(&root, &mut spids);
+    assert_eq!(spids.len(), 2, "two rects expected: {xml}");
+    assert_eq!(spids[0], max_spid);
+    assert_ne!(spids[0], spids[1], "colliding u64::MAX SPID must receive a distinct fallback: {spids:?}");
+    assert!(spids[1].starts_with(&max_spid), "fallback SPID should derive from base: {spids:?}");
+}
+
+#[test]
+fn vml_shape_with_nested_imagedata_keeps_sibling_vml_aligned() {
+    // `craft-docx` reads any `<v:rect>`/`<v:shape>` with a descendant `<v:imagedata>` (even inside
+    // `<w:txbxContent>`) as `InlineObject::Image`, not `InlineObject::Shape`. `collect_pict_shapes`
+    // must therefore keep skipping it with `contains_el` so a sibling VML shape in the same
+    // paragraph stays aligned and preserves its VML template.
+    let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml""#;
+    let doc_xml = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document {ns}><w:body><w:p>"#,
+            r#"<w:r><w:pict><v:rect id="ImgBox" style="width:120pt;height:60pt" filled="f">"#,
+            r#"<v:textbox><w:txbxContent><w:p><w:r><w:pict><v:shape style="width:16pt;height:16pt"><v:imagedata r:id="img"/></v:shape></w:pict></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r>"#,
+            r#"<w:r><w:pict><v:rect id="SiblingBox" style="width:80pt;height:30pt" filled="f">"#,
+            r#"<v:textbox><w:txbxContent><w:p><w:r><w:t>Sibling</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r>"#,
+            r#"</w:p></w:body></w:document>"#
+        ),
+        ns = ns
+    );
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="img" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/probe.png"/></Relationships>"#;
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0bIDATx\xdac\xfc\xff\x1f\x00\x03\x03\x02\x00\xee\x8d\x19\x99\x00\x00\x00\x00IEND\xaeB`\x82";
+    let bytes = zip(&[
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/media/probe.png", png),
+    ]);
+
+    let d = wordcraft_docx::read(&bytes).unwrap();
+    let objs = objects(&d);
+    assert!(matches!(objs[0], InlineObject::Image { .. }), "craft-docx reads descendant v:imagedata shape as Image: {objs:?}");
+    let InlineObject::Shape { extra, .. } = &objs[1] else { panic!("sibling must be Shape: {objs:?}") };
+    assert!(extra.vml.is_some(), "sibling VML shape must stay aligned and preserve its VML template");
+}
+
+#[test]
+fn deeply_nested_vml_textboxes_rewrite_without_leaking_sentinels() {
+    // Chain nested VML textboxes in memory:
+    // 1) Up to `MAX_TEXT_BOX_DEPTH` (4) levels, every level carries `<w:txbxContent>` and must be
+    //    restored from its VML template with zero leaked sentinels.
+    // 2) Past `MAX_TEXT_BOX_DEPTH` (6 levels), `craft-docx` stops emitting `<w:txbxContent>` for
+    //    the deepest shape; the surviving-sentinel check must catch it and fall back cleanly to
+    //    ordinary writer output with zero leaked sentinels and original alt text preserved.
+    let template_doc = read_body(&pict(
+        r#"<v:rect id="NestSeed" style="width:80pt;height:30pt" filled="f"><v:textbox><w:txbxContent><w:p><w:r><w:t>Seed</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect>"#,
+    ));
+    let seed_shape = objects(&template_doc)[0].clone();
+    let build_nested = |levels: usize| -> Document {
+        let make_level_shape = |lvl: usize, child_story: u32| -> InlineObject {
+            let mut obj = seed_shape.clone();
+            if let InlineObject::Shape { story, extra, .. } = &mut obj {
+                *story = Some(child_story);
+                if let Some(vml) = extra.vml.as_mut() {
+                    let mut cloned = (**vml).clone();
+                    cloned.before_txbx = cloned.before_txbx.replace("NestSeed", &format!("Nest{lvl}"));
+                    *vml = std::sync::Arc::new(cloned);
+                }
+            }
+            obj
+        };
+        let mut d = Document::new();
+        let mut child_story = d.add_part(
+            wordcraft_doc::PartKind::TextBox,
+            vec![std::sync::Arc::new(wordcraft_doc::Block::Para(Paragraph::with_text("Leaf", Default::default())))],
+        );
+        for lvl in (1..levels).rev() {
+            let mut p = Paragraph::new();
+            let _ = p.insert_object(0, make_level_shape(lvl, child_story), &Default::default());
+            child_story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))]);
+        }
+        let mut root_p = Paragraph::new();
+        let _ = root_p.insert_object(0, make_level_shape(0, child_story), &Default::default());
+        d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Para(root_p))];
+        d
+    };
+
+    let within_cap = build_nested(wordcraft_doc::MAX_TEXT_BOX_DEPTH);
+    let saved = wordcraft_docx::write(&within_cap).unwrap();
+    let mut z = craft_zip::Archive::open(&saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(z.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(!xml.contains("__wc_vml_slot_"), "no internal VML sentinel may leak into saved XML: {xml}");
+    assert!(xml.contains("Leaf"), "leaf text must be preserved: {xml}");
+    for lvl in 0..wordcraft_doc::MAX_TEXT_BOX_DEPTH {
+        assert!(xml.contains(&format!(r#"id="Nest{lvl}""#)), "nested VML level {lvl} must be restored from template: {xml}");
+    }
+
+    let past_cap = build_nested(wordcraft_doc::MAX_TEXT_BOX_DEPTH + 2);
+    let past_saved = wordcraft_docx::write(&past_cap).unwrap();
+    let mut pz = craft_zip::Archive::open(&past_saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let pxml = String::from_utf8(pz.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(!pxml.contains("__wc_vml_slot_"), "over-depth textbox save must never leak internal sentinel: {pxml}");
+
+    // If a preserved template cannot be parsed during rewrite, write must fall back cleanly to
+    // ordinary writer output with zero leaked sentinels.
+    let mut broken = read_body(&pict(
+        r#"<v:rect id="Bad" style="width:80pt;height:30pt" filled="f"><v:textbox><w:txbxContent><w:p><w:r><w:t>Text</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect>"#,
+    ));
+    for block in &mut broken.body {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(block) {
+            for obj in &mut p.objects {
+                if let InlineObject::Shape { extra, .. } = obj
+                    && let Some(vml) = extra.vml.as_mut()
+                {
+                    let mut bad = (**vml).clone();
+                    bad.before_txbx = "<w:pict><unclosed".to_string();
+                    *vml = std::sync::Arc::new(bad);
+                }
+            }
+        }
+    }
+    let fallback_saved = wordcraft_docx::write(&broken).unwrap();
+    let mut fz = craft_zip::Archive::open(&fallback_saved, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let fxml = String::from_utf8(fz.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert!(!fxml.contains("__wc_vml_slot_"), "fallback save must never leak internal sentinel: {fxml}");
+}

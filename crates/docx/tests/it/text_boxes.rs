@@ -198,10 +198,42 @@ fn hidden_drawings_stay_hidden() {
     assert_eq!(hidden(&d), want);
     let saved = wordcraft_docx::write(&d).unwrap();
     let xml = document_xml(&saved);
-    let marked =
-        |tag: &str| xml.split(&format!("<{tag} ")).skip(1).filter(|a| a.split('>').next().is_some_and(|a| a.contains(r#"hidden="1""#))).count();
-    assert_eq!((marked("wp:docPr"), marked("wps:cNvPr")), (3, 1), "{xml}");
+    let marked = |src: &str, tag: &str| {
+        src.split(&format!("<{tag} ")).skip(1).filter(|a| a.split('>').next().is_some_and(|a| a.contains(r#"hidden="1""#))).count()
+    };
+    let vml_hidden =
+        xml.split("<w:pict>").skip(1).filter(|p| p.split("</w:pict>").next().is_some_and(|inner| inner.contains("visibility:hidden"))).count();
+    let bare_vml = |src: &str| src.matches("<w:r><w:pict>").count();
+    let bare_vml_hidden = |src: &str| {
+        src.split("<w:r><w:pict>").skip(1).filter(|p| p.split("</w:pict>").next().is_some_and(|inner| inner.contains("visibility:hidden"))).count()
+    };
+    // Preserved bare VML shapes keep their `visibility:hidden` inside `<w:r><w:pict>` (3 bare VML
+    // total: 2 hidden, 1 visible); `dml` emits DrawingML `wp:docPr hidden="1"` plus an
+    // `<mc:Fallback><w:pict>` that accounts for the third `visibility:hidden` `<w:pict>`.
+    assert_eq!((marked(&xml, "wp:docPr"), marked(&xml, "wps:cNvPr"), vml_hidden), (1, 1, 3), "{xml}");
+    assert_eq!((bare_vml(&xml), bare_vml_hidden(&xml), xml.matches("<wp:docPr ").count()), (3, 2, 2), "{xml}");
     assert_eq!(hidden(&wordcraft_docx::read(&saved).unwrap()), want);
+
+    // Editing a non-text property on the VML shapes forces DrawingML conversion and must preserve
+    // `hidden="1"` on every converted `wp:docPr` as well as round-tripped visibility, converting
+    // the visible VML textbox too so no bare `<w:r><w:pict>` remains.
+    let mut edited = d;
+    for block in &mut edited.body {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(block) {
+            for obj in &mut p.objects {
+                if let InlineObject::Shape { w, extra, .. } = obj
+                    && extra.vml.is_some()
+                {
+                    *w += 1.0;
+                }
+            }
+        }
+    }
+    let edited_saved = wordcraft_docx::write(&edited).unwrap();
+    let edited_xml = document_xml(&edited_saved);
+    assert_eq!((marked(&edited_xml, "wp:docPr"), marked(&edited_xml, "wps:cNvPr")), (3, 1), "{edited_xml}");
+    assert_eq!((bare_vml(&edited_xml), edited_xml.matches("<wp:docPr ").count()), (0, 5), "{edited_xml}");
+    assert_eq!(hidden(&wordcraft_docx::read(&edited_saved).unwrap()), want);
 }
 
 #[test]

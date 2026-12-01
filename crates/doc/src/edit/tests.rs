@@ -568,7 +568,7 @@ fn a_box_over_the_budget_leaves_later_smaller_boxes_their_stories() {
     let mut blocks = vec![Block::Para(p)];
     let mut d = doc(&["x"]);
     let mut budget = BoxBudget { bytes: 50_000, ..BoxBudget::new() };
-    d.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+    d.adopt_text_boxes(&mut blocks, &parts, &mut budget);
     let Some(Block::Para(p)) = blocks.first() else { panic!() };
     let got: Vec<Option<u32>> = p.objects.iter().map(|o| if let InlineObject::Shape { story, .. } = o { *story } else { None }).collect();
     assert_eq!(got.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, false, true], "{got:?}");
@@ -1234,7 +1234,7 @@ fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes()
     });
     let frag = Fragment { blocks: vec![Block::Para(top_para)], parts, media: frag_media };
 
-    let adopted = d.adopt_fragment(&frag);
+    let adopted = d.adopt_fragment(&frag).unwrap();
     assert_eq!(d.media["image1.png"].as_slice(), &[1, 1, 1]);
     assert_eq!(d.media["missing.png"].as_slice(), &[3, 3, 3]);
     let remapped_key = d.media.keys().find(|k| k.as_str() != "image1.png" && k.as_str() != "missing.png").unwrap();
@@ -1245,6 +1245,289 @@ fn adopt_fragment_copies_and_remaps_conflicting_media_in_blocks_and_text_boxes()
     let adopted_tb_id = adopted_para.objects[1].text_box().unwrap();
     let adopted_tb_para = d.parts[&adopted_tb_id].blocks[0].as_para().unwrap();
     assert!(matches!(&adopted_tb_para.objects[0], InlineObject::Image { media, .. } if media == remapped_key));
+}
+
+#[test]
+fn adopt_fragment_preserves_deep_finite_textbox_nesting() {
+    // #6257: adopting a fragment with finite textbox nesting deeper than the old depth-8 cap must
+    // preserve every nested story losslessly.
+    let depth = 20u32;
+    let mut parts = BTreeMap::new();
+    for level in 1..depth {
+        let mut p = Paragraph::with_text(&format!("L{level}"), CharProps::default());
+        p.insert_object(p.len(), box_shape(Some(level + 1)), &CharProps::default()).unwrap();
+        parts.insert(level, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(p)], body: Default::default() });
+    }
+    parts.insert(
+        depth,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("Deep leaf", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, ..Default::default() };
+
+    let mut d = doc(&["base"]);
+    let existing = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("existing", CharProps::default()))]);
+    let adopted = d.adopt_fragment(&frag).unwrap();
+
+    let mut cur = adopted[0].as_para().unwrap().objects[0].text_box();
+    let mut visited = std::collections::BTreeSet::new();
+    for level in 1..depth {
+        let id = cur.expect("nested textbox story must survive adoption");
+        assert_ne!(id, existing);
+        assert!(visited.insert(id), "each finite level gets a distinct story id");
+        let p = d.parts[&id].blocks[0].as_para().unwrap();
+        assert_eq!(p.plain_text(), format!("L{level}"));
+        cur = p.objects[0].text_box();
+    }
+    let leaf_id = cur.expect("leaf textbox story must survive adoption");
+    assert!(visited.insert(leaf_id));
+    assert_eq!(d.parts[&leaf_id].blocks[0].as_para().unwrap().plain_text(), "Deep leaf");
+}
+
+#[test]
+fn adopt_fragment_rejects_cyclic_textbox_stories_at_door() {
+    // #6257 closeout: a textbox story cycle (A -> B -> A) is invalid OOXML containment and must
+    // be rejected at the door with a typed error, leaving the target document completely untouched.
+    let mut pa = Paragraph::with_text("Outer", CharProps::default());
+    pa.insert_object(pa.len(), box_shape(Some(2)), &CharProps::default()).unwrap();
+    let mut pb = Paragraph::with_text("Inner", CharProps::default());
+    pb.insert_object(pb.len(), box_shape(Some(1)), &CharProps::default()).unwrap();
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(pa)], body: Default::default() });
+    parts.insert(2, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(pb)], body: Default::default() });
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let mut media = BTreeMap::new();
+    media.insert("should_not_land.png".into(), Arc::new(vec![9, 9, 9]));
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media };
+
+    let mut d = doc(&["base"]);
+    let orig_a = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("orig-a", CharProps::default()))]);
+    let orig_b = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("orig-b", CharProps::default()))]);
+    let before_parts = d.parts.len();
+    let before_media = d.media.len();
+
+    let err = d.adopt_fragment(&frag).unwrap_err();
+    assert!(matches!(err, AdoptError::CyclicStoryGraph(1 | 2)), "expected cycle error, got {err:?}");
+    assert_eq!(d.parts.len(), before_parts, "rejected cycle must not allocate parts");
+    assert_eq!(d.media.len(), before_media, "rejected cycle must not adopt media");
+    assert_eq!(d.plain_text(StoryRef::Part(orig_a)), "orig-a");
+    assert_eq!(d.plain_text(StoryRef::Part(orig_b)), "orig-b");
+}
+
+#[test]
+fn adopt_fragment_fails_closed_on_story_and_byte_budget_and_rolls_back() {
+    // #6257 closeout: exhausting story-count or byte budget during strict adoption returns a typed
+    // error, logs no partial-truncation warning, and rolls back every part and media entry.
+    let mut parts = BTreeMap::new();
+    for id in 1..=3u32 {
+        parts.insert(
+            id,
+            crate::Part {
+                kind: PartKind::TextBox,
+                blocks: vec![para_block(Paragraph::with_text(&format!("Box {id}"), CharProps::default()))],
+                body: Default::default(),
+            },
+        );
+    }
+    let mut top = Paragraph::new();
+    for id in 1..=3u32 {
+        top.insert_object(top.len(), box_shape(Some(id)), &CharProps::default()).unwrap();
+    }
+    let mut media = BTreeMap::new();
+    media.insert("new_media.png".into(), Arc::new(vec![4, 5, 6]));
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media };
+
+    let mut d = doc(&["base"]);
+    let before_parts = d.parts.len();
+    let before_media = d.media.len();
+    let mut story_budget = AdoptBudget::new(2, MAX_PASTED_BOX_BYTES);
+    let (res, warned) = crate::test_log::warnings(|| d.adopt_fragment_with_budget(&frag, &mut story_budget));
+    assert_eq!(res.unwrap_err(), AdoptError::StoryBudgetExceeded { limit: 2 });
+    assert!(warned.is_empty(), "strict budget failure must not warn-and-truncate: {warned:?}");
+    assert_eq!(d.parts.len(), before_parts, "story-budget failure must roll back allocated parts");
+    assert_eq!(d.media.len(), before_media, "story-budget failure must roll back adopted media");
+    assert_eq!(story_budget.stories, 2, "story-budget failure must restore remaining budget");
+
+    // Byte budget fail-closed (a story containing a nested box charges its deep-copied block bytes).
+    let mut big_p = Paragraph::with_text(&"z".repeat(4096), CharProps::default());
+    big_p.insert_object(big_p.len(), box_shape(Some(2)), &CharProps::default()).unwrap();
+    let mut byte_parts = BTreeMap::new();
+    byte_parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(big_p)], body: Default::default() });
+    byte_parts.insert(
+        2,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("leaf", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut byte_top = Paragraph::new();
+    byte_top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let byte_frag = Fragment { blocks: vec![Block::Para(byte_top)], parts: byte_parts, media: BTreeMap::new() };
+    let mut byte_budget = AdoptBudget::new(MAX_PASTED_BOXES, 512);
+    let (res, warned) = crate::test_log::warnings(|| d.adopt_fragment_with_budget(&byte_frag, &mut byte_budget));
+    assert_eq!(res.unwrap_err(), AdoptError::ByteBudgetExceeded { limit: 512 });
+    assert!(warned.is_empty(), "strict byte-budget failure must not warn-and-truncate: {warned:?}");
+    assert_eq!(d.parts.len(), before_parts, "byte-budget failure must roll back allocated parts");
+    assert_eq!(byte_budget.bytes, 512, "byte-budget failure must restore remaining byte budget");
+}
+
+#[test]
+fn validate_textbox_stories_accepts_dag_and_rejects_cycles() {
+    // Shared acyclic DAG (two shapes referencing the same story) is valid and reports exact depth.
+    let mut d = doc(&["base"]);
+    let leaf = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("leaf", CharProps::default()))]);
+    let mut p = Paragraph::new();
+    p.insert_object(0, box_shape(Some(leaf)), &CharProps::default()).unwrap();
+    p.insert_object(p.len(), box_shape(Some(leaf)), &CharProps::default()).unwrap();
+    d.body = vec![para_block(p)];
+    assert_eq!(d.validate_textbox_stories().unwrap(), 1);
+
+    // Self-loop in a disconnected TextBox part is still rejected at the door.
+    let mut self_p = Paragraph::new();
+    self_p.insert_object(0, box_shape(Some(99)), &CharProps::default()).unwrap();
+    d.parts.insert(99, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(self_p)], body: Default::default() });
+    assert_eq!(d.validate_textbox_stories().unwrap_err(), AdoptError::CyclicStoryGraph(99));
+}
+
+#[test]
+fn adopt_fragment_rollback_preserves_deduplicated_preexisting_media() {
+    // Destination already has image1.png = Y and image2.png = X; fragment has image1.png = X
+    // (conflicting key whose bytes deduplicate to pre-existing image2.png) plus a new image3.png = Z.
+    // When strict adoption fails on story budget, rollback must remove image3.png while preserving
+    // both pre-existing image1.png and image2.png.
+    let bytes_y = vec![0xAA, 0xBB, 0xCC];
+    let bytes_x = vec![0x11, 0x22, 0x33];
+    let bytes_z = vec![0x77, 0x88, 0x99];
+
+    let mut d = doc(&["base"]);
+    d.media.insert("image1.png".into(), Arc::new(bytes_y.clone()));
+    d.media.insert("image2.png".into(), Arc::new(bytes_x.clone()));
+
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        1,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("Box", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let mut media = BTreeMap::new();
+    media.insert("image1.png".into(), Arc::new(bytes_x.clone()));
+    media.insert("image3.png".into(), Arc::new(bytes_z));
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media };
+
+    let mut budget = AdoptBudget::new(0, MAX_PASTED_BOX_BYTES);
+    let err = d.adopt_fragment_with_budget(&frag, &mut budget).unwrap_err();
+    assert_eq!(err, AdoptError::StoryBudgetExceeded { limit: 0 });
+    assert_eq!(d.media.get("image1.png").map(|v| v.as_slice()), Some(bytes_y.as_slice()));
+    assert_eq!(d.media.get("image2.png").map(|v| v.as_slice()), Some(bytes_x.as_slice()));
+    assert!(!d.media.contains_key("image3.png"), "rollback must remove newly inserted media");
+    assert_eq!(d.media.len(), 2);
+}
+
+#[test]
+fn validate_textbox_stories_includes_unreferenced_part_depth() {
+    // Body references a leaf textbox (depth 1), while parts also holds an unreferenced 2-story
+    // chain (depth 2). Document::validate_textbox_stories reports the max depth across all parts
+    // (2), while validate_story_graph stays reachable-only (1).
+    let mut d = doc(&["base"]);
+    let leaf = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("leaf", CharProps::default()))]);
+    let mut body_p = Paragraph::new();
+    body_p.insert_object(0, box_shape(Some(leaf)), &CharProps::default()).unwrap();
+    d.body = vec![para_block(body_p)];
+
+    let orphan_inner = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("inner", CharProps::default()))]);
+    let mut orphan_outer_p = Paragraph::new();
+    orphan_outer_p.insert_object(0, box_shape(Some(orphan_inner)), &CharProps::default()).unwrap();
+    let _orphan_outer = d.add_part(PartKind::TextBox, vec![para_block(orphan_outer_p)]);
+
+    assert_eq!(d.validate_textbox_stories().unwrap(), 2);
+    let body_blocks: Vec<Block> = d.body.iter().map(|b| (**b).clone()).collect();
+    assert_eq!(validate_story_graph(&body_blocks, &d.parts).unwrap(), 1);
+}
+
+#[test]
+fn insert_fragment_missing_child_does_not_alias_newly_reserved_part() {
+    // Empty destination: first two newly reserved TextBox parts receive ids 1 and 2.
+    // Fragment has sibling 1 (story 10 -> becomes part 1) and sibling 2 (story 20 -> becomes part 2)
+    // whose nested boxes reference missing ids 1 and 2 (absent from frag.parts). Neither missing
+    // child may fall back to parts reserved during this same paste.
+    let mut d = doc(&[""]);
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        10,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("sibling-one", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut s20_p = Paragraph::with_text("sibling-two", CharProps::default());
+    s20_p.insert_object(s20_p.len(), box_shape(Some(1)), &CharProps::default()).unwrap();
+    s20_p.insert_object(s20_p.len(), box_shape(Some(2)), &CharProps::default()).unwrap();
+    parts.insert(20, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(s20_p)], body: Default::default() });
+
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(10)), &CharProps::default()).unwrap();
+    top.insert_object(top.len(), box_shape(Some(20)), &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media: BTreeMap::new() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+    let body_p = d.body[0].as_para().unwrap();
+    let pasted_ids: Vec<Option<u32>> = body_p.objects.iter().flat_map(|o| o.text_boxes().into_iter().map(Some)).collect();
+    assert_eq!(pasted_ids, vec![Some(1), Some(2)]);
+
+    let part2 = d.parts.get(&2).unwrap();
+    let part2_p = part2.blocks[0].as_para().unwrap();
+    assert!(part2_p.objects.len() == 2, "expected two nested shapes in sibling two");
+    for obj in &part2_p.objects {
+        assert!(obj.text_boxes().is_empty(), "missing child story must stay unset, not alias newly reserved part");
+    }
+}
+
+#[test]
+fn adopt_fragment_does_not_charge_shared_vml_arc_bytes() {
+    // A nested shape carrying a large Arc<VmlShape> shares that payload on clone; strict adoption
+    // must not charge those shared Arc bytes against the copy byte budget.
+    let mut nested = box_shape(Some(2));
+    if let InlineObject::Shape { extra, .. } = &mut nested {
+        extra.vml = Some(Arc::new(crate::connector::VmlShape {
+            before_txbx: "x".repeat(16 * 1024),
+            after_txbx: Some("y".repeat(16 * 1024)),
+            baseline: "b".repeat(4 * 1024),
+            canonical_shell: "c".repeat(16 * 1024),
+        }));
+    }
+    let mut outer_p = Paragraph::with_text("outer", CharProps::default());
+    outer_p.insert_object(outer_p.len(), nested, &CharProps::default()).unwrap();
+    let mut parts = BTreeMap::new();
+    parts.insert(1, crate::Part { kind: PartKind::TextBox, blocks: vec![para_block(outer_p)], body: Default::default() });
+    parts.insert(
+        2,
+        crate::Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("inner", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(top)], parts, media: BTreeMap::new() };
+
+    let mut d = doc(&["base"]);
+    let mut budget = AdoptBudget::new(MAX_PASTED_BOXES, 4 * 1024);
+    let adopted = d.adopt_fragment_with_budget(&frag, &mut budget).expect("shared Arc<VmlShape> must not exhaust 4 KiB budget");
+    assert_eq!(adopted.len(), 1);
 }
 
 /// #6788: splitting a paragraph after its first letters leaves the drop cap on the first
