@@ -873,7 +873,10 @@ fn hovering_a_tracked_change_shows_its_author_and_time() {
     a.run("review.trackChanges", json!({"value": true})).unwrap();
     a.run("text.insert", json!({"text": "Inserted "})).unwrap();
     assert_eq!(a.session.doc.revisions.len(), 1, "one tracked insertion");
+    // A fixed time with no UTC time beside it, as a file's change has, so it shows as written
+    // whatever the machine's zone (`local_time` covers the changes made here).
     a.session.doc.revisions[0].date = "2026-11-20T14:05:00Z".into();
+    a.session.doc.revisions[0].date_utc = None;
     let mut h = window(a);
     let point_at = |h: &mut H, off: usize| {
         let c = h.state_mut().session.layout().caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off }).unwrap();
