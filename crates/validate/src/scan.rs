@@ -1315,7 +1315,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut entity_notes = (false, false);
     // A relationships part's entity-wrapped content is examined by the relationship walk, which reads the
     // expansion (`package::load_rels`); the markup it delivers is not unexamined here.
-    let rels_content_modelled = part.to_ascii_lowercase().ends_with(".rels") && expand_content_entities(text).is_some();
+    let rels_content_modelled = crate::package::is_rels_part(part) && expand_content_entities(text).is_some();
     loop {
         if events >= acc.limits.events {
             acc.note(format!("{part} has more than {} XML events; the rest of the part was not checked", acc.limits.events));

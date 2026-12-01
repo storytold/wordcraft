@@ -1088,7 +1088,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     let mut internal_targets = None;
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
-        if l == "[content_types].xml" || l.ends_with(".rels") {
+        if l == "[content_types].xml" || package::is_rels_part(&e.name) {
             continue;
         }
         if !pkg.content_types.incomplete && !pkg.content_types.has_declaration(&e.name) {
@@ -2518,16 +2518,20 @@ fn fixed_rel_content_type(kind: &str) -> Option<&'static str> {
 /// `word/document.xml`, lowercased). `None` for the package
 /// relationships part (`_rels/.rels`), which has no containing part.
 fn rels_owner_name(rels_name: &str) -> Option<String> {
-    let lower = rels_name.to_ascii_lowercase();
-    let (dir, file) = match lower.rsplit_once("/_rels/") {
-        Some((d, f)) => (d, f),
-        None => ("", lower.strip_prefix("_rels/")?),
+    let lower = rels_name.trim_start_matches('/').to_ascii_lowercase();
+    let (dir, file) = lower.rsplit_once('/')?;
+    let (owner_dir, parent) = match dir.rsplit_once('/') {
+        Some((d, p)) => (d, p),
+        None => ("", dir),
     };
+    if parent != "_rels" {
+        return None;
+    }
     let owner_file = file.strip_suffix(".rels")?;
     if owner_file.is_empty() {
         return None;
     }
-    Some(if dir.is_empty() { owner_file.to_string() } else { format!("{dir}/{owner_file}") })
+    Some(if owner_dir.is_empty() { owner_file.to_string() } else { format!("{owner_dir}/{owner_file}") })
 }
 
 /// Per-part consumption evidence; no caller reconstructs completeness with a parallel ledger.
