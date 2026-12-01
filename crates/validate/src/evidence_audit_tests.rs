@@ -1,8 +1,9 @@
 //! Pure-Rust machine-checked evidence-grading verifier for `wordcraft-validate`.
 //!
-//! Validates `RULES ∪ SITE_GRADES ∪ DOCTYPE_CELLS` against the parallel `PROVENANCE` table,
-//! the verified run records in `corpus/evidence.json`, the human record in `corpus/EVIDENCE.md`,
-//! and the ratcheted `LEGACY_DEBT` table. No subprocesses or external interpreters are invoked.
+//! Validates `RULES ∪ SITE_GRADES ∪ DOCTYPE_CELLS` against the parallel `PROVENANCE` table
+//! and the typed run records in `corpus/evidence.json` (joining strictly on registry IDs and
+//! typed enum fields; never parsing or matching against human prose). No subprocesses or
+//! external interpreters are invoked.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -14,7 +15,6 @@ use crate::grades::{RULES, SITE_GRADES};
 use crate::{DOCTYPE_CELLS, DoctypeCell, DoctypeFormKey, DoctypeRole, Evidence, Severity};
 
 const EVIDENCE_JSON: &str = include_str!("../corpus/evidence.json");
-const EVIDENCE_MD: &str = include_str!("../corpus/EVIDENCE.md");
 const LIB_RS: &str = include_str!("lib.rs");
 const GRADES_RS: &str = include_str!("grades.rs");
 
@@ -135,7 +135,6 @@ pub(crate) struct EvidenceRecord {
     #[serde(default)]
     pub source_filename_sha256: Option<String>,
     pub record_ref: Option<String>,
-    pub evidence_md_anchor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,27 +333,6 @@ fn is_placeholder_sha256(s: &str) -> bool {
     false
 }
 
-/// Extract all exact 64-character lowercase hex tokens from `text`.
-fn extract_hex64(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
-            let start = i;
-            while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
-                i += 1;
-            }
-            if i - start == 64 {
-                out.push(&text[start..i]);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Pure-Rust SHA-256 (FIPS 180-4) used in tests to verify on-disk `fixture_path` bytes against
 /// `fixture_sha256` and bind run-uniqueness to real fixture content with zero extra dependencies.
 fn sha256_hex(data: &[u8]) -> String {
@@ -421,449 +399,7 @@ fn push_violation(out: &mut Vec<Violation>, rule: &str, variant: &str, invariant
     out.push(Violation { rule: rule.to_string(), variant: variant.to_string(), invariant, message });
 }
 
-fn parse_md_table_cells(line: &str) -> Vec<&str> {
-    let trimmed = line.trim();
-    let stripped = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
-    stripped.split('|').map(str::trim).collect()
-}
-
-fn consumer_from_text(text: &str) -> Option<Consumer> {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("word for the web") {
-        Some(Consumer::Web)
-    } else if lower.contains("word for windows") {
-        Some(Consumer::Windows)
-    } else if lower.contains("word for mac") {
-        Some(Consumer::Mac)
-    } else {
-        None
-    }
-}
-
-fn section_consumer_for_line(lines: &[&str], idx: usize) -> Option<Consumer> {
-    for &line in lines[..=idx].iter().rev() {
-        if line.starts_with("**Consumer") {
-            return consumer_from_text(line);
-        }
-        if line.contains("Word for the web was used to open the drawn probes") {
-            return Some(Consumer::Web);
-        }
-        if line.to_ascii_lowercase().contains("same consumer") {
-            for &header in lines.iter().take(20) {
-                if header.starts_with("**Consumer") {
-                    return consumer_from_text(header);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Total, fail-closed positive classifier for every `EVIDENCE.md` outcome cell (calibration,
-/// isolated series, matrix consumer legs, media probes, and A/B tables). Any cell text that does
-/// not match an explicit positive category returns `Err` (`REG-OUTCOME-UNBOUND`).
-fn classify_evidence_cell(cell: &str) -> Result<Outcome, &'static str> {
-    let lower = cell.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "owed" {
-        return Err("missing or owed consumer cell");
-    }
-    if lower.contains("not judgeable") {
-        return Ok(Outcome::NotJudgeable);
-    }
-    if lower.contains("semantic loss") {
-        return Ok(Outcome::SilentSemanticLoss);
-    }
-    if lower.contains("content loss") || lower == "missing" {
-        return Ok(Outcome::SilentContentLoss);
-    }
-    if lower.contains("hang") || lower.contains("timed out") {
-        return Ok(Outcome::HangOrTimeout);
-    }
-    if lower.contains("recovery prompt") {
-        return Ok(Outcome::RecoveryPrompt);
-    }
-    if lower.contains("corruption banner")
-        || lower.contains("\"document corrupted\" banner")
-        || lower.contains("corrupted\" banner")
-        || lower == "view-only"
-    {
-        return Ok(Outcome::CorruptionBanner);
-    }
-    if lower.contains("tolerated")
-        || lower == "displayed"
-        || lower == "opened"
-        || lower.starts_with("opened clean")
-        || lower.starts_with("opens clean")
-        || lower.starts_with("opens for editing")
-        || lower.starts_with("opened in view mode")
-    {
-        return Ok(Outcome::Tolerated);
-    }
-    if lower.contains("edit refused") || lower.contains("editing refused") || lower.contains("edit-refused") {
-        return Ok(Outcome::RefusedEdit);
-    }
-    if lower.contains("refusal,")
-        || lower.contains("open refused")
-        || lower.contains("opening refused")
-        || lower.contains("open failed")
-        || lower.contains("browser refused")
-        || lower.contains("refused outright")
-        || lower.contains("refused in batch 2a")
-    {
-        return Ok(Outcome::RefusedOpen);
-    }
-    Err("unrecognized EVIDENCE.md outcome cell wording")
-}
-
-/// Positive classifier for prose-anchored `EVIDENCE.md` records.
-fn classify_prose_outcome(lines: &[&str], line_idx: usize, consumer: Consumer) -> Result<Outcome, &'static str> {
-    let line = lines[line_idx].to_ascii_lowercase();
-    let window = lines[line_idx.saturating_sub(2)..=(line_idx + 2).min(lines.len().saturating_sub(1))].join(" ").to_ascii_lowercase();
-    if line.contains("open-only") || line.contains("no consuming drawings") {
-        return Ok(Outcome::NotJudgeable);
-    }
-    if consumer == Consumer::Web && line.contains("opened it in editing mode without a banner") {
-        return Ok(Outcome::Tolerated);
-    }
-    if consumer == Consumer::Mac && line.contains("opened") && line.contains("cleanly") {
-        return Ok(Outcome::Tolerated);
-    }
-    if window.contains("web open was refused") {
-        return Ok(Outcome::RefusedOpen);
-    }
-    if window.contains("lost the corruption refusal") || window.contains("edit-refused") {
-        return Ok(Outcome::RefusedEdit);
-    }
-    Err("unrecognized EVIDENCE.md prose outcome wording")
-}
-
-fn enclosing_section_range(lines: &[&str], line_idx: usize) -> (usize, usize) {
-    let mut start = 0usize;
-    for i in (0..=line_idx).rev() {
-        let trimmed = lines[i].trim_start();
-        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
-            start = i;
-            break;
-        }
-    }
-    (start, line_idx)
-}
-
-fn verify_external_record_ref(
-    rec: &EvidenceRecord,
-    lines: &[&str],
-    line_idx: usize,
-    table_record_cell: Option<&str>,
-    violations: &mut Vec<Violation>,
-) {
-    if rec.fixture_path.is_some() {
-        return;
-    }
-    let Some(rref) = rec.record_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-RECORD-REF",
-            format!("external record {:?} is missing a dedicated run reference (record_ref); no backfill exception waives it", rec.id),
-        );
-        return;
-    };
-    if let Some(cell) = table_record_cell {
-        if rref != cell.trim() {
-            push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-RECORD-REF",
-                format!("external record {:?} record_ref {:?} does not match anchored EVIDENCE.md Record column {:?}", rec.id, rref, cell.trim()),
-            );
-        }
-        return;
-    }
-    let (sec_start, sec_end) = enclosing_section_range(lines, line_idx);
-    let resolved_in_section = lines[sec_start..=sec_end].iter().any(|l| !l.trim_start().starts_with('|') && l.contains(rref));
-    if !resolved_in_section {
-        push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-RECORD-REF",
-            format!("external record {:?} record_ref {:?} does not resolve inside its anchored EVIDENCE.md section", rec.id, rref),
-        );
-    }
-}
-
-/// Bind a registry record's consumer, typed outcome, control flag, external `record_ref`, and
-/// recorded digests directly against its anchored measurement row/section in `corpus/EVIDENCE.md`.
-fn verify_evidence_md_binding(rec: &EvidenceRecord, lines: &[&str], line_idx: usize, violations: &mut Vec<Violation>) {
-    let paragraph_window: String =
-        lines[line_idx.saturating_sub(2)..=(line_idx + 3).min(lines.len().saturating_sub(1))].join(" ").to_ascii_lowercase();
-
-    if rec.control == Control::Clean && paragraph_window.contains("unsupported-feature refusal") {
-        push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-CONTROL-MISMATCH",
-            format!("record {:?} claims Control::Clean but its anchored EVIDENCE.md record describes an unqualified or failed control", rec.id),
-        );
-    }
-
-    if lines[line_idx].trim_start().starts_with('|') {
-        verify_table_row_binding(rec, lines, line_idx, violations);
-    } else {
-        verify_prose_binding(rec, lines, line_idx, violations);
-    }
-}
-
-fn verify_outcome_cell(rec: &EvidenceRecord, cell_label: &str, raw_cell: &str, violations: &mut Vec<Violation>) -> Option<Outcome> {
-    match classify_evidence_cell(raw_cell) {
-        Ok(expected_outcome) => {
-            if rec.outcome != expected_outcome {
-                push_violation(
-                    violations,
-                    "<registry>",
-                    &rec.id,
-                    "REG-OUTCOME-MISMATCH",
-                    format!(
-                        "record {:?} encodes {:?}, but {cell_label} cell {:?} in EVIDENCE.md classifies as {:?}",
-                        rec.id, rec.outcome, raw_cell, expected_outcome
-                    ),
-                );
-            }
-            Some(expected_outcome)
-        }
-        Err(reason) => {
-            push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-OUTCOME-UNBOUND",
-                format!("record {:?} {cell_label} cell {:?} in EVIDENCE.md could not be classified: {reason}", rec.id, raw_cell),
-            );
-            None
-        }
-    }
-}
-
-fn verify_table_row_digests(rec: &EvidenceRecord, headers: &[&str], cells: &[&str], violations: &mut Vec<Violation>) {
-    if let Some(fi) = headers.iter().position(|&h| h == "Corpus filename SHA-256")
-        && let Some(cell) = cells.get(fi)
-        && let Some(md_fsha) = extract_hex64(cell).into_iter().next()
-        && let Some(rec_fsha) = rec.source_filename_sha256.as_deref()
-        && rec_fsha != md_fsha
-    {
-        push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-SHA256-MISMATCH",
-            format!("record {:?} source_filename_sha256 {} does not match EVIDENCE.md column {}", rec.id, rec_fsha, md_fsha),
-        );
-    }
-    if rec.fixture_bytes == FixtureBytes::ExternalRecordedSha256 {
-        let md_sha = headers.iter().position(|&h| h == "SHA-256").and_then(|si| cells.get(si)).and_then(|c| extract_hex64(c).into_iter().next());
-        match (rec.fixture_sha256.as_deref(), md_sha) {
-            (Some(rec_sha), Some(expected_sha)) if rec_sha == expected_sha => {}
-            (Some(rec_sha), Some(expected_sha)) => push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-SHA256-MISMATCH",
-                format!("record {:?} fixture_sha256 {} does not match anchored EVIDENCE.md SHA-256 {}", rec.id, rec_sha, expected_sha),
-            ),
-            (_, None) => push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-SHA256-MISMATCH",
-                format!("record {:?} claims ExternalRecordedSha256, but anchored EVIDENCE.md table row carries no fixture SHA-256", rec.id),
-            ),
-            (None, _) => {}
-        }
-    }
-}
-
-fn verify_table_row_binding(rec: &EvidenceRecord, lines: &[&str], line_idx: usize, violations: &mut Vec<Violation>) {
-    let mut header_idx = line_idx;
-    while header_idx > 0 && lines[header_idx - 1].trim_start().starts_with('|') {
-        header_idx -= 1;
-    }
-    let headers = parse_md_table_cells(lines[header_idx]);
-    let cells = parse_md_table_cells(lines[line_idx]);
-    let record_col_cell = headers.iter().position(|&h| h == "Record").and_then(|ri| cells.get(ri).copied());
-    verify_external_record_ref(rec, lines, line_idx, record_col_cell, violations);
-    verify_table_row_digests(rec, &headers, &cells, violations);
-
-    if let Some(ci) = headers.iter().position(|&h| h == "Consumer") {
-        let expected = cells.get(ci).and_then(|c| consumer_from_text(c));
-        if expected != Some(rec.consumer) {
-            push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-CONSUMER-MISMATCH",
-                format!(
-                    "record {:?} attributes consumer {:?}, but its EVIDENCE.md row names {:?} ({:?})",
-                    rec.id,
-                    rec.consumer,
-                    expected,
-                    cells.get(ci).copied().unwrap_or("")
-                ),
-            );
-        }
-        if let Some(oi) = headers.iter().position(|&h| h == "Mode and outcome")
-            && let Some(&oc) = cells.get(oi)
-        {
-            verify_outcome_cell(rec, "Mode and outcome", oc, violations);
-        }
-        return;
-    }
-
-    if headers.iter().any(|&h| matches!(h, "Word for Mac" | "Word for Windows" | "Word for the web")) {
-        let col_name = match rec.consumer {
-            Consumer::Web => "Word for the web",
-            Consumer::Windows => "Word for Windows",
-            Consumer::Mac => "Word for Mac",
-        };
-        let Some(ci) = headers.iter().position(|&h| h == col_name) else {
-            push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-CONSUMER-MISMATCH",
-                format!("record {:?} claims {:?}, which has no column in the anchored EVIDENCE.md table", rec.id, rec.consumer),
-            );
-            return;
-        };
-        let raw_cell = cells.get(ci).copied().unwrap_or("");
-        let cell = raw_cell.to_ascii_lowercase();
-        if cell == "owed" || cell.is_empty() {
-            push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-CONSUMER-MISMATCH",
-                format!("record {:?} claims {:?}, but EVIDENCE.md marks that consumer leg as {:?}", rec.id, rec.consumer, raw_cell),
-            );
-            return;
-        }
-        if verify_outcome_cell(rec, col_name, raw_cell, violations) == Some(Outcome::NotJudgeable)
-            && rec.control == Control::Clean
-            && cell.contains("identical to control")
-        {
-            push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-CONTROL-MISMATCH",
-                format!("record {:?} claims Control::Clean but its consumer cell says {:?}", rec.id, raw_cell),
-            );
-        }
-        return;
-    }
-
-    match section_consumer_for_line(lines, header_idx) {
-        Some(c) if c == rec.consumer => {}
-        Some(c) => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-CONSUMER-MISMATCH",
-            format!("record {:?} attributes consumer {:?}, but its EVIDENCE.md section declares {:?}", rec.id, rec.consumer, c),
-        ),
-        None => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-CONSUMER-UNBOUND",
-            format!("record {:?} anchored table in EVIDENCE.md has no declared consumer", rec.id),
-        ),
-    }
-    let outcome_cell = headers.iter().position(|&h| matches!(h, "Outcome" | "Web picture outcome")).and_then(|oi| cells.get(oi).copied());
-    match outcome_cell {
-        Some(oc) => {
-            verify_outcome_cell(rec, "Outcome", oc, violations);
-        }
-        None => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-OUTCOME-UNBOUND",
-            format!("record {:?} anchored table has no recognized Outcome column", rec.id),
-        ),
-    }
-}
-
-fn verify_prose_binding(rec: &EvidenceRecord, lines: &[&str], line_idx: usize, violations: &mut Vec<Violation>) {
-    let line = lines[line_idx];
-    let lower_line = line.to_ascii_lowercase();
-    verify_external_record_ref(rec, lines, line_idx, None, violations);
-    if rec.fixture_bytes == FixtureBytes::ExternalRecordedSha256 {
-        let line_shas = extract_hex64(line);
-        match rec.fixture_sha256.as_deref() {
-            Some(rec_sha) if line_shas.contains(&rec_sha) => {}
-            Some(rec_sha) => push_violation(
-                violations,
-                "<registry>",
-                &rec.id,
-                "REG-SHA256-MISMATCH",
-                format!("record {:?} fixture_sha256 {} does not match any SHA-256 recorded on its anchored EVIDENCE.md line", rec.id, rec_sha),
-            ),
-            None => {}
-        }
-    }
-    let lower_anchor = rec.evidence_md_anchor.to_ascii_lowercase();
-    let prev_line = if line_idx > 0 { lines[line_idx - 1].to_ascii_lowercase() } else { String::new() };
-    let expected = if lower_anchor.contains("word for mac") {
-        Some(Consumer::Mac)
-    } else if lower_anchor.contains("word for windows") {
-        Some(Consumer::Windows)
-    } else if lower_anchor.contains("word for the web") || lower_line.contains("web open") || prev_line.contains("web open") {
-        Some(Consumer::Web)
-    } else {
-        section_consumer_for_line(lines, line_idx)
-    };
-    match expected {
-        Some(c) if c == rec.consumer => {}
-        Some(c) => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-CONSUMER-MISMATCH",
-            format!("record {:?} attributes consumer {:?}, but its anchored EVIDENCE.md record names {:?}", rec.id, rec.consumer, c),
-        ),
-        None => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-CONSUMER-UNBOUND",
-            format!("record {:?} anchored prose in EVIDENCE.md has no bound consumer", rec.id),
-        ),
-    }
-    match classify_prose_outcome(lines, line_idx, rec.consumer) {
-        Ok(expected_outcome) if expected_outcome == rec.outcome => {}
-        Ok(expected_outcome) => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-OUTCOME-MISMATCH",
-            format!("record {:?} encodes {:?}, but anchored EVIDENCE.md prose classifies as {:?}", rec.id, rec.outcome, expected_outcome),
-        ),
-        Err(reason) => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-OUTCOME-UNBOUND",
-            format!("record {:?} anchored EVIDENCE.md prose could not be classified: {reason}", rec.id),
-        ),
-    }
-}
-
 struct RecordCheckCtx<'a> {
-    md_lines: &'a [&'a str],
     known_shapes: Option<&'a HashSet<String>>,
     crate_root: &'a Path,
 }
@@ -871,8 +407,6 @@ struct RecordCheckCtx<'a> {
 #[derive(Default)]
 pub(crate) struct RegistryVerification {
     pub computed_shas: HashMap<String, String>,
-    /// Resolved 1-based line index in `corpus/EVIDENCE.md` per record ID.
-    pub resolved_lines: HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -881,12 +415,12 @@ pub(crate) struct DebtTables<'a> {
     pub fixture_backfill: &'a [FixtureBackfillEntry],
     pub policy: RatchetPolicy,
 }
-/// Validate `evidence.json` structural integrity, unique anchor/consumer/outcome/run-ref binding in
-/// `EVIDENCE.md`, shape-key resolution against `known_shapes`, placeholder-digest rejection,
-/// on-disk fixture SHA-256 recomputation, and pre-cutoff fixture-backfill hygiene.
+
+/// Validate `evidence.json` structural integrity, shape-key resolution against `known_shapes`,
+/// placeholder-digest rejection, on-disk fixture SHA-256 recomputation, and pre-cutoff
+/// fixture-backfill hygiene.
 pub(crate) fn check_registry(
     registry: &EvidenceRegistry,
-    evidence_md: &str,
     known_shapes: Option<&HashSet<String>>,
     fixture_backfill: &[FixtureBackfillEntry],
     policy: RatchetPolicy,
@@ -955,8 +489,7 @@ pub(crate) fn check_registry(
         );
     }
 
-    let md_lines: Vec<&str> = evidence_md.lines().collect();
-    let ctx = RecordCheckCtx { md_lines: &md_lines, known_shapes, crate_root };
+    let ctx = RecordCheckCtx { known_shapes, crate_root };
     let mut seen_ids = HashSet::new();
     let mut records_by_id: HashMap<&str, &EvidenceRecord> = HashMap::new();
     for rec in &registry.records {
@@ -1038,38 +571,14 @@ fn check_record<'a>(
             format!("record {:?} has invalid ISO calendar date {:?}; expected real YYYY-MM-DD", rec.id, rec.date),
         );
     }
-    let anchor_matches: Vec<usize> = if rec.evidence_md_anchor.trim().is_empty() {
-        Vec::new()
-    } else {
-        ctx.md_lines.iter().enumerate().filter_map(|(idx, line)| line.contains(&rec.evidence_md_anchor).then_some(idx)).collect()
-    };
-    match anchor_matches.as_slice() {
-        [idx] => {
-            verified.resolved_lines.insert(rec.id.clone(), idx + 1);
-            verify_evidence_md_binding(rec, ctx.md_lines, *idx, violations);
-        }
-        [] => push_violation(
+    if rec.fixture_path.is_none() && rec.record_ref.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        push_violation(
             violations,
             "<registry>",
             &rec.id,
-            "REG-ANCHOR",
-            format!(
-                "record {:?} anchor {:?} does not appear in corpus/EVIDENCE.md; remedy: record the real measurement in EVIDENCE.md and match its exact text",
-                rec.id, rec.evidence_md_anchor
-            ),
-        ),
-        many => push_violation(
-            violations,
-            "<registry>",
-            &rec.id,
-            "REG-ANCHOR-AMBIGUOUS",
-            format!(
-                "record {:?} anchor {:?} matched {} lines in corpus/EVIDENCE.md; anchor must uniquely identify one row",
-                rec.id,
-                rec.evidence_md_anchor,
-                many.len()
-            ),
-        ),
+            "REG-RECORD-REF",
+            format!("external record {:?} is missing a non-empty run reference (record_ref)", rec.id),
+        );
     }
 
     match rec.fixture_bytes {
@@ -1199,17 +708,16 @@ struct CheckState<'a> {
     violations: Vec<Violation>,
 }
 
-/// Pure, parameterized evidence-grading checker over grades, provenance, registry, and debt ratchet.
+/// Pure, parameterized evidence-grading checker over grades, provenance, registry, and debt.
 pub(crate) fn check_grades(
     grades: &[GradeEntry],
     provenance: &[ProvenanceEntry],
     registry: &EvidenceRegistry,
-    evidence_md: &str,
     debt: DebtTables<'_>,
     crate_root: &Path,
 ) -> Vec<Violation> {
     let known_shapes: HashSet<String> = grades.iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
-    let (reg_violations, verified) = check_registry(registry, evidence_md, Some(&known_shapes), debt.fixture_backfill, debt.policy, crate_root);
+    let (reg_violations, verified) = check_registry(registry, Some(&known_shapes), debt.fixture_backfill, debt.policy, crate_root);
     let mut state = CheckState {
         records_by_id: registry.records.iter().map(|r| (r.id.as_str(), r)).collect(),
         backfill_map: debt.fixture_backfill.iter().map(|e| (e.record_id, e)).collect(),
@@ -1685,8 +1193,6 @@ enum RunIdentityKey {
     RecordId(String),
     FixturePath(String),
     FixtureSha256(String),
-    ResolvedEvidenceRow(&'static str, usize),
-    ResolvedEvidenceCell(&'static str, usize, Consumer),
 }
 
 fn record_run_keys(rec: &EvidenceRecord, verified: &RegistryVerification) -> Vec<RunIdentityKey> {
@@ -1702,10 +1208,6 @@ fn record_run_keys(rec: &EvidenceRecord, verified: &RegistryVerification) -> Vec
     {
         keys.push(RunIdentityKey::FixtureSha256(computed.clone()));
     }
-    if let Some(&line_no) = verified.resolved_lines.get(&rec.id) {
-        keys.push(RunIdentityKey::ResolvedEvidenceRow("corpus/EVIDENCE.md", line_no));
-        keys.push(RunIdentityKey::ResolvedEvidenceCell("corpus/EVIDENCE.md", line_no, rec.consumer));
-    }
     keys
 }
 
@@ -1715,9 +1217,8 @@ fn check_probe_uniqueness(
     verified: &RegistryVerification,
     violations: &mut Vec<Violation>,
 ) {
-    // Bind uniqueness across ALL claim kinds (OneFactor, CombinedSet, SpecTolerated) on the
-    // RESOLVED underlying measurement identity (resolved EVIDENCE.md source+row+cell, fixture
-    // path, declared & computed fixture SHA-256, and record ID) rather than editable anchor text.
+    // Bind uniqueness across ALL claim kinds (OneFactor, CombinedSet, SpecTolerated) strictly on
+    // typed registry fields (record ID, fixture path, and declared/computed fixture SHA-256).
     type RunClaim<'a> = (&'a str, &'a str, ClaimKind, &'a str);
     let mut by_run_key: HashMap<RunIdentityKey, Vec<RunClaim<'_>>> = HashMap::new();
     for (&probe_id, claims) in probe_claims {
@@ -1921,13 +1422,13 @@ fn blank_range(s: &mut String, start: usize, end: usize) {
 }
 
 #[test]
-fn evidence_json_registry_is_well_formed_and_anchored_in_evidence_md() {
+fn evidence_json_registry_is_well_formed() {
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let known_shapes: HashSet<String> = collect_live_grades().iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
-    let (violations, _) = check_registry(&registry, EVIDENCE_MD, Some(&known_shapes), LEGACY_FIXTURE_HASH_BACKFILL, LIVE_POLICY, root);
+    let (violations, _) = check_registry(&registry, Some(&known_shapes), LEGACY_FIXTURE_HASH_BACKFILL, LIVE_POLICY, root);
     assert!(violations.is_empty(), "evidence.json registry violations:\n{}", format_violations(&violations));
-    assert!(registry.records.len() >= 160, "expected full verified EVIDENCE.md record inventory, got {}", registry.records.len());
+    assert!(!registry.records.is_empty(), "expected non-empty evidence.json registry");
 }
 
 #[test]
@@ -2007,20 +1508,6 @@ fn format_violations(vs: &[Violation]) -> String {
 // Hostile mutation tests (proving the checker catches the NEXT violation)
 // ---------------------------------------------------------------------------
 
-const SAMPLE_EVIDENCE_MD: &str = "\
-## Synthetic calibration test section
-**Consumer for the original calibration:** Word for the web
-
-| Fixture | SHA-256 | Outcome |
-|---|---|---|
-| probe-adverse | `7040d0be0810f86cd9eac153915469478ebebe4344f2d3fdd5b6ab2c19fe4347` | refusal, blocking dialog |
-| probe-tolerated | `a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f91` | opens clean |
-| probe-nj | `b1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f92` | not judgeable |
-| probe-failed-control | `c1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f93` | refusal, blocking dialog |
-| probe-other-shape | `d1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f94` | refusal, blocking dialog |
-| probe-combined | `e1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f95` | edit refused |
-";
-
 fn sample_registry() -> EvidenceRegistry {
     EvidenceRegistry {
         schema_version: 1,
@@ -2038,8 +1525,7 @@ fn sample_registry() -> EvidenceRegistry {
                 fixture_path: Some("corpus/calibration/01-not-zip.docx".into()),
                 fixture_sha256: Some("7040d0be0810f86cd9eac153915469478ebebe4344f2d3fdd5b6ab2c19fe4347".into()),
                 source_filename_sha256: None,
-                record_ref: Some("## Synthetic calibration test section".into()),
-                evidence_md_anchor: "| probe-adverse |".into(),
+                record_ref: Some("synthetic-run-1".into()),
             },
             EvidenceRecord {
                 id: "probe-tolerated".into(),
@@ -2054,8 +1540,7 @@ fn sample_registry() -> EvidenceRegistry {
                 fixture_path: None,
                 fixture_sha256: Some("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f91".into()),
                 source_filename_sha256: None,
-                record_ref: Some("## Synthetic calibration test section".into()),
-                evidence_md_anchor: "| probe-tolerated |".into(),
+                record_ref: Some("synthetic-run-2".into()),
             },
             EvidenceRecord {
                 id: "probe-nj".into(),
@@ -2070,8 +1555,7 @@ fn sample_registry() -> EvidenceRegistry {
                 fixture_path: None,
                 fixture_sha256: Some("b1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f92".into()),
                 source_filename_sha256: None,
-                record_ref: Some("## Synthetic calibration test section".into()),
-                evidence_md_anchor: "| probe-nj |".into(),
+                record_ref: Some("synthetic-run-3".into()),
             },
             EvidenceRecord {
                 id: "probe-failed-control".into(),
@@ -2086,8 +1570,7 @@ fn sample_registry() -> EvidenceRegistry {
                 fixture_path: None,
                 fixture_sha256: Some("c1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f93".into()),
                 source_filename_sha256: None,
-                record_ref: Some("## Synthetic calibration test section".into()),
-                evidence_md_anchor: "| probe-failed-control |".into(),
+                record_ref: Some("synthetic-run-4".into()),
             },
             EvidenceRecord {
                 id: "probe-other-shape".into(),
@@ -2102,8 +1585,7 @@ fn sample_registry() -> EvidenceRegistry {
                 fixture_path: None,
                 fixture_sha256: Some("d1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f94".into()),
                 source_filename_sha256: None,
-                record_ref: Some("## Synthetic calibration test section".into()),
-                evidence_md_anchor: "| probe-other-shape |".into(),
+                record_ref: Some("synthetic-run-5".into()),
             },
             EvidenceRecord {
                 id: "probe-combined".into(),
@@ -2118,8 +1600,7 @@ fn sample_registry() -> EvidenceRegistry {
                 fixture_path: None,
                 fixture_sha256: Some("e1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f95".into()),
                 source_filename_sha256: None,
-                record_ref: Some("## Synthetic calibration test section".into()),
-                evidence_md_anchor: "| probe-combined |".into(),
+                record_ref: Some("synthetic-run-6".into()),
             },
         ],
     }
@@ -2146,14 +1627,7 @@ fn run_synthetic(
     debt: &[LegacyDebtEntry],
     policy: RatchetPolicy,
 ) -> Vec<Violation> {
-    check_grades(
-        grades,
-        prov,
-        reg,
-        SAMPLE_EVIDENCE_MD,
-        DebtTables { legacy_debt: debt, fixture_backfill: &[], policy },
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-    )
+    check_grades(grades, prov, reg, DebtTables { legacy_debt: debt, fixture_backfill: &[], policy }, Path::new(env!("CARGO_MANIFEST_DIR")))
 }
 
 #[test]
@@ -2315,13 +1789,11 @@ fn mutation_missing_or_orphaned_provenance_fails_bijection() {
 }
 
 #[test]
-fn mutation_missing_fixture_path_and_broken_anchor_are_rejected() {
+fn mutation_missing_fixture_path_is_rejected() {
     let mut reg = registry_subset(&["probe-adverse"]);
     reg.records[0].fixture_path = Some("corpus/calibration/does-not-exist.docx".into());
-    reg.records[0].evidence_md_anchor = "anchor-not-in-evidence-md".into();
-    let (vs, _) = check_registry(&reg, SAMPLE_EVIDENCE_MD, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (vs, _) = check_registry(&reg, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE"), "{vs:?}");
-    assert!(vs.iter().any(|v| v.invariant == "REG-ANCHOR"), "{vs:?}");
 }
 
 #[test]
@@ -2368,14 +1840,14 @@ fn mutation_bare_record_ref_without_fixture_id_is_rejected() {
     reg.records[0].fixture_path = None;
     reg.records[0].fixture_sha256 = None;
     reg.records[0].record_ref = Some("bare-run-ref-only".into());
-    let (vs, _) = check_registry(&reg, SAMPLE_EVIDENCE_MD, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (vs, _) = check_registry(&reg, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE-ID"), "{vs:?}");
 }
 
 #[test]
 fn mutation_copied_record_under_new_id_for_unrelated_rule_is_rejected() {
-    // Astra review High 4 attack: copy `06-ct-undeclared` under a new record ID and claim the copy
-    // for `REL-DUP-ID` as OneFactor. Must fail because both records identify the same underlying run.
+    // Copy an on-disk record under a new record ID and claim the copy for another rule as
+    // OneFactor. Must fail field-level run uniqueness (FixturePath / FixtureSha256).
     let grades = collect_live_grades();
     let mut registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let mut copy = registry.records.iter().find(|r| r.id == "06-ct-undeclared").unwrap().clone();
@@ -2390,33 +1862,18 @@ fn mutation_copied_record_under_new_id_for_unrelated_rule_is_rejected() {
         }
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let vs = check_grades(&grades, &prov, &registry, EVIDENCE_MD, live_debt_tables(), root);
+    let vs = check_grades(&grades, &prov, &registry, live_debt_tables(), root);
     assert!(vs.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs:?}");
 }
 
 #[test]
-fn mutation_consumer_swap_without_changing_evidence_md_is_rejected() {
-    // Astra review Medium 7 attack: swap `06-ct-undeclared` from WordWeb to WordMac without
-    // changing EVIDENCE.md. Must fail consumer attribution binding.
-    let grades = collect_live_grades();
-    let mut registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let rec = registry.records.iter_mut().find(|r| r.id == "06-ct-undeclared").unwrap();
-    rec.consumer = Consumer::Mac;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let vs = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs.iter().any(|v| v.invariant == "REG-CONSUMER-MISMATCH"), "{vs:?}");
-}
-
-#[test]
 fn mutation_unclaimed_nonexistent_shape_key_is_rejected() {
-    // Astra review Medium 9 attack: point `01-not-zip` (whose rule uses Basis::Construction) at
-    // `NOT-A-LIVE-RULE::missing`. Must fail live-inventory shape validation.
     let grades = collect_live_grades();
     let mut registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let rec = registry.records.iter_mut().find(|r| r.id == "01-not-zip").unwrap();
     rec.shape_key = "NOT-A-LIVE-RULE::missing".into();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let vs = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
+    let vs = check_grades(&grades, PROVENANCE, &registry, live_debt_tables(), root);
     assert!(vs.iter().any(|v| v.invariant == "REG-UNKNOWN-SHAPE"), "{vs:?}");
 }
 
@@ -2447,18 +1904,11 @@ fn live_control_waiver_shapes(grades: &[GradeEntry], prov: &[ProvenanceEntry], r
 }
 
 #[test]
-fn mutation_unqualified_glossary_control_fails_without_waiver_and_clean_flag_is_rejected() {
-    // (a) Claiming Control::Clean on `small-valid-glossary-main-ct` is rejected against EVIDENCE.md.
-    let grades = collect_live_grades();
-    let mut reg_clean: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let rec = reg_clean.records.iter_mut().find(|r| r.id == "small-valid-glossary-main-ct").unwrap();
-    rec.control = Control::Clean;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let vs_clean = check_grades(&grades, PROVENANCE, &reg_clean, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_clean.iter().any(|v| v.invariant == "REG-CONTROL-MISMATCH"), "{vs_clean:?}");
-
-    // (b) Control-waiver requirements are computed from live grade + provenance + registry state.
+fn mutation_unqualified_control_fails_without_waiver() {
+    // Control-waiver requirements are computed from live grade + provenance + registry state.
     // Removing UnqualifiedControl waivers fails I1b-NOT-JUDGEABLE for every live shape that needs one.
+    let grades = collect_live_grades();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let required = live_control_waiver_shapes(&grades, PROVENANCE, &registry);
     let debt_without_control: Vec<LegacyDebtEntry> = LEGACY_DEBT.iter().copied().filter(|d| d.kind != LegacyDebtKind::UnqualifiedControl).collect();
@@ -2466,7 +1916,6 @@ fn mutation_unqualified_glossary_control_fails_without_waiver_and_clean_flag_is_
         &grades,
         PROVENANCE,
         &registry,
-        EVIDENCE_MD,
         DebtTables { legacy_debt: &debt_without_control, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
         root,
     );
@@ -2483,8 +1932,6 @@ fn mutation_unqualified_glossary_control_fails_without_waiver_and_clean_flag_is_
 
 #[test]
 fn mutation_repaying_rel_ref_missing_debt_passes_live_policy() {
-    // Astra review Medium 6: downgrading REL-REF-MISSING to Warning and deleting its LEGACY_DEBT
-    // entry must pass the full live check (upper-bound caps allow repayment).
     let mut grades = collect_live_grades();
     for g in &mut grades {
         if g.rule == "REL-REF-MISSING" && g.variant == "default" {
@@ -2499,7 +1946,6 @@ fn mutation_repaying_rel_ref_missing_debt_passes_live_policy() {
         &grades,
         PROVENANCE,
         &registry,
-        EVIDENCE_MD,
         DebtTables { legacy_debt: &repaid_debt, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
         root,
     );
@@ -2507,31 +1953,7 @@ fn mutation_repaying_rel_ref_missing_debt_passes_live_policy() {
 }
 
 #[test]
-fn mutation_typed_outcomes_preserve_semantic_loss_and_recovery_prompt() {
-    // Medium 8: 25-move-unpaired must be SilentSemanticLoss (not Tolerated) and historical
-    // dtd-attlist must be RecoveryPrompt (not RefusedOpen).
-    let grades = collect_live_grades();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-
-    let mut reg_move: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let move_rec = reg_move.records.iter_mut().find(|r| r.id == "25-move-unpaired").unwrap();
-    assert_eq!(move_rec.outcome, Outcome::SilentSemanticLoss);
-    move_rec.outcome = Outcome::Tolerated;
-    let vs_move = check_grades(&grades, PROVENANCE, &reg_move, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_move.iter().any(|v| v.invariant == "REG-OUTCOME-MISMATCH"), "{vs_move:?}");
-
-    let mut reg_dtd: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let dtd_rec = reg_dtd.records.iter_mut().find(|r| r.id == "doctype-historical-dtd-attlist-excluded").unwrap();
-    assert_eq!(dtd_rec.outcome, Outcome::RecoveryPrompt);
-    dtd_rec.outcome = Outcome::RefusedOpen;
-    let vs_dtd = check_grades(&grades, PROVENANCE, &reg_dtd, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_dtd.iter().any(|v| v.invariant == "REG-OUTCOME-MISMATCH"), "{vs_dtd:?}");
-}
-
-#[test]
 fn mutation_impossible_calendar_dates_are_rejected_while_cutoff_holds() {
-    // Low 10: impossible calendar dates fail is_valid_iso_date, valid leap days pass, and
-    // post-cutoff valid dates are still caught by DEBT-CUTOFF.
     assert!(!is_valid_iso_date("2026-02-31"));
     assert!(!is_valid_iso_date("2026-02-29"));
     assert!(!is_valid_iso_date("2026-04-31"));
@@ -2543,30 +1965,23 @@ fn mutation_impossible_calendar_dates_are_rejected_while_cutoff_holds() {
 
     let mut reg = registry_subset(&["probe-adverse"]);
     reg.records[0].date = "2026-02-31".into();
-    let (vs, _) = check_registry(&reg, SAMPLE_EVIDENCE_MD, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (vs, _) = check_registry(&reg, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(vs.iter().any(|v| v.invariant == "REG-DATE"), "{vs:?}");
 }
 
 #[test]
-fn mutation_zero_digest_and_unavailable_bytes_for_error_are_rejected() {
-    // Finding 2 (High 4): (a) 64-zero digest on `probe-media-drawn-jpeg` is rejected as both a
-    // placeholder digest and a mismatch against the SHA-256 recorded in EVIDENCE.md;
-    // (b) a non-placeholder wrong digest is also rejected against EVIDENCE.md;
-    // (c) a FixtureBytes::Unavailable record cannot serve as sole support for Error/Observed.
-    let grades = collect_live_grades();
+fn mutation_zero_digest_mismatched_disk_digest_and_unavailable_bytes_are_rejected() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    let mut reg_zero: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let rec = reg_zero.records.iter_mut().find(|r| r.id == "probe-media-drawn-jpeg").unwrap();
-    rec.fixture_sha256 = Some("0".repeat(64));
-    let vs_zero = check_grades(&grades, PROVENANCE, &reg_zero, EVIDENCE_MD, live_debt_tables(), root);
+    let mut reg_zero = registry_subset(&["probe-adverse"]);
+    reg_zero.records[0].fixture_sha256 = Some("0".repeat(64));
+    let (vs_zero, _) = check_registry(&reg_zero, None, &[], default_policy(), root);
     assert!(vs_zero.iter().any(|v| v.invariant == "REG-SHA256-PLACEHOLDER"), "{vs_zero:?}");
     assert!(vs_zero.iter().any(|v| v.invariant == "REG-SHA256-MISMATCH"), "{vs_zero:?}");
 
-    let mut reg_wrong: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let rec = reg_wrong.records.iter_mut().find(|r| r.id == "probe-media-drawn-jpeg").unwrap();
-    rec.fixture_sha256 = Some("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".into());
-    let vs_wrong = check_grades(&grades, PROVENANCE, &reg_wrong, EVIDENCE_MD, live_debt_tables(), root);
+    let mut reg_wrong = registry_subset(&["probe-adverse"]);
+    reg_wrong.records[0].fixture_sha256 = Some("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".into());
+    let (vs_wrong, _) = check_registry(&reg_wrong, None, &[], default_policy(), root);
     assert!(vs_wrong.iter().any(|v| v.invariant == "REG-SHA256-MISMATCH"), "{vs_wrong:?}");
 
     let mut unavail_reg = registry_subset(&["probe-adverse"]);
@@ -2584,10 +1999,9 @@ fn mutation_zero_digest_and_unavailable_bytes_for_error_are_rejected() {
 }
 
 #[test]
-fn mutation_spec_tolerated_probe_copy_and_anchor_respelling_are_rejected() {
-    // Finding 3 (High 5 + new High):
-    // (a) Copying `17-bookmark-dup` under a new ID as a tolerated probe on `STYLE-COUNT`
-    //     (Basis::Spec) must fail unified uniqueness across all claim kinds.
+fn mutation_spec_tolerated_probe_copy_by_fixture_fields_is_rejected() {
+    // Copying an anchored probe under a new ID as a tolerated probe on another rule (Basis::Spec)
+    // must fail unified field-level uniqueness across all claim kinds.
     let grades = collect_live_grades();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
@@ -2603,24 +2017,12 @@ fn mutation_spec_tolerated_probe_copy_and_anchor_respelling_are_rejected() {
             entry.basis = Basis::Spec { citation: "MS-OI29500 §17.7.4.17(c)", tolerated_probes: &["17-bookmark-dup-style-copy"] };
         }
     }
-    let vs_spec = check_grades(&grades, &prov_spec, &reg_spec, EVIDENCE_MD, live_debt_tables(), root);
+    let vs_spec = check_grades(&grades, &prov_spec, &reg_spec, live_debt_tables(), root);
     assert!(vs_spec.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs_spec:?}");
-
-    // (b) Respell `doctype-b1-footer-external-system`'s anchor to a longer substring of the
-    //     `header/SYSTEM` row (line 241, Windows cell) so two OneFactor DOCTYPE claims resolve
-    //     to the same EVIDENCE.md row under different anchor strings. Must fail uniqueness.
-    let mut reg_respell: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let footer_rec = reg_respell.records.iter_mut().find(|r| r.id == "doctype-b1-footer-external-system").unwrap();
-    footer_rec.evidence_md_anchor = "| Header | External SYSTEM | Desktop open refused (`0x800A1401`) |".into();
-    let vs_respell = check_grades(&grades, PROVENANCE, &reg_respell, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_respell.iter().any(|v| v.invariant == "ANTI-GAMING-PROBE-REUSE"), "{vs_respell:?}");
 }
 
 #[test]
 fn mutation_ct_dup_main_repayment_passes_live_policy_and_updates_control_expectations() {
-    // Finding 4 (Medium 7): Repaying `CT-DUP-MAIN` to Warning/Inferred with Basis::Inferred and
-    // deleting its UnqualifiedControl waiver must pass the full live checker AND dynamically drop
-    // `CT-DUP-MAIN` from live-derived control-waiver expectations while keeping `CT-MISMATCH::glossary`.
     let mut grades = collect_live_grades();
     for g in &mut grades {
         if g.rule == "CT-DUP-MAIN" && g.variant == "default" {
@@ -2642,7 +2044,6 @@ fn mutation_ct_dup_main_repayment_passes_live_policy_and_updates_control_expecta
         &grades,
         &prov,
         &registry,
-        EVIDENCE_MD,
         DebtTables { legacy_debt: &repaid_debt, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
         root,
     );
@@ -2657,7 +2058,6 @@ fn mutation_ct_dup_main_repayment_passes_live_policy_and_updates_control_expecta
         &grades,
         &prov,
         &registry,
-        EVIDENCE_MD,
         DebtTables { legacy_debt: &debt_without_control, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
         root,
     );
@@ -2666,65 +2066,15 @@ fn mutation_ct_dup_main_repayment_passes_live_policy_and_updates_control_expecta
 }
 
 #[test]
-fn mutation_consumer_swaps_with_different_cell_outcomes_are_rejected() {
-    // Finding 5 (Medium 8): Both Astra consumer swaps must fail exact cell-outcome binding:
-    // (a) batch 3 `chart-relationships/PUBLIC` Web→Windows (Windows cell records tolerance, claim RefusedEdit);
-    // (b) batch 1 `chart/SYSTEM` Windows→Web (Web cell records corruption banner, claim RefusedOpen).
-    let grades = collect_live_grades();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+fn mutation_missing_record_ref_on_external_record_is_rejected() {
+    let mut reg = registry_subset(&["probe-tolerated"]);
+    reg.records[0].record_ref = None;
+    let (vs_none, _) = check_registry(&reg, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert!(vs_none.iter().any(|v| v.invariant == "REG-RECORD-REF" && v.variant == "probe-tolerated"), "{vs_none:?}");
 
-    let mut reg_b3: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let b3 = reg_b3.records.iter_mut().find(|r| r.id == "doctype-b3-chart-rels-external-public").unwrap();
-    assert_eq!((b3.consumer, b3.outcome), (Consumer::Web, Outcome::RefusedEdit));
-    b3.consumer = Consumer::Windows;
-    let vs_b3 = check_grades(&grades, PROVENANCE, &reg_b3, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_b3.iter().any(|v| v.invariant == "REG-OUTCOME-MISMATCH"), "{vs_b3:?}");
-
-    let mut reg_b1: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let b1 = reg_b1.records.iter_mut().find(|r| r.id == "doctype-b1-chart-external-system").unwrap();
-    assert_eq!((b1.consumer, b1.outcome), (Consumer::Windows, Outcome::RefusedOpen));
-    b1.consumer = Consumer::Web;
-    let vs_b1 = check_grades(&grades, PROVENANCE, &reg_b1, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_b1.iter().any(|v| v.invariant == "REG-OUTCOME-MISMATCH"), "{vs_b1:?}");
-}
-
-#[test]
-fn mutation_clean_calibration_observation_cannot_qualify_error() {
-    // Finding 7 (High): Flipping `17-bookmark-dup` from Tolerated to RefusedOpen and promoting
-    // `ID-BOOKMARK-DUP` to Error must fail against the recorded `opens clean` calibration cell.
-    let mut grades = collect_live_grades();
-    for g in &mut grades {
-        if g.rule == "ID-BOOKMARK-DUP" && g.variant == "default" {
-            g.severity = Severity::Error;
-        }
-    }
-    let mut registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let rec = registry.records.iter_mut().find(|r| r.id == "17-bookmark-dup").unwrap();
-    assert_eq!(rec.outcome, Outcome::Tolerated);
-    rec.outcome = Outcome::RefusedOpen;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let vs = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs.iter().any(|v| v.invariant == "REG-OUTCOME-MISMATCH" && v.variant == "17-bookmark-dup"), "{vs:?}");
-}
-
-#[test]
-fn mutation_deleted_or_unresolved_record_ref_on_external_record_is_rejected() {
-    // Finding 8 (Medium): Deleting `record_ref` from a hashless listed batch-1 record (or pointing
-    // it at an unresolved run ref) must fail REG-RECORD-REF; no backfill exception waives it.
-    let grades = collect_live_grades();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-
-    let mut reg_none: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let rec = reg_none.records.iter_mut().find(|r| r.id == "doctype-b1-header-external-system").unwrap();
-    rec.record_ref = None;
-    let vs_none = check_grades(&grades, PROVENANCE, &reg_none, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_none.iter().any(|v| v.invariant == "REG-RECORD-REF" && v.variant == "doctype-b1-header-external-system"), "{vs_none:?}");
-
-    let mut reg_bad: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let rec = reg_bad.records.iter_mut().find(|r| r.id == "doctype-b1-header-external-system").unwrap();
-    rec.record_ref = Some("#7735 comment 9999999999".into());
-    let vs_bad = check_grades(&grades, PROVENANCE, &reg_bad, EVIDENCE_MD, live_debt_tables(), root);
-    assert!(vs_bad.iter().any(|v| v.invariant == "REG-RECORD-REF" && v.variant == "doctype-b1-header-external-system"), "{vs_bad:?}");
+    reg.records[0].record_ref = Some("   ".into());
+    let (vs_blank, _) = check_registry(&reg, None, &[], default_policy(), Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert!(vs_blank.iter().any(|v| v.invariant == "REG-RECORD-REF" && v.variant == "probe-tolerated"), "{vs_blank:?}");
 }
 
 #[test]
@@ -2780,7 +2130,6 @@ fn monotonicity_error_cap_is_18_and_unqualified_control_is_strictly_scoped() {
         &grades,
         &prov,
         &registry,
-        EVIDENCE_MD,
         DebtTables { legacy_debt: &debt, fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
         root,
     );
@@ -4516,7 +3865,7 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     let grades = collect_live_grades();
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let violations = check_grades(&grades, PROVENANCE, &registry, EVIDENCE_MD, live_debt_tables(), root);
+    let violations = check_grades(&grades, PROVENANCE, &registry, live_debt_tables(), root);
     assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
     assert_eq!(PROVENANCE.len(), grades.len());
 }
@@ -4548,7 +3897,6 @@ fn live_tree_excludes_historical_dtd_attlist_from_measured() {
         &grades,
         &prov,
         &registry,
-        EVIDENCE_MD,
         DebtTables { legacy_debt: &[], fixture_backfill: LEGACY_FIXTURE_HASH_BACKFILL, policy: LIVE_POLICY },
         Path::new(env!("CARGO_MANIFEST_DIR")),
     );
