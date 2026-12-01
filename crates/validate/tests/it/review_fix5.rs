@@ -8,6 +8,7 @@ use wordcraft_validate::{Evidence, Finding, Report, Severity, Verdict, validate_
 
 const ENTRY_LIMIT: usize = 20_000;
 const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
 const DOCTYPE: &str = r#"<!DOCTYPE w:document [<!ENTITY label "sample">]>"#;
@@ -282,6 +283,37 @@ fn fix6_08_skipped_non_begin_cannot_match_a_visible_end() {
     let report = template_report(&body, UNRESOLVED_NS, CHAIN);
     let field = finding(&report, "FLD-UNBALANCED").expect("a skipped begin can pair with only one end");
     assert!(field.message.contains("1 w:fldChar end(s) with no open begin"), "{report:?}");
+}
+
+#[test]
+fn fix7_08_skipped_fields_leave_only_unpaired_begins() {
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    let balanced = format!("<w:p><q:AlternateContent>{begin}{end}</q:AlternateContent>{end}</w:p>");
+    let nested = format!(
+        r#"<w:p><q:AlternateContent><mc:AlternateContent><mc:Choice Requires="w"><x:fldChar w:fldCharType="separate"/></mc:Choice><mc:Fallback/></mc:AlternateContent></q:AlternateContent>{end}</w:p>"#
+    );
+    for (body, prefix, inherited, literal) in [(&balanced, "q", "", MC), (&nested, "x", UNRESOLVED_NS, WORD)] {
+        for namespace in ["&link;", "urn:foreign", literal] {
+            let ns = format!(r#"{inherited} xmlns:{prefix}="{namespace}""#);
+            let report = template_report(body, &ns, CHAIN);
+            let mut fields = report.findings.iter().filter(|f| f.rule == "FLD-UNBALANCED");
+            let field = fields.next().unwrap_or_else(|| panic!("{ns} {body}: {report:?}"));
+            assert!(fields.next().is_none(), "{ns} {body}: {report:?}");
+            assert_eq!((field.severity, field.evidence), (Severity::Error, Evidence::Observed));
+            assert!(field.message.contains("1 w:fldChar end(s) with no open begin"), "{ns} {body}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Fail, "{ns} {body}: {report:?}");
+        }
+    }
+
+    // A skipped end can only consume a begin when it follows it in the same active subtree.
+    let decl = CHAIN.replace("]>", r#"<!ENTITY other "urn:other"><!ENTITY second "&other;">]>"#);
+    for hidden in [format!("{end}{begin}"), format!(r#"{begin}<x:AlternateContent>{end}</x:AlternateContent>"#)] {
+        let body = format!("<w:p><q:AlternateContent>{hidden}</q:AlternateContent>{end}</w:p>");
+        let report = template_report(&body, r#"xmlns:q="&link;" xmlns:x="&second;""#, &decl);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{body}: {report:?}");
+        assert!(finding(&report, "FLD-UNBALANCED").is_none(), "{body}: {report:?}");
+    }
 }
 
 #[test]

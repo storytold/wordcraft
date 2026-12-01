@@ -1105,7 +1105,7 @@ struct State {
     /// The pairing families (`FAMILY_*`) an element of unresolved namespace could belong to, by its local name: a
     /// counterpart of that family may hide in it, so that family's completion reports cannot run (`ElemId::unresolved`).
     unresolved_families: u8,
-    /// An unresolved `fldChar` was seen: a `w:fldChar` end that follows it may close a begin the scan never saw.
+    /// An unresolved `fldChar` could open a field outside the counted unresolved wrappers.
     fld_unresolved_seen: bool,
 
     /// An unresolved `contentPart` was seen (see `PartScan::content_part_unresolved`).
@@ -1117,7 +1117,7 @@ struct State {
     wrapper_depth: i64,
     fld_depth: i64,
     fld_extra_end: usize,
-    /// Upper bound on extra open fields from a skipped unresolved AlternateContent subtree.
+    /// Upper bound on extra open fields from closed unresolved AlternateContent subtrees.
     fld_skipped_begins: usize,
     /// An unchecked replacement could have opened an unknown number of fields.
     fld_state_unknown: bool,
@@ -1848,7 +1848,7 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
         AltKind::Mc => {
             state.alt_depth += 1;
             state.alt_seq += 1;
-            state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0, unresolved: false });
+            state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0, unresolved: false, field_begins: 0 });
             if !state.alt_noted {
                 acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
                 state.alt_noted = true;
@@ -1866,7 +1866,7 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
         AltKind::Unresolved => {
             state.unresolved_alt_depth += 1;
             state.alt_seq += 1;
-            state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0, unresolved: true });
+            state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0, unresolved: true, field_begins: 0 });
             if !was_suppressed
                 && let Some(f) = state.frames.last_mut()
                 && f.is_tc
@@ -1891,61 +1891,78 @@ fn note_alt_suppression(
 ) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "type.BTreeMap*1";
+        collections: "field.alt_stack*1,type.BTreeMap*1";
         scope: "one opening element under skipped AlternateContent";
         loss: "unresolved wrapper, field delimiter, or delimiter type";
-        fallback: "withhold later unmatched field ends only if the skipped element could open a field";
+        fallback: "carry only outstanding field begins from skipped unresolved subtrees; preserve possible begins of unresolved namespace";
         package_loss: "independent";
     }
 
-    let was_mc_suppressed = state.alt_depth > 0;
-    let possible_field = id.local == "fldChar" && (id.w() || id.unresolved);
-    if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
-        state.unresolved_alt_content = true;
-        if possible_field && skipped_field_may_begin(attrs, res, entities) {
-            state.fld_skipped_begins += 1;
+    let in_mc = state.alt_depth > 0;
+    let in_unresolved = state.unresolved_alt_depth > 0 && !in_mc;
+    state.unresolved_alt_content |= in_unresolved;
+    if id.local == "fldChar" && (id.unresolved || (in_unresolved && id.w())) {
+        let field = skipped_field_effect(attrs, res, entities);
+        if in_unresolved {
+            if let Some(alt) = state.alt_stack.last_mut() {
+                match field {
+                    SkippedField::MayBegin => alt.field_begins += 1,
+                    SkippedField::End if id.w() => alt.field_begins = alt.field_begins.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        } else if field == SkippedField::MayBegin {
+            state.fld_unresolved_seen = true;
         }
-    } else if possible_field && id.unresolved {
-        state.fld_unresolved_seen = true;
     }
-    was_mc_suppressed || state.unresolved_alt_depth > 0
+    in_mc || in_unresolved
 }
 
-/// A readable separator or end cannot supply a begin. An unreadable type leaves that possibility open.
-fn skipped_field_may_begin(attrs: &[Attribute], res: &NamespaceResolver, entities: Option<&BTreeMap<String, String>>) -> bool {
+#[derive(PartialEq, Eq)]
+enum SkippedField {
+    MayBegin,
+    End,
+    Other,
+}
+
+/// A readable separator or end cannot supply a begin. An end can consume a begin only when its type is established.
+fn skipped_field_effect(attrs: &[Attribute], res: &NamespaceResolver, entities: Option<&BTreeMap<String, String>>) -> SkippedField {
     observation_contract! {
         rules: "-";
         collections: "type.BTreeMap*1";
         scope: "possible Word field delimiter type of one skipped element";
         loss: "unreadable field type or attribute namespace";
-        fallback: "preserve a possible begin when no field type can be read or a candidate can be a begin";
+        fallback: "preserve a possible begin for a missing or unreadable type or a candidate begin; consume it only for an established end";
         package_loss: "independent";
     }
 
-    let mut types = attrs
-        .iter()
-        .filter(|attr| {
-            attr.key.local_name().as_ref() == b"fldCharType"
-                && match res.resolve_attribute(attr.key).0 {
-                    ResolveResult::Bound(Namespace(ns)) => ns == NS_W.as_bytes(),
-                    ResolveResult::Unknown(_) => true,
-                    ResolveResult::Unbound => false,
-                }
-        })
-        .peekable();
-    types.peek().is_none()
-        || types.any(|attr| {
-            attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map(|value| value == "begin")
-                .unwrap_or_else(|_| entities.and_then(|decls| delivered_attribute_value(&attr.value, decls)).is_none_or(|value| value == "begin"))
-        })
+    let mut effect = None;
+    for attr in attrs.iter().filter(|attr| attr.key.local_name().as_ref() == b"fldCharType") {
+        let established = match res.resolve_attribute(attr.key).0 {
+            ResolveResult::Bound(Namespace(ns)) if ns == NS_W.as_bytes() => true,
+            ResolveResult::Unknown(_) => false,
+            _ => continue,
+        };
+        let value = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .ok()
+            .or_else(|| entities.and_then(|decls| delivered_attribute_value(&attr.value, decls)).map(Cow::Owned));
+        match value.as_deref() {
+            None | Some("begin") => return SkippedField::MayBegin,
+            Some("end") if established => effect = Some(SkippedField::End),
+            _ => {
+                effect.get_or_insert(SkippedField::Other);
+            }
+        }
+    }
+    effect.unwrap_or(SkippedField::MayBegin)
 }
 
 /// Close an established or unresolved `AlternateContent` frame and pop its branch-context stack entry.
 fn leave_alt(state: &mut State, kind: AltKind) {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*2";
+        collections: "field.alt_stack*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1959,7 +1976,14 @@ fn leave_alt(state: &mut State, kind: AltKind) {
         }
         AltKind::Unresolved => {
             state.unresolved_alt_depth = state.unresolved_alt_depth.saturating_sub(1);
-            state.alt_stack.pop();
+            if let Some(alt) = state.alt_stack.pop() {
+                // This wrapper might be skipped altogether, so its ends cannot reduce the enclosing balance.
+                if let Some(parent) = state.alt_stack.last_mut().filter(|parent| parent.unresolved) {
+                    parent.field_begins += alt.field_begins;
+                } else {
+                    state.fld_skipped_begins += alt.field_begins;
+                }
+            }
         }
         AltKind::NotAlt => {}
     }
@@ -2565,6 +2589,8 @@ struct AltCtx {
     branch: u32,
     /// Whether the enclosing `AlternateContent` itself had an unresolved namespace.
     unresolved: bool,
+    /// Possible opens still available if this unresolved wrapper delivers its contents.
+    field_begins: usize,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
