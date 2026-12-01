@@ -22,7 +22,7 @@
     "! content_types_present && ! entries_truncated",
     "! content_types_present && entries_truncated",
     "! entries_truncated && ! unknown_unreadable",
-    "! unknown_unreadable && ! main_ambiguous && ! root_has_unexamined_duplicate && package_rels . is_some_and (| rp | ! rp . incomplete)",
+    "! unknown_unreadable && ! main_ambiguous && ! root_has_unexamined_duplicate && ! root_in_entry_suffix && package_rels . is_some_and (| rp | ! rp . incomplete)",
     "! entries_truncated && ! unknown_unreadable && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
     "! entries_truncated && ! unknown_unreadable",
     "entries_truncated",
