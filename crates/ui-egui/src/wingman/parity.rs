@@ -59,6 +59,22 @@ fn inspecting_styles_preserves_the_typing_group_and_applying_a_style_is_undoable
 }
 
 #[test]
+fn deleting_resolved_comments_requires_an_explicit_scope_and_is_undoable() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let resolved = app.call("review_newComment", &json!({"text":"closed"})).unwrap()["id"].clone();
+    let open = app.call("review_newComment", &json!({"text":"pending"})).unwrap()["id"].clone();
+    app.call("review_resolveComment", &json!({"id":resolved, "value":true})).unwrap();
+    for ambiguous in [json!({}), json!({"id":open, "all":true})] {
+        assert!(app.call("review_deleteComment", &ambiguous).is_err());
+    }
+    let deleted = app.call("review_deleteComment", &json!({"resolved":true})).unwrap();
+    assert_eq!(deleted["deleted"], json!([resolved]));
+    assert_eq!(app.call("document_comments", &json!({})).unwrap()["comments"][0]["id"], open);
+    app.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(app.call("document_comments", &json!({})).unwrap()["total"], 2);
+}
+
+#[test]
 fn command_index_matches_the_advertised_host_contract() {
     let host = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     let tools = host.tools();

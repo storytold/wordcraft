@@ -32,6 +32,9 @@ A pointer such as `the:34` is one-based and follows body reading order, includin
 | `document_comments` | Read · `start?:index` |
 | `review_newComment` | Edit · `text:text` |
 | `review_reply` | Edit · `id:index text:text` |
+| `review_editComment` | Edit · `id:index text:text` |
+| `review_resolveComment` | Edit · `id:index value:boolean` |
+| `review_deleteComment` | Edit · `id?:index resolved?:boolean all?:boolean` (choose exactly one scope) |
 
 ## Pictures
 

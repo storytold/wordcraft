@@ -9,6 +9,7 @@
 | Occurrence editing | Find one occurrence and insert before or after it, with optional paragraph breaks. | `document_wordOccurrence`, `text_insertAtWord` |
 | Text and review | Search the document, count words in the selection or document using the Word Count dialog’s scope, or consult the thesaurus. | `edit_find`, `review_wordCount`, `review_thesaurus` |
 | Styles and formatting | Inspect the current selection's formatting, list document styles, and apply a style by name or ID in edit mode. | `format_state`, `styles_list`, `styles_apply` |
+| Comment threads | Inspect, edit or resolve a comment by ID; delete one thread, resolved threads, or all comments in a single undoable edit. | `document_comments`, `review_editComment`, `review_resolveComment`, `review_deleteComment` |
 | Pictures | Crop an existing picture or use the attached picture. | `picture_crop`, `picture_useAttachment` |
 | Rephrasing | Right-click a selection, choose a style, then choose an alternative. Only the last step replaces text; normal Undo restores it. | Editor UI |
 

@@ -160,6 +160,9 @@ const COMMANDS: &[Action] = &[
     Action::new("table.insertColumnRight", "Tables", true, ""),
     Action::new("review.newComment", "Review", true, "text:text"),
     Action::new("review.reply", "Review", true, "id:index text:text"),
+    Action::new("review.editComment", "Review", true, "id:index text:text"),
+    Action::new("review.resolveComment", "Review", true, "id:index value:boolean"),
+    Action::new("review.deleteComment", "Review", true, "id?:index resolved?:boolean all?:boolean"),
 ];
 
 fn custom_description(id: &str) -> Option<&'static str> {
@@ -178,6 +181,9 @@ fn custom_description(id: &str) -> Option<&'static str> {
             Some("Find literal text in paragraphs or nested table cells, ignoring case. Results include body block indices. Resume at next.")
         }
         "document.comments" => Some("List review comments including author, resolved state and text, 32 at a time."),
+        "review.deleteComment" => Some(
+            "Delete a comment and its replies by id, all resolved threads (resolved:true), or every comment (all:true). Choose exactly one scope.",
+        ),
         _ => None,
     }
 }
@@ -387,6 +393,12 @@ impl Host for WordApp {
                 Ok(json!({"comments":rows,"total":comments.len()}))
             }
             _ => {
+                if a.id == "review.deleteComment" {
+                    let scopes = [args["id"].is_u64(), args["resolved"] == true, args["all"] == true];
+                    if scopes.into_iter().filter(|v| *v).count() != 1 {
+                        return Err("Choose one comment id, resolved:true, or all:true.".into());
+                    }
+                }
                 if a.id == "design.pageColor" && args["color"].as_str().and_then(wordcraft_doc::props::Rgb::parse).is_none() {
                     return Err("Use an RGB hex color".into());
                 }
