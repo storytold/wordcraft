@@ -947,9 +947,10 @@ impl AltSuppress {
 }
 
 /// Possible terminal-block outcomes for STRUCT-END-P.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum TcEnd {
     /// Every interpretation leaves no known terminal table.
+    #[default]
     NoKnownTable,
     /// Every interpretation leaves a terminal table.
     Table,
@@ -960,6 +961,64 @@ enum TcEnd {
 impl TcEnd {
     fn with_unresolved_block(self, if_recognized: Self) -> Self {
         if self == if_recognized { self } else { Self::PossibleTable }
+    }
+}
+
+#[derive(Default)]
+struct CellEnding {
+    /// Outcomes if none of the inherited unresolved bindings is WordprocessingML.
+    without_inherited_word: TcEnd,
+    /// The last direct Word block each inherited binding could supply. Siblings use the
+    /// same inherited declaration for a prefix unless they redeclare it on their own tag.
+    inherited_word: HashMap<String, TcEnd>,
+}
+
+impl CellEnding {
+    fn record_known(&mut self, end: TcEnd) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.inherited_word*1,type.HashMap*1";
+            scope: "unconditional terminal block in one table cell";
+            loss: "independent";
+            fallback: "discard earlier conditional endings superseded by the known block";
+            package_loss: "independent";
+        }
+
+        self.without_inherited_word = end;
+        self.inherited_word = HashMap::new();
+    }
+
+    fn record_possible(&mut self, end: TcEnd, inherited_prefix: Option<&str>) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.inherited_word*1";
+            scope: "conditional terminal block in one table cell; inherited prefixes are bounded by in-scope declarations";
+            loss: "unresolved block namespace";
+            fallback: "replace the outcome for a repeated inherited Word binding; merge independent possibilities";
+            package_loss: "independent";
+        }
+
+        if let Some(prefix) = inherited_prefix {
+            self.inherited_word.insert(prefix.to_owned(), end);
+        } else {
+            self.without_inherited_word = self.without_inherited_word.with_unresolved_block(end);
+        }
+    }
+
+    fn outcome(&self) -> TcEnd {
+        observation_contract! {
+            rules: "-";
+            collections: "field.inherited_word*1";
+            scope: "terminal outcome across jointly reachable interpretations of one table cell";
+            loss: "unresolved bindings permit differing endings";
+            fallback: "withhold only when reachable endings differ";
+            package_loss: "independent";
+        }
+
+        // Each retained block can be last with its binding set to Word and competing
+        // bindings set to a foreign namespace. A local rebinding only affects its own
+        // tag. An unresolved MC wrapper can always be inactive when testing a Word case.
+        self.inherited_word.values().copied().fold(self.without_inherited_word, TcEnd::with_unresolved_block)
     }
 }
 
@@ -1007,7 +1066,7 @@ struct Frame {
     tc_known_block: bool,
     /// A direct child of unresolved namespace named like a block element (or unresolved `AlternateContent`) was seen in this cell.
     tc_unresolved_candidate: bool,
-    tc_end: TcEnd,
+    tc_end: CellEnding,
     is_del: bool,
     is_wrapper: bool,
     /// Classification of this frame as an `AlternateContent` element (`NotAlt`, `Mc`, or `Unresolved`).
@@ -1058,6 +1117,9 @@ struct State {
     wrapper_depth: i64,
     fld_depth: i64,
     fld_extra_end: usize,
+    /// Upper bound on extra open fields from a skipped unresolved AlternateContent subtree.
+    fld_skipped_begins: usize,
+    /// An unchecked replacement could have opened an unknown number of fields.
     fld_state_unknown: bool,
     move_from_start: BTreeSet<DecimalId>,
     move_from_end: BTreeSet<DecimalId>,
@@ -1376,7 +1438,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*3,access.prefix*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
+        collections: "access.into_complete_set*2,access.invalidate*3,access.prefix*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*12,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1459,18 +1521,18 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let decls = declarations(&attrs);
                 let raw_scope = UnresolvedNs::extract(&attrs);
                 state.declared.push(decls);
-                state.ns_raw.push(raw_scope);
                 note_unresolved_element(&mut state, &mut id, &[]);
-                let was_suppressed = note_alt_suppression(&mut state, &id);
                 let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
                 let entities = complete_entities.as_ref().map(|_| &entity_decls);
-                let alt_kind = state.ns_raw.classify_alt(&[], &id, raw_prefix.as_deref(), entities);
+                let was_suppressed = note_alt_suppression(&mut state, &id, &attrs, reader.resolver(), entities);
+                let alt_kind = state.ns_raw.classify_alt(&raw_scope, &id, raw_prefix.as_deref(), entities);
                 enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
-                let branch_prev = assign_alt_branch(&mut state, &id, &[], raw_prefix.as_deref(), entities);
+                let branch_prev = assign_alt_branch(&mut state, &id, &raw_scope, raw_prefix.as_deref(), entities);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 if !was_suppressed {
+                    mark_block_content(&mut state.frames, &id, &raw_scope);
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_open(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
@@ -1487,6 +1549,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
+                state.ns_raw.push(raw_scope);
                 let frame = Frame { alt_kind, suppressed: was_suppressed, alt_branch_prev: branch_prev, ..frame_for(&id) };
                 state.frames.push(frame);
             }
@@ -1507,9 +1570,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let decls = declarations(&attrs);
                 let raw_scope = UnresolvedNs::extract(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
-                let was_suppressed = note_alt_suppression(&mut state, &id);
                 let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
                 let entities = complete_entities.as_ref().map(|_| &entity_decls);
+                let was_suppressed = note_alt_suppression(&mut state, &id, &attrs, reader.resolver(), entities);
                 let alt_kind = state.ns_raw.classify_alt(&raw_scope, &id, raw_prefix.as_deref(), entities);
                 enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
                 let branch_prev = assign_alt_branch(&mut state, &id, &raw_scope, raw_prefix.as_deref(), entities);
@@ -1517,6 +1580,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 if !was_suppressed {
+                    mark_block_content(&mut state.frames, &id, &raw_scope);
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_empty(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
@@ -1796,7 +1860,7 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
                 f.tc_has_block = true;
                 f.tc_known_block = true;
                 // The skipped branch may end in a paragraph; do not infer its terminal kind.
-                f.tc_end = TcEnd::NoKnownTable;
+                f.tc_end.record_known(TcEnd::NoKnownTable);
             }
         }
         AltKind::Unresolved => {
@@ -1809,7 +1873,7 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
             {
                 f.tc_has_block = true;
                 f.tc_unresolved_candidate = true;
-                f.tc_end = f.tc_end.with_unresolved_block(TcEnd::NoKnownTable);
+                f.tc_end.record_possible(TcEnd::NoKnownTable, None);
             }
         }
     }
@@ -1818,14 +1882,63 @@ fn enter_alt(state: &mut State, kind: AltKind, was_suppressed: bool, part: &str,
 /// Record whether the opening element lies inside an established `mc:AlternateContent` or unresolved
 /// `AlternateContent` subtree, marking `unresolved_alt_content` when content is withheld only for an
 /// unresolved wrapper.
-fn note_alt_suppression(state: &mut State, id: &ElemId) -> bool {
+fn note_alt_suppression(
+    state: &mut State,
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    entities: Option<&BTreeMap<String, String>>,
+) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one opening element under skipped AlternateContent";
+        loss: "unresolved wrapper, field delimiter, or delimiter type";
+        fallback: "withhold later unmatched field ends only if the skipped element could open a field";
+        package_loss: "independent";
+    }
+
     let was_mc_suppressed = state.alt_depth > 0;
+    let possible_field = id.local == "fldChar" && (id.w() || id.unresolved);
     if state.unresolved_alt_depth > 0 && !was_mc_suppressed {
         state.unresolved_alt_content = true;
-        // An uncounted field delimiter can change the depth for later visible ends.
-        state.fld_state_unknown |= id.local == "fldChar" && (id.w() || id.unresolved);
+        if possible_field && skipped_field_may_begin(attrs, res, entities) {
+            state.fld_skipped_begins += 1;
+        }
+    } else if possible_field && id.unresolved {
+        state.fld_unresolved_seen = true;
     }
     was_mc_suppressed || state.unresolved_alt_depth > 0
+}
+
+/// A readable separator or end cannot supply a begin. An unreadable type leaves that possibility open.
+fn skipped_field_may_begin(attrs: &[Attribute], res: &NamespaceResolver, entities: Option<&BTreeMap<String, String>>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "possible Word field delimiter type of one skipped element";
+        loss: "unreadable field type or attribute namespace";
+        fallback: "preserve a possible begin when no field type can be read or a candidate can be a begin";
+        package_loss: "independent";
+    }
+
+    let mut types = attrs
+        .iter()
+        .filter(|attr| {
+            attr.key.local_name().as_ref() == b"fldCharType"
+                && match res.resolve_attribute(attr.key).0 {
+                    ResolveResult::Bound(Namespace(ns)) => ns == NS_W.as_bytes(),
+                    ResolveResult::Unknown(_) => true,
+                    ResolveResult::Unbound => false,
+                }
+        })
+        .peekable();
+    types.peek().is_none()
+        || types.any(|attr| {
+            attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|value| value == "begin")
+                .unwrap_or_else(|_| entities.and_then(|decls| delivered_attribute_value(&attr.value, decls)).is_none_or(|value| value == "begin"))
+        })
 }
 
 /// Close an established or unresolved `AlternateContent` frame and pop its branch-context stack entry.
@@ -1891,7 +2004,7 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
-        tc_end: TcEnd::NoKnownTable,
+        tc_end: CellEnding::default(),
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
         alt_kind: AltKind::NotAlt,
@@ -1917,7 +2030,7 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
     if !f.is_tc || !role.is_main() {
         return;
     }
-    match f.tc_end {
+    match f.tc_end.outcome() {
         TcEnd::Table => acc.add("STRUCT-END-P", Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph")),
         TcEnd::PossibleTable => {
             state.withheld.insert("STRUCT-END-P");
@@ -1957,10 +2070,10 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
 /// A block-level child satisfies its enclosing `w:tc` (ECMA-376 Part 1 §17.4.65: a cell with no
 /// block content is corrupt). Only the immediately enclosing frame is checked, so a run-level
 /// `w:sdt` inside a `w:p` does not satisfy the cell. Also record the terminal block kind.
-fn mark_block_content(state: &mut State, id: &ElemId) {
+fn mark_block_content(frames: &mut [Frame], id: &ElemId, own_ns: &[(Option<String>, Option<Vec<u8>>)]) {
     observation_contract! {
         rules: "-";
-        collections: "field.frames*1";
+        collections: "type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1970,7 +2083,7 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
     if !(id.w() || id.unresolved) || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
         return;
     }
-    if let Some(f) = state.frames.last_mut()
+    if let Some(f) = frames.last_mut()
         && f.is_tc
     {
         f.tc_has_block = true;
@@ -1979,10 +2092,12 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
         let end = if id.local == "tbl" { TcEnd::Table } else { TcEnd::NoKnownTable };
         if id.unresolved {
             f.tc_unresolved_candidate = true;
-            f.tc_end = f.tc_end.with_unresolved_block(end);
+            let inherited_prefix =
+                id.unknown.as_deref().filter(|prefix| !own_ns.iter().any(|(declared, _)| declared.as_deref().unwrap_or_default() == *prefix));
+            f.tc_end.record_possible(end, inherited_prefix);
         } else {
             f.tc_known_block = true;
-            f.tc_end = end;
+            f.tc_end.record_known(end);
         }
     }
 }
@@ -2589,7 +2704,6 @@ fn restore_branch(state: &mut State, prev: Option<u32>) {
 }
 
 fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str, acc: &mut Acc) {
-    mark_block_content(state, id);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
@@ -2614,7 +2728,6 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
         package_loss: "independent";
     }
 
-    mark_block_content(state, id);
     check_math_placement(state, id, role, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
@@ -2934,7 +3047,9 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
                     "begin" => state.fld_depth += 1,
                     "end" => {
                         if state.fld_depth == 0 {
-                            if state.fld_state_unknown {
+                            if state.fld_skipped_begins > 0 {
+                                state.fld_skipped_begins -= 1;
+                            } else if state.fld_state_unknown {
                             } else if state.fld_unresolved_seen {
                                 state.fld_end_withheld = true;
                             } else {
@@ -3785,7 +3900,6 @@ fn note_unresolved_element(state: &mut State, id: &mut ElemId, own: &[String]) {
         // The local name is known whatever the namespace is, and only an element with the counterpart's local
         // name can be that counterpart: an unrelated unresolved element establishes and refutes nothing.
         state.unresolved_families |= pairing_family(&id.local);
-        state.fld_unresolved_seen |= id.local == "fldChar";
         state.content_part_unresolved |= id.local == "contentPart";
         // A note definition or listing entry cannot be told from the unresolved element: the note join is incomplete.
         state.unresolved_note.0 |= id.local == "footnote";

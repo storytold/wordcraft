@@ -254,16 +254,55 @@ fn fix5_08_hidden_field_begin_only_withholds_subsequent_ends() {
 }
 
 #[test]
-fn fix5_09_terminal_block_checks_all_namespace_outcomes() {
+fn fix6_08_skipped_non_begin_cannot_match_a_visible_end() {
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    let doc_type = CHAIN.replace("]>", r#"<!ENTITY separator "separate">]>"#);
+    for (namespace, delimiter, unmatched) in [
+        ("&link;", r#"<w:fldChar w:fldCharType="separate"/>"#, true),
+        ("urn:foreign", r#"<w:fldChar w:fldCharType="separate"/>"#, true),
+        (MC, r#"<w:fldChar w:fldCharType="separate"/>"#, true),
+        ("&link;", r#"<w:fldChar w:fldCharType="end"/>"#, true),
+        ("&link;", r#"<q:fldChar q:fldCharType="separate"></q:fldChar>"#, true),
+        ("&link;", r#"<w:fldChar w:fldCharType="&separator;"/>"#, true),
+        ("&link;", r#"<w:fldChar w:fldCharType="&link;"/>"#, false),
+    ] {
+        let body = format!("<w:p><q:AlternateContent><w:r>{delimiter}</w:r></q:AlternateContent>{end}</w:p>");
+        let report = template_report(&body, &format!(r#"xmlns:q="{namespace}""#), &doc_type);
+        let fields: Vec<_> = report.findings.iter().filter(|f| f.rule == "FLD-UNBALANCED").collect();
+        if unmatched {
+            assert_eq!(report.verdict, Verdict::Fail, "{body}: {report:?}");
+            assert_eq!(fields.len(), 1, "{body}: {report:?}");
+            assert!(fields[0].message.contains("1 w:fldChar end(s) with no open begin"), "{body}: {report:?}");
+        } else {
+            assert!(fields.is_empty(), "{body}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "{body}: {report:?}");
+        }
+    }
+    let body = format!(r#"<w:p><q:AlternateContent><w:r><w:fldChar w:fldCharType="begin"/></w:r></q:AlternateContent>{end}{end}</w:p>"#);
+    let report = template_report(&body, UNRESOLVED_NS, CHAIN);
+    let field = finding(&report, "FLD-UNBALANCED").expect("a skipped begin can pair with only one end");
+    assert!(field.message.contains("1 w:fldChar end(s) with no open begin"), "{report:?}");
+}
+
+#[test]
+fn fix6_09_terminal_block_checks_jointly_reachable_namespace_outcomes() {
+    let doc_type =
+        r#"<!DOCTYPE w:document [<!ENTITY uri "urn:foreign"><!ENTITY link "&uri;"><!ENTITY other "urn:other"><!ENTITY second "&other;">]>"#;
+    let namespaces = r#"xmlns:q="&link;" xmlns="&link;" xmlns:z="&second;""#;
     for (blocks, fail, withheld) in [
         ("<w:p/><q:tbl/>", false, true),
         ("<w:tbl/><q:tbl/>", true, false),
         ("<w:tbl/><q:p/>", false, true),
-        ("<w:p/><q:tbl/><q:p/>", false, true),
+        ("<w:p/><q:tbl/><q:p/>", false, false),
+        ("<w:tbl/><q:p/><q:tbl/>", true, false),
+        ("<w:p/><tbl></tbl><p/>", false, false),
+        (r#"<w:p/><q:tbl/><q:p xmlns:q="&second;"/>"#, false, true),
+        (r#"<w:p/><q:tbl/><q:p xmlns:q="&second;"></q:p>"#, false, true),
+        ("<w:tbl/><q:p/><z:tbl/>", false, true),
         ("<w:tbl/><q:tbl/><w:p/>", false, false),
         ("<w:p/><q:tbl/><w:tbl/>", true, false),
     ] {
-        let report = template_report(&format!("<w:tbl><w:tr><w:tc>{blocks}</w:tc></w:tr></w:tbl>"), UNRESOLVED_NS, CHAIN);
+        let report = template_report(&format!("<w:tbl><w:tr><w:tc>{blocks}</w:tc></w:tr></w:tbl>"), namespaces, doc_type);
         assert_eq!(finding(&report, "STRUCT-END-P").is_some(), fail, "{blocks}: {report:?}");
         assert_eq!(coverage(&report, "STRUCT-END-P could not be decided"), withheld, "{blocks}: {report:?}");
     }
