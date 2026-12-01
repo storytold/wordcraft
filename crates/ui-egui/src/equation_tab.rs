@@ -236,7 +236,7 @@ fn symbols(ui: &mut Ui, app: &mut WordApp) {
             face: GalleryFace::Paint(paint),
         })
         .collect();
-    let mut sets = |ui: &mut Ui| {
+    let mut sets = |ui: &mut Ui, _: &mut BodyCx| {
         let mut chosen = None;
         Row::new().wrap(true).show(ui, |ui, _| {
             for (i, (name, _)) in SYMBOL_SETS.iter().enumerate() {
