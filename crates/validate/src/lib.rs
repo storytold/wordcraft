@@ -6641,7 +6641,7 @@ mod budget_tests {
         let ns = format!(
             r#"xmlns:w="{NS_W}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#
         );
-        let dtd = r#"<!DOCTYPE w:document [<!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006"><!ENTITY u "w14">]>"#;
+        let dtd = r#"<!DOCTYPE w:document [<!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006"><!ENTITY linked "&mcns;"><!ENTITY u "w14">]>"#;
         let story = |attrs: &str, body: &str| {
             document_check_report(&tiny_zip(&[
                 ("[Content_Types].xml", content_types()),
@@ -6663,15 +6663,17 @@ mod budget_tests {
             ),
         );
         assert_eq!((rules(&wrapped), wrapped.verdict), (vec![], Verdict::Pass), "{wrapped:?}");
-        // Two copies in one literal Choice coexist, beneath an unresolved AlternateContent as beneath a literal one.
+        // Two copies in one Choice coexist under both namespace spellings.
         let same = story(
             "",
             &format!(r#"<mc:AlternateContent xmlns:mc="&mcns;"><mc:Choice Requires="w14">{id}{id}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#),
         );
         assert_eq!(rules(&same), ["PARAID-DUP"], "{same:?}");
         // A branch element of unresolved namespace excuses nothing by itself: undecided, not a duplicate.
-        let unknown =
-            story("", &format!(r#"<mc:AlternateContent><q:Choice {q}>{id}</q:Choice><mc:Fallback>{id}</mc:Fallback></mc:AlternateContent>"#));
+        let unknown = story(
+            "",
+            &format!(r#"<mc:AlternateContent><q:Choice xmlns:q="&linked;">{id}</q:Choice><mc:Fallback>{id}</mc:Fallback></mc:AlternateContent>"#),
+        );
         assert_eq!((rules(&unknown), unknown.verdict), (vec![], Verdict::Incomplete), "{unknown:?}");
         // `mc:Ignorable="&u;"` is delivered as `w14`, a declared prefix: established, not unread. A delivered value
         // naming an undeclared prefix is reported as such.
@@ -6686,7 +6688,7 @@ mod budget_tests {
         // `q` is bound to a namespace spelled through an entity this part cannot expand; `mc` to the markup
         // compatibility namespace through another. A diagnostic that needs the unknown value is not made.
         let mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
-        let entities = format!(r#"<!DOCTYPE w:document [<!ENTITY year "2006"><!ENTITY u "zz"><!ENTITY mcns "{mc}">]>"#);
+        let entities = format!(r#"<!DOCTYPE w:document [<!ENTITY year "2006"><!ENTITY u "zz"><!ENTITY mcns "{mc}"><!ENTITY linked "&mcns;">]>"#);
         let run = |root: &str, body: &str| {
             let text = format!(
                 r#"{entities}<w:document xmlns:w="{NS_W}" xmlns:mc="{mc}" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" {root}><w:body>{body}</w:body></w:document>"#
@@ -6717,6 +6719,11 @@ mod budget_tests {
         let literal = run("", &branches("", "", ""));
         assert!(rules(&literal).is_empty() && literal.verdict == Verdict::Pass, "{literal:?}");
         for body in [branches(spelled, "", ""), branches("", spelled, ""), branches("", "", spelled)] {
+            let report = run("", &body);
+            assert!(rules(&report).is_empty() && report.verdict == Verdict::Pass, "{body}: {report:?}");
+        }
+        let opaque = r#"xmlns:mc="&linked;""#;
+        for body in [branches(opaque, "", ""), branches("", opaque, ""), branches("", "", opaque)] {
             let report = run("", &body);
             assert!(rules(&report).is_empty() && report.verdict == Verdict::Incomplete, "{body}: {report:?}");
         }

@@ -609,14 +609,14 @@ impl ParseGuard {
     }
 }
 
-/// How an element named `AlternateContent` classifies with respect to Markup Compatibility (`NS_MC`).
+/// How an AlternateContent wrapper or direct branch classifies with respect to Markup Compatibility.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AltKind {
-    /// Not an `AlternateContent`, or its resolved namespace is established not to be `NS_MC`.
+    /// Outside the relevant names, or in a namespace other than MC.
     NotAlt,
-    /// Established to be `{NS_MC}AlternateContent` (literally or via a resolved internal entity).
+    /// Established to be in `NS_MC` (literally or via a resolved internal entity).
     Mc,
-    /// Named `AlternateContent`, but its namespace declaration could not be resolved.
+    /// Its namespace declaration could not be resolved.
     Unresolved,
 }
 
@@ -729,9 +729,18 @@ impl UnresolvedNs {
         None
     }
 
-    /// Classify an element for `mc:AlternateContent` handling: only an established `NS_MC` URI
-    /// confers MC status; a resolved foreign URI is `NotAlt`; an unexpandable declaration is `Unresolved`.
     fn classify_alt(
+        &self,
+        extra: &[(Option<String>, Option<Vec<u8>>)],
+        id: &ElemId,
+        raw_prefix: Option<&str>,
+        entities: Option<&BTreeMap<String, String>>,
+    ) -> AltKind {
+        if id.local == "AlternateContent" { self.classify_mc(extra, id, raw_prefix, entities) } else { AltKind::NotAlt }
+    }
+
+    /// Resolve the namespace of a wrapper or branch against its nearest declaration.
+    fn classify_mc(
         &self,
         extra: &[(Option<String>, Option<Vec<u8>>)],
         id: &ElemId,
@@ -741,15 +750,12 @@ impl UnresolvedNs {
         observation_contract! {
             rules: "-";
             collections: "type.BTreeMap*1,type.Vec*1";
-            scope: "namespace identity of one AlternateContent element against in-scope declarations and resolved DOCTYPE entities";
+            scope: "namespace identity of one AlternateContent wrapper or branch against in-scope declarations and resolved DOCTYPE entities";
             loss: "unresolvable DOCTYPE subset, unexpandable entity, or declaration bound";
-            fallback: "return Unresolved rather than promoting to mc:AlternateContent";
+            fallback: "return Unresolved rather than establishing markup compatibility identity";
             package_loss: "independent";
         }
 
-        if id.local != "AlternateContent" {
-            return AltKind::NotAlt;
-        }
         if id.ns == Some(NS_MC.as_bytes()) {
             return AltKind::Mc;
         }
@@ -815,7 +821,14 @@ impl AltSuppress {
             package_loss: "independent";
         }
 
-        AltSuppress { depth: 0, unresolved_depth: 0, frames: Vec::new(), ns_raw: UnresolvedNs::default(), entities: None, plain_entities: HashSet::new() }
+        AltSuppress {
+            depth: 0,
+            unresolved_depth: 0,
+            frames: Vec::new(),
+            ns_raw: UnresolvedNs::default(),
+            entities: None,
+            plain_entities: HashSet::new(),
+        }
     }
 
     /// Record internal DOCTYPE entity declarations for resolving entity-spelled `xmlns` on `AlternateContent`.
@@ -1424,9 +1437,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 note_unresolved_element(&mut state, &mut id, &[]);
                 let was_suppressed = note_alt_suppression(&mut state, &id);
                 let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
-                let alt_kind = state.ns_raw.classify_alt(&[], &id, raw_prefix.as_deref(), complete_entities.as_ref().map(|_| &entity_decls));
+                let entities = complete_entities.as_ref().map(|_| &entity_decls);
+                let alt_kind = state.ns_raw.classify_alt(&[], &id, raw_prefix.as_deref(), entities);
                 enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
-                let branch_prev = assign_alt_branch(&mut state, &id);
+                let branch_prev = assign_alt_branch(&mut state, &id, &[], raw_prefix.as_deref(), entities);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
@@ -1469,9 +1483,10 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 note_unresolved_element(&mut state, &mut id, &decls);
                 let was_suppressed = note_alt_suppression(&mut state, &id);
                 let raw_prefix = e.name().prefix().map(|p| lossy(p.as_ref()));
-                let alt_kind = state.ns_raw.classify_alt(&raw_scope, &id, raw_prefix.as_deref(), complete_entities.as_ref().map(|_| &entity_decls));
+                let entities = complete_entities.as_ref().map(|_| &entity_decls);
+                let alt_kind = state.ns_raw.classify_alt(&raw_scope, &id, raw_prefix.as_deref(), entities);
                 enter_alt(&mut state, alt_kind, was_suppressed, part, acc);
-                let branch_prev = assign_alt_branch(&mut state, &id);
+                let branch_prev = assign_alt_branch(&mut state, &id, &raw_scope, raw_prefix.as_deref(), entities);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
@@ -2492,7 +2507,13 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
 /// are different alternatives — and returns the block's previous
 /// branch value, which the caller restores when the branch element
 /// closes (its frame carries it; an empty element restores at once).
-fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
+fn assign_alt_branch(
+    state: &mut State,
+    id: &ElemId,
+    extra: &[(Option<String>, Option<Vec<u8>>)],
+    raw_prefix: Option<&str>,
+    entities: Option<&BTreeMap<String, String>>,
+) -> Option<u32> {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1,field.frames*1";
@@ -2505,17 +2526,20 @@ fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
     // A branch element of unresolved namespace (or inside an unresolved AlternateContent) is a branch
     // only if both the block and the branch are the markup-compatibility elements: its instance is
     // marked, and decides nothing by itself.
-    let unresolved = id.unresolved;
-    if !(id.ns == Some(NS_MC.as_bytes()) || id.unresolved) || (id.local != "Choice" && id.local != "Fallback") {
+    if id.local != "Choice" && id.local != "Fallback" {
         return None;
     }
     if !state.frames.last().is_some_and(|f| f.alt_kind != AltKind::NotAlt) {
         return None;
     }
+    let branch_kind = state.ns_raw.classify_mc(extra, id, raw_prefix, entities);
+    if branch_kind == AltKind::NotAlt {
+        return None;
+    }
     let ctx = state.alt_stack.last_mut()?;
     let prev = ctx.branch;
     state.alt_branch_seq += 1;
-    ctx.branch = state.alt_branch_seq | if unresolved || ctx.unresolved { BRANCH_UNKNOWN } else { 0 };
+    ctx.branch = state.alt_branch_seq | if branch_kind == AltKind::Unresolved || ctx.unresolved { BRANCH_UNKNOWN } else { 0 };
     Some(prev)
 }
 
