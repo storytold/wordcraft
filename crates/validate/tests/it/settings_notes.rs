@@ -1,10 +1,15 @@
 //! Synthetic settings and notes packages built in memory with the shared DOCX builder.
 
-use crate::common::{CT_FOOTNOTES, CT_SETTINGS, Doc, NS, corrupt_entry_data};
+#[path = "../common/raw_zip.rs"]
+mod raw_zip;
+
+use crate::common::{CT_FOOTNOTES, CT_SETTINGS, Doc, NS, corrupt_entry_data, rels_xml};
 use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 const RULE: &str = "NOTE-PR-MISSING-PART";
 const SETTINGS: &str = "word/settings.xml";
+const DOC_RELS: &str = "word/_rels/document.xml.rels";
+const OFFICE_2011_REL: &str = "http://schemas.microsoft.com/office/2011/relationships";
 const SEPARATOR: &str = r#"<w:footnotePr><w:footnote w:id="-1"/></w:footnotePr>"#;
 const SEPARATOR_PART: &str = r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>"#;
 
@@ -113,4 +118,69 @@ fn skipped_alternate_settings_content_withholds_the_finding() {
     let report = validate_bytes(&doc.build());
     assert_no_missing_part(&report, Verdict::Incomplete);
     assert!(report.coverage_notes.iter().any(|note| note.contains("mc:AlternateContent")), "{report:?}");
+}
+
+/// Rebuild a synthetic package with conflicting records under the same OPC name.
+fn assert_colliding_records_withhold(doc: &Doc, part: &str, other: &[u8]) {
+    let original = doc.get(part);
+    for spelling in [part.to_string(), part.to_ascii_uppercase(), format!("/{part}")] {
+        for (first, second) in [(original, other), (other, original)] {
+            let mut records: Vec<_> =
+                doc.entries.iter().map(|(name, data)| raw_zip::Record::new(name, 0, if name == part { first } else { data })).collect();
+            records.push(raw_zip::Record::new(&spelling, 0, second));
+            let report = validate_bytes(&raw_zip::build(&records));
+            assert_no_missing_part(&report, Verdict::Fail);
+            assert!(report.findings.iter().any(|f| matches!(f.rule, "PKG-DUP-ENTRY" | "PKG-CASE-COLLISION")), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|note| note.contains("archive records compete")), "{report:?}");
+        }
+    }
+}
+
+#[test]
+fn colliding_document_relationships_withhold_in_both_orders() {
+    let mut doc = settings_doc(SEPARATOR);
+    add_footnotes(&mut doc, "word/notes.xml");
+    let wired = rels_xml(&(rel("settings", "settings.xml") + &rel("footnotes", "notes.xml")));
+    assert_colliding_records_withhold(&doc, DOC_RELS, &wired);
+}
+
+#[test]
+fn colliding_settings_withhold_in_both_orders() {
+    let doc = settings_doc(SEPARATOR);
+    assert_colliding_records_withhold(&doc, SETTINGS, format!("<w:settings {NS}/>").as_bytes());
+}
+
+#[test]
+fn an_extension_relationship_does_not_supply_the_standard_notes_role() {
+    let mut doc = settings_doc(SEPARATOR);
+    add_footnotes(&mut doc, "word/notes.xml");
+    let extension = format!(r#"<Relationship Id="notes" Type="{OFFICE_2011_REL}/footnotes" Target="notes.xml"/>"#);
+    doc.set_doc_rels(&(rel("settings", "settings.xml") + &extension));
+    assert_missing_part(&doc, "footnotes");
+}
+
+#[test]
+fn an_extension_relationship_does_not_select_settings_for_the_check() {
+    let mut doc = settings_doc(SEPARATOR);
+    doc.set_doc_rels(&format!(r#"<Relationship Id="settings" Type="{OFFICE_2011_REL}/settings" Target="settings.xml"/>"#));
+    assert_no_missing_part(&validate_bytes(&doc.build()), Verdict::Pass);
+}
+
+#[test]
+fn visible_references_survive_a_skipped_sibling_in_both_orders() {
+    let zoom = "<mc:AlternateContent><mc:Choice Requires=\"w\"><w:zoom w:percent=\"100\"/></mc:Choice><mc:Fallback><w:zoom w:percent=\"100\"/></mc:Fallback></mc:AlternateContent>";
+    for body in [format!("{zoom}{SEPARATOR}"), format!("{SEPARATOR}{zoom}")] {
+        assert_missing_part(&settings_doc(&body), "footnotes");
+    }
+}
+
+#[test]
+fn a_skipped_reference_in_one_family_does_not_hide_the_other_family() {
+    let endnote = r#"<w:endnotePr><w:endnote w:id="-1"/></w:endnotePr>"#;
+    for (visible, skipped, family) in [(SEPARATOR, endnote, "footnotes"), (endnote, SEPARATOR, "endnotes")] {
+        let doc = settings_doc(&format!("{visible}<mc:AlternateContent><mc:Fallback>{skipped}</mc:Fallback></mc:AlternateContent>"));
+        assert_missing_part(&doc, family);
+        let report = validate_bytes(&doc.build());
+        assert!(report.coverage_notes.iter().any(|note| note.contains("note references") && note.contains("mc:AlternateContent")), "{report:?}");
+    }
 }
