@@ -341,6 +341,27 @@ fn fix6_09_terminal_block_checks_jointly_reachable_namespace_outcomes() {
 }
 
 #[test]
+fn fix7_09_redeclaring_the_same_namespace_keeps_the_terminal_blocks_correlated() {
+    for (prefix, decl) in [("q:", "xmlns:q"), ("", "xmlns")] {
+        for value in ["&link;", WORD, "urn:foreign"] {
+            let ns = format!(r#"{decl}="{value}""#);
+            for (blocks, verdict) in [
+                (format!("<w:p/><{prefix}tbl/><{prefix}p {ns}/>"), Verdict::Pass),
+                (format!("<w:tbl/><{prefix}p/><{prefix}tbl {ns}></{prefix}tbl>"), Verdict::Fail),
+            ] {
+                let report = template_report(&format!("<w:tbl><w:tr><w:tc>{blocks}</w:tc></w:tr></w:tbl>"), &ns, CHAIN);
+                assert_eq!(report.verdict, verdict, "{blocks}: {report:?}");
+                assert!(!coverage(&report, "STRUCT-END-P could not be decided"), "{blocks}: {report:?}");
+                let mut findings = report.findings.iter().filter(|f| f.rule == "STRUCT-END-P");
+                let grade = findings.next().map(|f| (f.severity, f.evidence));
+                assert_eq!(grade, (verdict == Verdict::Fail).then_some((Severity::Error, Evidence::Observed)), "{blocks}: {report:?}");
+                assert!(findings.next().is_none(), "{blocks}: {report:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn fix5_10_alternate_branches_use_nearest_delivered_binding() {
     let decl = format!(r#"<!DOCTYPE w:document [<!ENTITY compat "{MC}"><!ENTITY link "&compat;">]>"#);
     let ns = format!(r#"xmlns:w14="{W14}""#);

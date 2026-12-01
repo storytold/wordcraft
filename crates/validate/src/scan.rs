@@ -968,8 +968,8 @@ impl TcEnd {
 struct CellEnding {
     /// Outcomes if none of the inherited unresolved bindings is WordprocessingML.
     without_inherited_word: TcEnd,
-    /// The last direct Word block each inherited binding could supply. Siblings use the
-    /// same inherited declaration for a prefix unless they redeclare it on their own tag.
+    /// The last direct Word block each inherited binding could supply. Siblings share
+    /// a prefix's inherited binding until a tag declares a different value for it.
     inherited_word: HashMap<String, TcEnd>,
 }
 
@@ -1438,7 +1438,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*3,access.prefix*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*12,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
+        collections: "access.into_complete_set*2,access.invalidate*3,access.prefix*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1532,7 +1532,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 if !was_suppressed {
-                    mark_block_content(&mut state.frames, &id, &raw_scope);
+                    mark_block_content(&mut state, &id, &raw_scope);
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_open(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
@@ -1580,7 +1580,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 if !was_suppressed {
-                    mark_block_content(&mut state.frames, &id, &raw_scope);
+                    mark_block_content(&mut state, &id, &raw_scope);
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_empty(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
@@ -2094,10 +2094,10 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
 /// A block-level child satisfies its enclosing `w:tc` (ECMA-376 Part 1 §17.4.65: a cell with no
 /// block content is corrupt). Only the immediately enclosing frame is checked, so a run-level
 /// `w:sdt` inside a `w:p` does not satisfy the cell. Also record the terminal block kind.
-fn mark_block_content(frames: &mut [Frame], id: &ElemId, own_ns: &[(Option<String>, Option<Vec<u8>>)]) {
+fn mark_block_content(state: &mut State, id: &ElemId, own_ns: &[(Option<String>, Option<Vec<u8>>)]) {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*1";
+        collections: "field.frames*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2107,7 +2107,7 @@ fn mark_block_content(frames: &mut [Frame], id: &ElemId, own_ns: &[(Option<Strin
     if !(id.w() || id.unresolved) || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
         return;
     }
-    if let Some(f) = frames.last_mut()
+    if let Some(f) = state.frames.last_mut()
         && f.is_tc
     {
         f.tc_has_block = true;
@@ -2116,8 +2116,13 @@ fn mark_block_content(frames: &mut [Frame], id: &ElemId, own_ns: &[(Option<Strin
         let end = if id.local == "tbl" { TcEnd::Table } else { TcEnd::NoKnownTable };
         if id.unresolved {
             f.tc_unresolved_candidate = true;
-            let inherited_prefix =
-                id.unknown.as_deref().filter(|prefix| !own_ns.iter().any(|(declared, _)| declared.as_deref().unwrap_or_default() == *prefix));
+            // Repeating the same raw declaration leaves the unresolved binding shared with siblings.
+            let inherited_prefix = id.unknown.as_deref().filter(|prefix| {
+                own_ns
+                    .iter()
+                    .find(|(declared, _)| declared.as_deref().unwrap_or_default() == *prefix)
+                    .is_none_or(|(declared, raw)| raw.as_deref().is_some_and(|value| state.ns_raw.lookup(&[], declared.as_deref()) == Some(value)))
+            });
             f.tc_end.record_possible(end, inherited_prefix);
         } else {
             f.tc_known_block = true;
