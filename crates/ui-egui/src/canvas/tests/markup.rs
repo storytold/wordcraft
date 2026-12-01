@@ -881,7 +881,7 @@ fn hovering_a_tracked_change_shows_its_author_and_time() {
         h.event(egui::Event::PointerMoved(at));
         super::rest_for_tip(h);
     };
-    let tips = |h: &H| h.query_all_by_label_contains("Inserted\nAda Reviewer\n2026-11-20 14:05").count();
+    let tips = |h: &H| h.query_all_by_label_contains("Inserted Ada Reviewer 2026-11-20 14:05").count();
     // Between "Inserted" and its "e", then on "words", which was there before tracking began.
     point_at(&mut h, 2);
     assert!(tips(&h) > 0, "the inserted text's tip says it was inserted, by whom and when");
@@ -908,10 +908,12 @@ fn hovering_a_paragraph_with_tracked_formatting_shows_formatted() {
         h.event(egui::Event::PointerMoved(at));
         super::rest_for_tip(h);
     };
-    let tips = |h: &H| h.query_all_by_label_contains("Formatted\nAda Reviewer").count();
+    let tips = |h: &H| h.query_all_by_label_contains("Formatted Ada Reviewer").count();
     point_at(&mut h);
     assert!(tips(&h) > 0, "the paragraph's text shows its formatting change");
     h.state_mut().session.prefs.markup.formatting = false;
+    // The canvas asks for a tip again only when the pointer moves: away to the toggle and back.
+    h.event(egui::Event::PointerGone);
     point_at(&mut h);
     assert_eq!(tips(&h), 0, "with formatting markup off the change isn't marked, so it has no tip");
 }
@@ -939,5 +941,5 @@ fn a_footnote_link_shows_its_tip_with_the_caret_in_the_body() {
     h.event(egui::Event::PointerMoved(at));
     super::rest_for_tip(&mut h);
     assert!(h.query_all_by_label_contains("https://example.com/note").count() > 0, "the footnote's link shows its tip (pointer at {at:?})");
-    assert_eq!(h.query_all_by_label_contains("Inserted\n").count(), 0, "not the tracked insertion's tip");
+    assert_eq!(h.query_all_by_label_contains("Inserted ").count(), 0, "not the tracked insertion's tip");
 }
