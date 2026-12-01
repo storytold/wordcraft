@@ -24,6 +24,15 @@ pub(crate) const MAX_PART: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 256;
 const MAX_ATTRS: usize = 1024;
+/// Maximum total attributes across a single parsed XML story part.
+///
+/// In `craft-xml`, `Builder::event` counts every attribute retained on `Event::Start`: all
+/// attributes (including `xmlns` declarations) when `ns_decls` is `true` (`Limits::DEFAULT`
+/// and `parse_options_for_limit`, cap `4_000_000`), and non-`xmlns` attributes only when
+/// `ns_decls` is `false` (`craft-docx`'s `Options::canonical`, cap `2 * MAX_ELEMENTS = 16_000_000`).
+/// Bounding all attributes (plus hoisted Flat OPC `xmlns` declarations) by `4_000_000` guarantees
+/// repaired output stays within both limits.
+const MAX_ATTRS_TOTAL: usize = 4_000_000;
 
 /// Namespace URIs whose `mc:Choice/@Requires` prefixes `craft-docx` understands.
 /// Mirrors `KNOWN` in `craft_docx::read::story::children_of_choice` plus `xml::requirement_prefix`.
@@ -54,6 +63,7 @@ struct PackageLimits {
     max_total: u64,
     max_added_nodes: usize,
     max_added_bytes: usize,
+    max_attrs_total: usize,
 }
 
 impl PackageLimits {
@@ -63,6 +73,7 @@ impl PackageLimits {
         max_total: MAX_TOTAL,
         max_added_nodes: MAX_ADDED_NODES,
         max_added_bytes: MAX_ADDED_BYTES,
+        max_attrs_total: MAX_ATTRS_TOTAL,
     };
 }
 
@@ -325,7 +336,7 @@ fn normalize_package_with_limits(bytes: &[u8], wipe: bool, pkg_limits: PackageLi
         let remaining = pkg_limits.max_total.checked_sub(written_total)?;
         if candidates.contains(&i) {
             let data = MaybeWipe::new(src.read_virtual_index(i, pkg_limits.max_part).ok()??, wipe);
-            if let Some(fixed) = normalize_xml_into_budget(&data.bytes, &mut budget, pkg_limits.max_part) {
+            if let Some(fixed) = normalize_xml_into_budget(&data.bytes, &mut budget, pkg_limits.max_part, pkg_limits.max_attrs_total) {
                 let fixed = MaybeWipe::new(fixed, wipe);
                 let len = fixed.bytes.len() as u64;
                 if len > pkg_limits.max_part || len > remaining {
@@ -364,7 +375,7 @@ fn normalize_package_with_limits(bytes: &[u8], wipe: bool, pkg_limits: PackageLi
     dst.finish().ok()
 }
 
-fn parse_options_for_limit(max_part: u64) -> Options<'static> {
+fn parse_options_for_limit(max_part: u64, max_attrs_total: usize) -> Options<'static> {
     Options {
         limits: Limits {
             max_input: usize::try_from(max_part).unwrap_or(usize::MAX).min(MAX_PART as usize),
@@ -372,7 +383,7 @@ fn parse_options_for_limit(max_part: u64) -> Options<'static> {
             max_nodes: 2_000_000,
             max_elements: 8_000_000,
             max_attrs: MAX_ATTRS,
-            max_attrs_total: 4_000_000,
+            max_attrs_total,
         },
         names: Names::AsWritten,
         ns_decls: true,
@@ -396,19 +407,19 @@ fn parse_options_for_limit(max_part: u64) -> Options<'static> {
 #[cfg(test)]
 pub(crate) fn normalize_xml(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
-    normalize_xml_into_budget(bytes, &mut budget, MAX_PART)
+    normalize_xml_into_budget(bytes, &mut budget, MAX_PART, MAX_ATTRS_TOTAL)
 }
 
-fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64) -> Option<Vec<u8>> {
+fn normalize_xml_into_budget(bytes: &[u8], budget: &mut Budget, max_part: u64, max_attrs_total: usize) -> Option<Vec<u8>> {
     if budget.exhausted || bytes.len() as u64 > max_part || !might_have_element_inside_text_tag(bytes) {
         return None;
     }
-    let mut root = parse_options_for_limit(max_part).parse(bytes).ok()?;
+    let mut root = parse_options_for_limit(max_part, max_attrs_total).parse(bytes).ok()?;
     let shared = std::mem::replace(budget, Budget::new(0, 0));
     let mut ctx = NormCtx::with_budget(shared);
     normalize_el(&mut root, &mut ctx, false, 0);
     *budget = ctx.budget;
-    if budget.exhausted || !ctx.changed || !is_tree_ns_well_formed(&root) {
+    if budget.exhausted || !ctx.changed || !is_tree_ns_well_formed_with_limit(&root, max_attrs_total) {
         return None;
     }
     let mut w = Writer::document();
@@ -430,7 +441,7 @@ fn flat_opc_scan_options() -> Options<'static> {
             max_nodes: 2_000_000,
             max_elements: 8_000_000,
             max_attrs: MAX_ATTRS,
-            max_attrs_total: 4_000_000,
+            max_attrs_total: MAX_ATTRS_TOTAL,
         },
         names: Names::AsWritten,
         ns_decls: true,
@@ -592,7 +603,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
         if frag.len() as u64 > pkg_limits.max_part || !might_have_element_inside_text_tag_utf8(frag) {
             continue;
         }
-        let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part).parse(frag) else {
+        let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part, pkg_limits.max_attrs_total).parse(frag) else {
             continue;
         };
         let shared = std::mem::replace(&mut budget, Budget::new(0, 0));
@@ -604,7 +615,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
         if budget.exhausted {
             return None;
         }
-        if !ctx.changed || !is_tree_ns_well_formed_in_scope(&story_root, &part_span.ns_frames) {
+        if !ctx.changed || !is_tree_ns_well_formed_in_scope_with_limit(&story_root, &part_span.ns_frames, pkg_limits.max_attrs_total) {
             continue;
         }
         let mut w = Writer::new();
@@ -1334,15 +1345,24 @@ fn outer_hoisted_ns_count(root: &El, outer_frames: &[Vec<(String, String)>]) -> 
 }
 
 /// Verify that every prefixed element and attribute name in `root` resolves to an in-scope
-/// namespace declaration, no element carries duplicate attribute names, and no element exceeds
-/// the reader's attribute limit (`MAX_ATTRS`).
+/// namespace declaration, no element carries duplicate attribute names, no element exceeds
+/// `MAX_ATTRS`, and total attributes across the tree do not exceed `max_attrs_total`.
+#[cfg(test)]
 fn is_tree_ns_well_formed(root: &El) -> bool {
-    is_tree_ns_well_formed_in_scope(root, &[])
+    is_tree_ns_well_formed_with_limit(root, MAX_ATTRS_TOTAL)
 }
 
-fn is_tree_ns_well_formed_in_scope(root: &El, outer_frames: &[Vec<(String, String)>]) -> bool {
-    fn check(el: &El, ns: &mut NsScope, depth: usize) -> bool {
+fn is_tree_ns_well_formed_with_limit(root: &El, max_attrs_total: usize) -> bool {
+    is_tree_ns_well_formed_in_scope_with_limit(root, &[], max_attrs_total)
+}
+
+fn is_tree_ns_well_formed_in_scope_with_limit(root: &El, outer_frames: &[Vec<(String, String)>], max_attrs_total: usize) -> bool {
+    fn check(el: &El, ns: &mut NsScope, depth: usize, total_attrs: &mut usize, max_attrs_total: usize) -> bool {
         if depth > MAX_DEPTH || el.attrs.len() > MAX_ATTRS {
+            return false;
+        }
+        *total_attrs = total_attrs.saturating_add(el.attrs.len());
+        if *total_attrs > max_attrs_total {
             return false;
         }
         for (i, (k, _)) in el.attrs.iter().enumerate() {
@@ -1363,17 +1383,19 @@ fn is_tree_ns_well_formed_in_scope(root: &El, outer_frames: &[Vec<(String, Strin
             });
         let children_ok = attrs_ok
             && el.children.iter().all(|n| match n {
-                Node::El(c) => check(c, ns, depth + 1),
+                Node::El(c) => check(c, ns, depth + 1, total_attrs, max_attrs_total),
                 _ => true,
             });
         ns.pop();
         children_ok
     }
-    if root.attrs.len().saturating_add(outer_hoisted_ns_count(root, outer_frames)) > MAX_ATTRS {
+    let hoisted = outer_hoisted_ns_count(root, outer_frames);
+    if root.attrs.len().saturating_add(hoisted) > MAX_ATTRS {
         return false;
     }
+    let mut total_attrs = hoisted;
     let mut ns = NsScope { frames: outer_frames.to_vec(), preserve_space: vec![false; outer_frames.len()] };
-    check(root, &mut ns, 0)
+    check(root, &mut ns, 0, &mut total_attrs, max_attrs_total)
 }
 
 fn is_block_root(local: &str) -> bool {
@@ -2480,7 +2502,10 @@ mod tests {
         // Measure one story's added-byte cost by choosing a cap between 1x and 3x a single story's expansion.
         let one_part_fits = PackageLimits { max_added_bytes: 32 * 1024, ..PackageLimits::DEFAULT };
         let mut single_budget = Budget::new(one_part_fits.max_added_nodes, one_part_fits.max_added_bytes);
-        assert!(normalize_xml_into_budget(doc.as_bytes(), &mut single_budget, one_part_fits.max_part).is_some(), "single story fits 32 KiB");
+        assert!(
+            normalize_xml_into_budget(doc.as_bytes(), &mut single_budget, one_part_fits.max_part, one_part_fits.max_attrs_total).is_some(),
+            "single story fits 32 KiB"
+        );
 
         let tight_combined = PackageLimits { max_added_bytes: 32 * 1024, ..PackageLimits::DEFAULT };
         assert!(
@@ -2562,5 +2587,69 @@ mod tests {
         let fixed = normalize_xml(exact.as_bytes()).expect("exact MAX_ATTRS must succeed");
         let _ = parse_strict_ns(&fixed);
         assert!(String::from_utf8_lossy(&fixed).contains(">Lifted</w:t>"));
+    }
+
+    #[test]
+    fn run_split_aborts_when_aggregate_attrs_exceed_max_attrs_total() {
+        fn count_all_attrs(el: &El) -> usize {
+            el.attrs.len()
+                + el.children
+                    .iter()
+                    .map(|n| match n {
+                        Node::El(c) => count_all_attrs(c),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+        }
+
+        let mut run_attrs = String::new();
+        for i in 0..8 {
+            run_attrs.push_str(&format!(r#" a{i}="{i}""#));
+        }
+        let story = format!(r#"{DOC_OPEN}<w:p><w:r{run_attrs}><w:t>A<w:tab/>B<w:tab/>C</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let orig_root = parse_strict_ns(story.as_bytes());
+        let orig_attrs = count_all_attrs(&orig_root);
+        let fixed = normalize_xml(story.as_bytes()).expect("story normalizes under default limits");
+        let repaired_root = parse_strict_ns(&fixed);
+        let repaired_attrs = count_all_attrs(&repaired_root);
+        assert!(repaired_attrs > orig_attrs, "splitting an attributed run clones its attributes");
+
+        // Tight cap sits just below the repaired aggregate attribute count (original story fits).
+        let tight_cap = repaired_attrs - 1;
+        assert!(orig_attrs <= tight_cap);
+        assert!(parse_options_for_limit(MAX_PART, tight_cap).parse(story.as_bytes()).is_ok(), "original opens before repair");
+        assert!(
+            matches!(parse_options_for_limit(MAX_PART, tight_cap).parse(&fixed), Err(craft_xml::Error::TooManyAttrsTotal(_))),
+            "repaired output would fail craft-xml with TooManyAttrsTotal under tight_cap"
+        );
+
+        let mut b_tight = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        assert!(
+            normalize_xml_into_budget(story.as_bytes(), &mut b_tight, MAX_PART, tight_cap).is_none(),
+            "must refuse to publish when split pushes aggregate attributes over max_attrs_total"
+        );
+        let mut b_exact = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        let ok = normalize_xml_into_budget(story.as_bytes(), &mut b_exact, MAX_PART, repaired_attrs)
+            .expect("exact repaired aggregate attribute count must publish");
+        assert!(parse_options_for_limit(MAX_PART, repaired_attrs).parse(&ok).is_ok());
+
+        // ZIP package path honors max_attrs_total as well.
+        let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+        let mut zw = ZipWriter::new();
+        zw.add("_rels/.rels", root_rels, Compression::Deflated).expect("rels");
+        zw.add("word/document.xml", story.as_bytes(), Compression::Deflated).expect("doc");
+        let zip = zw.finish().expect("zip");
+        assert!(normalize_package_with_limits(&zip, false, PackageLimits { max_attrs_total: tight_cap, ..PackageLimits::DEFAULT }).is_none());
+        assert!(normalize_package_with_limits(&zip, false, PackageLimits { max_attrs_total: repaired_attrs, ..PackageLimits::DEFAULT }).is_some());
+
+        // Flat OPC path accounts for outer package xmlns declarations hoisted onto the story root.
+        let flat = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>{}</pkg:xmlData></pkg:part><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData><w:document><w:body><w:p><w:r{run_attrs}><w:t>A<w:tab/>B<w:tab/>C</w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part></pkg:package>"#,
+            String::from_utf8_lossy(root_rels),
+        );
+        assert!(normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_attrs_total: tight_cap, ..PackageLimits::DEFAULT }).is_none());
+        assert!(
+            normalize_flat_opc_with_limits(flat.as_bytes(), PackageLimits { max_attrs_total: repaired_attrs, ..PackageLimits::DEFAULT }).is_some()
+        );
     }
 }
