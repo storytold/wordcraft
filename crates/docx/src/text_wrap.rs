@@ -496,16 +496,15 @@ pub(crate) fn normalize_flat_opc(bytes: &[u8]) -> Option<Vec<u8>> {
     normalize_flat_opc_with_limits(bytes, PackageLimits::DEFAULT)
 }
 
-fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
-    if bytes.len() as u64 > pkg_limits.max_part {
-        return None;
-    }
-    let utf8 = craft_xml::to_utf8(bytes);
-    let src = utf8.as_ref();
-    if !might_have_element_inside_text_tag_utf8(src) {
-        return None;
-    }
+struct FlatOpcScan {
+    pkg_ns: NsFrame,
+    seen: HashSet<String>,
+    ct_stories: Vec<String>,
+    rels_map: HashMap<String, Vec<RelEntry>>,
+    part_spans: Vec<FlatOpcPartSpan>,
+}
 
+fn scan_flat_opc(src: &[u8], pkg_limits: PackageLimits) -> Option<FlatOpcScan> {
     let mut events = flat_opc_scan_options().events(src);
     let mut depth = 0usize;
     let mut part_entries = 0u64;
@@ -607,15 +606,29 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
         }
     }
 
+    Some(FlatOpcScan { pkg_ns, seen, ct_stories, rels_map, part_spans })
+}
+
+fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > pkg_limits.max_part {
+        return None;
+    }
+    let utf8 = craft_xml::to_utf8(bytes);
+    let src = utf8.as_ref();
+    if !might_have_element_inside_text_tag_utf8(src) {
+        return None;
+    }
+
+    let mut scan = scan_flat_opc(src, pkg_limits)?;
     let story_parts = discover_story_parts(
-        |part| rels_map.remove(&rels_path_for(part).to_ascii_lowercase()).unwrap_or_default(),
-        |part| seen.contains(&opc_lookup_key(part)),
-        &ct_stories,
+        |part| scan.rels_map.remove(&rels_path_for(part).to_ascii_lowercase()).unwrap_or_default(),
+        |part| scan.seen.contains(&opc_lookup_key(part)),
+        &scan.ct_stories,
     );
 
     let mut budget = Budget::new(pkg_limits.max_added_nodes, pkg_limits.max_added_bytes);
     let mut replacements: Vec<(std::ops::Range<usize>, Vec<u8>)> = Vec::new();
-    for part_span in part_spans {
+    for part_span in scan.part_spans {
         if budget.exhausted {
             return None;
         }
@@ -628,7 +641,7 @@ fn normalize_flat_opc_with_limits(bytes: &[u8], pkg_limits: PackageLimits) -> Op
         let Ok(mut story_root) = parse_options_for_limit(pkg_limits.max_part, pkg_limits.max_attrs_total).parse(frag) else {
             continue;
         };
-        let outer_frames = part_span.materialize_scope(&pkg_ns);
+        let outer_frames = part_span.materialize_scope(&scan.pkg_ns);
         let shared = std::mem::replace(&mut budget, Budget::new(0, 0));
         let mut ctx = NormCtx::with_budget(shared);
         ctx.ns.frames = outer_frames.to_vec();
