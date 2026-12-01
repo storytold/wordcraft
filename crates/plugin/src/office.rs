@@ -58,13 +58,14 @@ pub enum Permission {
 }
 
 impl Permission {
-    fn parse(s: &str) -> Permission {
+    fn parse(s: &str) -> Option<Permission> {
         match s.trim() {
-            "ReadDocument" => Permission::ReadDocument,
-            "ReadAllDocument" => Permission::ReadAllDocument,
-            "WriteDocument" => Permission::WriteDocument,
-            "ReadWriteDocument" => Permission::ReadWriteDocument,
-            _ => Permission::Restricted,
+            "Restricted" => Some(Permission::Restricted),
+            "ReadDocument" => Some(Permission::ReadDocument),
+            "ReadAllDocument" => Some(Permission::ReadAllDocument),
+            "WriteDocument" => Some(Permission::WriteDocument),
+            "ReadWriteDocument" => Some(Permission::ReadWriteDocument),
+            _ => None,
         }
     }
     /// May read cell values, formulas and formats.
@@ -177,10 +178,10 @@ fn parse_xml(text: &str) -> Result<Node, String> {
                 if stack.len() > MAX_DEPTH {
                     return Err(format!("{MANIFEST_FILE}: nested too deeply"));
                 }
-                stack.push(element(&e));
+                stack.push(element(&e)?);
             }
             Event::Empty(e) => {
-                let node = element(&e);
+                let node = element(&e)?;
                 if let Some(top) = stack.last_mut() {
                     top.children.push(node);
                 }
@@ -193,24 +194,31 @@ fn parse_xml(text: &str) -> Result<Node, String> {
                 }
             }
             Event::Text(t) => {
-                if let (Some(top), Ok(s)) = (stack.last_mut(), t.decode()) {
-                    top.text.push_str(&s);
+                let text = t.decode().map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&text);
                 }
             }
             Event::GeneralRef(r) => {
-                // `&amp;` and friends inside text.
+                // `&amp;` and friends, and numeric references. Anything else is refused rather
+                // than silently dropped, which would change the text the manifest means.
                 if let Some(top) = stack.last_mut() {
                     let name = String::from_utf8_lossy(&r);
-                    top.text.push_str(match name.as_ref() {
-                        "amp" => "&",
-                        "lt" => "<",
-                        "gt" => ">",
-                        "quot" => "\"",
-                        "apos" => "'",
-                        _ => "",
-                    });
+                    let ch = match name.as_ref() {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        other => numeric_ref(other),
+                    };
+                    match ch {
+                        Some(ch) => top.text.push(ch),
+                        None => return Err(format!("{MANIFEST_FILE}: unknown entity `&{name};`")),
+                    }
                 }
             }
+            Event::DocType(_) => return Err(format!("{MANIFEST_FILE}: a DOCTYPE isn't allowed")),
             Event::Eof => break,
             _ => {}
         }
@@ -225,13 +233,24 @@ fn parse_xml(text: &str) -> Result<Node, String> {
         .ok_or_else(|| format!("{MANIFEST_FILE}: not an Office add-in manifest (no <OfficeApp>)"))
 }
 
-fn element(e: &quick_xml::events::BytesStart) -> Node {
-    let attrs = e
-        .attributes()
-        .filter_map(|a| a.ok())
-        .map(|a| (local(a.key.as_ref()), a.normalized_value(quick_xml::XmlVersion::Explicit1_0).map(|v| v.to_string()).unwrap_or_default()))
-        .collect();
-    Node { name: local(e.name().as_ref()), attrs, ..Default::default() }
+/// A numeric character reference (`#65`, `#x41`).
+fn numeric_ref(name: &str) -> Option<char> {
+    let digits = name.strip_prefix('#')?;
+    let code = match digits.strip_prefix(['x', 'X']) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => digits.parse::<u32>().ok()?,
+    };
+    char::from_u32(code)
+}
+
+fn element(e: &quick_xml::events::BytesStart) -> Result<Node, String> {
+    let mut attrs = Vec::new();
+    for a in e.attributes() {
+        let a = a.map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+        let value = a.normalized_value(quick_xml::XmlVersion::Explicit1_0).map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+        attrs.push((local(a.key.as_ref()), value.into_owned()));
+    }
+    Ok(Node { name: local(e.name().as_ref()), attrs, ..Default::default() })
 }
 
 // ---------------------------------------------------------------- the manifest
@@ -268,7 +287,48 @@ fn tab_of(office_tab: &str) -> String {
 
 fn https_url(s: &str) -> Option<String> {
     let s = s.trim();
-    (s.starts_with("https://") && s.len() <= MAX_URL && !s.contains(char::is_whitespace)).then(|| s.to_string())
+    if s.len() > MAX_URL || !s.starts_with("https://") || s.contains(char::is_whitespace) || s.contains('\\') {
+        return None;
+    }
+    let rest = s.get("https://".len()..).unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.starts_with(':') || authority.contains('@') {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// One `<AppDomain>`: an `https` origin, or a domain (`example.com`, `*.example.com`) as Office
+/// also allows. Anything else is dropped: it would only widen where the page may go.
+fn app_domain(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > MAX_URL || value.contains(char::is_whitespace) || value.contains('\\') {
+        return None;
+    }
+    if value.starts_with("https://") {
+        return https_url(value);
+    }
+    // A bare domain has no scheme and no port; `javascript:`, `data:` and `host:port` stay out.
+    if value.contains(':') {
+        return None;
+    }
+    let authority = value.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.strip_prefix("*.").unwrap_or(authority);
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// The manifest's `<Id>` as a GUID in lower case; `None` when it isn't one. Braces are accepted.
+fn guid(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).unwrap_or(text);
+    let groups: Vec<&str> = text.split('-').collect();
+    let lengths = [8, 4, 4, 4, 12];
+    (groups.len() == lengths.len()
+        && groups.iter().zip(lengths).all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit())))
+    .then(|| text.to_ascii_lowercase())
 }
 
 /// A command id made from a control id: letters, digits, `.`, `-`, `_`.
@@ -317,27 +377,37 @@ impl Resources {
 
 /// Reads an Office add-in manifest (XML) into a plugin manifest for `host` (`wordcraft`).
 pub fn parse_manifest(text: &str, host: &str) -> Result<Manifest, String> {
-    let app = parse_xml(text)?;
-    let office_id = app.child_value("Id");
-    let valid_guid = !office_id.is_empty() && office_id.len() <= 64 && office_id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-    if !valid_guid {
-        return Err(format!("{MANIFEST_FILE}: <Id> must be a GUID"));
+    if text.len() > crate::MAX_MANIFEST_BYTES as usize {
+        return Err(format!("{MANIFEST_FILE}: larger than {} bytes", crate::MAX_MANIFEST_BYTES));
     }
+    let app = parse_xml(text)?;
+    let office_id = guid(&app.child_value("Id")).ok_or_else(|| format!("{MANIFEST_FILE}: <Id> must be a GUID (8-4-4-4-12 hexadecimal digits)"))?;
     let name = label(&app.child_value("DisplayName"));
     let hosts: Vec<String> =
         app.child("Hosts").map(|h| h.children("Host").filter_map(|n| n.attr("Name")).map(str::to_string).collect()).unwrap_or_default();
+    if hosts.is_empty() {
+        return Err(format!("{MANIFEST_FILE}: <Hosts> names no host"));
+    }
     let apps: Vec<String> = hosts.iter().filter_map(|h| app_of_host(h)).map(str::to_string).collect();
-    if !hosts.is_empty() && !apps.iter().any(|a| a == host) {
+    if !apps.iter().any(|a| a == host) {
         return Err(format!("{MANIFEST_FILE}: {name} is an add-in for {}, not this app", hosts.join(", ")));
     }
-    let source_location = app.child("DefaultSettings").map(|d| d.child_value("SourceLocation")).and_then(|u| https_url(&u)).unwrap_or_default();
+    let permissions_text = app.child_value("Permissions");
+    let permissions = Permission::parse(&permissions_text)
+        .ok_or_else(|| format!("{MANIFEST_FILE}: <Permissions> `{}` is missing or not an Office permission", permissions_text.trim()))?;
+    let source_text = app.child("DefaultSettings").map(|d| d.child_value("SourceLocation")).unwrap_or_default();
+    let source_location = if source_text.trim().is_empty() {
+        String::new()
+    } else {
+        https_url(&source_text).ok_or_else(|| format!("{MANIFEST_FILE}: <SourceLocation> `{}` is not an https:// URL", source_text.trim()))?
+    };
     let mut office = OfficeInfo {
-        office_id: office_id.to_ascii_lowercase(),
-        permissions: Permission::parse(&app.child_value("Permissions")),
+        office_id,
+        permissions,
         source_location: source_location.clone(),
         app_domains: app
             .child("AppDomains")
-            .map(|d| d.children("AppDomain").map(Node::value).filter(|v| !v.is_empty()).take(100).collect())
+            .map(|d| d.children("AppDomain").filter_map(|n| app_domain(&n.value())).take(100).collect())
             .unwrap_or_default(),
         requirements: app
             .child("Requirements")
