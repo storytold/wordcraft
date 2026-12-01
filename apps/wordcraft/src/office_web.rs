@@ -91,8 +91,11 @@ fn base64(bytes: &[u8]) -> String {
 struct View {
     url: String,
     /// Origins the page may be at ([`office_pane::allowed_origins`]): the add-in's own and its
-    /// `<AppDomains>`. Shared with the web view's handlers.
+    /// `<AppDomains>`.
     allowed: Rc<RefCell<Vec<String>>>,
+    /// The pane's own page URL, which is the only page whose messages reach the document
+    /// ([`office_pane::may_send`]). Shared with the IPC handler.
+    page: Rc<RefCell<String>>,
     webview: Option<WebView>,
     rect: egui::Rect,
     visible: bool,
@@ -140,7 +143,7 @@ impl Host {
                 let k = key.clone();
                 let inbox = inbox.clone();
                 let nav_allowed = view.allowed.clone();
-                let ipc_allowed = view.allowed.clone();
+                let trusted_page = view.page.clone();
                 let mut builder = WebViewBuilder::new()
                     .with_url(view.url.clone())
                     .with_bounds(bounds)
@@ -160,8 +163,14 @@ impl Host {
                         false
                     })
                     .with_ipc_handler(move |req: wry::http::Request<String>| {
-                        // Only the add-in's own pages may talk to the document.
-                        if !office_pane::origin_allowed(&req.uri().to_string(), &ipc_allowed.borrow()) {
+                        // Only the add-in's own page may talk to the document: an `<AppDomain>` the
+                        // page navigated to (an identity flow, say) is not the add-in.
+                        if req.body().len() > office_pane::MAX_MESSAGE_BYTES {
+                            log::debug!("Office add-in pane {k}: a {} byte message is too large; dropped", req.body().len());
+                            return;
+                        }
+                        if !office_pane::may_send(&req.uri().to_string(), &trusted_page.borrow()) {
+                            log::debug!("Office add-in pane {k}: a message from {} is not from the add-in's page; dropped", req.uri());
                             return;
                         }
                         let mut q = match inbox.lock() {
@@ -228,6 +237,7 @@ impl OfficeHost for Host {
         let view = inner.views.entry(key.to_string()).or_insert_with(|| View {
             url: url.to_string(),
             allowed: Rc::new(RefCell::new(allowed.to_vec())),
+            page: Rc::new(RefCell::new(url.to_string())),
             webview: None,
             rect,
             visible: true,
@@ -235,6 +245,7 @@ impl OfficeHost for Host {
             closed: false,
         });
         *view.allowed.borrow_mut() = allowed.to_vec();
+        *view.page.borrow_mut() = url.to_string();
         if view.url != url
             && let Some(w) = &view.webview
         {
@@ -260,6 +271,7 @@ impl OfficeHost for Host {
         inner.views.entry(key.to_string()).or_insert_with(|| View {
             url: url.to_string(),
             allowed: Rc::new(RefCell::new(allowed.to_vec())),
+            page: Rc::new(RefCell::new(url.to_string())),
             webview: None,
             rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0)),
             visible: false,
