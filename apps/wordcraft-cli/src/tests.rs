@@ -1047,29 +1047,41 @@ fn collect_batch_files_skips_explicit_directory_symlink_operand() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-/// Native path formatting stays byte-identical for valid UTF-8 paths and losslessly distinguishes
-/// distinct non-UTF-8 byte sequences (and the Unicode replacement character U+FFFD).
+/// Native path formatting is injective over all native paths: ordinary backslash-free UTF-8 paths
+/// stay verbatim, literal `\` is escaped to `\\` even on valid UTF-8 paths so literal `\xfe` never
+/// collides with raw byte 0xFE, and distinct non-UTF-8 byte sequences and U+FFFD stay distinct in
+/// both JSONL (`format_native_path`) and text (`escape_report_text`) modes.
 #[cfg(unix)]
 #[test]
 fn format_native_path_distinguishes_non_utf8_operands_and_preserves_utf8() {
     use std::os::unix::ffi::OsStringExt;
 
-    // Ordinary UTF-8 paths (including Unicode and backslashes) remain byte-identical.
-    for s in ["a/b.docx", "dir/café.docx", r"dir/a\b.docx", "dir/bad-\u{FFFD}.docx"] {
+    // Ordinary backslash-free UTF-8 paths (including Unicode) remain byte-identical.
+    for s in ["a/b.docx", "dir/café.docx", "dir/bad-\u{FFFD}.docx"] {
         assert_eq!(format_native_path(Path::new(s)), s);
     }
 
     let p_fe = PathBuf::from(OsString::from_vec(b"dir/bad-\xfe.docx".to_vec()));
     let p_ff = PathBuf::from(OsString::from_vec(b"dir/bad-\xff.docx".to_vec()));
     let p_fffd = PathBuf::from("dir/bad-\u{FFFD}.docx");
+    let p_lit_xfe = PathBuf::from(r"dir/bad-\xfe.docx");
     let s_fe = format_native_path(&p_fe);
     let s_ff = format_native_path(&p_ff);
     let s_fffd = format_native_path(&p_fffd);
+    let s_lit_xfe = format_native_path(&p_lit_xfe);
     assert_eq!(s_fe, r"dir/bad-\xfe.docx");
     assert_eq!(s_ff, r"dir/bad-\xff.docx");
+    assert_eq!(s_lit_xfe, r"dir/bad-\\xfe.docx");
+    assert_ne!(s_fe, s_lit_xfe, "raw byte 0xFE and literal \\xfe must never collide");
+    assert_ne!(escape_report_text(&s_fe), escape_report_text(&s_lit_xfe), "text mode must preserve distinctness");
     assert_ne!(s_fe, s_ff);
     assert_ne!(s_fe, s_fffd);
     assert_ne!(s_ff, s_fffd);
+
+    // Literal `\n` vs control character U+000A stay distinct after text-mode escaping too.
+    let s_nl_ctrl = escape_report_text(&format_native_path(Path::new("dir/a\nb.docx")));
+    let s_nl_lit = escape_report_text(&format_native_path(Path::new(r"dir/a\nb.docx")));
+    assert_ne!(s_nl_ctrl, s_nl_lit);
 
     // Escaping literal `\` inside non-UTF-8 paths keeps mixed backslash/raw-byte pairs distinct.
     let p_lit_bs = PathBuf::from(OsString::from_vec(b"dir/\\xfe\xff.docx".to_vec()));

@@ -1080,12 +1080,13 @@ fn classify_path(path: &Path) -> std::io::Result<PathKind> {
     }
 }
 
-/// Render a native filesystem path as a lossless UTF-8 identifier for batch text and JSONL rows:
-/// - Valid UTF-8 paths are returned verbatim (byte-identical to `Path::display`).
-/// - On Unix, paths with non-UTF-8 bytes escape literal `\` as `\\` and each invalid byte as
-///   `\xHH`, so distinct non-UTF-8 operands never collide with each other or with `U+FFFD`.
-/// - On Windows, paths with unpaired UTF-16 surrogates escape literal `\` as `\\` and each
-///   unpaired code unit as `\u{HHHH}`.
+/// Render a native filesystem path as an injective UTF-8 identifier for batch text and JSONL rows:
+/// - Literal `\` is always escaped as `\\` (even on valid UTF-8 paths) so a valid filename
+///   containing literal `\xfe` or `\u{d800}` never collides with an escaped invalid byte or
+///   unpaired surrogate, and never collides with control-character escapes in text mode.
+/// - Valid UTF-8 paths without `\` are returned verbatim.
+/// - On Unix, each invalid UTF-8 byte is escaped as `\xHH`.
+/// - On Windows, each unpaired UTF-16 surrogate code unit is escaped as `\u{HHHH}`.
 fn format_native_path(path: &Path) -> String {
     #[cfg(unix)]
     {
@@ -1093,7 +1094,7 @@ fn format_native_path(path: &Path) -> String {
         use std::os::unix::ffi::OsStrExt;
         let bytes = path.as_os_str().as_bytes();
         if let Ok(s) = std::str::from_utf8(bytes) {
-            return s.to_string();
+            return if s.contains('\\') { s.replace('\\', "\\\\") } else { s.to_string() };
         }
         let mut out = String::with_capacity(bytes.len());
         for chunk in bytes.utf8_chunks() {
@@ -1115,7 +1116,7 @@ fn format_native_path(path: &Path) -> String {
         use std::fmt::Write as _;
         use std::os::windows::ffi::OsStrExt;
         if let Some(s) = path.to_str() {
-            return s.to_string();
+            return if s.contains('\\') { s.replace('\\', "\\\\") } else { s.to_string() };
         }
         let mut out = String::new();
         for decoded in std::char::decode_utf16(path.as_os_str().encode_wide()) {

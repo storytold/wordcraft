@@ -273,8 +273,9 @@ fn sole_operand_directory_symlink_is_skipped_and_file_symlink_still_validates() 
     assert_eq!(String::from_utf8(single.stdout).unwrap(), "PASS\n");
 }
 
-/// Distinct non-UTF-8 native operands (plus a valid UTF-8 file using the replacement character
-/// U+FFFD) emit distinct path identifiers in both text and JSONL batch outputs.
+/// Distinct non-UTF-8 native operands, a valid UTF-8 file using U+FFFD, and a valid UTF-8 file
+/// whose name contains the literal escape characters `\xfe` emit strictly distinct path
+/// identifiers in both text and JSONL batch outputs.
 #[cfg(unix)]
 #[test]
 fn non_utf8_native_operands_emit_distinct_report_identifiers() {
@@ -283,32 +284,42 @@ fn non_utf8_native_operands_emit_distinct_report_identifiers() {
 
     let scratch = Scratch::new("non-utf8");
     let valid_fffd = scratch.0.join("doc-\u{FFFD}.docx");
+    let valid_lit_xfe = scratch.0.join(r"doc-\xfe.docx");
     assert!(cli().args(["run", "--template", "sample", "--save", &valid_fffd.to_string_lossy()]).status().unwrap().success());
+    std::fs::copy(&valid_fffd, &valid_lit_xfe).unwrap();
     let missing_fe = scratch.0.join(OsString::from_vec(b"doc-\xfe.docx".to_vec()));
     let missing_ff = scratch.0.join(OsString::from_vec(b"doc-\xff.docx".to_vec()));
 
-    // JSONL mode: three rows with three strictly distinct `path` strings.
-    let json_out = cli().arg("validate").arg("--json").arg(&valid_fffd).arg(&missing_fe).arg(&missing_ff).output().unwrap();
+    // JSONL mode: four rows with four strictly distinct `path` strings.
+    let json_out = cli().arg("validate").arg("--json").arg(&valid_fffd).arg(&valid_lit_xfe).arg(&missing_fe).arg(&missing_ff).output().unwrap();
     assert_eq!(json_out.status.code(), Some(3));
     let json_stdout = String::from_utf8(json_out.stdout).unwrap();
     let json_lines: Vec<&str> = json_stdout.lines().collect();
-    assert_eq!(json_lines.len(), 4, "3 item rows + summary: {json_stdout}");
+    assert_eq!(json_lines.len(), 5, "4 item rows + summary: {json_stdout}");
     let mut paths: Vec<String> =
-        json_lines[..3].iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["path"].as_str().unwrap().to_string()).collect();
+        json_lines[..4].iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["path"].as_str().unwrap().to_string()).collect();
     paths.sort();
     paths.dedup();
-    assert_eq!(paths.len(), 3, "all three native operands must have distinct JSON path identifiers: {json_stdout}");
+    assert_eq!(
+        paths.len(),
+        4,
+        "all four native operands (including literal \\xfe vs raw 0xFE) must have distinct JSON path identifiers: {json_stdout}"
+    );
 
-    // Text mode: three rows with three strictly distinct displayed prefixes.
-    let text_out = cli().arg("validate").arg(&valid_fffd).arg(&missing_fe).arg(&missing_ff).output().unwrap();
+    // Text mode: four rows with four strictly distinct displayed prefixes.
+    let text_out = cli().arg("validate").arg(&valid_fffd).arg(&valid_lit_xfe).arg(&missing_fe).arg(&missing_ff).output().unwrap();
     assert_eq!(text_out.status.code(), Some(3));
     let text_stdout = String::from_utf8(text_out.stdout).unwrap();
     let text_lines: Vec<&str> = text_stdout.lines().collect();
-    assert_eq!(text_lines.len(), 4, "3 item rows + summary: {text_stdout}");
-    let mut labels: Vec<&str> = text_lines[..3].iter().map(|l| l.split(": ").next().unwrap()).collect();
+    assert_eq!(text_lines.len(), 5, "4 item rows + summary: {text_stdout}");
+    let mut labels: Vec<&str> = text_lines[..4].iter().map(|l| l.split(": ").next().unwrap()).collect();
     labels.sort_unstable();
     labels.dedup();
-    assert_eq!(labels.len(), 3, "all three native operands must have distinct text path identifiers: {text_stdout}");
+    assert_eq!(
+        labels.len(),
+        4,
+        "all four native operands (including literal \\xfe vs raw 0xFE) must have distinct text path identifiers: {text_stdout}"
+    );
 }
 
 /// Build a finding-heavy `.docx` whose `Report` hits the 5,000-finding and 10,000-note limits.
