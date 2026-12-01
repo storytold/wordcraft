@@ -5075,16 +5075,27 @@ mod budget_tests {
         for index in 0..slots.len().pow(3) {
             let graph = [slots[index / slots.len() / slots.len()], slots[index / slots.len() % slots.len()], slots[index % slots.len()]];
             let bytes = build(&graph);
-            let admitted = matches!(tiff_admission::payload(&bytes, |_| Ok(())).unwrap(), tiff_admission::Admission::Admitted(_, _));
-            assert_eq!(admitted, !cyclic(&graph), "{graph:?}");
+            let expected = match tiff_admission::payload(&bytes, |_| Ok(())).unwrap() {
+                tiff_admission::Admission::Admitted(_, _) => {
+                    assert!(!cyclic(&graph), "{graph:?}");
+                    (Verdict::Pass, Severity::Warning)
+                }
+                tiff_admission::Admission::MalformedOrCyclic(bound) => {
+                    assert!(cyclic(&graph), "{graph:?}");
+                    assert!(bound.is_none(), "{graph:?}: unexpected traversal bound {bound:?}");
+                    rejected += 1;
+                    (Verdict::Fail, Severity::Error)
+                }
+                tiff_admission::Admission::Limited(_) => {
+                    panic!("{graph:?}: unexpected Limited admission on three-directory fixture");
+                }
+            };
             // The report level is the same function: a sample of every shape.
             if index % 97 == 0 {
                 let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
                 let grade = (report.verdict, report.findings.first().map(|f| (f.rule, f.severity)));
-                let expected = if admitted { (Verdict::Pass, Severity::Warning) } else { (Verdict::Fail, Severity::Error) };
                 assert_eq!(grade, (expected.0, Some(("MEDIA-MAGIC", expected.1))), "{graph:?}: {report:?}");
             }
-            rejected += usize::from(!admitted);
         }
         let count = slots.len().pow(3);
         assert!(rejected > 0 && rejected < count, "{rejected} of {count}");
