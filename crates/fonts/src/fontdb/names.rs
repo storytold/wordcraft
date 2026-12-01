@@ -178,16 +178,39 @@ fn has_unicode_name_record(table: &skrifa::raw::tables::name::Name<'_>, id: Stri
         .any(|rec| rec.string(data).ok().and_then(|s| clean_name(s.chars())).is_some())
 }
 
+fn mac_english_matches(table: &skrifa::raw::tables::name::Name<'_>, id: StringId, english: &str) -> bool {
+    let target = family_norm(english);
+    if target.is_empty() {
+        return false;
+    }
+    let mut matched = false;
+    for rec in table.name_record().iter().filter(|r| r.name_id() == id && r.platform_id() == 1).take(MAX_LOCAL_NAME_RECORDS) {
+        let s = skrifa::string::LocalizedString::new(table, rec);
+        if rec.language_id() != 0 && s.language() != Some("en") {
+            continue;
+        }
+        let Some(mac_en) = clean_name(s.chars()) else { continue };
+        if family_norm(&mac_en) != target {
+            return false;
+        }
+        matched = true;
+    }
+    matched
+}
+
 fn collect_local_names(
     table: &skrifa::raw::tables::name::Name<'_>,
     id: StringId,
     english: &str,
-    unicode_only: bool,
+    mac_only: bool,
     out: &mut Vec<LocalName>,
     max_names: usize,
 ) {
-    let records =
-        table.name_record().iter().filter(|r| r.name_id() == id && (!unicode_only || matches!(r.platform_id(), 0 | 3))).take(MAX_LOCAL_NAME_RECORDS);
+    let records = table
+        .name_record()
+        .iter()
+        .filter(|r| r.name_id() == id && if mac_only { r.platform_id() == 1 } else { matches!(r.platform_id(), 0 | 3) })
+        .take(MAX_LOCAL_NAME_RECORDS);
     for rec in records {
         let s = skrifa::string::LocalizedString::new(table, rec);
         let Some(lang) = s.language().map(str::to_ascii_lowercase) else { continue };
@@ -195,7 +218,11 @@ fn collect_local_names(
             continue;
         }
         let Some(name) = clean_name(s.chars()) else { continue };
-        if name.eq_ignore_ascii_case(english) || out.iter().any(|n| n.lang == lang && n.name == name) {
+        if name.eq_ignore_ascii_case(english) {
+            continue;
+        }
+        let duplicate = if mac_only { out.iter().any(|n| n.lang == lang) } else { out.iter().any(|n| n.lang == lang && n.name == name) };
+        if duplicate {
             continue;
         }
         if out.len() >= max_names {
@@ -208,9 +235,10 @@ fn collect_local_names(
 /// The family's names in other languages: when `use_typographic` is true, localized typographic
 /// family names (name ID 16) stand for `family` and localized legacy family names (name ID 1) for
 /// `id1`; otherwise only localized legacy family names are read (so a stale name ID 16 never
-/// attaches the parent family's localized names to a forked font). Prefers Unicode platforms (0/3)
-/// whenever present for a name ID so stale Platform-1 (Mac) records cannot leak or crowd out
-/// Windows Unicode records. Bounded: a damaged font can list any number of records.
+/// attaches the parent family's localized names to a forked font). Collects Unicode platforms (0/3)
+/// first, then Platform-1 (Mac) records for languages not yet seen when no Unicode record exists
+/// or the Mac English name agrees with `english` (so stale Mac forks cannot leak while Mac-only
+/// localizations are preserved). Bounded: a damaged font can list any number of records.
 fn local_names(f: &skrifa::FontRef<'_>, family: &str, id1: Option<&str>, use_typographic: bool) -> Vec<LocalName> {
     use skrifa::raw::TableProvider;
     const MAX_NAMES: usize = 64;
@@ -223,8 +251,10 @@ fn local_names(f: &skrifa::FontRef<'_>, family: &str, id1: Option<&str>, use_typ
     let mut out: Vec<LocalName> = Vec::new();
     for (id, english) in sources {
         let Some(english) = english else { continue };
-        let unicode_only = has_unicode_name_record(&table, id);
-        collect_local_names(&table, id, english, unicode_only, &mut out, MAX_NAMES);
+        collect_local_names(&table, id, english, false, &mut out, MAX_NAMES);
+        if out.len() < MAX_NAMES && (!has_unicode_name_record(&table, id) || mac_english_matches(&table, id, english)) {
+            collect_local_names(&table, id, english, true, &mut out, MAX_NAMES);
+        }
         if out.len() >= MAX_NAMES {
             return out;
         }
@@ -244,12 +274,47 @@ fn is_ribbi_style(style: &str) -> bool {
         || matches!(norm(base).as_str(), "" | "regular" | "normal" | "bold" | "italic" | "oblique" | "bolditalic" | "boldoblique")
 }
 
-/// The slice of `s` following the leading alphanumeric characters whose normalized form equals
+/// Characters preserved when comparing font family names: alphanumerics plus common combining
+/// marks (Latin/Greek/Cyrillic, Hebrew, Arabic, Thai, Lao) so diacritics and tone marks distinguish
+/// distinct families (e.g. `"ก่า"` vs `"กา"`).
+fn is_family_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(
+            u32::from(c),
+            0x0300..=0x036F
+                | 0x0591..=0x05BD
+                | 0x05BF
+                | 0x05C1..=0x05C2
+                | 0x05C4..=0x05C5
+                | 0x05C7
+                | 0x0610..=0x061A
+                | 0x064B..=0x065F
+                | 0x0670
+                | 0x06D6..=0x06DC
+                | 0x06DF..=0x06E4
+                | 0x06E7..=0x06E8
+                | 0x06EA..=0x06ED
+                | 0x08D3..=0x08FF
+                | 0x0E3A
+                | 0x0E47..=0x0E4E
+                | 0x0EBC
+                | 0x0EC8..=0x0ECE
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0xFE20..=0xFE2F
+        )
+}
+
+fn family_norm(s: &str) -> String {
+    s.chars().filter(|c| is_family_char(*c)).flat_map(char::to_lowercase).collect()
+}
+
+/// The slice of `s` following the leading family characters whose normalized form equals
 /// `norm_prefix`, or `None` if `s` does not start with `norm_prefix`.
 fn suffix_after_prefix<'a>(s: &'a str, norm_prefix: &str) -> Option<&'a str> {
     let mut matched = 0;
     for (idx, c) in s.char_indices() {
-        if !c.is_alphanumeric() {
+        if !is_family_char(c) {
             continue;
         }
         for lc in c.to_lowercase() {
@@ -268,9 +333,71 @@ fn suffix_after_prefix<'a>(s: &'a str, norm_prefix: &str) -> Option<&'a str> {
 
 fn full_name_confirms_typographic(id4: Option<&str>, n16: &str, n1: &str) -> bool {
     id4.is_some_and(|full| {
-        let nf = norm(full);
+        let nf = family_norm(full);
         nf.starts_with(n16) && !nf.starts_with(n1)
     })
+}
+
+fn suffix_matches_subfamily(suffix: &str, id1: &str, id2: Option<&str>, id17: Option<&str>) -> bool {
+    let nsuf = family_norm(suffix);
+    let Some(target) = id17.or(id2).map(family_norm).filter(|s| !s.is_empty()) else { return false };
+    if nsuf.is_empty() {
+        return false;
+    }
+    if nsuf == target {
+        return true;
+    }
+    if id17.is_some() && id2.map(family_norm).is_some_and(|n2| !n2.is_empty() && format!("{nsuf}{n2}") == target) {
+        return true;
+    }
+    (30..=31).contains(&id1.encode_utf16().count()) && target.starts_with(&nsuf)
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut hay = haystack.chars();
+    needle.chars().all(|c| hay.any(|h| h == c))
+}
+
+fn hyphen_tail_matches_style(tail: &str, id17: Option<&str>) -> bool {
+    if !tail.is_ascii() || tail.is_empty() || tail.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if is_compact_style_token(tail) {
+        return true;
+    }
+    let Some(n17) = id17.map(family_norm).filter(|s| !s.is_empty()) else { return false };
+    let nt = family_norm(tail);
+    if nt.is_empty() {
+        return false;
+    }
+    if is_subsequence(&nt, &n17) {
+        return true;
+    }
+    let digits: String = nt.chars().take_while(char::is_ascii_digit).collect();
+    !digits.is_empty() && n17.starts_with(&digits)
+}
+
+fn legacy_base_abbreviates(id1: &str, id17: Option<&str>, n16: &str) -> bool {
+    let base = if let Some(n17) = id17.map(family_norm).filter(|s| !s.is_empty())
+        && let Some(stripped) = family_norm(id1).strip_suffix(&n17)
+        && !stripped.is_empty()
+    {
+        stripped.to_owned()
+    } else if let Some((h, t)) = id1.rsplit_once('-')
+        && !h.is_empty()
+        && hyphen_tail_matches_style(t, id17)
+    {
+        family_norm(h)
+    } else {
+        family_norm(id1)
+    };
+    if base.chars().count() < 3 || base.chars().next() != n16.chars().next() {
+        return false;
+    }
+    if n16.starts_with(&base) && !(30..=31).contains(&id1.encode_utf16().count()) {
+        return false;
+    }
+    is_subsequence(&base, n16)
 }
 
 struct NameFields<'a> {
@@ -289,117 +416,140 @@ fn typographic_family_matches(fields: &NameFields<'_>) -> bool {
     if fields.id1.eq_ignore_ascii_case(fields.id16) {
         return true;
     }
-    let (n16, n1) = (norm(fields.id16), norm(fields.id1));
+    let (n16, n1) = (family_norm(fields.id16), family_norm(fields.id1));
     if n16.is_empty() || n1.is_empty() {
         return false;
     }
     if n1 == n16 {
         return true;
     }
-    if n1.starts_with(&n16) {
+    if let Some(rest) = suffix_after_prefix(fields.id1, &n16) {
+        let suffix = rest.trim_start_matches(|c: char| !is_family_char(c));
+        if suffix.is_empty() {
+            return true;
+        }
         // Variable fonts with a non-RIBBI default instance often omit name ID 17 while placing
         // all styles in `fvar` named instances (e.g. id1 = "MyVar Light", id16 = "MyVar").
         if fields.has_named_instances && fields.id17.is_none() {
-            return true;
+            return is_style_suffix(suffix);
         }
         let style_for_check = fields.id17.or(fields.id2).unwrap_or("Regular");
         let same_subfamily = fields.id17.is_none_or(|s17| norm(fields.id2.unwrap_or("Regular")) == norm(s17));
-        let is_ribbi = is_ribbi_style(style_for_check);
-        if !same_subfamily || !is_ribbi {
-            return true;
+        if !same_subfamily || !is_ribbi_style(style_for_check) {
+            return suffix_matches_subfamily(suffix, fields.id1, fields.id2, fields.id17) || is_style_suffix(suffix);
         }
-        return suffix_after_prefix(fields.id1, &n16)
-            .map(|s| s.trim_start_matches(|c: char| !c.is_alphanumeric()))
-            .is_some_and(|s| !s.is_empty() && is_ribbi_style(s));
+        return is_ribbi_style(suffix);
     }
     if n16.starts_with(&n1) {
         // Accept 31-char Windows GDI truncation of `id1`, or a shortened legacy alias confirmed by
         // the face's full name; reject shorter-named forks (e.g. "TH Sarabun" forked from "TH SarabunPSK").
-        return fields.id1.encode_utf16().count() >= 30 || fields.id4.is_some_and(|full| norm(full).starts_with(&n16));
+        return (30..=31).contains(&fields.id1.encode_utf16().count()) || fields.id4.is_some_and(|full| family_norm(full).starts_with(&n16));
     }
     if full_name_confirms_typographic(fields.id4, &n16, &n1) {
         return true;
     }
-    let full_confirms_legacy = fields.id4.is_some_and(|full| {
-        let nf = norm(full);
-        nf.starts_with(&n1) && !nf.starts_with(&n16)
-    });
-    if full_confirms_legacy {
+    let same_subfamily = fields.id17.is_none_or(|s17| norm(fields.id2.unwrap_or("Regular")) == norm(s17));
+    if same_subfamily {
         return false;
     }
-    fields.id17.is_some_and(|s17| norm(fields.id2.unwrap_or("Regular")) != norm(s17))
+    if fields.id4.is_some_and(|full| {
+        let nf = family_norm(full);
+        nf.starts_with(&n1) && !nf.starts_with(&n16)
+    }) {
+        return legacy_base_abbreviates(fields.id1, fields.id17, &n16);
+    }
+    true
 }
 
-const STYLE_WORDS: &[&str] = &[
-    "regular",
-    "normal",
-    "roman",
-    "book",
-    "bold",
-    "italic",
-    "oblique",
-    "thin",
-    "hairline",
+const STYLE_ATOMS: &[&str] = &[
+    "ultracondensed",
+    "extracondensed",
+    "semicondensed",
+    "ultraexpanded",
+    "extraexpanded",
+    "semiexpanded",
     "extralight",
     "ultralight",
-    "light",
-    "medium",
-    "semibold",
-    "demibold",
     "extrabold",
     "ultrabold",
+    "extrablack",
+    "ultrablack",
+    "condensed",
+    "expanded",
+    "extended",
+    "semilight",
+    "demilight",
+    "semibold",
+    "demibold",
+    "hairline",
+    "regular",
+    "oblique",
+    "normal",
+    "italic",
+    "medium",
+    "narrow",
+    "roman",
+    "light",
     "black",
     "heavy",
-    "condensed",
-    "semicondensed",
-    "extracondensed",
-    "ultracondensed",
-    "narrow",
-    "expanded",
-    "semiexpanded",
-    "extraexpanded",
-    "ultraexpanded",
-    "extended",
+    "book",
+    "bold",
+    "thin",
     "wide",
-    "bolditalic",
-    "boldoblique",
-    "semibolditalic",
-    "extrabolditalic",
-    "lightitalic",
-    "mediumitalic",
-    "thinitalic",
-    "blackitalic",
-    "heavyitalic",
 ];
 
+fn is_compact_style_token(token: &str) -> bool {
+    const MAX_LEN: usize = 64;
+    let len = token.len();
+    if !token.is_ascii() || len == 0 || len > MAX_LEN {
+        return false;
+    }
+    let mut dp = [false; MAX_LEN + 1];
+    dp[0] = true;
+    for i in 0..len {
+        if !dp[i] {
+            continue;
+        }
+        for atom in STYLE_ATOMS {
+            let end = i + atom.len();
+            if end <= len && token.get(i..end).is_some_and(|s| s.eq_ignore_ascii_case(atom)) {
+                dp[end] = true;
+            }
+        }
+    }
+    dp[len]
+}
+
 fn is_style_suffix(s: &str) -> bool {
-    let trimmed = s.trim_matches(|c: char| !c.is_alphanumeric());
+    let trimmed = s.trim_matches(|c: char| !is_family_char(c));
     if trimmed.is_empty() {
         return true;
     }
-    trimmed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| STYLE_WORDS.iter().any(|k| w.eq_ignore_ascii_case(k)))
+    trimmed.split(|c: char| !is_family_char(c)).filter(|w| !w.is_empty()).all(is_compact_style_token)
 }
 
 /// Whether `alias` still names a rejected stale typographic family (rather than `family`), so it
 /// must be dropped from full/PostScript lookup tables to avoid hijacking the parent family. Only
-/// strips aliases whose remainder after the rejected family is empty or style-only (e.g.
-/// `"Garuda"`, `"Garuda-Regular"`, `"THSarabunPSK-Bold"`), keeping ASCII-transliterated fork
-/// PostScript names such as `"GarudaIT9-Regular"`.
-fn is_stale_alias(alias: &str, rejected_id16: Option<&str>, family: &str) -> bool {
+/// strips aliases whose remainder after the rejected family is empty, style-only, or matches the
+/// face's style (e.g. `"Garuda"`, `"Garuda-Regular"`, `"Garuda-DemiBoldOblique"`,
+/// `"THSarabunPSK-Bold"`), keeping ASCII-transliterated fork PostScript names such as
+/// `"GarudaIT9-Regular"`.
+fn is_stale_alias(alias: &str, rejected_id16: Option<&str>, family: &str, style: &str) -> bool {
     let Some(stale) = rejected_id16 else { return false };
-    let (ns, nf) = (norm(stale), norm(family));
+    let (ns, nf) = (family_norm(stale), family_norm(family));
     if ns.is_empty() || ns == nf {
         return false;
     }
     let Some(rest) = suffix_after_prefix(alias, &ns) else { return false };
-    is_style_suffix(rest)
+    let nstyle = family_norm(style);
+    is_style_suffix(rest) || (!nstyle.is_empty() && family_norm(rest) == nstyle)
 }
 
 /// Drop a full or PostScript alias that still names a rejected stale typographic family (e.g. a
 /// fork `GarudaIT๙` whose `id6` is still `"Garuda"` or `"Garuda-Regular"`), so it cannot hijack
 /// lookups for the parent.
-fn non_stale_alias(alias: Option<String>, rejected_id16: Option<&str>, family: &str) -> Option<String> {
-    alias.filter(|a| !is_stale_alias(a, rejected_id16, family))
+fn non_stale_alias(alias: Option<String>, rejected_id16: Option<&str>, family: &str, style: &str) -> Option<String> {
+    alias.filter(|a| !is_stale_alias(a, rejected_id16, family, style))
 }
 
 /// Resolved English names for a face from its OpenType `name` table.
@@ -420,7 +570,7 @@ pub(crate) fn face_names(f: &skrifa::FontRef<'_>) -> Option<FaceNames> {
     let id17 = name(f, &[StringId::TYPOGRAPHIC_SUBFAMILY_NAME]);
     let id2 = name(f, &[StringId::SUBFAMILY_NAME]);
     let id4 = name(f, &[StringId::FULL_NAME]);
-    let has_named_instances = !f.named_instances().is_empty();
+    let has_named_instances = f.named_instances().iter().next().is_some();
     let use_typographic = id16.as_deref().is_some_and(|t| {
         id1.as_deref().is_none_or(|l| {
             typographic_family_matches(&NameFields {
@@ -434,7 +584,8 @@ pub(crate) fn face_names(f: &skrifa::FontRef<'_>) -> Option<FaceNames> {
         })
     });
     let rejected_id16 = (!use_typographic).then(|| id16.clone()).flatten();
-    let (family, style) = if use_typographic { (id16?, id17.or(id2)) } else { (id1.clone().or(id16)?, id2.or(id17)) };
+    let family = if use_typographic { id16? } else { id1.clone().or(id16)? };
+    let style = if rejected_id16.is_some() { id2.or(id17) } else { id17.or(id2) };
     Some(FaceNames { family, style: style.unwrap_or_else(|| "Regular".into()), id1, use_typographic, rejected_id16 })
 }
 
@@ -667,8 +818,8 @@ pub(super) fn font_faces(f: &skrifa::FontRef<'_>, index: u32) -> Vec<Found> {
         return named;
     }
     let legacy = id1.filter(|n| !n.eq_ignore_ascii_case(&family)).unwrap_or_else(|| legacy_family(&family, &style));
-    let full_name = non_stale_alias(name(f, &[StringId::FULL_NAME]), rejected_id16.as_deref(), &family);
-    let postscript = non_stale_alias(name(f, &[StringId::POSTSCRIPT_NAME]), rejected_id16.as_deref(), &family);
+    let full_name = non_stale_alias(name(f, &[StringId::FULL_NAME]), rejected_id16.as_deref(), &family, &style);
+    let postscript = non_stale_alias(name(f, &[StringId::POSTSCRIPT_NAME]), rejected_id16.as_deref(), &family, &style);
     vec![Found { index, family, style, legacy, full_name, postscript, local, east_asian, coords: Vec::new() }]
 }
 
@@ -738,8 +889,9 @@ pub(super) fn make_face(
         .unwrap_or(!matches!(a.style, skrifa::attribute::Style::Normal) || style_italic(&style));
     let upem = m.units_per_em.max(1) as f64;
     let rejected = coords.is_empty().then(|| face_names(&f).and_then(|n| n.rejected_id16)).flatten();
-    let full_name = coords.is_empty().then(|| non_stale_alias(name(&f, &[StringId::FULL_NAME]), rejected.as_deref(), &family)).flatten();
-    let postscript = coords.is_empty().then(|| non_stale_alias(name(&f, &[StringId::POSTSCRIPT_NAME]), rejected.as_deref(), &family)).flatten();
+    let full_name = coords.is_empty().then(|| non_stale_alias(name(&f, &[StringId::FULL_NAME]), rejected.as_deref(), &family, &style)).flatten();
+    let postscript =
+        coords.is_empty().then(|| non_stale_alias(name(&f, &[StringId::POSTSCRIPT_NAME]), rejected.as_deref(), &family, &style)).flatten();
     Some(FontFace {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         family,

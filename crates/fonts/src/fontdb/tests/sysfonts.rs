@@ -1556,10 +1556,201 @@ fn installed_th_sarabun_it9_resolves_and_shapes_thai_digits() {
         let psk_shaped = crate::shape(&psk.face, text, &[], |c| c);
         let psk_2 = psk_shaped.iter().find(|g| g.cluster == digit2_cluster).expect("shaped glyph for ASCII '2'");
         let psk_thai_2_gid = psk.face.glyph_for('๒');
-        assert_ne!(
-            db.outline(&psk.face, psk_2.gid).elements(),
-            db.outline(&psk.face, psk_thai_2_gid).elements(),
-            "TH SarabunPSK must keep distinct ASCII '2' and Thai '๒' outlines"
-        );
+        assert_ne!(psk_2.gid, 0);
+        assert_ne!(psk_thai_2_gid, 0);
+        let psk_outline_ascii_2 = db.outline(&psk.face, psk_2.gid);
+        let psk_outline_thai_2 = db.outline(&psk.face, psk_thai_2_gid);
+        assert!(!psk_outline_ascii_2.elements().is_empty());
+        assert!(!psk_outline_thai_2.elements().is_empty());
+        assert_ne!(psk_outline_ascii_2.elements(), psk_outline_thai_2.elements(), "TH SarabunPSK must keep distinct ASCII '2' and Thai '๒' outlines");
     }
+}
+
+fn synthetic_var_font_no_id17(id1: &str, id16: &str) -> Vec<u8> {
+    let mut records: Vec<(u16, u16, &str)> =
+        vec![(0x0409, 1, id1), (0x0409, 2, "Regular"), (0x0409, 4, id1), (0x0409, 16, id16), (0x0409, 256, "Light"), (0x0409, 257, "Regular")];
+    records.sort_by_key(|&(l, id, _)| (l, id));
+    let mut name = vec![0, 0];
+    name.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    name.extend_from_slice(&(6 + 12 * records.len() as u16).to_be_bytes());
+    let mut strings = Vec::new();
+    for &(lang, id, text) in &records {
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for v in [3u16, 1, lang, id, utf16.len() as u16, strings.len() as u16] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        strings.extend(utf16);
+    }
+    name.extend(strings);
+    let mut fvar = Vec::new();
+    for v in [1u16, 0, 16, 2, 1, 20, 2, 8] {
+        fvar.extend_from_slice(&v.to_be_bytes());
+    }
+    fvar.extend_from_slice(b"wght");
+    for v in [100u32 << 16, 300 << 16, 900 << 16] {
+        fvar.extend_from_slice(&v.to_be_bytes());
+    }
+    fvar.extend_from_slice(&[0, 0, 0, 2]);
+    for (i, w) in [(0u16, 300u32), (1, 400)] {
+        fvar.extend_from_slice(&(256 + i).to_be_bytes());
+        fvar.extend_from_slice(&[0, 0]);
+        fvar.extend_from_slice(&(w << 16).to_be_bytes());
+    }
+    mini_font(&[(*b"fvar", fvar), (*b"name", name)])
+}
+
+#[test]
+fn typographic_family_edge_cases_and_mac_localization() {
+    let parse_one = |records: &[(u16, u16, u16, u16, &str)]| {
+        let bytes = with_name_records("SourceSans3-Regular.ttf", records);
+        let mut found = font_faces(&skrifa::FontRef::new(&bytes).unwrap(), 0);
+        assert_eq!(found.len(), 1);
+        found.remove(0)
+    };
+
+    // 1. Thai tone marks distinguish family names ("ก่า" != "กา").
+    let thai_tone = parse_one(&[(3, 1, 0x0409, 1, "ก่า"), (3, 1, 0x0409, 2, "Regular"), (3, 1, 0x0409, 16, "กา"), (3, 1, 0x0409, 17, "Regular")]);
+    assert_eq!((thai_tone.family.as_str(), thai_tone.style.as_str()), ("ก่า", "Regular"));
+
+    // 2. Non-RIBBI prefix-overlapping fork keeps its own family ("TH SarabunIT๙ Light" vs stale "TH Sarabun").
+    let non_ribbi_fork = parse_one(&[
+        (3, 1, 0x0409, 1, "TH SarabunIT๙ Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "TH Sarabun"),
+        (3, 1, 0x0409, 17, "Light"),
+    ]);
+    assert_eq!((non_ribbi_fork.family.as_str(), non_ribbi_fork.style.as_str()), ("TH SarabunIT๙ Light", "Regular"));
+
+    // 3. Variable font fork with omitted id17 and non-style suffix rejects stale id16.
+    let var_fork = synthetic_var_font_no_id17("MyVarIT9 Light", "MyVar");
+    let var_faces = font_faces(&skrifa::FontRef::new(&var_fork).unwrap(), 0);
+    assert_eq!(var_faces.len(), 2);
+    assert!(var_faces.iter().all(|f| f.family == "MyVarIT9 Light"));
+
+    // 4. Reverse-prefix id1 outside the 30..=31 GDI truncation window (33 chars, no id4) is rejected.
+    let long_fork = parse_one(&[
+        (3, 1, 0x0409, 1, "Acme Studio Professional Family X"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 16, "Acme Studio Professional Family XY"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(long_fork.family, "Acme Studio Professional Family X");
+
+    // 5. Abbreviated legacy id1 with matching legacy id4 still keeps typographic id16/id17.
+    let abbrev = parse_one(&[
+        (3, 1, 0x0409, 1, "NHaasGroteskTXPro-55Rg"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "NHaasGroteskTXPro-55Rg Regular"),
+        (3, 1, 0x0409, 16, "Neue Haas Grotesk Text Pro"),
+        (3, 1, 0x0409, 17, "55 Roman"),
+    ]);
+    assert_eq!((abbrev.family.as_str(), abbrev.style.as_str()), ("Neue Haas Grotesk Text Pro", "55 Roman"));
+
+    // 6. Missing id16 still preserves id17 subfamily ("Book").
+    let no_id16 = parse_one(&[(3, 1, 0x0409, 1, "Example Sans"), (3, 1, 0x0409, 2, "Regular"), (3, 1, 0x0409, 17, "Book")]);
+    assert_eq!((no_id16.family.as_str(), no_id16.style.as_str()), ("Example Sans", "Book"));
+
+    // 7. Compact concatenated style suffix on stale PostScript alias is stripped; fork alias stays.
+    let stale_compact_ps = parse_one(&[
+        (3, 1, 0x0409, 1, "GarudaIT๙"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 6, "Garuda-DemiBoldOblique"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(stale_compact_ps.postscript, None);
+    let kept_fork_ps = parse_one(&[
+        (3, 1, 0x0409, 1, "GarudaIT๙"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 6, "GarudaIT9-Regular"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(kept_fork_ps.postscript.as_deref(), Some("GarudaIT9-Regular"));
+
+    // 8. Mac-only French localization is preserved when Mac English agrees with Windows English,
+    //    and rejected when Mac English disagrees.
+    let dir = std::env::temp_dir().join(format!("dc-sysfonts-{}-mac-local-fr", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("Example.ttf"),
+        with_name_records(
+            "SourceSans3-Regular.ttf",
+            &[(1, 0, 0, 1, "Example"), (1, 0, 1, 1, "Exemple"), (3, 1, 0x0409, 1, "Example"), (3, 1, 0x0409, 2, "Regular")],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("GarudaIT9.ttf"),
+        with_name_records(
+            "SourceSans3-Regular.ttf",
+            &[
+                (1, 0, 0, 1, "Garuda"),
+                (1, 0, 1, 1, "GarudaFR"),
+                (1, 0, 22, 1, "Garuda"),
+                (3, 1, 0x0409, 1, "GarudaIT๙"),
+                (3, 1, 0x0409, 2, "Regular"),
+                (3, 1, 0x0409, 16, "Garuda"),
+                (3, 1, 0x0409, 17, "Regular"),
+            ],
+        ),
+    )
+    .unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert!(db.has_family("Exemple"), "Mac-only French localization must be preserved when Mac English agrees");
+    assert_eq!(db.english_family("Exemple").as_deref(), Some("Example"));
+    assert!(!db.has_family("Garuda"), "stale Mac Thai/English must not alias parent");
+    assert!(!db.has_family("GarudaFR"), "stale Mac French must be skipped when Mac English disagrees");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn abbreviation_guards_reject_shorter_or_hyphenated_forks_and_keep_omitted_id17_subfamily() {
+    let parse_one = |records: &[(u16, u16, u16, u16, &str)]| {
+        let bytes = with_name_records("SourceSans3-Regular.ttf", records);
+        let font = skrifa::FontRef::from_index(&bytes, 0).unwrap();
+        let faces = crate::fontdb::names::font_faces(&font, 0);
+        assert_eq!(faces.len(), 1);
+        faces.into_iter().next().unwrap()
+    };
+
+    // Shorter-named non-RIBBI fork ("TH Sarabun Light" from "TH SarabunPSK") stays separate.
+    let short_light = parse_one(&[
+        (3, 1, 0x0409, 1, "TH Sarabun Light"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "TH Sarabun Light"),
+        (3, 1, 0x0409, 16, "TH SarabunPSK"),
+        (3, 1, 0x0409, 17, "Light"),
+    ]);
+    assert_eq!(short_light.family, "TH Sarabun Light");
+
+    // Hyphenated fork tag ("TH Sarabun-IT๙") must not bypass abbreviation checks.
+    let hyphen_fork = parse_one(&[
+        (3, 1, 0x0409, 1, "TH Sarabun-IT๙"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 4, "TH Sarabun-IT๙ Light"),
+        (3, 1, 0x0409, 16, "TH SarabunPSK"),
+        (3, 1, 0x0409, 17, "Light"),
+    ]);
+    assert_eq!(hyphen_fork.family, "TH Sarabun-IT๙");
+
+    // Omitted id17 when id2 carries the non-RIBBI subfamily keeps typographic family.
+    let omitted_id17 = parse_one(&[
+        (3, 1, 0x0409, 1, "Test Gothic W3"),
+        (3, 1, 0x0409, 2, "W3"),
+        (3, 1, 0x0409, 4, "Test Gothic W3"),
+        (3, 1, 0x0409, 16, "Test Gothic"),
+    ]);
+    assert_eq!((omitted_id17.family.as_str(), omitted_id17.style.as_str()), ("Test Gothic", "W3"));
+
+    // `SemiLight` is recognized as a style atom for stale PostScript aliases.
+    let stale_semilight = parse_one(&[
+        (3, 1, 0x0409, 1, "GarudaIT๙"),
+        (3, 1, 0x0409, 2, "Regular"),
+        (3, 1, 0x0409, 6, "Garuda-SemiLight"),
+        (3, 1, 0x0409, 16, "Garuda"),
+        (3, 1, 0x0409, 17, "Regular"),
+    ]);
+    assert_eq!(stale_semilight.postscript, None);
 }
