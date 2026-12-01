@@ -589,3 +589,17 @@ schema type's bounds (`ST_PositiveCoordinate`: `0..=27273042316900`,
 path dimensions) are graded `Warning`
 with `MsDocumented` evidence and do not fail a package. In-range integers, guide names,
 and unit-qualified coordinate measures are preserved.
+
+## Element content in text-only containers (`STRUCT-TEXT-CHILD`, #8232)
+
+**Consumers:** Word on Windows (census) and Word for Mac (open-failure class).
+**Observed defect:** A corpus document carrying a namespace-less `<br/>` element
+inside `w:t` (mixed content alongside escaped `&lt;br /&gt;` text and numeric
+character references) is refused by Word on both platforms. Removing the `<br/>`
+element child (folding the tail text back into the `w:t` text while leaving the
+escaped `&lt;br /&gt;` text intact) opens the full document clean.
+
+`STRUCT-TEXT-CHILD` grades element children inside the scanner's text-only
+containers (`w:t`, `w:instrText`, `w:delText`, `a:t`) at `Error` / `Observed`.
+Escaped text inside a text container and sibling run-level elements such as
+`w:br` outside the text container remain clean.
