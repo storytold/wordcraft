@@ -312,3 +312,16 @@ checker verifies the pairing (CT-MISMATCH, Error, observed — this row).
 The corpus was regenerated; MANIFEST.md carries the fixed hashes.
 
 The remaining nine stress files have not yet been shown to this consumer.
+
+## Corpus probes — DrawingML geometry coordinate typing (#8231)
+
+A real-world corpus document (`d60c276dc845`) containing a `wps` custom-geometry
+shape (`a:custGeom`) inside `mc:AlternateContent` whose four `a:arcTo` elements
+carried decimal `wR`/`hR` values (`407.666666666667` / `407.666666666668`) was
+refused by Word for Windows (census) and fell into the open-failure class on
+Word for Mac. Rounding only those eight values to integers (`408`) caused the
+full original document to open cleanly. `DML-COORDINATE` is graded `Error` with
+`Observed` evidence across integer-typed DrawingML geometry coordinate and angle
+attributes (`ST_Coordinate`, `ST_PositiveCoordinate`, `ST_AdjCoordinate`,
+`ST_Angle`, `ST_AdjAngle`), while preserving valid guide names (`ST_GeomGuideName`)
+and attributes whose schema types permit fractions or percentages.

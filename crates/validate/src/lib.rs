@@ -434,6 +434,13 @@ pub(crate) const PROTECTION_PASSWORD: RuleSpec =
 /// Batch b6 (Word for the web, 2026-11-07): corruption banner, view-only
 /// — observed.
 pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
+/// `DML-COORDINATE`: a non-integer literal in an integer-typed DrawingML
+/// geometry coordinate or angle attribute (`ST_Coordinate`,
+/// `ST_PositiveCoordinate`, `ST_AdjCoordinate`, `ST_Angle`, `ST_AdjAngle`).
+/// Observed (#8231): Word on Windows and Mac refused a document whose
+/// `a:arcTo` elements carried decimal `wR`/`hR` values, and opened the
+/// full document clean after rounding only those values to integers.
+pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
 /// note (a): "Word will fail to load the document if the content part's
@@ -522,6 +529,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     NOTE_PR_DANGLING,
     PROTECTION_PASSWORD,
     HEADERSOURCE_PRESENT,
+    DML_COORDINATE,
     CONTENTPART_TYPE,
     REL_DUP_ID,
     REL_DANGLING,
@@ -1427,7 +1435,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
-        rules: "HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
+        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
         collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -1442,6 +1450,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("MATH-PLACEMENT");
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
+    acc.ran("DML-COORDINATE");
     let roles = story_roles(pkg);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {

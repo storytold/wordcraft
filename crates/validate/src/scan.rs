@@ -451,6 +451,10 @@ impl ElemId<'_> {
     fn wp(&self) -> bool {
         self.local_w(NS_WP)
     }
+    /// Whether this element belongs to the DrawingML main namespace (`a:`).
+    fn a(&self) -> bool {
+        self.local_w(NS_A)
+    }
     /// Whether this element belongs to the Office Math namespace (`m:`).
     fn m(&self) -> bool {
         self.local_w(NS_M)
@@ -679,6 +683,15 @@ struct Frame {
     /// A `w:customXml` frame: likewise a prohibited direct parent only at block,
     /// cell, or row level — a run-level `customXml` inside a paragraph is not.
     is_custom_xml: bool,
+    /// An `a:pathLst` frame: disambiguates child `a:path` (`a:CT_Path2D`) from
+    /// `a:CT_PathShadeProperties` under `a:gradFill`.
+    is_path_lst: bool,
+    /// An `a:xfrm` or `wp:xfrm` frame: disambiguates child `a:ext` (`a:CT_PositiveSize2D`)
+    /// from `a:CT_OfficeArtExtension` under `a:extLst`.
+    is_xfrm: bool,
+    /// An `a:effectLst` or `a:effectDag` frame: disambiguates child `a:xfrm`
+    /// (`a:CT_TransformEffect`) from `a:CT_Transform2D` / `a:CT_GroupTransform2D`.
+    is_effect_container: bool,
     tc_has_block: bool,
     /// A block of known kind (or a skipped `AlternateContent`) was seen directly in this cell.
     tc_known_block: bool,
@@ -1138,6 +1151,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
+                check_dml_coordinates(&state, &id, &attrs, part, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1180,6 +1194,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
+                check_dml_coordinates(&state, &id, &attrs, part, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1497,6 +1512,9 @@ fn frame_for(id: &ElemId) -> Frame {
         },
         is_sdt_content: w && local == "sdtContent",
         is_custom_xml: w && local == "customXml",
+        is_path_lst: id.a() && local == "pathLst",
+        is_xfrm: (id.a() || id.wp()) && local == "xfrm",
+        is_effect_container: id.a() && matches!(local, "effectLst" | "effectDag"),
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
@@ -1935,6 +1953,141 @@ fn check_header_source(state: &mut State, id: &ElemId, role: PartRole, part: &st
             Some(part.to_string()),
             format!("w:headerSource is present under w:mailMerge in {part}; Word fails to open documents in which this element is present"),
         );
+    }
+}
+
+/// Expected lexical domain of an integer-typed DrawingML geometry attribute.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoordKind {
+    /// Pure integer (`ST_Coordinate`, `ST_PositiveCoordinate`, `ST_Angle`).
+    Integer,
+    /// Union of integer or guide name (`ST_AdjCoordinate`, `ST_AdjAngle`).
+    Adjustable,
+}
+
+/// Whether `s` (already XML-whitespace-trimmed) is a valid signed 64-bit integer literal.
+fn is_dml_integer(s: &str) -> bool {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
+}
+
+/// Whether `s` (already XML-whitespace-trimmed, and already known not to satisfy `is_dml_integer`)
+/// is a non-integer numeric literal — a decimal number, scientific-notation float, bare sign/dot,
+/// or out-of-range integer — rather than a DrawingML geometry guide name (`ST_GeomGuideName`,
+/// including built-in names such as `textAreaLeft`, `r`, `b`, `3cd4`, and `5cd8`).
+fn is_non_integer_numeric_literal(s: &str) -> bool {
+    if s.is_empty() || s == "." {
+        return true;
+    }
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if body.is_empty() || body.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((int_part, frac_rest)) = body.split_once('.') {
+        let int_digits = int_part.bytes().all(|b| b.is_ascii_digit());
+        let has_int = !int_part.is_empty();
+        let has_frac_digit = frac_rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        if int_digits && (has_int || has_frac_digit) {
+            return true;
+        }
+    }
+    if let Some(pos) = body.find(['e', 'E']) {
+        let mantissa = &body[..pos];
+        let exp = &body[pos + 1..];
+        let exp_digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if !mantissa.is_empty()
+            && mantissa.bytes().all(|b| b.is_ascii_digit())
+            && !exp_digits.is_empty()
+            && exp_digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an attribute value satisfies `kind` after XML whitespace collapsing.
+fn dml_coord_valid(raw: &str, kind: CoordKind) -> bool {
+    let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
+    if is_dml_integer(trimmed) {
+        return true;
+    }
+    match kind {
+        CoordKind::Integer => false,
+        CoordKind::Adjustable => !is_non_integer_numeric_literal(trimmed),
+    }
+}
+
+/// The integer-typed DrawingML geometry attributes for an element in the `a:` or `wp:` namespace,
+/// grounded in the ECMA-376 complex types encoded in `model.rs`. Multi-variant elements (`a:path`,
+/// `a:ext`, `a:xfrm`) are disambiguated by their direct parent frame so non-coordinate types
+/// (`a:CT_PathShadeProperties`, `a:CT_OfficeArtExtension`, percentage attributes on
+/// `a:CT_TransformEffect` / `a:CT_RelativeRect`) are never checked as integer coordinates.
+fn dml_coord_spec(id: &ElemId, parent: Option<&Frame>) -> (&'static str, &'static [(&'static str, CoordKind)]) {
+    use CoordKind::{Adjustable, Integer};
+    if id.a() {
+        let specs: &'static [(&'static str, CoordKind)] = match id.local.as_str() {
+            "arcTo" => &[("wR", Adjustable), ("hR", Adjustable), ("stAng", Adjustable), ("swAng", Adjustable)],
+            "pt" | "pos" => &[("x", Adjustable), ("y", Adjustable)],
+            "rect" => &[("l", Adjustable), ("t", Adjustable), ("r", Adjustable), ("b", Adjustable)],
+            "ahXY" => &[("minX", Adjustable), ("maxX", Adjustable), ("minY", Adjustable), ("maxY", Adjustable)],
+            "ahPolar" => &[("minR", Adjustable), ("maxR", Adjustable), ("minAng", Adjustable), ("maxAng", Adjustable)],
+            "cxn" => &[("ang", Adjustable)],
+            "path" if parent.is_some_and(|f| f.is_path_lst) => &[("w", Integer), ("h", Integer)],
+            "off" | "chOff" => &[("x", Integer), ("y", Integer)],
+            "ext" if parent.is_some_and(|f| f.is_xfrm) => &[("cx", Integer), ("cy", Integer)],
+            "chExt" => &[("cx", Integer), ("cy", Integer)],
+            "xfrm" if parent.is_some_and(|f| f.is_effect_container) => &[("tx", Integer), ("ty", Integer)],
+            "xfrm" => &[("rot", Integer)],
+            "anchor" => &[("x", Integer), ("y", Integer), ("z", Integer)],
+            "norm" | "up" => &[("dx", Integer), ("dy", Integer), ("dz", Integer)],
+            _ => &[],
+        };
+        return ("a", specs);
+    }
+    if id.wp() {
+        let specs: &'static [(&'static str, CoordKind)] = match id.local.as_str() {
+            "extent" => &[("cx", Integer), ("cy", Integer)],
+            "simplePos" | "start" | "lineTo" => &[("x", Integer), ("y", Integer)],
+            "effectExtent" => &[("l", Integer), ("t", Integer), ("r", Integer), ("b", Integer)],
+            "xfrm" => &[("rot", Integer)],
+            _ => &[],
+        };
+        return ("wp", specs);
+    }
+    ("", &[])
+}
+
+/// `DML-COORDINATE` (#8231): type-check integer-typed DrawingML geometry coordinate and angle
+/// attributes wherever DrawingML geometry appears (including inside `mc:AlternateContent`
+/// branches, where WordprocessingML `wps:wsp` shapes live).
+fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let (prefix, specs) = dml_coord_spec(id, state.frames.last());
+    if specs.is_empty() {
+        return;
+    }
+    for &(attr_name, kind) in specs {
+        let Some(raw) = attr_plain(attrs, attr_name.as_bytes()) else { continue };
+        if !dml_coord_valid(&raw, kind) {
+            let expected = match kind {
+                CoordKind::Integer => "an integer",
+                CoordKind::Adjustable => "an integer or geometry guide name",
+            };
+            acc.add(
+                "DML-COORDINATE",
+                Some(part.to_string()),
+                format!("{prefix}:{} attribute {attr_name} has non-integer value {raw:?} in {part}; DrawingML requires {expected}", id.local),
+            );
+        }
     }
 }
 

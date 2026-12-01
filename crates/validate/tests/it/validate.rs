@@ -41,6 +41,7 @@ const ALL_CHECKS: &[&str] = &[
     "MATH-PLACEMENT",
     "PROTECTION-PASSWORD",
     "HEADERSOURCE-PRESENT",
+    "DML-COORDINATE",
     "REL-DUP-ID",
     "REL-DANGLING",
     "REL-TYPED",
