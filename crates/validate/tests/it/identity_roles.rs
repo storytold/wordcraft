@@ -1218,3 +1218,156 @@ fn round2_finding6_foreign_namespace_style_with_entity_attr_does_not_suppress_re
     assert!(!real_entity_style.findings.iter().any(|f| f.rule == "REF-STYLE"), "{real_entity_style:?}");
     assert!(real_entity_style.coverage_notes.iter().any(|n| n.contains("style-reference absence was not checked")), "{real_entity_style:?}");
 }
+
+// These packages are generated here from synthetic XML and ZIP records.
+fn with_zip_twins(doc: &Doc, twins: [(&str, &[u8]); 2], reverse: bool) -> wordcraft_validate::Report {
+    let mut records: Vec<_> = doc.entries.iter().map(|(name, body)| raw_zip::Record::new(name.as_bytes(), 0, body.as_slice())).collect();
+    let order = if reverse { [1, 0] } else { [0, 1] };
+    records.extend(order.map(|i| raw_zip::Record::new(twins[i].0, 0, twins[i].1)));
+    validate_bytes(&raw_zip::build(&records))
+}
+
+fn custom_xml_grade(report: &wordcraft_validate::Report) -> (Severity, Evidence) {
+    let finding = report.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    (finding.severity, finding.evidence)
+}
+
+fn custom_xml_item() -> Doc {
+    let mut doc = Doc::minimal();
+    doc.add_with_override("customXml/item1.xml", "application/xml", "<!DOCTYPE item [<!ENTITY g 'hi'>]><item/>");
+    doc
+}
+
+#[test]
+fn round3_case_variant_rels_twins_withhold_grade_in_both_orders() {
+    let selects = rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let empty = rels_xml("");
+    for (lower, upper) in
+        [("word/_rels/document.xml.rels", "word/_rels/DOCUMENT.xml.rels"), ("word/_rels/owner.xml.rels", "word/_rels/OWNER.xml.rels")]
+    {
+        let mut doc = custom_xml_item();
+        doc.remove(lower);
+        if lower.contains("owner") {
+            doc.add_with_override("word/owner.xml", "application/xml", "<owner/>");
+            doc.set_doc_rels(r#"<Relationship Id="rOwn" Type="urn:vendor/owner" Target="owner.xml"/>"#);
+        }
+        let twins = [(lower, selects.as_slice()), (upper, empty.as_slice())];
+        let forward = with_zip_twins(&doc, twins, false);
+        let reverse = with_zip_twins(&doc, twins, true);
+        assert_eq!(custom_xml_grade(&forward), custom_xml_grade(&reverse), "{lower}: ZIP order decided the grade");
+        assert_eq!(custom_xml_grade(&forward), (Severity::Warning, Evidence::ByConstruction), "{lower}: {forward:?}");
+    }
+}
+
+fn grade_with_relationship_id(id: &str, via_owner: bool) -> (Severity, Evidence) {
+    let mut doc = custom_xml_item();
+    if via_owner {
+        doc.add_with_override("word/owner.xml", "application/xml", "<owner/>");
+        doc.set_doc_rels(&format!(r#"<Relationship Id="{id}" Type="urn:vendor/owner" Target="owner.xml"/>"#));
+        doc.set(
+            "word/_rels/owner.xml.rels",
+            rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#)),
+        );
+    } else {
+        doc.set_doc_rels(&format!(r#"<Relationship Id="{id}" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    }
+    custom_xml_grade(&validate_bytes(&doc.build()))
+}
+
+#[test]
+fn round3_padded_relationship_id_still_confers_grade() {
+    for via_owner in [false, true] {
+        for id in [" r1 ", "&#x9;_edge&#xA;&#xD;", "é2"] {
+            assert_eq!(grade_with_relationship_id(id, via_owner), (Severity::Error, Evidence::Observed), "{id}, via owner: {via_owner}");
+        }
+    }
+}
+
+#[test]
+fn round3_non_ncname_relationship_ids_confer_nothing() {
+    let grades: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|via_owner| ["1edge", "w:edge", "r  1", "&#xA0;r1"].map(|id| (id, via_owner, grade_with_relationship_id(id, via_owner))))
+        .filter(|(_, _, grade)| *grade != (Severity::Warning, Evidence::ByConstruction))
+        .collect();
+    assert!(grades.is_empty(), "invalid IDs conferred a grade: {grades:?}");
+}
+
+fn round3_comment_thread(doctype: &str, inner: &str) -> wordcraft_validate::Report {
+    let mut doc = Doc::minimal();
+    doc.set_document(r#"<w:p><w:r><w:commentReference w:id="1"/></w:r></w:p>"#);
+    doc.add_with_override(
+        "word/comments.xml",
+        CT_COMMENTS,
+        format!(
+            r#"<w:comments xmlns:w="{W_NS}" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        ),
+    );
+    doc.add_with_override(
+        "word/commentsExtended.xml",
+        CT_COMMENTS_EXT,
+        format!(r#"{doctype}<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">{inner}</w15:commentsEx>"#),
+    );
+    doc.set_doc_rels(&format!(
+        r#"<Relationship Id="rC" Type="{R_NS}/comments" Target="comments.xml"/><Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#
+    ));
+    validate_bytes(&doc.build())
+}
+
+#[test]
+fn round3_entity_event_withholds_comment_parent_absence() {
+    let dtd = r#"<!DOCTYPE w15:commentsEx [<!ELEMENT w15:commentsEx ANY><!ENTITY ext 'urn:foreign'><!ENTITY parent '<w15:commentEx w15:paraId="00000001"/>'>]>"#;
+    let child = r#"<w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/>"#;
+    for parent in [r#"<x:AlternateContent xmlns:x="&ext;">&parent;</x:AlternateContent>"#, "&parent;"] {
+        let report = round3_comment_thread(dtd, &format!("{parent}{child}"));
+        assert!(!report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{parent}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{parent}: {report:?}");
+    }
+}
+
+#[test]
+fn round3_entity_event_withholds_style_absence() {
+    for style in [r#"<x:AlternateContent xmlns:x="&ext;">&style;</x:AlternateContent>"#, "&style;"] {
+        let mut doc = Doc::minimal();
+        doc.set_document(r#"<w:p><w:pPr><w:pStyle w:val="Present"/></w:pPr></w:p>"#);
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rSt" Type="{R_NS}/styles" Target="styles.xml"/>"#));
+        doc.add_with_override(
+            "word/styles.xml",
+            CT_STYLES,
+            format!(
+                r#"<!DOCTYPE w:styles [<!ELEMENT w:styles ANY><!ENTITY ext 'urn:foreign'><!ENTITY style '<w:style w:type="paragraph" w:styleId="Present"/>'>]><w:styles xmlns:w="{W_NS}">{style}</w:styles>"#
+            ),
+        );
+        let report = validate_bytes(&doc.build());
+        assert!(!report.findings.iter().any(|f| f.rule == "REF-STYLE"), "{style}: {report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{style}: {report:?}");
+    }
+}
+
+#[test]
+fn round3_unread_parent_without_para_id_does_not_hide_independent_warning() {
+    let child = r#"<w15:commentEx w15:paraId="00000002" w15:paraIdParent="99999999"/>"#;
+    let dtd = r#"<!DOCTYPE w15:commentsEx [<!ENTITY parent '00000001'>]>"#;
+    for parent in ["00000001", "&parent;"] {
+        let report = round3_comment_thread(dtd, &format!(r#"{child}<w15:commentEx w15:paraIdParent="{parent}"/>"#));
+        assert!(report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent")), "{parent}: {report:?}");
+    }
+}
+
+#[test]
+fn round3_duplicate_owner_bodies_withhold_ct_mismatch_in_both_orders() {
+    let mut doc = Doc::minimal();
+    doc.add_with_override("word/own.bin", "application/xml", "");
+    doc.remove("word/own.bin");
+    doc.add_with_override("customXml/item1.xml", "text/xml", "<item/>");
+    doc.set_doc_rels(r#"<Relationship Id="rOwn" Type="urn:vendor/owner" Target="own.bin"/>"#);
+    doc.set("word/_rels/own.bin.rels", rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#)));
+    let consumes = format!(r#"<w:document {NS}><w:body><w:contentPart r:id="rC"/></w:body></w:document>"#);
+    let empty = format!(r#"<w:document {NS}><w:body/></w:document>"#);
+    let twins = [("word/own.bin", consumes.as_bytes()), ("word/own.bin", empty.as_bytes())];
+    let mismatch = |report: &wordcraft_validate::Report| report.findings.iter().any(|f| f.rule == "CT-MISMATCH");
+    let forward = with_zip_twins(&doc, twins, false);
+    let reverse = with_zip_twins(&doc, twins, true);
+    assert_eq!(mismatch(&forward), mismatch(&reverse), "ZIP order decided target CT-MISMATCH");
+    assert!(!mismatch(&forward), "{forward:?}");
+}
