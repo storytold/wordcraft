@@ -1031,18 +1031,26 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
     }
 }
 
-/// Boundary probes at exactly 19,999, 20,000, and 20,001 entries across all five guards.
+const GUARD_BOUNDARY_TOTALS: [usize; 3] = [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1];
+
 #[test]
-fn boundary_probes_19999_20000_20001_across_all_guards() {
-    for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+fn ct_mismatch_guard_at_entry_boundary() {
+    for total in GUARD_BOUNDARY_TOTALS {
         let truncated = total > ENTRY_LIMIT;
 
-        // 1. CT-MISMATCH (base entries = 8)
+        // CT-MISMATCH (base entries = 8)
         let r1 = validate_bytes(&hazard1_ct_mismatch_fixture(total - 8));
         assert_eq!(r1.verdict, if truncated { Verdict::Incomplete } else { Verdict::Pass }, "H1 total={total}: {r1:?}");
         assert!(!r1.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "H1 total={total}: {:?}", r1.findings);
+    }
+}
 
-        // 2. REL-REF-MISSING (base raw records = 5, exact duplicate at final position)
+#[test]
+fn rel_ref_missing_guard_at_entry_boundary() {
+    for total in GUARD_BOUNDARY_TOTALS {
+        let truncated = total > ENTRY_LIMIT;
+
+        // REL-REF-MISSING (base raw records = 5, exact duplicate at final position)
         for first_empty in [true, false] {
             let r2 = validate_bytes(&hazard2_duplicate_rels_fixture(total - 5, first_empty));
             if truncated {
@@ -1054,8 +1062,15 @@ fn boundary_probes_19999_20000_20001_across_all_guards() {
                 assert!(!r2.findings.iter().any(|f| f.rule == "REL-REF-MISSING"));
             }
         }
+    }
+}
 
-        // 3. XML-MALFORMED main (base entries = 4) and reachable header (base entries = 5)
+#[test]
+fn xml_malformed_guard_at_entry_boundary() {
+    for total in GUARD_BOUNDARY_TOTALS {
+        let truncated = total > ENTRY_LIMIT;
+
+        // XML-MALFORMED main (base entries = 4) and reachable header (base entries = 5)
         let r3a = validate_bytes(&hazard3_malformed_main_fixture(total - 4, true));
         assert_eq!(r3a.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H3a total={total}: {r3a:?}");
         let f3a = r3a.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap();
@@ -1070,8 +1085,15 @@ fn boundary_probes_19999_20000_20001_across_all_guards() {
             if truncated { (Severity::Warning, Evidence::Observed) } else { (Severity::Error, Evidence::Inferred) },
             "H3b total={total}: {f3b:?}"
         );
+    }
+}
 
-        // 4. XML-DOCTYPE main (base entries = 4) and customXml (base entries = 5)
+#[test]
+fn xml_doctype_guard_at_entry_boundary() {
+    for total in GUARD_BOUNDARY_TOTALS {
+        let truncated = total > ENTRY_LIMIT;
+
+        // XML-DOCTYPE main (base entries = 4) and customXml (base entries = 5)
         let r4a = validate_bytes(&hazard4_doctype_main_fixture(total - 4));
         assert_eq!(r4a.verdict, Verdict::Fail, "H4a total={total}: {r4a:?}");
         let f4a = r4a.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
@@ -1082,8 +1104,15 @@ fn boundary_probes_19999_20000_20001_across_all_guards() {
         let f4b = r4b.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
         assert_eq!(f4b.severity, if truncated { Severity::Warning } else { Severity::Error }, "H4b total={total}: {f4b:?}");
         assert_eq!(f4b.evidence, if truncated { Evidence::ByConstruction } else { Evidence::Observed }, "H4b total={total}: {f4b:?}");
+    }
+}
 
-        // 5. Compat (base entries = 5, settings at final position)
+#[test]
+fn compat_settings_guard_at_entry_boundary() {
+    for total in GUARD_BOUNDARY_TOTALS {
+        let truncated = total > ENTRY_LIMIT;
+
+        // Compat (base entries = 5, settings at final position)
         let r5 = validate_bytes(&hazard5_compat_settings_past_limit_fixture(total - 5));
         assert_eq!(r5.verdict, if truncated { Verdict::Incomplete } else { Verdict::Pass }, "H5 total={total}: {r5:?}");
         assert_eq!(
