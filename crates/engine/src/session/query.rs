@@ -272,6 +272,9 @@ impl Session {
     /// caret is still where the character was deleted: once it has been anywhere else, coming
     /// back does not bring it back (#6518). Assigning [`Self::sel`] directly skips this.
     pub fn set_selection(&mut self, sel: Selection) {
+        if self.sel != sel {
+            self.revision_group = None;
+        }
         self.sel = sel;
         self.drop_stale_carried();
     }

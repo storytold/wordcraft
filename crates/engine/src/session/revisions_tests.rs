@@ -85,6 +85,25 @@ fn continuous_revision_caret_away_and_back_ends_the_group() {
 }
 
 #[test]
+fn continuous_revision_front_end_caret_movement_ends_the_group() {
+    let mut s = tracked("");
+    insert(&mut s, "abc");
+    let end = s.sel.clone();
+    s.set_selection(end.clone());
+    insert(&mut s, "d");
+    assert_eq!(ids(&s, RevisionKind::Insert), [0]);
+    let end = s.sel.clone();
+    s.set_selection(Selection::caret(Pos::body(0, 0)));
+    s.set_selection(end);
+    insert(&mut s, "ef");
+    assert_eq!(ids(&s, RevisionKind::Insert), [0, 1]);
+    s.set_selection(Selection::caret(Pos::body(0, 5)));
+    run(&mut s, "review.accept", json!({}));
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(text(&s), "ef");
+}
+
+#[test]
 fn continuous_revision_query_caret_movement_ends_the_group() {
     let mut s = tracked("");
     insert(&mut s, "abc");
