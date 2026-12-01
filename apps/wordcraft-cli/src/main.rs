@@ -1059,7 +1059,7 @@ fn classify_path(path: &Path) -> std::io::Result<PathKind> {
         } else {
             Ok(PathKind::Other)
         }
-    } else if probe != path {
+    } else if probe.as_os_str() != path.as_os_str() {
         // Re-check the caller's exact spelling so trailing `/` or `/.` on a regular file still
         // yields the OS's `ENOTDIR` error instead of classifying it as a readable file.
         let md = std::fs::symlink_metadata(path)?;
