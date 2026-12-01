@@ -2484,12 +2484,39 @@ fn east_asian_number_formats_read_label_and_round_trip() {
     let mut c = Counters::default();
     let labels: Vec<String> =
         paras(&d).iter().filter_map(|p| p.props.numbering).filter_map(|n| c.next_label(&d.numbering, n.num, n.level)).map(|l| l.0).collect();
-    assert_eq!(labels, ["一、", "二、", "三、", "第一章", "（壱）", "①", "1.", "1."]);
-    // Saved and read again, every format is the one the file had (hebrew1 too, which shows as
-    // decimal for now).
+    assert_eq!(labels, ["一、", "二、", "三、", "第一章", "（壱）", "①", "\u{05D0}.", "1."]);
+    // Saved and read again, every format is the one the file had (hebrew1 included; its label
+    // is א, #7507).
     let out = wordcraft_docx::write(&d).unwrap();
     let back = wordcraft_docx::read(&out).unwrap();
     assert_eq!(formats(&back), want);
+}
+
+/// #7507: three-item lists starting at 1. `hebrew1` labels א, ב, ג and `hindiNumbers`
+/// labels १, २, ३. Both `w:numFmt` values survive a save.
+#[test]
+fn hebrew1_and_hindi_numbers_lists_label_three_items() {
+    use wordcraft_doc::numbering::Counters;
+    use wordcraft_doc::section::NumFormat;
+    let numbering = format!(
+        r#"<w:numbering {W_NS}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="hebrew1"/><w:suff w:val="nothing"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="hindiNumbers"/><w:suff w:val="nothing"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+    );
+    let item = |num: u8, text: &str| {
+        format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{num}"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
+    };
+    let body = [item(1, "a"), item(1, "b"), item(1, "c"), item(2, "d"), item(2, "e"), item(2, "f")].concat();
+    let bytes = docx(&body, &[("rId1", "numbering", "numbering.xml")], &[("word/numbering.xml", &numbering)]);
+    let labels = |d: &Document| {
+        let mut c = Counters::default();
+        paras(d).iter().filter_map(|p| p.props.numbering).filter_map(|n| c.next_label(&d.numbering, n.num, n.level)).map(|l| l.0).collect::<Vec<_>>()
+    };
+    let formats = |d: &Document| (d.numbering.level(1, 0).map(|l| l.format), d.numbering.level(2, 0).map(|l| l.format));
+    let d = wordcraft_docx::read(&bytes).unwrap();
+    assert_eq!(formats(&d), (Some(NumFormat::Hebrew1), Some(NumFormat::HindiNumbers)));
+    assert_eq!(labels(&d), ["\u{05D0}", "\u{05D1}", "\u{05D2}", "\u{0967}", "\u{0968}", "\u{0969}"]);
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&d).unwrap()).unwrap();
+    assert_eq!(formats(&back), (Some(NumFormat::Hebrew1), Some(NumFormat::HindiNumbers)));
+    assert_eq!(labels(&back), ["\u{05D0}", "\u{05D1}", "\u{05D2}", "\u{0967}", "\u{0968}", "\u{0969}"]);
 }
 
 /// #4985: a level with numFmt none and literal text (`RESPONSE:`) labels its paragraph with that

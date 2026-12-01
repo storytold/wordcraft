@@ -289,14 +289,18 @@ impl NumFormat {
     pub fn from_ooxml(s: &str) -> NumFormat {
         NumFormat::ALL.into_iter().find(|f| f.ooxml() == s).unwrap_or(NumFormat::Decimal)
     }
-    /// Format `n` (1-based). Formats WordCraft doesn't draw yet (Hebrew, Hindi, Thai letters
-    /// and counting, Vietnamese, text amounts) show decimal, as do values past a sequence's end
-    /// (the 21st item of ①…⑳). Thai numbers are the decimal number in Thai digits (๑, ๒ … ๑๐).
+    /// Format `n` (1-based). Formats WordCraft doesn't draw yet (`hebrew2`, Hindi vowels,
+    /// consonants and counting, Thai letters and counting, Vietnamese, text amounts) show
+    /// decimal, as do values past a sequence's end (the 21st item of ①…⑳, Hebrew numerals
+    /// past 999). Thai numbers and Hindi numbers are the decimal number in Thai and
+    /// Devanagari digits. Hebrew numerals (`hebrew1`) are the letter values א, ב, ג, …, יא.
     pub fn format(self, n: u32) -> String {
         use crate::cjk_numbers as cjk;
         match self {
             NumFormat::DecimalZero => format!("{n:02}"),
             NumFormat::ThaiNumbers => thai_digits(n),
+            NumFormat::HindiNumbers => devanagari_digits(n),
+            NumFormat::Hebrew1 => hebrew_numeral(n),
             NumFormat::UpperRoman => roman(n).to_uppercase(),
             NumFormat::LowerRoman => roman(n),
             NumFormat::UpperLetter => letters(n).to_uppercase(),
@@ -343,11 +347,9 @@ impl NumFormat {
             | NumFormat::DecimalHalfWidth
             | NumFormat::Hex
             | NumFormat::VietnameseCounting
-            | NumFormat::Hebrew1
             | NumFormat::Hebrew2
             | NumFormat::HindiVowels
             | NumFormat::HindiConsonants
-            | NumFormat::HindiNumbers
             | NumFormat::HindiCounting
             | NumFormat::ThaiLetters
             | NumFormat::ThaiCounting
@@ -360,6 +362,62 @@ impl NumFormat {
 /// `n` in Thai digits, ๐ (U+0E50) to ๙ (#5757).
 fn thai_digits(n: u32) -> String {
     n.to_string().chars().filter_map(|c| c.to_digit(10).and_then(|d| char::from_u32(0x0E50 + d))).collect()
+}
+
+/// `n` in Devanagari digits, ० (U+0966) to ९ (`hindiNumbers`).
+fn devanagari_digits(n: u32) -> String {
+    n.to_string().chars().filter_map(|c| c.to_digit(10).and_then(|d| char::from_u32(0x0966 + d))).collect()
+}
+
+/// Hebrew numerals (`hebrew1`): letter values, largest first, no geresh or gershayim.
+/// א–ט are 1–9, י–צ the tens, ק–ת 100–400, and 500–900 repeat ת (תק … תתק). 15 and 16
+/// are טו and טז. 0 and values past 999 stay decimal: the published examples stop at יא
+/// and don't show a thousands mark.
+fn hebrew_numeral(n: u32) -> String {
+    if n == 0 || n > 999 {
+        return n.to_string();
+    }
+    // Units, tens, then hundreds. Escapes keep the logical order (largest first) free of bidi.
+    const ONES: [char; 9] = ['\u{05D0}', '\u{05D1}', '\u{05D2}', '\u{05D3}', '\u{05D4}', '\u{05D5}', '\u{05D6}', '\u{05D7}', '\u{05D8}'];
+    const TENS: [char; 9] = ['\u{05D9}', '\u{05DB}', '\u{05DC}', '\u{05DE}', '\u{05E0}', '\u{05E1}', '\u{05E2}', '\u{05E4}', '\u{05E6}'];
+    const HUNDREDS: [&str; 9] = [
+        "\u{05E7}",
+        "\u{05E8}",
+        "\u{05E9}",
+        "\u{05EA}",
+        "\u{05EA}\u{05E7}",
+        "\u{05EA}\u{05E8}",
+        "\u{05EA}\u{05E9}",
+        "\u{05EA}\u{05EA}",
+        "\u{05EA}\u{05EA}\u{05E7}",
+    ];
+    let mut s = String::new();
+    let hundreds = (n / 100) as usize;
+    if hundreds > 0
+        && let Some(letter) = HUNDREDS.get(hundreds - 1)
+    {
+        s.push_str(letter);
+    }
+    let rest = n % 100;
+    match rest {
+        15 => s.push_str("\u{05D8}\u{05D5}"),
+        16 => s.push_str("\u{05D8}\u{05D6}"),
+        _ => {
+            let tens = (rest / 10) as usize;
+            let ones = (rest % 10) as usize;
+            if tens > 0
+                && let Some(letter) = TENS.get(tens - 1)
+            {
+                s.push(*letter);
+            }
+            if ones > 0
+                && let Some(letter) = ONES.get(ones - 1)
+            {
+                s.push(*letter);
+            }
+        }
+    }
+    s
 }
 
 /// Chicago Manual of Style note marks: *, †, ‡, §, then doubled (**, ††, …) and so on.
@@ -994,7 +1052,9 @@ mod tests {
         assert_eq!(NumFormat::ChineseCounting.format(11), "十一");
         assert_eq!(NumFormat::ChineseCountingThousand.format(101), "一百零一");
         assert_eq!(NumFormat::DecimalEnclosedCircle.format(3), "③");
-        assert_eq!(NumFormat::Hebrew1.format(3), "3", "formats not drawn yet show decimal");
+        assert_eq!(NumFormat::Hebrew1.format(3), "\u{05D2}");
+        assert_eq!(NumFormat::HindiNumbers.format(3), "\u{0969}");
+        assert_eq!(NumFormat::Hebrew2.format(3), "3", "formats not drawn yet show decimal");
         assert_eq!(NumFormat::RussianLower.format(0), "");
         assert_eq!(NumFormat::RussianUpper.format(u32::MAX).chars().count(), 30);
         for f in NumFormat::ALL {
@@ -1002,6 +1062,30 @@ mod tests {
             assert!(f == NumFormat::Bullet || f == NumFormat::None || !f.format(u32::MAX).is_empty(), "{f:?}");
         }
         assert_eq!(NumFormat::from_ooxml("klingon"), NumFormat::Decimal, "unknown formats are decimal");
+    }
+
+    /// #7507: `hebrew1` is Hebrew numerals (letter values, 15 and 16 as טו and טז) and
+    /// `hindiNumbers` is the decimal number in Devanagari digits. `hebrew2` stays decimal.
+    #[test]
+    fn hebrew_numerals_and_hindi_digits() {
+        let hebrew: Vec<String> =
+            [1, 2, 3, 9, 10, 11, 14, 15, 16, 17, 20, 99, 100, 115, 400, 500, 900, 999].into_iter().map(|n| NumFormat::Hebrew1.format(n)).collect();
+        assert_eq!(
+            hebrew.join(" "),
+            "\u{05D0} \u{05D1} \u{05D2} \u{05D8} \u{05D9} \u{05D9}\u{05D0} \u{05D9}\u{05D3} \u{05D8}\u{05D5} \u{05D8}\u{05D6} \u{05D9}\u{05D6} \u{05DB} \u{05E6}\u{05D8} \u{05E7} \u{05E7}\u{05D8}\u{05D5} \u{05EA} \u{05EA}\u{05E7} \u{05EA}\u{05EA}\u{05E7} \u{05EA}\u{05EA}\u{05E7}\u{05E6}\u{05D8}"
+        );
+        assert_eq!(NumFormat::Hebrew1.format(0), "0");
+        assert_eq!(NumFormat::Hebrew1.format(1000), "1000");
+        assert_eq!(NumFormat::Hebrew1.format(u32::MAX), u32::MAX.to_string());
+        // Not the 22-letter cycle (11 would be כ) and not יה / יו.
+        assert_ne!(NumFormat::Hebrew1.format(11), "\u{05DB}");
+        assert_ne!(NumFormat::Hebrew1.format(15), "\u{05D9}\u{05D4}");
+        assert_eq!(NumFormat::Hebrew2.format(11), "11");
+        let hindi: Vec<String> = [0, 1, 2, 3, 9, 10, 11, 105].into_iter().map(|n| NumFormat::HindiNumbers.format(n)).collect();
+        assert_eq!(hindi.join(" "), "० १ २ ३ ९ १० ११ १०५");
+        assert_eq!(NumFormat::HindiNumbers.format(u32::MAX), "४२९४९६७२९५");
+        assert_eq!(NumFormat::HindiVowels.format(3), "3");
+        assert_eq!(NumFormat::HindiCounting.format(3), "3");
     }
 
     /// #5757: Thai numbers are the decimal number in Thai digits, every digit, at any length.
