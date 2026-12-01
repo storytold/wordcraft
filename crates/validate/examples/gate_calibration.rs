@@ -1,13 +1,17 @@
-use std::{fs, path::Path};
+use std::{error::Error, fs, io, path::PathBuf};
 
-fn main() {
-    let out = std::env::args_os().nth(1).unwrap();
-    for entry in fs::read_dir("crates/validate/corpus/calibration").unwrap() {
-        let path = entry.unwrap().path();
+fn main() -> Result<(), Box<dyn Error>> {
+    let out = PathBuf::from(
+        std::env::args_os().nth(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a calibration output directory"))?,
+    );
+    for entry in fs::read_dir("crates/validate/corpus/calibration")? {
+        let entry = entry?;
+        let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "docx") {
-            let report = wordcraft_validate::validate_path(&path).unwrap();
-            let output = Path::new(&out).join(path.file_name().unwrap()).with_extension("json");
-            fs::write(output, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+            let report = wordcraft_validate::validate_path(&path)?;
+            let output = out.join(entry.file_name()).with_extension("json");
+            fs::write(output, serde_json::to_vec_pretty(&report)?)?;
         }
     }
+    Ok(())
 }
