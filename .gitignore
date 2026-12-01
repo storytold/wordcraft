@@ -9,3 +9,7 @@ plan/
 /target-*/
 /craft-fonts/
 result
+/.nightly-tools
+/.nightly-input
+/craft-i18n
+__pycache__/

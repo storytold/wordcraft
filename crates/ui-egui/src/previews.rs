@@ -1,37 +1,54 @@
-//! Rendered previews: the Styles gallery, font menu entries, table and style-set tiles. Each is a
-//! tiny document laid out and rasterised by the real engine, cached as a texture.
+//! Rendered previews: tiny documents laid out and rasterised by the real engine and handed to the
+//! framework's `Picture` as images (style, style-set and table-style tiles, equations, glyphs and
+//! the Manage Styles sample), plus the font list the font boxes share.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use egui::{Rect, Response, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
-use serde_json::{Value, json};
+use craft::theme::Mode;
+use craft::ui::display::Picture;
+use craft::ui::list::ThumbAspect;
+use craft::ui::primitives::ContentPainterCx;
+use craft::ui::primitives::textures::{
+    LoadedPicture, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
+};
+use craft::ui::runtime::env::Label;
+use egui::{Color32, ColorImage, Vec2};
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
 
 use crate::WordApp;
-use crate::theme::{Tokens, regular};
 
+/// The font list and the style-sheet fingerprint the previews are keyed by.
 #[derive(Default)]
 pub struct Previews {
-    tex: HashMap<String, TextureHandle>,
     /// The font list, for the interface language it was made in.
     families: Option<(&'static str, Vec<String>)>,
+    font_gen: u64,
     /// Lowercase English family → its name in that language (simsun → 宋体), and back.
     local_names: HashMap<String, String>,
     english_names: HashMap<String, String>,
     /// The Chinese, Japanese and Korean fonts of the font list (the Asian text font box).
     east_asian: Option<Vec<String>>,
     styles_hash: (u64, u64),
-    /// Previews rendered this frame (rendering is spread over frames).
-    budget: std::cell::Cell<u32>,
-    frame: u64,
+    style_gallery: Option<(u64, &'static str, Arc<Vec<(String, String)>>)>,
 }
 
 impl Previews {
+    /// Ensure the cached family lists match the current font generation.
+    fn check_fonts(&mut self) {
+        let generation = wordcraft_fonts::FontDb::global().generation();
+        if self.font_gen != generation {
+            self.fonts_changed();
+        }
+    }
+
     /// The font list: installed families, each by its name in the interface language when it has
     /// one (宋体 for SimSun in Chinese, #505), like Word's.
     pub fn families(&mut self) -> Vec<String> {
+        self.check_fonts();
         let lang = crate::i18n::current().code();
         if self.families.as_ref().is_none_or(|(l, _)| *l != lang) {
             let db = wordcraft_fonts::FontDb::global();
@@ -84,121 +101,213 @@ impl Previews {
         self.english_names.get(shown).cloned().unwrap_or_else(|| shown.to_string())
     }
 
-    /// Fonts were added or removed: list the families again and redraw the entries of
-    /// `families` (an entry drawn before its font was added shows the fallback face).
-    pub fn fonts_changed(&mut self, ctx: &egui::Context, families: impl Iterator<Item = String>) {
+    /// Fonts were added or removed: list the families again. Pictures see the change through the
+    /// font generation in their revision ([`preview_revision`]).
+    pub fn fonts_changed(&mut self) {
         self.families = None;
-        ctx.data_mut(|d| {
-            for f in families {
-                d.remove::<TextureHandle>(egui::Id::new(format!("font:{f}")));
-            }
-        });
+        self.east_asian = None;
+        self.font_gen = wordcraft_fonts::FontDb::global().generation();
     }
 
-    /// A closure drawing a font-menu entry in its own face.
-    pub fn font_preview_fn(&mut self) -> Box<dyn Fn(&mut Ui, &str) -> Response> {
-        Box::new(|ui: &mut Ui, name: &str| {
-            let key = format!("font:{name}");
-            let tex: Option<TextureHandle> = ui.ctx().data(|d| d.get_temp::<TextureHandle>(egui::Id::new(&key)));
-            let (r, resp) = ui.allocate_exact_size(vec2(260.0, crate::widgets::COMBO_PREVIEW_ROW_H), Sense::click());
-            let t = Tokens::get(ui.ctx());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, 3.0, t.hover);
-            }
-            let tex = tex.or_else(|| {
-                // Context accessors share a lock: read input before taking the data write lock.
-                let now = ui.input(|i| i.time);
-                let n = ui.ctx().data_mut(|d| {
-                    let c = d.get_temp_mut_or_default::<(f64, u32)>(egui::Id::new("font_preview_budget"));
-                    if c.0 != now {
-                        *c = (now, 0);
-                    }
-                    c.1 += 1;
-                    c.1
-                });
-                if n > 12 {
-                    ui.ctx().request_repaint();
-                    return None;
-                }
-                let ppp = ui.ctx().pixels_per_point();
-                let mut img = font_entry_image(name, ppp);
-                ink_mask(&mut img);
-                let h = ui.ctx().load_texture(&key, img, egui::TextureOptions::LINEAR);
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(&key), h.clone()));
-                Some(h)
-            });
-            match tex {
-                Some(h) => {
-                    let sz = h.size_vec2() / ui.ctx().pixels_per_point();
-                    ui.painter().image(
-                        h.id(),
-                        Rect::from_min_size(pos2(r.min.x + 6.0, r.center().y - sz.y / 2.0), sz),
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        t.text,
-                    );
-                }
-                None => {
-                    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, name, regular(12.0), t.text);
-                }
-            }
-            resp
-        })
-    }
-
-    pub(crate) fn get_or(&mut self, ctx: &egui::Context, key: &str, make: impl FnOnce() -> Option<egui::ColorImage>) -> Option<TextureHandle> {
-        if let Some(t) = self.tex.get(key) {
-            return Some(t.clone());
-        }
-        let frame = ctx.cumulative_frame_nr();
-        if frame != self.frame {
-            self.frame = frame;
-            self.budget.set(0);
-        }
-        if self.budget.get() > 8 {
-            ctx.request_repaint();
-            return None;
-        }
-        self.budget.set(self.budget.get() + 1);
-        let img = make()?;
-        let h = ctx.load_texture(key, img, egui::TextureOptions::LINEAR);
-        if self.tex.len() > 400 {
-            self.tex.clear();
-        }
-        self.tex.insert(key.to_string(), h.clone());
-        Some(h)
+    /// Another document is shown: its revisions count apart from the last one's.
+    pub(crate) fn document_changed(&mut self) {
+        self.styles_hash = (u64::MAX, 0);
+        self.style_gallery = None;
     }
 
     /// Hash of the style sheet (recomputed only when the document revision changes).
-    fn styles_key(&mut self, app_doc: &Document, rev: u64) -> u64 {
+    // lean: the document has no styles generation, so the sheet is serialised and hashed on each
+    // revision; a generation counter on the style sheet would replace this.
+    pub(crate) fn styles_key(&mut self, app_doc: &Document, rev: u64) -> u64 {
         if self.styles_hash.0 != rev {
             let s = serde_json::to_string(&(&app_doc.styles, &app_doc.settings.theme_colors)).unwrap_or_default();
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            s.hash(&mut h);
-            self.styles_hash = (rev, h.finish());
+            self.styles_hash = (rev, picture_key(&s));
         }
         self.styles_hash.1
     }
+
+    /// Localized `(id, name)` entries for the Home › Styles gallery, cached by style-sheet key
+    /// and interface language.
+    pub(crate) fn style_gallery(&mut self, doc: &Document, rev: u64) -> Arc<Vec<(String, String)>> {
+        let key = self.styles_key(doc, rev);
+        let lang = crate::i18n::current().code();
+        if let Some((cached_key, cached_lang, entries)) = &self.style_gallery
+            && *cached_key == key
+            && *cached_lang == lang
+        {
+            return Arc::clone(entries);
+        }
+        let entries = Arc::new(doc.styles.gallery().iter().map(|s| (s.id.clone(), crate::i18n::style_name(s))).collect());
+        self.style_gallery = Some((key, lang, Arc::clone(&entries)));
+        entries
+    }
 }
 
-/// An equation rasterised for a gallery tile or a button (`pt`: font size; `size`: the tile in
-/// points), with its empty slots shown. Cached by `key`; `None` while waiting for this frame's
-/// rendering budget.
-pub fn math_texture(
-    app: &mut WordApp,
-    ctx: &egui::Context,
-    key: &str,
-    nodes: &wordcraft_doc::math::Arg,
+/// The store key of a picture named by `value`: what makes two pictures one.
+pub(crate) fn picture_key(value: &impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+/// The revision of a style-sheet preview: it changes with the style sheet, the font generation (a face
+/// drawn in the fallback before its font was added), the interface language (sample letters), Switch
+/// Modes' dark page and the dark theme (the dimming).
+pub(crate) fn preview_revision(styles: u64, fonts: u64, lang: &str, dark_page: bool, dark: bool) -> Revision {
+    Revision::of(&(styles, fonts, lang, dark_page, dark))
+}
+
+/// [`preview_revision`] for the document `app` shows, in the interface `mode`.
+pub(crate) fn style_revision(app: &mut WordApp, mode: Mode) -> Revision {
+    // The styles hash already covers everything a preview reads of the document: keying on the
+    // document revision too would draw every tile again on each keystroke.
+    let rev = app.session.rev();
+    let styles = app.previews.styles_key(&app.session.doc, rev);
+    preview_revision(
+        styles,
+        wordcraft_fonts::FontDb::global().generation(),
+        crate::i18n::current().code(),
+        app.session.view.dark_mode,
+        mode == Mode::Dark,
+    )
+}
+
+/// Dims an opaque white page picture in the dark theme so it is not the brightest thing on screen (#663).
+pub(crate) fn dim(img: &mut ColorImage) {
+    const LEVEL: u32 = 0xC8;
+    let scale = |c: u8| u8::try_from(u32::from(c) * LEVEL / 255).unwrap_or(u8::MAX);
+    for p in &mut img.pixels {
+        let [r, g, b, a] = p.to_srgba_unmultiplied();
+        *p = Color32::from_rgba_unmultiplied(scale(r), scale(g), scale(b), a);
+    }
+}
+
+/// Renders an equation off the frame for [`math_picture`]: the inputs of one tile, owned so the render job
+/// can run on a queue lane.
+#[derive(Clone)]
+pub(crate) struct MathSource {
+    nodes: Arc<wordcraft_doc::math::Arg>,
     display: bool,
     pt: f32,
-    size: egui::Vec2,
-) -> Option<TextureHandle> {
-    let ppp = ctx.pixels_per_point();
-    let k = format!("math:{key}:{pt}:{}x{}:{ppp}", size.x, size.y);
-    app.previews.get_or(ctx, &k, || math_image(nodes, display, pt, size.x, size.y, ppp))
+    aspect: [u16; 2],
+    ink: Color32,
+    /// Shrink `pt` until the ink clears the picture's edges (symbols of any width, in any font).
+    fit: bool,
 }
 
-fn math_image(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, h: f32, ppp: f32) -> Option<egui::ColorImage> {
+impl MathSource {
+    /// An equation of `nodes` (`display` style, font size `pt`) for a picture `aspect[0]` wide to `aspect[1]` high,
+    /// inked `ink`. The picture is an ink mask baked in `ink`, so the theme's text colour is part of its revision.
+    pub(crate) fn new(nodes: wordcraft_doc::math::Arg, display: bool, pt: f32, aspect: [u16; 2], ink: Color32) -> Self {
+        MathSource { nodes: Arc::new(nodes), display, pt, aspect, ink, fit: false }
+    }
+
+    /// This source, its size cut down where its ink would reach the picture's edge.
+    pub(crate) fn fitted(mut self) -> Self {
+        self.fit = true;
+        self
+    }
+
+    /// The picture for a `w`×`h` pt box at `ppp`, fitted when asked.
+    pub(crate) fn image(&self, w: f32, h: f32, ppp: f32) -> Option<ColorImage> {
+        if self.fit {
+            math_image_fitted(&self.nodes, self.display, self.pt, w, h, ppp)
+        } else {
+            math_image(&self.nodes, self.display, self.pt, w, h, ppp)
+        }
+    }
+
+    /// The shape the tile or button shows the picture in.
+    pub(crate) fn thumb_aspect(&self) -> ThumbAspect {
+        ThumbAspect::new(self.aspect[0], self.aspect[1])
+    }
+
+    /// The layout box in points for `request`: the long side is the request's side at its pixel density, the other
+    /// follows the aspect.
+    fn size_for(&self, request: &ThumbRequest) -> Vec2 {
+        let long = request.side as f32 / request.pixels_per_point.max(f32::EPSILON);
+        let (wide, high) = (f32::from(self.aspect[0].max(1)), f32::from(self.aspect[1].max(1)));
+        if wide >= high { Vec2::new(long, long * high / wide) } else { Vec2::new(long * wide / high, long) }
+    }
+}
+
+impl ThumbSource<u64> for MathSource {
+    fn revision(&self, key: &u64, request: &ThumbRequest) -> Revision {
+        // The key names the equation; the rest is what draws it differently.
+        Revision::of(&(*key, self.display, self.pt.to_bits(), self.aspect, self.ink.to_array(), request.side, request.pixels_per_point.to_bits()))
+    }
+
+    fn render(&self, _key: &u64, request: &ThumbRequest) -> ThumbRender {
+        let (source, size, ink, ppp) = (self.clone(), self.size_for(request), self.ink, request.pixels_per_point);
+        ThumbRender::Later(Box::new(move |_| {
+            Ok(match source.image(size.x, size.y, ppp) {
+                Some(mut img) => {
+                    for p in &mut img.pixels {
+                        *p = Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), p.a());
+                    }
+                    LoadedPicture::Image(img)
+                }
+                None => LoadedPicture::Blank,
+            })
+        }))
+    }
+}
+
+/// The store key of the equation picture named `key`; callers of [`math_picture`] and the symbol strip use it.
+pub(crate) fn math_key(key: &str) -> u64 {
+    picture_key(&("math", key))
+}
+
+/// The thumbnails the equation pictures are made and kept in, one set for the whole context.
+pub(crate) fn math_thumbnails(ctx: &egui::Context) -> Thumbnails<u64> {
+    Thumbnails::in_context(ctx, "wordcraft.math", ThumbnailOptions::new())
+}
+
+/// The picture request for a tile `rect`: sized by its short side. The picture is fitted into the rect, so a
+/// request from the long side of a tall tile (24 x 52 pt in the ribbon) shrinks the symbol to a speck.
+pub(crate) fn cell_request(rect: egui::Rect, pixels_per_point: f32) -> ThumbRequest {
+    ThumbRequest::for_cell(rect.width().min(rect.height()), pixels_per_point)
+}
+
+/// Paints the equation picture `key` in a rect, asked for at the size it is painted, for a `GalleryFace::Paint`. The
+/// picture is an ink mask, so it is drawn without the transparency grid; the store's placeholder shows until the render
+/// lands. lean: only `GalleryFace::rendered` lacks `Picture`'s `checker(false)`; drop this once it has one.
+pub(crate) fn math_painter<'a>(key: u64, thumbnails: &'a Thumbnails<u64>, source: &'a MathSource) -> impl Fn(&ContentPainterCx, egui::Rect) + 'a {
+    move |cx, rect| {
+        let request = cell_request(rect, cx.pixels_per_point());
+        let state = thumbnails.state(cx.painter.ctx(), source, &key, &request, Priority::VISIBLE);
+        thumbnails.paint(cx, rect, &state, &ThumbPaint::default().checker(false));
+    }
+}
+
+/// An equation picture that shows the framework's placeholder until the render lands.
+pub(crate) fn math_picture<'a>(label: impl Into<Label>, key: u64, thumbnails: &'a Thumbnails<u64>, source: &'a MathSource) -> Picture<'a> {
+    Picture::rendered(label, key, thumbnails, source).checker(false)
+}
+
+/// [`math_image`], redrawn smaller while the ink reaches within a margin of the picture's edge, so a glyph
+/// wider than the tile in this platform's font is shrunk to fit and narrow ones keep `pt`. Measured, not assumed.
+fn math_image_fitted(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, h: f32, ppp: f32) -> Option<ColorImage> {
+    let mut pt = pt;
+    let mut img = math_image(nodes, display, pt, w, h, ppp)?;
+    for _ in 0..4 {
+        let [iw, ih] = img.size;
+        let margin = (iw / 16).max(2);
+        let cols: Vec<usize> = (0..iw).filter(|x| (0..ih).any(|y| img.pixels[y * iw + x].a() > 64)).collect();
+        let (Some(lo), Some(hi)) = (cols.first().copied(), cols.last().copied()) else { break };
+        if lo >= margin && hi + margin < iw {
+            break;
+        }
+        // Clipped ink under-measures, so always step down by at least a tenth.
+        let room = iw.saturating_sub(2 * margin) as f32 / (hi - lo + 1) as f32;
+        pt *= room.min(0.9);
+        img = math_image(nodes, display, pt, w, h, ppp)?;
+    }
+    Some(img)
+}
+
+/// An equation rasterised for a tile of `w`×`h` points, as an ink mask.
+fn math_image(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, h: f32, ppp: f32) -> Option<ColorImage> {
     use wordcraft_doc::math::{Math, to_linear};
     let props = CharProps { size: Some(pt), ..Default::default() };
     let mut p = Paragraph::with_text("", props.clone());
@@ -229,67 +338,74 @@ fn math_image(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, 
         .unwrap_or(h / 2.0);
     let mut opts = wordcraft_render::RenderOptions::default();
     opts.display.placeholders = true;
-    let img = wordcraft_render::render_area(&d, page, 0.0, mid - h / 2.0, w, h, ppp, &opts);
+    let img = wordcraft_render::render_area(&d, page, wordcraft_geom::Rect::new(0.0, mid - h / 2.0, w, h), ppp, &opts);
     let px = img.to_straight();
-    let mut out = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &px);
-    // An ink mask, tinted with the theme's text colour when drawn, so the pictures read on dark tiles (#817).
+    let mut out = ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &px);
+    // An ink mask, tinted with the theme's text colour by `MathSource`, so the pictures read on dark tiles (#817).
     ink_mask(&mut out);
     Some(out)
 }
 
 /// Turn a snippet rendered black on white paper into an ink mask: white whose alpha is the ink's
-/// coverage, on a transparent background. Painted with the theme's text colour as the tint, a font
-/// menu entry then reads like the rest of the menu in light and dark mode instead of sitting on a
-/// white strip (#535).
-pub fn ink_mask(img: &mut egui::ColorImage) {
+/// coverage, on a transparent background.
+pub fn ink_mask(img: &mut ColorImage) {
     for p in &mut img.pixels {
         let [r, g, b, a] = p.to_srgba_unmultiplied();
         let lum = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
         let ink = 255u32.saturating_sub(lum.min(255)) * u32::from(a) / 255;
-        *p = egui::Color32::from_white_alpha(u8::try_from(ink).unwrap_or(u8::MAX));
+        *p = Color32::from_white_alpha(u8::try_from(ink).unwrap_or(u8::MAX));
     }
 }
 
-/// A font list entry: `name` in its own face, 240×20 pt. The face is read for the preview alone
-/// and dropped (#848): browsing the list used to load every family shown for good, so each trip
-/// through the Font box grew memory by tens of megabytes. A name the font has no glyphs for (a
-/// symbol font's), or a font that can't be read, shows in the default face.
-pub fn font_entry_image(name: &str, ppp: f32) -> egui::ColorImage {
-    let db = wordcraft_fonts::FontDb::global();
-    let face = db
-        .preview_face(name)
-        .filter(|f| name.chars().filter(|c| !c.is_whitespace()).all(|c| f.covers(c)))
-        .unwrap_or_else(|| db.face(wordcraft_fonts::FALLBACK_FAMILY, "Regular"));
-    let img = wordcraft_render::render_text_line(&face, name, 13.0, 244.0, 22.0, 2.0, ppp);
-    egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.to_straight())
+/// The Font dialog's sample: `text` with `props`, then `mark` (a "2" raised or
+/// lowered) when `vert` is set, drawn as the document draws text on `paper`.
+pub fn font_sample(
+    text: &str,
+    props: &CharProps,
+    mark: Option<wordcraft_doc::props::VertAlign>,
+    (w, h, ppp): (f32, f32, f32),
+    paper: wordcraft_doc::Rgb,
+    dark: bool,
+) -> Option<ColorImage> {
+    let mut p = Paragraph::with_text(text, props.clone());
+    if let Some(v) = mark {
+        let tail = CharProps { vert_align: Some(v), ..props.clone() };
+        p.text.push('2');
+        p.runs.push(wordcraft_doc::Run { len: 1, props: tail });
+    }
+    p.props.space_before = Some(0.0);
+    p.props.space_after = Some(0.0);
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+    snippet_blocks(
+        &Document::new(),
+        vec![Block::Para(p)],
+        SnippetOptions { width: w, height: h, pixels_per_point: ppp, margin: 2.0, paper: Some(paper), dark },
+    )
 }
 
 /// Lay out `para` (with `base`'s styles) in a `w`×`h` pt box and rasterise it.
-pub fn snippet(base: &Document, para: Paragraph, w: f32, h: f32, ppp: f32, margin: f32) -> Option<egui::ColorImage> {
-    snippet_blocks(base, vec![Block::Para(para)], w, h, ppp, margin, None, false)
+pub fn snippet(base: &Document, para: Paragraph, w: f32, h: f32, ppp: f32, margin: f32) -> Option<ColorImage> {
+    snippet_blocks(base, vec![Block::Para(para)], SnippetOptions { width: w, height: h, pixels_per_point: ppp, margin, paper: None, dark: false })
 }
 
 /// [`snippet`] on the dark page of View › Switch Modes when `dark` (the Styles gallery, #663).
-pub fn style_snippet(base: &Document, para: Paragraph, w: f32, h: f32, ppp: f32, margin: f32, dark: bool) -> Option<egui::ColorImage> {
-    snippet_blocks(base, vec![Block::Para(para)], w, h, ppp, margin, None, dark)
+pub fn style_snippet(base: &Document, para: Paragraph, w: f32, h: f32, ppp: f32, margin: f32, dark: bool) -> Option<ColorImage> {
+    snippet_blocks(base, vec![Block::Para(para)], SnippetOptions { width: w, height: h, pixels_per_point: ppp, margin, paper: None, dark })
 }
 
-/// How a gallery draws a page preview: as rendered on a light interface or on Switch Modes' dark
-/// page, and dimmed in the dark theme so a white page isn't the brightest thing on screen (#663).
-pub fn preview_tint(t: &Tokens, dark_page: bool) -> egui::Color32 {
-    if t.dark && !dark_page { egui::Color32::from_gray(0xC8) } else { egui::Color32::WHITE }
+/// How a snippet is laid out and drawn.
+pub(crate) struct SnippetOptions {
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) pixels_per_point: f32,
+    pub(crate) margin: f32,
+    pub(crate) paper: Option<wordcraft_doc::Rgb>,
+    pub(crate) dark: bool,
 }
 
-fn snippet_blocks(
-    base: &Document,
-    blocks: Vec<Block>,
-    w: f32,
-    h: f32,
-    ppp: f32,
-    margin: f32,
-    paper: Option<wordcraft_doc::Rgb>,
-    dark: bool,
-) -> Option<egui::ColorImage> {
+/// `blocks` (with `base`'s styles and numbering) laid out in a page of the options' size and rasterised.
+pub(crate) fn snippet_blocks(base: &Document, blocks: Vec<Block>, options: SnippetOptions) -> Option<ColorImage> {
+    let SnippetOptions { width: w, height: h, pixels_per_point: ppp, margin, paper, dark } = options;
     let mut d = Document::new();
     d.styles = base.styles.clone();
     d.numbering = base.numbering.clone();
@@ -307,342 +423,68 @@ fn snippet_blocks(
         opts.paper = p;
     }
     opts.dark = dark;
-    let img = wordcraft_render::render_area(&d, page, 0.0, 0.0, w + 2.0 * margin, h + margin, ppp, &opts);
+    let img = wordcraft_render::render_area(&d, page, wordcraft_geom::Rect::new(0.0, 0.0, w + 2.0 * margin, h + margin), ppp, &opts);
     let px = img.to_straight();
-    Some(egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &px))
+    Some(ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &px))
 }
 
-/// Manage Styles' preview of one style (`ty`: the `styles.manage` type), `size` points wide and
-/// tall: a line of sample text, or a small table for a table style.
-pub fn style_preview(app: &mut WordApp, ui: &mut Ui, id: &str, ty: &str, size: egui::Vec2) {
-    let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect(r, 3.0, preview_tint(&t, false), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-    let rev = app.session.rev();
-    let skey = app.previews.styles_key(&app.session.doc, rev);
-    let ppp = ui.ctx().pixels_per_point();
-    let (w, h) = (size.x - 12.0, size.y - 8.0);
-    let key = format!("manage:{id}:{ty}:{skey}:{ppp}:{w}x{h}");
-    let doc = &app.session.doc;
-    let tex = app.previews.get_or(ui.ctx(), &key, || {
-        let block = match ty {
-            "table" => {
-                let mut tb = Table::new(3, 4, w - 4.0);
-                tb.props.style = Some(id.to_string());
-                for (ri, row) in tb.rows.iter_mut().enumerate() {
-                    for (ci, cell) in row.cells.iter_mut().enumerate() {
-                        let txt = match (ri, ci) {
-                            (0, c) => ["", "A", "B", "C"].get(c).copied().unwrap_or(""),
-                            (_, 0) => "Row",
-                            _ => "1",
-                        };
-                        cell.blocks = vec![para_block(Paragraph::with_text(txt, CharProps::default()))];
-                    }
+/// One character formatted by `chr` (at its size, or fitted to `w`×`h` points without one), centred in the
+/// picture: laid out like document text, so symbol fonts show what the page will (Define New Bullet, #2786).
+pub fn glyph_image(ch: &str, chr: &CharProps, (w, h, ppp): (f32, f32, f32), dark: bool) -> Option<ColorImage> {
+    let chr = CharProps { size: Some(chr.size.unwrap_or(h * 0.7)), ..chr.clone() };
+    let mut p = Paragraph::with_text(ch, chr);
+    p.props.align = Some(wordcraft_doc::props::Align::Center);
+    p.props.space_before = Some(0.0);
+    p.props.space_after = Some(0.0);
+    snippet_blocks(
+        &Document::new(),
+        vec![Block::Para(p)],
+        SnippetOptions { width: w, height: h, pixels_per_point: ppp, margin: 0.0, paper: None, dark },
+    )
+}
+
+/// Manage Styles' preview of one style (`ty`: the `styles.manage` type) in `size` points: a line of sample
+/// text, or a small table for a table style. A dark interface `mode` dims a light page.
+pub fn style_preview_image(app: &mut WordApp, id: &str, ty: &str, size: Vec2, ppp: f32, mode: Mode) -> Option<ColorImage> {
+    // The snippet adds its margin (4 pt) on both sides and below, so the picture is `size` in all.
+    let (w, h) = ((size.x - 8.0).max(1.0), (size.y - 4.0).max(1.0));
+    let block = match ty {
+        "table" => {
+            let mut tb = Table::new(3, 4, (w - 4.0).max(1.0));
+            tb.props.style = Some(id.to_string());
+            for (ri, row) in tb.rows.iter_mut().enumerate() {
+                for (ci, cell) in row.cells.iter_mut().enumerate() {
+                    let txt = match (ri, ci) {
+                        (0, c) => ["", "A", "B", "C"].get(c).copied().unwrap_or(""),
+                        (_, 0) => "Row",
+                        _ => "1",
+                    };
+                    cell.blocks = vec![para_block(Paragraph::with_text(txt, CharProps::default()))];
                 }
-                Block::Table(tb)
             }
-            "character" => Block::Para(Paragraph::with_text("AaBbCcYyZz", CharProps { style: Some(id.to_string()), ..CharProps::default() })),
-            _ => {
-                let mut p = Paragraph::with_text("AaBbCcYyZz", CharProps::default()).styled(id);
-                p.props.space_before = Some(0.0);
-                p.props.indent_left = Some(0.0);
-                p.props.indent_first = Some(0.0);
-                p.props.numbering = None;
-                Block::Para(p)
-            }
-        };
-        snippet_blocks(doc, vec![block], w, h, ppp, 4.0, None, false)
-    });
-    if let Some(hd) = tex {
-        let sz = hd.size_vec2() / ppp;
-        let ir = Rect::from_min_size(pos2(r.min.x + 2.0, r.min.y + 2.0), sz.min(r.size() - vec2(4.0, 4.0)));
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2((ir.width() / sz.x).min(1.0), (ir.height() / sz.y).min(1.0)));
-        ui.painter().with_clip_rect(r).image(hd.id(), ir, uv, preview_tint(&t, false));
-    }
-}
-
-/// The Home tab's Styles gallery.
-pub fn style_gallery(app: &mut WordApp, ui: &mut Ui, state: &Value) {
-    let t = Tokens::get(ui.ctx());
-    let current = state.get("style").and_then(Value::as_str).unwrap_or("Normal").to_string();
-    let styles: Vec<(String, String)> = app.session.doc.styles.gallery().iter().map(|s| (s.id.clone(), crate::i18n::style_name(s))).collect();
-    let rev = app.session.rev();
-    let skey = app.previews.styles_key(&app.session.doc, rev);
-    let ppp = ui.ctx().pixels_per_point();
-    let start = ui.data(|d| d.get_temp::<usize>(egui::Id::new("gallery_start"))).unwrap_or(0).min(styles.len().saturating_sub(1));
-    let visible = 6usize;
-    let (area, _) = ui.allocate_exact_size(vec2(visible as f32 * 76.0 + 18.0, crate::widgets::CONTENT_H), Sense::hover());
-    ui.painter().rect(area.shrink(1.0), 4.0, t.input, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-    for (k, (id, name)) in styles.iter().skip(start).take(visible).enumerate() {
-        let r = Rect::from_min_size(pos2(area.min.x + 3.0 + k as f32 * 76.0, area.min.y + 3.0), vec2(74.0, area.height() - 6.0));
-        let resp = ui.interact(r, ui.id().with(("style_tile", id)), Sense::click());
-        let active = *id == current;
-        if active {
-            ui.painter().rect(r, 3.0, t.checked, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, 3.0, t.hover);
+            Block::Table(tb)
         }
-        let lang = crate::i18n::current().code();
-        let dark_page = app.session.view.dark_mode;
-        let key = format!("style:{id}:{skey}:{ppp}:{lang}:{dark_page}");
-        let doc = &app.session.doc;
-        let tex = app.previews.get_or(ui.ctx(), &key, || {
-            // Sample letters in the interface's script (`АаБбВвГг` in Russian).
-            let mut p = Paragraph::with_text(tl!("AaBbCcDd"), CharProps::default()).styled(id);
+        "character" => Block::Para(Paragraph::with_text("AaBbCcYyZz", CharProps { style: Some(id.to_string()), ..CharProps::default() })),
+        _ => {
+            let mut p = Paragraph::with_text("AaBbCcYyZz", CharProps::default()).styled(id);
             p.props.space_before = Some(0.0);
-            p.props.align = Some(wordcraft_doc::Align::Left);
-            // Keep hanging indents (bullets) but start the first line at the tile's left edge.
-            let first = doc.styles.resolve_para(&p.props).indent_first;
-            p.props.indent_left = Some(if first.is_finite() { (-first).max(0.0) } else { 0.0 });
-            p.props.borders = None;
-            p.props.shading = None;
-            style_snippet(doc, p, 220.0, 30.0, ppp, 1.0, dark_page)
-        });
-        if let Some(h) = tex {
-            let sz = h.size_vec2() / ppp;
-            let ir = Rect::from_min_size(pos2(r.min.x + 3.0, r.min.y + 4.0), sz.min(vec2(68.0, 32.0)));
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2((ir.width() / sz.x).min(1.0), (ir.height() / sz.y).min(1.0)));
-            ui.painter().with_clip_rect(r).image(h.id(), ir, uv, preview_tint(&t, dark_page));
+            p.props.indent_left = Some(0.0);
+            p.props.indent_first = Some(0.0);
+            p.props.numbering = None;
+            Block::Para(p)
         }
-        let mut job = egui::text::LayoutJob::single_section(name.clone(), egui::TextFormat::simple(regular(10.5), t.text));
-        job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 6.0);
-        let galley = ui.painter().layout_job(job);
-        let label_pos = pos2(r.center().x - galley.size().x / 2.0, r.max.y - 9.0 - galley.size().y / 2.0);
-        ui.painter().with_clip_rect(r).galley(label_pos, galley, t.text);
-        // Right-click a tile: the same style actions as the Styles pane.
-        resp.context_menu(|ui| {
-            if ui.button(tl!("Update to Match Selection")).clicked() {
-                let _ = app.run("styles.updateToMatch", json!({"style": id}));
-                ui.close();
-            }
-            if ui.button(tl!("Modify…")).clicked() {
-                app.dialog = crate::dialogs::Dialog::modify_style(app, id);
-                ui.close();
-            }
-        });
-        if resp.on_hover_text(name).clicked() {
-            let _ = app.run("para.style", json!({"style": id}));
-        }
+    };
+    let dark_page = app.session.view.dark_mode;
+    let mut img = snippet_blocks(
+        &app.session.doc,
+        vec![block],
+        SnippetOptions { width: w, height: h, pixels_per_point: ppp, margin: 4.0, paper: None, dark: dark_page },
+    )?;
+    if mode == Mode::Dark && !dark_page {
+        dim(&mut img);
     }
-    // Scroll arrows and "more".
-    let ar = Rect::from_min_max(pos2(area.max.x - 16.0, area.min.y + 2.0), pos2(area.max.x - 2.0, area.max.y - 2.0));
-    let thirds = ar.height() / 3.0;
-    for (i, (icon, delta)) in [("chevronUp", -1i32), ("chevronDown", 1), ("more", 0)].iter().enumerate() {
-        let br = Rect::from_min_size(pos2(ar.min.x, ar.min.y + thirds * i as f32), vec2(ar.width(), thirds));
-        let resp = ui.interact(br, ui.id().with(("gal_arrow", i)), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(br, 2.0, t.hover);
-        }
-        crate::icons::paint(ui.painter(), br.shrink(2.0), icon, t.icon, t.accent);
-        if resp.clicked() {
-            if *delta == 0 {
-                let _ = app.run("view.stylesPane", json!({"value": true}));
-            } else {
-                let n = if *delta < 0 { start.saturating_sub(visible) } else { (start + visible).min(styles.len().saturating_sub(1)) };
-                ui.data_mut(|d| d.insert_temp(egui::Id::new("gallery_start"), n));
-            }
-        }
-    }
-}
-
-/// Style sets shown in the Design tab's gallery, in order.
-const STYLE_SETS: [&str; 7] = ["default", "basic", "lines", "shaded", "casual", "centered", "minimalist"];
-/// Width of one gallery thumbnail, points.
-const STYLE_SET_W: f32 = 56.0;
-/// Width the whole gallery takes with the ribbon's 1 pt item spacing.
-pub const STYLE_SET_GALLERY_W: f32 = STYLE_SETS.len() as f32 * (STYLE_SET_W + 1.0) - 1.0;
-
-/// Design tab: style set tiles.
-pub fn style_set_gallery(app: &mut WordApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let ppp = ui.ctx().pixels_per_point();
-    for name in STYLE_SETS {
-        let (r, resp) = ui.allocate_exact_size(vec2(STYLE_SET_W, crate::widgets::CONTENT_H), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(r, 3.0, t.hover);
-        }
-        let key = format!("set:{name}:{ppp}:{}", crate::i18n::current().code());
-        let tex = app.previews.get_or(ui.ctx(), &key, || {
-            let mut s = wordcraft_engine::Session::new(Document::new());
-            let _ = s.run("design.styleSet", &json!({"name": name}));
-            let blocks = vec![
-                Block::Para(Paragraph::with_text(crate::i18n::tc("preview", "Title"), CharProps::default()).styled("Title")),
-                Block::Para(Paragraph::with_text(tl!("Heading 1"), CharProps::default()).styled("Heading1")),
-                Block::Para(Paragraph::with_text(tl!("Body text in a short paragraph to show spacing."), CharProps::default())),
-            ];
-            snippet_blocks(&s.doc, blocks, 120.0, 110.0, ppp * 0.42, 6.0, None, false)
-        });
-        if let Some(h) = tex {
-            let sz = h.size_vec2() / ppp;
-            let ir = Rect::from_min_size(pos2(r.min.x + 3.0, r.min.y + 3.0), sz.min(vec2(50.0, 60.0)));
-            ui.painter().rect_stroke(ir, 0.0, Stroke::new(1.0, t.border), egui::StrokeKind::Outside);
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2((ir.width() / sz.x).min(1.0), (ir.height() / sz.y).min(1.0)));
-            ui.painter().image(h.id(), ir, uv, preview_tint(&t, false));
-        }
-        if resp.on_hover_text(format!("Style set: {name}")).clicked() {
-            let _ = app.run("design.styleSet", json!({"name": name}));
-        }
-    }
-}
-
-/// Table Design: a tile previewing a table style.
-pub fn table_style_tile(ui: &mut Ui, app: &mut WordApp, style: &str) -> Response {
-    let t = Tokens::get(ui.ctx());
-    let ppp = ui.ctx().pixels_per_point();
-    let (r, resp) = ui.allocate_exact_size(vec2(58.0, 46.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 3.0, t.hover);
-    }
-    // Keyed by the style sheet too, so a modified table style redraws.
-    let skey = app.previews.styles_key(&app.session.doc, app.session.rev());
-    let key = format!("tstyle:{style}:{skey}:{ppp}");
-    let doc = &app.session.doc;
-    let tex = app.previews.get_or(ui.ctx(), &key, || {
-        let mut tb = Table::new(5, 4, 100.0);
-        tb.props.style = Some(style.to_string());
-        for row in &mut tb.rows {
-            for c in &mut row.cells {
-                c.blocks = vec![para_block(Paragraph::with_text(" ", CharProps { size: Some(5.0), ..Default::default() }))];
-            }
-        }
-        snippet_blocks(doc, vec![Block::Table(tb), Block::Para(Paragraph::new())], 104.0, 70.0, ppp * 0.48, 4.0, None, false)
-    });
-    if let Some(h) = tex {
-        let sz = h.size_vec2() / ppp;
-        let ir = Rect::from_center_size(r.center(), sz.min(vec2(54.0, 42.0)));
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2((ir.width() / sz.x).min(1.0), (ir.height() / sz.y).min(1.0)));
-        ui.painter().image(h.id(), ir, uv, preview_tint(&t, false));
-    }
-    resp
+    Some(img)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #848: each trip through the Font box loaded every family it showed, for good. Entries are
-    /// now drawn with a face read for the preview alone: installed families stay unloaded.
-    #[test]
-    fn font_menu_entries_leave_installed_families_unloaded() {
-        let db = wordcraft_fonts::FontDb::global();
-        let ink = |img: &egui::ColorImage| img.pixels.iter().filter(|p| p.r() < 128).count();
-        assert!(ink(&font_entry_image("Source Sans 3", 1.0)) > 20, "the bundled face draws");
-        assert!(ink(&font_entry_image("No Such Font 848", 1.0)) > 20, "an unknown font shows in the default face");
-        // Tests running alongside share this database and may load a fallback (a math font for
-        // an equation, a font for a script) at any time: leave the math fonts out, and allow a
-        // stray load or two. Before #848 every family previewed was loaded.
-        let shared = |f: &str| wordcraft_fonts::math::MATH_SUBSTITUTES.iter().any(|n| f.eq_ignore_ascii_case(n));
-        let unloaded: Vec<String> = db.families().into_iter().filter(|f| !db.is_loaded(f) && !shared(f)).take(25).collect();
-        let mut loaded = Vec::new();
-        for f in &unloaded {
-            let img = font_entry_image(f, 1.0);
-            assert_eq!(img.size, [244, 22]);
-            if db.is_loaded(f) {
-                loaded.push(f.clone());
-            }
-        }
-        assert!(loaded.len() <= 2, "previewing loaded {loaded:?}");
-    }
-
-    /// #663: gallery previews are dimmed in the dark theme, unless they show Switch Modes' dark
-    /// page; the light theme keeps a white page.
-    #[test]
-    fn previews_are_dimmed_in_the_dark_theme() {
-        let (light, dark) = (crate::theme::Tokens::light(), crate::theme::Tokens::dark());
-        assert_eq!(super::preview_tint(&light, false), egui::Color32::WHITE);
-        assert_eq!(super::preview_tint(&dark, true), egui::Color32::WHITE, "the dark page is already dark");
-        let dim = super::preview_tint(&dark, false);
-        assert!(dim.r() < 0xE0 && dim.r() > 0xA0, "{dim:?}");
-    }
-
-    #[test]
-    fn font_menu_previews_render_defer_and_reuse_without_deadlocking() {
-        // A nested Context lock used to hang the first uncached menu entry. Bound the wait so
-        // a regression fails the test instead of hanging the entire test suite.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let ctx = egui::Context::default();
-            let preview = Previews::default().font_preview_fn();
-            let budget_id = egui::Id::new("font_preview_budget");
-            let sans_id = egui::Id::new("font:Source Sans 3");
-            let inter_id = egui::Id::new("font:Inter");
-            ctx.data_mut(|d| d.insert_temp(budget_id, (1.0_f64, 11_u32)));
-
-            for time in [1.0, 2.0, 3.0] {
-                let input = egui::RawInput { time: Some(time), ..Default::default() };
-                ctx.run_ui(input, |ui| {
-                    preview(ui, "Source Sans 3");
-                    preview(ui, "Inter");
-                })
-                .drop_without_applying_deltas();
-                ctx.data(|d| {
-                    assert!(d.get_temp::<TextureHandle>(sans_id).is_some());
-                    if time == 1.0 {
-                        assert!(d.get_temp::<TextureHandle>(inter_id).is_none(), "over-budget entry should defer");
-                        assert_eq!(d.get_temp::<(f64, u32)>(budget_id), Some((1.0, 13)));
-                    } else {
-                        assert!(d.get_temp::<TextureHandle>(inter_id).is_some(), "deferred entry should render next frame");
-                        assert_eq!(d.get_temp::<(f64, u32)>(budget_id), Some((2.0, 1)), "cached entries should not consume budget");
-                    }
-                });
-            }
-            tx.send(()).unwrap();
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("font menu preview rendering hung or failed");
-        worker.join().unwrap();
-    }
-
-    /// #817: equation pictures were black on white; they are now an ink mask (white, transparent paper).
-    #[test]
-    fn math_pictures_are_ink_masks() {
-        use wordcraft_doc::math::parse_linear;
-        let img = math_image(&parse_linear("x/y"), false, 12.0, 40.0, 34.0, 1.0).expect("renders");
-        assert!(img.pixels.iter().any(|p| p.a() == 0), "paper is transparent");
-        assert!(img.pixels.iter().any(|p| p.a() > 0), "ink is kept");
-        assert!(img.pixels.iter().all(|p| *p == egui::Color32::from_white_alpha(p.a())), "ink is white, to be tinted");
-    }
-
-    #[test]
-    fn ink_mask_keeps_the_ink_and_drops_the_paper() {
-        let mut img = egui::ColorImage::new([3, 1], vec![egui::Color32::WHITE, egui::Color32::BLACK, egui::Color32::from_gray(128)]);
-        ink_mask(&mut img);
-        assert_eq!(img.pixels[0].a(), 0, "paper becomes transparent");
-        assert_eq!(img.pixels[1], egui::Color32::from_white_alpha(255), "full ink stays opaque");
-        assert_eq!(img.pixels[2].a(), 127, "antialiased ink keeps its coverage");
-    }
-
-    /// #535: font menu entries drew on a white strip in dark mode. They are now tinted with the
-    /// theme's text colour and draw no background of their own.
-    #[test]
-    fn font_menu_entries_take_the_theme_text_colour() {
-        for theme in [egui::Theme::Dark, egui::Theme::Light] {
-            let ctx = egui::Context::default();
-            crate::theme::apply(&ctx, crate::theme::Appearance::System);
-            ctx.set_theme(theme);
-            let preview = Previews::default().font_preview_fn();
-            let mut out = None;
-            for time in [1.0, 2.0] {
-                let input = egui::RawInput { time: Some(time), ..Default::default() };
-                let mut o = ctx.run_ui(input, |ui| {
-                    preview(ui, "Source Sans 3");
-                });
-                o.textures_delta.clear();
-                out = Some(o);
-            }
-            let want = if theme == egui::Theme::Dark { Tokens::dark().text } else { Tokens::light().text };
-            let shapes = out.map(|o| o.shapes).unwrap_or_default();
-            let mut images = 0;
-            for s in &shapes {
-                match &s.shape {
-                    egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
-                        images += 1;
-                        assert!(m.vertices.iter().all(|v| v.color == want), "{theme:?}: the entry is not tinted with the text colour");
-                    }
-                    egui::Shape::Rect(r) => panic!("{theme:?}: an idle entry paints no background, got {:?}", r.fill),
-                    _ => {}
-                }
-            }
-            assert_eq!(images, 1, "{theme:?}: the entry draws its rendered name");
-        }
-    }
-}
+mod tests;
