@@ -2603,7 +2603,11 @@ mod tests {
         );
         let fixed_doc = normalize_xml(doc.as_bytes()).expect("story normalizes");
         assert!(fixed_doc.len() > doc.len(), "normalization expands story bytes");
-        let pad = vec![b'P'; 2048];
+        // Size the unchanged padding so every original entry fits tight_part_cap and only the
+        // rewritten story exceeds it.
+        let pad = vec![b'P'; 128];
+        let tight_part_cap = (fixed_doc.len() - 1) as u64;
+        assert!(root_rels.len() as u64 <= tight_part_cap && pad.len() as u64 <= tight_part_cap && doc.len() as u64 <= tight_part_cap);
 
         // Test both entry orderings: story before unchanged padding, and unchanged padding before story.
         for pad_first in [false, true] {
@@ -2633,12 +2637,16 @@ mod tests {
             let exact_total = PackageLimits { max_total: repaired_total, ..PackageLimits::DEFAULT };
             assert!(normalize_package_with_limits(&zip, false, exact_total).is_some(), "pad_first={pad_first}: exact repaired total fits");
 
-            // Original story fits max_part, but the repaired story would exceed max_part -> return None.
-            let tight_part = PackageLimits { max_part: (fixed_doc.len() - 1) as u64, ..PackageLimits::DEFAULT };
+            // Every original entry fits max_part, and only the rewritten story exceeds it -> return None.
+            let tight_part = PackageLimits { max_part: tight_part_cap, ..PackageLimits::DEFAULT };
             assert!(
                 normalize_package_with_limits(&zip, false, tight_part).is_none(),
                 "pad_first={pad_first}: must return None when repair pushes story over max_part"
             );
+
+            // Allowing the exact rewritten story size succeeds.
+            let exact_part = PackageLimits { max_part: fixed_doc.len() as u64, ..PackageLimits::DEFAULT };
+            assert!(normalize_package_with_limits(&zip, false, exact_part).is_some(), "pad_first={pad_first}: exact repaired part fits");
         }
     }
 
