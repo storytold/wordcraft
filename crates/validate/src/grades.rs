@@ -426,29 +426,31 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &MEDIA_MAGIC,
 ];
 
+// Site grades have stable addresses so the test-only fixture audit can distinguish variants
+// with the same rule, severity, and evidence.
 /// `XML-DOCTYPE` fallback for unmeasured part roles, `Other` declaration forms, and non-unique
 /// relationships owners.
-pub(crate) const XML_DOCTYPE_UNMEASURED: SiteGrade =
+pub(crate) static XML_DOCTYPE_UNMEASURED: SiteGrade =
     SiteGrade { rule: "XML-DOCTYPE", severity: Severity::Warning, evidence: Evidence::ByConstruction };
 /// `XML-MALFORMED` in a reachable non-main XML part.
-pub(crate) const XML_MALFORMED_REACHABLE: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Error, evidence: Evidence::Inferred };
+pub(crate) static XML_MALFORMED_REACHABLE: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Error, evidence: Evidence::Inferred };
 /// `XML-MALFORMED` in an unreferenced XML part (Word for the web opens clean; `09-xml-malformed-unused`).
-pub(crate) const XML_MALFORMED_UNUSED: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Warning, evidence: Evidence::Observed };
+pub(crate) static XML_MALFORMED_UNUSED: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Warning, evidence: Evidence::Observed };
 /// `CT-MISMATCH` on the `glossaryDocument` pairing (observed 2026-11-06).
-pub(crate) const CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
+pub(crate) static CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CT-MISMATCH` on the three MS-DOCX extension pairings (`commentsExtended`, `commentsIds`, `people`)
 /// backed by the combined A/B probe (`spelling-msword.docx` vs `spelling-ooxml.docx`).
-pub(crate) const CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
+pub(crate) static CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `MEDIA-MAGIC` Warning branch: unused media mismatches and usable alternate raster encodings
 /// (downgraded to `Inferred` until target selection is one predicate over resolved relationship
 /// state).
-pub(crate) const MEDIA_MAGIC_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Inferred };
+pub(crate) static MEDIA_MAGIC_WARN: SiteGrade = SiteGrade { rule: "MEDIA-MAGIC", severity: Severity::Warning, evidence: Evidence::Inferred };
 /// `MATH-PLACEMENT` Error branch for `m:oMath` / `m:oMathPara` direct child of a prohibited parent
 /// (unprobed even in Batch b6; MS-OI29500 Part 1 §22.1.2.77/78).
-pub(crate) const MATH_PLACEMENT_PROHIBITED_PARENT: SiteGrade =
+pub(crate) static MATH_PLACEMENT_PROHIBITED_PARENT: SiteGrade =
     SiteGrade { rule: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `MATH-PLACEMENT` Warning branch for stray math content outside any `m:oMath`.
-pub(crate) const MATH_PLACEMENT_STRAY_WARN: SiteGrade =
+pub(crate) static MATH_PLACEMENT_STRAY_WARN: SiteGrade =
     SiteGrade { rule: "MATH-PLACEMENT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 
 /// Every site-specific grade in the crate, paired with its provenance variant name;
@@ -854,6 +856,8 @@ impl Acc {
             return;
         }
         self.findings.push(Finding { rule: spec.id(), severity: spec.severity(), evidence: spec.evidence(), part, message });
+        #[cfg(test)]
+        crate::evidence_audit_tests::record_default_shape(spec);
     }
 
     /// Record a finding with a sealed [`SiteGrade`] from [`SITE_GRADES`], for rules whose grade
@@ -875,6 +879,8 @@ impl Acc {
             return;
         }
         self.findings.push(Finding { rule: grade.rule(), severity: grade.severity(), evidence: grade.evidence(), part, message });
+        #[cfg(test)]
+        crate::evidence_audit_tests::record_site_shape(grade);
     }
 
     /// Record a proven finding from a sealed [`RuleSpec`], bypassing package-identity absence suppression.
@@ -892,6 +898,8 @@ impl Acc {
             return;
         }
         self.findings.push(Finding { rule: spec.id(), severity: spec.severity(), evidence: spec.evidence(), part, message });
+        #[cfg(test)]
+        crate::evidence_audit_tests::record_default_shape(spec);
     }
 
     /// Record an `XML-DOCTYPE` finding graded directly from a cell in [`DOCTYPE_CELLS`].
@@ -912,6 +920,8 @@ impl Acc {
             return;
         }
         self.findings.push(Finding { rule: XML_DOCTYPE_ID, severity: cell.severity(), evidence: cell.evidence(), part, message });
+        #[cfg(test)]
+        crate::evidence_audit_tests::record_doctype_shape(cell);
     }
 
     /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is

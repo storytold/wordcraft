@@ -6,17 +6,17 @@
 //! external interpreters are invoked.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::grades::{RULES, SITE_GRADES};
+use crate::grades::{RULES, RuleSpec, SITE_GRADES, SiteGrade};
 use crate::{DOCTYPE_CELLS, DoctypeCell, DoctypeFormKey, DoctypeRole, Evidence, Severity};
 
 const EVIDENCE_JSON: &str = include_str!("../corpus/evidence.json");
 const RECORD_MANIFEST: &str = include_str!("../corpus/evidence-record-sha256.json");
-const LIB_RS: &str = include_str!("lib.rs");
 const GRADES_RS: &str = include_str!("grades.rs");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -533,6 +533,39 @@ fn shape_key(rule: &str, variant: &str) -> String {
     format!("{rule}::{variant}")
 }
 
+thread_local! {
+    static EMITTED_SHAPES: RefCell<Option<HashSet<String>>> = const { RefCell::new(None) };
+}
+
+fn record_shape(shape: impl FnOnce() -> String) {
+    EMITTED_SHAPES.with_borrow_mut(|slot| {
+        if let Some(shapes) = slot {
+            shapes.insert(shape());
+        }
+    });
+}
+
+pub(super) fn record_default_shape(rule: &RuleSpec) {
+    record_shape(|| shape_key(rule.id(), "default"));
+}
+
+pub(super) fn record_site_shape(grade: &SiteGrade) {
+    record_shape(|| {
+        let (variant, _) = SITE_GRADES.iter().find(|(_, registered)| std::ptr::eq(*registered, grade)).expect("emitted site grade is registered");
+        shape_key(grade.rule(), variant)
+    });
+}
+
+pub(super) fn record_doctype_shape(cell: &DoctypeCell) {
+    record_shape(|| shape_key("XML-DOCTYPE", &doctype_cell_variant(cell)));
+}
+
+fn validate_fixture_shapes(bytes: &[u8]) -> HashSet<String> {
+    EMITTED_SHAPES.with_borrow_mut(|slot| *slot = Some(HashSet::new()));
+    crate::validate_bytes(bytes);
+    EMITTED_SHAPES.with_borrow_mut(|slot| slot.take().expect("fixture validation was traced"))
+}
+
 fn push_violation(out: &mut Vec<Violation>, rule: &str, variant: &str, invariant: &'static str, message: String) {
     out.push(Violation { rule: rule.to_string(), variant: variant.to_string(), invariant, message });
 }
@@ -564,6 +597,7 @@ struct RecordCheckCtx<'a> {
 #[derive(Default)]
 pub(crate) struct RegistryVerification {
     pub computed_shas: HashMap<String, String>,
+    verified_anchors: HashSet<String>,
 }
 
 /// Validate `evidence.json` structural integrity, per-record `anchored` / `attested-external`
@@ -718,6 +752,22 @@ fn check_record<'a>(
                         "REG-SHA256-MISMATCH",
                         format!("record {:?} fixture_sha256 {} does not match bytes of {} ({})", rec.id, expected_sha, path, actual_sha),
                     );
+                }
+                if rec.status == RecordStatus::Anchored && rec.fixture_sha256.as_ref() == Some(&actual_sha) {
+                    let shapes = validate_fixture_shapes(&bytes);
+                    let missing: Vec<_> =
+                        std::iter::once(&rec.shape_key).chain(&rec.combined_shapes).filter(|shape| !shapes.contains(*shape)).collect();
+                    if missing.is_empty() {
+                        verified.verified_anchors.insert(rec.id.clone());
+                    } else {
+                        push_violation(
+                            violations,
+                            "<registry>",
+                            &rec.id,
+                            "REG-FIXTURE-SHAPE",
+                            format!("fixture {path:?} did not emit claimed shapes {missing:?}"),
+                        );
+                    }
                 }
                 verified.computed_shas.insert(rec.id.clone(), actual_sha);
             }
@@ -1099,7 +1149,7 @@ fn check_measured_basis<'a>(
                 if shape_matches
                     && rec.status == RecordStatus::Anchored
                     && rec.has_complete_attestation()
-                    && state.verified.computed_shas.get(probe_id) == rec.fixture_sha256.as_ref()
+                    && state.verified.verified_anchors.contains(probe_id)
                 {
                     any_anchored_attestation = true;
                 }
@@ -1459,20 +1509,40 @@ fn live_grade_inventory_enumerates_rules_sites_and_doctype_cells_uniquely() {
     }
 }
 
-fn check_source_sealing(src_files: &[(&str, &str)], grades_rs: &str, lib_rs: &str) -> Vec<String> {
+const REQUIRED_SOURCE_FILES: &[&str] = &[
+    "contracts_generated.rs",
+    "lib.rs",
+    "media_boundary.rs",
+    "media_workspace.rs",
+    "model.rs",
+    "observed.rs",
+    "ownership.rs",
+    "package.rs",
+    "reserved.rs",
+    "resolution.rs",
+    "scan.rs",
+    "tiff_admission.rs",
+    "xml.rs",
+];
+
+fn check_source_sealing(src_files: &[(&str, &str)], grades_rs: &str) -> Vec<String> {
     let mut errs = Vec::new();
     let scanned: HashSet<&str> = src_files.iter().map(|&(name, _)| name).collect();
-    for required in ["lib.rs", "ownership.rs", "package.rs", "scan.rs"] {
+    for &required in REQUIRED_SOURCE_FILES {
         if !scanned.contains(required) {
             errs.push(format!("missing required source target {required}"));
         }
     }
-    if grades_rs.trim().is_empty() {
-        errs.push("missing grades.rs target".to_string());
-    }
 
     for &(name, raw) in src_files {
         let prod = strip_test_modules_and_comments(raw);
+        if prod.trim().is_empty() {
+            errs.push(format!("empty required source target {name}"));
+            continue;
+        }
+        if name == "lib.rs" && raw.contains("#[cfg(test)]\npub(crate) use grades::") {
+            errs.push("lib.rs must not have any test-only re-exports from grades".to_string());
+        }
         if prod.matches("RuleSpec {").count() != 0 {
             errs.push(format!("{name} must not construct RuleSpec"));
         }
@@ -1501,6 +1571,10 @@ fn check_source_sealing(src_files: &[(&str, &str)], grades_rs: &str, lib_rs: &st
     }
 
     let prod_grades = strip_test_modules_and_comments(grades_rs);
+    if prod_grades.trim().is_empty() {
+        errs.push("empty required source target grades.rs".to_string());
+        return errs;
+    }
     let rule_spec_literals = prod_grades
         .matches("RuleSpec {")
         .count()
@@ -1537,20 +1611,25 @@ fn check_source_sealing(src_files: &[(&str, &str)], grades_rs: &str, lib_rs: &st
     if prod_grades.matches("const XML_DOCTYPE:").count() != 0 {
         errs.push("XML-DOCTYPE must have no RuleSpec in production or test builds".to_string());
     }
-    if prod_grades.contains("#[cfg(test)]") {
-        errs.push("grades.rs must not expose any #[cfg(test)] items outside its private mod tests".to_string());
-    }
-    if lib_rs.contains("#[cfg(test)]\npub(crate) use grades::") {
-        errs.push("lib.rs must not have any test-only re-exports from grades".to_string());
+    let mut lines = prod_grades.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if line.contains("#[cfg(test)]")
+            && !matches!(
+                lines.peek().copied(),
+                Some(
+                    "crate::evidence_audit_tests::record_default_shape(spec);"
+                        | "crate::evidence_audit_tests::record_site_shape(grade);"
+                        | "crate::evidence_audit_tests::record_doctype_shape(cell);"
+                )
+            )
+        {
+            errs.push("grades.rs must not expose any #[cfg(test)] items outside its private mod tests".to_string());
+        }
     }
     errs
 }
 
-#[test]
-fn source_sealing_forbids_unregistered_specs_or_direct_finding_construction() {
-    // Primary sealing is type-real: `RuleSpec`, `SiteGrade`, `DoctypeCell`, `Acc`, and `Findings`
-    // all live inside the private `grades` module with private fields and compile-fail proofs.
-    // This check adds defense-in-depth across every non-test source file in `crates/validate/src/`.
+fn load_sealing_sources() -> Vec<(String, String)> {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut loaded: Vec<(String, String)> = Vec::new();
     for entry in std::fs::read_dir(&src_dir).expect("read crates/validate/src") {
@@ -1564,35 +1643,45 @@ fn source_sealing_forbids_unregistered_specs_or_direct_finding_construction() {
         }
         loaded.push((name.to_string(), std::fs::read_to_string(&path).expect("read validate source")));
     }
-    let refs: Vec<(&str, &str)> = loaded.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
-    let errs = check_source_sealing(&refs, GRADES_RS, LIB_RS);
+    loaded
+}
+
+#[test]
+fn source_sealing_forbids_unregistered_specs_or_direct_finding_construction() {
+    let loaded = load_sealing_sources();
+    let refs: Vec<_> = loaded.iter().map(|(name, body)| (name.as_str(), body.as_str())).collect();
+    let errs = check_source_sealing(&refs, GRADES_RS);
     assert!(errs.is_empty(), "source sealing violations:\n{}", errs.join("\n"));
 }
 
 #[test]
 fn mutation_source_sealing_rejects_corrupted_sources_and_missing_targets() {
-    // Missing target files fail closed (never silently pass).
-    let missing_errs = check_source_sealing(&[], GRADES_RS, LIB_RS);
-    assert!(missing_errs.iter().any(|e| e.contains("missing required source target")), "{missing_errs:?}");
-    let missing_grades =
-        check_source_sealing(&[("lib.rs", "pub struct Finding {}"), ("ownership.rs", ""), ("package.rs", ""), ("scan.rs", "")], "", LIB_RS);
-    assert!(missing_grades.iter().any(|e| e.contains("missing grades.rs target")), "{missing_grades:?}");
+    let loaded = load_sealing_sources();
+    let refs: Vec<_> = loaded.iter().map(|(name, body)| (name.as_str(), body.as_str())).collect();
+    assert!(check_source_sealing(&refs, GRADES_RS).is_empty());
+    for &(required, _) in &refs {
+        let missing: Vec<_> = refs.iter().copied().filter(|(name, _)| *name != required).collect();
+        let errors = check_source_sealing(&missing, GRADES_RS);
+        assert!(errors.contains(&format!("missing required source target {required}")), "{errors:?}");
+
+        let empty = missing.into_iter().chain([(required, "// production body removed")]).collect::<Vec<_>>();
+        let errors = check_source_sealing(&empty, GRADES_RS);
+        assert!(errors.contains(&format!("empty required source target {required}")), "{errors:?}");
+    }
+    let missing_grades = check_source_sealing(&refs, "");
+    assert!(missing_grades.iter().any(|e| e == "empty required source target grades.rs"), "{missing_grades:?}");
 
     // Corrupting a sibling source to push to findings or construct Finding / RuleSpec fails red.
     let bad_sibling = "fn cheat() { let _ = Finding { }; report.findings.push(x); let _ = RuleSpec { }; }";
-    let sibling_errs = check_source_sealing(
-        &[("lib.rs", "pub struct Finding {}"), ("ownership.rs", bad_sibling), ("package.rs", ""), ("scan.rs", "")],
-        GRADES_RS,
-        LIB_RS,
-    );
+    let corrupted = refs.iter().map(|&(name, body)| (name, if name == "ownership.rs" { bad_sibling } else { body })).collect::<Vec<_>>();
+    let sibling_errs = check_source_sealing(&corrupted, GRADES_RS);
     assert!(sibling_errs.iter().any(|e| e.contains("must not construct Finding")), "{sibling_errs:?}");
     assert!(sibling_errs.iter().any(|e| e.contains("must not push directly to findings")), "{sibling_errs:?}");
     assert!(sibling_errs.iter().any(|e| e.contains("must not construct RuleSpec")), "{sibling_errs:?}");
 
     // Corrupting grades.rs to expose DerefMut on Findings or an extra unregistered RuleSpec fails red.
     let bad_grades = format!("{GRADES_RS}\nimpl DerefMut for Findings {{}}\nconst EXTRA: RuleSpec = RuleSpec {{}};");
-    let grades_errs =
-        check_source_sealing(&[("lib.rs", "pub struct Finding {}"), ("ownership.rs", ""), ("package.rs", ""), ("scan.rs", "")], &bad_grades, LIB_RS);
+    let grades_errs = check_source_sealing(&refs, &bad_grades);
     assert!(grades_errs.iter().any(|e| e.contains("DerefMut")), "{grades_errs:?}");
     assert!(grades_errs.iter().any(|e| e.contains("RuleSpec literal count")), "{grades_errs:?}");
 }
@@ -1612,7 +1701,7 @@ fn sample_registry() -> EvidenceRegistry {
             EvidenceRecord {
                 id: "probe-adverse".into(),
                 status: RecordStatus::Anchored,
-                shape_key: "FAKE-RULE::default".into(),
+                shape_key: "PKG-NOT-ZIP::default".into(),
                 combined_shapes: vec![],
                 consumer: Consumer::Web,
                 build: None,
@@ -1628,7 +1717,7 @@ fn sample_registry() -> EvidenceRegistry {
             EvidenceRecord {
                 id: "probe-tolerated".into(),
                 status: RecordStatus::AttestedExternal,
-                shape_key: "FAKE-RULE::default".into(),
+                shape_key: "PKG-NOT-ZIP::default".into(),
                 combined_shapes: vec![],
                 consumer: Consumer::Web,
                 build: None,
@@ -1644,7 +1733,7 @@ fn sample_registry() -> EvidenceRegistry {
             EvidenceRecord {
                 id: "probe-nj".into(),
                 status: RecordStatus::AttestedExternal,
-                shape_key: "FAKE-RULE::default".into(),
+                shape_key: "PKG-NOT-ZIP::default".into(),
                 combined_shapes: vec![],
                 consumer: Consumer::Web,
                 build: None,
@@ -1660,7 +1749,7 @@ fn sample_registry() -> EvidenceRegistry {
             EvidenceRecord {
                 id: "probe-failed-control".into(),
                 status: RecordStatus::AttestedExternal,
-                shape_key: "FAKE-RULE::default".into(),
+                shape_key: "PKG-NOT-ZIP::default".into(),
                 combined_shapes: vec![],
                 consumer: Consumer::Web,
                 build: None,
@@ -1721,9 +1810,9 @@ fn run_synthetic(grades: &[GradeEntry], prov: &[ProvenanceEntry], reg: &Evidence
 
 #[test]
 fn mutation_observed_error_without_record_is_rejected() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["nonexistent-probe"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -1733,9 +1822,9 @@ fn mutation_observed_error_without_record_is_rejected() {
 
 #[test]
 fn mutation_observed_error_pointing_at_wrong_shape_is_rejected() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-other-shape"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -1745,9 +1834,9 @@ fn mutation_observed_error_pointing_at_wrong_shape_is_rejected() {
 
 #[test]
 fn observed_error_requires_a_verified_anchor_and_complete_attestation() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -1758,7 +1847,7 @@ fn observed_error_requires_a_verified_anchor_and_complete_attestation() {
     let assert_incomplete = |registry: &EvidenceRegistry| {
         let violations = run_synthetic(&grades, &prov, registry, &[]);
         assert!(
-            violations.iter().any(|v| v.rule == "FAKE-RULE" && v.variant == "default" && v.invariant == "I1-INCOMPLETE-ATTESTATION"),
+            violations.iter().any(|v| v.rule == "PKG-NOT-ZIP" && v.variant == "default" && v.invariant == "I1-INCOMPLETE-ATTESTATION"),
             "{violations:?}"
         );
     };
@@ -1876,9 +1965,9 @@ fn mutation_probe_reused_by_two_shapes_with_combined_set_is_accepted() {
 
 #[test]
 fn mutation_tolerated_probe_cannot_back_error() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-tolerated"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -1888,10 +1977,10 @@ fn mutation_tolerated_probe_cannot_back_error() {
 
 #[test]
 fn mutation_not_judgeable_or_failed_control_never_satisfies_measured() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Observed }];
     for probes in [&["probe-nj"][..], &["probe-failed-control"][..]] {
         let prov = [ProvenanceEntry {
-            rule: "FAKE-RULE",
+            rule: "PKG-NOT-ZIP",
             variant: "default",
             basis: Basis::Measured { probes, isolation: Isolation::OneFactor, spec: None },
         }];
@@ -1905,12 +1994,12 @@ fn mutation_construction_requires_non_empty_why_and_accepts_closed_kinds() {
     let reg = registry_subset(&["probe-adverse"]);
     for kind in [ConstructionKind::UnreadableContainer, ConstructionKind::MissingPackageManifest, ConstructionKind::UnparseableXml] {
         let grades =
-            [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Corrupt, evidence: Evidence::ByConstruction }];
+            [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Corrupt, evidence: Evidence::ByConstruction }];
         let ok_prov =
-            [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Construction { kind, why: "structural impossibility" } }];
+            [ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Construction { kind, why: "structural impossibility" } }];
         assert!(run_synthetic(&grades, &ok_prov, &reg, &[]).is_empty());
 
-        let bad_prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Construction { kind, why: "   " } }];
+        let bad_prov = [ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Construction { kind, why: "   " } }];
         let vs = run_synthetic(&grades, &bad_prov, &reg, &[]);
         assert!(vs.iter().any(|v| v.invariant == "I3-EMPTY-WHY"), "{vs:?}");
     }
@@ -1933,8 +2022,8 @@ fn mutation_error_on_interim_inferred_or_spec_is_rejected_by_i4() {
         (Severity::Corrupt, Evidence::Inferred, Basis::Interim { owes: "#8079", added: "2026-11-30", spec: None }, "I4-INTERIM-AT-ERROR"),
     ];
     for (severity, evidence, basis, want) in cases {
-        let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity, evidence }];
-        let prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis }];
+        let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity, evidence }];
+        let prov = [ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis }];
         let vs = run_synthetic(&grades, &prov, &reg, &[]);
         assert!(vs.iter().any(|v| v.invariant == want), "expected {want}, got {vs:?}");
     }
@@ -1943,9 +2032,9 @@ fn mutation_error_on_interim_inferred_or_spec_is_rejected_by_i4() {
 #[test]
 fn mutation_interim_requires_valid_issue_and_date() {
     let reg = registry_subset(&["probe-adverse"]);
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
     let bad_prov =
-        [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Interim { owes: "TBD", added: "2026-13-99", spec: None } }];
+        [ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Interim { owes: "TBD", added: "2026-13-99", spec: None } }];
     let vs = run_synthetic(&grades, &bad_prov, &reg, &[]);
     assert!(vs.iter().any(|v| v.invariant == "INTERIM-OWES"), "{vs:?}");
     assert!(vs.iter().any(|v| v.invariant == "INTERIM-DATE"), "{vs:?}");
@@ -1954,7 +2043,7 @@ fn mutation_interim_requires_valid_issue_and_date() {
 #[test]
 fn mutation_missing_or_orphaned_provenance_fails_bijection() {
     let reg = registry_subset(&["probe-adverse"]);
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred }];
     let vs_missing = run_synthetic(&grades, &[], &reg, &[]);
     assert!(vs_missing.iter().any(|v| v.invariant == "I5-MISSING-PROV"), "{vs_missing:?}");
 
@@ -1973,14 +2062,44 @@ fn mutation_missing_fixture_path_is_rejected() {
 }
 
 #[test]
+fn mutation_missing_anchored_fixture_digest_is_rejected_at_the_record() {
+    let mut value: serde_json::Value = serde_json::from_str(EVIDENCE_JSON).unwrap();
+    let entry = value["records"].as_array_mut().unwrap().iter_mut().find(|rec| rec["id"] == "05-no-main").unwrap();
+    assert!(entry.as_object_mut().unwrap().remove("fixture_sha256").is_some());
+    let registry: EvidenceRegistry = serde_json::from_value(value).unwrap();
+    let (violations, _) = check_registry(&registry, None, Path::new(env!("CARGO_MANIFEST_DIR")));
+    assert!(violations.iter().any(|v| v.variant == "05-no-main" && v.invariant == "REG-STATUS-FIELDS"), "{violations:?}");
+}
+
+#[test]
+fn mutation_swapped_anchored_paths_and_digests_are_rejected_for_each_shape() {
+    let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (left, right) in [("05-no-main", "06-ct-undeclared"), ("08-xml-malformed-main", "09-xml-malformed-unused")] {
+        let mut left_rec = registry.records.iter().find(|rec| rec.id == left).unwrap().clone();
+        let mut right_rec = registry.records.iter().find(|rec| rec.id == right).unwrap().clone();
+        std::mem::swap(&mut left_rec.fixture_path, &mut right_rec.fixture_path);
+        std::mem::swap(&mut left_rec.fixture_sha256, &mut right_rec.fixture_sha256);
+        let swapped = EvidenceRegistry { schema_version: registry.schema_version, records: vec![left_rec, right_rec] };
+        // Check the fixture itself independently of the record manifest.
+        let (violations, verified) = check_registry(&swapped, None, root);
+        for id in [left, right] {
+            assert!(violations.iter().any(|v| v.variant == id && v.invariant == "REG-FIXTURE-SHAPE"), "{violations:?}");
+            assert!(!verified.verified_anchors.contains(id));
+        }
+    }
+}
+
+#[test]
 fn derived_debt_report_does_not_gate_on_ceiling_and_rejects_bad_debt_fields() {
     // Item 5: nothing fails on a debt ceiling or cutoff date; derived counts report what is in
     // the table, while malformed debt metadata and stale/orphan targets still fail.
     let reg = registry_subset(&["probe-adverse"]);
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::MsDocumented }];
-    let prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Spec { citation: "ECMA-376 §1.1", tolerated_probes: &[] } }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::MsDocumented }];
+    let prov =
+        [ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Spec { citation: "ECMA-376 §1.1", tolerated_probes: &[] } }];
     let valid_debt = [LegacyDebtEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         tracking_issue: "#8079",
         added: "2027-01-15",
@@ -1994,7 +2113,7 @@ fn derived_debt_report_does_not_gate_on_ceiling_and_rejects_bad_debt_fields() {
     assert_eq!(report.error_class_debt, 1);
 
     let bad_debt = [LegacyDebtEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         tracking_issue: "not-an-issue",
         added: "2026-02-31",
@@ -2010,9 +2129,10 @@ fn derived_debt_report_does_not_gate_on_ceiling_and_rejects_bad_debt_fields() {
     let vs_dup = run_synthetic(&grades, &prov, &reg, &dup_debt);
     assert!(vs_dup.iter().any(|v| v.invariant == "DEBT-DUP"), "{vs_dup:?}");
 
-    let clean_grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let clean_grades =
+        [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let clean_prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -2058,26 +2178,26 @@ fn mutation_all_remaining_registry_and_basis_invariants_turn_red() {
     assert!(vs_empty_bijection.iter().any(|v| v.invariant == "I5-EMPTY-PROV"), "{vs_empty_bijection:?}");
 
     let dup_grades = [
-        GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred },
-        GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred },
+        GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred },
+        GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred },
     ];
     let dup_prov = [
-        ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Inferred { rationale: "ok", field_report: None } },
-        ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Inferred { rationale: "ok", field_report: None } },
+        ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Inferred { rationale: "ok", field_report: None } },
+        ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Inferred { rationale: "ok", field_report: None } },
     ];
     let vs_dups = run_synthetic(&dup_grades, &dup_prov, &reg, &[]);
     assert!(vs_dups.iter().any(|v| v.invariant == "I5-DUP-GRADE"), "{vs_dups:?}");
     assert!(vs_dups.iter().any(|v| v.invariant == "I5-DUP-PROV"), "{vs_dups:?}");
 
     // PAIR, I1-EMPTY-PROBES, I4-EMPTY-RATIONALE.
-    let g_obs = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Observed }];
-    let p_mismatch = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Inferred { rationale: "   ", field_report: None } }];
+    let g_obs = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Observed }];
+    let p_mismatch = [ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Inferred { rationale: "   ", field_report: None } }];
     let vs_pair = run_synthetic(&g_obs, &p_mismatch, &reg, &[]);
     assert!(vs_pair.iter().any(|v| v.invariant == "PAIR"), "{vs_pair:?}");
     assert!(vs_pair.iter().any(|v| v.invariant == "I4-EMPTY-RATIONALE"), "{vs_pair:?}");
 
     let p_empty_probes = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -2085,9 +2205,10 @@ fn mutation_all_remaining_registry_and_basis_invariants_turn_red() {
     assert!(vs_empty_probes.iter().any(|v| v.invariant == "I1-EMPTY-PROBES"), "{vs_empty_probes:?}");
 
     // I2-EMPTY-CITATION, I2-MISSING-TOLERATED, I2-SHAPE-MISMATCH, I2-NOT-TOLERATED.
-    let g_spec = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::MsDocumented }];
+    let g_spec =
+        [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::MsDocumented }];
     let p_spec_bad = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Spec { citation: "   ", tolerated_probes: &["no-such-probe", "probe-other-shape", "probe-adverse"] },
     }];
@@ -2140,7 +2261,7 @@ fn mutation_status_field_invariants_and_enum_deserialization_are_enforced() {
         "records": [{
             "id": "synth-1",
             "status": "attested-external",
-            "shape_key": "FAKE-RULE::default",
+            "shape_key": "PKG-NOT-ZIP::default",
             "combined_shapes": [],
             "consumer": "WordWeb",
             "build": null,
@@ -2172,7 +2293,7 @@ fn mutation_copied_record_under_new_id_for_unrelated_rule_is_rejected() {
     // Copy an anchored record under a new record ID and claim the copy for another rule as
     // OneFactor. Must fail field-level run uniqueness (FixturePath / FixtureSha256).
     let grades = [
-        GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
+        GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
         GradeEntry { rule: "OTHER-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
     ];
     let mut reg = registry_subset(&["probe-adverse"]);
@@ -2183,7 +2304,7 @@ fn mutation_copied_record_under_new_id_for_unrelated_rule_is_rejected() {
 
     let prov = [
         ProvenanceEntry {
-            rule: "FAKE-RULE",
+            rule: "PKG-NOT-ZIP",
             variant: "default",
             basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
         },
@@ -2199,9 +2320,9 @@ fn mutation_copied_record_under_new_id_for_unrelated_rule_is_rejected() {
 
 #[test]
 fn mutation_unclaimed_nonexistent_shape_key_is_rejected() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -2213,9 +2334,9 @@ fn mutation_unclaimed_nonexistent_shape_key_is_rejected() {
 
 #[test]
 fn mutation_unqualified_control_and_not_applicable_control_fail_measured() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -2230,9 +2351,9 @@ fn mutation_unqualified_control_and_not_applicable_control_fail_measured() {
 
 #[test]
 fn mutation_silent_semantic_loss_cannot_back_error() {
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
-        rule: "FAKE-RULE",
+        rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-tolerated"], isolation: Isolation::OneFactor, spec: None },
     }];
@@ -2285,7 +2406,7 @@ fn mutation_spec_tolerated_probe_copy_by_fixture_fields_is_rejected() {
     // Copying a probe under a new ID as a tolerated probe on another rule (Basis::Spec)
     // must fail unified field-level uniqueness across all claim kinds.
     let grades = [
-        GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Observed },
+        GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Observed },
         GradeEntry { rule: "SPEC-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::MsDocumented },
     ];
     let mut reg = registry_subset(&["probe-tolerated"]);
@@ -2296,7 +2417,7 @@ fn mutation_spec_tolerated_probe_copy_by_fixture_fields_is_rejected() {
 
     let prov = [
         ProvenanceEntry {
-            rule: "FAKE-RULE",
+            rule: "PKG-NOT-ZIP",
             variant: "default",
             basis: Basis::Measured { probes: &["probe-tolerated"], isolation: Isolation::OneFactor, spec: None },
         },
@@ -2316,11 +2437,12 @@ fn mutation_signed_or_whitespace_dates_are_rejected() {
         assert!(!is_valid_iso_date(bad), "date {bad:?} must be rejected");
     }
     let reg = registry_subset(&["probe-adverse"]);
-    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::MsDocumented }];
-    let prov = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Spec { citation: "ECMA-376 §1.1", tolerated_probes: &[] } }];
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::MsDocumented }];
+    let prov =
+        [ProvenanceEntry { rule: "PKG-NOT-ZIP", variant: "default", basis: Basis::Spec { citation: "ECMA-376 §1.1", tolerated_probes: &[] } }];
     for bad_date in ["2026-+2-01", "2026-02-+1"] {
         let debt = [LegacyDebtEntry {
-            rule: "FAKE-RULE",
+            rule: "PKG-NOT-ZIP",
             variant: "default",
             tracking_issue: "#8079",
             added: bad_date,
