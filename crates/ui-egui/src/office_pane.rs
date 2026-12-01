@@ -151,6 +151,17 @@ pub fn origin_allowed(url: &str, allowed: &[String]) -> bool {
     })
 }
 
+/// Most a page's message may be: ten thousand actions are far smaller than this.
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Whether a page at `url` may send document messages for a pane whose page is `pane_url`: only
+/// the pane's own origin, and only over `https`. `<AppDomain>`s are places the page may *navigate*
+/// to (an identity flow, say); the document belongs to the add-in's own page, as in Office.
+pub fn may_send(url: &str, pane_url: &str) -> bool {
+    let Some(sent) = origin(url) else { return false };
+    sent.starts_with("https://") && origin(pane_url).is_some_and(|own| own == sent)
+}
+
 fn key(plugin: &str, pane: Option<&str>, url: &str) -> String {
     format!("{plugin}#{}", pane.unwrap_or(url))
 }
@@ -433,7 +444,7 @@ fn hide_shown(app: &mut WordApp) {
 
 #[cfg(test)]
 mod tests {
-    use super::{origin, origin_allowed};
+    use super::{may_send, origin, origin_allowed};
 
     #[test]
     fn origins_are_scheme_host_and_port() {
@@ -456,6 +467,19 @@ mod tests {
         assert!(!origin_allowed("https://add-in.example.evil.example/", &allowed));
         assert!(!origin_allowed("http://add-in.example/", &allowed));
         assert!(!origin_allowed("about:blank", &allowed));
+    }
+
+    #[test]
+    fn only_the_panes_own_origin_talks_to_the_document() {
+        let pane = "https://add-in.example/pane.html";
+        assert!(may_send("https://add-in.example/pane.html#top", pane));
+        assert!(may_send("https://add-in.example/other/page.html", pane), "the same origin's pages do");
+        assert!(!may_send("https://login.example/auth", pane), "an AppDomain may be navigated to, not trusted with the document");
+        assert!(!may_send("https://sub.add-in.example/", pane));
+        assert!(!may_send("https://add-in.example.evil.example/", pane));
+        assert!(!may_send("http://add-in.example/pane.html", pane), "never in the clear");
+        assert!(!may_send("about:blank", pane));
+        assert!(!may_send("https://add-in.example/pane.html", "https://other.example/pane.html"));
     }
 
     #[test]
