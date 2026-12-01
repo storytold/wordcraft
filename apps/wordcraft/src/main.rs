@@ -169,18 +169,23 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
 
 /// Whether the window runs through XWayland (X11) rather than native Wayland, and the log line
 /// saying why. `WORDCRAFT_WAYLAND` wins (`0`, `false`, `no` or `off` asks for X11, any other value
-/// for Wayland), then File › Options › Advanced › Linux display server (#2184). Automatic is X11
-/// whenever there's an X server: winit has no file drag-and-drop on Wayland, so dropping files from
-/// the file manager showed a "no" cursor. X11 is only forced with an X server (`DISPLAY`), and
-/// unforced winit picks Wayland when it's there and X11 otherwise, so a choice that isn't
-/// available falls back to the other instead of failing to start. The X11 libraries are only
-/// recommended by the packages, so when `x11_libraries` reports some missing (it's asked only when
-/// X11 would be forced) the app stays on Wayland: forced X11 without them failed to start, and
-/// winit panicked without libxkbcommon-x11.
+/// for Wayland), then File › Options › Advanced › Linux display server (#2184). Automatic keeps
+/// native Wayland when the session provides it: XWayland cannot deliver native touchpad pinches
+/// (#1688), and the pinned winit fork now supports Wayland file drag-and-drop too. Automatic keeps
+/// X11 on GNOME until native window controls are fixed (#78). Explicit choices still win. X11 is
+/// forced only with an X server (`DISPLAY`); unforced winit picks Wayland when it's there and X11
+/// otherwise, so an unavailable choice falls back to the other instead of failing to start.
+/// Automatic only trusts a `WAYLAND_DISPLAY` that `wayland_reachable` can connect to: unforced
+/// winit picks Wayland from the variable alone and fails to start on a stale or missing socket,
+/// so with an X server Automatic forces X11 instead, as it did before #1688.
+/// The X11 libraries are only recommended by the packages. If `x11_libraries` reports some missing
+/// (checked only when X11 would be forced), the app stays on Wayland: forced X11 without them
+/// failed to start, and winit panicked without libxkbcommon-x11.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn uses_x11(
+fn uses_x11_with(
     setting: wordcraft_ui_egui::DisplayServer,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    wayland_reachable: impl FnOnce(&dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool,
     x11_libraries: impl FnOnce() -> Result<(), String>,
 ) -> (bool, String) {
     use wordcraft_ui_egui::DisplayServer;
@@ -192,9 +197,13 @@ fn uses_x11(
         Some(_) => (DisplayServer::Wayland, "WORDCRAFT_WAYLAND"),
         None => (setting, "the setting"),
     };
-    let missing = if wanted != DisplayServer::Wayland && set("DISPLAY") { x11_libraries().err() } else { None };
-    let x11 = wanted != DisplayServer::Wayland && set("DISPLAY") && missing.is_none();
     let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
+    let gnome = env("XDG_CURRENT_DESKTOP").is_some_and(|desktop| desktop.to_string_lossy().split(':').any(|name| name.eq_ignore_ascii_case("GNOME")));
+    // Checked only when Automatic would otherwise pick Wayland, and only with an X server to fall back to.
+    let unreachable = wanted == DisplayServer::Auto && wayland && !gnome && set("DISPLAY") && !wayland_reachable(&env);
+    let wants_x11 = wanted == DisplayServer::X11 || (wanted == DisplayServer::Auto && (!wayland || gnome || unreachable));
+    let missing = if wants_x11 && set("DISPLAY") { x11_libraries().err() } else { None };
+    let x11 = wants_x11 && set("DISPLAY") && missing.is_none();
     let runs = if x11 {
         "X11"
     } else if wayland {
@@ -205,10 +214,44 @@ fn uses_x11(
         "neither (no Wayland or X server found)"
     };
     let mut why = format!("display: {runs}; {} asks for {}", by, wanted.code());
+    if unreachable {
+        why += "; not native Wayland because its socket can't be reached";
+    }
     if let Some(missing) = missing {
         why += &format!("; not X11 because its libraries are missing: {missing}");
     }
     (x11, why)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(test)]
+fn uses_x11(
+    setting: wordcraft_ui_egui::DisplayServer,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    x11_libraries: impl FnOnce() -> Result<(), String>,
+) -> (bool, String) {
+    uses_x11_with(setting, env, |_| true, x11_libraries)
+}
+
+/// Whether the compositor named by `WAYLAND_DISPLAY` accepts a connection, resolved as libwayland
+/// does: an absolute path as is, otherwise under `XDG_RUNTIME_DIR`. A socket inherited through
+/// `WAYLAND_SOCKET` is already connected, so it counts as reachable.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wayland_reachable(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    if env("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let Some(display) = env("WAYLAND_DISPLAY").filter(|v| !v.is_empty()) else { return false };
+    let display = std::path::PathBuf::from(display);
+    let path = if display.is_absolute() {
+        display
+    } else {
+        match env("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            Some(dir) => std::path::PathBuf::from(dir).join(display),
+            None => return false,
+        }
+    };
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
 /// `Err` naming the libraries winit's X11 backend opens at startup that can't be loaded: libX11,
@@ -648,7 +691,7 @@ fn main() -> eframe::Result {
     #[cfg(all(unix, not(target_os = "macos")))]
     let x11 = {
         let display_server = settings.lock().get().display_server;
-        let (x11, why) = uses_x11(display_server, |name| std::env::var_os(name), x11_libraries);
+        let (x11, why) = uses_x11_with(display_server, |name| std::env::var_os(name), wayland_reachable, x11_libraries);
         log::info!("{why}");
         if x11 {
             options.event_loop_builder = Some(Box::new(|b| {
@@ -874,8 +917,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// #2184: `WORDCRAFT_WAYLAND` beats the setting, Automatic keeps XWayland where there's an X
-    /// server, and a choice that isn't available falls back to the other.
+    /// #2184: `WORDCRAFT_WAYLAND` beats the setting, and a choice that isn't available falls back
+    /// to the other.
     #[test]
     fn the_display_server_follows_the_variable_then_the_setting() {
         use wordcraft_ui_egui::DisplayServer::{Auto, Wayland, X11};
@@ -883,7 +926,7 @@ mod tests {
             uses_x11(setting, |name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| std::ffi::OsString::from(v)), || Ok(())).0
         };
         let both = [("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")];
-        assert!(x11(Auto, &both), "Automatic keeps XWayland, for file drag-and-drop");
+        assert!(!x11(Auto, &both), "Automatic keeps native Wayland, for touchpad gestures");
         assert!(x11(X11, &both));
         assert!(!x11(Wayland, &both));
         for (value, wants_x11) in [("1", false), ("", false), ("yes", false), ("0", true), (" Off ", true), ("FALSE", true), ("no", true)] {
@@ -900,6 +943,91 @@ mod tests {
         assert!(!forced && why.contains("X11 (no Wayland)"), "{why}");
     }
 
+    /// #1688: forcing XWayland bypasses the native pinch protocol even when winit supports it.
+    /// A Wayland socket inherited as a file descriptor is just as native as a display name.
+    #[test]
+    fn automatic_uses_native_wayland_for_touchpad_gestures() {
+        use wordcraft_ui_egui::DisplayServer::Auto;
+        for wayland in [("WAYLAND_DISPLAY", "wayland-1"), ("WAYLAND_SOCKET", "0")] {
+            let vars = [("DISPLAY", ":0"), wayland];
+            let (x11, why) = uses_x11(
+                Auto,
+                |name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).into()),
+                || panic!("native Wayland must not load X11 libraries"),
+            );
+            assert!(!x11 && why.contains("native Wayland"), "{why}");
+        }
+        for wayland in ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"] {
+            let (x11, why) = uses_x11(
+                Auto,
+                |name| match name {
+                    "DISPLAY" => Some(":0".into()),
+                    name if name == wayland => Some("".into()),
+                    _ => None,
+                },
+                || Ok(()),
+            );
+            assert!(x11 && why.contains("X11"), "an empty {wayland} is not a Wayland session: {why}");
+        }
+    }
+
+    /// GNOME supplies no server-side frame; keep its existing Automatic choice until the native
+    /// window controls are fixed (#78). An explicit Wayland choice must still win.
+    #[test]
+    fn gnome_keeps_automatic_xwayland_without_overriding_a_wayland_choice() {
+        use wordcraft_ui_egui::DisplayServer::{Auto, Wayland, X11};
+        for desktop in ["GNOME", "ubuntu:GNOME", "gnome"] {
+            let vars = [("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", desktop)];
+            let env = |name: &str| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| std::ffi::OsString::from(value));
+            assert!(uses_x11(Auto, env, || Ok(())).0, "{desktop}: keep GNOME's existing frame");
+            assert!(!uses_x11(Wayland, env, || Ok(())).0, "the saved Wayland choice wins");
+            let forced = |name: &str| if name == "WORDCRAFT_WAYLAND" { Some("1".into()) } else { env(name) };
+            assert!(!uses_x11(X11, forced, || Ok(())).0, "the environment Wayland choice wins");
+            let no_x11 = |name: &str| if name == "DISPLAY" { None } else { env(name) };
+            assert!(!uses_x11(Auto, no_x11, || panic!("no X server, so no X11 libraries")).0);
+        }
+    }
+
+    /// CodeRabbit on #6363: a stale `WAYLAND_DISPLAY` beside a working X server must not leave
+    /// Automatic unforced, or winit picks the dead Wayland socket and fails to start. An explicit
+    /// Wayland choice still wins, and without an X server nothing is probed.
+    #[test]
+    fn automatic_falls_back_to_x11_when_the_wayland_socket_is_unreachable() {
+        use wordcraft_ui_egui::DisplayServer::{Auto, Wayland};
+        let dir = std::env::temp_dir().join(format!("wordcraft-wayland-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.clone().into_os_string();
+        let vars = |display: &'static str| {
+            let runtime = runtime.clone();
+            move |name: &str| match name {
+                "DISPLAY" => Some(":0".into()),
+                "WAYLAND_DISPLAY" => Some(display.into()),
+                "XDG_RUNTIME_DIR" => Some(runtime.clone()),
+                _ => None,
+            }
+        };
+        let (x11, why) = uses_x11_with(Auto, vars("wayland-9"), wayland_reachable, || Ok(()));
+        assert!(x11 && why.contains("can't be reached"), "missing socket: {why}");
+        std::fs::write(dir.join("wayland-8"), b"").unwrap();
+        let (x11, _) = uses_x11_with(Auto, vars("wayland-8"), wayland_reachable, || Ok(()));
+        assert!(x11, "a file that isn't a listening socket is not a compositor");
+        let _listener = std::os::unix::net::UnixListener::bind(dir.join("wayland-7")).unwrap();
+        let (x11, why) = uses_x11_with(Auto, vars("wayland-7"), wayland_reachable, || panic!("no X11 probe"));
+        assert!(!x11 && why.contains("native Wayland"), "live socket: {why}");
+        let (x11, _) = uses_x11_with(Wayland, vars("wayland-9"), |_| panic!("an explicit choice isn't probed"), || Ok(()));
+        assert!(!x11, "an explicit Wayland choice wins");
+        let socket = |name: &str| match name {
+            "DISPLAY" => Some(":0".into()),
+            "WAYLAND_SOCKET" => Some("3".into()),
+            _ => None,
+        };
+        assert!(!uses_x11_with(Auto, socket, wayland_reachable, || Ok(())).0, "an inherited socket is reachable");
+        let no_x = |name: &str| (name == "WAYLAND_DISPLAY").then(|| "wayland-9".into());
+        assert!(!uses_x11_with(Auto, no_x, |_| panic!("nothing to fall back to"), || Ok(())).0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Without the X11 libraries (the packages only recommend them) X11 isn't forced, whatever asks
     /// for it: forced X11 failed to start, and winit panicked without libxkbcommon-x11. The check
     /// runs only when X11 would be forced.
@@ -907,7 +1035,7 @@ mod tests {
     fn missing_x11_libraries_leave_the_app_on_wayland() {
         use wordcraft_ui_egui::DisplayServer::{Auto, Wayland, X11};
         let both = [("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")];
-        for (setting, variable) in [(Auto, None), (X11, None), (Wayland, Some("0"))] {
+        for (setting, variable) in [(X11, None), (Wayland, Some("0"))] {
             let env = |name: &str| {
                 both.iter()
                     .find(|(k, _)| *k == name)
@@ -920,14 +1048,14 @@ mod tests {
         }
         let checked = std::cell::Cell::new(false);
         let (x11, _) = uses_x11(
-            Wayland,
+            Auto,
             |name| both.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).into()),
             || {
                 checked.set(true);
                 Ok(())
             },
         );
-        assert!(!x11 && !checked.get(), "asked for Wayland, the libraries aren't checked");
+        assert!(!x11 && !checked.get(), "Automatic uses Wayland, the X11 libraries aren't checked");
     }
 
     /// A named pipe or a device under such a name is a warning, not a read: the pipe blocked
