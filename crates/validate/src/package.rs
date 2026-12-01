@@ -319,8 +319,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     };
     let limits = acc.limits;
-    let entries_truncated = zip.len() > limits.entries;
-    if entries_truncated {
+    let reader_truncated = zip.len() > limits.entries;
+    if reader_truncated {
         acc.note(format!("the archive declares {} entries; only the first {} were examined", zip.len(), limits.entries));
         acc.set_incomplete();
     }
@@ -336,6 +336,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
+    let raw_prefix_end = cd.as_ref().filter(|dir| dir.truncated).map(|dir| dir.examined_end);
+    let entries_truncated = reader_truncated || raw_prefix_end.is_some();
     let name_collisions = collect_name_collisions(cd.as_ref(), (0..limit).filter_map(|i| zip.name_for_index(i)));
     if !name_collisions.is_empty() {
         acc.set_incomplete();
@@ -384,7 +386,14 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 continue;
             }
         };
-        entries.push(load_entry_body(f, &mut total, acc));
+        // The reader can retain a later record for an exact name found in the raw prefix.
+        // Its body is outside the examined inventory even when the reader index is within budget.
+        let entry = if raw_prefix_end.is_some_and(|end| f.central_header_start() >= end) {
+            blank_entry(f.name().trim_start_matches('/').to_string(), f.is_dir())
+        } else {
+            load_entry_body(f, &mut total, acc)
+        };
+        entries.push(entry);
     }
 
     let (unindexed, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
@@ -1288,6 +1297,8 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 struct CentralDirectory<'a> {
     /// Absolute byte offset actually used by the bounded parser (archive offset zero).
     start: u64,
+    /// Absolute end of the records examined by the bounded parser.
+    examined_end: u64,
     /// The selected footer's disk and count fields are consistent.
     consistent: bool,
     /// The raw entry names examined, in stored order, including duplicate names.
@@ -1417,7 +1428,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
     let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, total: count, truncated })
+    Some(CentralDirectory { start: cd_off, examined_end: u64::try_from(i).ok()?, consistent, names, decoded_names, total: count, truncated })
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.
