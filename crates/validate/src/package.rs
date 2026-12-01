@@ -370,19 +370,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
             continue;
         }
         if let Ok(f) = zip.by_index(i) {
-            // The reader can retain a later record for an exact name found in the raw prefix.
-            // Its body is outside the examined inventory even when the reader index is within budget.
-            let entry = if raw_prefix_end.is_some_and(|end| f.central_header_start() >= end) {
-                let name = f.name().trim_start_matches('/').to_string();
-                let is_dir = f.is_dir();
-                if !is_dir {
-                    unresolved_names.insert(part_name_key(&name), UNEXAMINED_RECORD);
-                }
-                blank_entry(name, is_dir)
-            } else {
-                load_entry_body(f, &mut total, acc)
-            };
-            entries.push(entry);
+            entries.push(load_entry_body(f, raw_prefix_end, &mut unresolved_names, &mut total, acc));
             continue;
         }
 
@@ -545,20 +533,31 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     })
 }
 
-/// Read one established entry while charging decompression against the package budget.
-fn load_entry_body(mut file: zip::read::ZipFile<'_, Cursor<&[u8]>>, total: &mut u64, acc: &mut Acc) -> Entry {
+/// Admit one entry from the examined directory and charge decompression against the package budget.
+fn load_entry_body(
+    mut file: zip::read::ZipFile<'_, Cursor<&[u8]>>,
+    raw_prefix_end: Option<u64>,
+    unresolved_names: &mut HashMap<String, &'static str>,
+    total: &mut u64,
+    acc: &mut Acc,
+) -> Entry {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*1";
-        scope: "readable archive entry with an unambiguous name";
-        loss: "unavailable entry bytes or per-part or package decompression budget";
-        fallback: "retain the name as present with unavailable content";
+        collections: "type.HashMap*1,type.Vec*1";
+        scope: "one reader-selected archive entry checked against the examined directory";
+        loss: "unexamined selected record, unavailable entry bytes, or per-part or package decompression budget";
+        fallback: "withhold identity for an unexamined record; retain established names when only content is unavailable";
         package_loss: "independent";
     }
 
     let name = file.name().trim_start_matches('/').to_owned();
     if file.is_dir() {
         return blank_entry(name, true);
+    }
+    // An exact name in the examined prefix can map to a later record in the reader.
+    if raw_prefix_end.is_some_and(|end| file.central_header_start() >= end) {
+        unresolved_names.insert(part_name_key(&name), UNEXAMINED_RECORD);
+        return blank_entry(name, false);
     }
     let limits = acc.limits;
     let size = file.size();
