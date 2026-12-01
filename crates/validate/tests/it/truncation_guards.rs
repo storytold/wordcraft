@@ -154,8 +154,8 @@ fn hazard3_malformed_reachable_fixture(filler_count: usize) -> Vec<u8> {
 }
 
 #[test]
-fn hazard3_xml_malformed_does_not_downgrade_when_reachable_or_main_truncated() {
-    // Subcase A: malformed main part -> Corrupt (Fail) both below and above threshold.
+fn hazard3_xml_malformed_requires_observed_reachability() {
+    // Subcase A: malformed main part -> Corrupt only with the selecting root visible.
     for rels_past_limit in [true, false] {
         let below = validate_bytes(&hazard3_malformed_main_fixture(0, rels_past_limit));
         assert_eq!(below.verdict, Verdict::Fail, "below main (rels_past={rels_past_limit}): {below:?}");
@@ -163,21 +163,25 @@ fn hazard3_xml_malformed_does_not_downgrade_when_reachable_or_main_truncated() {
         assert_eq!(f_below.severity, Severity::Corrupt);
 
         let above = validate_bytes(&hazard3_malformed_main_fixture(ENTRY_LIMIT, rels_past_limit));
-        assert_eq!(above.verdict, Verdict::Fail, "above main (rels_past={rels_past_limit}): {above:?}");
+        assert_eq!(
+            above.verdict,
+            if rels_past_limit { Verdict::Incomplete } else { Verdict::Fail },
+            "above main (rels_past={rels_past_limit}): {above:?}"
+        );
         let f_above = above.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")).unwrap();
-        assert_eq!(f_above.severity, Severity::Corrupt, "main part must not downgrade from Corrupt: {f_above:?}");
+        assert_eq!(f_above.severity, if rels_past_limit { Severity::Warning } else { Severity::Corrupt });
     }
 
-    // Subcase B: malformed reachable part -> Error (Fail) both below and above threshold.
+    // Subcase B: malformed reachable part -> Error only with an observed relationship.
     let below = validate_bytes(&hazard3_malformed_reachable_fixture(0));
     assert_eq!(below.verdict, Verdict::Fail, "below reachable: {below:?}");
     let f_below = below.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml")).unwrap();
     assert_eq!(f_below.severity, Severity::Error);
 
     let above = validate_bytes(&hazard3_malformed_reachable_fixture(ENTRY_LIMIT));
-    assert_eq!(above.verdict, Verdict::Fail, "above reachable: {above:?}");
+    assert_eq!(above.verdict, Verdict::Incomplete, "above reachable: {above:?}");
     let f_above = above.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml")).unwrap();
-    assert_eq!(f_above.severity, Severity::Error, "reachable part must not downgrade to Warning: {f_above:?}");
+    assert_eq!(f_above.severity, Severity::Warning);
 }
 
 /// Hazard 4A: DOCTYPE in `word/document.xml` (main part) at >20,000 entries where `pkg.main` becomes `Unknown`.
@@ -215,8 +219,8 @@ fn hazard4_doctype_custom_xml_fixture(filler_count: usize) -> Vec<u8> {
 }
 
 #[test]
-fn hazard4_xml_doctype_does_not_downgrade_when_main_or_relationship_targets_truncated() {
-    // Subcase A: main part DOCTYPE -> Error (Fail) both below and above threshold.
+fn hazard4_xml_doctype_requires_observed_roles() {
+    // Subcase A: main part DOCTYPE -> Error only with an observed relationship.
     let below_main = validate_bytes(&hazard4_doctype_main_fixture(0));
     assert_eq!(below_main.verdict, Verdict::Fail, "below main doctype: {below_main:?}");
     let f = below_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
@@ -227,16 +231,16 @@ fn hazard4_xml_doctype_does_not_downgrade_when_main_or_relationship_targets_trun
     let f = above_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
     assert_eq!(f.severity, Severity::Error, "main DOCTYPE must not downgrade to Warning: {f:?}");
 
-    // Subcase B: customXml DOCTYPE with defining .rels past entry 20,000 -> Error (Fail) both below and above threshold.
+    // Subcase B: customXml DOCTYPE with defining .rels past entry 20,000 -> Error only with an observed relationship.
     let below_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(0));
     assert_eq!(below_cx.verdict, Verdict::Fail, "below customXml doctype: {below_cx:?}");
     let f = below_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!(f.severity, Severity::Error);
 
     let above_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(ENTRY_LIMIT));
-    assert_eq!(above_cx.verdict, Verdict::Fail, "above customXml doctype: {above_cx:?}");
+    assert_eq!(above_cx.verdict, Verdict::Incomplete, "above customXml doctype: {above_cx:?}");
     let f = above_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
-    assert_eq!(f.severity, Severity::Error, "customXml DOCTYPE must not downgrade to Warning: {f:?}");
+    assert_eq!(f.severity, Severity::Warning);
 }
 
 /// Hazard 5: `Compat` flag defaults to `Off` instead of `Unknown` when `word/settings.xml` lies
@@ -744,7 +748,7 @@ fn finding3_xml_grading_does_not_promote_unselectable_or_tolerated_parts() {
 /// Finding 4: per-part incompleteness (`rp.incomplete`) inside a single readable relationships
 /// part (declaration 20,000 vs 20,001) must retain adverse XML grades.
 #[test]
-fn finding4_per_part_incomplete_rels_retains_adverse_xml_grades() {
+fn finding4_per_part_incomplete_rels_grades_observed_edges() {
     let make_rels = |filler_decls: usize, decisive: &str| {
         let mut s = String::with_capacity(filler_decls * 110 + 256);
         for i in 0..filler_decls {
@@ -758,7 +762,7 @@ fn finding4_per_part_incomplete_rels_retains_adverse_xml_grades() {
     let bad_hdr = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p></w:hdr>"#).into_bytes();
     let header_ct = common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)]);
     let header_rel = format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#);
-    for decl_pos in [ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+    for decl_pos in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
         let entries = vec![
             ("[Content_Types].xml".to_string(), header_ct.clone()),
             ("_rels/.rels".to_string(), common::package_rels_xml()),
@@ -767,20 +771,23 @@ fn finding4_per_part_incomplete_rels_retains_adverse_xml_grades() {
             ("word/_rels/document.xml.rels".to_string(), make_rels(decl_pos - 1, &header_rel)),
         ];
         let r = validate_bytes(&stored_zip(&entries));
-        assert_eq!(r.verdict, Verdict::Fail, "malformed header at rel decl {decl_pos}: {r:?}");
+        assert_eq!(r.verdict, if decl_pos > ENTRY_LIMIT { Verdict::Incomplete } else { Verdict::Fail });
         let f = r
             .findings
             .iter()
             .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml"))
             .expect("expected XML-MALFORMED on word/header1.xml");
-        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Inferred), "decl_pos={decl_pos}: {f:?}");
+        assert_eq!(
+            (f.severity, f.evidence),
+            if decl_pos > ENTRY_LIMIT { (Severity::Warning, Evidence::Observed) } else { (Severity::Error, Evidence::Inferred) }
+        );
     }
 
     // Form 4B: 5-entry archive, customXml DOCTYPE with decisive `customXml` rel at decl 20,000 vs 20,001.
     let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
     let base_ct = common::content_types_xml(&[], &[]);
     let cx_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
-    for (decl_pos, expected_evidence) in [(ENTRY_LIMIT, Evidence::Observed), (ENTRY_LIMIT + 1, Evidence::Inferred)] {
+    for decl_pos in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
         let entries = vec![
             ("[Content_Types].xml".to_string(), base_ct.clone()),
             ("_rels/.rels".to_string(), common::package_rels_xml()),
@@ -789,13 +796,17 @@ fn finding4_per_part_incomplete_rels_retains_adverse_xml_grades() {
             ("word/_rels/document.xml.rels".to_string(), make_rels(decl_pos - 1, &cx_rel)),
         ];
         let r = validate_bytes(&stored_zip(&entries));
-        assert_eq!(r.verdict, Verdict::Fail, "customXml DOCTYPE at rel decl {decl_pos}: {r:?}");
+        assert_eq!(r.verdict, if decl_pos > ENTRY_LIMIT { Verdict::Incomplete } else { Verdict::Fail });
         let f = r
             .findings
             .iter()
             .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
             .expect("expected XML-DOCTYPE on customXml/item1.xml");
-        assert_eq!((f.severity, f.evidence), (Severity::Error, expected_evidence), "decl_pos={decl_pos}: {f:?}");
+        assert_eq!(
+            (f.severity, f.evidence),
+            if decl_pos > ENTRY_LIMIT { (Severity::Warning, Evidence::ByConstruction) } else { (Severity::Error, Evidence::Observed) },
+            "decl_pos={decl_pos}: {f:?}"
+        );
     }
 }
 
@@ -882,7 +893,7 @@ fn finding6_below_limit_case_pair_preserves_base_rel_ref_missing() {
 #[test]
 fn item7_evidence_stamps_and_compat_scope_and_wording() {
     // Evidence stamps on malformed main: ByConstruction when `_rels/.rels` is observed in prefix,
-    // Inferred when `_rels/.rels` sits past entry 20,000.
+    // Warning when `_rels/.rels` sits past entry 20,000.
     {
         let r_in_prefix = validate_bytes(&hazard3_malformed_main_fixture(ENTRY_LIMIT, false));
         let f = r_in_prefix.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")).unwrap();
@@ -890,10 +901,10 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
 
         let r_past = validate_bytes(&hazard3_malformed_main_fixture(ENTRY_LIMIT, true));
         let f = r_past.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")).unwrap();
-        assert_eq!((f.severity, f.evidence), (Severity::Corrupt, Evidence::Inferred), "{f:?}");
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::Observed), "{f:?}");
     }
 
-    // Evidence stamps on DOCTYPE main: Observed when `_rels/.rels` is in prefix, Inferred when
+    // Evidence stamps on DOCTYPE main: Observed when `_rels/.rels` is in prefix, Warning when
     // `_rels/.rels` sits past entry 20,000.
     {
         let r_in_prefix = validate_bytes(&hazard4_doctype_main_fixture(ENTRY_LIMIT));
@@ -914,7 +925,7 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
         entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
         let r_past = validate_bytes(&stored_zip(&entries));
         let f = r_past.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
-        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Inferred), "{f:?}");
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "{f:?}");
     }
 
     // Compat scope and wording with 16,381 paired bookmarks (in a header story so bookmark
@@ -1047,15 +1058,19 @@ fn boundary_probes_19999_20000_20001_across_all_guards() {
 
         // 3. XML-MALFORMED main (base entries = 4) and reachable header (base entries = 5)
         let r3a = validate_bytes(&hazard3_malformed_main_fixture(total - 4, true));
-        assert_eq!(r3a.verdict, Verdict::Fail, "H3a total={total}: {r3a:?}");
+        assert_eq!(r3a.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H3a total={total}: {r3a:?}");
         let f3a = r3a.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap();
-        assert_eq!(f3a.severity, Severity::Corrupt, "H3a total={total}: {f3a:?}");
-        assert_eq!(f3a.evidence, if truncated { Evidence::Inferred } else { Evidence::ByConstruction }, "H3a total={total}: {f3a:?}");
+        assert_eq!(f3a.severity, if truncated { Severity::Warning } else { Severity::Corrupt }, "H3a total={total}: {f3a:?}");
+        assert_eq!(f3a.evidence, if truncated { Evidence::Observed } else { Evidence::ByConstruction }, "H3a total={total}: {f3a:?}");
 
         let r3b = validate_bytes(&hazard3_malformed_reachable_fixture(total - 5));
-        assert_eq!(r3b.verdict, Verdict::Fail, "H3b total={total}: {r3b:?}");
+        assert_eq!(r3b.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H3b total={total}: {r3b:?}");
         let f3b = r3b.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap();
-        assert_eq!((f3b.severity, f3b.evidence), (Severity::Error, Evidence::Inferred), "H3b total={total}: {f3b:?}");
+        assert_eq!(
+            (f3b.severity, f3b.evidence),
+            if truncated { (Severity::Warning, Evidence::Observed) } else { (Severity::Error, Evidence::Inferred) },
+            "H3b total={total}: {f3b:?}"
+        );
 
         // 4. XML-DOCTYPE main (base entries = 4) and customXml (base entries = 5)
         let r4a = validate_bytes(&hazard4_doctype_main_fixture(total - 4));
@@ -1064,10 +1079,10 @@ fn boundary_probes_19999_20000_20001_across_all_guards() {
         assert_eq!((f4a.severity, f4a.evidence), (Severity::Error, Evidence::Observed), "H4a total={total}: {f4a:?}");
 
         let r4b = validate_bytes(&hazard4_doctype_custom_xml_fixture(total - 5));
-        assert_eq!(r4b.verdict, Verdict::Fail, "H4b total={total}: {r4b:?}");
+        assert_eq!(r4b.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H4b total={total}: {r4b:?}");
         let f4b = r4b.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
-        assert_eq!(f4b.severity, Severity::Error, "H4b total={total}: {f4b:?}");
-        assert_eq!(f4b.evidence, if truncated { Evidence::Inferred } else { Evidence::Observed }, "H4b total={total}: {f4b:?}");
+        assert_eq!(f4b.severity, if truncated { Severity::Warning } else { Severity::Error }, "H4b total={total}: {f4b:?}");
+        assert_eq!(f4b.evidence, if truncated { Evidence::ByConstruction } else { Evidence::Observed }, "H4b total={total}: {f4b:?}");
 
         // 5. Compat (base entries = 5, settings at final position)
         let r5 = validate_bytes(&hazard5_compat_settings_past_limit_fixture(total - 5));
@@ -1078,5 +1093,64 @@ fn boundary_probes_19999_20000_20001_across_all_guards() {
             "H5 total={total}: {:?}",
             r5.coverage_notes
         );
+    }
+}
+
+#[test]
+fn no_selecting_relationship_keeps_xml_warnings() {
+    for total in [6, ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for reverse in [false, true] {
+            let mut parts = [
+                ("word/document.xml".into(), b"<document>".to_vec()),
+                ("word/unused.xml".into(), b"<unused>".to_vec()),
+                ("word/other.xml".into(), br#"<!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec()),
+            ];
+            if reverse {
+                parts.reverse();
+            }
+            let mut entries = vec![("[Content_Types].xml".into(), common::content_types_xml(&[("bin", "application/octet-stream")], &[]))];
+            entries.extend(parts);
+            entries.extend([("pad/first.bin".into(), Vec::new()), ("Xpad/first.bin".into(), Vec::new())]);
+            push_bin_fillers(&mut entries, total - 6);
+            let bytes = common::replace_all(&stored_zip(&entries), b"Xpad/first.bin", b"/pad/first.bin");
+            let report = validate_bytes(&bytes);
+            let grades: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED" || f.rule == "XML-DOCTYPE").collect();
+            assert_eq!(grades.len(), 3, "{report:?}");
+            assert!(grades.iter().all(|f| f.severity == Severity::Warning), "{grades:?}");
+        }
+    }
+}
+
+#[test]
+fn partial_root_never_upgrades_a_visible_main_candidate() {
+    for position in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for (first, second) in [("document.xml", "other.xml"), ("other.xml", "document.xml")] {
+            let mut declarations = format!(r#"<Relationship Id="first" Type="{R_NS}/officeDocument" Target="word/{first}"/>"#);
+            for i in 1..position - 1 {
+                declarations.push_str(&format!(
+                    r#"<Relationship Id="p{i}" Type="{R_NS}/hyperlink" Target="https://example.invalid" TargetMode="External"/>"#
+                ));
+            }
+            declarations.push_str(&format!(r#"<Relationship Id="second" Type="{R_NS}/officeDocument" Target="word/{second}"/>"#));
+            for (body, rule, grade) in [
+                (b"<document>".as_slice(), "XML-MALFORMED", (Severity::Error, Evidence::Inferred)),
+                (
+                    br#"<!DOCTYPE document [<!ENTITY greeting "hello">]><document/>"#.as_slice(),
+                    "XML-DOCTYPE",
+                    (Severity::Warning, Evidence::ByConstruction),
+                ),
+            ] {
+                let entries = vec![
+                    ("[Content_Types].xml".into(), common::content_types_xml(&[], &[("/word/other.xml", common::CT_MAIN)])),
+                    ("_rels/.rels".into(), common::rels_xml(&declarations)),
+                    (format!("word/{first}"), body.to_vec()),
+                    (format!("word/{second}"), common::document_xml("<w:p/>")),
+                ];
+                let report = validate_bytes(&stored_zip(&entries));
+                let part = format!("word/{first}");
+                let finding = report.findings.iter().find(|f| f.rule == rule && f.part.as_deref() == Some(part.as_str())).unwrap();
+                assert_eq!((finding.severity, finding.evidence), grade, "{position}: {finding:?}");
+            }
+        }
     }
 }

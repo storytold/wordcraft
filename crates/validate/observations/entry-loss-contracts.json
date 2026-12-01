@@ -24,8 +24,6 @@
     "! entries_truncated && ! unknown_unreadable",
     "! entries_truncated && ! unknown_unreadable && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
     "! entries_truncated && ! unknown_unreadable",
-    "entries_truncated || unknown_unreadable",
-    "content_types . incomplete && entries_truncated",
     "entries_truncated || unexamined_reader_dups",
     "entries_truncated",
     "unknown_unreadable"

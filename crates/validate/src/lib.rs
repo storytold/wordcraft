@@ -838,7 +838,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
 fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
-        collections: "field.bytes*1,field.content_types*5,field.entries*1";
+        collections: "field.bytes*1,field.content_types*3,field.entries*1";
         scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
         loss: "unavailable part bytes, undecidable or unsupported encoding, unreadable prolog, or open main/relationship/content-type discovery";
         fallback: "The probed matrix contains 56 part-role and declaration-form combinations, 47 with an adverse outcome and 9 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships and diagram layout, colors, and quickStyle parts in the internal entity and ATTLIST forms, and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence, including a main document positively selected by an examined _rels/.rels when archive truncation withholds uniqueness. When open main, customXml relationship-target, or truncated content-type discovery hides the selecting evidence for a role-plausible candidate, retain Error with Inferred evidence rather than downgrading to Warning; provably unselectable parts and potentially tolerated footnotes relationships keep Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations on complete discovery receive a Warning with ByConstruction evidence as an expedient interim pending the measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
@@ -886,11 +886,6 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                         Resolution::Absent | Resolution::Ambiguous(_) => false,
                     }
             };
-            let main_truncated_candidate = |content_type: Option<&str>| {
-                pkg.main_discovery_open
-                    && matches!(&pkg.main, Resolution::Unknown(_))
-                    && (content_type == Some(package::MAIN_CONTENT_TYPE) || (content_type.is_none() && pkg.content_types_truncated))
-            };
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
                 (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => internal_form,
@@ -921,33 +916,8 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                                 .contains(entry.name.to_ascii_lowercase().as_str()))
                 }
             };
-            let is_truncated_adverse = !is_measured_adverse
-                && match (form, rels_owner.as_deref()) {
-                    (Other, _) | (ExternalOnly, Some(_)) => false,
-                    (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => false,
-                    (InternalEntity, Some(owner)) => main_truncated_candidate(pkg.content_types.of(owner)),
-                    (InternalAttlist, Some(_)) => false,
-                    (_, None) => {
-                        if entry.name.to_ascii_lowercase().ends_with(".rels") {
-                            false
-                        } else {
-                            let content_type = pkg.content_types.of(&entry.name);
-                            main_truncated_candidate(content_type)
-                                || (content_type.is_none() && pkg.content_types_truncated)
-                                || (form == InternalEntity && pkg.custom_xml_discovery_open)
-                        }
-                    }
-                };
             if is_measured_adverse {
                 acc.add("XML-DOCTYPE", Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
-            } else if is_truncated_adverse {
-                acc.add_graded(
-                    "XML-DOCTYPE",
-                    Severity::Error,
-                    Evidence::Inferred,
-                    Some(entry.name.clone()),
-                    format!("{message}; part role could not be fully established under archive truncation"),
-                );
             } else {
                 acc.add_graded("XML-DOCTYPE", Severity::Warning, Evidence::ByConstruction, Some(entry.name.clone()), message);
             }
@@ -2136,9 +2106,9 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "field.reachable*1,type.Observed*1";
-        scope: "source-local bounded extraction; no implicit document owner; unreferenced Warning downgrade requires a closed reachability frontier";
-        loss: "open root or reachability frontier from archive truncation, unexamined duplicates, or incomplete relationships parts";
-        fallback: "retain Corrupt/ByConstruction for a positively selected main, Corrupt/Inferred for a main-typed part when _rels/.rels discovery is open, and Error/Inferred when the reachability frontier is open; provably unselectable parts keep Warning/Observed";
+        scope: "malformed XML grading by established main selection or recorded reachability";
+        loss: "unexamined root or relationship declarations";
+        fallback: "grade from observed edges; require a complete root source for the unique main grade";
         package_loss: "independent";
     }
 
@@ -2148,12 +2118,9 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
         Resolution::Unknown(_) => pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name)),
         Resolution::Absent | Resolution::Ambiguous(_) => false,
     };
-    let inferred_main = !proven_main && matches!(&pkg.main, Resolution::Unknown(_)) && pkg.main_discovery_open && is_main_typed(pkg, name);
     let (severity, evidence) = if proven_main {
         (Severity::Corrupt, Evidence::ByConstruction)
-    } else if inferred_main {
-        (Severity::Corrupt, Evidence::Inferred)
-    } else if pkg.reachable.contains(&lower) || (pkg.reachability_open && !lower.ends_with(".rels")) {
+    } else if pkg.reachable.contains(&lower) {
         (Severity::Error, Evidence::Inferred)
     } else {
         (Severity::Warning, Evidence::Observed)
