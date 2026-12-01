@@ -790,7 +790,7 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
-            if target.is_some_and(|first| !same_part_name(first, t)) {
+            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
                 return true;
             }
             target = Some(t);
@@ -965,7 +965,7 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     // inside it would go unreported.
     let mut set: HashSet<String> = HashSet::from(["[content_types].xml".to_string()]);
     for e in entries.iter().filter(|e| !e.is_dir) {
-        let l = part_name_key(&e.name);
+        let l = e.name.to_ascii_lowercase();
         if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
             set.insert(l);
         }
@@ -984,7 +984,7 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
         package_loss: "independent";
     }
 
-    pkg.xml_parts.contains(&part_name_key(name))
+    pkg.xml_parts.contains(&name.to_ascii_lowercase())
 }
 
 /// Format an explanatory error message when the package lacks a valid main document part.
@@ -1712,7 +1712,7 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
         for r in &rp.rels {
             if let Some(t) = &r.target_abs {
-                seen.insert(part_name_key(t));
+                seen.insert(t.to_ascii_lowercase());
                 queue.push(t.clone());
             }
         }
@@ -1721,13 +1721,13 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
         queue.push(m.to_string());
     }
     while let Some(part) = queue.pop() {
-        if !visited.insert(part_name_key(&part)) {
+        if !visited.insert(part.to_ascii_lowercase()) {
             continue;
         }
         if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
             for r in &rels[*i].rels {
                 if let Some(t) = &r.target_abs {
-                    seen.insert(part_name_key(t));
+                    seen.insert(t.to_ascii_lowercase());
                     queue.push(t.clone());
                 }
             }

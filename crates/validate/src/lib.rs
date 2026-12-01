@@ -1363,7 +1363,7 @@ fn complete_internal_targets(pkg: &Package) -> Option<CompleteSet<String>> {
     if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() || pkg.rels.iter().any(|rp| !rp.inventory_complete) {
         return None;
     }
-    let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(package::part_name_key));
+    let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(str::to_ascii_lowercase));
     Observed::complete(targets.collect()).into_complete_set()
 }
 
@@ -3481,7 +3481,7 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
             continue;
         }
         if let Some(t) = r.target_abs.as_deref() {
-            if target.is_some_and(|first| !package::same_part_name(first, t)) {
+            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
                 return Resolution::Ambiguous("distinct official targets compete");
             }
             target = Some(t);
@@ -4985,7 +4985,7 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
             if r.role.kind() == Some(kind)
                 && let Some(t) = &r.target_abs
             {
-                set.insert(package::part_name_key(t));
+                set.insert(t.to_ascii_lowercase());
             }
         }
     }
@@ -10137,6 +10137,106 @@ mod cache_tests {
             let doc = pkg.entries.iter().find(|e| e.name == "word/document.xml").unwrap();
             assert!(doc.cached.is_some() && doc.decoded.is_none(), "main document still skips inflate for target {target}");
         }
+    }
+
+    /// Two package entry-point declarations whose resolved targets differ in a leading slash
+    /// left by percent-decoding (e.g. `word/document.xml` vs `/%2fword/document.xml`) remain
+    /// competing targets (INCOMPLETE with ambiguity note, owner-dependent checks skipped) just as
+    /// on uncached base, while a case-only difference (`word/document.xml` vs `WORD/DOCUMENT.XML`)
+    /// still establishes a single owner (PASS). Supporting-part competing targets in
+    /// `owner_rel_part` likewise stay competing.
+    #[test]
+    fn leading_slash_competing_entry_points_stay_ambiguous_like_base() {
+        let minimal_with_rels = |pkg_rels: &str| {
+            let entries = vec![
+                (
+                    "[Content_Types].xml".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "_rels/.rels".to_string(),
+                    format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{pkg_rels}</Relationships>"#).into_bytes(),
+                ),
+                ("word/document.xml".to_string(), format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes()),
+            ];
+            zip_of(&entries, false)
+        };
+
+        let competing = minimal_with_rels(&format!(
+            r#"<Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{NS_R}/officeDocument" Target="/%2fword/document.xml"/>"#
+        ));
+        let plain = validate_bytes(&competing);
+        assert_eq!(plain.verdict, Verdict::Incomplete, "leading-slash twin must remain competing/INCOMPLETE: {plain:?}");
+        assert!(
+            plain.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument selection")),
+            "ambiguity coverage note must be recorded: {:?}",
+            plain.coverage_notes
+        );
+        let _ = assert_equivalent(&[competing.clone(), competing], Limits::default());
+
+        let case_only = minimal_with_rels(&format!(
+            r#"<Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{NS_R}/officeDocument" Target="WORD/DOCUMENT.XML"/>"#
+        ));
+        let ctrl = validate_bytes(&case_only);
+        assert_eq!(ctrl.verdict, Verdict::Pass, "case-only twin must establish single owner/PASS: {ctrl:?}");
+        assert!(
+            !ctrl.coverage_notes.iter().any(|n| n.contains("ambiguous officeDocument selection")),
+            "case-only twin must not record ambiguity: {:?}",
+            ctrl.coverage_notes
+        );
+        let _ = assert_equivalent(&[case_only.clone(), case_only], Limits::default());
+
+        // Supporting-part competing targets (`owner_rel_part`) must also preserve base ambiguity.
+        let styles_competing = zip_of(
+            &[
+                (
+                    "[Content_Types].xml".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="{CT_RELS}"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::STYLES_CONTENT_TYPE
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "_rels/.rels".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "word/_rels/document.xml.rels".to_string(),
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS1" Type="{NS_R}/styles" Target="styles.xml"/><Relationship Id="rS2" Type="{NS_R}/styles" Target="/%2fword/styles.xml"/></Relationships>"#
+                    )
+                    .into_bytes(),
+                ),
+                (
+                    "word/document.xml".to_string(),
+                    format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p></w:body></w:document>"#)
+                        .into_bytes(),
+                ),
+                (
+                    "word/styles.xml".to_string(),
+                    format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#)
+                        .into_bytes(),
+                ),
+            ],
+            false,
+        );
+        let styles_report = validate_bytes(&styles_competing);
+        assert_eq!(styles_report.verdict, Verdict::Incomplete, "competing styles leading-slash twin must remain INCOMPLETE: {styles_report:?}");
+        assert!(
+            styles_report.coverage_notes.iter().any(|n| n.contains("ambiguous styles selection")),
+            "styles ambiguity coverage note must be recorded: {:?}",
+            styles_report.coverage_notes
+        );
+        let _ = assert_equivalent(&[styles_competing.clone(), styles_competing], Limits::default());
     }
 
     /// Repeated undeclared prefixes are compacted before cache storage.
