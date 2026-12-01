@@ -38,7 +38,6 @@ const ALL_CHECKS: &[&str] = &[
     "XML-UNDECLARED-PREFIX",
     "XML-INVALID-CHAR",
     "STRUCT-END-P",
-    "STRUCT-SDT-NESTED",
     "MATH-PLACEMENT",
     "PROTECTION-PASSWORD",
     "HEADERSOURCE-PRESENT",
@@ -7684,5 +7683,109 @@ fn dml_coordinate_profile_branch_decision_table() {
                 );
             }
         }
+    }
+}
+
+/// Synthetic package XML authored for #8234, generated with the common test builder.
+fn assert_nested_sdt(d: &Doc, part: &str) {
+    let report = validate(d);
+    let finding = assert_finding(&report, "STRUCT-SDT-NESTED", Some(part));
+    assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    assert_eq!(report.verdict, Verdict::Fail);
+    assert_eq!(report.findings.len(), 1, "{report:?}");
+}
+
+/// Make an original plain-text control, with a negative ID to cover the measured near-miss.
+fn text_sdt(id: i32, content: &str) -> String {
+    format!(r#"<w:sdt><w:sdtPr><w:id w:val="{id}"/><w:text/></w:sdtPr><w:sdtContent>{content}</w:sdtContent></w:sdt>"#)
+}
+
+#[test]
+fn nested_sdt_rejects_run_content_and_accepts_cured_variants() {
+    let run = "<w:r><w:t>Sample</w:t></w:r>";
+    let inner = text_sdt(-7, run);
+    let outer = text_sdt(-8, run);
+    let mut d = Doc::minimal();
+    d.set_document(&format!("<w:p>{}</w:p>", text_sdt(-8, &inner)));
+    assert_nested_sdt(&d, "word/document.xml");
+
+    for body in [
+        format!("<w:p>{run}</w:p>"),
+        format!("<w:p>{inner}</w:p>"),
+        format!("<w:p>{outer}</w:p>"),
+        format!("<w:p>{outer}{inner}</w:p>"),
+        format!("<w:tbl><w:tr><w:tc><w:p>{inner}</w:p></w:tc></w:tr></w:tbl>"),
+    ] {
+        d.set_document(&body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn nested_sdt_rejects_block_row_and_cell_content() {
+    let mut d = Doc::minimal();
+    for body in [
+        "<w:sdt><w:sdtContent><w:p><w:sdt/></w:p></w:sdtContent></w:sdt>",
+        "<w:tbl><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:tr><w:tc><w:p/></w:tc></w:tr></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:tbl>",
+        "<w:tbl><w:tr><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:tc><w:p/></w:tc></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:tr></w:tbl>",
+    ] {
+        d.set_document(body);
+        assert_nested_sdt(&d, "word/document.xml");
+    }
+}
+
+#[test]
+fn nested_sdt_keeps_glossary_placeholder_clean_and_checks_glossary_content() {
+    let mut d = Doc::minimal();
+    d.set_document(r#"<w:p><w:sdt><w:sdtPr><w:placeholder><w:docPart w:val="Sample"/></w:placeholder><w:showingPlcHdr/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t>Sample</w:t></w:r></w:sdtContent></w:sdt></w:p>"#);
+    d.set_doc_rels(
+        r#"<Relationship Id="rG" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" Target="glossary.xml"/>"#,
+    );
+    let glossary = |body| {
+        format!(
+            r#"<w:glossaryDocument xmlns:w="{W_NS}"><w:docParts><w:docPart><w:docPartPr><w:name w:val="Sample"/></w:docPartPr><w:docPartBody>{body}</w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+        )
+    };
+    d.add_with_override("word/glossary.xml", CT_GLOSSARY, glossary("<w:p><w:r><w:t>Sample</w:t></w:r></w:p>"));
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert_eq!(report.checks_run.iter().filter(|&&rule| rule == "STRUCT-SDT-NESTED").count(), 1);
+
+    d.set("word/glossary.xml", glossary("<w:p><w:sdt><w:sdtContent><w:sdt/></w:sdtContent></w:sdt></w:p>"));
+    assert_nested_sdt(&d, "word/glossary.xml");
+}
+
+#[test]
+fn nested_sdt_requires_word_content_owned_by_an_outer_sdt() {
+    let mut d = Doc::minimal();
+    for body in [
+        "<w:p><w:sdtContent><w:sdt/></w:sdtContent></w:p>",
+        "<w:p><w:sdt><w:sdtPr><w:sdt/></w:sdtPr><w:sdtContent/></w:sdt></w:p>",
+        r#"<w:p><w:sdt><x:sdtContent xmlns:x="urn:test"><w:sdt/></x:sdtContent></w:sdt></w:p>"#,
+        r#"<w:p><w:sdt><w:sdtContent><x:sdt xmlns:x="urn:test"/></w:sdtContent></w:sdt></w:p>"#,
+    ] {
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn nested_sdt_withholds_when_a_required_namespace_is_unresolved() {
+    let mut d = Doc::minimal();
+    for body in [
+        "<w:p><q:sdt><w:sdtContent><w:sdt/></w:sdtContent></q:sdt></w:p>",
+        "<w:p><w:sdt><q:sdtContent><w:sdt/></q:sdtContent></w:sdt></w:p>",
+        "<w:p><w:sdt><w:sdtContent><q:sdt/></w:sdtContent></w:sdt></w:p>",
+    ] {
+        d.set_document(body);
+        let report = validate(&d);
+        assert!(has(&report, "XML-UNDECLARED-PREFIX"), "{report:?}");
+        assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
+        assert!(report.coverage_notes.iter().any(|note| note.contains("STRUCT-SDT-NESTED")), "{report:?}");
     }
 }
