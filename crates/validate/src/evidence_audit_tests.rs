@@ -880,7 +880,7 @@ fn check_entry<'a>(grade: &'a GradeEntry, prov: &'a ProvenanceEntry, debt: Optio
     // Typed invariant (Item 3): no Error/Corrupt grade on Evidence::Inferred, regardless of Basis
     // (outside explicit legacy debt entries).
     if is_error_or_corrupt && grade.evidence == Evidence::Inferred {
-        if debt.is_some_and(|d| d.kind == LegacyDebtKind::ErrorOnInferred) {
+        if grade.severity == Severity::Error && debt.is_some_and(|d| d.kind == LegacyDebtKind::ErrorOnInferred) {
             state.debt_used.insert(key);
         } else {
             push_violation(
@@ -3743,4 +3743,31 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     println!("{debt_report}");
     assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
     assert_eq!(PROVENANCE.len(), grades.len());
+}
+
+#[test]
+fn error_on_inferred_debt_is_bound_to_its_recorded_grade() {
+    let grades = collect_live_grades();
+    let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut waivers = LEGACY_DEBT.iter().filter(|d| d.kind == LegacyDebtKind::ErrorOnInferred).peekable();
+    assert!(waivers.peek().is_some(), "expected live ErrorOnInferred waivers");
+    for waiver in waivers {
+        let target = grades.iter().position(|g| g.rule == waiver.rule && g.variant == waiver.variant).expect("waiver targets a live grade");
+        let mut changed = grades.clone();
+        changed[target].severity = Severity::Corrupt;
+        let violations = check_grades(&changed, PROVENANCE, &registry, LEGACY_DEBT, root);
+        assert!(
+            violations.iter().any(|v| v.rule == waiver.rule && v.variant == waiver.variant && v.invariant == "I4-INFERRED-AT-ERROR"),
+            "{waiver:?}: {violations:?}"
+        );
+
+        changed[target].severity = Severity::Error;
+        changed[target].evidence = Evidence::ByConstruction;
+        let violations = check_grades(&changed, PROVENANCE, &registry, LEGACY_DEBT, root);
+        assert!(
+            violations.iter().any(|v| v.rule == waiver.rule && v.variant == waiver.variant && v.invariant == "DEBT-STALE"),
+            "{waiver:?}: {violations:?}"
+        );
+    }
 }
