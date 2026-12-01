@@ -920,12 +920,15 @@ fn collect_batch_files_reports_unreadable_directories() {
     let locked = root.join("locked");
     std::fs::create_dir_all(&locked).unwrap();
     std::fs::write(locked.join("hidden.docx"), b"x").unwrap();
+    let original = std::fs::metadata(&locked).unwrap().permissions();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let access_while_locked = std::fs::read_dir(&locked);
     let (_files, errors) = collect_batch_files(std::slice::from_ref(&root));
-    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
-    // Root user can read mode 000 directories; skip assertion only if running as uid 0.
-    if std::fs::read_dir(&locked).is_ok() {
-        assert!(!errors.is_empty() || std::env::var("USER").as_deref() == Ok("root"), "unreadable dir must yield error: {errors:?}");
+    std::fs::set_permissions(&locked, original).unwrap();
+    // Privileged processes can read mode 000 directories.
+    if let Err(error) = access_while_locked {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(errors.iter().any(|(path, _)| path == &locked), "unreadable dir must yield error: {errors:?}");
     }
 }
 
