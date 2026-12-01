@@ -206,13 +206,19 @@ fn block_text(b: &Block, text: &mut String, budget: usize) {
             for row in &t.rows {
                 for cell in &row.cells {
                     for child in &cell.blocks {
-                        if text.len() >= budget {
+                        block_text(child, text, budget);
+                        if text.len() == budget {
                             return;
                         }
-                        block_text(child, text, budget);
                         text.push(' ');
                     }
+                    if text.len() == budget {
+                        return;
+                    }
                     text.push('\t');
+                }
+                if text.len() == budget {
+                    return;
                 }
                 text.push('\n');
             }

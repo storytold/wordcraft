@@ -59,6 +59,19 @@ fn inspecting_styles_preserves_the_typing_group_and_applying_a_style_is_undoable
 }
 
 #[test]
+fn table_preview_separators_fit_the_same_byte_budget_as_cell_text() {
+    let block = Block::Table(wordcraft_doc::table::Table::new(3, 3, 120.));
+    let mut full = String::new();
+    block_text(&block, &mut full, usize::MAX);
+    assert!(full.contains(" \t") && full.contains('\n'));
+    for limit in 0..=full.len() {
+        let mut preview = String::new();
+        block_text(&block, &mut preview, limit);
+        assert_eq!(preview, full[..limit]);
+    }
+}
+
+#[test]
 fn deleting_resolved_comments_requires_an_explicit_scope_and_is_undoable() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     let resolved = app.call("review_newComment", &json!({"text":"closed"})).unwrap()["id"].clone();
