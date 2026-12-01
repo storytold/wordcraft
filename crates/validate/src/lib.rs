@@ -783,7 +783,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         if l == "[content_types].xml" || l.ends_with(".rels") {
             continue;
         }
-        if !pkg.content_types.incomplete && !pkg.collapsed_names_incomplete && pkg.content_types.of(&e.name).is_none() {
+        if !pkg.content_types.incomplete && pkg.content_types.of(&e.name).is_none() {
             let message = format!("part {} has no effective content type", e.name);
             if is_tombstone_name(&e.name)
                 && e.bytes.as_deref().is_some_and(|bytes| bytes.starts_with(&[0xff; 4]))
@@ -985,14 +985,29 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
 }
 
 /// Whether settings carries `w:uiCompat97to2003`, the flag the compat count
-/// limits (BOOKMARK-COUNT, PERM-COUNT, MOVE-RANGE-COUNT) key on. `Unknown`
-/// when a settings part exists but could not be read: the limits then cannot
-/// be applied either way, and the run reports INCOMPLETE rather than guess.
+/// limits (BOOKMARK-COUNT, PERM-COUNT, MOVE-RANGE-COUNT) key on. Unknown
+/// when a settings part exists but could not be read (`Unreadable`) or when
+/// settings-part discovery was incomplete under archive truncation
+/// (`DiscoveryIncomplete`): the limits then cannot be applied either way,
+/// and the run reports INCOMPLETE rather than guess.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compat {
     Off,
     On,
-    Unknown,
+    Unreadable,
+    DiscoveryIncomplete,
+}
+
+fn resolve_compat(on: bool, unreadable: bool, discovery_incomplete: bool) -> Compat {
+    if on {
+        Compat::On
+    } else if unreadable {
+        Compat::Unreadable
+    } else if discovery_incomplete {
+        Compat::DiscoveryIncomplete
+    } else {
+        Compat::Off
+    }
 }
 
 struct XmlScan {
@@ -1220,7 +1235,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut content_part_exemptions_total = 0usize;
     let mut content_part_incomplete_owners: HashSet<String> = HashSet::new();
     let mut compat_on = false;
-    let mut compat_unknown = !pkg.reachable_complete;
+    let mut compat_unreadable = false;
     let mut note_listings = (Vec::new(), Vec::new());
     let mut special_notes: Vec<(String, DecimalId, bool, String)> = Vec::new();
     let mut note_incomplete_parts: HashMap<String, u8> = HashMap::new();
@@ -1238,7 +1253,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let l = e.name.to_ascii_lowercase();
         let role = roles.get(&l).copied().unwrap_or_default();
         if role.is_settings() && e.decode_error.is_some() {
-            compat_unknown = true;
+            compat_unreadable = true;
             *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
         }
         if (role.is_footnotes() || role.is_endnotes()) && e.decode_error.is_some() {
@@ -1271,6 +1286,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         if role.is_settings() {
             if scanned.malformed.is_some() {
+                compat_unreadable = true;
                 *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
             }
             // A scan stopped early (malformation or reader limit) cannot prove
@@ -1278,7 +1294,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             // already seen before a reader-limit stop still decides On, since
             // later content cannot clear it; On wins over unknown. A malformed
             // part never decides the mode.
-            compat_unknown |= !scanned.syntax_complete;
+            compat_unreadable |= !scanned.syntax_complete;
             compat_on |= scanned.malformed.is_none() && scanned.compat_97_2003;
         }
         if let Some(err) = &scanned.malformed {
@@ -1370,13 +1386,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         acc.note(format!("the package's relationship references exceeded {} entries at {part}; later ones were not recorded", acc.limits.facts));
         acc.set_incomplete();
     }
-    let compat = if compat_on {
-        Compat::On
-    } else if compat_unknown {
-        Compat::Unknown
-    } else {
-        Compat::Off
-    };
+    let compat = resolve_compat(compat_on, compat_unreadable, package::settings_discovery_incomplete(pkg));
     // The note collections and the contentPart ids are pooled-budgeted
     // across parts as well as per part; the allowances were enforced
     // while appending in the loop above, so the accumulated collections
@@ -1911,12 +1921,12 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, pending: &mut Vec<Pend
     }
 
     let lower = name.to_ascii_lowercase();
-    let is_main = (match &pkg.main {
-        Resolution::One(name) => Some(name.as_str()),
-        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
-    })
-    .is_some_and(|m| m.eq_ignore_ascii_case(name));
-    let grade = if is_main {
+    let proven_main = match &pkg.main {
+        Resolution::One(main) => main.eq_ignore_ascii_case(name),
+        Resolution::Unknown(_) => pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name)),
+        Resolution::Absent | Resolution::Ambiguous(_) => false,
+    };
+    let grade = if proven_main {
         MalformedGrade::Main
     } else if pkg.reachable.contains(&lower) {
         MalformedGrade::Reachable
@@ -2185,7 +2195,7 @@ fn report_duplicate_rel_ids(rp: &RelsPart, acc: &mut Acc) {
 fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletion {
     observation_contract! {
         rules: "REL-REF-MISSING";
-        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*2,field.parts*1,field.references*2,field.rels*1,type.HashSet*2,type.Observed*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2202,8 +2212,8 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
         let rels_name = rels_part_name(part);
         // The part's own `.rels` could not be read: which relationships it declares is unknown, so
         // its `r:id`/`r:embed`/`r:link` values are not established as unresolved.
-        if package::entry_possibly_collapsed(pkg, part)
-            || package::entry_possibly_collapsed(pkg, &rels_part_name(part))
+        if pkg.collapsed_names.contains(part)
+            || pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(&rels_part_name(part)))
             || package::relationships_incomplete(pkg, part)
             || !facts.references.is_complete()
         {
@@ -2215,7 +2225,13 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
             continue;
         };
         let values = facts.references.prefix();
-        completion.active |= !values.is_empty() || package::rels_part(pkg, &rels_name).is_some();
+        if pkg.suffix_spelling_possible && !values.is_empty() {
+            // Unexamined reader-collapsed duplicates or suffix entries beyond the entry budget can
+            // supply a competing body or leading-slash/case spelling of this part or its `.rels`.
+            completion.skipped = true;
+            continue;
+        }
+        completion.active |= !values.is_empty() || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&rels_part_name(part)));
         let mut reported: HashSet<&str> = HashSet::new();
         for r in values {
             if ids.missing(&r.value) && reported.insert(r.value.as_str()) {
@@ -2445,7 +2461,7 @@ fn rels_owner_name(rels_name: &str) -> Option<String> {
 fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<HashSet<RelId>> {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.content*1,field.content_types*1,field.exemptions*2,field.parts*1,lookup.entry_by_name*1,type.HashSet*3,type.Observed*3";
+        collections: "access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.collapsed_names*1,field.content*1,field.content_types*1,field.exemptions*2,field.parts*1,lookup.entry_by_name*1,type.HashSet*3,type.Observed*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2455,7 +2471,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
     let Some(owner) = rels_owner_name(&rp.name) else { return Observed::complete(HashSet::new()) };
     if let Some(part) = xml.parts.get(&PartId::new(&owner)) {
         let mut observed = part.content.project(|ids| ids.iter().chain(part.exemptions.prefix()).cloned().collect());
-        if !part.exemptions.is_complete() || pkg.collapsed_names_incomplete {
+        if !part.exemptions.is_complete() || pkg.unexamined_reader_dups || pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&owner)) {
             observed.invalidate("contentPart exemptions incomplete");
         }
         return observed;
@@ -2599,8 +2615,12 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("PERM-COUNT");
     acc.ran("MOVE-RANGE-COUNT");
     match compat {
-        Compat::Unknown => {
+        Compat::Unreadable => {
             acc.note("a settings part could not be read, so the Word 97-2003 compatibility limits on bookmarks, range permissions, and move ranges could not be applied".to_string());
+            acc.set_incomplete();
+        }
+        Compat::DiscoveryIncomplete => {
+            acc.note("settings part discovery was incomplete, so the Word 97-2003 compatibility limits on bookmarks, range permissions, and move ranges could not be applied".to_string());
             acc.set_incomplete();
         }
         Compat::On => {
@@ -2796,7 +2816,7 @@ fn check_owned_ids(
 ) -> JoinCompletion {
     observation_contract! {
         rules: "ID-COMMENT-REF,REF-NOTE";
-        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
+        collections: "access.append*1,access.into_complete_set*1,access.invalidate*1,access.is_complete*1,access.prefix*2,access.project*1,field.collapsed_names*2,field.content_types*1,field.entries*1,field.parts*2,type.HashSet*2,type.Observed*4,type.Vec*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -2827,7 +2847,7 @@ fn check_owned_ids(
         let source = supporting_part(pkg, owner.root(), kind, ct, acc);
         let observed = match source {
             Resolution::One(entry) => {
-                if package::entry_possibly_collapsed(pkg, &entry.name) || discovery_unavailable(pkg, owner.root()) {
+                if pkg.collapsed_names.contains(&entry.name) || pkg.unexamined_reader_dups || discovery_unavailable(pkg, owner.root()) {
                     completion.skipped = true;
                     continue;
                 }
@@ -2852,10 +2872,11 @@ fn check_owned_ids(
             if owner_map.owners(part.as_str()).contains(&index) {
                 // A mid-scan stop invalidates every contributed category. Never-loaded supporting
                 // parts contribute nothing; selected unreadable document roots were skipped above.
-                refs.append(references(&facts.facts));
+                let part_refs = references(&facts.facts);
+                refs.append(part_refs);
                 // The retained copy cannot establish all references from a competing record.
                 // Keep its positive facts, but decide join completeness from the duplicate group.
-                if package::entry_possibly_collapsed(pkg, &facts.name) {
+                if pkg.collapsed_names.contains(&facts.name) || (pkg.unexamined_reader_dups && !part_refs.prefix().is_empty()) {
                     refs.invalidate("duplicate story reference source");
                 }
             }
@@ -3102,10 +3123,7 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
     }
 
     // An unexamined archive suffix may hold the target or its discovery declarations.
-    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
-        return true;
-    }
-    if pkg.collapsed_names_incomplete {
+    if pkg.entries_truncated || pkg.identity_incomplete {
         return true;
     }
     match owner {
@@ -3138,12 +3156,8 @@ fn ownership_discovery_complete(pkg: &Package) -> bool {
         package_loss: "independent";
     }
 
-    if pkg.collapsed_names_incomplete {
-        return false;
-    }
     !pkg.entries_truncated
         && !pkg.identity_incomplete
-        && !pkg.directory_truncated
         && !pkg.content_types.incomplete
         && !(match package::content_unavailable(pkg, "[Content_Types].xml") {
             Resolution::One(unavailable) => unavailable,

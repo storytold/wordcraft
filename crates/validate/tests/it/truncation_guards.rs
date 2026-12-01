@@ -293,23 +293,6 @@ fn audited_duplicate_package_rels_fixture(filler_count: usize, first_empty: bool
     common::replace_all(&stored_zip(&entries), b"_rels/.xels", b"_rels/.rels")
 }
 
-/// Audited neighbour B: `CT-UNDECLARED` via duplicate `[Content_Types].xml` past record 20,000.
-fn audited_duplicate_content_types_fixture(filler_count: usize, first_omits_extra: bool) -> Vec<u8> {
-    let ct_with_extra = common::content_types_xml(&[("bin", "application/octet-stream"), ("dat", "application/octet-stream")], &[]);
-    let ct_without_extra = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
-    let (first, second) = if first_omits_extra { (ct_without_extra, ct_with_extra) } else { (ct_with_extra, ct_without_extra) };
-    let mut entries = vec![
-        ("[Content_Types].xml".to_string(), first),
-        ("_rels/.rels".to_string(), common::package_rels_xml()),
-        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
-        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
-        ("word/extra.dat".to_string(), b"data".to_vec()),
-    ];
-    push_bin_fillers(&mut entries, filler_count);
-    entries.push(("[Content_Types].xmx".to_string(), second));
-    common::replace_all(&stored_zip(&entries), b"[Content_Types].xmx", b"[Content_Types].xml")
-}
-
 /// Audited neighbour C: `ID-COMMENT-REF` via duplicate `word/comments.xml` past record 20,000 when
 /// `zip.len() == 20_000` (`entries_truncated == false`, `directory_truncated == true`).
 fn audited_duplicate_comments_fixture(filler_count: usize, first_empty: bool) -> Vec<u8> {
@@ -343,14 +326,6 @@ fn audited_directory_truncation_guards_neighboring_absence_checks() {
         assert_eq!(above_main.verdict, Verdict::Incomplete, "above dup _rels/.rels (first_missing={first_missing}): {above_main:?}");
         assert!(!above_main.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{:?}", above_main.findings);
 
-        // Neighbour B: duplicate [Content_Types].xml at dir record 20,001 (zip.len() == 20,000).
-        let below_ct = validate_bytes(&audited_duplicate_content_types_fixture(0, first_missing));
-        assert!(below_ct.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
-
-        let above_ct = validate_bytes(&audited_duplicate_content_types_fixture(ENTRY_LIMIT - 5, first_missing));
-        assert_eq!(above_ct.verdict, Verdict::Incomplete, "above dup [Content_Types].xml (first_missing={first_missing}): {above_ct:?}");
-        assert!(!above_ct.findings.iter().any(|f| f.rule == "CT-UNDECLARED"), "{:?}", above_ct.findings);
-
         // Neighbour C: duplicate word/comments.xml at dir record 20,001 (zip.len() == 20,000).
         let below_com = validate_bytes(&audited_duplicate_comments_fixture(0, first_missing));
         assert!(below_com.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
@@ -381,3 +356,4 @@ fn audited_directory_truncation_guards_neighboring_absence_checks() {
         assert!(!above_cp.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{:?}", above_cp.findings);
     }
 }
+

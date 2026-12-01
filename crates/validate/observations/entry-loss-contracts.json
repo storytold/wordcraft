@@ -12,10 +12,10 @@
     "pkg . identity_incomplete || pkg . entries_truncated"
   ],
   "lib.rs::discovery_unavailable": [
-    "pkg . entries_truncated || pkg . identity_incomplete || pkg . directory_truncated"
+    "pkg . entries_truncated || pkg . identity_incomplete"
   ],
   "lib.rs::ownership_discovery_complete": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated && ! pkg . content_types . incomplete && ! (match package :: content_unavailable (pkg , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! pkg . rels . iter () . any (| rp | rp . incomplete)"
+    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . content_types . incomplete && ! (match package :: content_unavailable (pkg , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! pkg . rels . iter () . any (| rp | rp . incomplete)"
   ],
   "package.rs::load": [
     "producer entries_truncated = zip . len () > limits . entries",
@@ -31,9 +31,14 @@
     "! entries_truncated && ! unknown_unreadable && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
     "! entries_truncated && ! unknown_unreadable",
     "! entries_truncated && ! unknown_unreadable && ! directory_truncated",
-    "! entries_truncated && ! unknown_unreadable",
+    "entries_truncated || unknown_unreadable",
+    "content_types . incomplete && entries_truncated",
+    "entries_truncated || unexamined_reader_dups",
     "entries_truncated",
     "unknown_unreadable"
+  ],
+  "package.rs::settings_discovery_incomplete": [
+    "pkg . entries_truncated"
   ],
   "package.rs::canonical_entry": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
