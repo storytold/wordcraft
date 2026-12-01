@@ -270,8 +270,18 @@ fn run_action(s: &mut Session, addin: &str, perm: Permission, a: &Action) -> R<(
             let obj = resolve(s, path)?;
             match (&obj, method.as_str()) {
                 (Obj::Settings, _) => {}
+                // Office's weakest permission still reads the selection's text (`Restricted`).
+                (Obj::Document, "getSelectedData") if perm == Permission::Restricted => {}
                 (Obj::Document, "getSelectedData") => need_read(perm)?,
-                (Obj::Document, "save") => {}
+                // Saving touches the file, not the document: an add-in with any document access
+                // may, and one with none may not.
+                (Obj::Document, "save") => {
+                    if !(perm.reads() || perm.writes()) {
+                        return Err(OfficeError("AccessDenied", "the add-in's manifest doesn't let it use the document".into()));
+                    }
+                }
+                // Moving the selection is not a document edit, so `ReadDocument` may `select()`.
+                (_, "select") => need_read(perm)?,
                 _ => need_write(perm)?,
             }
             let keep = method == "select" || (matches!(obj, Obj::Document) && method == "setSelectedData");

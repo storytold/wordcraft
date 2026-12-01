@@ -201,6 +201,56 @@ fn a_failing_action_changes_nothing_and_permissions_hold() {
     assert_eq!(ok(&mut s, &none, json!([{"op": "load", "path": [{"p": "settings"}], "props": []}]))[0], json!({"k": 1}));
 }
 
+/// The permissions in detail: `ReadDocument` may move the selection but every edit is refused
+/// before it touches the document; `WriteDocument` writes and may not read; `Restricted` has
+/// settings and the selected text and nothing else.
+#[test]
+fn permissions_bound_each_surface_before_the_document_changes() {
+    let mut s = session("Original");
+    let read = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000011", "ReadDocument");
+
+    // A caret move is not a document change: `paragraph.select()` works with ReadDocument.
+    ok(&mut s, &read, json!([{"op": "call", "path": then(&paragraphs(), json!([{"m": "getFirst"}])), "method": "select"}]));
+    assert_eq!(s.selected_text(), "Original");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Original");
+
+    // Every write is refused before it touches the document, and the document stays as it was.
+    for write in [
+        json!({"op": "call", "path": body(), "method": "insertText", "args": ["x", "End"]}),
+        json!({"op": "call", "path": body(), "method": "insertParagraph", "args": ["x", "End"]}),
+        json!({"op": "set", "path": then(&body(), json!([{"p": "font"}])), "prop": "bold", "value": true}),
+        json!({"op": "call", "path": then(&paragraphs(), json!([{"m": "getFirst"}])), "method": "delete"}),
+    ] {
+        let e = sync(&mut s, &read, json!([write])).unwrap_err();
+        assert_eq!(e["code"], "AccessDenied", "{e}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Original");
+    }
+    // Reads work.
+    ok(&mut s, &read, json!([{"op": "load", "path": body(), "props": ["text"]}]));
+
+    // WriteDocument writes without reading the document.
+    let write = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000012", "WriteDocument");
+    ok(&mut s, &write, json!([{"op": "call", "path": body(), "method": "insertText", "args": ["!", "End"]}]));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Original!");
+    let e = sync(&mut s, &write, json!([{"op": "load", "path": body(), "props": ["text"]}])).unwrap_err();
+    assert_eq!(e["code"], "AccessDenied");
+
+    // Restricted: the selected text and settings, no document object model.
+    let none = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000013", "Restricted");
+    s.run("select.text", &json!({"text": "Original"})).unwrap();
+    let r = ok(&mut s, &none, json!([{"op": "call", "path": [{"p": "document"}], "method": "getSelectedData", "args": ["text"]}]));
+    assert_eq!(r[0], "Original");
+    ok(&mut s, &none, json!([{"op": "call", "path": [{"p": "settings"}], "method": "save", "args": [{"k": "v"}]}]));
+    for denied in [
+        json!({"op": "load", "path": body(), "props": ["text"]}),
+        json!({"op": "call", "path": body(), "method": "insertText", "args": ["x", "End"]}),
+        json!({"op": "call", "path": [{"p": "document"}], "method": "save"}),
+    ] {
+        let e = sync(&mut s, &none, json!([denied])).unwrap_err();
+        assert_eq!(e["code"], "AccessDenied", "{e}");
+    }
+}
+
 #[test]
 fn colours_take_css_names_and_fonts_their_word_api_properties() {
     let a = Addin::new("0d5c7a1e-0000-4bcd-9eaf-000000000006", "ReadWriteDocument");
