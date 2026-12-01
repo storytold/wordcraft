@@ -9,16 +9,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::grades::{RULES, SITE_GRADES};
 use crate::{DOCTYPE_CELLS, DoctypeCell, DoctypeFormKey, DoctypeRole, Evidence, Severity};
 
 const EVIDENCE_JSON: &str = include_str!("../corpus/evidence.json");
+const RECORD_MANIFEST: &str = include_str!("../corpus/evidence-record-sha256.json");
 const LIB_RS: &str = include_str!("lib.rs");
 const GRADES_RS: &str = include_str!("grades.rs");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub(crate) enum Consumer {
     #[serde(rename = "WordWeb")]
     Web,
@@ -28,7 +29,7 @@ pub(crate) enum Consumer {
     Mac,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Outcome {
     RefusedOpen,
     RefusedEdit,
@@ -54,7 +55,7 @@ impl Outcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum Control {
     Clean,
     /// Matched control still refused editing for a different reason (e.g. unsupported-feature
@@ -81,6 +82,9 @@ pub(crate) enum ConstructionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Basis {
     Measured { probes: &'static [&'static str], isolation: Isolation, spec: Option<&'static str> },
+    // The validator establishes the violation. Historical probes retain the existing severity
+    // while a reproducible consumer attestation is pending.
+    PendingAttestation { probes: &'static [&'static str], isolation: Isolation, spec: Option<&'static str> },
     Spec { citation: &'static str, tolerated_probes: &'static [&'static str] },
     Construction { kind: ConstructionKind, why: &'static str },
     Inferred { rationale: &'static str, field_report: Option<&'static str> },
@@ -91,6 +95,7 @@ impl Basis {
     fn label(self) -> &'static str {
         match self {
             Self::Measured { .. } => "Measured",
+            Self::PendingAttestation { .. } => "PendingAttestation",
             Self::Spec { .. } => "Spec",
             Self::Construction { .. } => "Construction",
             Self::Inferred { .. } => "Inferred",
@@ -99,14 +104,13 @@ impl Basis {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub(crate) enum RecordStatus {
     /// Repo-verifiable minimal fixture checked into the repository at `fixture_path`
     /// whose SHA-256 digest matches `fixture_sha256`.
     #[serde(rename = "anchored")]
     Anchored,
-    /// External / VM attestation carrying run id, optional harness version, optional
-    /// recorded fixture digest, typed consumer enum, and typed outcome enum.
+    /// External / VM record. Historical records may lack a harness version or fixture digest.
     #[serde(rename = "attested-external")]
     AttestedExternal,
 }
@@ -118,7 +122,7 @@ pub(crate) struct EvidenceRegistry {
     pub records: Vec<EvidenceRecord>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EvidenceRecord {
     pub id: String,
@@ -137,6 +141,18 @@ pub(crate) struct EvidenceRecord {
     pub source_filename_sha256: Option<String>,
     pub run_id: Option<String>,
     pub harness_version: Option<String>,
+}
+
+impl EvidenceRecord {
+    fn has_complete_attestation(&self) -> bool {
+        self.run_id.as_deref().is_some_and(|value| !value.trim().is_empty())
+            && self.harness_version.as_deref().is_some_and(|value| !value.trim().is_empty())
+            && self.fixture_sha256.as_deref().is_some_and(|sha| is_valid_sha256(sha) && !is_placeholder_sha256(sha))
+    }
+
+    fn record_sha256(&self) -> String {
+        sha256_hex(&serde_json::to_vec(self).expect("record has a serializable schema"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +222,7 @@ pub(crate) fn summarize_debt(grades: &[GradeEntry], provenance: &[ProvenanceEntr
     let grade_map: HashMap<(&str, &str), &GradeEntry> = grades.iter().map(|g| ((g.rule.as_str(), g.variant.as_str()), g)).collect();
     let mut r = DebtReport {
         total_grades: grades.len(),
-        interim_count: provenance.iter().filter(|p| matches!(p.basis, Basis::Interim { .. })).count(),
+        interim_count: provenance.iter().filter(|p| matches!(p.basis, Basis::Interim { .. } | Basis::PendingAttestation { .. })).count(),
         total_debt: legacy_debt.len(),
         ..DebtReport::default()
     };
@@ -521,6 +537,25 @@ fn push_violation(out: &mut Vec<Violation>, rule: &str, variant: &str, invariant
     out.push(Violation { rule: rule.to_string(), variant: variant.to_string(), invariant, message });
 }
 
+fn check_record_manifest(registry: &EvidenceRegistry, manifest: &BTreeMap<String, String>) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    let mut unmatched: BTreeSet<_> = manifest.keys().collect();
+    for record in &registry.records {
+        let pinned = manifest.get(&record.id);
+        unmatched.remove(&record.id);
+        let problem = match pinned {
+            Some(sha) if record.record_sha256() != *sha => "record differs from its pinned SHA-256",
+            None if record.status == RecordStatus::Anchored || record.has_complete_attestation() => "record is missing a SHA-256 pin",
+            _ => continue,
+        };
+        push_violation(&mut violations, "<registry>", &record.id, "REG-RECORD-PIN", problem.to_string());
+    }
+    for id in unmatched {
+        push_violation(&mut violations, "<registry>", id, "REG-RECORD-PIN", "pinned record is missing from the registry".to_string());
+    }
+    violations
+}
+
 struct RecordCheckCtx<'a> {
     known_shapes: Option<&'a HashSet<String>>,
     crate_root: &'a Path,
@@ -750,6 +785,7 @@ struct CheckState<'a> {
     probe_claims: HashMap<&'a str, Vec<(&'a str, &'a str, ClaimKind)>>,
     debt_used: HashSet<(&'a str, &'a str)>,
     violations: Vec<Violation>,
+    verified: &'a RegistryVerification,
 }
 
 /// Pure, parameterized evidence-grading checker over grades, provenance, registry, and debt.
@@ -767,6 +803,7 @@ pub(crate) fn check_grades(
         probe_claims: HashMap::new(),
         debt_used: HashSet::new(),
         violations: reg_violations,
+        verified: &verified,
     };
 
     let (grade_map, prov_map) = index_bijection(grades, provenance, &mut state.violations);
@@ -902,6 +939,7 @@ fn check_entry<'a>(grade: &'a GradeEntry, prov: &'a ProvenanceEntry, debt: Optio
         | (Evidence::ByConstruction, Basis::Construction { .. })
         | (Evidence::Inferred, Basis::Inferred { .. })
         | (Evidence::Inferred | Evidence::MsDocumented, Basis::Interim { .. }) => true,
+        (Evidence::ByConstruction, Basis::PendingAttestation { .. }) if grade.severity == Severity::Error => true,
         (Evidence::ByConstruction, Basis::Spec { .. } | Basis::Interim { .. })
             if grade.severity == Severity::Warning && debt.is_some_and(|d| d.kind == LegacyDebtKind::DoctypeByConstructionWarning) =>
         {
@@ -926,7 +964,7 @@ fn check_entry<'a>(grade: &'a GradeEntry, prov: &'a ProvenanceEntry, debt: Optio
     }
 
     match prov.basis {
-        Basis::Measured { probes, isolation, .. } => {
+        Basis::Measured { probes, isolation, .. } | Basis::PendingAttestation { probes, isolation, .. } => {
             check_measured_basis(grade, prov, probes, isolation, &expected_shape, debt, state);
         }
         Basis::Spec { citation, tolerated_probes } => {
@@ -999,7 +1037,10 @@ fn check_measured_basis<'a>(
     state: &mut CheckState<'a>,
 ) {
     if probes.is_empty() {
-        if debt.is_some_and(|d| d.kind == LegacyDebtKind::MissingObservedRecord) {
+        if matches!(prov.basis, Basis::PendingAttestation { .. }) {
+            return;
+        }
+        if grade.severity == Severity::Warning && debt.is_some_and(|d| d.kind == LegacyDebtKind::MissingObservedRecord) {
             state.debt_used.insert((prov.rule, prov.variant));
         } else {
             push_violation(
@@ -1018,6 +1059,7 @@ fn check_measured_basis<'a>(
     let mut any_clean_judgeable = false;
     let mut any_clean_adverse = false;
     let mut any_refused_different_adverse = false;
+    let mut any_anchored_attestation = false;
     let claim_kind = match isolation {
         Isolation::OneFactor => ClaimKind::OneFactor,
         Isolation::CombinedSet => ClaimKind::CombinedSet,
@@ -1054,6 +1096,13 @@ fn check_measured_basis<'a>(
             any_clean_judgeable = true;
             if rec.outcome.is_adverse() {
                 any_clean_adverse = true;
+                if shape_matches
+                    && rec.status == RecordStatus::Anchored
+                    && rec.has_complete_attestation()
+                    && state.verified.computed_shas.get(probe_id) == rec.fixture_sha256.as_ref()
+                {
+                    any_anchored_attestation = true;
+                }
             }
         } else if rec.control == Control::RefusedDifferentReason && rec.outcome.is_adverse() {
             any_refused_different_adverse = true;
@@ -1084,6 +1133,27 @@ fn check_measured_basis<'a>(
                 "grade ({:?}, Observed) is backed only by non-adverse probe outcomes; Tolerated/SilentSemanticLoss back Warning only — measure an adverse consumer outcome or downgrade to Warning",
                 grade.severity
             ),
+        );
+    }
+
+    if grade.severity == Severity::Error && grade.evidence == Evidence::Observed && !any_anchored_attestation {
+        push_violation(
+            &mut state.violations,
+            prov.rule,
+            prov.variant,
+            "I1-INCOMPLETE-ATTESTATION",
+            format!(
+                "probes {probes:?} include no verified local shape fixture with a clean adverse attestation carrying run_id, harness_version and fixture_sha256"
+            ),
+        );
+    }
+    if matches!(prov.basis, Basis::PendingAttestation { .. }) && any_anchored_attestation {
+        push_violation(
+            &mut state.violations,
+            prov.rule,
+            prov.variant,
+            "I1-STALE-INTERIM",
+            "a verified local fixture with a complete adverse attestation can now support Observed".to_string(),
         );
     }
 }
@@ -1366,7 +1436,9 @@ fn evidence_json_registry_is_well_formed() {
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let known_shapes: HashSet<String> = collect_live_grades().iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
-    let (violations, verified) = check_registry(&registry, Some(&known_shapes), root);
+    let (mut violations, verified) = check_registry(&registry, Some(&known_shapes), root);
+    let manifest = serde_json::from_str(RECORD_MANIFEST).expect("valid evidence record SHA-256 manifest");
+    violations.extend(check_record_manifest(&registry, &manifest));
     let summary = summarize_registry(&registry);
     println!("{summary}");
     assert!(violations.is_empty(), "evidence.json registry violations:\n{}", format_violations(&violations));
@@ -1551,7 +1623,7 @@ fn sample_registry() -> EvidenceRegistry {
                 fixture_sha256: Some("7040d0be0810f86cd9eac153915469478ebebe4344f2d3fdd5b6ab2c19fe4347".into()),
                 source_filename_sha256: None,
                 run_id: Some("synthetic-run-1".into()),
-                harness_version: None,
+                harness_version: Some("synthetic-harness-v1".into()),
             },
             EvidenceRecord {
                 id: "probe-tolerated".into(),
@@ -1672,6 +1744,83 @@ fn mutation_observed_error_pointing_at_wrong_shape_is_rejected() {
 }
 
 #[test]
+fn observed_error_requires_a_verified_anchor_and_complete_attestation() {
+    let grades = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let prov = [ProvenanceEntry {
+        rule: "FAKE-RULE",
+        variant: "default",
+        basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
+    }];
+    let registry = registry_subset(&["probe-adverse"]);
+    let valid = run_synthetic(&grades, &prov, &registry, &[]);
+    assert!(valid.is_empty(), "{valid:?}");
+
+    let assert_incomplete = |registry: &EvidenceRegistry| {
+        let violations = run_synthetic(&grades, &prov, registry, &[]);
+        assert!(
+            violations.iter().any(|v| v.rule == "FAKE-RULE" && v.variant == "default" && v.invariant == "I1-INCOMPLETE-ATTESTATION"),
+            "{violations:?}"
+        );
+    };
+
+    let mut external = registry.clone();
+    external.records[0].status = RecordStatus::AttestedExternal;
+    external.records[0].fixture_path = None;
+    assert_incomplete(&external);
+    for key in ["run_id", "harness_version", "fixture_sha256"] {
+        let mut record = serde_json::to_value(&registry.records[0]).unwrap();
+        record.as_object_mut().unwrap().remove(key).expect("complete record field");
+        let incomplete = EvidenceRegistry { schema_version: registry.schema_version, records: vec![serde_json::from_value(record).unwrap()] };
+        assert_incomplete(&incomplete);
+    }
+}
+
+#[test]
+fn record_manifest_rejects_deleted_and_replaced_attestation_fields() {
+    let mut registry = registry_subset(&["probe-adverse"]);
+    let record = &mut registry.records[0];
+    record.status = RecordStatus::AttestedExternal;
+    record.fixture_path = None;
+    assert!(record.has_complete_attestation());
+    let id = record.id.clone();
+    let manifest = BTreeMap::from([(id.clone(), record.record_sha256())]);
+    let baseline = serde_json::to_value(record).unwrap();
+    let valid = check_record_manifest(&registry, &manifest);
+    assert!(valid.is_empty(), "{valid:?}");
+    let assert_unpinned = |registry: &EvidenceRegistry, manifest: &BTreeMap<String, String>| {
+        let violations = check_record_manifest(registry, manifest);
+        assert!(violations.iter().any(|v| v.variant == id && v.invariant == "REG-RECORD-PIN"), "{violations:?}");
+    };
+    assert_unpinned(&registry, &BTreeMap::new());
+
+    for (key, replacement) in [
+        ("run_id", "another-run"),
+        ("harness_version", "synthetic-harness-v2"),
+        ("fixture_sha256", "d1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f94"),
+        ("consumer", "WordMac"),
+        ("outcome", "Tolerated"),
+    ] {
+        let mut changed = baseline.clone();
+        changed[key] = replacement.into();
+        registry.records[0] = serde_json::from_value(changed).unwrap();
+        assert!(registry.records[0].has_complete_attestation());
+        assert_unpinned(&registry, &manifest);
+
+        let mut changed = baseline.clone();
+        changed.as_object_mut().unwrap().remove(key).expect("complete record field");
+        match serde_json::from_value(changed) {
+            Ok(record) => {
+                registry.records[0] = record;
+                assert_unpinned(&registry, &manifest);
+            }
+            Err(err) => assert!(err.to_string().contains(key), "{err:?}"),
+        }
+    }
+    registry.records.clear();
+    assert_unpinned(&registry, &manifest);
+}
+
+#[test]
 fn mutation_probe_reused_by_two_shapes_with_one_factor_is_rejected() {
     let grades = [
         GradeEntry { rule: "RULE-A".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
@@ -1696,22 +1845,32 @@ fn mutation_probe_reused_by_two_shapes_with_one_factor_is_rejected() {
 #[test]
 fn mutation_probe_reused_by_two_shapes_with_combined_set_is_accepted() {
     let grades = [
-        GradeEntry { rule: "RULE-A".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
-        GradeEntry { rule: "RULE-B".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
+        GradeEntry { rule: "REL-TYPED".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
+        GradeEntry { rule: "REF-HEADER".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
     ];
     let prov = [
         ProvenanceEntry {
-            rule: "RULE-A",
+            rule: "REL-TYPED",
             variant: "default",
             basis: Basis::Measured { probes: &["probe-combined"], isolation: Isolation::CombinedSet, spec: None },
         },
         ProvenanceEntry {
-            rule: "RULE-B",
+            rule: "REF-HEADER",
             variant: "default",
             basis: Basis::Measured { probes: &["probe-combined"], isolation: Isolation::CombinedSet, spec: None },
         },
     ];
-    let vs = run_synthetic(&grades, &prov, &registry_subset(&["probe-combined"]), &[]);
+    let mut registry = registry_subset(&["probe-combined"]);
+    let record = &mut registry.records[0];
+    record.shape_key = "REL-TYPED::default".into();
+    record.combined_shapes = vec!["REF-HEADER::default".into()];
+    record.status = RecordStatus::Anchored;
+    let path = "corpus/calibration/13-rel-typed.docx";
+    let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+    record.fixture_path = Some(path.into());
+    record.fixture_sha256 = Some(sha256_hex(&bytes));
+    record.harness_version = Some("synthetic-harness-v1".into());
+    let vs = run_synthetic(&grades, &prov, &registry, &[]);
     assert!(vs.is_empty(), "{vs:?}");
 }
 
@@ -2177,46 +2336,34 @@ fn mutation_signed_or_whitespace_dates_are_rejected() {
 // Live-tree PROVENANCE bijection and LEGACY_DEBT table (non-gating reporting)
 // ---------------------------------------------------------------------------
 
+const fn pending_attestation(probes: &'static [&'static str], isolation: Isolation, spec: Option<&'static str>) -> Basis {
+    Basis::PendingAttestation { probes, isolation, spec }
+}
+
 const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Construction { kind: ConstructionKind::UnreadableContainer, why: "input bytes cannot be opened as a ZIP container" },
     },
-    ProvenanceEntry {
-        rule: "PKG-DUP-ENTRY",
-        variant: "default",
-        basis: Basis::Measured { probes: &["02-dup-entry"], isolation: Isolation::OneFactor, spec: None },
-    },
+    ProvenanceEntry { rule: "PKG-DUP-ENTRY", variant: "default", basis: pending_attestation(&["02-dup-entry"], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "PKG-CASE-COLLISION",
         variant: "default",
-        basis: Basis::Measured { probes: &["03-case-collision"], isolation: Isolation::OneFactor, spec: None },
+        basis: pending_attestation(&["03-case-collision"], Isolation::OneFactor, None),
     },
     ProvenanceEntry {
         rule: "PKG-NO-CONTENT-TYPES",
         variant: "default",
         basis: Basis::Construction { kind: ConstructionKind::MissingPackageManifest, why: "OPC package has no [Content_Types].xml manifest" },
     },
-    ProvenanceEntry {
-        rule: "PKG-NO-MAIN",
-        variant: "default",
-        basis: Basis::Measured { probes: &["05-no-main"], isolation: Isolation::OneFactor, spec: None },
-    },
-    ProvenanceEntry {
-        rule: "CT-UNDECLARED",
-        variant: "default",
-        basis: Basis::Measured { probes: &["06-ct-undeclared"], isolation: Isolation::OneFactor, spec: None },
-    },
-    ProvenanceEntry {
-        rule: "CT-MAIN-TYPE",
-        variant: "default",
-        basis: Basis::Measured { probes: &["07-ct-main-type"], isolation: Isolation::OneFactor, spec: None },
-    },
+    ProvenanceEntry { rule: "PKG-NO-MAIN", variant: "default", basis: pending_attestation(&["05-no-main"], Isolation::OneFactor, None) },
+    ProvenanceEntry { rule: "CT-UNDECLARED", variant: "default", basis: pending_attestation(&["06-ct-undeclared"], Isolation::OneFactor, None) },
+    ProvenanceEntry { rule: "CT-MAIN-TYPE", variant: "default", basis: pending_attestation(&["07-ct-main-type"], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "CT-DUP-MAIN",
         variant: "default",
-        basis: Basis::Measured { probes: &["small-valid-glossary-main-ct"], isolation: Isolation::CombinedSet, spec: Some("ECMA-376-1 §11.3.10") },
+        basis: pending_attestation(&["small-valid-glossary-main-ct"], Isolation::CombinedSet, Some("ECMA-376-1 §11.3.10")),
     },
     ProvenanceEntry { rule: "CT-DUP-DEFAULT", variant: "default", basis: Basis::Spec { citation: "OPC §7.2.3.2.1", tolerated_probes: &[] } },
     ProvenanceEntry { rule: "CT-DUP-OVERRIDE", variant: "default", basis: Basis::Spec { citation: "OPC §7.2.3.2.1", tolerated_probes: &[] } },
@@ -2238,11 +2385,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         variant: "default",
         basis: Basis::Construction { kind: ConstructionKind::UnparseableXml, why: "XML 1.0 §2.2 illegal character or numeric character reference" },
     },
-    ProvenanceEntry {
-        rule: "STRUCT-END-P",
-        variant: "default",
-        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.4.65") },
-    },
+    ProvenanceEntry { rule: "STRUCT-END-P", variant: "default", basis: pending_attestation(&[], Isolation::OneFactor, Some("ECMA-376-1 §17.4.65")) },
     ProvenanceEntry {
         rule: "MATH-PLACEMENT",
         variant: "default",
@@ -2266,12 +2409,12 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "MOVE-RANGE-COUNT",
         variant: "default",
-        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 Part 1 §17.13.5.24(a)") },
+        basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 Part 1 §17.13.5.24(a)")),
     },
     ProvenanceEntry {
         rule: "NOTE-PR-LISTING",
         variant: "default",
-        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.11.9") },
+        basis: pending_attestation(&[], Isolation::OneFactor, Some("ECMA-376-1 §17.11.9")),
     },
     ProvenanceEntry {
         rule: "NOTE-PR-DANGLING",
@@ -2286,28 +2429,16 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "HEADERSOURCE-PRESENT",
         variant: "default",
-        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 Part 1 §17.14.16(a)") },
+        basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 Part 1 §17.14.16(a)")),
     },
     ProvenanceEntry {
         rule: "CONTENTPART-TYPE",
         variant: "default",
-        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 Part 1 §17.3.3.2(a)") },
+        basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 Part 1 §17.3.3.2(a)")),
     },
-    ProvenanceEntry {
-        rule: "REL-DUP-ID",
-        variant: "default",
-        basis: Basis::Measured { probes: &["11-rel-dup-id"], isolation: Isolation::OneFactor, spec: None },
-    },
-    ProvenanceEntry {
-        rule: "REL-DANGLING",
-        variant: "default",
-        basis: Basis::Measured { probes: &["12-rel-dangling"], isolation: Isolation::OneFactor, spec: None },
-    },
-    ProvenanceEntry {
-        rule: "REL-TYPED",
-        variant: "default",
-        basis: Basis::Measured { probes: &["13-rel-typed"], isolation: Isolation::OneFactor, spec: None },
-    },
+    ProvenanceEntry { rule: "REL-DUP-ID", variant: "default", basis: pending_attestation(&["11-rel-dup-id"], Isolation::OneFactor, None) },
+    ProvenanceEntry { rule: "REL-DANGLING", variant: "default", basis: pending_attestation(&["12-rel-dangling"], Isolation::OneFactor, None) },
+    ProvenanceEntry { rule: "REL-TYPED", variant: "default", basis: pending_attestation(&["13-rel-typed"], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "REL-REF-MISSING",
         variant: "default",
@@ -2321,13 +2452,9 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "ID-COMMENT-DUP",
         variant: "default",
-        basis: Basis::Measured { probes: &["14-comment-dup"], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.13.4.2") },
+        basis: pending_attestation(&["14-comment-dup"], Isolation::OneFactor, Some("ECMA-376-1 §17.13.4.2")),
     },
-    ProvenanceEntry {
-        rule: "ID-COMMENT-REF",
-        variant: "default",
-        basis: Basis::Measured { probes: &["15-comment-ref"], isolation: Isolation::OneFactor, spec: None },
-    },
+    ProvenanceEntry { rule: "ID-COMMENT-REF", variant: "default", basis: pending_attestation(&["15-comment-ref"], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "ID-DOCPR-DUP",
         variant: "default",
@@ -2363,16 +2490,8 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         basis: Basis::Measured { probes: &["18-revision-dup"], isolation: Isolation::OneFactor, spec: None },
     },
     ProvenanceEntry { rule: "NOTE-DUP", variant: "default", basis: Basis::Spec { citation: "ECMA-376-1 §17.11.10", tolerated_probes: &[] } },
-    ProvenanceEntry {
-        rule: "REF-NOTE",
-        variant: "default",
-        basis: Basis::Measured { probes: &["19-note-ref"], isolation: Isolation::OneFactor, spec: None },
-    },
-    ProvenanceEntry {
-        rule: "REF-HEADER",
-        variant: "default",
-        basis: Basis::Measured { probes: &["20-header-ref"], isolation: Isolation::OneFactor, spec: None },
-    },
+    ProvenanceEntry { rule: "REF-NOTE", variant: "default", basis: pending_attestation(&["19-note-ref"], Isolation::OneFactor, None) },
+    ProvenanceEntry { rule: "REF-HEADER", variant: "default", basis: pending_attestation(&["20-header-ref"], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "REF-STYLE",
         variant: "default",
@@ -2419,7 +2538,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "PROP-DUP-NAME",
         variant: "default",
-        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: Some("MS-OI29500 §22.3.2.2(g)") },
+        basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 §22.3.2.2(g)")),
     },
     ProvenanceEntry {
         rule: "NUM-DANGLING",
@@ -2437,7 +2556,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "FLD-UNBALANCED",
         variant: "default",
-        basis: Basis::Measured { probes: &["22-fld-unbalanced"], isolation: Isolation::OneFactor, spec: Some("ECMA-376-1 §17.16.18") },
+        basis: pending_attestation(&["22-fld-unbalanced"], Isolation::OneFactor, Some("ECMA-376-1 §17.16.18")),
     },
     ProvenanceEntry {
         rule: "STRUCT-TC-NO-P",
@@ -2488,12 +2607,12 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "CT-MISMATCH",
         variant: "glossary",
-        basis: Basis::Measured { probes: &["small-valid-glossary-main-ct"], isolation: Isolation::CombinedSet, spec: Some("ECMA-376-1 §11.3.10") },
+        basis: pending_attestation(&["small-valid-glossary-main-ct"], Isolation::CombinedSet, Some("ECMA-376-1 §11.3.10")),
     },
     ProvenanceEntry {
         rule: "CT-MISMATCH",
         variant: "extension",
-        basis: Basis::Measured { probes: &["spelling-msword"], isolation: Isolation::CombinedSet, spec: Some("MS-DOCX §2.5") },
+        basis: pending_attestation(&["spelling-msword"], Isolation::CombinedSet, Some("MS-DOCX §2.5")),
     },
     ProvenanceEntry {
         rule: "MEDIA-MAGIC",
@@ -2516,489 +2635,417 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-main-document-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-main-document-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-forms-main-document-internal-attlist"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-forms-main-document-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-expa-main-document-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-expa-main-document-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document/external-public",
-        basis: Basis::Measured { probes: &["doctype-b4-main-document-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b4-main-document-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "settings/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-settings-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-settings-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "settings/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-forms-settings-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-settings-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "settings/external-system",
-        basis: Basis::Measured { probes: &["doctype-forms-settings-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-settings-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "settings/external-public",
-        basis: Basis::Measured { probes: &["doctype-b4-settings-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b4-settings-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-styles-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-styles-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-forms-styles-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-styles-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles/external-system",
-        basis: Basis::Measured { probes: &["doctype-forms-styles-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-styles-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles/external-public",
-        basis: Basis::Measured { probes: &["doctype-b4-styles-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b4-styles-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles-with-effects/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-styles-with-effects-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-styles-with-effects-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles-with-effects/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-forms-styles-with-effects-internal-attlist"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-forms-styles-with-effects-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles-with-effects/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-forms-styles-with-effects-external-system"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-forms-styles-with-effects-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "styles-with-effects/external-public",
-        basis: Basis::Measured {
-            probes: &["doctype-b4-styles-with-effects-external-public"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b4-styles-with-effects-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "font-table/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-font-table-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-font-table-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "font-table/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-forms-font-table-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-font-table-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "font-table/external-system",
-        basis: Basis::Measured { probes: &["doctype-forms-font-table-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-font-table-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "font-table/external-public",
-        basis: Basis::Measured { probes: &["doctype-b4-font-table-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b4-font-table-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "theme/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-theme-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-theme-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "theme/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-forms-theme-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-theme-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "theme/external-system",
-        basis: Basis::Measured { probes: &["doctype-forms-theme-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-theme-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "theme/external-public",
-        basis: Basis::Measured { probes: &["doctype-b4-theme-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b4-theme-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "numbering/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-numbering-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-numbering-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "numbering/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-forms-numbering-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-numbering-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "numbering/external-system",
-        basis: Basis::Measured { probes: &["doctype-forms-numbering-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-forms-numbering-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "numbering/external-public",
-        basis: Basis::Measured { probes: &["doctype-b4-numbering-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b4-numbering-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-header-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-header-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b1-header-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-header-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header/external-system",
-        basis: Basis::Measured { probes: &["doctype-b1-header-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-header-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-header-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-header-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-footer-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-footer-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b1-footer-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-footer-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer/external-system",
-        basis: Basis::Measured { probes: &["doctype-b1-footer-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-footer-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-footer-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-footer-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footnotes/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-footnotes-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-footnotes-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footnotes/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b1-footnotes-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-footnotes-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footnotes/external-system",
-        basis: Basis::Measured { probes: &["doctype-b1-footnotes-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-footnotes-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footnotes/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-footnotes-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-footnotes-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-endnotes-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-endnotes-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b1-endnotes-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-endnotes-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes/external-system",
-        basis: Basis::Measured { probes: &["doctype-b1-endnotes-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-endnotes-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-endnotes-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-endnotes-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-comments-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-comments-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b1-comments-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-comments-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments/external-system",
-        basis: Basis::Measured { probes: &["doctype-b1-comments-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-comments-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-comments-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-comments-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "glossary/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-glossary-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-glossary-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "glossary/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b1-glossary-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-glossary-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "glossary/external-system",
-        basis: Basis::Measured { probes: &["doctype-b1-glossary-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-glossary-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "glossary/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-glossary-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-glossary-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-chart-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-chart-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b1-chart-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-chart-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart/external-system",
-        basis: Basis::Measured { probes: &["doctype-b1-chart-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b1-chart-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-chart-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-chart-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-iso-custom-xml-item-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-iso-custom-xml-item-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-b1-custom-xml-item-internal-attlist"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b1-custom-xml-item-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-b1-custom-xml-item-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b1-custom-xml-item-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item/external-public",
-        basis: Basis::Measured {
-            probes: &["doctype-b3-custom-xml-item-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b3-custom-xml-item-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "core-properties/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-iso-core-properties-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-iso-core-properties-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "core-properties/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-b1-core-properties-internal-attlist"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b1-core-properties-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "core-properties/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-b1-core-properties-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b1-core-properties-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "core-properties/external-public",
-        basis: Basis::Measured {
-            probes: &["doctype-b3-core-properties-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b3-core-properties-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-extended/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-comments-extended-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-comments-extended-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-extended/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-comments-extended-internal-attlist"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b2a-comments-extended-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-extended/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-comments-extended-external-system"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b2a-comments-extended-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-extended/external-public",
-        basis: Basis::Measured {
-            probes: &["doctype-b3-comments-extended-external-public"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b3-comments-extended-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-ids/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-comments-ids-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-comments-ids-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-ids/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b2a-comments-ids-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-comments-ids-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-ids/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-comments-ids-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-comments-ids-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-ids/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-comments-ids-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-comments-ids-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "people/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-closure-people-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-closure-people-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "people/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b2a-people-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-people-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "people/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-people-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-people-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "people/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-people-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-people-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "diagram-data/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-diagram-data-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-diagram-data-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "diagram-data/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b2b-diagram-data-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2b-diagram-data-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "diagram-data/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2b-diagram-data-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2b-diagram-data-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "diagram-data/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-diagram-data-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-diagram-data-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "label-info/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-label-info-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-closure-label-info-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "label-info/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b2a-label-info-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-label-info-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "label-info/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-label-info-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-label-info-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
@@ -3008,23 +3055,17 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "web-extension/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-web-extension-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-web-extension-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "web-extension/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-web-extension-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b2a-web-extension-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "web-extension/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-web-extension-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-web-extension-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
@@ -3142,31 +3183,27 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "package-rels/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-package-rels-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-package-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "package-rels/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-iso-package-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-package-rels-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "package-rels/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-package-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-package-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "package-rels/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-package-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-package-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document-rels/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-iso-main-document-rels-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-iso-main-document-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
@@ -3176,176 +3213,132 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document-rels/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-main-document-rels-external-system"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b2a-main-document-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document-rels/external-public",
-        basis: Basis::Measured {
-            probes: &["doctype-b3-main-document-rels-external-public"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b3-main-document-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart-rels/internal-entity",
-        basis: Basis::Measured { probes: &["doctype-iso-chart-rels-internal-entity"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-chart-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart-rels/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-iso-chart-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-iso-chart-rels-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart-rels/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-chart-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-chart-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "chart-rels/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-chart-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-chart-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item-rels/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-iso-custom-xml-item-rels-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-iso-custom-xml-item-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item-rels/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-iso-custom-xml-item-rels-internal-attlist"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-iso-custom-xml-item-rels-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item-rels/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-custom-xml-item-rels-external-system"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b2a-custom-xml-item-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item-rels/external-public",
-        basis: Basis::Measured {
-            probes: &["doctype-b3-custom-xml-item-rels-external-public"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-b3-custom-xml-item-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header-rels/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-header-rels-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-header-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header-rels/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b2a-header-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-header-rels-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header-rels/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-header-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-header-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "header-rels/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-header-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-header-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer-rels/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-footer-rels-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-footer-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer-rels/internal-attlist",
-        basis: Basis::Measured { probes: &["doctype-b2a-footer-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-footer-rels-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer-rels/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-footer-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-footer-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footer-rels/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-footer-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-footer-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes-rels/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-endnotes-rels-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-endnotes-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes-rels/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-endnotes-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b2a-endnotes-rels-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes-rels/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-endnotes-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-endnotes-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "endnotes-rels/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-endnotes-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-endnotes-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-rels/internal-entity",
-        basis: Basis::Measured {
-            probes: &["doctype-closure-comments-rels-internal-entity"],
-            isolation: Isolation::OneFactor,
-            spec: Some("OPC §9.1.2"),
-        },
+        basis: pending_attestation(&["doctype-closure-comments-rels-internal-entity"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-rels/internal-attlist",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-comments-rels-internal-attlist"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b2a-comments-rels-internal-attlist"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-rels/external-system",
-        basis: Basis::Measured { probes: &["doctype-b2a-comments-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b2a-comments-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "comments-rels/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-comments-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-comments-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
@@ -3365,14 +3358,12 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footnotes-rels/external-system",
-        basis: Basis::Measured {
-            probes: &["doctype-b2a-footnotes-rels-external-system"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2")
-        },
+        basis: pending_attestation(&["doctype-b2a-footnotes-rels-external-system"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "footnotes-rels/external-public",
-        basis: Basis::Measured { probes: &["doctype-b3-footnotes-rels-external-public"], isolation: Isolation::OneFactor, spec: Some("OPC §9.1.2") },
+        basis: pending_attestation(&["doctype-b3-footnotes-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
 ];
 
@@ -3464,54 +3455,6 @@ const LEGACY_DEBT: &[LegacyDebtEntry] = &[
         added: "2026-11-30",
         kind: LegacyDebtKind::ErrorOnSpec,
         reason: "audit §4A #11: reclassified from ByConstruction to MsDocumented (OPC §7.2.3.2.1); PR3 measure or downgrade",
-    },
-    LegacyDebtEntry {
-        rule: "STRUCT-END-P",
-        variant: "default",
-        tracking_issue: "#8079",
-        added: "2026-11-30",
-        kind: LegacyDebtKind::MissingObservedRecord,
-        reason: "audit §4A #12: Error/Observed missing EVIDENCE.md record (fixture 32/33); PR2 backfill",
-    },
-    LegacyDebtEntry {
-        rule: "MOVE-RANGE-COUNT",
-        variant: "default",
-        tracking_issue: "#8079",
-        added: "2026-11-30",
-        kind: LegacyDebtKind::MissingObservedRecord,
-        reason: "audit §4A #13: Error/Observed missing EVIDENCE.md record (Batch b6 + Batch Mac-2); PR2 backfill",
-    },
-    LegacyDebtEntry {
-        rule: "NOTE-PR-LISTING",
-        variant: "default",
-        tracking_issue: "#8079",
-        added: "2026-11-30",
-        kind: LegacyDebtKind::MissingObservedRecord,
-        reason: "audit §4A #14: Error/Observed missing EVIDENCE.md record (Batch b6 + Batch Mac-2); PR2 backfill",
-    },
-    LegacyDebtEntry {
-        rule: "HEADERSOURCE-PRESENT",
-        variant: "default",
-        tracking_issue: "#8079",
-        added: "2026-11-30",
-        kind: LegacyDebtKind::MissingObservedRecord,
-        reason: "audit §4A #15: Error/Observed missing EVIDENCE.md record (Batch b6); PR2 backfill",
-    },
-    LegacyDebtEntry {
-        rule: "CONTENTPART-TYPE",
-        variant: "default",
-        tracking_issue: "#8079",
-        added: "2026-11-30",
-        kind: LegacyDebtKind::MissingObservedRecord,
-        reason: "audit §4A #16: Error/Observed missing EVIDENCE.md record (Batch b6); PR2 backfill",
-    },
-    LegacyDebtEntry {
-        rule: "PROP-DUP-NAME",
-        variant: "default",
-        tracking_issue: "#8079",
-        added: "2026-11-30",
-        kind: LegacyDebtKind::MissingObservedRecord,
-        reason: "audit §4A #17: Error/Observed missing EVIDENCE.md record (Batch 5); PR2 backfill",
     },
     LegacyDebtEntry {
         rule: "MEDIA-MAGIC",
@@ -3736,13 +3679,36 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     let grades = collect_live_grades();
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let violations = check_grades(&grades, PROVENANCE, &registry, LEGACY_DEBT, root);
+    let mut violations = check_grades(&grades, PROVENANCE, &registry, LEGACY_DEBT, root);
+    let manifest = serde_json::from_str(RECORD_MANIFEST).expect("valid evidence record SHA-256 manifest");
+    violations.extend(check_record_manifest(&registry, &manifest));
     let reg_summary = summarize_registry(&registry);
     let debt_report = summarize_debt(&grades, PROVENANCE, LEGACY_DEBT);
     println!("{reg_summary}");
     println!("{debt_report}");
     assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
     assert_eq!(PROVENANCE.len(), grades.len());
+}
+
+#[test]
+fn observed_error_cannot_use_a_missing_record_waiver() {
+    let registry = registry_subset(&["probe-adverse"]);
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let provenance = [ProvenanceEntry {
+        rule: "PKG-NOT-ZIP",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: None },
+    }];
+    let debt = [LegacyDebtEntry {
+        rule: "PKG-NOT-ZIP",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::MissingObservedRecord,
+        reason: "empty legacy probe list",
+    }];
+    let violations = run_synthetic(&grades, &provenance, &registry, &debt);
+    assert!(violations.iter().any(|v| v.rule == "PKG-NOT-ZIP" && v.variant == "default" && v.invariant == "I1-EMPTY-PROBES"), "{violations:?}");
 }
 
 #[test]

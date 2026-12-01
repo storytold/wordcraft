@@ -269,7 +269,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
         collections: "field.bytes*1,field.entries*1";
         scope: "original prolog of every XML and relationships part, independent of ownership and profile; grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations retain Error severity with ByConstruction evidence pending complete attestations. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -7226,7 +7226,7 @@ mod budget_tests {
     }
 
     /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
-    /// Error/Observed evidence for relationships-part XML-DOCTYPE findings, even when one header
+    /// Error/ByConstruction evidence for relationships-part XML-DOCTYPE findings, even when one header
     /// entry is visible in the examined prefix.
     #[test]
     fn xml_doctype_incomplete_discovery_rels_owner_grades_warning_by_construction() {
@@ -7266,11 +7266,11 @@ mod budget_tests {
         let finding = doctype_finding(&capped);
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-        // Control: the same package under complete discovery grades Error/Observed.
+        // Control: the same package under complete discovery grades Error/ByConstruction.
         let full = validate_bytes_limited(&truncated_entries_zip, Limits::default());
         assert_eq!(full.verdict, Verdict::Fail, "complete discovery control should Fail: {full:?}");
         let finding = doctype_finding(&full);
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
 
         // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
         // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
@@ -7298,11 +7298,11 @@ mod budget_tests {
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
 
         // Control: with complete central-directory discovery, the duplicate is unrelated (`word/pad.xml`),
-        // so `word/header1.xml` is uniquely resolved and grades Error/Observed.
+        // so `word/header1.xml` is uniquely resolved and grades Error/ByConstruction.
         let full_dir = validate_bytes_limited(&truncated_dir_zip, Limits::default());
         assert_eq!(full_dir.verdict, Verdict::Fail, "complete directory control should Fail: {full_dir:?}");
         let finding = doctype_finding(&full_dir);
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
 
         // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
         // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).

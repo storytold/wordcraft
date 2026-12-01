@@ -52,6 +52,15 @@ impl Deref for Report {
 
 impl fmt::Debug for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        observation_contract! {
+            rules: "-";
+            collections: "field.checks_run*1,field.coverage_notes*1,field.findings*1";
+            scope: "finalized validation report";
+            loss: "no additional collection or loss";
+            fallback: "preserve all finalized fields";
+            package_loss: "independent";
+        }
+
         f.debug_struct("Report")
             .field("verdict", &self.verdict)
             .field("findings", &self.findings)
@@ -63,6 +72,15 @@ impl fmt::Debug for Report {
 
 impl Serialize for Report {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.checks_run*1,field.coverage_notes*1,field.findings*1";
+            scope: "finalized validation report";
+            loss: "no additional collection or loss";
+            fallback: "preserve all finalized fields";
+            package_loss: "independent";
+        }
+
         let mut report = serializer.serialize_struct("Report", 4)?;
         report.serialize_field("verdict", &self.verdict)?;
         report.serialize_field("findings", &self.findings)?;
@@ -179,21 +197,21 @@ pub(crate) const XML_DOCTYPE_ID: &str = "XML-DOCTYPE";
 pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
 /// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
 /// corruption banner.
-pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `PKG-CASE-COLLISION`: two part names differ only by ASCII case. Observed: view-only banner.
-pub(crate) const PKG_CASE_COLLISION: RuleSpec = RuleSpec { id: "PKG-CASE-COLLISION", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const PKG_CASE_COLLISION: RuleSpec = RuleSpec { id: "PKG-CASE-COLLISION", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `PKG-NO-CONTENT-TYPES`: `[Content_Types].xml` is missing.
 pub(crate) const PKG_NO_CONTENT_TYPES: RuleSpec =
     RuleSpec { id: "PKG-NO-CONTENT-TYPES", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
 /// `PKG-NO-MAIN`: no `officeDocument` relationship, or its target is absent. Observed: Word web
 /// refuses.
-pub(crate) const PKG_NO_MAIN: RuleSpec = RuleSpec { id: "PKG-NO-MAIN", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const PKG_NO_MAIN: RuleSpec = RuleSpec { id: "PKG-NO-MAIN", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CT-UNDECLARED`: a part has no effective content type. Observed: view-only corruption banner.
-pub(crate) const CT_UNDECLARED: RuleSpec = RuleSpec { id: "CT-UNDECLARED", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const CT_UNDECLARED: RuleSpec = RuleSpec { id: "CT-UNDECLARED", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CT-MAIN-TYPE`: the main part's effective content type is not one of the WordprocessingML main
 /// types (document, template, or a macro-enabled variant).
 /// Observed: Word web refuses.
-pub(crate) const CT_MAIN_TYPE: RuleSpec = RuleSpec { id: "CT-MAIN-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const CT_MAIN_TYPE: RuleSpec = RuleSpec { id: "CT-MAIN-TYPE", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CT-DUP-DEFAULT`: two Default entries for one extension (case-insensitive), OPC §7.2.3.2.1.
 pub(crate) const CT_DUP_DEFAULT: RuleSpec = RuleSpec { id: "CT-DUP-DEFAULT", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `CT-DUP-OVERRIDE`: two Override entries for one part name (case-insensitive), OPC §7.2.3.2.1.
@@ -208,12 +226,12 @@ pub(crate) const XML_UNDECLARED_PREFIX: RuleSpec =
 /// `XML-INVALID-CHAR`: a part contains a character illegal in XML 1.0, or a reference to one.
 pub(crate) const XML_INVALID_CHAR: RuleSpec = RuleSpec { id: "XML-INVALID-CHAR", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
 /// `REL-DUP-ID`: the same `Id` twice within one `.rels` part. Observed: view-only banner.
-pub(crate) const REL_DUP_ID: RuleSpec = RuleSpec { id: "REL-DUP-ID", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const REL_DUP_ID: RuleSpec = RuleSpec { id: "REL-DUP-ID", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `REL-DANGLING`: an internal relationship target is not in the package. Observed: Word web opens
 /// in editing mode with the referenced content lost.
-pub(crate) const REL_DANGLING: RuleSpec = RuleSpec { id: "REL-DANGLING", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const REL_DANGLING: RuleSpec = RuleSpec { id: "REL-DANGLING", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `REL-TYPED`: a header/footer/image relationship targets the wrong content type. Observed.
-pub(crate) const REL_TYPED: RuleSpec = RuleSpec { id: "REL-TYPED", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const REL_TYPED: RuleSpec = RuleSpec { id: "REL-TYPED", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `REL-REF-MISSING`: an `r:id`/`r:embed`/`r:link` value has no relationship in the part's own
 /// `.rels` (the element-side counterpart of `REL-DANGLING`).
 pub(crate) const REL_REF_MISSING: RuleSpec = RuleSpec { id: "REL-REF-MISSING", severity: Severity::Error, evidence: Evidence::Inferred };
@@ -227,14 +245,14 @@ pub(crate) const CT_MISMATCH: RuleSpec = RuleSpec { id: "CT-MISMATCH", severity:
 /// `CT-DUP-MAIN`: more than one part carries the package's main-document content type. Observed:
 /// the same 2026-11-06 corpus defect (a main-typed glossary part beside the real main part), which
 /// Word for the web refused as corrupt.
-pub(crate) const CT_DUP_MAIN: RuleSpec = RuleSpec { id: "CT-DUP-MAIN", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const CT_DUP_MAIN: RuleSpec = RuleSpec { id: "CT-DUP-MAIN", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `ID-COMMENT-DUP`: duplicate `w:comment` ids. Observed: Word web opens in Reading View and
 /// refuses editing. ECMA-376 §17.13.4.2 defines collapse semantics the web consumer does not
 /// follow.
-pub(crate) const ID_COMMENT_DUP: RuleSpec = RuleSpec { id: "ID-COMMENT-DUP", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const ID_COMMENT_DUP: RuleSpec = RuleSpec { id: "ID-COMMENT-DUP", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `ID-COMMENT-REF`: a `w:commentReference` with no matching `w:comment`. Observed: web shows the
 /// "Document corrupted" view-only banner.
-pub(crate) const ID_COMMENT_REF: RuleSpec = RuleSpec { id: "ID-COMMENT-REF", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const ID_COMMENT_REF: RuleSpec = RuleSpec { id: "ID-COMMENT-REF", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `ID-DOCPR-DUP`: duplicate `wp:docPr` ids. Conflicting observations: Word web tolerates the
 /// shape (both pictures render), while desktop field reports of refusal exist (shape-dependent),
 /// so it is a Warning.
@@ -263,9 +281,9 @@ pub(crate) const ID_REVISION_DUP: RuleSpec = RuleSpec { id: "ID-REVISION-DUP", s
 pub(crate) const NOTE_DUP: RuleSpec = RuleSpec { id: "NOTE-DUP", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `REF-NOTE`: a note reference with no note definition. Observed: Word web opens and the footnote
 /// renders as a phantom — mark present, pane entry present, body empty.
-pub(crate) const REF_NOTE: RuleSpec = RuleSpec { id: "REF-NOTE", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const REF_NOTE: RuleSpec = RuleSpec { id: "REF-NOTE", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `REF-HEADER`: a header/footer reference with no matching relationship. Observed: editing refused.
-pub(crate) const REF_HEADER: RuleSpec = RuleSpec { id: "REF-HEADER", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const REF_HEADER: RuleSpec = RuleSpec { id: "REF-HEADER", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `REF-STYLE`: a style reference with no matching style. Observed (web): tolerated, Warning.
 pub(crate) const REF_STYLE: RuleSpec = RuleSpec { id: "REF-STYLE", severity: Severity::Warning, evidence: Evidence::Observed };
 /// `STYLE-DUP-ID`: the same styleId on two `w:style` definitions in one styles part
@@ -290,7 +308,7 @@ pub(crate) const STYLE_ID_LENGTH: RuleSpec = RuleSpec { id: "STYLE-ID-LENGTH", s
 pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", severity: Severity::Warning, evidence: Evidence::Observed };
 /// `PROP-DUP-NAME`: the same custom-property name twice in `docProps/custom.xml`, compared
 /// case-insensitively (ECMA-376 §22.3; MS-OI29500 §22.3.2.2(g)).
-pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
 /// duplicate definition. Inferred (the compare/merge residue class).
 pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
@@ -298,12 +316,12 @@ pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severit
 pub(crate) const COMMENTEX_LINK: RuleSpec = RuleSpec { id: "COMMENTEX-LINK", severity: Severity::Warning, evidence: Evidence::Inferred };
 /// `FLD-UNBALANCED`: unbalanced field characters within one story part. Observed: Word web refuses
 /// editing.
-pub(crate) const FLD_UNBALANCED: RuleSpec = RuleSpec { id: "FLD-UNBALANCED", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const FLD_UNBALANCED: RuleSpec = RuleSpec { id: "FLD-UNBALANCED", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `STRUCT-TC-NO-P`: a table cell with no block-level content (ECMA-376 Part 1 §17.4.65).
 pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", severity: Severity::Error, evidence: Evidence::Inferred };
 /// `STRUCT-END-P`: a nonempty main-part cell whose last block is a nested table rather than a
 /// paragraph (ECMA-376 Part 1 §17.4.65).
-pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `MATH-PLACEMENT`: math elements where Word refuses them (MS-OI29500 Part 1 §22.1.2.77/78).
 pub(crate) const MATH_PLACEMENT: RuleSpec = RuleSpec { id: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `COMMENT-RANGE-COUNT`: more than 32,767 comment ranges in the document (MS-OI29500 Part 1
@@ -315,10 +333,11 @@ pub(crate) const PROTECTION_PASSWORD: RuleSpec =
     RuleSpec { id: "PROTECTION-PASSWORD", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 /// `HEADERSOURCE-PRESENT`: `w:headerSource` under `w:mailMerge` in settings (MS-OI29500 Part 1
 /// §17.14.16 note (a)).
-pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const HEADERSOURCE_PRESENT: RuleSpec =
+    RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CONTENTPART-TYPE`: `w:contentPart` whose target content type is not `text/xml` (MS-OI29500
 /// Part 1 §17.3.3.2 note (a)).
-pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `BOOKMARK-COUNT`: more than 16,380 bookmarks with `w:uiCompat97to2003` (MS-OI29500 Part 1
 /// §17.13.6 note (b)).
 pub(crate) const BOOKMARK_COUNT: RuleSpec = RuleSpec { id: "BOOKMARK-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
@@ -327,10 +346,10 @@ pub(crate) const BOOKMARK_COUNT: RuleSpec = RuleSpec { id: "BOOKMARK-COUNT", sev
 pub(crate) const PERM_COUNT: RuleSpec = RuleSpec { id: "PERM-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
 /// `MOVE-RANGE-COUNT`: more than 32,751 moveFrom/moveTo ranges with `w:uiCompat97to2003`
 /// (MS-OI29500 Part 1 §17.13.5.24 note (a)).
-pub(crate) const MOVE_RANGE_COUNT: RuleSpec = RuleSpec { id: "MOVE-RANGE-COUNT", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const MOVE_RANGE_COUNT: RuleSpec = RuleSpec { id: "MOVE-RANGE-COUNT", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `NOTE-PR-LISTING`: a special footnote/endnote whose id no `footnotePr` / `endnotePr` lists
 /// (ECMA-376 Part 1 §17.11.9).
-pub(crate) const NOTE_PR_LISTING: RuleSpec = RuleSpec { id: "NOTE-PR-LISTING", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const NOTE_PR_LISTING: RuleSpec = RuleSpec { id: "NOTE-PR-LISTING", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `NOTE-PR-DANGLING`: a `footnotePr` / `endnotePr` listing names an undefined note id.
 pub(crate) const NOTE_PR_DANGLING: RuleSpec = RuleSpec { id: "NOTE-PR-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
 /// `STRUCT-DELTEXT`: a `w:t` inside `w:del`, or a `w:delText` outside one.
@@ -416,10 +435,10 @@ pub(crate) const XML_MALFORMED_REACHABLE: SiteGrade = SiteGrade { rule: "XML-MAL
 /// `XML-MALFORMED` in an unreferenced XML part (Word for the web opens clean; `09-xml-malformed-unused`).
 pub(crate) const XML_MALFORMED_UNUSED: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Warning, evidence: Evidence::Observed };
 /// `CT-MISMATCH` on the `glossaryDocument` pairing (observed 2026-11-06).
-pub(crate) const CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `CT-MISMATCH` on the three MS-DOCX extension pairings (`commentsExtended`, `commentsIds`, `people`)
 /// backed by the combined A/B probe (`spelling-msword.docx` vs `spelling-ooxml.docx`).
-pub(crate) const CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::Observed };
+pub(crate) const CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `MEDIA-MAGIC` Warning branch: unused media mismatches and usable alternate raster encodings
 /// (downgraded to `Inferred` until target selection is one predicate over resolved relationship
 /// state).
@@ -449,7 +468,7 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
 const _: usize = RULES.len() + SITE_GRADES.len();
 
 /// Every named part role in the 35-role × 4-form `XML-DOCTYPE` grading matrix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DoctypeRole {
     // Non-relationships roles (26)
     MainDocument,
@@ -493,7 +512,7 @@ pub(crate) enum DoctypeRole {
 /// The four measured `DOCTYPE` declaration forms in [`DOCTYPE_CELLS`].
 /// `DoctypeForm::Other` (e.g. bare `<!DOCTYPE root>`) is outside the measured matrix and routes
 /// through [`XML_DOCTYPE_UNMEASURED`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DoctypeFormKey {
     InternalEntity,
     InternalAttlist,
@@ -546,7 +565,7 @@ impl DoctypeCell {
 }
 
 const fn doctype_adverse(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
-    DoctypeCell { role, form, disposition: DoctypeDisposition::MeasuredAdverse, severity: Severity::Error, evidence: Evidence::Observed }
+    DoctypeCell { role, form, disposition: DoctypeDisposition::MeasuredAdverse, severity: Severity::Error, evidence: Evidence::ByConstruction }
 }
 
 const fn doctype_tolerated(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeCell {
@@ -1050,16 +1069,16 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for cell in DOCTYPE_CELLS {
             let key = (cell.role(), cell.form());
-            assert!(seen.insert(key), "duplicate DOCTYPE_CELLS entry {key:?}");
+            assert!(seen.insert(key), "duplicate DOCTYPE_CELLS entry {} / {}", key.0 as u8, key.1 as u8);
             let expected = match cell.disposition() {
-                DoctypeDisposition::MeasuredAdverse => (Severity::Error, Evidence::Observed),
+                DoctypeDisposition::MeasuredAdverse => (Severity::Error, Evidence::ByConstruction),
                 DoctypeDisposition::MeasuredTolerated | DoctypeDisposition::UnmeasuredInterim => (Severity::Warning, Evidence::ByConstruction),
             };
-            assert_eq!((cell.severity(), cell.evidence()), expected, "{key:?}");
+            assert_eq!((cell.severity(), cell.evidence()), expected, "{} / {}", key.0 as u8, key.1 as u8);
         }
         for role in doctype_roles() {
             for form in doctype_forms() {
-                assert!(seen.contains(&(role, form)), "missing DOCTYPE_CELLS entry {role:?}/{form:?}");
+                assert!(seen.contains(&(role, form)), "missing DOCTYPE_CELLS entry {} / {}", role as u8, form as u8);
             }
         }
     }
@@ -1122,7 +1141,7 @@ mod tests {
 
         let orig_main = resolve_doctype_cell(DOCTYPE_CELLS, main_role, scan::DoctypeForm::InternalEntity).unwrap();
         let orig_layout = resolve_doctype_cell(DOCTYPE_CELLS, layout_role, scan::DoctypeForm::InternalEntity).unwrap();
-        assert_eq!((orig_main.severity(), orig_main.evidence()), (Severity::Error, Evidence::Observed));
+        assert_eq!((orig_main.severity(), orig_main.evidence()), (Severity::Error, Evidence::ByConstruction));
         assert_eq!((orig_layout.severity(), orig_layout.evidence()), (Severity::Warning, Evidence::ByConstruction));
 
         let transplanted: Vec<DoctypeCell> = DOCTYPE_CELLS
@@ -1140,7 +1159,7 @@ mod tests {
         let flipped_main = resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::InternalEntity).unwrap();
         let flipped_layout = resolve_doctype_cell(&transplanted, layout_role, scan::DoctypeForm::InternalEntity).unwrap();
         assert_eq!((flipped_main.severity(), flipped_main.evidence()), (Severity::Warning, Evidence::ByConstruction));
-        assert_eq!((flipped_layout.severity(), flipped_layout.evidence()), (Severity::Error, Evidence::Observed));
+        assert_eq!((flipped_layout.severity(), flipped_layout.evidence()), (Severity::Error, Evidence::ByConstruction));
         assert!(resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::Other).is_none());
     }
 }
