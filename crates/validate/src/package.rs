@@ -43,6 +43,10 @@ pub(crate) const COMMENTS_IDS_CONTENT_TYPE: &str = "application/vnd.openxmlforma
 pub(crate) const FOOTNOTES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml";
 /// The endnotes part's content type.
 pub(crate) const ENDNOTES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml";
+/// Transitional WordprocessingML numbering relationship.
+pub(crate) const NUMBERING_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+/// Transitional package custom-properties relationship.
+pub(crate) const CUSTOM_PROPERTIES_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
 /// The numbering part's content type.
 pub(crate) const NUMBERING_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 /// The styles part's content type.
@@ -101,6 +105,31 @@ pub(crate) struct ContentTypes {
 }
 
 impl ContentTypes {
+    /// Require a complete manifest and a unique effective declaration for a related part.
+    pub(crate) fn establishes(&self, part: &str, expected: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.incomplete*1,field.overrides*1";
+            scope: "the selected part's override or effective extension default";
+            loss: "incomplete manifest or duplicate effective declarations";
+            fallback: "an ambiguous declaration cannot establish the part's type";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if self.incomplete || self.dup_overrides.contains(&part) {
+            return false;
+        }
+        if let Some(actual) = self.overrides.get(&part) {
+            return actual.eq_ignore_ascii_case(expected);
+        }
+        let Some((_, extension)) = part.rsplit_once('.') else { return false };
+        if self.dup_defaults.contains(extension) {
+            return false;
+        }
+        self.defaults.get(extension).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+    }
+
     /// The effective content type of `part` (a package path, leading `/` ignored).
     pub fn of(&self, part: &str) -> Option<&str> {
         observation_contract! {
@@ -648,6 +677,9 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
 fn is_xml_relationship_kind(kind: &str) -> bool {
+    if kind == CUSTOM_PROPERTIES_REL {
+        return true;
+    }
     relationship_kind(kind).is_some_and(|kind| {
         matches!(
             kind,

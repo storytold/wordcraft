@@ -312,3 +312,27 @@ checker verifies the pairing (CT-MISMATCH, Error, observed — this row).
 The corpus was regenerated; MANIFEST.md carries the fixed hashes.
 
 The remaining nine stress files have not yet been shown to this consumer.
+
+## NUM-MARK-FINAL-PICTURE-BULLETS — Windows desktop open refusal
+
+[Issue #8261](https://github.com/storytold/wordcraft/issues/8261), filed
+2026-12-01, records verified Windows desktop oracle runs from transplant
+bisection batches 35–41. Each file was opened in a fresh Word instance and
+each batch had a clean control. The public issue does not specify the
+exact Windows Word build. Refusals returned HResult `0x800A16A0` and
+“The file appears to be corrupted.” The original opened in Word for Mac.
+
+| Verified probe | Windows open outcome |
+|---|---|
+| Original with seven picture-bullet elements and Boolean `_MarkAsFinal=true` | Refused |
+| Original after removing custom properties, clearing the part, or setting the flag to false | Opened |
+| Clean package with two picture bullets and wired Boolean true, with or without level references to the picture bullets | Refused |
+| Clean package with the original seven-bullet numbering part and wired Boolean true | Refused |
+| Clean package with one picture bullet and wired Boolean true | Opened |
+| Clean package with two or seven picture bullets and no flag | Opened |
+| Custom-properties part containing Boolean true with no package relationship | Opened |
+
+The Windows refusal supports the Error/Observed grade for the combination.
+The regression packages in `tests/it/mark_final_picture_bullets.rs` are
+original synthetic OOXML assembled in memory from the issue's shape using
+the crate's test builder, under the repository licence.

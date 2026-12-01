@@ -378,6 +378,10 @@ pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", sever
 /// "case-insensitive unique name"). Batch 5: Word for the web showed
 /// the corruption banner — Error grade.
 pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::Observed };
+/// `NUM-MARK-FINAL-PICTURE-BULLETS`: Mark-as-Final with two or more picture bullets.
+/// Word for Windows refused this combination in the #8261 oracle measurements.
+pub(crate) const NUM_MARK_FINAL_PICTURE_BULLETS: RuleSpec =
+    RuleSpec { id: "NUM-MARK-FINAL-PICTURE-BULLETS", severity: Severity::Error, evidence: Evidence::Observed };
 /// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
 /// duplicate definition. Inferred (the compare/merge residue class).
 pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
@@ -549,6 +553,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     STYLE_ID_LENGTH,
     FONT_DUP_NAME,
     PROP_DUP_NAME,
+    NUM_MARK_FINAL_PICTURE_BULLETS,
     NUM_DANGLING,
     COMMENTEX_LINK,
     FLD_UNBALANCED,
@@ -827,6 +832,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
+    check_mark_final_picture_bullets(pkg, &xml, acc);
     if !pkg.roots_ambiguous {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -3560,6 +3566,149 @@ fn find_by_type<'a>(pkg: &'a Package, ct: &str) -> Resolution<&'a package::Entry
         return Resolution::Ambiguous("multiple content-type candidates compete");
     }
     Resolution::discovered(first, !discovery_unavailable(pkg, None))
+}
+
+/// Check the package-level flag against the main document's numbering part.
+fn check_mark_final_picture_bullets(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "-";
+        scope: "the package's related and typed custom properties and the main document's related and typed numbering";
+        loss: "unavailable or competing source identities, unreadable typed property, or incomplete numbering XML";
+        fallback: "withhold on unestablished evidence and mark Incomplete; an established negative flag excludes the measured combination";
+        package_loss: "independent";
+    }
+
+    if let Err(reason) = check_mark_final_picture_bullets_inner(pkg, xml, acc) {
+        acc.note(format!("NUM-MARK-FINAL-PICTURE-BULLETS was skipped because {reason}"));
+        acc.set_incomplete();
+    }
+}
+
+fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> Result<(), &'static str> {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "parser.parse_mark_as_final*1,parser.parse_multiple_picture_bullets*1";
+        scope: "join the established Boolean custom property with the main numbering part's complete picture-bullet count";
+        loss: "unknown or ambiguous role selection; missing, malformed or budget-truncated source XML";
+        fallback: "withhold on evidence loss; register completed evaluations only";
+        package_loss: "independent";
+    }
+
+    let custom = established_role_part(pkg, xml, "_rels/.rels", package::CUSTOM_PROPERTIES_REL, package::CUSTOM_PROPERTIES_CONTENT_TYPE);
+    let mark_as_final = match custom {
+        Resolution::One(entry) => {
+            let text = established_role_xml(xml, entry).ok_or("custom-properties XML was not fully examined")?;
+            let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+            scan::parse_mark_as_final(text, &mut guard).ok_or("the _MarkAsFinal property could not be established")?
+        }
+        Resolution::Absent => false,
+        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason),
+    };
+    if !mark_as_final {
+        acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
+        return Ok(());
+    }
+
+    let main = match &pkg.main {
+        Resolution::One(main) if !part_identity_competes(pkg, main) => main,
+        _ => return Err("the main document identity could not be established"),
+    };
+    let numbering = established_role_part(pkg, xml, &rels_part_name(main), package::NUMBERING_REL, package::NUMBERING_CONTENT_TYPE);
+    let entry = match numbering {
+        Resolution::One(entry) => entry,
+        Resolution::Absent => {
+            acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
+            return Ok(());
+        }
+        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason),
+    };
+    let text = established_role_xml(xml, entry).ok_or("numbering XML was not fully examined")?;
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let multiple = scan::parse_multiple_picture_bullets(text, &mut guard).ok_or("the numbering picture-bullet count could not be established")?;
+    acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
+    if multiple {
+        acc.add(
+            "NUM-MARK-FINAL-PICTURE-BULLETS",
+            Some(entry.name.clone()),
+            "Word for Windows refuses to open a document with _MarkAsFinal set to boolean true and two or more picture bullets".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// A related singleton needs a complete declaration source, one internal target identity and a
+/// matching content type. Other declarations may still be useful to checks over retained prefixes.
+fn established_role_part<'a>(
+    pkg: &'a Package,
+    xml: &XmlScan,
+    rels_name: &str,
+    relationship_type: &str,
+    content_type: &str,
+) -> Resolution<&'a package::Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.incomplete*1,field.rels*3,lookup.entry_by_name*2";
+        scope: "singleton selected by its owning relationships part and the target's effective content type";
+        loss: "unexamined entry identities, an incomplete relationships inventory, competing sources or declarations, or an untyped or missing target";
+        fallback: "report established absence only after complete relationship discovery; never use a typed orphan or an observed prefix to select the singleton";
+        package_loss: "independent";
+    }
+
+    let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete;
+    if !entries_complete || part_identity_competes(pkg, rels_name) {
+        return Resolution::Unknown("the relationships part identity could not be established");
+    }
+    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(rels_name)) else {
+        return Resolution::discovered(None, entries_complete);
+    };
+    if rp.incomplete || !rp.inventory_complete {
+        return Resolution::Unknown("the relationships inventory was not fully examined");
+    }
+    let mut candidates = rp.rels.iter().filter(|rel| !rel.external && rel.kind == relationship_type);
+    let Some(rel) = candidates.next() else { return Resolution::discovered(None, rp.inventory_complete) };
+    let Some(target) = rel.target_abs.as_deref() else { return Resolution::Unknown("the related part has no resolved target") };
+    if candidates.any(|other| !other.target_abs.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(target)))
+        || rp.rels.iter().filter(|other| other.id == rel.id).nth(1).is_some()
+        || part_identity_competes(pkg, target)
+    {
+        return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
+    }
+    let declaration = "[Content_Types].xml";
+    if part_identity_competes(pkg, declaration)
+        || !matches!(entry_by_name(pkg, declaration), Resolution::One(entry) if xml_source_complete(xml, entry))
+        || !pkg.content_types.establishes(target, content_type)
+    {
+        return Resolution::Unknown("the related part's content type could not be established");
+    }
+    match entry_by_name(pkg, target) {
+        Resolution::One(entry) => Resolution::One(entry),
+        Resolution::Absent => Resolution::Unknown("the related part is missing"),
+        Resolution::Unknown(reason) => Resolution::Unknown(reason),
+        Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
+    }
+}
+
+fn part_identity_competes(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1";
+        scope: "case-insensitive OPC part identity, including ZIP reader-collapsed records";
+        loss: "the entry list may be a prefix";
+        fallback: "only establishes observed collisions; callers separately require complete entry discovery";
+        package_loss: "independent";
+    }
+
+    pkg.collapsed_names.iter().any(|other| other.eq_ignore_ascii_case(name))
+        || pkg.entries.iter().filter(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(name)).nth(1).is_some()
+}
+
+/// Reuse the existing XML syntax and budget gate before extracting either fact.
+fn established_role_xml<'a>(xml: &XmlScan, entry: &'a package::Entry) -> Option<&'a str> {
+    if !xml_source_complete(xml, entry) {
+        return None;
+    }
+    entry.decoded.as_deref()
 }
 
 /// Verify numbering definitions and references in story and styles parts for each owner scope.
