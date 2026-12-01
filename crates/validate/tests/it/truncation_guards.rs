@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Write};
 
-use wordcraft_validate::{Severity, Verdict, validate_bytes};
+use wordcraft_validate::{Evidence, Severity, Verdict, validate_bytes};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
@@ -357,3 +357,700 @@ fn audited_directory_truncation_guards_neighboring_absence_checks() {
     }
 }
 
+/// Finding 1: reader multiplicity (before leading-slash trim) and package-name ambiguity (after
+/// leading-slash trim / case folding) must be accounted separately.
+#[test]
+fn finding1_residual_separates_reader_multiplicity_and_package_name_ambiguity() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let doc = common::document_xml(r#"<w:p><w:hyperlink r:id="rId1"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p>"#);
+    let empty_rels = common::rels_xml("");
+    let full_rels =
+        common::rels_xml(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/hyperlink" Target="https://example.com" TargetMode="External"/>"#));
+
+    // Variant 1A: 20,001 raw records, 20,000 reader keys, 1 prefix leading-slash pair
+    // (`/word/a.xml` + `word/a.xml`), and an exact duplicate `word/_rels/document.xml.rels` at
+    // record 20,001. Neither body order may emit REL-REF-MISSING.
+    for first_empty in [true, false] {
+        let (first, second) = if first_empty { (&empty_rels, &full_rels) } else { (&full_rels, &empty_rels) };
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), first.clone()),
+            ("Xword/a.xml".to_string(), b"<r/>".to_vec()),
+            ("word/a.xml".to_string(), b"<r/>".to_vec()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 6);
+        entries.push(("word/_rels/document.xml.xels".to_string(), second.clone()));
+        let bytes = common::replace_all(
+            &common::replace_all(&stored_zip(&entries), b"Xword/a.xml", b"/word/a.xml"),
+            b"word/_rels/document.xml.xels",
+            b"word/_rels/document.xml.rels",
+        );
+        let r = validate_bytes(&bytes);
+        assert!(
+            !r.findings.iter().any(|f| f.rule == "REL-REF-MISSING"),
+            "variant 1A must not emit REL-REF-MISSING (first_empty={first_empty}): {:?}",
+            r.findings
+        );
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "expected prefix PKG-DUP-ENTRY for word/a.xml: {:?}", r.findings);
+    }
+
+    // Variant 1B: 20,001 distinct reader keys, 0 prefix excess; record 20,001 is a leading-slash
+    // spelling `/word/_rels/document.xml.rels` defining `rId1`. Must withhold REL-REF-MISSING.
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), empty_rels.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 4);
+        entries.push(("Xword/_rels/document.xml.rels".to_string(), full_rels.clone()));
+        let bytes = common::replace_all(&stored_zip(&entries), b"Xword/_rels/document.xml.rels", b"/word/_rels/document.xml.rels");
+        let r = validate_bytes(&bytes);
+        assert_eq!(r.verdict, Verdict::Incomplete, "variant 1B (20,001 keys, slash rels at 20,001): {r:?}");
+        assert!(r.findings.is_empty(), "variant 1B must have zero findings: {:?}", r.findings);
+    }
+
+    // Variant 1B control at 20,000 raw records: leading-slash pair is recognized as PKG-DUP-ENTRY,
+    // no REL-REF-MISSING.
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), empty_rels.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 5);
+        entries.push(("Xword/_rels/document.xml.rels".to_string(), full_rels.clone()));
+        let bytes = common::replace_all(&stored_zip(&entries), b"Xword/_rels/document.xml.rels", b"/word/_rels/document.xml.rels");
+        let r = validate_bytes(&bytes);
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+        assert!(!r.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{:?}", r.findings);
+    }
+
+    // Variant 1C: 20,001 distinct reader keys; record 20,001 is a case-variant spelling
+    // `WORD/_RELS/DOCUMENT.XML.RELS` defining `rId1`. Must withhold REL-REF-MISSING.
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), empty_rels.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 4);
+        entries.push(("WORD/_RELS/DOCUMENT.XML.RELS".to_string(), full_rels.clone()));
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Incomplete, "variant 1C (case rels at 20,001): {r:?}");
+        assert!(r.findings.is_empty(), "variant 1C must have zero findings: {:?}", r.findings);
+    }
+
+    // Prefix exact duplicate at 19,999 or 20,000 (20,001 raw records, 20,000 reader keys): every
+    // duplicate is accounted for and every key is examined, so a genuine missing ID survives.
+    for dup_pos_1based in [19_999usize, 20_000] {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), empty_rels.clone()),
+            ("pad/f00000.bin".to_string(), Vec::new()),
+        ];
+        let before_dup = dup_pos_1based - 1 - entries.len();
+        for i in 1..=before_dup {
+            entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+        }
+        entries.push(("pad/f00000.xix".to_string(), Vec::new()));
+        let mut next_i = before_dup + 1;
+        while entries.len() < ENTRY_LIMIT + 1 {
+            entries.push((format!("pad/f{next_i:05}.bin"), Vec::new()));
+            next_i += 1;
+        }
+        let bytes = common::replace_all(&stored_zip(&entries), b"pad/f00000.xix", b"pad/f00000.bin");
+        let r = validate_bytes(&bytes);
+        assert!(
+            r.findings.iter().any(|f| f.rule == "REL-REF-MISSING"),
+            "prefix unrelated dup at {dup_pos_1based} must retain genuine REL-REF-MISSING: {:?}",
+            r.findings
+        );
+    }
+}
+
+/// Finding 2: an unrelated duplicate at 20,001 (with all 20,000 distinct keys examined) must not
+/// suppress inventory-proven Errors (`PKG-NO-MAIN`, `CT-UNDECLARED`) or unrelated owner checks.
+#[test]
+fn finding2_unrelated_duplicate_preserves_established_inventory_and_owner_errors() {
+    // Form 2A: 20,000 distinct names, readable manifest + document, NO `_rels/.rels`, unrelated
+    // padding record duplicated at 20,001 -> PKG-NO-MAIN (Fail).
+    {
+        let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("pad/f00000.bin".to_string(), Vec::new()),
+        ];
+        for i in 1..(ENTRY_LIMIT - 2) {
+            entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+        }
+        entries.push(("pad/f00000.xix".to_string(), Vec::new()));
+        let bytes = common::replace_all(&stored_zip(&entries), b"pad/f00000.xix", b"pad/f00000.bin");
+        let r = validate_bytes(&bytes);
+        assert_eq!(r.verdict, Verdict::Fail, "no-root + unrelated dup at 20,001: {r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "expected PKG-NO-MAIN: {:?}", r.findings);
+    }
+
+    // Form 2B: 20,000 distinct names, readable manifest, undeclared `word/extra.dat`, unrelated
+    // padding record duplicated at 20,001 -> CT-UNDECLARED (Fail).
+    {
+        let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+            ("word/extra.dat".to_string(), b"data".to_vec()),
+            ("pad/f00000.bin".to_string(), Vec::new()),
+        ];
+        for i in 1..(ENTRY_LIMIT - 5) {
+            entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+        }
+        entries.push(("pad/f00000.xix".to_string(), Vec::new()));
+        let bytes = common::replace_all(&stored_zip(&entries), b"pad/f00000.xix", b"pad/f00000.bin");
+        let r = validate_bytes(&bytes);
+        assert_eq!(r.verdict, Verdict::Fail, "undeclared .dat + unrelated dup at 20,001: {r:?}");
+        assert!(
+            r.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/extra.dat")),
+            "expected CT-UNDECLARED: {:?}",
+            r.findings
+        );
+    }
+
+    // Form 2C (Clause 7 scope): 20,000 distinct names + unrelated duplicate at 20,001 keeps
+    // CT-MAIN-TYPE, REF-HEADER, NUM-DANGLING (local abstractNumId), and COMMENTEX-LINK (local paraIdParent).
+    {
+        let ct = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Default Extension="bin" ContentType="application/octet-stream"/>"#,
+                r#"<Override PartName="/word/numbering.xml" ContentType="{}"/>"#,
+                r#"<Override PartName="/word/commentsExtended.xml" ContentType="{}"/>"#,
+                r#"</Types>"#,
+            ),
+            common::CT_NUMBERING,
+            common::CT_COMMENTS_EXT,
+        )
+        .into_bytes();
+        let doc = common::document_xml(r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rH"/></w:sectPr>"#);
+        let doc_rels = common::rels_xml(&format!(
+            concat!(
+                r#"<Relationship Id="rN" Type="{r}/numbering" Target="numbering.xml"/>"#,
+                r#"<Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#,
+            ),
+            r = R_NS,
+        ));
+        let numbering =
+            format!(r#"<?xml version="1.0"?><w:numbering {NS}><w:num w:numId="1"><w:abstractNumId w:val="99"/></w:num></w:numbering>"#).into_bytes();
+        let comments_ext = concat!(
+            r#"<?xml version="1.0"?>"#,
+            r#"<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">"#,
+            r#"<w15:commentEx w15:paraId="11111111" w15:paraIdParent="22222222"/>"#,
+            r#"</w15:commentsEx>"#,
+        )
+        .as_bytes()
+        .to_vec();
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/numbering.xml".to_string(), numbering),
+            ("word/commentsExtended.xml".to_string(), comments_ext),
+            ("pad/f00000.bin".to_string(), Vec::new()),
+        ];
+        for i in 1..(ENTRY_LIMIT - 6) {
+            entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+        }
+        entries.push(("pad/f00000.xix".to_string(), Vec::new()));
+        let bytes = common::replace_all(&stored_zip(&entries), b"pad/f00000.xix", b"pad/f00000.bin");
+        let r = validate_bytes(&bytes);
+        for expected in ["CT-MAIN-TYPE", "REF-HEADER", "NUM-DANGLING", "COMMENTEX-LINK"] {
+            assert!(r.findings.iter().any(|f| f.rule == expected), "unrelated dup at 20,001 must keep {expected}: {:?}", r.findings);
+        }
+    }
+}
+
+/// Finding 3: XML grading must not promote provably unselectable or potentially tolerated parts.
+#[test]
+fn finding3_xml_grading_does_not_promote_unselectable_or_tolerated_parts() {
+    let bad_xml = format!(r#"<?xml version="1.0"?><w:document {NS}><w:body></w:document>"#).into_bytes();
+    let entity_doctype = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+
+    // Form 3A: complete-name/no-root archive (20,000 keys, NO `_rels/.rels`, unrelated dup at
+    // 20,001) with an unused malformed part — both plain XML and main-typed stay Warning/Observed.
+    for main_typed in [false, true] {
+        let overrides: &[(&str, &str)] = if main_typed { &[("/word/unused.xml", common::CT_MAIN)] } else { &[] };
+        let ct = common::content_types_xml(&[("bin", "application/octet-stream")], overrides);
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("word/unused.xml".to_string(), bad_xml.clone()),
+            ("pad/f00000.bin".to_string(), Vec::new()),
+        ];
+        for i in 1..(ENTRY_LIMIT - 2) {
+            entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+        }
+        entries.push(("pad/f00000.xix".to_string(), Vec::new()));
+        let bytes = common::replace_all(&stored_zip(&entries), b"pad/f00000.xix", b"pad/f00000.bin");
+        let r = validate_bytes(&bytes);
+        let f = r
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/unused.xml"))
+            .expect("expected XML-MALFORMED on word/unused.xml");
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::Observed),
+            "no-root unused malformed part (main_typed={main_typed}) must stay Warning/Observed: {f:?}"
+        );
+    }
+
+    // Form 3B: passive `misc/passive.rels` with internal-entity DOCTYPE in a package with no
+    // manifest, no root, and no recognized `.rels` source among 20,000 names + unrelated dup at 20,001.
+    {
+        let passive_rels = br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        let mut entries = vec![("misc/passive.rels".to_string(), passive_rels), ("pad/f00000.bin".to_string(), Vec::new())];
+        for i in 1..(ENTRY_LIMIT - 1) {
+            entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+        }
+        entries.push(("pad/f00000.xix".to_string(), Vec::new()));
+        let bytes = common::replace_all(&stored_zip(&entries), b"pad/f00000.xix", b"pad/f00000.bin");
+        let r = validate_bytes(&bytes);
+        let f = r
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("misc/passive.rels"))
+            .expect("expected XML-DOCTYPE on misc/passive.rels");
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "passive noncanonical .rels must keep Warning/ByConstruction: {f:?}"
+        );
+    }
+
+    // Form 3C: ordinary document with complete `_rels/.rels` and complete `word/_rels/document.xml.rels`,
+    // two unused malformed XML parts, and one trailing binary (20,001 total entries).
+    {
+        let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+            ("word/unused1.xml".to_string(), bad_xml.clone()),
+            ("word/unused2.xml".to_string(), bad_xml.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 6);
+        entries.push(("pad/trailing.bin".to_string(), Vec::new()));
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Incomplete, "ordinary doc + 2 unused malformed parts + 1 trailing bin: {r:?}");
+        let malformed: Vec<_> = r.findings.iter().filter(|f| f.rule == "XML-MALFORMED").collect();
+        assert_eq!(malformed.len(), 2, "{malformed:?}");
+        for f in malformed {
+            assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::Observed), "{f:?}");
+        }
+
+        // Same closed-frontier shape with two unused DOCTYPE parts stays Incomplete + 2 Warnings.
+        entries[4].1 = entity_doctype.clone();
+        entries[5].1 = entity_doctype.clone();
+        let r_dt = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r_dt.verdict, Verdict::Incomplete, "ordinary doc + 2 unused DOCTYPE parts + 1 trailing bin: {r_dt:?}");
+        let doctypes: Vec<_> = r_dt.findings.iter().filter(|f| f.rule == "XML-DOCTYPE").collect();
+        assert_eq!(doctypes.len(), 2, "{doctypes:?}");
+        for f in doctypes {
+            assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "{f:?}");
+        }
+    }
+
+    // Form 3D: footnotes owner identified only by relationship, with InternalEntity or
+    // InternalAttlist DOCTYPE in its own `.rels`. Must remain Warning/ByConstruction both when the
+    // `footnotes` relationship is at 20,000 and when it is pushed to 20,001.
+    for (label, doctype) in [
+        ("entity", r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#),
+        ("attlist", r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#),
+    ] {
+        let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+        let fn_part = format!(r#"<?xml version="1.0"?><w:footnotes {NS}/>"#).into_bytes();
+        let fn_rels =
+            format!(r#"<?xml version="1.0"?>{doctype}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#)
+                .into_bytes();
+        let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rFn" Type="{R_NS}/footnotes" Target="fn.xml"/>"#));
+
+        for total in [ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+            let mut entries = vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/fn.xml".to_string(), fn_part.clone()),
+                ("word/_rels/fn.xml.rels".to_string(), fn_rels.clone()),
+            ];
+            push_bin_fillers(&mut entries, total - 6);
+            entries.push(("word/_rels/document.xml.rels".to_string(), doc_rels.clone()));
+            let r = validate_bytes(&stored_zip(&entries));
+            if total > ENTRY_LIMIT {
+                assert_eq!(r.verdict, Verdict::Incomplete, "footnotes rels ({label}, total={total}): {r:?}");
+            }
+            let f = r
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/fn.xml.rels"))
+                .expect("expected XML-DOCTYPE on word/_rels/fn.xml.rels");
+            assert_eq!(
+                (f.severity, f.evidence),
+                (Severity::Warning, Evidence::ByConstruction),
+                "tolerated footnotes .rels ({label}, total={total}) must stay Warning/ByConstruction: {f:?}"
+            );
+        }
+    }
+}
+
+/// Finding 4: per-part incompleteness (`rp.incomplete`) inside a single readable relationships
+/// part (declaration 20,000 vs 20,001) must retain adverse XML grades.
+#[test]
+fn finding4_per_part_incomplete_rels_retains_adverse_xml_grades() {
+    let make_rels = |filler_decls: usize, decisive: &str| {
+        let mut s = String::with_capacity(filler_decls * 110 + 256);
+        for i in 0..filler_decls {
+            s.push_str(&format!(r#"<Relationship Id="rP{i}" Type="{R_NS}/hyperlink" Target="https://example.invalid/{i}" TargetMode="External"/>"#));
+        }
+        s.push_str(decisive);
+        common::rels_xml(&s)
+    };
+
+    // Form 4A: 5-entry archive, malformed header with decisive `header` rel at decl 20,000 vs 20,001.
+    let bad_hdr = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p></w:hdr>"#).into_bytes();
+    let header_ct = common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)]);
+    let header_rel = format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#);
+    for decl_pos in [ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        let entries = vec![
+            ("[Content_Types].xml".to_string(), header_ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/header1.xml".to_string(), bad_hdr.clone()),
+            ("word/_rels/document.xml.rels".to_string(), make_rels(decl_pos - 1, &header_rel)),
+        ];
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Fail, "malformed header at rel decl {decl_pos}: {r:?}");
+        let f = r
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/header1.xml"))
+            .expect("expected XML-MALFORMED on word/header1.xml");
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Inferred), "decl_pos={decl_pos}: {f:?}");
+    }
+
+    // Form 4B: 5-entry archive, customXml DOCTYPE with decisive `customXml` rel at decl 20,000 vs 20,001.
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let base_ct = common::content_types_xml(&[], &[]);
+    let cx_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
+    for (decl_pos, expected_evidence) in [(ENTRY_LIMIT, Evidence::Observed), (ENTRY_LIMIT + 1, Evidence::Inferred)] {
+        let entries = vec![
+            ("[Content_Types].xml".to_string(), base_ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("customXml/item1.xml".to_string(), item.clone()),
+            ("word/_rels/document.xml.rels".to_string(), make_rels(decl_pos - 1, &cx_rel)),
+        ];
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Fail, "customXml DOCTYPE at rel decl {decl_pos}: {r:?}");
+        let f = r
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+            .expect("expected XML-DOCTYPE on customXml/item1.xml");
+        assert_eq!((f.severity, f.evidence), (Severity::Error, expected_evidence), "decl_pos={decl_pos}: {f:?}");
+    }
+}
+
+/// Finding 5: known duplicate XML-role `.rels` bodies (second copy at 19,999, 20,000, or 20,001)
+/// must withhold `CT-MISMATCH` in both body orders.
+#[test]
+fn finding5_known_duplicate_xml_role_rels_withholds_ct_mismatch_in_both_orders() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/customXml/item1.xml", "text/xml")]);
+    let owner_xml = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p><w:contentPart r:id="rId1"/></w:p></w:hdr>"#).into_bytes();
+    let owner_rels = common::rels_xml(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let empty_extra = common::rels_xml("");
+    let role_extra = common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="owner.bin"/>"#));
+
+    for second_pos_1based in [19_999usize, 20_000, 20_001] {
+        for first_empty in [true, false] {
+            let (first, second) = if first_empty { (&empty_extra, &role_extra) } else { (&role_extra, &empty_extra) };
+            let mut entries = vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+                ("word/owner.bin".to_string(), owner_xml.clone()),
+                ("word/_rels/owner.bin.rels".to_string(), owner_rels.clone()),
+                ("customXml/item1.xml".to_string(), b"<root/>".to_vec()),
+                ("word/_rels/extra.xml.rels".to_string(), first.clone()),
+            ];
+            let before_second = second_pos_1based - 1 - entries.len();
+            for i in 0..before_second {
+                entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+            }
+            entries.push(("word/_rels/extra.xml.xels".to_string(), second.clone()));
+            let mut next_i = before_second;
+            while entries.len() < ENTRY_LIMIT + 1 {
+                entries.push((format!("pad/f{next_i:05}.bin"), Vec::new()));
+                next_i += 1;
+            }
+            let bytes = common::replace_all(&stored_zip(&entries), b"word/_rels/extra.xml.xels", b"word/_rels/extra.xml.rels");
+            let r = validate_bytes(&bytes);
+            assert!(
+                !r.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+                "duplicate XML-role rels at pos={second_pos_1based} (first_empty={first_empty}) must withhold CT-MISMATCH: {:?}",
+                r.findings
+            );
+            if second_pos_1based <= ENTRY_LIMIT {
+                assert!(r.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+            } else {
+                assert_eq!(r.verdict, Verdict::Incomplete, "pos={second_pos_1based}, first_empty={first_empty}: {r:?}");
+                assert!(r.findings.is_empty(), "{:?}", r.findings);
+            }
+        }
+    }
+}
+
+/// Finding 6: below the entry limit with a fully enumerated directory, duplicate `word/CASE.xml`
+/// must not suppress base's `REL-REF-MISSING` on distinct `word/case.xml`.
+#[test]
+fn finding6_below_limit_case_pair_preserves_base_rel_ref_missing() {
+    let ct = common::content_types_xml(&[], &[]);
+    let case_upper = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
+    let case_lower =
+        format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p><w:hyperlink r:id="rMissing"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p></w:hdr>"#)
+            .into_bytes();
+    let entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("word/CASE.xml".to_string(), case_upper.clone()),
+        ("word/CASE.xmx".to_string(), case_upper),
+        ("word/case.xml".to_string(), case_lower),
+        ("word/_rels/case.xml.rels".to_string(), common::rels_xml("")),
+    ];
+    let bytes = common::replace_all(&stored_zip(&entries), b"word/CASE.xmx", b"word/CASE.xml");
+    let r = validate_bytes(&bytes);
+    assert_eq!(r.verdict, Verdict::Fail, "{r:?}");
+    assert!(
+        r.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.part.as_deref() == Some("word/case.xml")),
+        "8-record CASE/case package must keep base REL-REF-MISSING on word/case.xml: {:?}",
+        r.findings
+    );
+}
+
+/// Item 7: evidence stamps for retained XML grades and compat scope + wording.
+#[test]
+fn item7_evidence_stamps_and_compat_scope_and_wording() {
+    // Evidence stamps on malformed main: ByConstruction when `_rels/.rels` is observed in prefix,
+    // Inferred when `_rels/.rels` sits past entry 20,000.
+    {
+        let r_in_prefix = validate_bytes(&hazard3_malformed_main_fixture(ENTRY_LIMIT, false));
+        let f = r_in_prefix.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+        assert_eq!((f.severity, f.evidence), (Severity::Corrupt, Evidence::ByConstruction), "{f:?}");
+
+        let r_past = validate_bytes(&hazard3_malformed_main_fixture(ENTRY_LIMIT, true));
+        let f = r_past.findings.iter().find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+        assert_eq!((f.severity, f.evidence), (Severity::Corrupt, Evidence::Inferred), "{f:?}");
+    }
+
+    // Evidence stamps on DOCTYPE main: Observed when `_rels/.rels` is in prefix, Inferred when
+    // `_rels/.rels` sits past entry 20,000.
+    {
+        let r_in_prefix = validate_bytes(&hazard4_doctype_main_fixture(ENTRY_LIMIT));
+        let f = r_in_prefix.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{f:?}");
+
+        let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+        let doc = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#
+        )
+        .into_bytes();
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("word/document.xml".to_string(), doc),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 2);
+        entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
+        let r_past = validate_bytes(&stored_zip(&entries));
+        let f = r_past.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Inferred), "{f:?}");
+    }
+
+    // Compat scope and wording with 16,381 paired bookmarks (in a header story so bookmark
+    // counting remains active even when archive truncation leaves `pkg.main` Unknown):
+    let mut bm = String::with_capacity(16_381 * 64);
+    bm.push_str(&format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p>"#));
+    for i in 0..16_381 {
+        bm.push_str(&format!(r#"<w:bookmarkStart w:id="{i}" w:name="b{i}"/><w:bookmarkEnd w:id="{i}"/>"#));
+    }
+    bm.push_str("</w:p></w:hdr>");
+    let bm_hdr = bm.into_bytes();
+    let settings_on = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
+    let settings_off = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let doc_rels_with_settings = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>"#));
+    let ct_with_settings = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/settings.xml", common::CT_SETTINGS), ("/word/header1.xml", common::CT_HEADER)],
+    );
+    let ct_no_settings = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/header1.xml", common::CT_HEADER)]);
+
+    // 20,001 entries with readable Off settings at 20,000: NO BOOKMARK-COUNT and NO compat note.
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_with_settings.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_with_settings.clone()),
+            ("word/header1.xml".to_string(), bm_hdr.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 6);
+        entries.push(("word/settings.xml".to_string(), settings_off));
+        entries.push(("pad/trailing.bin".to_string(), Vec::new()));
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{:?}", r.findings);
+        assert!(
+            !r.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+            "readable Off settings must not emit unknown compat note: {:?}",
+            r.coverage_notes
+        );
+    }
+
+    // 20,001 entries with no settings part at all: NO BOOKMARK-COUNT and NO compat note.
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_no_settings),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+            ("word/header1.xml".to_string(), bm_hdr.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 4);
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{:?}", r.findings);
+        assert!(
+            !r.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+            "package with no settings part must not emit unknown compat note: {:?}",
+            r.coverage_notes
+        );
+    }
+
+    // 20,001 entries with readable On settings at 20,000: BOOKMARK-COUNT fires, no compat note.
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_with_settings.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_with_settings.clone()),
+            ("word/header1.xml".to_string(), bm_hdr.clone()),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 6);
+        entries.push(("word/settings.xml".to_string(), settings_on.clone()));
+        entries.push(("pad/trailing.bin".to_string(), Vec::new()));
+        let r = validate_bytes(&stored_zip(&entries));
+        assert!(r.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "expected BOOKMARK-COUNT: {:?}", r.findings);
+        assert!(!r.coverage_notes.iter().any(|n| n.contains("compatibility limits")), "{:?}", r.coverage_notes);
+    }
+
+    // 20,001 entries with hidden On settings at 20,001: NO BOOKMARK-COUNT, accurate discovery note.
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct_with_settings),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels_with_settings),
+            ("word/header1.xml".to_string(), bm_hdr),
+        ];
+        push_bin_fillers(&mut entries, ENTRY_LIMIT - 5);
+        entries.push(("word/settings.xml".to_string(), settings_on));
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{:?}", r.findings);
+        assert!(
+            r.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+            "expected discovery-incomplete compat wording: {:?}",
+            r.coverage_notes
+        );
+        assert!(
+            !r.coverage_notes.iter().any(|n| n.contains("a settings part could not be read")),
+            "must not claim settings could not be read when discovery was incomplete: {:?}",
+            r.coverage_notes
+        );
+    }
+}
+
+/// Boundary probes at exactly 19,999, 20,000, and 20,001 entries across all five guards.
+#[test]
+fn boundary_probes_19999_20000_20001_across_all_guards() {
+    for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        let truncated = total > ENTRY_LIMIT;
+
+        // 1. CT-MISMATCH (base entries = 8)
+        let r1 = validate_bytes(&hazard1_ct_mismatch_fixture(total - 8));
+        assert_eq!(r1.verdict, if truncated { Verdict::Incomplete } else { Verdict::Pass }, "H1 total={total}: {r1:?}");
+        assert!(!r1.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "H1 total={total}: {:?}", r1.findings);
+
+        // 2. REL-REF-MISSING (base raw records = 5, exact duplicate at final position)
+        for first_empty in [true, false] {
+            let r2 = validate_bytes(&hazard2_duplicate_rels_fixture(total - 5, first_empty));
+            if truncated {
+                assert_eq!(r2.verdict, Verdict::Incomplete, "H2 total={total}, first_empty={first_empty}: {r2:?}");
+                assert!(r2.findings.is_empty(), "H2 total={total}: {:?}", r2.findings);
+            } else {
+                assert_eq!(r2.verdict, Verdict::Fail, "H2 total={total}, first_empty={first_empty}: {r2:?}");
+                assert!(r2.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+                assert!(!r2.findings.iter().any(|f| f.rule == "REL-REF-MISSING"));
+            }
+        }
+
+        // 3. XML-MALFORMED main (base entries = 4) and reachable header (base entries = 5)
+        let r3a = validate_bytes(&hazard3_malformed_main_fixture(total - 4, true));
+        assert_eq!(r3a.verdict, Verdict::Fail, "H3a total={total}: {r3a:?}");
+        let f3a = r3a.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap();
+        assert_eq!(f3a.severity, Severity::Corrupt, "H3a total={total}: {f3a:?}");
+        assert_eq!(f3a.evidence, if truncated { Evidence::Inferred } else { Evidence::ByConstruction }, "H3a total={total}: {f3a:?}");
+
+        let r3b = validate_bytes(&hazard3_malformed_reachable_fixture(total - 5));
+        assert_eq!(r3b.verdict, Verdict::Fail, "H3b total={total}: {r3b:?}");
+        let f3b = r3b.findings.iter().find(|f| f.rule == "XML-MALFORMED").unwrap();
+        assert_eq!((f3b.severity, f3b.evidence), (Severity::Error, Evidence::Inferred), "H3b total={total}: {f3b:?}");
+
+        // 4. XML-DOCTYPE main (base entries = 4) and customXml (base entries = 5)
+        let r4a = validate_bytes(&hazard4_doctype_main_fixture(total - 4));
+        assert_eq!(r4a.verdict, Verdict::Fail, "H4a total={total}: {r4a:?}");
+        let f4a = r4a.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
+        assert_eq!((f4a.severity, f4a.evidence), (Severity::Error, Evidence::Observed), "H4a total={total}: {f4a:?}");
+
+        let r4b = validate_bytes(&hazard4_doctype_custom_xml_fixture(total - 5));
+        assert_eq!(r4b.verdict, Verdict::Fail, "H4b total={total}: {r4b:?}");
+        let f4b = r4b.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
+        assert_eq!(f4b.severity, Severity::Error, "H4b total={total}: {f4b:?}");
+        assert_eq!(f4b.evidence, if truncated { Evidence::Inferred } else { Evidence::Observed }, "H4b total={total}: {f4b:?}");
+
+        // 5. Compat (base entries = 5, settings at final position)
+        let r5 = validate_bytes(&hazard5_compat_settings_past_limit_fixture(total - 5));
+        assert_eq!(r5.verdict, if truncated { Verdict::Incomplete } else { Verdict::Pass }, "H5 total={total}: {r5:?}");
+        assert_eq!(
+            r5.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+            truncated,
+            "H5 total={total}: {:?}",
+            r5.coverage_notes
+        );
+    }
+}
