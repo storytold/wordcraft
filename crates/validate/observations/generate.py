@@ -312,6 +312,8 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('scan.rs', 'check_protection', 'k'),
         ('scan.rs', 'check_para_ids', 'state.para_ids'),
         ('scan.rs', 'attr_plain', 'k'),
+        # Positive lexical proof that a replacement is text, not definition absence.
+        ('scan.rs', 'auxiliary_event', 'alt.plain_entities'),
         ('package.rs', 'is_main_content_type', 'MAIN_CONTENT_TYPES'),
         ('package.rs', 'load', 'xml_parts'),
         ('package.rs', 'classified_xml_parts', 'role_targets'),

@@ -548,6 +548,15 @@ impl ParseGuard {
     /// An opaque replacement within the collected region may contain a definition.
     /// Established MC branches are outside that region, even if they contain references.
     fn auxiliary_event<'a>(&mut self, event: quick_xml::Result<Event<'a>>, alt: &AltSuppress) -> quick_xml::Result<Event<'a>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.plain_entities*1";
+            scope: "lexical classification of one reference within the collected region";
+            loss: "unresolved or potentially markup-bearing replacement";
+            fallback: "mark the collection incomplete if the replacement could supply definitions";
+            package_loss: "independent";
+        }
+
         if self.depth > 0
             && alt.depth == 0
             && let Ok(Event::GeneralRef(reference)) = &event
@@ -736,6 +745,15 @@ impl UnresolvedNs {
         raw_prefix: Option<&str>,
         entities: Option<&BTreeMap<String, String>>,
     ) -> AltKind {
+        observation_contract! {
+            rules: "-";
+            collections: "type.BTreeMap*1,type.Vec*1";
+            scope: "dispatch namespace resolution for an AlternateContent wrapper";
+            loss: "unresolved namespace or DOCTYPE subset";
+            fallback: "preserve the wrapper's unknown namespace identity";
+            package_loss: "independent";
+        }
+
         if id.local == "AlternateContent" { self.classify_mc(extra, id, raw_prefix, entities) } else { AltKind::NotAlt }
     }
 
@@ -831,25 +849,33 @@ impl AltSuppress {
         }
     }
 
-    /// Record internal DOCTYPE entity declarations for resolving entity-spelled `xmlns` on `AlternateContent`.
+    /// Record internal DOCTYPE entities and classify text replacements for the auxiliary walk.
     fn on_doctype(&mut self, raw: &[u8], cap: usize) {
         observation_contract! {
             rules: "-";
-            collections: "access.is_complete*1,field.entities*1,parser.parse_doctype_entities*1";
-            scope: "internal DOCTYPE entity table for auxiliary-parser AlternateContent namespace resolution";
+            collections: "access.is_complete*1,field.entities*1,field.plain_entities*2,parser.parse_doctype_entities*1";
+            scope: "internal DOCTYPE entity table for auxiliary-parser namespace and text reference classification";
             loss: "external subset, non-ENTITY declaration, or entity declaration cap";
-            fallback: "leave entity table absent so unresolved AlternateContent withholds judgement";
+            fallback: "leave entity table and text classification empty when the subset is incomplete";
             package_loss: "independent";
         }
 
         let (declared, decls) = parse_doctype_entities(raw, cap);
+        let complete = declared.is_complete();
         self.plain_entities.clear();
-        if declared.is_complete() {
-            self.plain_entities.extend(decls.iter().filter_map(|(name, value)| {
-                (value.find(['<', '&', '%']).is_none() && !value.contains("]]>") && value.chars().all(craft_xml::is_xml_char)).then(|| name.clone())
-            }));
+        if complete {
+            self.plain_entities.extend(
+                decls
+                    .iter()
+                    .filter(|(_, value)| {
+                        value.find(['<', '&', '%']).is_none()
+                            && !value.as_bytes().windows(3).any(|bytes| bytes == b"]]>")
+                            && value.chars().all(craft_xml::is_xml_char)
+                    })
+                    .map(|(name, _)| name.clone()),
+            );
         }
-        self.entities = declared.is_complete().then_some(decls);
+        self.entities = complete.then_some(decls);
     }
 
     /// Handle an open tag.
@@ -1934,7 +1960,7 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
 fn mark_block_content(state: &mut State, id: &ElemId) {
     observation_contract! {
         rules: "-";
-        collections: "field.frames*2";
+        collections: "field.frames*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2516,7 +2542,7 @@ fn assign_alt_branch(
 ) -> Option<u32> {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1";
+        collections: "field.alt_stack*1,field.frames*1,type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";

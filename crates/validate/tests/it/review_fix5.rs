@@ -153,6 +153,7 @@ fn fix5_04_glossary_fallback_requires_complete_inventory() {
 #[test]
 fn fix5_05_nested_empty_relationship_stem_is_ordinary_part() {
     let mut doc = Doc::minimal();
+    doc.remove("word/_rels/document.xml.rels");
     let manifest = std::str::from_utf8(doc.get("[Content_Types].xml"))
         .unwrap()
         .replace(r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#, "");

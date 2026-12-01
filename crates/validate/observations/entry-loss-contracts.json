@@ -12,17 +12,16 @@
     "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . content_types . incomplete && ! (match package :: content_unavailable (pkg , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! pkg . rels . iter () . any (| rp | rp . incomplete)"
   ],
   "package.rs::load": [
-    "producer entries_truncated = zip . len () > limits . entries",
+    "producer mut entries_truncated = zip . len () > limits . entries",
     "entries_truncated",
+    "entries_truncated |= raw_prefix_end . is_some ()",
     "producer mut unknown_unreadable = false",
     "unknown_unreadable = true",
-    "unknown_unreadable |= directory_disagreement",
     "unknown_unreadable |= unexplained",
     "unknown_unreadable",
     "! content_types_present && ! entries_truncated",
     "! content_types_present && entries_truncated",
     "! entries_truncated && ! unknown_unreadable && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
-    "! entries_truncated && ! unknown_unreadable",
     "entries_truncated",
     "unknown_unreadable"
   ],

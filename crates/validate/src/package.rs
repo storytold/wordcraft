@@ -139,6 +139,15 @@ impl ContentTypes {
     /// A complete manifest is required to establish the selecting value. Agreeing duplicates
     /// keep their common value even though the duplicate declaration is still diagnosed.
     pub fn of(&self, part: &str) -> Option<&str> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "effective content type for one package part";
+            loss: "unexamined content-type declarations or disagreeing selecting values";
+            fallback: "withhold roles and grades that require a unique effective type";
+            package_loss: "independent";
+        }
+
         if self.incomplete {
             return None;
         }
@@ -293,9 +302,8 @@ pub(crate) struct Package {
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
-    /// The archive declared more entries than the entry budget: the
-    /// examined entry list is a prefix, so a part absent from
-    /// `entries` is not proven absent from the archive.
+    /// The reader index or raw directory exceeded the entry budget.
+    /// The examined prefix cannot establish the absence of a part or a competing record.
     pub entries_truncated: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
@@ -319,8 +327,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     };
     let limits = acc.limits;
-    let reader_truncated = zip.len() > limits.entries;
-    if reader_truncated {
+    let mut entries_truncated = zip.len() > limits.entries;
+    if entries_truncated {
         acc.note(format!("the archive declares {} entries; only the first {} were examined", zip.len(), limits.entries));
         acc.set_incomplete();
     }
@@ -337,7 +345,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         return None;
     }
     let raw_prefix_end = cd.as_ref().filter(|dir| dir.truncated).map(|dir| dir.examined_end);
-    let entries_truncated = reader_truncated || raw_prefix_end.is_some();
+    entries_truncated |= raw_prefix_end.is_some();
     let name_collisions = collect_name_collisions(cd.as_ref(), (0..limit).filter_map(|i| zip.name_for_index(i)));
     if !name_collisions.is_empty() {
         acc.set_incomplete();
@@ -479,8 +487,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        let main_known = matches!(main, Resolution::One(_) | Resolution::Absent);
-        glossary_part(&entries, &name_collisions, &content_types, &rels, main_name, main_known)
+        // A known main relationship scope can establish the official glossary
+        // independently of an ambiguous main body.
+        let glossary_source = main_name.or(main_declaration_owner.as_deref());
+        let main_known = glossary_source.is_some() || matches!(main, Resolution::Absent);
+        glossary_part(&entries, &name_collisions, &content_types, &rels, glossary_source, main_known)
     };
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
@@ -662,11 +673,12 @@ fn glossary_part(
     }
     // A fallback needs both the absence of an official target and a complete inventory
     // of typed candidates. Independently typed roots are discovered separately.
-    if !main_known || ct.incomplete {
+    let fallback_complete = main_known && !ct.incomplete;
+    if !fallback_complete {
         return Resolution::discovered(None, false);
     }
     let mut candidates = entries.iter().filter(|e| !e.is_dir && ct.of(&e.name) == Some(GLOSSARY_CONTENT_TYPE));
-    let Some(first) = candidates.next() else { return Resolution::Absent };
+    let Some(first) = candidates.next() else { return Resolution::discovered(None, fallback_complete) };
     if candidates.next().is_some() {
         return Resolution::Ambiguous("multiple glossary-content-typed fallback candidates compete");
     }
