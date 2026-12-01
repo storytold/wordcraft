@@ -9921,8 +9921,11 @@ mod round6_tests {
             "http://schemas.microsoft.com/office/2016/09/relationships",
         ] {
             for (kind, ct) in FIXED_REL_CONTENT_TYPES.iter().filter(|(k, _)| !matches!(*k, "header" | "footer")) {
-                // Pairing checks need a real owner root to pass the document-profile gate.
-                let body = if *kind == "glossaryDocument" { format!(r#"<w:glossaryDocument xmlns:w="{NS_W}"/>"#) } else { "<root/>".into() };
+                // Supply the expected root for parts whose contents are examined.
+                let body = match *kind {
+                    "glossaryDocument" | "numbering" => format!(r#"<w:{kind} xmlns:w="{NS_W}"/>"#),
+                    _ => "<root/>".into(),
+                };
                 let bytes = fixture(&format!("{namespace}/{kind}"), ct, body.as_bytes());
                 let report = validate_bytes(&bytes);
                 assert_eq!(report.verdict, Verdict::Pass, "{namespace}/{kind}: {report:?}");
