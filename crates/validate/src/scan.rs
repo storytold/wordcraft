@@ -483,7 +483,7 @@ pub(crate) const WATCH_NUMBERING: &[WatchSpec] = &[
     WatchSpec { ns: NS_W, elem: "abstractNum", attrs: &[b"abstractNumId"] },
     WatchSpec { ns: NS_W, elem: "abstractNumId", attrs: &[b"val"] },
 ];
-pub(crate) const WATCH_COMMENTS_EXT: &[WatchSpec] = &[WatchSpec { ns: NS_W15, elem: "commentEx", attrs: &[b"paraId", b"paraIdParent"] }];
+pub(crate) const WATCH_COMMENTS_EXT: &[WatchSpec] = &[WatchSpec { ns: NS_W15, elem: "commentEx", attrs: &[b"paraId"] }];
 pub(crate) const WATCH_COMMENTS_IDS: &[WatchSpec] = &[WatchSpec { ns: NS_W16CID, elem: "commentId", attrs: &[b"paraId"] }];
 pub(crate) const WATCH_ATTACHED_SCHEMAS: &[WatchSpec] = &[WatchSpec { ns: NS_W, elem: "attachedSchema", attrs: &[b"val"] }];
 
@@ -4395,24 +4395,25 @@ fn aux_open<'a>(
             guard.unresolved = true;
             break;
         }
-        if id.local_w(spec.ns)
-            && attrs.iter().any(|a| {
-                a.key.as_namespace_binding().is_none()
-                    && spec.attrs.iter().any(|&watched_attr| watched_attr == a.key.local_name().as_ref())
-                    && match res.resolve_attribute(a.key).0 {
-                        ResolveResult::Unknown(_) => true,
-                        ResolveResult::Bound(Namespace(ns)) if ns == spec.ns.as_bytes() => {
-                            a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err()
-                        }
-                        _ => false,
-                    }
-            })
-        {
+        if id.local_w(spec.ns) && spec.attrs.iter().any(|name| unread_definition_attr(&attrs, res, spec.ns, name)) {
             guard.unresolved = true;
             break;
         }
     }
     Some(AuxOpen::Process(id, attrs))
+}
+
+/// Whether a consumed definition attribute could exist but its namespace or value is unreadable.
+fn unread_definition_attr(attrs: &[Attribute], res: &NamespaceResolver, ns: &str, name: &[u8]) -> bool {
+    attrs.iter().any(|a| {
+        a.key.as_namespace_binding().is_none()
+            && a.key.local_name().as_ref() == name
+            && match res.resolve_attribute(a.key).0 {
+                ResolveResult::Unknown(_) => true,
+                ResolveResult::Bound(Namespace(uri)) if uri == ns.as_bytes() => a.normalized_value(quick_xml::XmlVersion::Implicit1_0).is_err(),
+                _ => false,
+            }
+    })
 }
 
 /// Parse a numbering part. `None` when it does not parse. `guard.exhausted()` marks the result
@@ -5127,7 +5128,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
+                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), guard, cap);
                 }
             },
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
@@ -5135,7 +5136,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
+                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), guard, cap);
                 }
             },
             Ok(Event::End(e)) => {
@@ -5151,7 +5152,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
 }
 
 /// Extract and append a `w15:commentEx` entry with paragraph and parent IDs, respecting capacity.
-fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, cap: usize) {
+fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, guard: &mut ParseGuard, cap: usize) {
     observation_contract! {
         rules: "-";
         collections: "field.entries*2";
@@ -5166,6 +5167,7 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
         && let Some(para) = attr_ns(attrs, res, NS_W15, b"paraId")
     {
         let para = HexId::parse(para);
+        guard.unresolved |= unread_definition_attr(attrs, res, NS_W15, b"paraIdParent");
         let parent = attr_ns(attrs, res, NS_W15, b"paraIdParent").map(HexId::parse);
         if out.entries.len() >= cap {
             out.capped = true;
