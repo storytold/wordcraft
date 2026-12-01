@@ -691,11 +691,13 @@ fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &Pag
     // PLAN: assumed `keys::page_input(app: &mut WordApp, input: &[EditorInput], pass: &ToolPass, ctx: &egui::Context)` (canvas-w10).
     crate::keys::page_input(app, &pass.editor_input, pass, ui.ctx());
     let host = ToolHost::new().enabled(!app.modal_open());
-    if let Some(mut tool) = crate::ink::active_tool(app, body) {
-        return host.run(ui, pass, &mut tool);
-    }
-    if let Some(mut tool) = crate::table_pen::active_tool(app, body) {
-        return host.run(ui, pass, &mut tool);
+    if !app.session.view.viewing {
+        if let Some(mut tool) = crate::ink::active_tool(app, body) {
+            return host.run(ui, pass, &mut tool);
+        }
+        if let Some(mut tool) = crate::table_pen::active_tool(app, body) {
+            return host.run(ui, pass, &mut tool);
+        }
     }
     let mut tool = input::PageTextTool::new(app, layout.clone(), body, Env::of(ui).view().shell());
     host.run(ui, pass, &mut tool)
@@ -750,6 +752,9 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 
 /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
+    if app.session.view.viewing {
+        stand_down_editing_tools(app);
+    }
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);
@@ -759,6 +764,42 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     } else {
         show_pages(app, ui, &layout, full);
     }
+}
+
+/// Drop armed editing gestures without discarding the page's pending keyboard focus.
+fn stand_down_editing_tools(app: &mut WordApp) {
+    app.canvas.object_gesture = None;
+    app.canvas.crop = None;
+    app.canvas.ink = None;
+    app.canvas.ink_ui.lasso = None;
+    app.canvas.erasing = None;
+    app.canvas.table_tool = None;
+    app.canvas.table_stroke = None;
+    app.canvas.table_resize = None;
+    app.canvas.table_dragging = false;
+    app.canvas.ruler_gesture = None;
+    app.canvas.link_from = None;
+    app.canvas.ime_preedit.clear();
+    app.canvas.ime_preedit_range = None;
+    app.canvas.ime_join_text = None;
+}
+
+/// Paint editing overlays in their hit-test order, or just the noninteractive object outline.
+fn show_page_overlays(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) -> Option<Pos2> {
+    if app.session.view.viewing {
+        crate::objects::show(app, ui, layout, body);
+        return None;
+    }
+    crate::content_controls::show(app, ui, layout, body);
+    let strip_click = equation_frame::show(app, ui, layout, body);
+    crate::crop::show(app, ui, layout, body);
+    crate::objects::show(app, ui, layout, body);
+    // Borders take precedence over selection areas where they overlap.
+    crate::table_mouse::show(app, ui, layout, body);
+    crate::table_resize::show(app, ui, layout, body);
+    crate::ink::show(app, ui, layout, body);
+    crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
+    strip_click
 }
 
 /// The page view and everything shown over it.
@@ -841,16 +882,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             // Canvas controls take their presses first, then the tool host runs, then the caret shows over them.
             TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
             gridlines::show(app, ui, layout, body);
-            crate::content_controls::show(app, ui, layout, body);
-            strip_click = equation_frame::show(app, ui, layout, body);
-            crate::crop::show(app, ui, layout, body);
-            crate::objects::show(app, ui, layout, body);
-            // Shown after the selection areas: across controls the later one is on top of a press, and a border
-            // beats the area it lies in (the engine's `target_at` answers none where a border is).
-            crate::table_mouse::show(app, ui, layout, body);
-            crate::table_resize::show(app, ui, layout, body);
-            crate::ink::show(app, ui, layout, body);
-            crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
+            strip_click = show_page_overlays(app, ui, layout, body);
             if let Some(pass) = body.pass {
                 ran = true;
                 let response = run_page_tool(app, ui, layout, body, pass);
@@ -998,6 +1030,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let view_rect = body_view.map_or(body_rect, |v| v.rect);
     app.canvas.shown =
         ShownPages { rect: body_rect, pages: out.pages.clone(), laid: laid_rects(&out), view: view_rect, canvas: Some(out.canvas.response.id) };
+    crate::a11y::set_viewing(ui.ctx(), out.canvas.response.id, app.session.view.viewing);
     if app.canvas.focus_pending && !app.modal_open() {
         let ctx = ui.ctx().clone();
         app.canvas.focus_page(&ctx);

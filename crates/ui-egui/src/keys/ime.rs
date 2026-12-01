@@ -39,6 +39,9 @@ fn ime_window(app: &mut WordApp) -> Option<wordcraft_doc::ime_text::ImeWindow> {
 /// compare, Undo/Redo) advances the epoch, so the platform clears the old composition. A pass
 /// without the keyboard on the page clears a pre-edit painted from the old focus.
 pub(crate) fn report_editor(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context, caret: egui::Rect) {
+    if app.session.view.viewing {
+        return;
+    }
     let Some(handle) = pass.editor.as_ref() else { return };
     // An application-origin change survives later commands until here (or until a receipt
     // publishes), so an edit after the receipt still makes the frame `Other`.

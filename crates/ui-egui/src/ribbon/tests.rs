@@ -1415,3 +1415,266 @@ fn picture_and_shape_size_fields_show_unit_hints() {
         assert!(h.query_by_label_contains(expected).is_some(), "{tab} W: hover tooltip shows unit hint");
     }
 }
+
+/// Viewing is a manual interaction choice, with an orange active indicator and a reversible edit lock.
+#[test]
+fn viewing_menu_is_manual_and_only_viewing_is_orange() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    h.run_steps(6);
+    click_button(&mut h, "Editing");
+    h.run_steps(2);
+    click_row(&mut h, "Viewing — view the file but make no changes");
+    h.run_steps(3);
+    assert!(h.state_mut().run("text.insert", json!({"text":"Blocked"})).is_err());
+    let mode = h.get_by_label("Viewing").rect();
+    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+    let orange = egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.get(craft::theme::ColorToken::StatusWarnSolid)));
+    fn has_fill(shape: &egui::Shape, color: egui::Color32, area: egui::Rect) -> bool {
+        match shape {
+            egui::Shape::Rect(rect) => rect.fill == color && rect.rect.intersects(area),
+            egui::Shape::Vec(children) => children.iter().any(|child| has_fill(child, color, area)),
+            _ => false,
+        }
+    }
+    assert!(h.output().shapes.iter().any(|s| has_fill(&s.shape, orange, mode)), "the active mode has an orange fill");
+    click_button(&mut h, "Viewing");
+    h.run_steps(2);
+    click_row(&mut h, "Editing — edit the document directly");
+    h.run_steps(3);
+    assert!(h.state_mut().run("text.insert", json!({"text":"Allowed"})).is_ok());
+    h.get_by_label("Editing");
+}
+
+/// Viewing keeps keyboard selection and copy without accepting text or requesting an IME context.
+#[test]
+fn viewing_canvas_keeps_copy_and_releases_ime_ownership() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+    app.run("view.viewing", json!({"value":true})).unwrap();
+    let before = app.session.doc.clone();
+    let mut h = app_harness(app, vec2(1440.0, 900.0));
+    h.run_steps(6);
+    let id = h.state().canvas.canvas_id().expect("visible canvas");
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    h.run_steps(1);
+    assert!(h.state().canvas.focused(&h.ctx), "keyboard selection keeps its focus");
+    h.input_mut().events.push(egui::Event::Text("Blocked".into()));
+    h.input_mut().events.push(egui::Event::Paste("Blocked paste".into()));
+    h.run_steps(3);
+    assert!(h.state().session.doc.same_content(&before));
+    assert!(h.output().platform_output.ime.is_none(), "Viewing must not request a text input context");
+    h.state_mut().run("select.all", json!({})).unwrap();
+    h.state_mut().run("edit.copy", json!({})).unwrap();
+    assert_eq!(h.state().session.selected_text(), "Original");
+}
+
+/// Refusal must precede input dialogs and integration launches, not merely the eventual edit.
+#[test]
+fn viewing_refuses_ui_edits_before_dialogs_or_external_connections() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+    app.execute("view.viewing", json!({"value":true})).unwrap();
+    assert!(app.run("insert.picture", json!({})).is_err());
+    assert!(app.dialog_host.open_dialogs().is_empty(), "a refused edit must not open its input dialog");
+    let error = app.execute("ui.zotero.addEditCitation", json!({})).unwrap_err();
+    assert!(error.contains("Viewing"), "must refuse before contacting Zotero: {error}");
+    assert!(app.zotero.busy.is_none());
+}
+
+/// A selected picture must not open a replacement picker until Viewing is switched off.
+#[test]
+fn viewing_blocks_change_picture_before_opening_picker() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("insert.picture", json!({"data": png_data()})).unwrap();
+    assert!(app.selected_picture_media().is_some(), "exercise Change Picture with a real selected picture");
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
+    let host = craft::host::Host::builder(crate::APP).files(files.clone()).build();
+    let mut app = app.with_host(std::sync::Arc::new(host));
+    app.run("view.viewing", json!({"value": true})).unwrap();
+    let before = app.session.doc.clone();
+    let undo_depth = app.session.undo_depth();
+    assert!(!crate::app::command_board::command_enabled(&app, "ui.changePicture"));
+    for execute_directly in [false, true] {
+        let result = if execute_directly { app.execute("ui.changePicture", json!({})) } else { app.run("ui.changePicture", json!({})) };
+        assert!(result.unwrap_err().contains("Viewing"));
+        assert!(files.requests().is_empty(), "neither command entrypoint may launch a picker");
+        assert!(app.change_picture_target.is_none(), "a refused command must not leave a pending replacement");
+        assert!(app.session.doc.same_content(&before));
+        assert_eq!(app.session.undo_depth(), undo_depth);
+    }
+    app.run("view.viewing", json!({"value": false})).unwrap();
+    assert!(crate::app::command_board::command_enabled(&app, "ui.changePicture"));
+    assert_eq!(app.run("ui.changePicture", json!({})).unwrap(), json!({"pending": true}));
+    assert_eq!(files.requests().last().map(|request| request.purpose.as_str()), Some("picture"));
+    assert!(app.change_picture_target.is_some());
+}
+
+/// A failed ribbon mode switch must keep Viewing and protection, in either tracking direction.
+#[test]
+fn failed_ribbon_tracking_switch_restores_viewing() {
+    for tracking in [false, true] {
+        let mut app =
+            WordApp::new(Session::new(wordcraft_doc::Document::from_text("Locked intro.\nEditable text.\nLocked end.")), crate::Services::default());
+        app.run("review.trackChanges", json!({"value": tracking})).unwrap();
+        app.run("select.text", json!({"text": "Editable text."})).unwrap();
+        app.run("review.restrict", json!({"exception": "add"})).unwrap();
+        app.run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+        app.run("view.viewing", json!({"value": true})).unwrap();
+        let before = app.session.doc.clone();
+        let depth = app.session.undo_depth();
+        let mut h = app_harness(app, vec2(1440.0, 900.0));
+        h.run_steps(6);
+        click_button(&mut h, "Viewing");
+        h.run_steps(2);
+        let target = if tracking { "Editing — edit the document directly" } else { "Reviewing — edits become suggestions" };
+        click_row(&mut h, target);
+        h.run_steps(3);
+        assert!(h.state().session.view.viewing, "the failed tracking change must not unlock the editable exception");
+        assert_eq!(h.state().session.doc.settings.track_changes, tracking);
+        assert!(h.state().session.doc.same_content(&before));
+        assert_eq!(h.state().session.undo_depth(), depth);
+        assert!(h.state_mut().run("text.insert", json!({"text": "Blocked"})).is_err());
+        h.get_by_label("Viewing");
+    }
+}
+
+/// Failed tracking from ordinary Editing keeps that mode instead of introducing a Viewing lock.
+#[test]
+fn failed_tracking_switch_preserves_an_existing_editing_mode() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Editable text.")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    app.run("review.restrict", json!({"exception": "add"})).unwrap();
+    app.run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+    let before = app.session.doc.clone();
+    assert!(super::set_tracking_mode(&mut app, true).is_err());
+    assert!(!app.session.view.viewing);
+    assert!(!app.session.doc.settings.track_changes);
+    assert!(app.session.doc.same_content(&before));
+    app.run("text.insert", json!({"text": "Allowed inside the exception"})).unwrap();
+}
+
+/// Successful mode changes leave Viewing, with tracking set as requested or already configured.
+#[test]
+fn tracking_mode_switch_keeps_successful_and_no_change_paths() {
+    for initially_tracking in [false, true] {
+        for requested in [false, true] {
+            let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+            app.run("review.trackChanges", json!({"value": initially_tracking})).unwrap();
+            app.run("view.viewing", json!({"value": true})).unwrap();
+            super::set_tracking_mode(&mut app, requested).unwrap();
+            assert!(!app.session.view.viewing);
+            assert_eq!(app.session.doc.settings.track_changes, requested);
+            app.run("text.insert", json!({"text": "Allowed"})).unwrap();
+        }
+    }
+}
+
+/// Editing dialogs, including Templates, Macros, Compare and Combine, are refused without replacing an open query dialog.
+/// Leaving Viewing restores these dialogs through both command paths.
+#[test]
+fn viewing_refuses_editing_dialogs_before_opening_or_replacing_one() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+    app.run("view.viewing", json!({"value": true})).unwrap();
+    app.run("ui.dialog", json!({"name": "wordCount"})).unwrap();
+    let before = app.session.doc.clone();
+    let depth = app.session.undo_depth();
+    for name in [
+        "insertTable",
+        "link",
+        "bookmark",
+        "toc",
+        "createSource",
+        "font",
+        "replace",
+        "colors",
+        "controlProperties",
+        "recipientList",
+        "templates",
+        "macros",
+        "compare",
+        "combine",
+        "mergeRecords",
+        "printRecords",
+    ] {
+        for execute_directly in [false, true] {
+            let params = json!({"name": name});
+            let result = if execute_directly { app.execute("ui.dialog", params) } else { app.run("ui.dialog", params) };
+            assert!(result.unwrap_err().contains("Viewing"), "editing dialog {name}");
+            assert_eq!(app.dialog_host.open_dialogs().iter().filter_map(|d| d.key.as_deref()).collect::<Vec<_>>(), ["wordCount"]);
+            assert!(app.session.doc.same_content(&before));
+            assert_eq!(app.session.undo_depth(), depth);
+        }
+    }
+    for name in ["insertTable", "templates", "macros", "compare", "combine", "mergeRecords", "printRecords"] {
+        for execute_directly in [false, true] {
+            let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+            let params = json!({"name": name});
+            let result = if execute_directly { app.execute("ui.dialog", params) } else { app.run("ui.dialog", params) }.unwrap();
+            assert_eq!(result["dialog"], name, "opened {name} outside Viewing");
+        }
+    }
+}
+
+/// Viewing keeps reading, navigation and informational dialogs accessible through either command path.
+#[test]
+fn viewing_keeps_query_and_navigation_dialogs_available() {
+    for name in ["wordCount", "find", "goto", "zoom", "commands", "about"] {
+        for execute_directly in [false, true] {
+            let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+            // Command Search opens a dialog when the title bar's search field is hidden.
+            app.session.view.focus_mode = true;
+            app.run("view.viewing", json!({"value": true})).unwrap();
+            let before = app.session.doc.clone();
+            let params = json!({"name": name});
+            if execute_directly { app.execute("ui.dialog", params) } else { app.run("ui.dialog", params) }.unwrap();
+            assert!(!app.dialog_host.open_dialogs().is_empty(), "query dialog {name} should open");
+            assert!(app.session.view.viewing);
+            assert!(app.session.doc.same_content(&before));
+        }
+    }
+}
+
+/// Viewing disables the real style menu's Modify action; leaving Viewing keeps the editor available.
+#[test]
+fn viewing_disables_modify_in_the_styles_gallery() {
+    for viewing in [true, false] {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+        app.run("view.viewing", json!({"value": viewing})).unwrap();
+        let before = app.session.doc.clone();
+        let depth = app.session.undo_depth();
+        let mut h = tab_harness(app, "Home");
+        h.get_by_label("Normal").click_secondary();
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!(h.get_by_label("Modify…").accesskit_node().is_disabled(), viewing);
+        h.get_by_label("Modify…").click();
+        crate::test_harness::frames(&mut h, 3);
+        let opened = h.state().dialog_host.open_dialogs().iter().any(|dialog| dialog.key.as_deref() == Some("modifyStyle"));
+        assert_eq!(opened, !viewing);
+        assert!(h.state().session.doc.same_content(&before));
+        assert_eq!(h.state().session.undo_depth(), depth);
+    }
+}
+
+/// The Viewing indicator's label remains legible on its warning-tone fill in both themes.
+#[test]
+fn viewing_indicator_text_reads_in_both_themes() {
+    use craft::theme::ColorToken;
+    fn luminance(c: egui::Color32) -> f32 {
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    }
+    for theme in ["light", "dark"] {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Original")), crate::Services::default());
+        app.run("ui.theme", json!({"value": theme})).unwrap();
+        app.run("view.viewing", json!({"value": true})).unwrap();
+        let h = app_harness(app, vec2(1440.0, 900.0));
+        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+        let sample = |token| luminance(egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.get(token))));
+        let bg = sample(ColorToken::StatusWarnSolid);
+        let fg = sample(ColorToken::TextOnStatus);
+        let ratio = (bg.max(fg) + 0.05) / (bg.min(fg) + 0.05);
+        assert!(ratio >= 4.5, "{theme}: Viewing contrast is {ratio:.2}:1");
+    }
+}

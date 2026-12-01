@@ -2544,3 +2544,126 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     h.app_frame();
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
 }
+
+/// Viewing draws the navigation caret while keeping IME geometry and document editing disabled.
+#[test]
+fn viewing_keeps_a_visible_navigation_caret_without_requesting_ime() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), Default::default());
+    app.run("view.viewing", json!({"value": true})).unwrap();
+    app.ui.animations = crate::theme::Animations::Off;
+    let before = app.session.doc.clone();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    steps(&mut h, 2);
+    assert!(h.state().canvas.focused(&ctx));
+    for command in ["caret.docStart", "caret.docEnd"] {
+        let app = h.state_mut();
+        app.run(command, json!({})).unwrap();
+        let c = app.session.layout().caret(&app.session.sel.focus).expect("caret position");
+        let top = crate::canvas::page_to_screen(app, c.page, c.x, c.top).unwrap();
+        let bottom = crate::canvas::page_to_screen(app, c.page, c.x, c.top + c.height).unwrap();
+        app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
+        h.app_frame();
+        assert!(
+            h.output().shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Path(path) if path.points.len() == 2 && path.points[0].distance(top) < 1.5 && path.points[1].distance(bottom) < 1.5
+            )),
+            "{command} paints the caret"
+        );
+        assert!(h.output().platform_output.ime.is_none());
+    }
+    assert!(h.state_mut().run("text.insert", json!({"text": "Blocked"})).is_err());
+    assert!(h.state().session.doc.same_content(&before));
+    h.state_mut().run("view.viewing", json!({"value": false})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.output().platform_output.ime.is_some(), "Editing restores the input method geometry");
+}
+
+/// Viewing keeps the selected object's real canvas frame visible without resize or rotation handles.
+#[test]
+fn viewing_keeps_object_selection_outlines_without_editing_handles() {
+    for kind in ["picture", "shape", "textBox"] {
+        for viewing in [true, false] {
+            let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), Default::default());
+            match kind {
+                "picture" => {
+                    let mut png = Vec::new();
+                    let image = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+                    image::DynamicImage::ImageRgba8(image).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+                    app.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 100})).unwrap();
+                }
+                "shape" => {
+                    app.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 60})).unwrap();
+                }
+                _ => {
+                    app.run("insert.textBox", json!({"text": "Boxed words"})).unwrap();
+                }
+            }
+            let object = app.session.layout().find_object(0, |_| true).unwrap();
+            let pos = object.pos();
+            app.run(
+                "select.range",
+                json!({"anchor": pos, "focus": wordcraft_doc::Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() }}),
+            )
+            .unwrap();
+            app.run("view.viewing", json!({"value": viewing})).unwrap();
+            let before = app.session.doc.clone();
+            let depth = app.session.undo_depth();
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+                |ui, app: &mut WordApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(8);
+            let layout = h.state_mut().session.layout();
+            let (object, _) = crate::objects::active(h.state(), &layout).unwrap();
+            let app = h.state_mut();
+            let from = crate::canvas::page_to_screen(app, object.page, object.rect.x, object.rect.y).unwrap();
+            let far = crate::canvas::page_to_screen(app, object.page, object.rect.right(), object.rect.bottom()).unwrap();
+            let frame = egui::Rect::from_two_pos(from, far);
+            fn outlines(shape: &egui::Shape, frame: egui::Rect) -> bool {
+                let close = |rect: egui::Rect| rect.min.distance(frame.min) < 2.0 && rect.max.distance(frame.max) < 2.0;
+                match shape {
+                    egui::Shape::Vec(children) => children.iter().any(|child| outlines(child, frame)),
+                    egui::Shape::Path(path) if path.points.len() >= 4 => {
+                        let bounds = path.points.iter().fold(egui::Rect::NOTHING, |r, &p| r.union(egui::Rect::from_min_max(p, p)));
+                        close(bounds)
+                    }
+                    egui::Shape::Rect(rect) => close(rect.rect) && rect.stroke.width > 0.0,
+                    _ => false,
+                }
+            }
+            let outlined = h.output().shapes.iter().any(|s| outlines(&s.shape, frame));
+            assert!(outlined, "{kind}, Viewing={viewing}: selected object has an outline");
+            {
+                let from = frame.right_bottom();
+                let to = from + egui::vec2(30.0, 30.0);
+                h.event(egui::Event::PointerMoved(from));
+                h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                h.run_steps(1);
+                h.event(egui::Event::PointerMoved(to));
+                h.run_steps(2);
+                if viewing {
+                    assert!(!h.state().canvas.frame_gesture());
+                    assert!(h.state().canvas.object_gesture().is_none());
+                }
+                h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                h.run_steps(2);
+            }
+            assert_eq!(h.state().session.doc.same_content(&before), viewing);
+            assert_eq!(h.state().session.undo_depth(), depth + usize::from(!viewing));
+        }
+    }
+}

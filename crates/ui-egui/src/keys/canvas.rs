@@ -67,6 +67,9 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         committing: false,
     };
     for e in inputs {
+        if app.session.view.viewing && !e.is_read_only_safe() {
+            continue;
+        }
         // A key closed the window (Mod+W) or brought another forward: the pass's other inputs
         // were typed in this one and are dropped.
         if app.windows.shown() != window {

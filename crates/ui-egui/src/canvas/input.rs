@@ -174,7 +174,7 @@ impl<'a> PageTextTool<'a> {
 impl CanvasTool for PageTextTool<'_> {
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
         let layout = self.layout.clone();
-        let object = ObjectGesture::press(self.app, &layout, self.body, pointer, cx);
+        let object = if self.app.session.view.viewing { None } else { ObjectGesture::press(self.app, &layout, self.body, pointer, cx) };
         // A press on a Behind Text object is also a press on the text under it until it becomes a drag.
         // PLAN: assumed `ObjectGesture::pending_behind(&self) -> bool` (canvas-w11).
         let over_text = object.as_ref().is_some_and(ObjectGesture::pending_behind);

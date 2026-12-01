@@ -84,7 +84,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         }
     } else {
         // The companion bar and the rows both need the app; they run one after the other, never nested.
-        let bar_visible = crate::mini_toolbar::context_menu_visible(app);
+        let bar_visible = !app.session.view.viewing && crate::mini_toolbar::context_menu_visible(app);
         let cell = RefCell::new(&mut *app);
         let mut bar = |ui: &mut Ui| {
             if let Ok(mut app) = cell.try_borrow_mut() {

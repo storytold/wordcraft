@@ -109,6 +109,9 @@ pub fn visible(app: &WordApp) -> bool {
 /// from this pass's selection rects). It runs inside the page view's body, because the task bar
 /// maps its anchor through the canvas view of its environment, and stays inside the view's rect.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
+    if app.session.view.viewing {
+        return;
+    }
     // A new selection brings the bar back, even one over the same text.
     if app.canvas.mini_dismissed.as_ref().is_some_and(|d| *d != app.session.sel) {
         app.canvas.mini_dismissed = None;

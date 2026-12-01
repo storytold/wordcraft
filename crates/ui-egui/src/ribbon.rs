@@ -4,7 +4,8 @@ use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::RibbonLook;
 use craft::menu::{Ribbon, RibbonOutput, RibbonRow, RibbonTab};
-use craft::theme::Variant;
+use craft::theme::variant::Tone;
+use craft::theme::{Emphasis, Variant};
 use craft::ui::contract::{Bind, Entry};
 use craft::ui::primitives::IconSpec;
 use craft::ui::tabs::StripEnd;
@@ -142,18 +143,30 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
         .collect();
 
     let track = app.session.doc.settings.track_changes;
-    let editing_label = if track { tl!("Reviewing") } else { tl!("Editing") };
+    let viewing = app.session.view.viewing;
+    let editing_label = if viewing {
+        tl!("Viewing")
+    } else if track {
+        tl!("Reviewing")
+    } else {
+        tl!("Editing")
+    };
     let modes = [
-        Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": false})), tl!("Editing — edit the document directly").to_string())
-            .checked(!track),
-        Entry::new(CommandRef::with_params("review.trackChanges", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
-            .checked(track),
+        Entry::new(CommandRef::with_params("ui.trackingMode", json!({"value": false})), tl!("Editing — edit the document directly").to_string())
+            .checked(!viewing && !track),
+        Entry::new(CommandRef::with_params("ui.trackingMode", json!({"value": true})), tl!("Reviewing — edits become suggestions").to_string())
+            .checked(!viewing && track),
+        Entry::new(CommandRef::with_params("view.viewing", json!({"value": true})), tl!("Viewing — view the file but make no changes").to_string())
+            .checked(viewing),
     ];
+    let interaction_mode =
+        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new(if viewing { "readMode" } else { "wordcraft.pencil" })), &modes);
+    let interaction_mode = if viewing { interaction_mode.variant(Variant::look(Emphasis::Solid, Tone::Warn)) } else { interaction_mode };
     let ends = [
         // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
         // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
         StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
-        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes),
+        interaction_mode,
         StripEnd::command(
             tl!("Share").to_string(),
             IconSpec::svg(IconId::new("share")),
@@ -235,6 +248,25 @@ fn tab_body(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
         "Chart Design" => chart_design(row, app),
         _ => home(row, app),
     }
+}
+
+/// Leave Viewing for Editing or Reviewing only if the requested tracking setting succeeds.
+/// Protection may refuse a document-wide tracking change even inside an editable exception.
+/// On failure, restore the previous Viewing choice and keep the original error visible;
+/// a failed switch from ordinary Editing must not unexpectedly enter Viewing.
+pub(crate) fn set_tracking_mode(app: &mut WordApp, tracking: bool) -> Result<(), String> {
+    let was_viewing = app.session.view.viewing;
+    app.run("view.viewing", json!({"value": false}))?;
+    if app.session.doc.settings.track_changes != tracking
+        && let Err(error) = app.run("review.trackChanges", json!({"value": tracking}))
+    {
+        if was_viewing {
+            app.run("view.viewing", json!({"value": true}))?;
+        }
+        app.status(error.clone());
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

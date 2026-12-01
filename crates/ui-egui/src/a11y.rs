@@ -89,6 +89,17 @@ impl AccessDescriber for DocumentDescriber {
     }
 }
 
+/// The framework owns the document node; its read-only state follows the current session.
+pub(crate) fn set_viewing(ctx: &egui::Context, document: egui::Id, viewing: bool) {
+    ctx.accesskit_node_builder(document, |node| {
+        if viewing {
+            node.set_read_only();
+        } else {
+            node.clear_read_only();
+        }
+    });
+}
+
 /// Where a paragraph's lines are placed: the `Placed::Lines` frame and the page on screen.
 struct LinePlace {
     x: f32,
