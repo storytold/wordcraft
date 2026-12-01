@@ -440,6 +440,116 @@ fn prune_text_boxes_drops_only_unshown_ones() {
     assert_eq!(d.prune_text_boxes(), 0);
 }
 
+/// A text-box shape (`story: Some(id)`) or plain shape (`story: None`) for nested-group tests.
+fn test_shape(story: Option<u32>) -> InlineObject {
+    InlineObject::Shape {
+        kind: para::ShapeKind::TextBox,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    }
+}
+
+/// A group holding `children`.
+fn test_group(children: Vec<InlineObject>) -> InlineObject {
+    InlineObject::Group {
+        w: 100.0,
+        h: 100.0,
+        float: Default::default(),
+        ch_w: 100.0,
+        ch_h: 100.0,
+        children: children.into_iter().map(|obj| para::GroupChild { x: 0.0, y: 0.0, obj }).collect(),
+        canvas: None,
+    }
+}
+
+/// `obj` wrapped inside `levels` nested [`InlineObject::Group`]s.
+fn nested_group(levels: usize, obj: InlineObject) -> InlineObject {
+    (0..levels).fold(obj, |inner, _| test_group(vec![inner]))
+}
+
+#[test]
+fn nested_group_text_boxes_are_collected_and_slots_repointed_in_order() {
+    let mut outer = test_group(vec![
+        test_shape(Some(1)),
+        test_shape(None),
+        nested_group(1, test_shape(Some(2))),                                        // depth 2 from outer
+        test_group(vec![nested_group(1, test_shape(Some(3))), test_shape(Some(4))]), // depth 3 and depth 2
+        nested_group(39, test_shape(Some(5))),                                       // depth 40 from outer
+    ]);
+    assert_eq!(outer.text_boxes(), vec![1, 2, 3, 4, 5]);
+    let slots = outer.text_box_slots();
+    assert_eq!(slots.len(), 6);
+    for id in slots.into_iter().flatten() {
+        *id += 100;
+    }
+    assert_eq!(outer.text_boxes(), vec![101, 102, 103, 104, 105]);
+}
+
+#[test]
+fn prune_text_boxes_keeps_nested_group_boxes_and_drops_unreachable() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let depth2 = d.add_part(PartKind::TextBox, para_of("depth 2"));
+    let depth3 = d.add_part(PartKind::TextBox, para_of("depth 3"));
+    let deep = d.add_part(PartKind::TextBox, para_of("depth 40"));
+    let linked_live = d.add_part(PartKind::TextBox, para_of("linked follower"));
+    let orphan = d.add_part(PartKind::TextBox, para_of("unreachable"));
+    let orphan_nested = d.add_part(PartKind::TextBox, para_of("inside unreachable"));
+
+    // Live link between two nested-group boxes and a dangling link to an unreachable box.
+    d.parts.get_mut(&depth2).unwrap().body.next = Some(linked_live);
+    d.parts.get_mut(&depth3).unwrap().body.next = Some(orphan);
+
+    d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(depth2))), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group(3, test_shape(Some(depth3))), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group(40, test_shape(Some(deep))), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(linked_live))), &CharProps::default()).unwrap();
+    let at_orphan = Pos { story: StoryRef::Part(orphan), path: Path::top(0), off: 0 };
+    d.insert_object(&at_orphan, nested_group(2, test_shape(Some(orphan_nested))), &CharProps::default()).unwrap();
+
+    assert_eq!(d.prune_text_boxes(), 2);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![depth2, depth3, deep, linked_live]);
+    assert_eq!(d.plain_text(StoryRef::Part(depth2)), "depth 2");
+    assert_eq!(d.plain_text(StoryRef::Part(depth3)), "depth 3");
+    assert_eq!(d.plain_text(StoryRef::Part(deep)), "depth 40");
+    assert_eq!(d.parts.get(&depth2).unwrap().body.next, Some(linked_live), "live chain link stays");
+    assert_eq!(d.parts.get(&depth3).unwrap().body.next, None, "dangling chain link is cleared");
+    assert_eq!(d.prune_text_boxes(), 0);
+}
+
+#[test]
+fn prune_text_boxes_terminates_on_cyclic_nested_group_stories() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let a = d.add_part(PartKind::TextBox, para_of("a"));
+    let b = d.add_part(PartKind::TextBox, para_of("b"));
+    let dead_c = d.add_part(PartKind::TextBox, para_of("dead c"));
+    let dead_d = d.add_part(PartKind::TextBox, para_of("dead d"));
+
+    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 };
+    // Reachable cycle: body -> nested group -> a -> nested group -> b -> nested group -> (a, b).
+    d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(a))), &CharProps::default()).unwrap();
+    d.insert_object(&at(a), nested_group(2, test_shape(Some(b))), &CharProps::default()).unwrap();
+    d.insert_object(&at(b), nested_group(2, test_group(vec![test_shape(Some(a)), test_shape(Some(b))])), &CharProps::default()).unwrap();
+    // Unreachable cycle: dead_c <-> dead_d through nested groups.
+    d.insert_object(&at(dead_c), nested_group(2, test_shape(Some(dead_d))), &CharProps::default()).unwrap();
+    d.insert_object(&at(dead_d), nested_group(2, test_shape(Some(dead_c))), &CharProps::default()).unwrap();
+
+    assert_eq!(d.prune_text_boxes(), 2);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![a, b]);
+    assert_eq!(d.counted_stories(), vec![StoryRef::Body, StoryRef::Part(a), StoryRef::Part(b)]);
+}
+
 /// `blocks` in the only cell of `levels` tables, each nested in the next.
 fn nested_tables(levels: usize, blocks: Blocks) -> Blocks {
     (0..levels).fold(blocks, |inner, _| {
