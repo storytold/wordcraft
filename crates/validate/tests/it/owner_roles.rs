@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::{CT_COMMENTS, CT_COMMENTS_EXT, CT_ENDNOTES, CT_FOOTNOTES, CT_HEADER, CT_SETTINGS, Doc, NS, rels_xml};
-use wordcraft_validate::{Report, Severity, Verdict, validate_bytes};
+use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 fn rel(kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{target}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
@@ -120,7 +120,27 @@ fn round9_notes_role_boundary_is_per_kind() {
                             "{report:?}"
                         );
                     }
-                    assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                    if note == "footnote" && !descendant && mode == "encoding" && !filled {
+                        // #8262: Settings references a footnote without a related footnotes part.
+                        // The unrelated relationships gap is still recorded in coverage.
+                        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+                        assert!(
+                            report.findings.iter().any(|f| f.rule == "NOTE-PR-MISSING-PART"
+                                && f.severity == Severity::Error
+                                && f.evidence == Evidence::Observed
+                                && f.part.as_deref() == Some("word/settings.xml")
+                                && f.message.contains("no related footnotes part")),
+                            "{report:?}"
+                        );
+                        for reason in ["declarations could not be read", "unsupported encoding"] {
+                            assert!(
+                                report.coverage_notes.iter().any(|n| n.starts_with("word/_rels/unrelated.xml.rels ") && n.contains(reason)),
+                                "{report:?}"
+                            );
+                        }
+                    } else {
+                        assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                    }
                 }
             }
         }
