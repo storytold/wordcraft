@@ -1931,6 +1931,42 @@ fn word_count_keeps_include_text_boxes_setting_across_reopens() {
     assert!(word_count_is(&h, "3"), "reopened count still excludes text boxes");
 }
 
+/// #8139: while Word Count is open, automation changes to `includeTextBoxes` stay in effect
+/// and update the dialog instead of being overwritten by the dialog's own checkbox copy.
+#[test]
+fn word_count_dialog_follows_automation_and_user_toggles() {
+    use egui::accesskit::{Role, Toggled};
+    let mut app = app_with("one two three ");
+    let _ = app.run("insert.textBox", json!({"text": "four five six seven"}));
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    let box_label = "Count words in text boxes and notes";
+    let box_toggled = |h: &egui_kittest::Harness<'_, WordApp>| h.get_by_role_and_label(Role::CheckBox, box_label).accesskit_node().toggled();
+    let word_count_is = |h: &egui_kittest::Harness<'_, WordApp>, expected: &str| {
+        let words_rect = h.get_by_label("Words").rect();
+        h.query_all_by_label(expected).any(|n| (n.rect().center().y - words_rect.center().y).abs() < 1.0)
+    };
+
+    super::open(h.state_mut(), "wordCount", &json!({})).expect("word count opens");
+    h.run_steps(3);
+    assert!(h.state().session.prefs.count_notes);
+    assert_eq!(box_toggled(&h), Some(Toggled::True));
+    assert!(word_count_is(&h, "7"));
+
+    h.state_mut().run("review.wordCount", json!({"includeTextBoxes": false})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().session.prefs.count_notes, "open dialog must not overwrite automation change");
+    assert_eq!(box_toggled(&h), Some(Toggled::False), "checkbox clears to reflect automation change");
+    assert!(word_count_is(&h, "3"), "count updates to exclude text boxes");
+
+    h.get_by_role_and_label(Role::CheckBox, box_label).click();
+    h.run_steps(3);
+    assert!(h.state().session.prefs.count_notes, "user toggle updates preference");
+    assert_eq!(box_toggled(&h), Some(Toggled::True));
+    assert!(word_count_is(&h, "7"), "count updates to include text boxes");
+}
+
 /// #1885: the close control is at the title bar's right end; a click in the close box
 /// closes the dialog; one just under the title bar leaves it open; a drag that starts on the box
 /// doesn't move the dialog.

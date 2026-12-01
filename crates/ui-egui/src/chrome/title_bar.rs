@@ -167,11 +167,15 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
     if out.response.clicked() {
         open = !open;
     }
-    // Build the history rows only when the popover is about to show; idle frames skip allocating/localizing them.
-    let labels = if open { undo_list_rows(app) } else { Vec::new() };
-    let mut mark = app.chrome.undo_mark;
+    let was_open = app.chrome.undo;
+    // Through the exit fade the list draws what it had when it closed.
+    let closing = if open { None } else { app.chrome.undo_closing.take() };
+    let mut mark = closing.as_ref().map_or(app.chrome.undo_mark, |(_, m)| *m);
     let mut picked = None;
+    let mut drawn = None;
     Popover::new(tl!("Undo History").to_string(), Bind::bound(&mut open)).opened_by(&out.response).show(ui, |ui, cx| {
+        // Built inside the body, which runs only while the popover shows or fades.
+        let labels = closing.as_ref().map_or_else(|| undo_list_rows(app), |(l, _)| l.clone());
         let rows = UndoRows::new(&labels);
         // A collection owns its scroll: the popover's body scrolls, so the list caps its rows and scrolls the rest.
         let events = UndoList::new(tl!("Undo History").to_string())
@@ -179,6 +183,7 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
             .selection(Bind::bound(&mut mark))
             .show_items(ui, &rows, &mut |key, _| rows.row(*key))
             .events;
+        drawn = Some(labels.clone());
         if let Some(count) = undo_count(&events) {
             picked = Some(count);
             cx.request_close();
@@ -199,6 +204,11 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
     });
     app.chrome.undo = open;
     app.chrome.undo_mark = if open { mark } else { UndoMark::default() };
+    app.chrome.undo_closing = match (open, was_open) {
+        (true, _) => None,
+        (false, true) => drawn.map(|l| (l, mark)),
+        (false, false) => closing,
+    };
     if let Some(count) = picked {
         let _ = app.run("edit.undoTo", json!({"count": count}));
         // Picking a row closes the Undo History popover on its foreground layer; return keyboard

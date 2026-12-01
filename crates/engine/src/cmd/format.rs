@@ -988,6 +988,14 @@ fn compute_state(s: &Session) -> Value {
     })
 }
 
+/// The selection's uniform highlight colour (`Some(None)` when uniformly unhighlighted), or `None`
+/// when the selection is mixed or empty.
+pub fn uniform_highlight(s: &Session) -> Option<Option<Rgb>> {
+    let all = resolved(s);
+    let first = all.first()?.highlight;
+    all.iter().all(|r| r.highlight == first).then_some(first)
+}
+
 /// What Enclose Characters works on: the selected text (one full-width or up to two half-width
 /// characters), or enclosed characters already there (selected, or beside the caret).
 #[derive(Clone, Debug, PartialEq)]

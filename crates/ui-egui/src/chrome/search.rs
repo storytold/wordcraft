@@ -10,6 +10,7 @@ use craft::ui::menu::search::{HelpEntry, SearchIndex, SearchWords, Synonyms};
 use craft::ui::patterns::panels::{CommandPalette, PaletteFace};
 use craft::ui::runtime::env::{Env, EnvView, Label, WordTemplate};
 use craft::ui::runtime::inspect;
+use craft::ui::style::FieldLook;
 use egui::Ui;
 use serde_json::json;
 
@@ -101,6 +102,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect 
         let cache = SearchCache::for_pass(kept, commands, &view);
         let out = CommandPalette::new(name.clone(), &cache.entries, &cache.index, Bind::bound(&mut open))
             .face(if compact { PaletteFace::Dialog } else { PaletteFace::InPlace })
+            .look(FieldLook::Quiet)
             .placeholder(Label::from(name.clone()))
             .suggested((Label::from(tl!("Suggested").to_string()), suggested))
             .fallback(WordTemplate::new(tl!("Find “{text}” in the document")))
