@@ -196,241 +196,17 @@ pub struct Report {
 
 mod grades;
 pub(crate) use grades::{
-    BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT, CT_DUP_MAIN,
-    CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA, DOCTYPE_CELLS,
-    DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole, FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP,
-    ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP, MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN,
-    MEDIA_MAGIC, MEDIA_MAGIC_PROBED_WARN, MEDIA_MAGIC_UNPROBED_ERROR, MEDIA_MAGIC_UNPROBED_WARN, MOVE_RANGE_COUNT, NOTE_DUP, NOTE_PR_DANGLING,
-    NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES, PKG_NO_MAIN,
-    PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING, REL_TYPED, RuleSpec,
-    STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID, STYLE_DUP_NAME, STYLE_ID_LENGTH,
-    STYLE_RESERVED_ID, STYLE_RESERVED_NAME, SiteGrade, XML_DOCTYPE_ID, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED,
+    Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT,
+    CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA,
+    DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole, FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT,
+    ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP, MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT,
+    MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_PROBED_WARN, MEDIA_MAGIC_UNPROBED_ERROR, MEDIA_MAGIC_UNPROBED_WARN, MOVE_RANGE_COUNT,
+    NOTE_DUP, NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY,
+    PKG_NO_CONTENT_TYPES, PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID,
+    REL_REF_MISSING, REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID,
+    STYLE_DUP_NAME, STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED,
     XML_MALFORMED_REACHABLE, XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
 };
-#[cfg(test)]
-pub(crate) use grades::{RULES, SITE_GRADES};
-
-#[derive(Default)]
-pub(crate) struct Acc {
-    findings: Vec<Finding>,
-    coverage: Vec<String>,
-    checks: Vec<&'static str>,
-    incomplete: bool,
-    limits: Limits,
-    rule_counts: HashMap<&'static str, usize>,
-    /// An entry was found whose identity could not be recovered. It could be any part, so no
-    /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
-    unknown_unreadable: bool,
-}
-
-impl Acc {
-    /// Create a new accumulator initialized with the specified resource limits.
-    pub(crate) fn with_limits(limits: Limits) -> Acc {
-        Acc { limits, ..Acc::default() }
-    }
-
-    /// Record that a validation rule was executed.
-    pub(crate) fn ran(&mut self, rule: &'static str) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.checks*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        self.checks.push(rule);
-    }
-
-    /// Record that the archive holds an entry whose identity could not be recovered. Absence
-    /// conclusions are suppressed from here on (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
-    pub(crate) fn set_unknown_unreadable(&mut self) {
-        self.unknown_unreadable = true;
-    }
-
-    /// Whether an absence-class finding must be suppressed because an entry of unknown identity
-    /// exists: absence is not established. Suppression happens at emission, so no count is spent and
-    /// no per-rule budget is touched.
-    fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
-        self.unknown_unreadable
-            && matches!(severity, Severity::Corrupt | Severity::Error)
-            && contracts_generated::PACKAGE_ABSENCE_RULES.contains(&rule)
-    }
-
-    /// Whether another finding for `rule` may be recorded; once the per-rule budget is spent the
-    /// run is marked incomplete and further findings of that rule are dropped.
-    fn allow(&mut self, rule: &'static str) -> bool {
-        observation_contract! {
-            rules: "-";
-            collections: "field.coverage*2,field.incomplete*1,field.rule_counts*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        let cap = self.limits.findings_per_rule;
-        let count = self.rule_counts.entry(rule).or_insert(0);
-        if *count >= cap {
-            if *count == cap {
-                self.incomplete = true;
-                if self.coverage.len() < self.limits.notes {
-                    self.coverage.push(format!("more than {cap} {rule} findings were found; further ones were not recorded"));
-                }
-            }
-            return false;
-        }
-        *count += 1;
-        true
-    }
-
-    /// Record a finding graded from a sealed [`RuleSpec`] in [`RULES`].
-    pub(crate) fn add(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.findings*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        if self.absence_suppressed(spec.id(), spec.severity()) {
-            return;
-        }
-        if !self.allow(spec.id()) {
-            return;
-        }
-        self.findings.push(Finding { rule: spec.id(), severity: spec.severity(), evidence: spec.evidence(), part, message });
-    }
-
-    /// Record a finding with a sealed [`SiteGrade`] from [`SITE_GRADES`], for rules whose grade
-    /// depends on the branch or context at the finding site.
-    pub(crate) fn add_graded(&mut self, grade: &'static SiteGrade, part: Option<String>, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.findings*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        if self.absence_suppressed(grade.rule(), grade.severity()) {
-            return;
-        }
-        if !self.allow(grade.rule()) {
-            return;
-        }
-        self.findings.push(Finding { rule: grade.rule(), severity: grade.severity(), evidence: grade.evidence(), part, message });
-    }
-
-    /// Record a proven finding from a sealed [`RuleSpec`], bypassing package-identity absence suppression.
-    pub(crate) fn add_proven(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.findings*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        if !self.allow(spec.id()) {
-            return;
-        }
-        self.findings.push(Finding { rule: spec.id(), severity: spec.severity(), evidence: spec.evidence(), part, message });
-    }
-
-    /// Record an `XML-DOCTYPE` finding graded directly from a cell in [`DOCTYPE_CELLS`].
-    pub(crate) fn add_doctype_cell(&mut self, cell: &'static DoctypeCell, part: Option<String>, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.findings*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        if self.absence_suppressed(XML_DOCTYPE_ID, cell.severity()) {
-            return;
-        }
-        if !self.allow(XML_DOCTYPE_ID) {
-            return;
-        }
-        self.findings.push(Finding { rule: XML_DOCTYPE_ID, severity: cell.severity(), evidence: cell.evidence(), part, message });
-    }
-
-    /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
-    /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
-    /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
-    pub(crate) fn note(&mut self, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.coverage*5,field.incomplete*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
-        if self.coverage.len() >= self.limits.notes {
-            self.incomplete = true;
-            if self.limits.notes > 0 {
-                let last = self.coverage.len() - 1;
-                if self.coverage[last] != MARKER {
-                    self.coverage[last] = MARKER.to_string();
-                }
-            }
-            return;
-        }
-        self.coverage.push(message);
-    }
-
-    /// Mark the validation outcome as incomplete due to an unreadable part or resource exhaustion.
-    pub(crate) fn set_incomplete(&mut self) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.incomplete*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        self.incomplete = true;
-    }
-
-    /// Sort findings deterministically and produce the final validation [`Report`].
-    fn finish(mut self) -> Report {
-        observation_contract! {
-            rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.incomplete*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        self.findings.sort_by(|a, b| {
-            let ka = (a.part.as_deref().unwrap_or(""), a.rule, a.message.as_str());
-            let kb = (b.part.as_deref().unwrap_or(""), b.rule, b.message.as_str());
-            ka.cmp(&kb)
-        });
-        let failed = self.findings.iter().any(|f| matches!(f.severity, Severity::Corrupt | Severity::Error));
-        let verdict = if failed {
-            Verdict::Fail
-        } else if self.incomplete {
-            Verdict::Incomplete
-        } else {
-            Verdict::Pass
-        };
-        Report { verdict, findings: self.findings, coverage_notes: self.coverage, checks_run: self.checks }
-    }
-}
 
 /// Validate a document held in memory. Never fails: every problem becomes a finding.
 pub fn validate_bytes(bytes: &[u8]) -> Report {
@@ -2901,15 +2677,6 @@ fn owner_rel_selection<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct
 /// official targets compete. The no-owner unique-content-type fallback remains separate: it
 /// serves lone-supporting-part fixtures and does not assert an owner relationship selection.
 fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &str, acc: &mut Acc) -> Resolution<&'a package::Entry> {
-    observation_contract! {
-        rules: "-";
-        collections: "field.coverage*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "independent";
-    }
-
     let selection = owner_rel_selection(pkg, owner, kind, ct);
     let note = match selection {
         Resolution::One(_) | Resolution::Absent => None,
@@ -2921,9 +2688,7 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
         }
     };
     if let Some(note) = note {
-        if !acc.coverage.contains(&note) {
-            acc.note(note);
-        }
+        acc.note_once(note);
         acc.set_incomplete();
     }
     selection
@@ -5581,13 +5346,15 @@ mod budget_tests {
         let pkg = package::load(&zip, &mut Acc::default()).unwrap();
         let mut control = Acc::default();
         check_content_types(&pkg, &mut control);
-        assert_eq!(control.coverage, ["CT-UNDECLARED: part [trash]/beef.dat has no effective content type"]);
+        let control = control.finish();
+        assert_eq!(control.coverage_notes, ["CT-UNDECLARED: part [trash]/beef.dat has no effective content type"]);
 
         let mut unknown = Acc::default();
         unknown.set_unknown_unreadable();
         check_content_types(&pkg, &mut unknown);
-        assert!(unknown.coverage.is_empty() && unknown.findings.is_empty());
-        assert_eq!(unknown.checks, control.checks);
+        let unknown = unknown.finish();
+        assert!(unknown.coverage_notes.is_empty() && unknown.findings.is_empty());
+        assert_eq!(unknown.checks_run, control.checks_run);
 
         let limits = Limits { notes: 1, ..Limits::default() };
         let report = validate_bytes_limited(&zip, limits);
@@ -5597,7 +5364,7 @@ mod budget_tests {
         mixed.push(("undeclared.bin", vec![0]));
         let zip = tiny_zip(&mixed);
         let report = validate_bytes(&zip);
-        assert_eq!(report.coverage_notes[0], control.coverage[0]);
+        assert_eq!(report.coverage_notes[0], control.coverage_notes[0]);
         assert!(report.coverage_notes[1].contains("has no relationships part"));
         let capped = validate_bytes_limited(&zip, limits);
         assert_eq!(capped.verdict, Verdict::Fail);
@@ -6434,13 +6201,15 @@ mod budget_tests {
         let mut pkg = package::load(&zip, &mut Acc::default()).unwrap();
         let mut control = Acc::default();
         check_dup_main(&pkg, &mut control);
-        assert_eq!(control.coverage.len(), 1);
+        let control = control.finish();
+        assert_eq!(control.coverage_notes.len(), 1);
         assert!(control.findings.is_empty());
 
         pkg.rels.iter_mut().find(|r| r.name == "word/_rels/document.xml.rels").unwrap().incomplete = true;
         let mut partial = Acc::default();
         check_dup_main(&pkg, &mut partial);
-        assert!(partial.coverage.is_empty());
+        let partial = partial.finish();
+        assert!(partial.coverage_notes.is_empty());
         assert_eq!(partial.findings.len(), 1);
         assert_eq!(partial.findings[0].severity, Severity::Error);
 
@@ -6449,7 +6218,8 @@ mod budget_tests {
         let mut unknown = Acc::default();
         unknown.set_unknown_unreadable();
         check_dup_main(&pkg, &mut unknown);
-        assert!(unknown.coverage.is_empty());
+        let unknown = unknown.finish();
+        assert!(unknown.coverage_notes.is_empty());
         assert_eq!(unknown.findings.len(), 2);
         assert!(unknown.findings.iter().all(|f| f.severity == Severity::Error && !f.message.contains("relationship reaches")));
     }
@@ -8102,12 +7872,14 @@ mod round5_completeness_tests {
 
         let mut control = Acc::default();
         check_custom_xml(&pkg, &xml, &mut control);
-        assert_eq!(control.coverage, ["custom XML part word/props.xml declares schema urn:B, which is not attached in settings.xml"]);
+        let control = control.finish();
+        assert_eq!(control.coverage_notes, ["custom XML part word/props.xml declares schema urn:B, which is not attached in settings.xml"]);
 
         let mut suppressed = Acc::default();
         suppressed.set_unknown_unreadable();
         check_custom_xml(&pkg, &xml, &mut suppressed);
-        assert!(suppressed.coverage.is_empty(), "{:?}", suppressed.coverage);
+        let suppressed = suppressed.finish();
+        assert!(suppressed.coverage_notes.is_empty(), "{:?}", suppressed.coverage_notes);
     }
 
     /// Threading joins use each direction's definition completeness, including missing parse results.
@@ -8540,9 +8312,10 @@ mod round6_tests {
         acc.set_unknown_unreadable();
         acc.add(&STYLE_COUNT, None, "observed 4079 styles".into());
         acc.add(&NOTE_PR_LISTING, None, "unknown settings could supply the listing".into());
-        eprintln!("unknown identity accumulator: {:?}", acc.findings);
-        assert_eq!(acc.findings.len(), 1);
-        assert_eq!(acc.findings[0].rule, "STYLE-COUNT");
+        let report = acc.finish();
+        eprintln!("unknown identity accumulator: {:?}", report.findings);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].rule, "STYLE-COUNT");
     }
 
     /// Element-side image and header references require the real relationship type, not a suffix.
@@ -8566,7 +8339,8 @@ mod round6_tests {
                     };
                     check_header_footer_refs(&pkg, &facts, &mut acc);
                 }
-                assert_eq!(acc.findings.len(), expected, "{namespace}/{kind}: {:?}", acc.findings);
+                let report = acc.finish();
+                assert_eq!(report.findings.len(), expected, "{namespace}/{kind}: {:?}", report.findings);
             }
         }
     }
@@ -9342,25 +9116,28 @@ mod round8_fallback_contributor_tests {
     #[test]
     fn sealed_rules_and_site_grades_are_unique_and_well_formed() {
         let mut rule_ids = HashSet::new();
-        for spec in RULES {
+        for spec in grades::RULES {
+            assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
             assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
         }
-        assert_eq!(rule_ids.len(), 59);
+        assert_eq!(rule_ids.len(), 58);
+        assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
         let mut site_keys = HashSet::new();
-        for &(variant, grade) in SITE_GRADES {
+        for &(variant, grade) in grades::SITE_GRADES {
             assert!(rule_ids.contains(grade.rule()), "SITE_GRADES references unknown rule {}", grade.rule());
             assert!(site_keys.insert((grade.rule(), variant)), "duplicate site grade ({}, {variant})", grade.rule());
         }
         let mut acc = Acc::default();
         acc.add(&PKG_NOT_ZIP, None, "test".into());
         acc.add_graded(&XML_MALFORMED_UNUSED, None, "test".into());
-        assert_eq!(acc.findings.len(), 2);
+        let report = acc.finish();
+        assert_eq!(report.findings.len(), 2);
         assert_eq!(
-            (acc.findings[0].rule, acc.findings[0].severity, acc.findings[0].evidence),
+            (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
             (PKG_NOT_ZIP.id(), PKG_NOT_ZIP.severity(), PKG_NOT_ZIP.evidence())
         );
         assert_eq!(
-            (acc.findings[1].rule, acc.findings[1].severity, acc.findings[1].evidence),
+            (report.findings[1].rule, report.findings[1].severity, report.findings[1].evidence),
             (XML_MALFORMED_UNUSED.rule(), XML_MALFORMED_UNUSED.severity(), XML_MALFORMED_UNUSED.evidence())
         );
     }
