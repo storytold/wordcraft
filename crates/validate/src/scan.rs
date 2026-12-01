@@ -4476,17 +4476,19 @@ const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/
 const NS_VARIANT_TYPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
 
 /// Read the unique Mark-as-Final property and its direct typed value. A duplicate name,
-/// unreadable value or unexamined suffix leaves the flag unknown.
-pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Option<bool> {
+/// unrecognized or unreadable value, or unexamined suffix leaves the flag unknown.
+pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<bool, Cow<'static, str>> {
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
         collections: "parser.parse_mark_as_final*1";
         scope: "the direct property entries in a complete custom-properties XML part";
-        loss: "unresolved namespace or name, duplicate property, or unreadable typed value";
+        loss: "unresolved namespace or name, duplicate property, or unrecognized or unreadable typed value";
         fallback: "return unknown on evidence loss; establish a Boolean flag or a known negative on complete input";
         package_loss: "independent";
     }
 
+    const UNESTABLISHED: &str = "the _MarkAsFinal property could not be established";
+    let mut failure = Cow::Borrowed(UNESTABLISHED);
     let mut flag = None;
     let mut in_property = false;
     let mut is_bool = None;
@@ -4516,7 +4518,22 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Option<
                 if is_bool.is_some() || id.unknown.is_some() || id.unresolved {
                     return None;
                 }
-                is_bool = Some(id.local_w(NS_VARIANT_TYPES) && id.local == "bool");
+                // ISO/IEC 29500-1:2008 §22.3.2.2 and A.6.3 define the CT_Property value types.
+                is_bool = Some(match (id.local_w(NS_VARIANT_TYPES), id.local.as_str()) {
+                    (true, "bool") => true,
+                    (
+                        true,
+                        "array" | "blob" | "bstr" | "clsid" | "cy" | "date" | "decimal" | "empty" | "error" | "filetime" | "i1" | "i2" | "i4" | "i8"
+                        | "int" | "lpstr" | "lpwstr" | "null" | "oblob" | "ostorage" | "ostream" | "r4" | "r8" | "storage" | "stream" | "ui1" | "ui2"
+                        | "ui4" | "ui8" | "uint" | "vector" | "vstream",
+                    ) => false,
+                    _ => {
+                        let name = e.name();
+                        let name = String::from_utf8_lossy(name.as_ref());
+                        failure = Cow::Owned(format!("{UNESTABLISHED} (unrecognized value type <{name:.80}>)"));
+                        return None;
+                    }
+                });
             }
             Event::Start(_) | Event::Empty(_) if in_property && is_bool == Some(true) => return None,
             Event::Text(e) if in_property && depth == 2 && !is_whitespace(e) => return None,
@@ -4553,8 +4570,9 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Option<
             _ => {}
         }
         Some(())
-    })?;
-    Some(flag.unwrap_or(false))
+    })
+    .ok_or(failure)?;
+    Ok(flag.unwrap_or(false))
 }
 
 /// Count namespace-qualified picture-bullet elements through EOF. The scalar only retains

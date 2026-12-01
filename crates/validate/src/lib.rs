@@ -53,6 +53,7 @@ mod xml;
 
 use scan::{DecimalId, HexId, RelId, StyleId};
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -3600,7 +3601,7 @@ fn check_mark_final_picture_bullets(pkg: &Package, xml: &XmlScan, acc: &mut Acc)
     }
 
     if let Err(reason) = check_mark_final_picture_bullets_inner(pkg, xml, acc) {
-        note_mark_final_picture_bullets_skipped(acc, reason);
+        note_mark_final_picture_bullets_skipped(acc, &reason);
     }
 }
 
@@ -3609,7 +3610,7 @@ fn note_mark_final_picture_bullets_skipped(acc: &mut Acc, reason: &str) {
     acc.set_incomplete();
 }
 
-fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> Result<(), &'static str> {
+fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> Result<(), Cow<'static, str>> {
     observation_contract! {
         rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
         collections: "parser.parse_mark_as_final*1,parser.parse_multiple_picture_bullets*1";
@@ -3624,10 +3625,10 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
         Resolution::One(entry) => {
             let text = established_role_xml(xml, entry).ok_or("custom-properties XML was not fully examined")?;
             let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
-            scan::parse_mark_as_final(text, &mut guard).ok_or("the _MarkAsFinal property could not be established")?
+            scan::parse_mark_as_final(text, &mut guard)?
         }
         Resolution::Absent => false,
-        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason),
+        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason.into()),
     };
     let main = match &pkg.main {
         Resolution::One(main) => main,
@@ -3635,19 +3636,19 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
             acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
             return Ok(());
         }
-        _ => return Err("the main document identity could not be established"),
+        _ => return Err("the main document identity could not be established".into()),
     };
     let numbering = established_role_part(pkg, xml, &rels_part_name(main), package::NUMBERING_REL, package::NUMBERING_CONTENT_TYPE, acc.limits);
     // Competing records for the same main path share the same relationship source identity.
     // A complete source can establish absence before we require a unique owner for a positive match.
     let entry = match numbering {
         Resolution::One(entry) if !part_identity_competes(pkg, main) => entry,
-        Resolution::One(_) => return Err("the main document owner is ambiguous because the selected part has competing records"),
+        Resolution::One(_) => return Err("the main document owner is ambiguous because the selected part has competing records".into()),
         Resolution::Absent => {
             acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
             return Ok(());
         }
-        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason),
+        Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason.into()),
     };
     let text = established_role_xml(xml, entry).ok_or("numbering XML was not fully examined")?;
     let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);

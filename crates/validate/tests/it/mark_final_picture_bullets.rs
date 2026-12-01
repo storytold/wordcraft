@@ -143,14 +143,47 @@ fn unreadable_numbering_withholds_the_check() {
 }
 
 #[test]
-fn two_picture_bullets_and_string_true_pass() {
-    assert_clean(package(2, true, Some(&property("_MarkAsFinal", "<vt:lpwstr>true</vt:lpwstr>")), true));
+fn recognized_non_boolean_types_complete_the_check() {
+    for value in ["<vt:lpwstr>true</vt:lpwstr>", "<vt:empty/>"] {
+        let doc = package(2, true, Some(&property("_MarkAsFinal", value)), true);
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Pass, "{value}: {report:?}");
+        assert!(report.findings.is_empty(), "{value}: {report:?}");
+        assert!(report.checks_run.contains(&RULE), "{value}: {report:?}");
+        assert!(report.coverage_notes.is_empty(), "{value}: {report:?}");
+    }
+}
+
+fn assert_unrecognized_value_type(value: &str, element: &str) {
+    let doc = package(2, true, Some(&property("_MarkAsFinal", value)), true);
+    let report = validate_bytes(&doc.build());
+    assert_withheld(&report);
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(
+        report.coverage_notes.iter().any(|note| note.starts_with(RULE)
+            && note.contains("the _MarkAsFinal property could not be established")
+            && note.contains("unrecognized value type")
+            && note.contains(element)),
+        "{report:?}"
+    );
 }
 
 #[test]
-fn an_invalid_boolean_value_withholds_the_check() {
-    let doc = package(2, true, Some(&property("_MarkAsFinal", "<vt:bool>yes</vt:bool>")), true);
-    assert_withheld(&validate_bytes(&doc.build()));
+fn an_unrecognized_value_type_withholds_the_check() {
+    assert_unrecognized_value_type("<vt:bogus/>", "vt:bogus");
+}
+
+#[test]
+fn a_wrong_case_boolean_type_withholds_the_check() {
+    assert_unrecognized_value_type("<vt:Bool>true</vt:Bool>", "vt:Bool");
+}
+
+#[test]
+fn an_empty_or_invalid_boolean_value_withholds_the_check() {
+    for value in ["<vt:bool/>", "<vt:bool>yes</vt:bool>"] {
+        let doc = package(2, true, Some(&property("_MarkAsFinal", value)), true);
+        assert_withheld(&validate_bytes(&doc.build()));
+    }
 }
 
 #[test]
