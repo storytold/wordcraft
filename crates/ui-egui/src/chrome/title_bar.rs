@@ -163,14 +163,19 @@ const UNDO_ROWS_SHOWN: u16 = 8;
 fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
     // The small filled triangle of the old toolbar.
     let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW)).label(tl!("Undo History").to_string()).enabled(enabled).show(ui);
-    let labels = undo_list_rows(app);
     let mut open = app.chrome.undo;
     if out.response.clicked() {
         open = !open;
     }
-    let mut mark = app.chrome.undo_mark;
+    let was_open = app.chrome.undo;
+    // Through the exit fade the list draws what it had when it closed.
+    let closing = if open { None } else { app.chrome.undo_closing.take() };
+    let mut mark = closing.as_ref().map_or(app.chrome.undo_mark, |(_, m)| *m);
     let mut picked = None;
+    let mut drawn = None;
     Popover::new(tl!("Undo History").to_string(), Bind::bound(&mut open)).opened_by(&out.response).show(ui, |ui, cx| {
+        // Built inside the body, which runs only while the popover shows or fades.
+        let labels = closing.as_ref().map_or_else(|| undo_list_rows(app), |(l, _)| l.clone());
         let rows = UndoRows::new(&labels);
         // A collection owns its scroll: the popover's body scrolls, so the list caps its rows and scrolls the rest.
         let events = UndoList::new(tl!("Undo History").to_string())
@@ -178,6 +183,7 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
             .selection(Bind::bound(&mut mark))
             .show_items(ui, &rows, &mut |key, _| rows.row(*key))
             .events;
+        drawn = Some(labels.clone());
         if let Some(count) = undo_count(&events) {
             picked = Some(count);
             cx.request_close();
@@ -198,6 +204,11 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
     });
     app.chrome.undo = open;
     app.chrome.undo_mark = if open { mark } else { UndoMark::default() };
+    app.chrome.undo_closing = match (open, was_open) {
+        (true, _) => None,
+        (false, true) => drawn.map(|l| (l, mark)),
+        (false, false) => closing,
+    };
     if let Some(count) = picked {
         let _ = app.run("edit.undoTo", json!({"count": count}));
         // Picking a row closes the Undo History popover on its foreground layer; return keyboard
@@ -213,19 +224,17 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
 fn qat_menu(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
     let out =
         IconButton::new(IconId::new("wordcraft.more")).label(tl!("Customize Quick Access Toolbar").to_string()).glyphs(GlyphRole::Tool).show(ui);
-    let shown: Vec<(&'static str, String, bool)> = QAT_MENU
-        .iter()
-        .filter_map(|id| {
-            let label = app.session.registry.get(id).map(|s| tl!(s.label).to_string())?;
-            Some((*id, label, app.session.ribbon.qat().contains(id)))
-        })
-        .collect();
     // No `open` binding: with one the framework leaves the opening to the app, without it the opener opens the menu.
     Menu::new(tl!("Customize Quick Access Toolbar").to_string()).opened_by(&out.response, Trigger::Click).show(ui, |ui, _| {
         MenuItem::heading(tl!("Customize Quick Access Toolbar").to_string()).show(ui);
-        for (id, label, on) in &shown {
-            let key = if *on { "qatRemove" } else { "qatAdd" };
-            MenuItem::command(CommandRef::with_params("tools.customizeRibbon", json!({ key: *id }))).label(label.clone()).check(*on).show(ui);
+        for &id in &QAT_MENU {
+            let Some(spec) = app.session.registry.get(id) else { continue };
+            let on = app.session.ribbon.qat().contains(&id);
+            let key = if on { "qatRemove" } else { "qatAdd" };
+            MenuItem::command(CommandRef::with_params("tools.customizeRibbon", json!({ key: id })))
+                .label(tl!(spec.label).to_string())
+                .check(on)
+                .show(ui);
         }
         Divider::horizontal().show(ui);
         MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "customizeQuickAccess"})))
