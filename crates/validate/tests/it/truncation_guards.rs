@@ -1219,12 +1219,21 @@ fn case_variant_duplicate_preserves_the_scanned_owners_ct_mismatch() {
                 ("word/case.xml".into(), b"<root/>".to_vec()),
             ];
             if reverse {
-                entries.swap(5, 6);
+                entries[5].1 = b"<other/>".to_vec();
+                entries[6].1 = b"<root/>".to_vec();
             }
             push_bin_fillers(&mut entries, total - 8);
-            let bytes = common::replace_all(&stored_zip(&entries), b"word/CASE.xmx", b"word/CASE.xml");
-            let report = validate_bytes(&bytes);
-            assert!(report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{total}: {report:?}");
+            let check = |entries: &[(String, Vec<u8>)]| {
+                let bytes = common::replace_all(&stored_zip(entries), b"word/CASE.xmx", b"word/CASE.xml");
+                let report = validate_bytes(&bytes);
+                assert!(report.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{total}: {report:?}");
+            };
+            check(&entries);
+            if total > ENTRY_LIMIT {
+                let duplicate = entries.remove(6);
+                entries.push(duplicate);
+                check(&entries);
+            }
         }
     }
 }
