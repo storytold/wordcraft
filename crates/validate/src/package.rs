@@ -105,29 +105,40 @@ pub(crate) struct ContentTypes {
 }
 
 impl ContentTypes {
-    /// Require a complete manifest and a unique effective declaration for a related part.
-    pub(crate) fn establishes(&self, part: &str, expected: &str) -> bool {
+    /// Recheck the role's effective declaration using the attribute required by each element.
+    /// The shared content-type maps retain legacy declarations for the other checks.
+    pub(crate) fn establishes(&self, manifest: &str, part: &str, expected: &str, guard: &mut ParseGuard) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.incomplete*1,field.overrides*1";
-            scope: "the selected part's override or effective extension default";
+            collections: "field.incomplete*1,parser.parse_opc_children*1";
+            scope: "the selected role part's Override with PartName or effective Default with Extension";
             loss: "incomplete manifest or duplicate effective declarations";
-            fallback: "an ambiguous declaration cannot establish the part's type";
+            fallback: "ignore declarations without their required attributes; require one effective declaration";
             package_loss: "independent";
         }
 
-        let part = part.trim_start_matches('/').to_ascii_lowercase();
-        if self.incomplete || self.dup_overrides.contains(&part) {
+        if self.incomplete {
             return false;
         }
-        if let Some(actual) = self.overrides.get(&part) {
-            return actual.eq_ignore_ascii_case(expected);
-        }
-        let Some((_, extension)) = part.rsplit_once('.') else { return false };
-        if self.dup_defaults.contains(extension) {
-            return false;
-        }
-        self.defaults.get(extension).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        let extension = part.rsplit('/').next().and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext));
+        let part_name = format!("/{part}");
+        let mut matching_override = None;
+        let mut matching_default = None;
+        let (_, inventory_complete) =
+            parse_opc_children(manifest, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
+                let declaration = match e.local_name().as_ref() {
+                    b"Override" if attr_plain(e, b"PartName").is_some_and(|name| name.eq_ignore_ascii_case(&part_name)) => &mut matching_override,
+                    b"Default" if extension.is_some_and(|ext| attr_plain(e, b"Extension").is_some_and(|name| name.eq_ignore_ascii_case(ext))) => {
+                        &mut matching_default
+                    }
+                    _ => return true,
+                };
+                if let Some(content_type) = attr_plain(e, b"ContentType") {
+                    *declaration = Some(declaration.is_none() && content_type.eq_ignore_ascii_case(expected));
+                }
+                true
+            });
+        inventory_complete && matching_override.or(matching_default) == Some(true)
     }
 
     /// The effective content type of `part` (a package path, leading `/` ignored).

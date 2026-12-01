@@ -4520,10 +4520,23 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Option<
             }
             Event::Start(_) | Event::Empty(_) if in_property && is_bool == Some(true) => return None,
             Event::Text(e) if in_property && depth == 2 && !is_whitespace(e) => return None,
-            Event::CData(_) | Event::GeneralRef(_) if in_property && depth == 2 => return None,
+            Event::CData(e) if in_property && depth == 2 => {
+                if !e.iter().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+                    return None;
+                }
+            }
+            Event::GeneralRef(e) if in_property && (depth == 2 || is_bool == Some(true)) => {
+                let character = e.resolve_char_ref().ok()??;
+                if depth == 2 {
+                    if !matches!(character, ' ' | '\t' | '\r' | '\n') {
+                        return None;
+                    }
+                } else {
+                    value.push(character);
+                }
+            }
             Event::Text(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?),
             Event::CData(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?),
-            Event::GeneralRef(e) if in_property && is_bool == Some(true) => value.push(e.resolve_char_ref().ok()??),
             Event::End(_) if in_property && depth == 1 => {
                 let is_true = if is_bool? {
                     match value.trim_matches([' ', '\t', '\r', '\n']) {

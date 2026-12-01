@@ -3575,7 +3575,7 @@ fn check_mark_final_picture_bullets(pkg: &Package, xml: &XmlScan, acc: &mut Acc)
         collections: "-";
         scope: "the package's related and typed custom properties and the main document's related and typed numbering";
         loss: "unavailable or competing source identities, unreadable typed property, or incomplete numbering XML";
-        fallback: "withhold on unestablished evidence and mark Incomplete; an established negative flag excludes the measured combination";
+        fallback: "withhold on unestablished evidence and mark Incomplete even when the flag is negative";
         package_loss: "independent";
     }
 
@@ -3595,7 +3595,7 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
         package_loss: "independent";
     }
 
-    let custom = established_role_part(pkg, xml, "_rels/.rels", package::CUSTOM_PROPERTIES_REL, package::CUSTOM_PROPERTIES_CONTENT_TYPE);
+    let custom = established_role_part(pkg, xml, "_rels/.rels", package::CUSTOM_PROPERTIES_REL, package::CUSTOM_PROPERTIES_CONTENT_TYPE, acc.limits);
     let mark_as_final = match custom {
         Resolution::One(entry) => {
             let text = established_role_xml(xml, entry).ok_or("custom-properties XML was not fully examined")?;
@@ -3605,18 +3605,20 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
         Resolution::Absent => false,
         Resolution::Unknown(reason) | Resolution::Ambiguous(reason) => return Err(reason),
     };
-    if !mark_as_final {
-        acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
-        return Ok(());
-    }
-
     let main = match &pkg.main {
-        Resolution::One(main) if !part_identity_competes(pkg, main) => main,
+        Resolution::One(main) => main,
+        Resolution::Absent => {
+            acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
+            return Ok(());
+        }
         _ => return Err("the main document identity could not be established"),
     };
-    let numbering = established_role_part(pkg, xml, &rels_part_name(main), package::NUMBERING_REL, package::NUMBERING_CONTENT_TYPE);
+    let numbering = established_role_part(pkg, xml, &rels_part_name(main), package::NUMBERING_REL, package::NUMBERING_CONTENT_TYPE, acc.limits);
+    // Competing records for the same main path share the same relationship source identity.
+    // A complete source can establish absence before we require a unique owner for a positive match.
     let entry = match numbering {
-        Resolution::One(entry) => entry,
+        Resolution::One(entry) if !part_identity_competes(pkg, main) => entry,
+        Resolution::One(_) => return Err("the main document identity could not be established"),
         Resolution::Absent => {
             acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
             return Ok(());
@@ -3627,7 +3629,7 @@ fn check_mark_final_picture_bullets_inner(pkg: &Package, xml: &XmlScan, acc: &mu
     let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
     let multiple = scan::parse_multiple_picture_bullets(text, &mut guard).ok_or("the numbering picture-bullet count could not be established")?;
     acc.ran("NUM-MARK-FINAL-PICTURE-BULLETS");
-    if multiple {
+    if mark_as_final && multiple {
         acc.add(
             "NUM-MARK-FINAL-PICTURE-BULLETS",
             Some(entry.name.clone()),
@@ -3645,10 +3647,11 @@ fn established_role_part<'a>(
     rels_name: &str,
     relationship_type: &str,
     content_type: &str,
+    limits: Limits,
 ) -> Resolution<&'a package::Entry> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.incomplete*1,field.rels*3,lookup.entry_by_name*2";
+        collections: "field.content_types*1,field.incomplete*1,field.rels*3,lookup.entry_by_name*2,type.HashMap*1";
         scope: "singleton selected by its owning relationships part and the target's effective content type";
         loss: "unexamined entry identities, an incomplete relationships inventory, competing sources or declarations, or an untyped or missing target";
         fallback: "report established absence only after complete relationship discovery; never use a typed orphan or an observed prefix to select the singleton";
@@ -3668,16 +3671,32 @@ fn established_role_part<'a>(
     let mut candidates = rp.rels.iter().filter(|rel| !rel.external && rel.kind == relationship_type);
     let Some(rel) = candidates.next() else { return Resolution::discovered(None, rp.inventory_complete) };
     let Some(target) = rel.target_abs.as_deref() else { return Resolution::Unknown("the related part has no resolved target") };
-    if candidates.any(|other| !other.target_abs.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(target)))
-        || rp.rels.iter().filter(|other| other.id == rel.id).nth(1).is_some()
-        || part_identity_competes(pkg, target)
-    {
+    let mut candidate_id_counts = HashMap::new();
+    candidate_id_counts.insert(rel.id.as_str(), 0usize);
+    for other in candidates {
+        if !other.target_abs.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(target)) {
+            return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
+        }
+        candidate_id_counts.insert(other.id.as_str(), 0);
+    }
+    for relationship in &rp.rels {
+        if let Some(count) = candidate_id_counts.get_mut(relationship.id.as_str()) {
+            *count += 1;
+        }
+    }
+    if candidate_id_counts.values().any(|&count| count != 1) || part_identity_competes(pkg, target) {
         return Resolution::Ambiguous("competing declarations leave the related part identity ambiguous");
     }
     let declaration = "[Content_Types].xml";
+    let manifest = match entry_by_name(pkg, declaration) {
+        Resolution::One(entry) => established_role_xml(xml, entry),
+        Resolution::Absent => None,
+        Resolution::Unknown(reason) => return Resolution::Unknown(reason),
+        Resolution::Ambiguous(reason) => return Resolution::Ambiguous(reason),
+    };
+    let mut guard = scan::ParseGuard::new(limits.events, limits.depth);
     if part_identity_competes(pkg, declaration)
-        || !matches!(entry_by_name(pkg, declaration), Resolution::One(entry) if xml_source_complete(xml, entry))
-        || !pkg.content_types.establishes(target, content_type)
+        || !manifest.is_some_and(|manifest| pkg.content_types.establishes(manifest, target, content_type, &mut guard))
     {
         return Resolution::Unknown("the related part's content type could not be established");
     }
