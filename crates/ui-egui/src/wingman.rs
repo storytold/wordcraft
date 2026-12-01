@@ -411,14 +411,17 @@ impl Host for WordApp {
                 if a.id == "insert.table" && (!matches!(args["rows"].as_u64(), Some(1..=100)) || !matches!(args["cols"].as_u64(), Some(1..=63))) {
                     return Err("Use 1–100 rows and 1–63 columns".into());
                 }
-                // Start and finish the typing group so one Undo cannot remove the user's preceding text.
-                self.session.close_typing();
                 let mut params = args.clone();
                 if matches!(a.id, "edit.find" | "edit.replaceAll") {
                     for key in ["regex", "wildcards", "special", "wholeWord", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"] {
                         params[key] = false.into();
                     }
                 }
+                if !a.writes() {
+                    return self.execute(a.id, params);
+                }
+                // An agent edit has its own undo group; inspecting must not split the user's typing.
+                self.session.close_typing();
                 let answer = self.execute(a.id, params);
                 self.session.close_typing();
                 answer
