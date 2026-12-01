@@ -548,7 +548,13 @@ impl ParseGuard {
     /// An opaque replacement within the collected region may contain a definition.
     /// Established MC branches are outside that region, even if they contain references.
     fn auxiliary_event<'a>(&mut self, event: quick_xml::Result<Event<'a>>, alt: &AltSuppress) -> quick_xml::Result<Event<'a>> {
-        if self.depth > 0 && alt.depth == 0 && matches!(&event, Ok(Event::GeneralRef(_))) {
+        if self.depth > 0
+            && alt.depth == 0
+            && let Ok(Event::GeneralRef(reference)) = &event
+            && !matches!(reference.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot")
+            && !reference.resolve_char_ref().is_ok_and(|c| c.is_some_and(craft_xml::is_xml_char))
+            && !std::str::from_utf8(reference.as_ref()).is_ok_and(|name| alt.plain_entities.contains(name))
+        {
             self.opaque_reference = true;
         }
         event
@@ -793,6 +799,8 @@ struct AltSuppress {
     frames: Vec<AltFrame>,
     ns_raw: UnresolvedNs,
     entities: Option<BTreeMap<String, String>>,
+    /// Internal replacements proved to be text. Classify each declaration once.
+    plain_entities: HashSet<String>,
 }
 
 impl AltSuppress {
@@ -800,14 +808,14 @@ impl AltSuppress {
     fn new() -> AltSuppress {
         observation_contract! {
             rules: "-";
-            collections: "type.Vec*1";
+            collections: "type.HashSet*1,type.Vec*1";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
             package_loss: "independent";
         }
 
-        AltSuppress { depth: 0, unresolved_depth: 0, frames: Vec::new(), ns_raw: UnresolvedNs::default(), entities: None }
+        AltSuppress { depth: 0, unresolved_depth: 0, frames: Vec::new(), ns_raw: UnresolvedNs::default(), entities: None, plain_entities: HashSet::new() }
     }
 
     /// Record internal DOCTYPE entity declarations for resolving entity-spelled `xmlns` on `AlternateContent`.
@@ -822,6 +830,12 @@ impl AltSuppress {
         }
 
         let (declared, decls) = parse_doctype_entities(raw, cap);
+        self.plain_entities.clear();
+        if declared.is_complete() {
+            self.plain_entities.extend(decls.iter().filter_map(|(name, value)| {
+                (value.find(['<', '&', '%']).is_none() && !value.contains("]]>") && value.chars().all(craft_xml::is_xml_char)).then(|| name.clone())
+            }));
+        }
         self.entities = declared.is_complete().then_some(decls);
     }
 
