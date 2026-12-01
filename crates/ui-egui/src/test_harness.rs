@@ -20,6 +20,34 @@ use egui_kittest::HarnessBuilder;
 
 use crate::i18n::Lang;
 
+/// The daily FreeBSD workspace test run opts in, as can local runs of these same tests.
+pub(crate) fn full_locale_audit() -> bool {
+    match std::env::var("WORDCRAFT_FULL_LOCALE_AUDIT").as_deref() {
+        Ok("1") => true,
+        Ok("") | Err(std::env::VarError::NotPresent) => false,
+        value => panic!("WORDCRAFT_FULL_LOCALE_AUDIT must be unset, empty or 1, got {value:?}"),
+    }
+}
+
+/// These layout tests need real catalogs in CI. An explicitly English-only local build can
+/// still run other tests; a partial catalog set or a provisioned lane must never skip a case.
+pub(crate) fn locale_for_audit(code: &str) -> Option<Lang> {
+    let required = match std::env::var("CRAFT_I18N_REQUIRED").as_deref() {
+        Ok("1") => true,
+        Ok("") | Err(std::env::VarError::NotPresent) => false,
+        value => panic!("CRAFT_I18N_REQUIRED must be unset, empty or 1, got {value:?}"),
+    };
+    if let Some(lang) = Lang::from_code(code) {
+        return Some(lang);
+    }
+    assert!(
+        !required && option_env!("CRAFT_I18N_REQUIRED") != Some("1") && !full_locale_audit() && crate::i18n::CRAFT_I18N.is_empty(),
+        "missing embedded {code} catalog: set CRAFT_I18N_DIR to the checkout pinned in craft-i18n.rev"
+    );
+    eprintln!("skipped {code} layout: this local build is English only (set CRAFT_I18N_DIR)");
+    None
+}
+
 /// The install spec the app's tests run on: the framework's test spec (the running build's shell, no OS windows or
 /// services) without the gallery stories' command sets. `craft::ui::testing::install_spec` loads those sets
 /// (`InstallSpec::stories`), and their default chords then hold app chords in every test window: the palette story's
