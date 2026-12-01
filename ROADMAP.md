@@ -153,6 +153,7 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 
 ## Progress log
 
+- 2026-11-28: Imported DOCX picture soft edges survive a save and draw after cropping in the editor and PDF export (#2532). The feather leaves the embedded image bytes intact.
 - 2026-11-28: Layout indexes numbering definitions for each list and STYLEREF walk. List labels still follow the document's literal labels, start overrides and nested restart rules (#3615).
 
 - 2026-11-27: Home › Paragraph › Borders with whole table cells selected (the table, rows, columns or a block of cells) borders the cells as one block, as Word does, instead of drawing a box around each paragraph in them: All Borders gives a continuous grid, Outside and Inside follow the block's edges, a single side toggles, and No Border clears the cells (#7874).
