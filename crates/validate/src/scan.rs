@@ -5097,6 +5097,8 @@ fn push_custom_xml_schema(out: &mut Vec<String>, capped: &mut bool, id: &ElemId,
 #[derive(Default)]
 pub(crate) struct CommentEx {
     pub entries: Vec<(HexId, Option<HexId>)>,
+    /// An outgoing parent reference was unreadable on a row with a known paragraph ID.
+    pub unread_parent: bool,
     /// The per-category budget was exhausted while parsing.
     pub capped: bool,
 }
@@ -5128,7 +5130,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), guard, cap);
+                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), &alt, cap);
                 }
             },
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
@@ -5136,7 +5138,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), guard, cap);
+                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), &alt, cap);
                 }
             },
             Ok(Event::End(e)) => {
@@ -5152,10 +5154,10 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
 }
 
 /// Extract and append a `w15:commentEx` entry with paragraph and parent IDs, respecting capacity.
-fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, guard: &mut ParseGuard, cap: usize) {
+fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, alt: &AltSuppress, cap: usize) {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*2";
+        collections: "field.entities*1,field.entries*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -5167,8 +5169,32 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
         && let Some(para) = attr_ns(attrs, res, NS_W15, b"paraId")
     {
         let para = HexId::parse(para);
-        guard.unresolved |= unread_definition_attr(attrs, res, NS_W15, b"paraIdParent");
-        let parent = attr_ns(attrs, res, NS_W15, b"paraIdParent").map(HexId::parse);
+        let mut parent_attr = None;
+        for attr in attrs.iter().filter(|a| a.key.as_namespace_binding().is_none() && a.key.local_name().as_ref() == b"paraIdParent") {
+            match res.resolve_attribute(attr.key).0 {
+                ResolveResult::Unknown(_) => out.unread_parent = true,
+                ResolveResult::Bound(Namespace(ns)) if ns == NS_W15.as_bytes() => {
+                    parent_attr.get_or_insert(attr);
+                }
+                _ => {}
+            }
+        }
+        let parent = parent_attr.and_then(|attr| {
+            // Limit expansion for this reference alone, allowing short entity names
+            // to expand to a full paragraph ID.
+            let mut remaining = attr.value.len().saturating_add(64);
+            attr.normalized_value_with(quick_xml::XmlVersion::Implicit1_0, 2, |name| {
+                if let Some(predefined) = quick_xml::escape::resolve_predefined_entity(name) {
+                    return Some(predefined);
+                }
+                let text = alt.entities.as_ref()?.get(name)?;
+                remaining = remaining.checked_sub(text.len())?;
+                text.find(['&', '<', '%']).is_none().then_some(text.as_str())
+            })
+            .ok()
+            .map(|value| HexId::parse(value.into_owned()))
+        });
+        out.unread_parent |= parent_attr.is_some() && parent.is_none();
         if out.entries.len() >= cap {
             out.capped = true;
         } else {

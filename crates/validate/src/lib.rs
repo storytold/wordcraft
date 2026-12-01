@@ -4015,9 +4015,9 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     }
 }
 
-/// Parse a commentsExtended part, recording a note (and INCOMPLETE for a budget exhaustion or
-/// unresolved element/wrapper) when its definition set is incomplete. `None` when the part's link
-/// checks must be skipped. The returned boolean says whether the definition set is complete.
+/// Parse a commentsExtended part and record gaps in definition or parent-link coverage.
+/// `None` when the part's link checks must be skipped. The returned boolean says whether the
+/// definition set is complete.
 fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mut Acc) -> Option<(scan::CommentEx, bool)> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
@@ -4052,6 +4052,10 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     let unresolved = guard.unresolved();
     if unresolved {
         acc.note(format!("{name} {}; commentEx definition absence was not checked", guard.definition_loss("a commentEx definition")));
+        acc.set_incomplete();
+    }
+    if ext.unread_parent {
+        acc.note(format!("{name} has unreadable commentEx paraIdParent references; those parent links were not checked"));
         acc.set_incomplete();
     }
     if ext.capped {
