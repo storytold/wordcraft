@@ -943,6 +943,31 @@ async fn the_page_transport_posts_and_takes_replies() {
     let _ = Reflect::delete_property(&js_sys::global(), &"__craftOffice".into());
 }
 
+/// A host that never answers a sync (its pane closed, or it wedged) must not leave the add-in's
+/// `await context.sync()` hanging: the library gives up and rejects with `Timeout`.
+#[wasm_bindgen_test]
+async fn a_sync_the_host_never_answers_times_out() {
+    setup();
+    // `__craftOffice.post` takes the request and answers none of them.
+    let post = Closure::<dyn Fn(String)>::new(|_request: String| {});
+    let host = js_sys::Object::new();
+    Reflect::set(&host, &"post".into(), &post.into_js_value()).unwrap();
+    Reflect::set(&js_sys::global(), &"__craftOffice".into(), &host).unwrap();
+    Reflect::set(&js_sys::global(), &"__craftOfficeTimeoutMs".into(), &JsValue::from_f64(10.0)).unwrap();
+    install();
+    let error = word_run(|ctx| async move {
+        let b = body(&ctx);
+        call_js(&b, "load", &[s("text")]);
+        sync(&ctx).await
+    })
+    .await
+    .expect_err("a sync the host never answers fails");
+    assert_eq!(Reflect::get(&error, &"code".into()).unwrap().as_string().as_deref(), Some("Timeout"));
+    for name in ["__craftOffice", "__craftOfficeTimeoutMs"] {
+        let _ = Reflect::delete_property(&js_sys::global(), &name.into());
+    }
+}
+
 /// Waits for the microtasks and callbacks queued so far.
 async fn settle() {
     for _ in 0..4 {
