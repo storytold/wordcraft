@@ -788,6 +788,12 @@ fn index_bijection<'a>(
     provenance: &'a [ProvenanceEntry],
     violations: &mut Vec<Violation>,
 ) -> (BTreeMap<(&'a str, &'a str), &'a GradeEntry>, BTreeMap<(&'a str, &'a str), &'a ProvenanceEntry>) {
+    if grades.is_empty() {
+        push_violation(violations, "<grades>", "empty", "I5-EMPTY-GRADES", "grade inventory must not be empty".to_string());
+    }
+    if provenance.is_empty() {
+        push_violation(violations, "<provenance>", "empty", "I5-EMPTY-PROV", "PROVENANCE table must not be empty".to_string());
+    }
     let mut grade_map: BTreeMap<(&str, &str), &GradeEntry> = BTreeMap::new();
     for g in grades {
         if grade_map.insert((g.rule.as_str(), g.variant.as_str()), g).is_some() {
@@ -1370,8 +1376,10 @@ fn evidence_json_registry_is_well_formed() {
 
 #[test]
 fn live_grade_inventory_enumerates_rules_sites_and_doctype_cells_uniquely() {
+    assert!(!RULES.is_empty(), "RULES target must not be empty");
+    assert!(!SITE_GRADES.is_empty(), "SITE_GRADES target must not be empty");
+    assert!(!DOCTYPE_CELLS.is_empty(), "DOCTYPE_CELLS target must not be empty");
     let grades = collect_live_grades();
-    // 58 non-DOCTYPE RULES + 10 SITE_GRADES + 140 DOCTYPE_CELLS = 208
     assert_eq!(grades.len(), RULES.len() + SITE_GRADES.len() + DOCTYPE_CELLS.len());
     let mut keys = HashSet::new();
     for g in &grades {
@@ -1379,16 +1387,99 @@ fn live_grade_inventory_enumerates_rules_sites_and_doctype_cells_uniquely() {
     }
 }
 
+fn check_source_sealing(src_files: &[(&str, &str)], grades_rs: &str, lib_rs: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let scanned: HashSet<&str> = src_files.iter().map(|&(name, _)| name).collect();
+    for required in ["lib.rs", "ownership.rs", "package.rs", "scan.rs"] {
+        if !scanned.contains(required) {
+            errs.push(format!("missing required source target {required}"));
+        }
+    }
+    if grades_rs.trim().is_empty() {
+        errs.push("missing grades.rs target".to_string());
+    }
+
+    for &(name, raw) in src_files {
+        let prod = strip_test_modules_and_comments(raw);
+        if prod.matches("RuleSpec {").count() != 0 {
+            errs.push(format!("{name} must not construct RuleSpec"));
+        }
+        if prod.matches("SiteGrade {").count() != 0 {
+            errs.push(format!("{name} must not construct SiteGrade"));
+        }
+        if prod.matches("DoctypeCell {").count() != 0 {
+            errs.push(format!("{name} must not construct DoctypeCell"));
+        }
+        if prod.matches("struct Acc").count() != 0 {
+            errs.push(format!("{name} must not define Acc outside grades.rs"));
+        }
+        if prod.matches(".findings.push").count() != 0 {
+            errs.push(format!("{name} must not push directly to findings"));
+        }
+        let allowed_struct_finding = usize::from(name == "lib.rs");
+        if prod.matches("Finding {").count().saturating_sub(prod.matches("struct Finding {").count()) != 0 {
+            errs.push(format!("{name} must not construct Finding directly outside grades.rs"));
+        }
+        if prod.matches("struct Finding {").count() != allowed_struct_finding {
+            errs.push(format!("{name} has unexpected struct Finding count"));
+        }
+        if prod.matches("add(&XML_DOCTYPE").count() != 0 {
+            errs.push(format!("{name} must not emit XML-DOCTYPE via Acc::add"));
+        }
+    }
+
+    let prod_grades = strip_test_modules_and_comments(grades_rs);
+    let rule_spec_literals = prod_grades
+        .matches("RuleSpec {")
+        .count()
+        .saturating_sub(prod_grades.matches("struct RuleSpec {").count())
+        .saturating_sub(prod_grades.matches("impl RuleSpec {").count());
+    if rule_spec_literals != RULES.len() {
+        errs.push(format!("RuleSpec literal count {rule_spec_literals} != RULES.len() {}", RULES.len()));
+    }
+    let site_grade_literals = prod_grades
+        .matches("SiteGrade {")
+        .count()
+        .saturating_sub(prod_grades.matches("struct SiteGrade {").count())
+        .saturating_sub(prod_grades.matches("impl SiteGrade {").count());
+    if site_grade_literals != SITE_GRADES.len() {
+        errs.push(format!("SiteGrade literal count {site_grade_literals} != SITE_GRADES.len() {}", SITE_GRADES.len()));
+    }
+    let finding_literals = prod_grades.matches("Finding {").count();
+    if finding_literals != 4 {
+        errs.push(format!("expected 4 Finding literals in grades.rs, got {finding_literals}"));
+    }
+    if prod_grades.matches("pub(crate) findings").count() != 0 || prod_grades.matches("pub findings").count() != 0 {
+        errs.push("Acc.findings must remain private to grades.rs".to_string());
+    }
+    if prod_grades.matches("fn findings(").count() != 0 {
+        errs.push("Acc must not expose a findings accessor outside grades.rs".to_string());
+    }
+    if prod_grades.matches("pub struct Findings(Vec<Finding>);").count() != 1 {
+        errs.push("Findings must wrap a private Vec<Finding> inside grades.rs".to_string());
+    }
+    if prod_grades.matches("DerefMut").count() != 0 || prod_grades.matches("IndexMut").count() != 0 {
+        errs.push("Findings must not implement DerefMut or IndexMut".to_string());
+    }
+    if prod_grades.matches("const XML_DOCTYPE:").count() != 0 {
+        errs.push("XML-DOCTYPE must have no RuleSpec in production or test builds".to_string());
+    }
+    if prod_grades.contains("#[cfg(test)]") {
+        errs.push("grades.rs must not expose any #[cfg(test)] items outside its private mod tests".to_string());
+    }
+    if lib_rs.contains("#[cfg(test)]\npub(crate) use grades::") {
+        errs.push("lib.rs must not have any test-only re-exports from grades".to_string());
+    }
+    errs
+}
+
 #[test]
 fn source_sealing_forbids_unregistered_specs_or_direct_finding_construction() {
-    // Primary sealing is type-real: `RuleSpec`, `SiteGrade`, `DoctypeCell`, and `Acc` all live
-    // inside the private `grades` module with private fields (including `Acc.findings`), zero grade
-    // constructors outside `grades.rs`, and identical surface in production and test builds.
-    // This test adds defense-in-depth across every non-test source file in `crates/validate/src/`
-    // (including `ownership.rs`) and inside `grades.rs` itself.
+    // Primary sealing is type-real: `RuleSpec`, `SiteGrade`, `DoctypeCell`, `Acc`, and `Findings`
+    // all live inside the private `grades` module with private fields and compile-fail proofs.
+    // This check adds defense-in-depth across every non-test source file in `crates/validate/src/`.
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let prod_grades = strip_test_modules_and_comments(GRADES_RS);
-
+    let mut loaded: Vec<(String, String)> = Vec::new();
     for entry in std::fs::read_dir(&src_dir).expect("read crates/validate/src") {
         let path = entry.expect("dir entry").path();
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
@@ -1398,43 +1489,39 @@ fn source_sealing_forbids_unregistered_specs_or_direct_finding_construction() {
         if name == "grades.rs" || name.ends_with("_tests.rs") {
             continue;
         }
-        let raw = std::fs::read_to_string(&path).expect("read validate source");
-        let prod = strip_test_modules_and_comments(&raw);
-        assert_eq!(prod.matches("RuleSpec {").count(), 0, "{name} must not construct RuleSpec");
-        assert_eq!(prod.matches("SiteGrade {").count(), 0, "{name} must not construct SiteGrade");
-        assert_eq!(prod.matches("DoctypeCell {").count(), 0, "{name} must not construct DoctypeCell");
-        assert_eq!(prod.matches("struct Acc").count(), 0, "{name} must not define Acc outside grades.rs");
-        assert_eq!(prod.matches(".findings.push").count(), 0, "{name} must not push directly to findings");
-        let allowed_struct_finding = usize::from(name == "lib.rs");
-        assert_eq!(
-            prod.matches("Finding {").count() - prod.matches("struct Finding {").count(),
-            0,
-            "{name} must not construct Finding directly outside grades.rs"
-        );
-        assert_eq!(prod.matches("struct Finding {").count(), allowed_struct_finding);
-        assert_eq!(prod.matches("add(&XML_DOCTYPE").count(), 0, "{name} must not emit XML-DOCTYPE via Acc::add");
+        loaded.push((name.to_string(), std::fs::read_to_string(&path).expect("read validate source")));
     }
+    let refs: Vec<(&str, &str)> = loaded.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+    let errs = check_source_sealing(&refs, GRADES_RS, LIB_RS);
+    assert!(errs.is_empty(), "source sealing violations:\n{}", errs.join("\n"));
+}
 
-    let rule_spec_literals =
-        prod_grades.matches("RuleSpec {").count() - prod_grades.matches("struct RuleSpec {").count() - prod_grades.matches("impl RuleSpec {").count();
-    assert_eq!(rule_spec_literals, RULES.len(), "every RuleSpec literal in grades.rs must be registered in RULES");
+#[test]
+fn mutation_source_sealing_rejects_corrupted_sources_and_missing_targets() {
+    // Missing target files fail closed (never silently pass).
+    let missing_errs = check_source_sealing(&[], GRADES_RS, LIB_RS);
+    assert!(missing_errs.iter().any(|e| e.contains("missing required source target")), "{missing_errs:?}");
+    let missing_grades =
+        check_source_sealing(&[("lib.rs", "pub struct Finding {}"), ("ownership.rs", ""), ("package.rs", ""), ("scan.rs", "")], "", LIB_RS);
+    assert!(missing_grades.iter().any(|e| e.contains("missing grades.rs target")), "{missing_grades:?}");
 
-    let site_grade_literals = prod_grades.matches("SiteGrade {").count()
-        - prod_grades.matches("struct SiteGrade {").count()
-        - prod_grades.matches("impl SiteGrade {").count();
-    assert_eq!(site_grade_literals, SITE_GRADES.len(), "every SiteGrade literal in grades.rs must be registered in SITE_GRADES");
+    // Corrupting a sibling source to push to findings or construct Finding / RuleSpec fails red.
+    let bad_sibling = "fn cheat() { let _ = Finding { }; report.findings.push(x); let _ = RuleSpec { }; }";
+    let sibling_errs = check_source_sealing(
+        &[("lib.rs", "pub struct Finding {}"), ("ownership.rs", bad_sibling), ("package.rs", ""), ("scan.rs", "")],
+        GRADES_RS,
+        LIB_RS,
+    );
+    assert!(sibling_errs.iter().any(|e| e.contains("must not construct Finding")), "{sibling_errs:?}");
+    assert!(sibling_errs.iter().any(|e| e.contains("must not push directly to findings")), "{sibling_errs:?}");
+    assert!(sibling_errs.iter().any(|e| e.contains("must not construct RuleSpec")), "{sibling_errs:?}");
 
-    let finding_literals = prod_grades.matches("Finding {").count();
-    assert_eq!(finding_literals, 4, "Finding construction must remain sealed to Acc::add, add_graded, add_proven, and add_doctype_cell in grades.rs");
-    assert_eq!(prod_grades.matches("pub(crate) findings").count(), 0, "Acc.findings must remain private to grades.rs");
-    assert_eq!(prod_grades.matches("pub findings").count(), 0, "Acc.findings must remain private to grades.rs");
-    assert_eq!(prod_grades.matches("fn findings(").count(), 0, "Acc must not expose a findings accessor outside grades.rs");
-    assert_eq!(prod_grades.matches("pub struct Findings(Vec<Finding>);").count(), 1, "Findings must wrap a private Vec<Finding> inside grades.rs");
-    assert_eq!(prod_grades.matches("DerefMut").count(), 0, "Findings must not implement DerefMut");
-    assert_eq!(prod_grades.matches("IndexMut").count(), 0, "Findings must not implement IndexMut");
-    assert_eq!(prod_grades.matches("const XML_DOCTYPE:").count(), 0, "XML-DOCTYPE must have no RuleSpec in production or test builds");
-    assert!(!prod_grades.contains("#[cfg(test)]"), "grades.rs must not expose any #[cfg(test)] items outside its private mod tests");
-    assert!(!LIB_RS.contains("#[cfg(test)]\npub(crate) use grades::"), "lib.rs must not have any test-only re-exports from grades");
+    // Corrupting grades.rs to expose DerefMut on Findings or an extra unregistered RuleSpec fails red.
+    let bad_grades = format!("{GRADES_RS}\nimpl DerefMut for Findings {{}}\nconst EXTRA: RuleSpec = RuleSpec {{}};");
+    let grades_errs =
+        check_source_sealing(&[("lib.rs", "pub struct Finding {}"), ("ownership.rs", ""), ("package.rs", ""), ("scan.rs", "")], &bad_grades, LIB_RS);
+    assert!(grades_errs.iter().any(|e| e.contains("DerefMut")), "{grades_errs:?}");
+    assert!(grades_errs.iter().any(|e| e.contains("RuleSpec literal count")), "{grades_errs:?}");
 }
 
 fn format_violations(vs: &[Violation]) -> String {
@@ -1771,6 +1858,83 @@ fn derived_debt_report_does_not_gate_on_ceiling_and_rejects_bad_debt_fields() {
     }];
     let vs_stale = run_synthetic(&clean_grades, &clean_prov, &reg, &valid_debt);
     assert!(vs_stale.iter().any(|v| v.invariant == "DEBT-STALE"), "{vs_stale:?}");
+
+    let orphan_debt = [LegacyDebtEntry {
+        rule: "NO-SUCH-RULE",
+        variant: "default",
+        tracking_issue: "#8079",
+        added: "2026-11-30",
+        kind: LegacyDebtKind::ErrorOnSpec,
+        reason: "debt pointing at missing grade target",
+    }];
+    let vs_orphan_debt = run_synthetic(&clean_grades, &clean_prov, &reg, &orphan_debt);
+    assert!(vs_orphan_debt.iter().any(|v| v.invariant == "DEBT-STALE" && v.rule == "NO-SUCH-RULE"), "{vs_orphan_debt:?}");
+}
+
+#[test]
+fn mutation_all_remaining_registry_and_basis_invariants_turn_red() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // REG-SCHEMA, REG-ID (empty + duplicate), REG-SHAPE (missing '::'), REG-BUILD (blank), REG-SHA256 (invalid hex).
+    let mut bad_reg = registry_subset(&["probe-tolerated"]);
+    bad_reg.schema_version = 99;
+    let mut dup = bad_reg.records[0].clone();
+    dup.shape_key = "MALFORMED_NO_COLON".into();
+    dup.build = Some("   ".into());
+    dup.fixture_sha256 = Some("not-a-valid-sha256".into());
+    bad_reg.records.push(dup);
+    let mut empty_id = bad_reg.records[0].clone();
+    empty_id.id = "   ".into();
+    bad_reg.records.push(empty_id);
+    let (vs_reg, _) = check_registry(&bad_reg, None, root);
+    for inv in ["REG-SCHEMA", "REG-ID", "REG-SHAPE", "REG-BUILD", "REG-SHA256"] {
+        assert!(vs_reg.iter().any(|v| v.invariant == inv), "expected {inv} in {vs_reg:?}");
+    }
+
+    // I5-EMPTY-GRADES, I5-EMPTY-PROV, I5-DUP-GRADE, I5-DUP-PROV.
+    let reg = registry_subset(&["probe-adverse"]);
+    let vs_empty_bijection = run_synthetic(&[], &[], &reg, &[]);
+    assert!(vs_empty_bijection.iter().any(|v| v.invariant == "I5-EMPTY-GRADES"), "{vs_empty_bijection:?}");
+    assert!(vs_empty_bijection.iter().any(|v| v.invariant == "I5-EMPTY-PROV"), "{vs_empty_bijection:?}");
+
+    let dup_grades = [
+        GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred },
+        GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred },
+    ];
+    let dup_prov = [
+        ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Inferred { rationale: "ok", field_report: None } },
+        ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Inferred { rationale: "ok", field_report: None } },
+    ];
+    let vs_dups = run_synthetic(&dup_grades, &dup_prov, &reg, &[]);
+    assert!(vs_dups.iter().any(|v| v.invariant == "I5-DUP-GRADE"), "{vs_dups:?}");
+    assert!(vs_dups.iter().any(|v| v.invariant == "I5-DUP-PROV"), "{vs_dups:?}");
+
+    // PAIR, I1-EMPTY-PROBES, I4-EMPTY-RATIONALE.
+    let g_obs = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Observed }];
+    let p_mismatch = [ProvenanceEntry { rule: "FAKE-RULE", variant: "default", basis: Basis::Inferred { rationale: "   ", field_report: None } }];
+    let vs_pair = run_synthetic(&g_obs, &p_mismatch, &reg, &[]);
+    assert!(vs_pair.iter().any(|v| v.invariant == "PAIR"), "{vs_pair:?}");
+    assert!(vs_pair.iter().any(|v| v.invariant == "I4-EMPTY-RATIONALE"), "{vs_pair:?}");
+
+    let p_empty_probes = [ProvenanceEntry {
+        rule: "FAKE-RULE",
+        variant: "default",
+        basis: Basis::Measured { probes: &[], isolation: Isolation::OneFactor, spec: None },
+    }];
+    let vs_empty_probes = run_synthetic(&g_obs, &p_empty_probes, &reg, &[]);
+    assert!(vs_empty_probes.iter().any(|v| v.invariant == "I1-EMPTY-PROBES"), "{vs_empty_probes:?}");
+
+    // I2-EMPTY-CITATION, I2-MISSING-TOLERATED, I2-SHAPE-MISMATCH, I2-NOT-TOLERATED.
+    let g_spec = [GradeEntry { rule: "FAKE-RULE".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::MsDocumented }];
+    let p_spec_bad = [ProvenanceEntry {
+        rule: "FAKE-RULE",
+        variant: "default",
+        basis: Basis::Spec { citation: "   ", tolerated_probes: &["no-such-probe", "probe-other-shape", "probe-adverse"] },
+    }];
+    let vs_spec = run_synthetic(&g_spec, &p_spec_bad, &registry_subset(&["probe-adverse", "probe-other-shape"]), &[]);
+    for inv in ["I2-EMPTY-CITATION", "I2-MISSING-TOLERATED", "I2-SHAPE-MISMATCH", "I2-NOT-TOLERATED"] {
+        assert!(vs_spec.iter().any(|v| v.invariant == inv), "expected {inv} in {vs_spec:?}");
+    }
 }
 
 #[test]
