@@ -693,6 +693,7 @@ struct Frame {
     block_parent_name: Option<&'static str>,
     /// A `w:sdtContent` frame: a prohibited direct parent only at block, cell, or
     /// row level — a run-level `sdtContent` inside a paragraph is not listed.
+    is_sdt: bool,
     is_sdt_content: bool,
     /// A `w:customXml` frame: likewise a prohibited direct parent only at block,
     /// cell, or row level — a run-level `customXml` inside a paragraph is not.
@@ -1549,6 +1550,7 @@ fn frame_for(id: &ElemId) -> Frame {
         } else {
             None
         },
+        is_sdt: w && local == "sdt",
         is_sdt_content: w && local == "sdtContent",
         is_custom_xml: w && local == "customXml",
         in_custom_geometry: false,
@@ -1829,25 +1831,30 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
 fn check_sdt_nesting(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.frames*2,field.withheld*2";
+        collections: "field.frames*1,field.withheld*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    if id.local != "sdt" {
+    if id.local != "sdt" || !(id.w() || id.unresolved) {
         return;
     }
-    let in_sdt_content = state.frames.iter().any(|f| f.is_sdt_content);
-    let unresolved_sdt_content = state.frames.iter().any(|f| f.unresolved & U_SDT_CONTENT != 0);
     if id.w() {
-        if in_sdt_content {
+        acc.ran_sdt_nesting();
+    }
+
+    let mut possible = false;
+    for pair in state.frames.windows(2) {
+        let [outer, content] = pair else { continue };
+        if id.w() && outer.is_sdt && content.is_sdt_content {
             acc.add("STRUCT-SDT-NESTED", Some(part.to_string()), format!("w:sdt in {part} is nested inside another w:sdt's w:sdtContent"));
-        } else if unresolved_sdt_content {
-            state.withheld.insert("STRUCT-SDT-NESTED");
+            return;
         }
-    } else if id.unresolved && (in_sdt_content || unresolved_sdt_content) {
+        possible |= (outer.is_sdt || outer.unresolved & U_SDT != 0) && (content.is_sdt_content || content.unresolved & U_SDT_CONTENT != 0);
+    }
+    if possible {
         state.withheld.insert("STRUCT-SDT-NESTED");
     }
 }
@@ -3535,6 +3542,8 @@ const U_FOOTNOTEPR: u16 = 64;
 const U_ENDNOTEPR: u16 = 128;
 /// An unresolved `sdtContent`: an SDT inside it may be nested inside another SDT's content.
 const U_SDT_CONTENT: u16 = 256;
+/// An unresolved `sdt`: it may own an immediately following SDT content frame.
+const U_SDT: u16 = 512;
 
 /// Note collections left unestablished (`PartScan::note_loss`): the footnote listing, the endnote listing, and the
 /// special note definitions of the part.
@@ -3718,6 +3727,7 @@ fn unresolved_roles(id: &ElemId) -> u16 {
         "footnotePr" => U_FOOTNOTEPR,
         "endnotePr" => U_ENDNOTEPR,
         "txbxContent" => U_BLOCK | U_TXBX,
+        "sdt" => U_SDT,
         "sdtContent" => U_BLOCK | U_SDT_CONTENT,
         "body" | "comment" | "docPartBody" | "endnote" | "footnote" | "ftr" | "hdr" | "tbl" | "tc" | "tr" | "customXml" => U_BLOCK,
         _ => 0,

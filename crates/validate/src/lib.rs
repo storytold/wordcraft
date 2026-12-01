@@ -623,6 +623,7 @@ pub(crate) struct Acc {
     dml_coordinate_checked: bool,
     /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
     dml_coordinate_errors: usize,
+    sdt_nesting_ran: bool,
     incomplete: bool,
     limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
@@ -682,6 +683,14 @@ impl Acc {
         self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
         if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
             self.add(DML_COORDINATE.id, Some(part), message);
+        }
+    }
+
+    /// Record the SDT rule on its first WordprocessingML SDT, across all scanned parts.
+    pub(crate) fn ran_sdt_nesting(&mut self) {
+        if !self.sdt_nesting_ran {
+            self.ran(STRUCT_SDT_NESTED.id);
+            self.sdt_nesting_ran = true;
         }
     }
 
@@ -1555,7 +1564,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
-        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,STRUCT-SDT-NESTED,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
+        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
         collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -1567,7 +1576,6 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("XML-UNDECLARED-PREFIX");
     acc.ran("XML-INVALID-CHAR");
     acc.ran("STRUCT-END-P");
-    acc.ran("STRUCT-SDT-NESTED");
     acc.ran("MATH-PLACEMENT");
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
