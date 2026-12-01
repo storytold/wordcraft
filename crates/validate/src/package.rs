@@ -192,7 +192,7 @@ pub(crate) struct Rel {
     pub id: crate::scan::RelId,
     pub kind: String,
     pub role: RelationKind,
-    /// Resolved package path for internal targets; `None` for external ones.
+    /// Resolved package path for applicable internal declarations.
     pub target_abs: Option<String>,
     pub external: bool,
     /// Whether this declaration carries non-empty required OPC attributes (`Id`, `Type`, `Target`)
@@ -743,11 +743,14 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 /// `word/owner.rels` does not establish relationships-part metadata identity.
 pub(crate) fn is_rels_part(name: &str) -> bool {
     let lower = name.trim_start_matches('/').to_ascii_lowercase();
+    if lower == "_rels/.rels" {
+        return true;
+    }
     let Some((dir, file)) = lower.rsplit_once('/') else {
         return false;
     };
     let parent = dir.rsplit_once('/').map_or(dir, |(_, seg)| seg);
-    parent == "_rels" && file.ends_with(".rels")
+    parent == "_rels" && file.strip_suffix(".rels").is_some_and(|stem| !stem.is_empty())
 }
 
 /// OPC names compare case-insensitively in ASCII and ignore the ZIP spelling's leading slash.
@@ -1060,9 +1063,9 @@ fn no_main_message(package_rels: Option<&RelsPart>) -> String {
     let Some(rp) = package_rels else {
         return "the package has no _rels/.rels part, so it has no main document part".to_string();
     };
-    match rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)) {
+    match rp.rels.iter().filter(|r| is_office_document_relationship(&r.kind)).find_map(|r| r.target_abs.as_deref()) {
         None => "the package's _rels/.rels has no officeDocument relationship".to_string(),
-        Some(r) => format!("the officeDocument relationship targets {}, which is not in the package", r.target_abs.as_deref().unwrap_or("")),
+        Some(target) => format!("the officeDocument relationship targets {target}, which is not in the package"),
     }
 }
 
@@ -2396,7 +2399,7 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
     };
     let applicable = !kind.trim().is_empty() && !target.trim().is_empty() && mode_valid;
     let complete = applicable;
-    let target_abs = (!external && mode_valid).then(|| resolve(dir, &target));
+    let target_abs = (applicable && !external).then(|| resolve(dir, &target));
     Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external, applicable }, complete))
 }
 
