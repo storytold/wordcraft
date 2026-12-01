@@ -209,7 +209,7 @@ fn target(s: &Session) -> Option<(Pos, Pos)> {
         return Some((a, b));
     }
     let p = s.doc.para_at(&a)?;
-    let is_w = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
+    let is_w = wordcraft_doc::bidi::is_word_char;
     let before = p.text.get(..a.off)?.chars().next_back();
     let after = p.text.get(a.off..)?.chars().next();
     if before.is_some_and(is_w) && after.is_some_and(is_w) {
