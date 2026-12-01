@@ -68,6 +68,7 @@ impl StackDialog for MacrosDialog {
             if self.recording { (tl!("Stop Recording"), ActionEnabled::Always) } else { (tl!("Record…"), ActionEnabled::OnValidName) };
         let actions = vec![run, ListManagerAction::delete(&words), ListManagerAction::new("record", record_label.to_string(), record_enabled)];
         let dialog = ListManager::new(tl!("Macros").to_string(), tl!("Macro name:").to_string(), self.entries.clone(), actions)
+            .framed(true)
             .empty(Label::from(tl!("There are no macros yet. Record one to add it here.").to_string()))
             .cancel_label(tl!("Close").to_string())
             // PLAN: assumed `ListManager::name_box(self, Bind<'a, String>) -> Self` (dialogs-w5, S-L310)
