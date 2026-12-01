@@ -479,7 +479,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        glossary_part(&entries, &name_collisions, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable)
+        let main_known = matches!(main, Resolution::One(_) | Resolution::Absent);
+        glossary_part(&entries, &name_collisions, &content_types, &rels, main_name, main_known)
     };
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
@@ -627,11 +628,11 @@ fn glossary_part(
     ct: &ContentTypes,
     rels: &[RelsPart],
     main: Option<&str>,
-    entries_complete: bool,
+    main_known: bool,
 ) -> Resolution<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*3,field.rels*1,type.HashSet*1";
+        collections: "field.incomplete*2,field.rels*1,type.HashSet*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -653,28 +654,23 @@ fn glossary_part(
         {
             // With no observed target, keep looking for the typed fallback below.
             // A known competing body, however, makes the official selection unresolved.
-            let target = resolve_part_name(name_collisions, t, canonical(entries, t), true);
+            let target = resolve_part_name(name_collisions, t, canonical(entries, t), main_known);
             if !matches!(target, Resolution::Absent) {
                 return target;
             }
         }
     }
+    // A fallback needs both the absence of an official target and a complete inventory
+    // of typed candidates. Independently typed roots are discovered separately.
+    if !main_known || ct.incomplete {
+        return Resolution::discovered(None, false);
+    }
     let mut candidates = entries.iter().filter(|e| !e.is_dir && ct.of(&e.name) == Some(GLOSSARY_CONTENT_TYPE));
-    let Some(first) = candidates.next() else {
-        let complete = entries_complete
-            && !ct.incomplete
-            && !entries.iter().any(|e| e.name.eq_ignore_ascii_case("[Content_Types].xml") && e.content_unavailable)
-            && main.is_none_or(|owner| {
-                let want = rels_part_name(owner);
-                !rels.iter().any(|r| r.name.eq_ignore_ascii_case(&want) && r.incomplete)
-                    && !entries.iter().any(|e| e.name.eq_ignore_ascii_case(&want) && e.content_unavailable)
-            });
-        return Resolution::discovered(None, complete);
-    };
+    let Some(first) = candidates.next() else { return Resolution::Absent };
     if candidates.next().is_some() {
         return Resolution::Ambiguous("multiple glossary-content-typed fallback candidates compete");
     }
-    resolve_part_name(name_collisions, &first.name, Some(first.name.clone()), entries_complete)
+    resolve_part_name(name_collisions, &first.name, Some(first.name.clone()), true)
 }
 
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
