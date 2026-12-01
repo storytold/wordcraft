@@ -1355,6 +1355,31 @@ fn round3_unread_parent_without_para_id_does_not_hide_independent_warning() {
 }
 
 #[test]
+fn round4_unread_comment_parent_preserves_independent_warning() {
+    let dtd = r#"<!DOCTYPE w15:commentsEx SYSTEM "absent.dtd">"#;
+    let child = r#"<w15:commentEx w15:paraId="00000002" w15:paraIdParent="DEADBEEF"/>"#;
+    let base = round3_comment_thread(dtd, &format!(r#"<w15:commentEx w15:paraId="00000001"/>{child}"#));
+    let unread = round3_comment_thread(dtd, &format!(r#"<w15:commentEx w15:paraId="00000001" w15:paraIdParent="&unknown;"/>{child}"#));
+    assert_eq!(unread.verdict, Verdict::Incomplete, "{unread:?}");
+    let thread_findings = |report: wordcraft_validate::Report| report.findings.into_iter().filter(|f| f.rule == "COMMENTEX-LINK").collect::<Vec<_>>();
+    let expected = thread_findings(base);
+    assert_eq!(expected.len(), 1, "{expected:?}");
+    assert_eq!(expected[0].severity, Severity::Warning);
+    assert!(expected[0].message.contains("paraId 00000002 has paraIdParent DEADBEEF"), "{expected:?}");
+    assert_eq!(thread_findings(unread), expected);
+}
+
+#[test]
+fn round4_internal_comment_parent_entity_preserves_full_report() {
+    let child = r#"<w15:commentEx w15:paraId="00000002" w15:paraIdParent="DEADBEEF"/>"#;
+    for parent in ["00000002", "FEEDFACE"] {
+        let dtd = format!(r#"<!DOCTYPE w15:commentsEx [<!ENTITY parent '{parent}'>]>"#);
+        let report = |value| round3_comment_thread(&dtd, &format!(r#"<w15:commentEx w15:paraId="00000001" w15:paraIdParent="{value}"/>{child}"#));
+        assert_eq!(report("&parent;"), report(parent), "parent {parent}");
+    }
+}
+
+#[test]
 fn round3_duplicate_owner_bodies_withhold_ct_mismatch_in_both_orders() {
     let mut doc = Doc::minimal();
     doc.add_with_override("word/own.bin", "application/xml", "");
