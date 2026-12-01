@@ -926,3 +926,65 @@ fn alternate_content_inside_text_recovers_only_selected_branch() {
     );
     assert_eq!(read(&package(&block_fallback)).unwrap().plain_text(StoryRef::Body), "Fallback para");
 }
+
+/// In an inline context (such as a hyperlink), a selected `mc:AlternateContent` block branch sends
+/// its paragraphs through paragraph flattening with branch namespace scope (keeping `<w:br/>`
+/// breaks and run formatting), while a block container like a table cell keeps block-lifting.
+#[test]
+fn inline_mc_block_branch_preserves_breaks_and_formatting_while_cell_lifts_blocks() {
+    let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:future="urn:future-word""#;
+    let w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+    // Choice-selected two-paragraph block branch inside a hyperlink (with branch-scoped alias):
+    // preserves paragraph break and distinct run formatting (bold A, plain B).
+    let link_choice = format!(
+        r#"<w:p><w:hyperlink><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14" xmlns:q="{w_ns}"><q:p><q:r><q:rPr><q:b/></q:rPr><q:t>A</q:t></q:r></q:p><q:p><q:r><q:t>B</q:t></q:r></q:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:hyperlink></w:p>"#
+    );
+    let d_choice = read(&package(&link_choice)).unwrap();
+    assert_eq!(d_choice.plain_text(StoryRef::Body), "A\nB");
+    let para = d_choice.body[0].as_para().expect("hyperlink paragraph");
+    let run_a = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "A").map(|(_, run)| run).expect("run A");
+    let run_b = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "B").map(|(_, run)| run).expect("run B");
+    assert_eq!(run_a.props.bold, Some(true), "first paragraph bold formatting must survive");
+    assert_ne!(run_b.props.bold, Some(true), "second paragraph must remain plain");
+
+    // Fallback-selected block branch inside a hyperlink also preserves breaks and formatting.
+    let link_fallback = format!(
+        r#"<w:p><w:hyperlink><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="future"><w:p><w:r><w:t>Future</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>X</w:t></w:r></w:p><w:p><w:r><w:t>Y</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:hyperlink></w:p>"#
+    );
+    let d_fallback = read(&package(&link_fallback)).unwrap();
+    assert_eq!(d_fallback.plain_text(StoryRef::Body), "X\nY");
+    let p_fb = d_fallback.body[0].as_para().expect("fallback hyperlink paragraph");
+    let run_x = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "X").map(|(_, run)| run).expect("run X");
+    let run_y = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "Y").map(|(_, run)| run).expect("run Y");
+    assert_eq!(run_x.props.italic, Some(true));
+    assert_ne!(run_y.props.italic, Some(true));
+
+    // In a table cell (block container), the same AlternateContent lifts to separate paragraphs.
+    let cell_body = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
+    );
+    let d_cell = read(&package(&cell_body)).unwrap();
+    let table = d_cell.body[0].as_table().expect("table");
+    let cell_paras: Vec<_> = table.rows[0].cells[0].blocks.iter().map(|b| b.as_para().expect("cell para")).collect();
+    assert_eq!(cell_paras.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), vec!["A", "B"]);
+    assert_eq!(cell_paras[0].runs[0].props.bold, Some(true));
+    assert_ne!(cell_paras[1].runs[0].props.bold, Some(true));
+}
+
+/// A large unselected `mc:Fallback` branch does not exhaust the property-inheritance budget and
+/// cancel recovery of a small selected `mc:Choice` branch.
+#[test]
+fn mc_large_unselected_fallback_does_not_abort_choice_repair() {
+    let mc =
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+    let big_ppr = format!(r#"<w:pPr><w:jc w:val="center"/>{}</w:pPr>"#, "<w:keepNext/>".repeat(500));
+    let huge_fallback = "<w:p><w:r><w:t>Unused</w:t></w:r></w:p>".repeat(600);
+    let body = format!(
+        r#"<w:p>{big_ppr}<w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>Choice ok</w:t></w:r></w:p></mc:Choice><mc:Fallback>{huge_fallback}</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+    );
+    let d = read(&package(&body)).expect("selected Choice must recover despite large unselected Fallback");
+    let para = d.body[0].as_para().expect("lifted Choice paragraph");
+    assert_eq!(para.plain_text(), "Choice ok");
+    assert_eq!(para.props.align, Some(wordcraft_doc::props::Align::Center));
+}

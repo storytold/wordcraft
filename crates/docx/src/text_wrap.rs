@@ -1195,35 +1195,43 @@ fn choice_requires_known(ns: &NsScope, choice: &El) -> bool {
     reqs.into_iter().all(|p| ns.uri_of_with_at_depth(choice, p, ns.frames.len()).is_some_and(|uri| KNOWN_MC_REQUIRES_URIS.contains(&uri)))
 }
 
-/// Select the single branch of an `mc:AlternateContent` element using the same precedence as
-/// `craft_docx::read::story::children_of_choice`: first supported `mc:Choice`, else `mc:Fallback`,
-/// else first `mc:Choice`.
-fn select_mc_branch<'a>(ns: &mut NsScope, ac: &'a El) -> Option<&'a El> {
+/// Return the child index of the single selected branch of an `mc:AlternateContent` element
+/// using the same precedence as `craft_docx::read::story::children_of_choice`: first supported
+/// `mc:Choice`, else `mc:Fallback`, else first `mc:Choice`.
+fn select_mc_branch_index(ns: &mut NsScope, ac: &El) -> Option<usize> {
     ns.push(ac);
-    let mut first_choice: Option<&'a El> = None;
-    let mut fallback: Option<&'a El> = None;
-    let mut matched_choice: Option<&'a El> = None;
-    for node in &ac.children {
+    let mut first_choice: Option<usize> = None;
+    let mut fallback: Option<usize> = None;
+    let mut matched_choice: Option<usize> = None;
+    for (idx, node) in ac.children.iter().enumerate() {
         let Node::El(child) = node else {
             continue;
         };
         match ns.mc_local_el(child) {
             Some("Choice") => {
                 if first_choice.is_none() {
-                    first_choice = Some(child);
+                    first_choice = Some(idx);
                 }
                 if matched_choice.is_none() && choice_requires_known(ns, child) {
-                    matched_choice = Some(child);
+                    matched_choice = Some(idx);
                 }
             }
             Some("Fallback") if fallback.is_none() => {
-                fallback = Some(child);
+                fallback = Some(idx);
             }
             _ => {}
         }
     }
     ns.pop();
     matched_choice.or(fallback).or(first_choice)
+}
+
+fn select_mc_branch<'a>(ns: &mut NsScope, ac: &'a El) -> Option<&'a El> {
+    let idx = select_mc_branch_index(ns, ac)?;
+    match ac.children.get(idx) {
+        Some(Node::El(branch)) => Some(branch),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2032,6 +2040,75 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
     out
 }
 
+struct InlineFlatten<'a> {
+    rtpl: &'a RunTemplate,
+    tag: &'a TextTag<'a>,
+    ctx: &'a mut NormCtx,
+    out: &'a mut Vec<Node>,
+    seen_para: bool,
+}
+
+impl InlineFlatten<'_> {
+    fn flatten_nodes(&mut self, children: Vec<Node>, scope_ns: &[(String, String)], emit_text: bool, depth: usize) {
+        for item in children {
+            if self.ctx.budget.exhausted {
+                break;
+            }
+            match item {
+                Node::Text(s) | Node::CData(s) if emit_text => {
+                    if !s.is_empty()
+                        && let Some(run_el) = make_text_run(self.rtpl, self.tag, s, &mut self.ctx.budget)
+                    {
+                        self.out.push(Node::El(run_el));
+                    }
+                }
+                Node::El(p) if self.ctx.ns.w_local_el(&p) == Some("p") => {
+                    if self.seen_para {
+                        let br_name = match self.rtpl.name.split_once(':') {
+                            Some((prefix, _)) => format!("{prefix}:br"),
+                            None => "br".to_string(),
+                        };
+                        let br_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(br_name.len()) };
+                        if !self.ctx.budget.charge(br_cost) {
+                            break;
+                        }
+                        let Some(wrapped) = wrap_in_run(self.rtpl, El::new(br_name), &mut self.ctx.budget) else {
+                            break;
+                        };
+                        self.out.push(Node::El(wrapped));
+                    }
+                    self.seen_para = true;
+                    flatten_nested_para(p, self.rtpl, self.tag, scope_ns, self.ctx, self.out);
+                }
+                Node::El(ac)
+                    if depth <= MAX_DEPTH
+                        && self.ctx.ns.mc_local_el(&ac) == Some("AlternateContent")
+                        && classify_mc_alternate_content(&mut self.ctx.ns, &ac, depth) == McBranchKind::Block =>
+                {
+                    self.flatten_mc_block(ac, scope_ns, depth);
+                }
+                Node::El(inner) => push_nested_inline_node(inner, self.rtpl, self.tag, scope_ns, self.ctx, self.out),
+                _ => {}
+            }
+        }
+    }
+
+    fn flatten_mc_block(&mut self, ac: El, scope_ns: &[(String, String)], depth: usize) {
+        let Some(branch_idx) = select_mc_branch_index(&mut self.ctx.ns, &ac) else {
+            return;
+        };
+        self.ctx.ns.push(&ac);
+        let ac_ns = merge_ns_decls(scope_ns, &collect_ns_decls(&ac.attrs));
+        if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
+            self.ctx.ns.push(&branch);
+            let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
+            self.flatten_nodes(branch.children, &branch_ns, false, depth + 1);
+            self.ctx.ns.pop();
+        }
+        self.ctx.ns.pop();
+    }
+}
+
 fn flatten_text_children(
     children: Vec<Node>,
     rtpl: &RunTemplate,
@@ -2040,41 +2117,8 @@ fn flatten_text_children(
     ctx: &mut NormCtx,
     out: &mut Vec<Node>,
 ) {
-    let mut seen_para = false;
-    for item in children {
-        if ctx.budget.exhausted {
-            break;
-        }
-        match item {
-            Node::Text(s) | Node::CData(s) => {
-                if !s.is_empty()
-                    && let Some(run_el) = make_text_run(rtpl, tag, s, &mut ctx.budget)
-                {
-                    out.push(Node::El(run_el));
-                }
-            }
-            Node::El(p) if ctx.ns.w_local_el(&p) == Some("p") => {
-                if seen_para {
-                    let br_name = match rtpl.name.split_once(':') {
-                        Some((prefix, _)) => format!("{prefix}:br"),
-                        None => "br".to_string(),
-                    };
-                    let br_cost = Cost { nodes: 1, bytes: NODE_BYTES_OVERHEAD.saturating_add(br_name.len()) };
-                    if !ctx.budget.charge(br_cost) {
-                        break;
-                    }
-                    let Some(wrapped) = wrap_in_run(rtpl, El::new(br_name), &mut ctx.budget) else {
-                        break;
-                    };
-                    out.push(Node::El(wrapped));
-                }
-                seen_para = true;
-                flatten_nested_para(p, rtpl, tag, run_t_ns, ctx, out);
-            }
-            Node::El(inner) => push_nested_inline_node(inner, rtpl, tag, run_t_ns, ctx, out),
-            Node::Pi { .. } | Node::Comment(_) => {}
-        }
-    }
+    let mut state = InlineFlatten { rtpl, tag, ctx, out, seen_para: false };
+    state.flatten_nodes(children, run_t_ns, true, 0);
 }
 
 fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, run_t_ns: &[(String, String)], ctx: &mut NormCtx, out: &mut Vec<Node>) {
@@ -2170,27 +2214,23 @@ fn inherit_para_and_run_props_at_depth(
         return;
     }
     if ctx.ns.mc_local_el(blk) == Some("AlternateContent") {
+        let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, blk) else {
+            return;
+        };
         ctx.ns.push(blk);
         let ac_ns = merge_ns_decls(ancestor_ns_decls, &collect_ns_decls(&blk.attrs));
-        for child in &mut blk.children {
-            if ctx.budget.exhausted {
-                break;
-            }
-            if let Node::El(branch) = child
-                && matches!(ctx.ns.mc_local_el(branch), Some("Choice" | "Fallback"))
-            {
-                ctx.ns.push(branch);
-                let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
-                for grand in &mut branch.children {
-                    if ctx.budget.exhausted {
-                        break;
-                    }
-                    if let Node::El(g) = grand {
-                        inherit_para_and_run_props_at_depth(g, ptpl, rtpl, ctx, &branch_ns, depth + 1);
-                    }
+        if let Some(Node::El(branch)) = blk.children.get_mut(branch_idx) {
+            ctx.ns.push(branch);
+            let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
+            for grand in &mut branch.children {
+                if ctx.budget.exhausted {
+                    break;
                 }
-                ctx.ns.pop();
+                if let Node::El(g) = grand {
+                    inherit_para_and_run_props_at_depth(g, ptpl, rtpl, ctx, &branch_ns, depth + 1);
+                }
             }
+            ctx.ns.pop();
         }
         ctx.ns.pop();
         return;
@@ -2239,27 +2279,23 @@ fn inherit_run_props_at_depth(el: &mut El, rtpl: &RunTemplate, ctx: &mut NormCtx
         return;
     }
     if ctx.ns.mc_local_el(el) == Some("AlternateContent") {
+        let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, el) else {
+            return;
+        };
         ctx.ns.push(el);
         let ac_ns = merge_ns_decls(parent_ns_decls, &collect_ns_decls(&el.attrs));
-        for child in &mut el.children {
-            if ctx.budget.exhausted {
-                break;
-            }
-            if let Node::El(branch) = child
-                && matches!(ctx.ns.mc_local_el(branch), Some("Choice" | "Fallback"))
-            {
-                ctx.ns.push(branch);
-                let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
-                for grand in &mut branch.children {
-                    if ctx.budget.exhausted {
-                        break;
-                    }
-                    if let Node::El(g) = grand {
-                        inherit_run_props_at_depth(g, rtpl, ctx, &branch_ns, depth + 1);
-                    }
+        if let Some(Node::El(branch)) = el.children.get_mut(branch_idx) {
+            ctx.ns.push(branch);
+            let branch_ns = merge_ns_decls(&ac_ns, &collect_ns_decls(&branch.attrs));
+            for grand in &mut branch.children {
+                if ctx.budget.exhausted {
+                    break;
                 }
-                ctx.ns.pop();
+                if let Node::El(g) = grand {
+                    inherit_run_props_at_depth(g, rtpl, ctx, &branch_ns, depth + 1);
+                }
             }
+            ctx.ns.pop();
         }
         ctx.ns.pop();
         return;
@@ -2740,5 +2776,37 @@ mod tests {
         let fixed_str = String::from_utf8(fixed).expect("utf-8");
         assert!(fixed_str.contains("<q:p><z:r><z:t>Scoped</z:t></z:r></q:p>"), "part/xmlData overrides must lift paragraph: {fixed_str}");
         assert!(fixed_str.contains(r#"<item id='49'><w:t><w:p/></w:t></item>"#), "non-story parts must remain byte-for-byte intact");
+    }
+
+    #[test]
+    fn mc_unselected_branch_does_not_spend_prop_inheritance_budget() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+
+        // Block AlternateContent: 500-element pPr x 600 Fallback paragraphs would exceed MAX_ADDED_NODES (250,000).
+        // Only the selected Choice (1 paragraph) should receive the inherited pPr; Fallback stays intact.
+        let big_ppr = format!(r#"<w:pPr><w:jc w:val="center"/>{}</w:pPr>"#, "<w:keepNext/>".repeat(500));
+        let huge_fallback_paras = "<w:p><w:r><w:t>FB</w:t></w:r></w:p>".repeat(600);
+        let block_input = format!(
+            r#"{DOC_OPEN}<w:p>{big_ppr}<w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>Chosen</w:t></w:r></w:p></mc:Choice><mc:Fallback>{huge_fallback_paras}</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let block_out = normalize_xml(block_input.as_bytes()).expect("unselected Fallback must not exhaust pPr budget");
+        let block_root = parse_strict_ns(&block_out);
+        let block_str = String::from_utf8(block_out).expect("utf-8");
+        assert_eq!(block_str.matches("<w:pPr>").count(), 1, "only the selected Choice paragraph should inherit pPr");
+        assert_eq!(block_str.matches("<w:t>FB</w:t>").count(), 600, "unselected Fallback must remain intact");
+        assert!(block_root.deep_text().contains("Chosen"));
+
+        // Inline AlternateContent: 500-element rPr x 600 Fallback runs would exceed MAX_ADDED_NODES (250,000).
+        // Only the selected Choice (1 run) should receive the inherited rPr; Fallback stays intact.
+        let big_rpr = format!("<w:rPr><w:b/>{}</w:rPr>", "<w:i/>".repeat(500));
+        let huge_fallback_runs = "<w:r><w:t>FB</w:t></w:r>".repeat(600);
+        let inline_input = format!(
+            r#"{DOC_OPEN}<w:p><w:r>{big_rpr}<w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>Chosen</w:t></w:r></mc:Choice><mc:Fallback>{huge_fallback_runs}</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        let inline_out = normalize_xml(inline_input.as_bytes()).expect("unselected Fallback must not exhaust rPr budget");
+        let _ = parse_strict_ns(&inline_out);
+        let inline_str = String::from_utf8(inline_out).expect("utf-8");
+        assert_eq!(inline_str.matches("<w:rPr>").count(), 1, "only the selected Choice run should inherit rPr");
+        assert_eq!(inline_str.matches("<w:t>FB</w:t>").count(), 600, "unselected Fallback must remain intact");
     }
 }
