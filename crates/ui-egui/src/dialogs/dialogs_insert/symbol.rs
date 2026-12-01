@@ -39,10 +39,9 @@ pub struct RecentSymbol {
 }
 
 /// Characters per row of the Symbols map (Word's grid is 16 wide).
-// lean: the cap assumes this many columns; read the laid-out count if the map becomes resizable.
 const GRID_COLUMNS: usize = 16;
 /// Rows of the Symbols map shown before it scrolls.
-const GRID_ROWS: usize = 8;
+const GRID_ROWS: u16 = 8;
 
 /// How many recent symbols are kept.
 pub const RECENT_SYMBOLS: usize = 20;
@@ -703,7 +702,7 @@ fn glyph_grid(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
         let mut grid = TileGrid::new(word("Symbols"))
             .thumb_size(ThumbSize::Medium)
             .select(SelectMode::Single)
-            .max_rows(crate::dialogs::tile_rows_cap(form.chars.len(), GRID_COLUMNS, GRID_ROWS))
+            .max_rows(GRID_ROWS)
             .card_columns(GRID_COLUMNS)
             .caption(CaptionPlace::None)
             .selection(Bind::bound(&mut selection));
