@@ -158,6 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             } else {
                 return Err(CmdError::Params("`path` or `data` required".into()));
             };
+            let bytes = crate::cmd::insert::stored_picture(bytes)?;
             let (px_w, px_h) = wordcraft_geom::picture::probe(&bytes)
                 .map(|p| (p.width, p.height))
                 .map_err(|e| match e {

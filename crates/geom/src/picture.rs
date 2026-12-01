@@ -334,6 +334,43 @@ pub fn decode(bytes: &[u8], budget: u64) -> Result<DynamicImage, Refusal> {
     probe(bytes)?.decode(budget)
 }
 
+/// A HEIC/HEIF photo as the picture a document stores, or None when `bytes` are something else
+/// (#8167). No reader of a `.docx` is sure to draw HEIC, so the photo is decoded, turned upright
+/// as its container says, and written as a JPEG, or as a PNG when it has transparency. Its ICC
+/// profile is kept; its EXIF and XMP (the camera's, with the place it was taken) are not.
+///
+/// The decoder is craft-libs' `craft-heif`, in builds with the `heif` feature.
+///
+/// # Errors
+///
+/// What to tell the person: this build has no HEIC decoder, the file uses something the decoder
+/// doesn't read, it is too large for `budget` bytes, or it is damaged. An HDR photo (PQ or HLG)
+/// is refused too: it decodes to linear light, which would be stored too dark.
+pub fn heif_as_stored(bytes: &[u8], budget: u64) -> Result<Option<Vec<u8>>, String> {
+    if detect(bytes) != Some(CodecFormat::Heif) {
+        return Ok(None);
+    }
+    // shortcut: craft-heif returns 16 bits a sample whatever the file holds, kept beside its copy
+    // as an image and the 8-bit conversion, so the decoder gets a third of the budget and a 48 MP
+    // photo is refused; give it the whole budget when craft-heif decodes straight to 8 bits.
+    let opts = DecodeOptions { limits: codec_limits(None, None, budget / 3), keep_orientation: false };
+    let img = decode_as_with(CodecFormat::Heif, bytes, &opts).map_err(|e| match e {
+        CodecError::Unsupported { reason, .. } => format!("this HEIC picture can't be read ({reason})"),
+        CodecError::LimitExceeded(_) => "this HEIC picture is too large".to_string(),
+        other => broken(other).to_string(),
+    })?;
+    if img.sample_type() == SampleType::F32 {
+        return Err("this HEIC picture can't be read (HDR pictures aren't supported)".into());
+    }
+    let opts = EncodeOptions { embed_metadata: false, ..EncodeOptions::default() };
+    let stored = if img.layout() == ChannelLayout::Rgba {
+        codec_encode(&img.convert(ChannelLayout::Rgba, SampleType::U8), CodecFormat::Png, &opts)
+    } else {
+        codec_encode(&img, CodecFormat::Jpeg, &opts)
+    };
+    stored.map(Some).map_err(|e| e.to_string())
+}
+
 /// Why a picture can't be drawn, as strict export reports it (#6005).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawFailure {

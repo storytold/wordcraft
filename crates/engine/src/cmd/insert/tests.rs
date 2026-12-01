@@ -44,6 +44,43 @@ fn tiffs_with_jpeg_strips_are_refused() {
     assert_eq!(s.doc.media.len(), 1);
 }
 
+/// #8167: a HEIC photo is inserted, and swapped in by Change Picture, as a picture every reader
+/// of the document draws: a JPEG turned upright as the photo's container says, or a PNG that
+/// keeps its transparency. A damaged one is refused and leaves the document as it was.
+#[test]
+fn heic_photos_are_stored_as_pictures_every_reader_draws() {
+    use craft_heif::testdata::{Prop, Spec, build};
+    use wordcraft_geom::picture::probe;
+    let grey = |x: u32, _: u32| [(40 + x * 2) as u16, 128, 128];
+    // Wider than tall as coded, with a quarter turn in the container.
+    let turned = build(&Spec { props: vec![Prop::Irot(1)], ..Spec::new(64, 32, &grey) });
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let r = s.run("insert.picture", &json!({"data": base64_encode(&turned)})).unwrap();
+    assert!(r["height"].as_f64() > r["width"].as_f64(), "placed upright: {r}");
+    let p = probe(&s.doc.media[r["media"].as_str().unwrap()]).unwrap();
+    assert_eq!(p.format, image::ImageFormat::Jpeg);
+    assert!(p.height > p.width, "stored upright: {} x {}", p.width, p.height);
+
+    let alpha = |x: u32, _: u32| if x < 16 { 0 } else { 255 };
+    let cutout = build(&Spec { alpha: Some(&alpha), ..Spec::new(32, 32, &grey) });
+    s.run("picture.change", &json!({"data": base64_encode(&cutout)})).unwrap();
+    let mut shown = String::new();
+    s.doc.objects_in_reading_order(&mut |o| {
+        if let wordcraft_doc::para::InlineObject::Image { media, .. } = o {
+            shown = media.clone();
+        }
+    });
+    let p = probe(&s.doc.media[&shown]).unwrap();
+    assert_eq!(p.format, image::ImageFormat::Png);
+    assert!(p.has_alpha(), "the transparency is kept");
+
+    let before = s.doc.media.len();
+    for cmd in ["insert.picture", "picture.change"] {
+        assert!(s.run(cmd, &json!({"data": base64_encode(&turned[..turned.len() / 2])})).is_err(), "{cmd}");
+    }
+    assert_eq!(s.doc.media.len(), before, "a refused photo adds nothing");
+}
+
 /// Closing the header or footer (Esc, the ribbon) puts the caret back where it was in the
 /// body, not on page 1 (#3331).
 #[test]
