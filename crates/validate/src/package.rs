@@ -400,13 +400,9 @@ pub(crate) struct Package {
     /// Case-insensitive index of `rels` by part name, built once at load time.
     rels_index: HashMap<String, RelIndices>,
     pub main: Resolution<String>,
-    /// Positively observed `officeDocument` target from `_rels/.rels` when unambiguous and present
-    /// in `entries`, retained even when archive truncation prevents proving uniqueness in `main`.
+    /// Main target established by a complete, unambiguous root relationships source,
+    /// even when the archive body budget prevents ordinary owner-dependent checks.
     pub observed_main: Option<String>,
-    /// Whether `_rels/.rels` discovery remains open (missing under entry truncation, or an
-    /// examined `_rels/.rels` is unavailable, incomplete, collapsed, or subject to unexamined
-    /// reader-collapsed duplicates). False when `_rels/.rels` is provably absent or completely read.
-    pub main_discovery_open: bool,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
@@ -417,15 +413,6 @@ pub(crate) struct Package {
     pub reachable_trimmed: HashSet<String>,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
-    /// Whether the BFS reachability frontier from `_rels/.rels` encountered a missing, incomplete,
-    /// unavailable, or possibly duplicated relationships part. False when the frontier closed.
-    pub reachability_open: bool,
-    /// Whether `customXml` relationship-target discovery remains open due to an open reachability
-    /// frontier, an incomplete `.rels` part, a known collapsed `.rels` part, or unexamined
-    /// reader-collapsed duplicates alongside recognized `.rels` parts.
-    pub custom_xml_discovery_open: bool,
-    /// Whether `[Content_Types].xml` is incomplete specifically under archive entry truncation.
-    pub content_types_truncated: bool,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -589,7 +576,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -805,7 +792,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
-    let observed_main = main.clone().filter(|_| !package_rels_collapsed && !main_ambiguous);
+    let observed_main = main.clone().filter(|_| !main_ambiguous && !unexamined_reader_dups && package_rels.is_some_and(|rp| !rp.incomplete));
     let main_discovery_complete = discovery_complete && !(package_rels_present && main.is_none() && unexamined_reader_dups);
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, main_discovery_complete);
     if matches!(main, Resolution::Absent) {
@@ -837,19 +824,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
-    let entries_incomplete = entries_truncated || unknown_unreadable;
-    let (package_rels_open, main_discovery_open) = root_discovery_open(
-        package_rels_present,
-        package_rels_unavailable,
-        package_rels_collapsed,
-        package_rels,
-        entries_incomplete,
-        unexamined_reader_dups,
-    );
-    let (reachable, reachability_open) =
-        reachability(&rels, &collapsed_names, main_name, package_rels_present, package_rels_open, entries_incomplete, unexamined_reader_dups);
-    let custom_xml_discovery_open = custom_xml_discovery_open(&rels, &collapsed_names, reachability_open, unexamined_reader_dups);
-    let content_types_truncated = content_types.incomplete && entries_truncated;
+    let reachable = reachability(&rels);
     let suffix_spelling_possible = entries_truncated || unexamined_reader_dups;
     Some(Package {
         entries,
@@ -862,15 +837,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         rels_index,
         main,
         observed_main,
-        main_discovery_open,
         glossary,
         roots_ambiguous,
         reachable,
         reachable_trimmed,
         entry_names,
-        reachability_open,
-        custom_xml_discovery_open,
-        content_types_truncated,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
@@ -879,47 +850,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         identity_incomplete: unknown_unreadable,
         directory_truncated,
     })
-}
-
-/// Compute `(package_rels_open, main_discovery_open)` for `_rels/.rels` root discovery.
-fn root_discovery_open(
-    package_rels_present: bool,
-    package_rels_unavailable: bool,
-    package_rels_collapsed: bool,
-    package_rels: Option<&RelsPart>,
-    entries_incomplete: bool,
-    unexamined_reader_dups: bool,
-) -> (bool, bool) {
-    observation_contract! {
-        rules: "-";
-        collections: "field.incomplete*1";
-        scope: "package root _rels/.rels discovery state";
-        loss: "missing _rels/.rels under entry truncation, or unavailable, incomplete, collapsed, or possibly duplicated _rels/.rels";
-        fallback: "keep root discovery closed whenever _rels/.rels is provably absent or completely examined";
-        package_loss: "independent";
-    }
-
-    let package_rels_open =
-        package_rels_unavailable || package_rels_collapsed || package_rels.is_some_and(|rp| rp.incomplete) || unexamined_reader_dups;
-    let main_discovery_open = if package_rels_present { package_rels_open } else { entries_incomplete };
-    (package_rels_open, main_discovery_open)
-}
-
-/// Whether `customXml` relationship-target discovery remains open due to an open reachability
-/// frontier, an incomplete `.rels` part, a known collapsed `.rels` part, or unexamined
-/// reader-collapsed duplicates alongside recognized `.rels` parts.
-fn custom_xml_discovery_open(rels: &[RelsPart], collapsed_names: &HashSet<String>, reachability_open: bool, unexamined_reader_dups: bool) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "field.incomplete*1,type.HashSet*1";
-        scope: "package relationship-part completeness for customXml target discovery";
-        loss: "open reachability frontier, incomplete or collapsed relationship part, or unexamined reader-collapsed duplicate";
-        fallback: "report discovery open only when a missing, incomplete, or duplicated relationship source could supply a customXml relationship";
-        package_loss: "independent";
-    }
-
-    let has_collapsed_rels = collapsed_names.iter().any(|n| n.to_ascii_lowercase().ends_with(".rels") && rels_dir(n).is_some());
-    reachability_open || rels.iter().any(|rp| rp.incomplete) || has_collapsed_rels || (unexamined_reader_dups && !rels.is_empty())
 }
 
 /// Whether archive entry truncation or unexamined reader-collapsed duplicates left settings-part
@@ -2217,21 +2147,11 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
     }
 }
 
-/// Compute the set of lowercased package part paths reachable from the package relationships root
-/// and main document, together with whether the BFS frontier encountered any unexamined,
-/// incomplete, unavailable, or possibly duplicated relationships part.
-fn reachability(
-    rels: &[RelsPart],
-    collapsed_names: &HashSet<String>,
-    main: Option<&str>,
-    package_rels_present: bool,
-    package_rels_open: bool,
-    entries_incomplete: bool,
-    unexamined_reader_dups: bool,
-) -> (HashSet<String>, bool) {
+/// Compute the set of lowercased package paths reached by recorded root edges.
+fn reachability(rels: &[RelsPart]) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*2,field.rels*2,type.HashMap*1,type.HashSet*5,type.Vec*2";
+        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2244,20 +2164,13 @@ fn reachability(
     seen.insert("_rels/.rels".to_string());
     let mut queue: Vec<String> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
-    let mut open = if package_rels_present { package_rels_open } else { entries_incomplete };
     for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
-        if rp.incomplete {
-            open = true;
-        }
         for r in &rp.rels {
             if let Some(t) = &r.target_abs {
                 seen.insert(t.to_ascii_lowercase());
                 queue.push(t.clone());
             }
         }
-    }
-    if let Some(m) = main {
-        queue.push(m.to_string());
     }
     while let Some(part) = queue.pop() {
         if !visited.insert(part.to_ascii_lowercase()) {
@@ -2266,20 +2179,15 @@ fn reachability(
         let rname = rels_part_name(&part).to_ascii_lowercase();
         if let Some(i) = by_name.get(&rname) {
             let rp = &rels[*i];
-            if rp.incomplete || unexamined_reader_dups || collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&rname)) {
-                open = true;
-            }
             for r in &rp.rels {
                 if let Some(t) = &r.target_abs {
                     seen.insert(t.to_ascii_lowercase());
                     queue.push(t.clone());
                 }
             }
-        } else if entries_incomplete {
-            open = true;
         }
     }
-    (seen, open)
+    seen
 }
 
 /// Rewrite each resolved internal target to the stored spelling of its entry when the entry

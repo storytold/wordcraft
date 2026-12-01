@@ -1914,9 +1914,9 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, pending: &mut Vec<Pend
     observation_contract! {
         rules: "XML-MALFORMED";
         collections: "field.reachable*1,type.Vec*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        scope: "malformed XML grading by established main selection or recorded reachability";
+        loss: "unexamined root or relationship declarations";
+        fallback: "grade from observed edges; require a complete root source for the unique main grade";
         package_loss: "independent";
     }
 
