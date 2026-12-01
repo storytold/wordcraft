@@ -179,8 +179,8 @@ fn zip_versions(mut bytes: Vec<u8>, versions: impl Fn(usize) -> (u16, u16, u16))
         bytes[local + 4..local + 6].copy_from_slice(&local_needed.to_le_bytes());
         bytes[central + 4..central + 6].copy_from_slice(&made_by.to_le_bytes());
         bytes[central + 6..central + 8].copy_from_slice(&central_needed.to_le_bytes());
-        let variable_len: usize =
-            bytes[central + 28..central + 34].chunks_exact(2).map(|len| usize::from(u16::from_le_bytes(len.try_into().unwrap()))).sum();
+        let (lengths, _) = bytes[central + 28..central + 34].as_chunks::<2>();
+        let variable_len: usize = lengths.iter().map(|&len| usize::from(u16::from_le_bytes(len))).sum();
         central += 46 + variable_len;
     }
     assert_eq!(central, footer);
