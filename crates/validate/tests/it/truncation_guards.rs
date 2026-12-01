@@ -1107,7 +1107,10 @@ fn no_selecting_relationship_keeps_xml_warnings() {
             if reverse {
                 parts.reverse();
             }
-            let mut entries = vec![("[Content_Types].xml".into(), common::content_types_xml(&[("bin", "application/octet-stream")], &[]))];
+            let mut entries = vec![(
+                "[Content_Types].xml".into(),
+                common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/document.xml", common::CT_MAIN)]),
+            )];
             entries.extend(parts);
             entries.extend([("pad/first.bin".into(), Vec::new()), ("Xpad/first.bin".into(), Vec::new())]);
             push_bin_fillers(&mut entries, total - 6);
