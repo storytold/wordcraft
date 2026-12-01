@@ -123,6 +123,20 @@ impl ContentTypes {
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
         self.defaults.get(ext).map(String::as_str)
     }
+
+    /// Part names whose Override declares `content_type` (case-insensitive).
+    pub(crate) fn overrides_for<'a>(&'a self, content_type: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        observation_contract! {
+            rules: "-";
+            collections: "field.overrides*1";
+            scope: "declared Override part targets for a single content type";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "presence-only iteration over recorded Override targets; never establishes absence";
+            package_loss: "independent";
+        }
+
+        self.overrides.iter().filter(move |(_, ct)| ct.eq_ignore_ascii_case(content_type)).map(|(part, _)| part.as_str())
+    }
 }
 
 /// Recognized relationship classification, parsed once when loading the declaration.
@@ -238,15 +252,28 @@ pub(crate) struct Package {
     pub content_types_present: bool,
     pub rels: Vec<RelsPart>,
     pub main: Resolution<String>,
+    /// Positively observed `officeDocument` target from `_rels/.rels` when unambiguous and present
+    /// in `entries`, retained even when archive truncation prevents proving uniqueness in `main`.
+    pub observed_main: Option<String>,
+    /// Whether `_rels/.rels` discovery remains open (missing under entry truncation, or an
+    /// examined `_rels/.rels` is unavailable, incomplete, collapsed, or subject to unexamined
+    /// reader-collapsed duplicates). False when `_rels/.rels` is provably absent or completely read.
+    pub main_discovery_open: bool,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
-    /// Whether archive entry and central-directory discovery was complete when `reachable` and
-    /// `main` were computed; false under entry, raw-directory, or entry-identity truncation.
-    pub reachable_complete: bool,
+    /// Whether the BFS reachability frontier from `_rels/.rels` encountered a missing, incomplete,
+    /// unavailable, or possibly duplicated relationships part. False when the frontier closed.
+    pub reachability_open: bool,
+    /// Whether `customXml` relationship-target discovery remains open due to an open reachability
+    /// frontier, an incomplete `.rels` part, a known collapsed `.rels` part, or unexamined
+    /// reader-collapsed duplicates alongside recognized `.rels` parts.
+    pub custom_xml_discovery_open: bool,
+    /// Whether `[Content_Types].xml` is incomplete specifically under archive entry truncation.
+    pub content_types_truncated: bool,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -258,9 +285,12 @@ pub(crate) struct Package {
     /// `entries` is not proven absent from the archive.
     pub entries_truncated: bool,
     /// The raw zip central directory held more records than the entry budget and has unexamined
-    /// duplicate or unaccounted records past the prefix (`dir.total != unique_count + excess`), so
-    /// `collapsed_names` is incomplete and any entry may have an unexamined competing record.
-    pub collapsed_names_incomplete: bool,
+    /// reader-collapsed duplicate records past the prefix (`dir.total != unique_count + reader_excess`),
+    /// counted on exact decoded names before leading-slash removal.
+    pub unexamined_reader_dups: bool,
+    /// Unexamined suffix records beyond the entry budget may supply either a competing exact-name
+    /// body (`unexamined_reader_dups`) or a leading-slash/case-variant spelling (`entries_truncated`).
+    pub suffix_spelling_possible: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
 }
@@ -270,7 +300,7 @@ pub(crate) struct Package {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -387,7 +417,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
-    let (collapsed_names, unexplained, collapsed_names_incomplete) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained, unexamined_reader_dups) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -430,8 +460,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // supporting or story part with an unconventional name still has its checks run (H5). The
     // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
     // role.
-    let (xml_parts, xml_parts_complete) = classified_xml_parts(&entries, &content_types, &rels, !entries_truncated && !unknown_unreadable);
-    let xml_parts_complete = xml_parts_complete && !collapsed_names_incomplete;
+    let (xml_parts, xml_parts_complete) =
+        classified_xml_parts(&entries, &content_types, &rels, &collapsed_names, !entries_truncated && !unknown_unreadable, unexamined_reader_dups);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -460,11 +490,12 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
+    let package_rels_present = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
-    let mut discovery_complete =
-        !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
-    discovery_complete &= !collapsed_names_incomplete;
-    let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
+    let observed_main = main.clone().filter(|_| !package_rels_collapsed && !main_ambiguous);
+    let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
+    let main_discovery_complete = discovery_complete && !(package_rels_present && main.is_none() && unexamined_reader_dups);
+    let main = main_selection(main, package_rels_collapsed, main_ambiguous, main_discovery_complete);
     if matches!(main, Resolution::Absent) {
         acc.add("PKG-NO-MAIN", None, no_main_message(package_rels));
     }
@@ -488,9 +519,20 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let reachable = reachability(&rels, main_name);
-    let reachable_complete = !entries_truncated && !unknown_unreadable;
-    let reachable_complete = reachable_complete && !collapsed_names_incomplete;
+    let entries_incomplete = entries_truncated || unknown_unreadable;
+    let (package_rels_open, main_discovery_open) = root_discovery_open(
+        package_rels_present,
+        package_rels_unavailable,
+        package_rels_collapsed,
+        package_rels,
+        entries_incomplete,
+        unexamined_reader_dups,
+    );
+    let (reachable, reachability_open) =
+        reachability(&rels, &collapsed_names, main_name, package_rels_present, package_rels_open, entries_incomplete, unexamined_reader_dups);
+    let custom_xml_discovery_open = custom_xml_discovery_open(&rels, &collapsed_names, reachability_open, unexamined_reader_dups);
+    let content_types_truncated = content_types.incomplete && entries_truncated;
+    let suffix_spelling_possible = entries_truncated || unexamined_reader_dups;
     Some(Package {
         entries,
         collapsed_names,
@@ -498,16 +540,102 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         content_types_present,
         rels,
         main,
+        observed_main,
+        main_discovery_open,
         glossary,
         roots_ambiguous,
         reachable,
-        reachable_complete,
+        reachability_open,
+        custom_xml_discovery_open,
+        content_types_truncated,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
-        collapsed_names_incomplete,
+        unexamined_reader_dups,
+        suffix_spelling_possible,
         identity_incomplete: unknown_unreadable,
     })
+}
+
+/// Compute `(package_rels_open, main_discovery_open)` for `_rels/.rels` root discovery.
+fn root_discovery_open(
+    package_rels_present: bool,
+    package_rels_unavailable: bool,
+    package_rels_collapsed: bool,
+    package_rels: Option<&RelsPart>,
+    entries_incomplete: bool,
+    unexamined_reader_dups: bool,
+) -> (bool, bool) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1";
+        scope: "package root _rels/.rels discovery state";
+        loss: "missing _rels/.rels under entry truncation, or unavailable, incomplete, collapsed, or possibly duplicated _rels/.rels";
+        fallback: "keep root discovery closed whenever _rels/.rels is provably absent or completely examined";
+        package_loss: "independent";
+    }
+
+    let package_rels_open =
+        package_rels_unavailable || package_rels_collapsed || package_rels.is_some_and(|rp| rp.incomplete) || unexamined_reader_dups;
+    let main_discovery_open = if package_rels_present { package_rels_open } else { entries_incomplete };
+    (package_rels_open, main_discovery_open)
+}
+
+/// Whether `customXml` relationship-target discovery remains open due to an open reachability
+/// frontier, an incomplete `.rels` part, a known collapsed `.rels` part, or unexamined
+/// reader-collapsed duplicates alongside recognized `.rels` parts.
+fn custom_xml_discovery_open(rels: &[RelsPart], collapsed_names: &HashSet<String>, reachability_open: bool, unexamined_reader_dups: bool) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,type.HashSet*1";
+        scope: "package relationship-part completeness for customXml target discovery";
+        loss: "open reachability frontier, incomplete or collapsed relationship part, or unexamined reader-collapsed duplicate";
+        fallback: "report discovery open only when a missing, incomplete, or duplicated relationship source could supply a customXml relationship";
+        package_loss: "independent";
+    }
+
+    let has_collapsed_rels = collapsed_names.iter().any(|n| n.to_ascii_lowercase().ends_with(".rels") && rels_dir(n).is_some());
+    reachability_open || rels.iter().any(|rp| rp.incomplete) || has_collapsed_rels || (unexamined_reader_dups && !rels.is_empty())
+}
+
+/// Whether archive entry truncation or unexamined reader-collapsed duplicates left settings-part
+/// discovery incomplete (without falsely flagging complete settings or settings-free packages).
+pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*3,field.entries*1,field.incomplete*2,field.rels*5,lookup.entry_by_name*4";
+        scope: "package settings-part discovery sources under archive truncation or unexamined duplicates";
+        loss: "entry cap or unexamined reader-collapsed duplicates leaving settings discovery incomplete";
+        fallback: "report discovery incompleteness only when a missing discovery source or unexamined duplicate can supply or alter a settings part";
+        package_loss: "independent";
+    }
+
+    let observed_or_main = match &pkg.main {
+        Resolution::One(name) => Some(name.as_str()),
+        Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => pkg.observed_main.as_deref(),
+    };
+    if pkg.entries_truncated {
+        matches!(entry_by_name(pkg, "_rels/.rels"), Resolution::Unknown(_))
+            || observed_or_main.is_some_and(|m| {
+                let want = rels_part_name(m);
+                matches!(entry_by_name(pkg, &want), Resolution::Unknown(_))
+                    || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete)
+            })
+            || pkg.rels.iter().any(|rp| {
+                rp.rels.iter().any(|r| {
+                    !r.external
+                        && r.role.kind() == Some("settings")
+                        && r.target_abs.as_deref().is_some_and(|t| matches!(entry_by_name(pkg, t), Resolution::Unknown(_)))
+                })
+            })
+            || pkg.content_types.incomplete
+            || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| matches!(entry_by_name(pkg, part), Resolution::Unknown(_)))
+    } else if pkg.unexamined_reader_dups {
+        pkg.entries.iter().any(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(SETTINGS_CONTENT_TYPE))
+            || pkg.rels.iter().any(|rp| rp.rels.iter().any(|r| !r.external && r.role.kind() == Some("settings")))
+    } else {
+        false
+    }
 }
 
 fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambiguous: bool, discovery_complete: bool) -> Resolution<String> {
@@ -693,10 +821,17 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
 /// relationship part, or a part reached through a recognised XML relationship role. Returns the
 /// lowercased names and whether role-target discovery was complete.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], entries_complete: bool) -> (HashSet<String>, bool) {
+fn classified_xml_parts(
+    entries: &[Entry],
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    collapsed_names: &HashSet<String>,
+    entries_complete: bool,
+    unexamined_reader_dups: bool,
+) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,field.rels*1,type.HashSet*5";
+        collections: "field.incomplete*1,field.rels*1,type.HashSet*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -704,7 +839,8 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
     }
 
     let mut role_targets: HashSet<String> = HashSet::new();
-    let mut role_targets_complete = entries_complete;
+    let has_collapsed_rels = collapsed_names.iter().any(|n| n.to_ascii_lowercase().ends_with(".rels") && rels_dir(n).is_some());
+    let mut role_targets_complete = entries_complete && !has_collapsed_rels && !(unexamined_reader_dups && !rels.is_empty());
     for rp in rels {
         if rp.incomplete {
             role_targets_complete = false;
@@ -786,26 +922,11 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
     b
 }
 
-/// Whether `name` has an observed competing archive record, or raw central-directory truncation
-/// left unexamined duplicate records past the entry budget.
-pub(crate) fn entry_possibly_collapsed(pkg: &Package, name: &str) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "field.collapsed_names*1";
-        scope: "package duplicate-entry tracking from the bounded raw central directory";
-        loss: "raw central directory exceeded the entry budget with unexamined duplicate or unaccounted records";
-        fallback: "withhold negative non-duplication conclusions whenever unexamined duplicates remain past the directory cap";
-        package_loss: "independent";
-    }
-
-    pkg.collapsed_names_incomplete || pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(name))
-}
-
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
 fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*1,field.entries*1,type.HashMap*4,type.HashSet*3,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -822,10 +943,16 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         return (HashSet::new(), false, true);
     };
     acc.ran("PKG-DUP-ENTRY");
+    // Reader multiplicity (exact decoded names before leading-slash removal) and OPC package-name
+    // ambiguity (after leading-slash removal) are accounted separately so a prefix leading-slash
+    // pair cannot cancel an unexamined exact-name duplicate or fabricate a negative residual.
+    let mut reader_counts: HashMap<&str, usize> = HashMap::new();
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for n in &dir.decoded_names {
+        *reader_counts.entry(n.as_str()).or_default() += 1;
         *counts.entry(n.trim_start_matches('/')).or_default() += 1;
     }
+    let reader_excess: u64 = reader_counts.values().map(|c| c.saturating_sub(1) as u64).sum();
     let excess = counts.values().map(|c| c.saturating_sub(1) as u64).sum();
     let mut dups: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
     dups.sort_unstable();
@@ -855,8 +982,8 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         ));
         acc.set_incomplete();
     }
-    let collapsed_names_incomplete = dir.truncated && i128::from(dir.total) != unique_count as i128 + i128::from(excess);
-    (collapsed_names, unexplained, collapsed_names_incomplete)
+    let unexamined_reader_dups = dir.truncated && i128::from(dir.total) != unique_count as i128 + i128::from(reader_excess);
+    (collapsed_names, unexplained, unexamined_reader_dups)
 }
 
 /// A complete directory must account for every reader entry and decoded duplicate.
@@ -1458,11 +1585,21 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
     }
 }
 
-/// Compute the set of lowercased package part paths reachable from the package relationships root and main document.
-fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
+/// Compute the set of lowercased package part paths reachable from the package relationships root
+/// and main document, together with whether the BFS frontier encountered any unexamined,
+/// incomplete, unavailable, or possibly duplicated relationships part.
+fn reachability(
+    rels: &[RelsPart],
+    collapsed_names: &HashSet<String>,
+    main: Option<&str>,
+    package_rels_present: bool,
+    package_rels_open: bool,
+    entries_incomplete: bool,
+    unexamined_reader_dups: bool,
+) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
+        collections: "field.incomplete*2,field.rels*2,type.HashMap*1,type.HashSet*5,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1475,7 +1612,11 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
     seen.insert("_rels/.rels".to_string());
     let mut queue: Vec<String> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
+    let mut open = if package_rels_present { package_rels_open } else { entries_incomplete };
     for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
+        if rp.incomplete {
+            open = true;
+        }
         for r in &rp.rels {
             if let Some(t) = &r.target_abs {
                 seen.insert(t.to_ascii_lowercase());
@@ -1490,16 +1631,23 @@ fn reachability(rels: &[RelsPart], main: Option<&str>) -> HashSet<String> {
         if !visited.insert(part.to_ascii_lowercase()) {
             continue;
         }
-        if let Some(i) = by_name.get(&rels_part_name(&part).to_ascii_lowercase()) {
-            for r in &rels[*i].rels {
+        let rname = rels_part_name(&part).to_ascii_lowercase();
+        if let Some(i) = by_name.get(&rname) {
+            let rp = &rels[*i];
+            if rp.incomplete || unexamined_reader_dups || collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&rname)) {
+                open = true;
+            }
+            for r in &rp.rels {
                 if let Some(t) = &r.target_abs {
                     seen.insert(t.to_ascii_lowercase());
                     queue.push(t.clone());
                 }
             }
+        } else if entries_incomplete {
+            open = true;
         }
     }
-    seen
+    (seen, open)
 }
 
 /// Resolve an internal relationship target against a source directory into a package path,
