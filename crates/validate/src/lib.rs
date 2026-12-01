@@ -10411,6 +10411,46 @@ mod cache_tests {
         assert_eq!(cache.stats().inserts, 6, "semantic XML media parts must never enter PartCache: {:?}", cache.stats());
     }
 
+    /// M4: An out-of-folder SVG with generic `application/xml` content type targeted by a Strict
+    /// OOXML media relationship (`http://purl.oclc.org/ooxml/officeDocument/relationships/image`,
+    /// `audio`, `video`) in a Transitional document is excluded from `PartCache` (zero insertions
+    /// and zero hits) without changing rule-layer Strict semantics.
+    #[test]
+    fn strict_image_relationship_outside_media_folder_is_never_cached() {
+        const NS_R_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="2" height="2"/></svg>"#.to_vec();
+        let make_doc = |body: &str| {
+            let mut entries = package(body, &header("h"), package::HEADER_CONTENT_TYPE, "");
+            for (name, bytes) in &mut entries {
+                if name == "word/_rels/document.xml.rels" {
+                    let s = String::from_utf8(bytes.clone()).unwrap().replace(
+                        "</Relationships>",
+                        &format!(
+                            r#"<Relationship Id="rStrictImg" Type="{NS_R_STRICT}/image" Target="../pictures/strict-icon.xml"/><Relationship Id="rStrictSlash" Type="{NS_R_STRICT}/image" Target="/%2fpictures/strict-slash.xml"/><Relationship Id="rStrictVid" Type="{NS_R_STRICT}/video" Target="../clips/strict-clip.xml"/></Relationships>"#
+                        ),
+                    );
+                    *bytes = s.into_bytes();
+                }
+            }
+            entries.push(("pictures/strict-icon.xml".to_string(), svg.clone()));
+            entries.push(("pictures/strict-slash.xml".to_string(), svg.clone()));
+            entries.push(("clips/strict-clip.xml".to_string(), svg.clone()));
+            zip_of(&entries, true)
+        };
+        let a = make_doc("<w:p><w:r><w:t>one</w:t></w:r></w:p>");
+        let b = make_doc("<w:p><w:r><w:t>two</w:t></w:r></w:p>");
+        let cache = assert_equivalent(&[a.clone(), b.clone(), a.clone()], Limits::default());
+        // Only the 5 non-media XML parts (4 shared + 2 distinct document.xml = 6) enter the cache;
+        // none of the 3 Strict-relationship media parts may be inserted or hit.
+        assert_eq!(cache.stats().inserts, 6, "Strict media relationship targets must never enter PartCache: {:?}", cache.stats());
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&a, &mut acc, None).unwrap();
+        assert!(package::is_media_part(&pkg, "pictures/strict-icon.xml"));
+        assert!(package::is_media_part(&pkg, "pictures/strict-slash.xml"));
+        assert!(package::is_media_part(&pkg, "clips/strict-clip.xml"));
+        assert!(!package::is_media_part(&pkg, "word/styles.xml"));
+    }
+
     /// Deferred cache lookup never bypasses `limits.total_bytes`: a package with a smaller
     /// `total_bytes` than a cached part's recorded decompressed length still reports the budget
     /// exhaustion identically to uncached validation.

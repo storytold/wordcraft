@@ -524,10 +524,22 @@ pub(crate) fn is_media_content_type(ct: &str) -> bool {
     base.starts_with("image/") || base.starts_with("audio/") || base.starts_with("video/") || base.starts_with("model/")
 }
 
+/// Official relationship local kind across every namespace the package model admits
+/// (Transitional, Microsoft Office extensions, and Strict OOXML), used for cache-only semantic
+/// media exclusion without altering rule-layer Strict profile semantics.
+fn media_relationship_kind(uri: &str) -> Option<&str> {
+    if let Some(kind) = relationship_kind(uri) {
+        return Some(kind);
+    }
+    let (namespace, kind) = uri.rsplit_once('/')?;
+    (namespace == "http://purl.oclc.org/ooxml/officeDocument/relationships" && !kind.is_empty()).then_some(kind)
+}
+
 /// Whether a relationship targets a media part by official role (`image`, `audio`, `video`,
-/// `media`, `hdphoto`, or package `thumbnail`).
+/// `media`, `hdphoto`, or package `thumbnail`) across every namespace the package model admits
+/// (Transitional, Microsoft Office extensions, Strict OOXML, and OPC package metadata).
 pub(crate) fn is_media_relationship(r: &Rel) -> bool {
-    matches!(r.role.kind(), Some("image" | "audio" | "video" | "media" | "hdphoto"))
+    matches!(media_relationship_kind(&r.kind), Some("image" | "audio" | "video" | "media" | "hdphoto"))
         || r.kind.eq_ignore_ascii_case("http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail")
 }
 
