@@ -121,7 +121,7 @@ Weights and evidence per area: [docs/target-app-parity.md](docs/target-app-parit
 | English | en | full | 100% |
 | Simplified Chinese | zh-hans | partial | ~95% |
 | Spanish | es | partial | ~95% |
-| Hindi | hi | partial (interface catalog, native-speaker reviewed; no proofing) | ~95% (2,800 entries) |
+| Hindi | hi | partial (interface catalog, native-speaker reviewed; no proofing) | ~75% (2,800 entries; `cargo xtask i18n-report` lists 801 strings without Hindi) |
 | Arabic | ar | partial (catalog + mirrored UI; no kashida; no proofing; native review open) | ~95% |
 | French | fr | partial (interface complete, native-speaker reviewed; spelling from the French Language pack, no grammar marks) | 100% (2,615 entries) |
 | Portuguese | pt-br (pt-PT none) | partial | ~95% |
