@@ -128,3 +128,51 @@ fn unreadable_numbering_withholds_the_check() {
 fn two_picture_bullets_and_string_true_pass() {
     assert_clean(package(2, true, Some(&property("_MarkAsFinal", "<vt:lpwstr>true</vt:lpwstr>")), true));
 }
+
+#[test]
+fn an_invalid_boolean_value_withholds_the_check() {
+    let doc = package(2, true, Some(&property("_MarkAsFinal", "<vt:bool>yes</vt:bool>")), true);
+    assert_withheld(&validate_bytes(&doc.build()));
+}
+
+#[test]
+fn competing_package_custom_properties_targets_withhold_the_check() {
+    let mut doc = marked(2, true);
+    doc.add_with_override("properties/other.xml", CT_CUSTOM_PROPS, properties(""));
+    let other_rel = CUSTOM_REL.replace("rProps", "rOther").replace("flags.xml", "other.xml");
+    doc.set("_rels/.rels", rels_xml(&format!("{MAIN_REL}{CUSTOM_REL}{other_rel}")));
+    assert_withheld(&validate_bytes(&doc.build()));
+}
+
+#[test]
+fn competing_main_numbering_targets_withhold_the_check() {
+    let mut doc = marked(2, true);
+    doc.add_with_override("word/lists/other.xml", CT_NUMBERING, format!("<w:numbering {NS}/>"));
+    doc.set_doc_rels(concat!(
+        r#"<Relationship Id="rNum" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists/data.xml"/>"#,
+        r#"<Relationship Id="rOther" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists/other.xml"/>"#,
+    ));
+    assert_withheld(&validate_bytes(&doc.build()));
+}
+
+#[test]
+fn a_relationship_without_the_custom_properties_content_type_withholds_the_check() {
+    let mut doc = marked(2, true);
+    let manifest = std::str::from_utf8(doc.get("[Content_Types].xml")).unwrap().replace(CT_CUSTOM_PROPS, "application/xml");
+    doc.set("[Content_Types].xml", manifest);
+    assert_withheld(&validate_bytes(&doc.build()));
+}
+
+#[test]
+fn two_picture_bullets_and_numeric_boolean_true_fail() {
+    let doc = package(2, true, Some(&property("_MarkAsFinal", "<vt:bool> &#x31; </vt:bool>")), true);
+    assert_observed_error(doc);
+}
+
+#[test]
+fn the_custom_properties_media_type_is_case_insensitive() {
+    let mut doc = marked(2, true);
+    let manifest = std::str::from_utf8(doc.get("[Content_Types].xml")).unwrap().replace(CT_CUSTOM_PROPS, &CT_CUSTOM_PROPS.to_ascii_uppercase());
+    doc.set("[Content_Types].xml", manifest);
+    assert_observed_error(doc);
+}
