@@ -2046,6 +2046,41 @@ fn ref_fields_export_cached_links() {
 }
 
 #[test]
+fn outline_keeps_numbered_heading_labels() {
+    use hayro_syntax::object::{Dict, String as PdfString};
+    use wordcraft_doc::numbering::Level;
+
+    let mut d = Document::new();
+    let numbering = Arc::make_mut(&mut d.numbering);
+    let sections = numbering
+        .try_add_levels(None, vec![Level { text: "%1".into(), ..Default::default() }, Level { text: "%1.%2".into(), ..Default::default() }])
+        .unwrap();
+    let bullets = numbering.add_list(ListKind::Bullet);
+    let mut overview = Paragraph::with_text("Overview", CharProps::default()).styled("Heading1");
+    overview.props.numbering = Some(NumRef { num: sections, level: 0 });
+    Arc::make_mut(&mut d.styles).get_mut("Heading2").unwrap().para.numbering = Some(NumRef { num: sections, level: 1 });
+    let details = Paragraph::with_text("Details", CharProps::default()).styled("Heading2");
+    let blank = Paragraph::new().styled("Heading2");
+    let summary = Paragraph::with_text("Summary", CharProps::default()).styled("Heading1");
+    let mut notes = Paragraph::with_text("Notes", CharProps::default()).styled("Heading1");
+    notes.props.numbering = Some(NumRef { num: bullets, level: 0 });
+    d.body = [overview, details, blank, summary, notes].into_iter().map(para_block).collect();
+
+    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let outline = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
+    let title = |node: &Dict<'_>| pdf_text_string(node.get::<PdfString<'_>>(b"Title").unwrap().as_bytes());
+    let overview = outline.get::<Dict<'_>>(b"First").unwrap();
+    let details = overview.get::<Dict<'_>>(b"First").unwrap();
+    assert_eq!(title(&overview), "1 Overview");
+    assert_eq!(title(&details), "1.1 Details");
+    assert!(details.get::<Dict<'_>>(b"Next").is_none(), "blank headings keep no outline entry");
+    let summary = overview.get::<Dict<'_>>(b"Next").unwrap();
+    assert_eq!(title(&summary), "Summary");
+    assert_eq!(title(&summary.get::<Dict<'_>>(b"Next").unwrap()), "Notes");
+}
+
+#[test]
 fn outline_after_leading_breaks() {
     use hayro_syntax::object::{Array, Dict};
 
