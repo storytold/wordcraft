@@ -740,6 +740,25 @@ impl Session {
     pub fn changed_on_disk_ids(&self) -> Vec<u64> {
         self.order.iter().copied().filter(|&id| self.document_changed_on_disk(id)).collect()
     }
+
+    /// Every open document that has a file, with the file's path and the stamp taken when it
+    /// was read or written last, in the order they were opened. Nothing is asked of the file
+    /// system here: a front end hands the list to another thread to look at the files, so a
+    /// file system that is slow to answer (a network share that dropped) keeps no window
+    /// waiting, and compares what comes back with this list again before acting on it (#5623).
+    pub fn watched_files(&self) -> Vec<(u64, std::path::PathBuf, crate::io::DiskStamp)> {
+        self.order
+            .iter()
+            .filter_map(|&id| {
+                let (path, disk) = if id == self.document_id {
+                    (self.path.as_ref(), self.disk)
+                } else {
+                    self.others.iter().find(|d| d.document_id == id).map(|d| (d.path.as_ref(), d.disk))?
+                };
+                Some((id, path?.clone(), disk?))
+            })
+            .collect()
+    }
 }
 
 /// Whether the file at `path` differs from `was`, the stamp taken when it was read or written:

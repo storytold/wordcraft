@@ -127,6 +127,7 @@ impl WordApp {
             read_aloud_error: None,
             autosave_path: None,
             disk_check_at: 0.0,
+            disk_look: None,
             disk_notices: Vec::new(),
             saves_in_flight: Vec::new(),
             fallback_chooser: false,

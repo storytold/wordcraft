@@ -62,6 +62,11 @@ impl Session {
     /// write that landed during the read would go unnoticed.
     pub fn reload_document(&mut self, doc: Document, stamp: Option<crate::io::DiskStamp>) {
         self.autocap = None;
+        // A Markdown file's own text and its open Markdown Source view say what the content was:
+        // neither stands for the new one. `file.reload` reads the text again and opens the view
+        // on it ([`crate::cmd::md_source::after_reload`]).
+        self.md_source = None;
+        self.md_file = Default::default();
         self.note_body_replaced();
         self.bib_style = doc_bib_style(&doc);
         let was = std::mem::replace(&mut self.doc, doc);

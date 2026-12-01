@@ -5,6 +5,8 @@
 //! the mouse, a key), and at once when the window gets the focus back: the usual moment, since
 //! the person has just been in the editor, the terminal or the agent that wrote the file. No
 //! wake-up is asked for: an idle app sleeps, and looks when it next paints or gets the focus.
+//! The look itself (one `stat` call per file) runs on a thread of its own, so a file system that
+//! is slow to answer, such as a network share that dropped, never holds the window.
 //!
 //! A document with no unsaved changes is read again from its file on the spot (`file.reload`),
 //! keeping its id, zoom, scroll, caret, undo history and versions; the content as it was is one
@@ -13,8 +15,8 @@
 //! one Undo away) or Keep mine (the document stays as it is; the next change on disk asks
 //! again). Save and AutoSave never write over a file that differs from the one read: Save is
 //! refused until the person chooses, and AutoSave waits. A file that changed but can't be read
-//! (another program may still be writing it) is tried again at the next look, and the bar says
-//! so meanwhile. Headless sessions, tests and the web build don't watch files: only the
+//! (another program may still be writing it) is tried again when a look finds it changed once
+//! more, and the bar says so meanwhile. Headless sessions, tests and the web build don't watch files: only the
 //! window's frame loop calls [`WordApp::disk_tick`].
 
 use craft::platform::clock::monotonic_ms;
@@ -24,6 +26,8 @@ use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeAction};
 use egui::Ui;
 use serde_json::json;
+use std::sync::mpsc::{TryRecvError, channel};
+use wordcraft_engine::io::DiskStamp;
 
 use crate::WordApp;
 
@@ -38,8 +42,10 @@ pub(crate) enum DiskNotice {
     /// The file changed and the document has unsaved changes: Reload or Keep mine.
     Unsaved,
     /// The file changed but reading it failed (another program may still be writing it): the
-    /// next look tries again; Reload tries now, Keep mine stops asking.
-    Unreadable(String),
+    /// next look that finds the file changed again tries again; Reload tries now, Keep mine
+    /// stops asking. With the error, the file as it was when the read failed, if a look saw it:
+    /// while it is still that file, reading it again would only fail the same way.
+    Unreadable(String, Option<DiskStamp>),
 }
 
 /// What one look at the files did to a document ([`WordApp::check_disk_change`]).
@@ -54,30 +60,98 @@ pub(crate) enum DiskChange {
     Failed,
 }
 
+/// One open document's file as a look found it ([`look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Looked {
+    id: u64,
+    /// The stamp the document had when the look started: what the file is compared with.
+    was: DiskStamp,
+    /// The file as the look found it; `None` when there is no file there to read.
+    now: Option<DiskStamp>,
+}
+
+/// Look at the files of `watched` ([`wordcraft_engine::Session::watched_files`]): one `stat`
+/// call each. This is the part that waits on the file system, so the window's frame loop runs
+/// it on a thread of its own ([`WordApp::disk_tick`]).
+pub(crate) fn look(watched: Vec<(u64, std::path::PathBuf, DiskStamp)>) -> Vec<Looked> {
+    watched.into_iter().map(|(id, path, was)| Looked { id, was, now: wordcraft_engine::io::disk_stamp(&path) }).collect()
+}
+
 impl WordApp {
-    /// Once a frame: look at the open documents' files when their turn comes, or at once when
-    /// the window has just got the focus back.
+    /// Once a frame: take what a look at the open documents' files found, and start the next
+    /// one when its turn comes, or at once when the window has just got the focus back. Only a
+    /// window that has the focus looks. The look runs on a thread of its own and asks for one
+    /// repaint when it is done: a file system that is slow to answer (a network share that
+    /// dropped) keeps that thread waiting, never the window, and no other look starts
+    /// meanwhile.
     pub(crate) fn disk_tick(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.focused);
+        let ctx = ctx.clone();
+        self.disk_look_tick(focused, move || ctx.request_repaint());
+    }
+
+    /// [`WordApp::disk_tick`] for a window that has the focus or not; `done` runs on the look's
+    /// thread once its answer is ready to be taken.
+    fn disk_look_tick(&mut self, focused: bool, done: impl FnOnce() + Send + 'static) {
         let regained = focused && !self.window_focused;
         self.window_focused = focused;
+        if let Some(looking) = &self.disk_look {
+            match looking.try_recv() {
+                Ok(looked) => {
+                    self.disk_look = None;
+                    // The next look waits its turn from here, however long this one took.
+                    self.disk_check_at = monotonic_ms();
+                    self.take_disk_look(looked);
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.disk_look = None,
+            }
+        }
         let now = monotonic_ms();
-        if regained || now - self.disk_check_at >= POLL_MS {
-            self.disk_check_at = now;
-            self.check_disk_change();
+        if !focused || !(regained || now - self.disk_check_at >= POLL_MS) {
+            return;
+        }
+        self.disk_check_at = now;
+        let watched = self.session.watched_files();
+        if watched.is_empty() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let started = std::thread::Builder::new().name("wordcraft-disk-look".into()).spawn(move || {
+            if tx.send(look(watched)).is_ok() {
+                done();
+            }
+        });
+        match started {
+            Ok(_) => self.disk_look = Some(rx),
+            Err(e) => log::warn!("the open documents' files were not looked at: {e}"),
         }
     }
 
-    /// Compare every open document's file with what was read or written last. Changed, and no
-    /// unsaved changes: read again now, a parked document in its place. Changed with unsaved
-    /// changes: the bar asks, once. A read that failed is tried again, the bar saying so
-    /// meanwhile. A bar whose file is as we know it again (saved over, Keep mine, reloaded) or
-    /// whose document closed comes down. Returns what happened to each document it touched.
+    /// Look at every open document's file now, on this thread, and act on what is found
+    /// ([`WordApp::take_disk_look`]): for a Save that was just refused, which has looked at
+    /// the file itself, and for tests. The frame loop looks from another thread.
     pub(crate) fn check_disk_change(&mut self) -> Vec<(u64, DiskChange)> {
-        let changed = self.session.changed_on_disk_ids();
-        self.disk_notices.retain(|(id, _)| changed.contains(id));
+        let looked = look(self.session.watched_files());
+        self.take_disk_look(looked)
+    }
+
+    /// Act on a look at the open documents' files. A file that differs from what was read or
+    /// written last, and no unsaved changes: read again now, a parked document in its place.
+    /// Changed with unsaved changes: the bar asks, once. A read that failed is tried again
+    /// when the file has changed since, the bar saying so meanwhile. A bar whose file is as we
+    /// know it again (saved over, Keep mine, reloaded) or whose document closed comes down.
+    /// What the look says of a document that was saved, reloaded or kept since it started is
+    /// out of date and is left for the next one. Returns what happened to each document it
+    /// touched.
+    pub(crate) fn take_disk_look(&mut self, looked: Vec<Looked>) -> Vec<(u64, DiskChange)> {
+        let watched = self.session.watched_files();
+        let open: Vec<u64> = self.session.documents().iter().map(|d| d.id).collect();
+        let looked: Vec<Looked> = looked.into_iter().filter(|l| watched.iter().any(|(id, _, was)| *id == l.id && *was == l.was)).collect();
+        let changed = |l: &Looked| l.now.is_some_and(|now| now != l.was);
+        self.disk_notices.retain(|(id, _)| open.contains(id) && !looked.iter().any(|l| l.id == *id && !changed(l)));
         let mut did = Vec::new();
-        for id in changed {
+        for Looked { id, now, .. } in looked.into_iter().filter(changed) {
             let notice = self.disk_notices.iter().position(|(d, _)| *d == id);
             // A comment or reply still being typed is unsaved work too (#1348): the bar asks.
             if self.session.document_dirty(id) || self.document_has_comment_drafts(id) {
@@ -85,6 +159,12 @@ impl WordApp {
                     self.disk_notices.push((id, DiskNotice::Unsaved));
                     did.push((id, DiskChange::Asked));
                 }
+                continue;
+            }
+            // The file that could not be read, as it was then: reading it again finds the same.
+            if let Some(at) = notice
+                && matches!(self.disk_notices[at].1, DiskNotice::Unreadable(_, seen) if seen == now)
+            {
                 continue;
             }
             match self.run("file.reload", json!({"id": id})) {
@@ -99,8 +179,8 @@ impl WordApp {
                 Err(e) => {
                     log::warn!("reload from disk of document {id}: {e}");
                     match notice {
-                        Some(at) => self.disk_notices[at].1 = DiskNotice::Unreadable(e),
-                        None => self.disk_notices.push((id, DiskNotice::Unreadable(e))),
+                        Some(at) => self.disk_notices[at].1 = DiskNotice::Unreadable(e, now),
+                        None => self.disk_notices.push((id, DiskNotice::Unreadable(e, now))),
                     }
                     did.push((id, DiskChange::Failed));
                 }
@@ -132,8 +212,9 @@ impl WordApp {
                 log::warn!("reload from disk of document {id}: {e}");
                 self.status(e.clone());
                 match self.disk_notices.iter().position(|(d, _)| *d == id) {
-                    Some(at) => self.disk_notices[at].1 = DiskNotice::Unreadable(e),
-                    None => self.disk_notices.push((id, DiskNotice::Unreadable(e))),
+                    // No stamp: the next look tries once more by itself.
+                    Some(at) => self.disk_notices[at].1 = DiskNotice::Unreadable(e, None),
+                    None => self.disk_notices.push((id, DiskNotice::Unreadable(e, None))),
                 }
             }
         }
@@ -207,7 +288,7 @@ pub(crate) fn bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     let name = app.session.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| app.title_stem(), |n| n.to_string_lossy().to_string());
     let (message, tone) = match &why {
         DiskNotice::Unsaved => (crate::i18n::fmt(tl!("{name} was changed on disk by another program."), &[("name", &name)]), Tone::Info),
-        DiskNotice::Unreadable(error) => (
+        DiskNotice::Unreadable(error, _) => (
             crate::i18n::fmt(
                 tl!("{name} was changed on disk by another program, but could not be read: {error}"),
                 &[("name", &name), ("error", error)],
@@ -359,9 +440,12 @@ mod tests {
         let good = std::fs::read(&path).unwrap();
         std::fs::write(&path, b"not a document yet").unwrap();
         assert_eq!(app.check_disk_change(), vec![(id, DiskChange::Failed)]);
-        assert!(matches!(app.disk_notice(), Some(DiskNotice::Unreadable(_))), "{:?}", app.disk_notices);
+        assert!(matches!(app.disk_notice(), Some(DiskNotice::Unreadable(..))), "{:?}", app.disk_notices);
         assert_eq!(text(&app), "alpha", "the document is as it was");
-        assert_eq!(app.check_disk_change(), vec![(id, DiskChange::Failed)], "tried again, not latched");
+        assert!(app.check_disk_change().is_empty(), "the same file is not read again to fail the same way");
+        assert!(matches!(app.disk_notice(), Some(DiskNotice::Unreadable(..))), "and the bar stays");
+        std::fs::write(&path, b"not a document yet, but more of it").unwrap();
+        assert_eq!(app.check_disk_change(), vec![(id, DiskChange::Failed)], "written again: tried again, not latched");
         std::fs::write(&path, &good).unwrap();
         assert_eq!(app.check_disk_change(), vec![(id, DiskChange::Reloaded)]);
         assert!(app.disk_notices.is_empty(), "read: the bar comes down");
@@ -398,6 +482,36 @@ mod tests {
         app.check_disk_change();
         assert!(app.disk_notices.is_empty());
         let _ = std::fs::remove_dir_all(a_path.parent().unwrap());
+    }
+
+    /// The frame loop looks from another thread, and only while the window has the focus. What
+    /// a look says of a document that was saved since it started is out of date: nothing is
+    /// reloaded or asked on its word.
+    #[test]
+    fn the_frame_loop_looks_off_its_thread_and_drops_what_is_out_of_date() {
+        let (mut app, path) = app_with_file("tick", "alpha");
+        let id = app.session.document_id();
+        let frame = |app: &mut WordApp, focused: bool| app.disk_look_tick(focused, || {});
+        std::fs::write(&path, "alpha beta").unwrap();
+        frame(&mut app, false);
+        assert!(app.disk_look.is_none(), "no look without the focus");
+        frame(&mut app, true);
+        let looked = app.disk_look.take().expect("the focus is back: a look starts").recv().unwrap();
+        assert_eq!(text(&app), "alpha", "nothing is read on the frame's thread meanwhile");
+        // The person types and saves over the file (Keep mine) before the look is taken.
+        app.run("text.insert", json!({"text": "X"})).unwrap();
+        app.run("file.save", json!({"overwrite": true})).unwrap();
+        assert!(app.take_disk_look(looked).is_empty(), "the look is older than the save");
+        assert_eq!(text(&app), "Xalpha");
+        assert!(app.disk_notices.is_empty());
+        // A look taken as it is acts as the one made on the spot does.
+        std::fs::write(&path, "alpha beta gamma").unwrap();
+        app.disk_check_at = f64::NEG_INFINITY;
+        frame(&mut app, true);
+        let looked = app.disk_look.take().expect("its turn came").recv().unwrap();
+        assert_eq!(app.take_disk_look(looked), vec![(id, DiskChange::Reloaded)]);
+        assert_eq!(text(&app), "alpha beta gamma");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A document without a file (new, never saved) has nothing to watch.

@@ -70,8 +70,10 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             {
                 crate::io::rename_file(path, &destination).map_err(CmdError::Failed)?;
             }
+            // The stamp stays (#5623): a rename keeps the file's size and time, so a file another
+            // program changed before the rename is still a changed file after it, and Save
+            // still asks. A new stamp here would take the other program's content as read.
             s.path = Some(destination);
-            s.stamp_disk();
             s.relayout();
         }
     } else {
@@ -393,12 +395,20 @@ fn reload_active(s: &mut Session, force: bool) -> CmdResult {
     // read is still a change afterwards.
     let stamp = crate::io::disk_stamp(&path);
     let (doc, encrypted) = read_document(s, &path.to_string_lossy(), &json!({"password": password}))?;
+    // A Markdown file's own text is read again with it, as `file.open` reads it: Save writes
+    // that text back, and the one kept from before would put the old file back (front matter
+    // and comments, which the document doesn't hold, included).
+    let markdown = super::md_source::is_markdown_file(&path).then(|| markdown_file_text(&path.to_string_lossy(), &Value::Null));
+    let markdown_before = super::md_source::before_reload(s);
     // The password follows the file: one that is no longer encrypted (another program replaced
     // it, or `file.encrypt` was never saved) is not saved encrypted by surprise.
     if !encrypted {
         s.password = None;
     }
     s.reload_document(doc, stamp);
+    if let Some(text) = markdown {
+        super::md_source::after_reload(s, markdown_before, text);
+    }
     Ok(json!({
         "reloaded": true,
         "id": s.document_id(),
@@ -448,6 +458,13 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"encrypted": s.password.is_some()}))
 }
 
+/// Whether `path` names the document's own file, however it is spelled: `./notes.docx`, a path
+/// through a link, or other letter case on a file system that ignores it name the same file as
+/// the path it was opened with, and a save there writes over it just the same (#5623).
+fn is_own_file(s: &Session, path: &std::path::Path) -> bool {
+    s.path.as_deref().is_some_and(|own| own == path || crate::io::canonical(own).is_some_and(|own| crate::io::canonical(path) == Some(own)))
+}
+
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
 /// unedited Markdown files, and updating session path and dirty state.
 fn save(s: &mut Session, v: &Value) -> CmdResult {
@@ -461,7 +478,8 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
     // A file another program changed since it was read is never written over without being
     // asked (#5623): the desktop app's bar asks (Reload / Keep mine), and AutoSave waits.
-    if s.path.as_deref() == Some(path.as_path()) && p::bool(v, "overwrite") != Some(true) && s.changed_on_disk() {
+    let own_file = is_own_file(s, &path);
+    if own_file && p::bool(v, "overwrite") != Some(true) && s.changed_on_disk() {
         return Err(CmdError::Failed(format!(
             "{}: file.reload reads it again, or pass \"overwrite\": true to write the document over it",
             crate::io::CHANGED_ON_DISK
@@ -520,7 +538,6 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
     // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
     // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
-    let own_file = s.path.as_deref() == Some(path.as_path());
     let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
     if own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str()) {
         s.path = Some(path.clone());

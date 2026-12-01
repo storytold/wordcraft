@@ -642,3 +642,115 @@ fn every_open_document_is_asked_about_its_file() {
     assert_eq!(s.changed_on_disk_ids(), vec![b]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Markdown file's own text is read again with the document (#5623): the next Save writes
+/// what the other program wrote, front matter and comment included, not the document written
+/// out again or the text kept from before. An Undo of the reload finds the old text again.
+#[test]
+fn reload_of_a_markdown_file_reads_its_own_text_again() {
+    let dir = temp_dir("reload-md");
+    let path = dir.join("notes.md");
+    let one = "---\ntitle: One\n---\n\n<!-- keep me -->\n\n# One\n\nFirst.\n";
+    let two = "---\ntitle: Two\n---\n\n<!-- keep me too -->\n\n# Two\n\nSecond, and longer.\n";
+    std::fs::write(&path, one).unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    std::fs::write(&path, two).unwrap();
+    run(&mut s, "file.reload", json!({}));
+    let r = run(&mut s, "file.save", json!({}));
+    assert_eq!(r["rewritten"], false, "the file's own text still stands for the document");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), two, "saved as the other program wrote it");
+    // Rewritten once more and reloaded, then Undo: back to the content as it was, whose own
+    // text is the one written.
+    std::fs::write(&path, one).unwrap();
+    run(&mut s, "file.reload", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "file.save", json!({}));
+    assert_eq!(r["rewritten"], false);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), two, "the content as it was, with its own text");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open Markdown Source view shows the file's new text after a reload (#5623): left with
+/// the old text, an edit there would put the old content back over the other program's.
+#[test]
+fn reload_shows_the_new_text_in_an_open_markdown_source_view() {
+    let dir = temp_dir("reload-md-view");
+    let path = dir.join("notes.md");
+    std::fs::write(&path, "# One\n\nFirst.\n").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "view.markdownSource", json!({"value": true}));
+    let two = "# Two\n\nSecond, and longer.\n";
+    std::fs::write(&path, two).unwrap();
+    run(&mut s, "file.reload", json!({}));
+    assert_eq!(run(&mut s, "view.markdownSourceText", json!({}))["text"], two, "the view is on the new text");
+    // An edit in the view and leaving it keep the other program's change.
+    run(&mut s, "view.markdownSourceText", json!({"text": format!("{two}\nMine.\n")}));
+    run(&mut s, "view.markdownSource", json!({"value": false}));
+    assert!(text(&s).contains("Second, and longer.") && text(&s).contains("Mine."), "{}", text(&s));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rename is not a look at the file (#5623): a file another program changed is still a
+/// changed file under its new name, and Save still refuses to write over it.
+#[test]
+fn rename_keeps_a_change_on_disk_to_ask_about() {
+    let dir = temp_dir("rename-changed");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "file.rename", json!({"name": "quiet"}));
+    assert!(!s.changed_on_disk(), "renamed only: the file is as it was read");
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    std::fs::write(dir.join("quiet.txt"), "theirs, longer").unwrap();
+    run(&mut s, "file.rename", json!({"name": "renamed"}));
+    assert!(s.changed_on_disk(), "the rename didn't take the other program's content as read");
+    assert!(s.run("file.save", &json!({})).is_err(), "Save still asks");
+    assert_eq!(std::fs::read_to_string(dir.join("renamed.txt")).unwrap(), "theirs, longer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The document's own file under another spelling is still its own file (#5623): a save there
+/// is refused like one without a path while another program's change is unread.
+#[test]
+fn save_knows_the_documents_own_file_under_another_spelling() {
+    let dir = temp_dir("save-spelling");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "alpha").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": "X"}));
+    std::fs::write(&path, "theirs").unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let other = dir.join("sub").join("..").join("notes.txt");
+    assert_ne!(other, path, "another spelling");
+    let e = s.run("file.save", &json!({"path": other.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("changed on disk"), "{e}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs", "nothing was written over");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `watched_files` lists every open document that has a file, with the stamp its next change
+/// is measured against, and asks nothing of the file system.
+#[test]
+fn watched_files_lists_every_open_document_with_a_file() {
+    let dir = temp_dir("watched");
+    let a_path = dir.join("a.txt");
+    let b_path = dir.join("b.txt");
+    std::fs::write(&a_path, "a").unwrap();
+    std::fs::write(&b_path, "b").unwrap();
+    let mut s = s();
+    run(&mut s, "file.open", json!({"path": a_path.to_string_lossy()}));
+    let a = s.document_id();
+    run(&mut s, "file.open", json!({"path": b_path.to_string_lossy()}));
+    let b = s.document_id();
+    run(&mut s, "file.new", json!({}));
+    let watched = s.watched_files();
+    assert_eq!(watched.iter().map(|(id, path, _)| (*id, path.clone())).collect::<Vec<_>>(), vec![(a, a_path.clone()), (b, b_path)]);
+    std::fs::write(&a_path, "a changed").unwrap();
+    assert_eq!(s.watched_files(), watched, "the stamps are the ones taken at the read, whatever the files are now");
+    assert_ne!(crate::io::disk_stamp(&a_path), Some(watched[0].2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

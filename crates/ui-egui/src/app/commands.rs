@@ -371,11 +371,21 @@ impl WordApp {
             && let Err(e) = &r
             && wordcraft_engine::io::refused_for_disk_change(e)
         {
+            // The engine's message tells an agent which parameter to pass: the person is told
+            // what the bar offers instead.
+            let name = self.session.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| self.title_stem(), |n| n.to_string_lossy().to_string());
             if self.document_unsaved() || panes::has_comment_drafts(self) {
                 self.notice_disk_change(self.session.document_id(), crate::disk_change::DiskNotice::Unsaved);
-            } else {
-                self.check_disk_change();
+                return Err(crate::i18n::fmt(
+                    tl!("Not saved: {name} was changed on disk by another program. Choose Reload or Keep mine."),
+                    &[("name", &name)],
+                ));
             }
+            self.check_disk_change();
+            return Err(crate::i18n::fmt(
+                tl!("Not saved: {name} was changed on disk by another program and has been read again."),
+                &[("name", &name)],
+            ));
         }
         if let (Err(e), Some(params)) = (&r, retry)
             && wordcraft_engine::io::needs_password(e)

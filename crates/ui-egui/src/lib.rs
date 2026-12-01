@@ -476,6 +476,9 @@ pub struct WordApp {
     /// When the open documents' files were last looked at for a change by another program
     /// ([`disk_change`]), in milliseconds of [`craft::platform::clock::monotonic_ms`].
     disk_check_at: f64,
+    /// A look at the open documents' files that another thread is making, and where its answer
+    /// arrives ([`WordApp::disk_tick`]); `None` when none is under way.
+    disk_look: Option<std::sync::mpsc::Receiver<Vec<disk_change::Looked>>>,
     /// The documents whose file changed on disk while they had unsaved changes, or changed and
     /// could not be read, and why: the bar under the ribbon asks about each (Reload / Keep
     /// mine) while it is the one on screen.
