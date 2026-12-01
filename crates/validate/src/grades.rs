@@ -449,7 +449,7 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
 const _: usize = RULES.len() + SITE_GRADES.len();
 
 /// Every named part role in the 35-role × 4-form `XML-DOCTYPE` grading matrix.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DoctypeRole {
     // Non-relationships roles (26)
     MainDocument,
@@ -493,7 +493,7 @@ pub(crate) enum DoctypeRole {
 /// The four measured `DOCTYPE` declaration forms in [`DOCTYPE_CELLS`].
 /// `DoctypeForm::Other` (e.g. bare `<!DOCTYPE root>`) is outside the measured matrix and routes
 /// through [`XML_DOCTYPE_UNMEASURED`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DoctypeFormKey {
     InternalEntity,
     InternalAttlist,
@@ -989,6 +989,80 @@ impl Acc {
 mod tests {
     use super::*;
     use crate::{Acc, classify_doctype_entry, package, resolve_doctype_cell, scan};
+
+    fn doctype_roles() -> impl Iterator<Item = DoctypeRole> {
+        use DoctypeRole::*;
+        std::iter::successors(Some(MainDocument), |key| {
+            Some(match key {
+                MainDocument => Settings,
+                Settings => Styles,
+                Styles => StylesWithEffects,
+                StylesWithEffects => FontTable,
+                FontTable => Theme,
+                Theme => Numbering,
+                Numbering => Header,
+                Header => Footer,
+                Footer => Footnotes,
+                Footnotes => Endnotes,
+                Endnotes => Comments,
+                Comments => Glossary,
+                Glossary => Chart,
+                Chart => CustomXmlItem,
+                CustomXmlItem => CoreProperties,
+                CoreProperties => CommentsExtended,
+                CommentsExtended => CommentsIds,
+                CommentsIds => People,
+                People => DiagramData,
+                DiagramData => LabelInfo,
+                LabelInfo => WebExtension,
+                WebExtension => DiagramLayout,
+                DiagramLayout => DiagramColors,
+                DiagramColors => DiagramQuickStyle,
+                DiagramQuickStyle => XhtmlAltChunk,
+                XhtmlAltChunk => PackageRels,
+                PackageRels => MainDocumentRels,
+                MainDocumentRels => ChartRels,
+                ChartRels => CustomXmlItemRels,
+                CustomXmlItemRels => HeaderRels,
+                HeaderRels => FooterRels,
+                FooterRels => EndnotesRels,
+                EndnotesRels => CommentsRels,
+                CommentsRels => FootnotesRels,
+                FootnotesRels => return None,
+            })
+        })
+    }
+
+    fn doctype_forms() -> impl Iterator<Item = DoctypeFormKey> {
+        use DoctypeFormKey::*;
+        std::iter::successors(Some(InternalEntity), |key| {
+            Some(match key {
+                InternalEntity => InternalAttlist,
+                InternalAttlist => ExternalSystem,
+                ExternalSystem => ExternalPublic,
+                ExternalPublic => return None,
+            })
+        })
+    }
+
+    #[test]
+    fn doctype_cells_cover_every_role_and_form_once() {
+        let mut seen = std::collections::HashSet::new();
+        for cell in DOCTYPE_CELLS {
+            let key = (cell.role(), cell.form());
+            assert!(seen.insert(key), "duplicate DOCTYPE_CELLS entry {key:?}");
+            let expected = match cell.disposition() {
+                DoctypeDisposition::MeasuredAdverse => (Severity::Error, Evidence::Observed),
+                DoctypeDisposition::MeasuredTolerated | DoctypeDisposition::UnmeasuredInterim => (Severity::Warning, Evidence::ByConstruction),
+            };
+            assert_eq!((cell.severity(), cell.evidence()), expected, "{key:?}");
+        }
+        for role in doctype_roles() {
+            for form in doctype_forms() {
+                assert!(seen.contains(&(role, form)), "missing DOCTYPE_CELLS entry {role:?}/{form:?}");
+            }
+        }
+    }
 
     #[test]
     fn doctype_runtime_resolution_obeys_transplanted_table() {

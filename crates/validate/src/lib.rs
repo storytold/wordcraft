@@ -9104,31 +9104,7 @@ mod round8_fallback_contributor_tests {
     }
 
     #[test]
-    fn doctype_cells_cover_exact_35x4_matrix_and_fix_altchunk_scope() {
-        let mut seen = HashSet::new();
-        let mut adverse = 0usize;
-        let mut tolerated = 0usize;
-        let mut unmeasured = 0usize;
-        for cell in DOCTYPE_CELLS {
-            assert!(seen.insert((cell.role() as u8, cell.form() as u8)), "duplicate DOCTYPE_CELLS entry");
-            match cell.disposition() {
-                DoctypeDisposition::MeasuredAdverse => {
-                    assert_eq!((cell.severity(), cell.evidence()), (Severity::Error, Evidence::Observed));
-                    adverse += 1;
-                }
-                DoctypeDisposition::MeasuredTolerated => {
-                    assert_eq!((cell.severity(), cell.evidence()), (Severity::Warning, Evidence::ByConstruction));
-                    tolerated += 1;
-                }
-                DoctypeDisposition::UnmeasuredInterim => {
-                    assert_eq!((cell.severity(), cell.evidence()), (Severity::Warning, Evidence::ByConstruction));
-                    unmeasured += 1;
-                }
-            }
-        }
-        assert_eq!(DOCTYPE_CELLS.len(), 140);
-        assert_eq!((adverse, tolerated, unmeasured), (119, 14, 7));
-
+    fn doctype_cells_preserve_altchunk_and_measured_tolerance_scope() {
         // XHTML altChunk: External PUBLIC is measured tolerated; External SYSTEM is unmeasured interim.
         let alt_pub =
             resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::XhtmlAltChunk), scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public))
