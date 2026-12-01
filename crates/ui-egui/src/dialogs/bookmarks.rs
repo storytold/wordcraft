@@ -110,6 +110,8 @@ impl StackDialog for BookmarkDialog {
         let (by_location, hidden, name) = (&mut self.by_location, &mut self.hidden, &mut self.name);
         let mut list = ListManager::new(Label::from(tl!("Bookmark")), Label::from(tl!("Bookmark name:")), entries, Self::actions(&words))
             .empty(Label::from(tl!("The document has no bookmarks yet.")))
+            .framed(true)
+            .cancel_last(true)
             .name_box(Bind::bound(name))
             .name_check(|n| wordcraft_engine::cmd::insert::bookmark_name_ok(n.trim()))
             .under_list(move |ui| {
