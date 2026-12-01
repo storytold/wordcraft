@@ -47,6 +47,7 @@ const ALL_CHECKS: &[&str] = &[
     "REL-REF-MISSING",
     "CT-MISMATCH",
     "CONTENTPART-TYPE",
+    "CHART-EXTERNAL-DATA",
     "COMMENT-RANGE-COUNT",
     "BOOKMARK-COUNT",
     "PERM-COUNT",
@@ -6116,4 +6117,348 @@ fn coderabbit_doctype_entities_and_unresolved_general_refs() {
     assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
     assert!(report.coverage_notes.iter().any(|note| note.contains("was not expanded")), "{report:?}");
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// Build a valid document referencing `word/charts/chart1.xml`, with optional chart rels,
+/// optional `mc:AlternateContent` wrapping the drawing in `word/document.xml`, and optional
+/// embedded workbook bytes.
+fn chart_doc(chart_xml: &str, chart_rels: Option<&str>, doc_alt_content: bool, embedded_xlsx: bool) -> Doc {
+    let mut d = Doc::minimal();
+    let defaults: &[(&str, &str)] =
+        if embedded_xlsx { &[("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")] } else { &[] };
+    d.set("[Content_Types].xml", content_types_xml(defaults, &[("/word/charts/chart1.xml", CT_CHART)]));
+    let drawing = concat!(
+        r#"<w:drawing><wp:inline><wp:extent cx="5486400" cy="3200400"/><wp:docPr id="1" name="Chart 1"/>"#,
+        r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+        r#"<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+        r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rIdChart"/>"#,
+        r#"</a:graphicData></a:graphic></wp:inline></w:drawing>"#,
+    );
+    let body = if doc_alt_content {
+        format!(
+            r#"<w:p><w:r><mc:AlternateContent><mc:Choice Requires="w">{drawing}</mc:Choice><mc:Fallback><w:t>[chart]</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>"#
+        )
+    } else {
+        format!(r#"<w:p><w:r>{drawing}</w:r></w:p>"#)
+    };
+    d.set_document(&body);
+    d.set_doc_rels(r#"<Relationship Id="rIdChart" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>"#);
+    d.set("word/charts/chart1.xml", chart_xml.as_bytes().to_vec());
+    if let Some(rels) = chart_rels {
+        d.set("word/charts/_rels/chart1.xml.rels", rels_xml(rels));
+    }
+    if embedded_xlsx {
+        d.set("word/embeddings/Microsoft_Excel_Worksheet1.xlsx", b"PK\x03\x04dummy".to_vec());
+    }
+    d
+}
+
+/// CHART-EXTERNAL-DATA (positive): a chart part whose c:externalData resolves to a
+/// TargetMode="External" relationship fails with Error / Observed.
+#[test]
+fn chart_external_data_external_relationship_fails() {
+    for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
+        let chart = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
+        );
+        let d = chart_doc(
+            &chart,
+            Some(
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#,
+            ),
+            false,
+            false,
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{ext_elem}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{ext_elem}: {report:?}");
+        let f = assert_finding(&report, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.evidence, Evidence::Observed);
+    }
+}
+
+/// CHART-EXTERNAL-DATA (positive, 2011 namespace): a chart part whose c:externalData resolves
+/// to `http://schemas.microsoft.com/office/2011/relationships/package` with TargetMode="External"
+/// fails once with Error / Observed (probes fn-e5/fn-e6, issue #7642 comment 7246625419).
+#[test]
+fn chart_external_data_2011_package_external_relationship_fails() {
+    for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
+        let chart = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
+        );
+        let d = chart_doc(
+            &chart,
+            Some(
+                r#"<Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2011/relationships/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#,
+            ),
+            false,
+            false,
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{ext_elem}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "{ext_elem}: {report:?}");
+        let f = assert_finding(&report, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.evidence, Evidence::Observed);
+    }
+}
+
+/// CHART-EXTERNAL-DATA (negative, 2011 namespace): the same 2011 package relationship type
+/// targeting an embedded workbook part opens cleanly and must not fire CHART-EXTERNAL-DATA.
+#[test]
+fn chart_external_data_2011_package_embedded_workbook_passes() {
+    for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
+        let chart = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
+        );
+        let d = chart_doc(
+            &chart,
+            Some(
+                r#"<Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2011/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/>"#,
+            ),
+            false,
+            true,
+        );
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{ext_elem}: {report:?}");
+        assert!(report.findings.is_empty(), "{ext_elem}: {report:?}");
+        assert!(!has(&report, "CHART-EXTERNAL-DATA"), "{ext_elem}: {report:?}");
+    }
+}
+
+/// CHART-EXTERNAL-DATA (negative): one-variable controls — changing only the chart's
+/// external relationship type away from the two measured package URIs (to `hyperlink`,
+/// a custom suffix lookalike, or unmeasured Microsoft relationship namespaces), keeping
+/// the chart, `c:externalData` r:id, Target URI and `TargetMode="External"` identical,
+/// must not fire CHART-EXTERNAL-DATA.
+#[test]
+fn chart_external_data_non_package_external_relationship_does_not_fire() {
+    for rel_type in [
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+        "http://example.invalid/relationships/package",
+        "http://schemas.microsoft.com/office/2006/relationships/package",
+        "http://schemas.microsoft.com/office/2007/relationships/package",
+        "http://schemas.microsoft.com/office/2016/09/relationships/package",
+    ] {
+        for ext_elem in [r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>"#, r#"<c:externalData r:id="rId1"/>"#] {
+            let chart = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea/></c:chart>{ext_elem}</c:chartSpace>"#
+            );
+            let d = chart_doc(
+                &chart,
+                Some(&format!(r#"<Relationship Id="rId1" Type="{rel_type}" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#)),
+                false,
+                false,
+            );
+            let report = validate(&d);
+            assert!(!has(&report, "CHART-EXTERNAL-DATA"), "type={rel_type} elem={ext_elem}: {report:?}");
+        }
+    }
+}
+
+/// CHART-EXTERNAL-DATA (positive + AlternateContent): AlternateContent in the document
+/// and/or chart part does not suppress the finding.
+#[test]
+fn chart_external_data_with_alternate_content_fails() {
+    let ext_rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#;
+    let chart_sibling_alt = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" "#,
+        r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" "#,
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+        r#"xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart" mc:Ignorable="c14">"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="c14"><c14:style val="102"/></mc:Choice>"#,
+        r#"<mc:Fallback><c:style val="2"/></mc:Fallback></mc:AlternateContent>"#,
+        r#"<c:chart><c:plotArea/></c:chart>"#,
+        r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#,
+    );
+    let chart_wrapped_alt = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" "#,
+        r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" "#,
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+        r#"<c:chart><c:plotArea/></c:chart>"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="c"><c:externalData r:id="rId1"/></mc:Choice>"#,
+        r#"<mc:Fallback><c:externalData r:id="rId1"/></mc:Fallback></mc:AlternateContent></c:chartSpace>"#,
+    );
+    for (chart, doc_alt) in [(chart_sibling_alt, true), (chart_sibling_alt, false), (chart_wrapped_alt, true)] {
+        let d = chart_doc(chart, Some(ext_rel), doc_alt, false);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "doc_alt={doc_alt}: {report:?}");
+        assert_eq!(report.findings.len(), 1, "doc_alt={doc_alt}: {report:?}");
+        let f = assert_finding(&report, "CHART-EXTERNAL-DATA", Some("word/charts/chart1.xml"));
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.evidence, Evidence::Observed);
+    }
+}
+
+/// CHART-EXTERNAL-DATA (negative): embedded workbook targets pass with or without AlternateContent.
+#[test]
+fn chart_external_data_embedded_workbook_passes() {
+    let embedded_rel = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/>"#;
+    let plain_chart = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" "#,
+        r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+        r#"<c:chart><c:plotArea/></c:chart>"#,
+        r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#,
+    );
+    let alt_chart = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" "#,
+        r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" "#,
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+        r#"xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart" mc:Ignorable="c14">"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="c14"><c14:style val="102"/></mc:Choice>"#,
+        r#"<mc:Fallback><c:style val="2"/></mc:Fallback></mc:AlternateContent>"#,
+        r#"<c:chart><c:plotArea/></c:chart>"#,
+        r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#,
+    );
+    for (chart, doc_alt) in [(plain_chart, false), (alt_chart, true)] {
+        let d = chart_doc(chart, Some(embedded_rel), doc_alt, true);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "doc_alt={doc_alt}: {report:?}");
+        assert!(report.findings.is_empty(), "doc_alt={doc_alt}: {report:?}");
+        assert!(!has(&report, "CHART-EXTERNAL-DATA"));
+    }
+}
+
+/// CHART-EXTERNAL-DATA (negative): a chart part with no c:externalData element produces no finding,
+/// even if its .rels carries unrelated external relationships.
+#[test]
+fn chart_without_external_data_passes() {
+    let chart = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+        r#"<c:chart><c:plotArea/></c:chart></c:chartSpace>"#,
+    );
+    let d = chart_doc(
+        chart,
+        Some(
+            r#"<Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.invalid/" TargetMode="External"/>"#,
+        ),
+        false,
+        false,
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(!has(&report, "CHART-EXTERNAL-DATA"));
+}
+
+/// CHART-EXTERNAL-DATA (negative): external relationships of other kinds anywhere in the package
+/// (hyperlinks, linked images, attached templates, non-chart parts) never trigger this rule.
+#[test]
+fn chart_external_data_ignores_other_external_relationships() {
+    let mut d = Doc::minimal();
+    d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/settings.xml", CT_SETTINGS)]));
+    d.set_document(concat!(
+        r#"<w:p><w:hyperlink r:id="rIdH"><w:r><w:t>Example</w:t></w:r></w:hyperlink></w:p>"#,
+        r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/><wp:docPr id="1" name="Linked"/>"#,
+        r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+        r#"<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+        r#"<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+        r#"<pic:nvPicPr><pic:cNvPr id="1" name="p"/><pic:cNvPicPr/></pic:nvPicPr>"#,
+        r#"<pic:blipFill><a:blip r:link="rIdImg"/></pic:blipFill><pic:spPr/></pic:pic>"#,
+        r#"</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+    ));
+    d.set_doc_rels(concat!(
+        r#"<Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.invalid/" TargetMode="External"/>"#,
+        r#"<Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.invalid/pic.png" TargetMode="External"/>"#,
+        r#"<Relationship Id="rIdSet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>"#,
+    ));
+    d.set(
+        "word/settings.xml",
+        format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{W_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:attachedTemplate r:id="rIdTpl"/></w:settings>"#),
+    );
+    d.set(
+        "word/_rels/settings.xml.rels",
+        rels_xml(r#"<Relationship Id="rIdTpl" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="file:///C:/templates/normal.dotm" TargetMode="External"/>"#),
+    );
+    // A non-chart XML part carrying a c:externalData element with an External rel must not fire.
+    d.set(
+        "customXml/item1.xml",
+        r#"<?xml version="1.0"?><root xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:externalData r:id="rIdExt"/></root>"#,
+    );
+    d.set(
+        "customXml/_rels/item1.xml.rels",
+        rels_xml(r#"<Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(!has(&report, "CHART-EXTERNAL-DATA"));
+}
+
+/// CHART-EXTERNAL-DATA (negative): an unresolved c:externalData relationship id is owned by
+/// REL-REF-MISSING and must not produce a CHART-EXTERNAL-DATA finding.
+#[test]
+fn chart_external_data_unresolved_rel_id_does_not_fire() {
+    let chart = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" "#,
+        r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+        r#"<c:chart><c:plotArea/></c:chart><c:externalData r:id="rIdMissing"/></c:chartSpace>"#,
+    );
+    for rels in [None, Some("")] {
+        let d = chart_doc(chart, rels, false, false);
+        let report = validate(&d);
+        assert!(!has(&report, "CHART-EXTERNAL-DATA"), "rels={rels:?}: {report:?}");
+        assert_finding(&report, "REL-REF-MISSING", Some("word/charts/chart1.xml"));
+    }
+}
+
+/// CHART-EXTERNAL-DATA: chart identity via incoming relationship uses the same first-binding
+/// relationship index as `c:externalData` resolution and exact chart relationship type URI
+/// matching, so neither a shadowed duplicate `chart` declaration nor a non-2006 `/chart`
+/// namespace URI can classify a non-chart XML part as a chart.
+#[test]
+fn chart_external_data_chart_identity_uses_first_binding_relationship() {
+    let build = |chart_first: bool, chart_rel_type: &str| {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &[]));
+        d.set_document(r#"<w:p><w:r><w:t>body</w:t></w:r></w:p>"#);
+        let non_chart_rel =
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="other.xml"/>"#;
+        let chart_rel = format!(r#"<Relationship Id="rId1" Type="{chart_rel_type}" Target="candidate.xml"/>"#);
+        let doc_rels = if chart_first { format!("{chart_rel}{non_chart_rel}") } else { format!("{non_chart_rel}{chart_rel}") };
+        d.set_doc_rels(&doc_rels);
+        d.set("word/other.xml", b"<?xml version=\"1.0\"?><root/>".to_vec());
+        d.set(
+            "word/candidate.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" "#,
+                r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<c:chart><c:plotArea/></c:chart><c:externalData r:id="rIdExt"/></c:chartSpace>"#,
+            )
+            .as_bytes()
+            .to_vec(),
+        );
+        d.set(
+            "word/_rels/candidate.xml.rels",
+            rels_xml(
+                r#"<Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#,
+            ),
+        );
+        d
+    };
+
+    let chart_2006 = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+
+    // Shadowed duplicate chart declaration: rId1 binds to customXml (other.xml), not candidate.xml.
+    let shadowed = validate(&build(false, chart_2006));
+    assert!(!has(&shadowed, "CHART-EXTERNAL-DATA"), "{shadowed:?}");
+    assert!(has(&shadowed, "REL-DUP-ID"), "{shadowed:?}");
+
+    // First-binding exact 2006 chart declaration: rId1 binds candidate.xml as a chart even without CT_CHART.
+    let bound = validate(&build(true, chart_2006));
+    let f = assert_finding(&bound, "CHART-EXTERNAL-DATA", Some("word/candidate.xml"));
+    assert_eq!(f.severity, Severity::Error);
+    assert_eq!(f.evidence, Evidence::Observed);
+
+    // Non-2006 /chart namespace URI does not trigger the chart-identity fallback without CT_CHART.
+    let other_ns = validate(&build(true, "http://schemas.microsoft.com/office/2011/relationships/chart"));
+    assert!(!has(&other_ns, "CHART-EXTERNAL-DATA"), "{other_ns:?}");
 }

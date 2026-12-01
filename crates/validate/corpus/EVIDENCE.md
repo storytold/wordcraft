@@ -312,3 +312,16 @@ checker verifies the pairing (CT-MISMATCH, Error, observed — this row).
 The corpus was regenerated; MANIFEST.md carries the fixed hashes.
 
 The remaining nine stress files have not yet been shown to this consumer.
+
+## CHART-EXTERNAL-DATA — synthetic pairs (issue #7642, 2026-11-28)
+
+Measured in issue #7642 (original 2006-namespace pairs in comment 7242181660; one-factor 2011-namespace package probes `fn-e5`/`fn-e6` in comment 7246625419, 2026-11-28) using synthetic pairs against clean controls on both Windows Word and Word for the web:
+
+| Variant | Windows Word | Word for the web |
+| --- | --- | --- |
+| Chart `c:externalData` targeting an `External` 2006 `package` relationship (`http://schemas.openxmlformats.org/officeDocument/2006/relationships/package`, `file:///` workbook, no embedded part) | Refused (`0x800A1401`) | Forced read-only "Document corrupted" view; chart never rendered |
+| Same with `mc:AlternateContent` present | Refused (`0x800A1401`) | Forced read-only "Document corrupted" view; chart never rendered |
+| Chart `c:externalData` targeting an internal embedded workbook part (2006 `package` URI) | Opened cleanly | Opened cleanly |
+| Chart `c:externalData` targeting an internal embedded workbook part + `mc:AlternateContent` (2006 `package` URI) | Opened cleanly | Opened cleanly |
+| Chart `c:externalData` targeting an `External` 2011 `package` relationship (`http://schemas.microsoft.com/office/2011/relationships/package`, probes `fn-e5`/`fn-e6`) | Refused (`0x800A1401`) | Forced read-only "Document corrupted" view; chart never rendered |
+| Chart `c:externalData` targeting an internal embedded workbook part (2011 `package` URI, probes `fn-e5`/`fn-e6` embedded controls) | Opened cleanly | Opened cleanly |

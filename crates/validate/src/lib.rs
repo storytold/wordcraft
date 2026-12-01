@@ -85,6 +85,8 @@ pub(crate) const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/w
 pub(crate) const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
 /// The OPC custom-XML datastore namespace (`ds:schemaRef`).
 pub(crate) const NS_DS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+/// The DrawingML chart namespace (`c:chartSpace`, `c:externalData`).
+pub(crate) const NS_C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
 /// Resource budgets shared by every check. Exhausting a budget stops the affected check, records a
 /// coverage note and makes the verdict [`Verdict::Incomplete`] rather than letting the run grow
@@ -441,6 +443,18 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// an image/png target drew the corruption banner while the text/xml twin
 /// opened clean — observed.
 pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
+/// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose
+/// relationship resolves to `TargetMode="External"` with one of the two
+/// measured package relationship type URIs
+/// (`http://schemas.openxmlformats.org/officeDocument/2006/relationships/package`
+/// or `http://schemas.microsoft.com/office/2011/relationships/package`).
+/// Measured (#7642, 2026-11-28, comments 7242181660 and 7246625419): Windows
+/// Word refused the document (0x800A1401) and Word for the web forced a
+/// read-only "Document corrupted" view without rendering the chart — for the
+/// 2006 URI in both plain and `mc:AlternateContent` forms, and for the 2011
+/// URI in plain form; charts with embedded `c:externalData` opened cleanly on
+/// both consumers.
+pub(crate) const CHART_EXTERNAL_DATA: RuleSpec = RuleSpec { id: "CHART-EXTERNAL-DATA", severity: Severity::Error, evidence: Evidence::Observed };
 /// `BOOKMARK-COUNT`: more than 16,380 bookmarks while settings carries
 /// `w:uiCompat97to2003`. MS-OI29500 Part 1 §17.13.6 note (b): Word fails to
 /// open such a file (the limit without the flag is 2,147,483,647). Batch
@@ -523,6 +537,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     PROTECTION_PASSWORD,
     HEADERSOURCE_PRESENT,
     CONTENTPART_TYPE,
+    CHART_EXTERNAL_DATA,
     REL_DUP_ID,
     REL_DANGLING,
     REL_TYPED,
@@ -793,7 +808,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 fn check_document(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.content_parts*1";
+        collections: "field.chart_external_data*1,field.content_parts*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -827,6 +842,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
+    check_chart_external_data(pkg, &xml.chart_external_data(), acc);
     if !pkg.roots_ambiguous {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -1251,6 +1267,7 @@ struct PartFacts {
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
     exemptions: Observed<Vec<RelId>>,
+    chart_external_data: Observed<Vec<RelId>>,
     facts: scan::StoryFacts,
     listings: (Observed<Vec<(DecimalId, String)>>, Observed<Vec<(DecimalId, String)>>),
     special_notes: Observed<Vec<(String, DecimalId, bool, String)>>,
@@ -1267,7 +1284,7 @@ impl PartFacts {
     ) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "type.Observed*6,type.Vec*6";
+            collections: "type.Observed*7,type.Vec*7";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1287,6 +1304,7 @@ impl PartFacts {
             drawing_refs_complete,
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
+            chart_external_data: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
             special_notes: Observed::with_status(Vec::new(), note_status),
         }
@@ -1318,6 +1336,23 @@ impl XmlScan {
         }
 
         self.parts.values().filter(|p| !p.content.prefix().is_empty()).map(|p| (p.name.clone(), p.content.prefix().clone())).collect()
+    }
+    /// Retained `c:externalData` relationship IDs per scanned part, for positive presence checks.
+    fn chart_external_data(&self) -> Vec<(String, Vec<RelId>)> {
+        observation_contract! {
+            rules: "-";
+            collections: "access.prefix*2,field.chart_external_data*2,field.parts*1,type.Vec*2";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        self.parts
+            .values()
+            .filter(|p| !p.chart_external_data.prefix().is_empty())
+            .map(|p| (p.name.clone(), p.chart_external_data.prefix().clone()))
+            .collect()
     }
     /// Explicit package-global scope for counts and legacy document-wide duplicate rules.
     fn package_facts(&self) -> scan::StoryFacts {
@@ -1428,7 +1463,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
+        collections: "access.prefix*1,access.retain_budget*1,field.chart_external_data*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*2,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1443,6 +1478,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    let charts = chart_parts(pkg);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
         acc.note(
@@ -1457,6 +1493,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut content_parts: Vec<(String, Vec<RelId>)> = Vec::new();
     let mut content_part_total = 0usize;
     let mut content_part_capped_any = false;
+    let mut chart_external_data = ChartExternalDataAcc::default();
     let mut content_part_exemptions: Vec<(String, Vec<RelId>)> = Vec::new();
     let mut content_part_exemptions_total = 0usize;
     let mut content_part_incomplete_owners: HashSet<String> = HashSet::new();
@@ -1476,6 +1513,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let l = e.name.to_ascii_lowercase();
         let role = roles.get(&l).copied().unwrap_or_default();
+        let is_chart = charts.get(&l).copied().unwrap_or(false);
         if role.is_settings() && e.decode_error.is_some() {
             compat_unknown = true;
             *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
@@ -1500,7 +1538,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let mut scanned = scan::scan_part(&e.name, text, role, is_chart, acc);
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
         if append_note_items(&mut note_listings, &mut special_notes, &e.name, scanned.note_listings, scanned.special_notes, acc.limits.facts) {
@@ -1548,6 +1586,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
+        chart_external_data.record(pkg, &e.name, is_chart, scanned.chart_external_data, scanned.chart_external_data_capped, acc.limits.facts);
         retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
         let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
         let mut exemptions_capped = append_content_parts(
@@ -1621,9 +1660,96 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         );
         acc.set_incomplete();
     }
+    note_chart_external_data_cap(chart_external_data.capped, acc);
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
-    store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
+    store_relationship_observations(
+        &mut parts,
+        refs,
+        content_parts,
+        content_part_exemptions,
+        chart_external_data.entries,
+        content_part_incomplete_owners,
+    );
     XmlScan { graph, parts, compat }
+}
+
+/// Pooled `c:externalData` collector restricted to established chart owners.
+#[derive(Default)]
+struct ChartExternalDataAcc {
+    entries: Vec<(String, Vec<RelId>)>,
+    total: usize,
+    capped: bool,
+}
+
+impl ChartExternalDataAcc {
+    /// Retain and account for `c:externalData` references only for established chart owners.
+    fn record(&mut self, pkg: &Package, owner: &str, is_chart: bool, mut ids: Vec<RelId>, part_capped: bool, cap: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.entries*1,type.Vec*1";
+            scope: "chart-owner bounded c:externalData collection; non-chart owners excluded";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence for chart owners; cap loss is recorded only when a chart's relationships can match CHART-EXTERNAL-DATA";
+            package_loss: "independent";
+        }
+
+        if !is_chart {
+            return;
+        }
+        let external_package_targets = retain_chart_external_data_refs(pkg, owner, &mut ids, part_capped);
+        let pooled_capped = append_content_parts(&mut self.entries, &mut self.total, owner, ids, cap);
+        self.capped |= (part_capped && external_package_targets) | pooled_capped;
+    }
+}
+
+/// Exact relationship type URIs measured adverse for external chart data
+/// (issue #7642: 2006 URI in comment 7242181660; 2011 URI in probes fn-e5/fn-e6,
+/// comment 7246625419).
+const CHART_EXTERNAL_DATA_REL_TYPE_2006: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
+const CHART_EXTERNAL_DATA_REL_TYPE_2011: &str = "http://schemas.microsoft.com/office/2011/relationships/package";
+
+/// Whether a relationship matches the measured `CHART-EXTERNAL-DATA` predicate:
+/// `TargetMode="External"` and one of the two exact measured package relationship type URIs.
+fn is_chart_external_data_rel(rel: &package::Rel) -> bool {
+    rel.external && matches!(rel.kind.as_str(), CHART_EXTERNAL_DATA_REL_TYPE_2006 | CHART_EXTERNAL_DATA_REL_TYPE_2011)
+}
+
+/// Retain first-wins `c:externalData` references matching the measured external-package
+/// predicate for a chart owner and report whether its `.rels` can match `CHART-EXTERNAL-DATA`.
+/// A capped collection matters only for such a chart owner; charts without matching external
+/// package relationships neither consume the pooled budget nor mark the run incomplete.
+fn retain_chart_external_data_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capped: bool) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1,field.rels*1,type.Vec*1";
+        scope: "chart-owner c:externalData relationship references resolved against the chart's own .rels";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence of external package relationships; caps without external package targets leave the verdict unchanged";
+        package_loss: "independent";
+    }
+
+    if ids.is_empty() && !capped {
+        return false;
+    }
+    let rels_name = rels_part_name(owner);
+    let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&rels_name)) else {
+        ids.clear();
+        return false;
+    };
+    let by_id = package::relationship_bindings(rp);
+    let has_external_package = rp.incomplete || by_id.values().any(is_chart_external_data_rel);
+    ids.retain(|id| matches!(by_id.resolve(id.as_str()), Resolution::One(rel) if is_chart_external_data_rel(rel)));
+    has_external_package
+}
+
+/// Record a coverage note and mark the run incomplete when the `c:externalData` fact budget stopped collection.
+fn note_chart_external_data_cap(capped: bool, acc: &mut Acc) {
+    if capped {
+        acc.note(
+            "the fact budget stopped collection of some c:externalData references, so CHART-EXTERNAL-DATA did not check every reference".to_string(),
+        );
+        acc.set_incomplete();
+    }
 }
 
 /// Attach each relationship fact collection's loss to its contributing source.
@@ -1632,11 +1758,12 @@ fn store_relationship_observations(
     refs: Vec<(String, Vec<RefFact>)>,
     content: Vec<(String, Vec<RelId>)>,
     exemptions: Vec<(String, Vec<RelId>)>,
+    chart_external_data: Vec<(String, Vec<RelId>)>,
     incomplete: HashSet<String>,
 ) {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*2,access.project*3,field.content*3,field.exemptions*3,field.references*2,type.BTreeMap*1,type.HashSet*1,type.Vec*6";
+        collections: "access.invalidate*2,access.project*4,field.chart_external_data*2,field.content*3,field.exemptions*3,field.references*2,type.BTreeMap*1,type.HashSet*1,type.Vec*8";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1660,6 +1787,11 @@ fn store_relationship_observations(
                 merged.extend(values);
                 merged
             });
+        }
+    }
+    for (name, values) in chart_external_data {
+        if let Some(part) = parts.get_mut(&PartId::new(&name)) {
+            part.chart_external_data = part.chart_external_data.project(|_| values);
         }
     }
     for name in incomplete {
@@ -2081,6 +2213,92 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
                     "CONTENTPART-TYPE",
                     Some(owner.clone()),
                     format!("w:contentPart in {owner} references {target} (relationship {id}), whose content type is {ct}, not text/xml"),
+                );
+            }
+        }
+    }
+}
+
+/// Exact ECMA-376 Part 1 §14.2.1 chart relationship type URI for `CHART-EXTERNAL-DATA`'s
+/// incoming-relationship chart-identity fallback.
+const CHART_REL_TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+
+/// Established chart parts (lowercased package paths), identified by declared chart content type
+/// or by a first-binding relationship with exact type URI [`CHART_REL_TYPE`] targeting the part
+/// (never by filename, directory, or suffix classification).
+fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.entries*1,field.rels*1,lookup.canonical_entry*1,type.HashMap*2";
+        scope: "chart part identity from declared content type or first-binding chart relationship target";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven positive chart-part identities from observed content types and first-binding relationships";
+        package_loss: "independent";
+    }
+
+    let mut charts = HashMap::new();
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        if pkg.content_types.of(&e.name).is_some_and(|ct| ct.eq_ignore_ascii_case(package::CHART_CONTENT_TYPE)) {
+            charts.insert(e.name.to_ascii_lowercase(), true);
+        }
+    }
+    for rp in &pkg.rels {
+        for r in package::relationship_bindings(rp).values() {
+            if r.kind != CHART_REL_TYPE {
+                continue;
+            }
+            let Some(target) = &r.target_abs else { continue };
+            if let Resolution::One(name) = package::canonical_entry(pkg, target) {
+                charts.insert(name.to_ascii_lowercase(), true);
+            }
+        }
+    }
+    charts
+}
+
+/// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose relationship
+/// resolves to `TargetMode="External"` with one of the two exact measured package
+/// relationship type URIs ([`CHART_EXTERNAL_DATA_REL_TYPE_2006`] or
+/// [`CHART_EXTERNAL_DATA_REL_TYPE_2011`]). Measured (#7642, 2026-11-28,
+/// comments 7242181660 and 7246625419): Windows Word refused the document (0x800A1401)
+/// and Word for the web forced a read-only "Document corrupted" view without rendering the
+/// chart — for the 2006 URI in both plain and `mc:AlternateContent` forms, and for the
+/// 2011 URI in plain form; charts with embedded `c:externalData` opened cleanly on both
+/// consumers.
+///
+/// An unresolved `c:externalData` relationship id is owned by `REL-REF-MISSING`, not
+/// this rule; this check judges only a resolved relationship matching
+/// [`is_chart_external_data_rel`].
+fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<RelId>)], acc: &mut Acc) {
+    observation_contract! {
+        rules: "CHART-EXTERNAL-DATA";
+        collections: "field.rels*1,type.HashSet*2,type.Vec*1";
+        scope: "chart-part c:externalData relationship references resolved against each chart part's own .rels";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence; unresolved or unexamined relationships produce no finding here";
+        package_loss: "independent";
+    }
+
+    acc.ran("CHART-EXTERNAL-DATA");
+    let charts = chart_parts(pkg);
+    for (owner, ids) in chart_external_data {
+        if !charts.get(&owner.to_ascii_lowercase()).copied().unwrap_or(false) {
+            continue;
+        }
+        let rels_name = package::rels_part_name(owner);
+        let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&rels_name)) else { continue };
+        let by_id = package::relationship_bindings(rp);
+        let mut seen: std::collections::HashSet<&RelId> = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
+            if is_chart_external_data_rel(rel) {
+                acc.add(
+                    "CHART-EXTERNAL-DATA",
+                    Some(owner.clone()),
+                    format!("c:externalData in {owner} references external package relationship {id} (TargetMode=\"External\")"),
                 );
             }
         }
@@ -7760,7 +7978,7 @@ mod budget_tests {
         xml.push_str("</w:document>");
         let mut acc = Acc::with_limits(Limits { depth: 512, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, false, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", report.findings);
@@ -7772,7 +7990,7 @@ mod budget_tests {
         let xml = format!(r#"<w:document xmlns:w="{}">{}</w:document>"#, NS_W, "<w:p/>".repeat(10_000));
         let mut acc = Acc::with_limits(Limits { events: 1000, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, false, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }
@@ -7966,6 +8184,95 @@ mod budget_tests {
                 assert_eq!(validate_bytes(&bytes).verdict, Verdict::Pass);
             }
         }
+    }
+
+    /// Non-chart parts never consume the `c:externalData` fact budget or mark the run incomplete,
+    /// and never displace a subsequent chart part's `c:externalData` (including inside `mc:AlternateContent`).
+    #[test]
+    fn chart_external_data_budget_ignores_non_chart_owners() {
+        let skipped_non_chart_elems = r#"<c:externalData r:id="rIdX"/>"#.repeat(5);
+        let non_chart_doc = format!(
+            r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}" xmlns:c="{NS_C}"><w:body><w:p><mc:AlternateContent><mc:Choice Requires="w"><w:r><w:t>ok</w:t></w:r></mc:Choice><mc:Fallback>{skipped_non_chart_elems}</mc:Fallback></mc:AlternateContent></w:p></w:body></w:document>"#
+        );
+        // Without any chart part, non-chart c:externalData elements never trigger Incomplete.
+        let clean_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", non_chart_doc.as_bytes().to_vec()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let clean = validate_bytes_limited(&clean_zip, Limits { facts: 2, ..Limits::default() });
+        assert_eq!(clean.verdict, Verdict::Pass, "{clean:?}");
+        assert!(clean.findings.is_empty(), "{clean:?}");
+        assert!(!clean.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{clean:?}");
+
+        // With a chart part later in the archive, non-chart c:externalData elements never displace it,
+        // and both AlternateContent branches inside the chart remain visible.
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/charts/chart1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::CHART_CONTENT_TYPE
+        );
+        let chart_xml = format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="{NS_C}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><c:chart><c:plotArea/></c:chart><mc:AlternateContent><mc:Choice Requires="c"><c:externalData r:id="rId1"/></mc:Choice><mc:Fallback><c:externalData r:id="rId1"/></mc:Fallback></mc:AlternateContent></c:chartSpace>"#
+        );
+        let chart_rels =
+            rels(&format!(r#"<Relationship Id="rId1" Type="{NS_R}/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#));
+        let with_chart_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct.into_bytes()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", non_chart_doc.into_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/charts/chart1.xml", chart_xml.into_bytes()),
+            ("word/charts/_rels/chart1.xml.rels", chart_rels),
+        ]);
+        let with_chart = validate_bytes_limited(&with_chart_zip, Limits { facts: 2, ..Limits::default() });
+        assert_eq!(with_chart.verdict, Verdict::Fail, "{with_chart:?}");
+        assert_eq!(with_chart.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1, "{with_chart:?}");
+        assert!(!with_chart.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{with_chart:?}");
+    }
+
+    /// A chart part's `c:externalData` fact cap marks the run incomplete only when that chart's
+    /// relationships can match `CHART-EXTERNAL-DATA`; a chart with only embedded workbooks stays Pass.
+    #[test]
+    fn chart_external_data_cap_only_marks_incomplete_when_chart_can_match() {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/charts/chart1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::CHART_CONTENT_TYPE
+        );
+        let chart_xml = format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="{NS_C}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><c:chart><c:plotArea/></c:chart><mc:AlternateContent><mc:Choice Requires="c"><c:plotArea/></mc:Choice><mc:Fallback><c:externalData r:id="rIdInt"/><c:externalData r:id="rIdInt"/><c:externalData r:id="rIdExt"/></mc:Fallback></mc:AlternateContent></c:chartSpace>"#
+        );
+        let embedded_only_rels = rels(&format!(r#"<Relationship Id="rIdInt" Type="{NS_R}/package" Target="../embeddings/book.xlsx"/>"#));
+        let with_external_rels = rels(&format!(
+            r#"<Relationship Id="rIdInt" Type="{NS_R}/package" Target="../embeddings/book.xlsx"/><Relationship Id="rIdExt" Type="{NS_R}/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#
+        ));
+        let build = |chart_rels: Vec<u8>| {
+            tiny_zip(&[
+                ("[Content_Types].xml", ct.as_bytes().to_vec()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/charts/chart1.xml", chart_xml.as_bytes().to_vec()),
+                ("word/charts/_rels/chart1.xml.rels", chart_rels),
+                ("word/embeddings/book.xlsx", b"PK\x03\x04dummy".to_vec()),
+            ])
+        };
+
+        let embedded = validate_bytes_limited(&build(embedded_only_rels), Limits { facts: 2, ..Limits::default() });
+        assert_eq!(embedded.verdict, Verdict::Pass, "{embedded:?}");
+        assert!(embedded.findings.is_empty(), "{embedded:?}");
+        assert!(!embedded.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{embedded:?}");
+
+        let capped_external_zip = build(with_external_rels);
+        let capped_external = validate_bytes_limited(&capped_external_zip, Limits { facts: 2, ..Limits::default() });
+        assert_eq!(capped_external.verdict, Verdict::Incomplete, "{capped_external:?}");
+        assert!(capped_external.coverage_notes.iter().any(|n| n.contains("c:externalData")), "{capped_external:?}");
+
+        let full_external = validate_bytes(&capped_external_zip);
+        assert_eq!(full_external.verdict, Verdict::Fail, "{full_external:?}");
+        assert_eq!(full_external.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1, "{full_external:?}");
     }
 
     /// The #5982 exemption is per-owner: when the MAIN part's
