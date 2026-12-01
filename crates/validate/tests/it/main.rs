@@ -22,22 +22,38 @@
 //! 4. `round22::eocd64_coordinate_witness`: exercises `zip::ZipArchive` coordinates directly
 //!    without calling the validator.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::process::Command;
 
 #[path = "../common/mod.rs"]
 mod common;
 
 /// The exact four integration tests that do not complete the shared-cache wrapper's
 /// uncached/cached comparison on a default run (see module docs for the reason for each).
-pub(crate) const WRAPPER_EXCEPTIONS: [(&str, &str); 4] = [
-    ("validate.rs", "fn calibration_corpus_shared_cache_matches_uncached_twice("),
-    ("validate.rs", "fn validate_path_on_missing_file_is_an_io_error("),
-    ("validate.rs", "fn corpus_hook("),
-    ("round22.rs", "fn eocd64_coordinate_witness("),
+const WRAPPER_EXCEPTIONS: [&str; 4] = [
+    "validate::calibration_corpus_shared_cache_matches_uncached_twice",
+    "validate::validate_path_on_missing_file_is_an_io_error",
+    OPTIONAL_CORPUS_TEST,
+    "round22::eocd64_coordinate_witness",
 ];
 
-/// Count of completed uncached-vs-2×-cached wrapper comparisons in this test binary.
-static WRAPPER_COMPARISONS: AtomicUsize = AtomicUsize::new(0);
+const OPTIONAL_CORPUS_TEST: &str = "validate::corpus_hook";
+const RECORD_COMPARISONS: &str = "WORDCRAFT_TEST_RECORD_WRAPPER_COMPARISONS";
+const COMPLETION_PREFIX: &str = "wordcraft-validate wrapper completed: ";
+
+thread_local! {
+    static COMPLETED_COMPARISON: Cell<bool> = const { Cell::new(false) };
+}
+
+fn record_wrapper_comparison() {
+    if !COMPLETED_COMPARISON.replace(true)
+        && std::env::var_os(RECORD_COMPARISONS).is_some()
+        && let Some(name) = std::thread::current().name()
+    {
+        eprintln!("{COMPLETION_PREFIX}{name}");
+    }
+}
 
 /// One part cache shared by integration tests in this binary, so fixtures across all modules meet
 /// in it the way files of one batch run do (same part names with different bytes, roles, or
@@ -58,7 +74,7 @@ pub(crate) fn validate_bytes(bytes: &[u8]) -> wordcraft_validate::Report {
         let cached = wordcraft_validate::validate_bytes_with_cache(bytes, shared_cache());
         assert_eq!(want, serde_json::to_string(&cached).unwrap(), "cached pass {pass} must report identically");
     }
-    WRAPPER_COMPARISONS.fetch_add(1, Ordering::Relaxed);
+    record_wrapper_comparison();
     plain
 }
 
@@ -71,62 +87,46 @@ pub(crate) fn validate_path(path: &std::path::Path) -> std::io::Result<wordcraft
         let cached = wordcraft_validate::validate_path_with_cache(path, shared_cache())?;
         assert_eq!(want, serde_json::to_string(&cached).unwrap(), "cached pass {pass} of {} must report identically", path.display());
     }
-    WRAPPER_COMPARISONS.fetch_add(1, Ordering::Relaxed);
+    record_wrapper_comparison();
     Ok(plain)
 }
 
-/// L7 guard: verifies the wrapper completes uncached/cached comparisons, confirms no integration
-/// module outside `main.rs` and the calibration-corpus test calls `wordcraft_validate::validate_*`
-/// directly, and keeps the four named exceptions accurate (including `corpus_hook` still routing
-/// through `validate_path` when `WORDCRAFT_VALIDATE_CORPUS` is set).
+/// Compare the harness's test inventory with the tests that finish both cached passes.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn shared_cache_wrapper_coverage_ledger_is_accurate() {
-    let before = WRAPPER_COMPARISONS.load(Ordering::Relaxed);
     let report = validate_bytes(&common::Doc::minimal().build());
     assert_eq!(report.verdict, wordcraft_validate::Verdict::Pass);
-    assert!(WRAPPER_COMPARISONS.load(Ordering::Relaxed) > before, "wrapper must record completed uncached/cached comparisons");
+    assert!(COMPLETED_COMPARISON.get(), "the ledger test must complete its wrapper comparison");
 
-    let it_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&it_dir)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
-    files.sort();
-
-    // Every named exception must still exist in its declared module.
-    for (file_name, needle) in WRAPPER_EXCEPTIONS {
-        let body = std::fs::read_to_string(it_dir.join(file_name)).unwrap();
-        assert!(body.contains(needle), "named wrapper exception `{needle}` missing from `{file_name}`");
-    }
-
-    // `corpus_hook` must keep routing corpus files through `crate::validate_path` (not direct).
-    let validate_src = std::fs::read_to_string(it_dir.join("validate.rs")).unwrap();
-    let corpus_start = validate_src.find("fn corpus_hook(").unwrap();
-    let corpus_fn = &validate_src[corpus_start..corpus_start + 800];
-    assert!(
-        corpus_fn.contains("validate_path(&path)") && !corpus_fn.contains("wordcraft_validate::validate_path"),
-        "corpus_hook must route through crate::validate_path when WORDCRAFT_VALIDATE_CORPUS is set"
-    );
-
-    // No integration test module outside `main.rs` (the wrapper itself) and the single direct
-    // calibration-corpus test may call `wordcraft_validate::validate_bytes` or `validate_path`.
-    for path in &files {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        if name == "main.rs" {
-            continue;
+    let executable = std::env::current_exe().unwrap();
+    let inventory = Command::new(&executable).args(["--list", "--format", "terse"]).output().unwrap();
+    assert!(inventory.status.success(), "could not list integration tests: {}", String::from_utf8_lossy(&inventory.stderr));
+    let listed = String::from_utf8(inventory.stdout).unwrap();
+    let mut expected: BTreeSet<_> = listed.lines().filter_map(|line| line.strip_suffix(": test")).collect();
+    let corpus_configured = std::env::var("WORDCRAFT_VALIDATE_CORPUS").is_ok();
+    for exception in WRAPPER_EXCEPTIONS {
+        assert!(expected.contains(exception), "named wrapper exception `{exception}` missing from test inventory");
+        if exception != OPTIONAL_CORPUS_TEST || !corpus_configured {
+            expected.remove(exception);
         }
-        let body = std::fs::read_to_string(path).unwrap();
-        let direct_bytes = body.matches("wordcraft_validate::validate_bytes").count();
-        let direct_path = body.matches("wordcraft_validate::validate_path(").count();
-        let allowed_direct_path = usize::from(name == "validate.rs");
-        assert_eq!(direct_bytes, 0, "{name} must not bypass crate::validate_bytes directly");
-        assert_eq!(
-            direct_path, allowed_direct_path,
-            "{name} has unexpected direct wordcraft_validate::validate_path calls ({direct_path} != {allowed_direct_path})"
-        );
     }
+
+    // Run the full inventory even when the parent is filtered or running tests concurrently.
+    // The ledger test already ran its own comparison here; skip it in the child to avoid recursion.
+    let thread = std::thread::current();
+    let ledger = thread.name().unwrap();
+    let run = Command::new(executable).args(["--format", "terse", "--nocapture", "--skip", ledger]).env(RECORD_COMPARISONS, "1").output().unwrap();
+    assert!(run.status.success(), "integration test run failed:\n{}\n{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let mut completed: BTreeSet<_> = stderr.lines().filter_map(|line| line.strip_prefix(COMPLETION_PREFIX)).collect();
+    completed.insert(ledger);
+    let missing: Vec<_> = expected.difference(&completed).collect();
+    let unexpected: Vec<_> = completed.difference(&expected).collect();
+    assert!(
+        missing.is_empty() && unexpected.is_empty(),
+        "wrapper coverage differs from test inventory\nmissing: {missing:?}\nunexpected: {unexpected:?}"
+    );
 }
 
 mod ambiguous_sources;
