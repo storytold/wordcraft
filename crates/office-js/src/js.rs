@@ -20,6 +20,10 @@ type SyncTransport = Rc<dyn Fn(String) -> String>;
 thread_local! {
     static TRANSPORT: RefCell<Option<SyncTransport>> = const { RefCell::new(None) };
     static WAITING: RefCell<HashMap<u64, Function>> = RefCell::new(HashMap::new());
+    /// The browser's timer handle for each waiting sync, so a reply cancels it.
+    static TIMERS: RefCell<HashMap<u64, f64>> = RefCell::new(HashMap::new());
+    /// The one `setTimeout` callback every sync shares (`setTimeout(fn, ms, id)` passes the id).
+    static TIMEOUT: RefCell<Option<Function>> = const { RefCell::new(None) };
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
     static SETTINGS: RefCell<Map<String, Json>> = RefCell::new(Map::new());
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
@@ -36,6 +40,13 @@ thread_local! {
 
 /// Most actions one page may associate, and handlers it may add.
 const MAX_ACTIONS: usize = 1000;
+
+/// How long a `context.sync()` waits for the host's answer before it fails, in milliseconds.
+///
+/// The host answers in-process, so no answer means its pane is gone (closed, crashed, or its page
+/// navigated away): a promise that never settles would hang the add-in's own `await`. Tests shorten
+/// the wait with `globalThis.__craftOfficeTimeoutMs`.
+const SYNC_TIMEOUT_MS: f64 = 30_000.0;
 
 // ---------------------------------------------------------------- values and errors
 
@@ -86,14 +97,55 @@ async fn send(actions: Vec<Json>) -> Result<Json, OfficeError> {
     let Some(post) = post else { return Err(OfficeError::new("GeneralException", "this page isn't running in WordCraft")) };
     let answer = Promise::new(&mut |resolve, _reject| {
         WAITING.with(|w| w.borrow_mut().insert(id, resolve));
+        arm_timeout(id);
     });
     if post.call1(&host, &request.into()).is_err() {
         WAITING.with(|w| w.borrow_mut().remove(&id));
+        cancel_timeout(id);
         return Err(OfficeError::new("GeneralException", "WordCraft didn't take the request"));
     }
     let reply = JsFuture::from(answer).await.map_err(|_| OfficeError::new("GeneralException", "the request was dropped"))?;
     let text = reply.as_string().unwrap_or_default();
-    serde_json::from_str(&text).map_err(|e| OfficeError::new("GeneralException", format!("the host's answer isn't JSON: {e}")))
+    let reply: Json = serde_json::from_str(&text).map_err(|e| OfficeError::new("GeneralException", format!("the host's answer isn't JSON: {e}")))?;
+    if reply.get("timeout").and_then(Json::as_bool).unwrap_or(false) {
+        return Err(OfficeError::new("Timeout", "the document host didn't answer the add-in's sync"));
+    }
+    Ok(reply)
+}
+
+/// Schedules the waiting sync to give up after [`SYNC_TIMEOUT_MS`]: it is resolved with
+/// `{"timeout": true}`, and a late answer finds nothing waiting and is ignored.
+///
+/// One shared callback listens (`setTimeout(fn, ms, id)` hands it the id), so a pane that syncs
+/// often doesn't create a Rust closure per sync.
+fn arm_timeout(id: u64) {
+    let global = js_sys::global();
+    let Some(set_timeout) = Reflect::get(&global, &"setTimeout".into()).ok().and_then(|f| f.dyn_into::<Function>().ok()) else { return };
+    let Some(callback) = TIMEOUT.with(|t| t.borrow().clone()) else { return };
+    let ms = Reflect::get(&global, &"__craftOfficeTimeoutMs".into()).ok().and_then(|v| v.as_f64()).unwrap_or(SYNC_TIMEOUT_MS);
+    if let Ok(handle) = set_timeout.call3(&global, &callback, &JsValue::from_f64(ms), &JsValue::from_f64(id as f64))
+        && let Some(handle) = handle.as_f64()
+    {
+        TIMERS.with(|t| t.borrow_mut().insert(id, handle));
+    }
+}
+
+/// The timeout fired: the sync's promise is resolved with `{"timeout": true}`, if it still waits.
+fn timeout(id: JsValue) {
+    let Some(id) = id.as_f64().map(|id| id as u64) else { return };
+    TIMERS.with(|t| t.borrow_mut().remove(&id));
+    if let Some(resolve) = WAITING.with(|w| w.borrow_mut().remove(&id)) {
+        let _ = resolve.call1(&JsValue::UNDEFINED, &json!({"id": id, "timeout": true}).to_string().into());
+    }
+}
+
+/// The host answered in time: its timer is no longer needed.
+fn cancel_timeout(id: u64) {
+    let Some(handle) = TIMERS.with(|t| t.borrow_mut().remove(&id)) else { return };
+    let global = js_sys::global();
+    if let Some(clear_timeout) = Reflect::get(&global, &"clearTimeout".into()).ok().and_then(|f| f.dyn_into::<Function>().ok()) {
+        let _ = clear_timeout.call1(&global, &JsValue::from_f64(handle));
+    }
 }
 
 /// Sends the host an event (`{"event": "ready"}`, `{"event": "functionDone", …}`); no answer.
@@ -115,6 +167,7 @@ fn reply(text: String) {
     if let Some(id) = id
         && let Some(resolve) = WAITING.with(|w| w.borrow_mut().remove(&id))
     {
+        cancel_timeout(id);
         let _ = resolve.call1(&JsValue::UNDEFINED, &text.into());
     }
 }
@@ -1424,8 +1477,12 @@ fn install_globals() {
         define_entry("__craftOfficeReply", Closure::<dyn Fn(String)>::new(reply).into_js_value());
         define_entry("__craftOfficeRunFunction", Closure::<dyn Fn(String)>::new(run_function).into_js_value());
         define_entry("__craftOfficeEvent", Closure::<dyn Fn(String)>::new(host_event).into_js_value());
+        // The browser keeps this one function alive; every sync's timer names it.
+        TIMEOUT.with(|t| *t.borrow_mut() = Some(Closure::<dyn FnMut(JsValue)>::new(timeout).into_js_value().unchecked_into::<Function>()));
     }
     SETTINGS.with(|s| s.borrow_mut().clear());
+    WAITING.with(|w| w.borrow_mut().clear());
+    TIMERS.with(|t| t.borrow_mut().clear());
     READY_DONE.with(|d| d.set(false));
     SELECTION_HANDLERS.with(|h| h.borrow_mut().clear());
     let ready = future_to_promise(async {
