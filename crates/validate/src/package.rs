@@ -261,6 +261,8 @@ pub(crate) struct Package {
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
+    /// Lowercased custom XML targets selected by the same rooted walk.
+    pub reachable_custom_xml: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -516,7 +518,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let reachable = reachability(&rels);
+    let (reachable, reachable_custom_xml) = reachability(&rels);
     let suffix_spelling_possible = entries_truncated || unexamined_reader_dups;
     Some(Package {
         entries,
@@ -529,6 +531,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         glossary,
         roots_ambiguous,
         reachable,
+        reachable_custom_xml,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
@@ -1528,10 +1531,10 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
 }
 
 /// Compute the set of lowercased package paths reached by recorded root edges.
-fn reachability(rels: &[RelsPart]) -> HashSet<String> {
+fn reachability(rels: &[RelsPart]) -> (HashSet<String>, HashSet<String>) {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*1,type.HashSet*4,type.Vec*2";
+        collections: "field.rels*1,type.HashMap*1,type.HashSet*5,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1539,35 +1542,28 @@ fn reachability(rels: &[RelsPart]) -> HashSet<String> {
     }
 
     let by_name: HashMap<String, usize> = rels.iter().enumerate().map(|(i, r)| (r.name.to_ascii_lowercase(), i)).collect();
-    let mut seen = HashSet::new();
-    seen.insert("[content_types].xml".to_string());
-    seen.insert("_rels/.rels".to_string());
-    let mut queue: Vec<String> = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
-        for r in &rp.rels {
-            if let Some(t) = &r.target_abs {
-                seen.insert(t.to_ascii_lowercase());
-                queue.push(t.clone());
-            }
-        }
-    }
-    while let Some(part) = queue.pop() {
-        if !visited.insert(part.to_ascii_lowercase()) {
+    let mut seen = HashSet::from(["[content_types].xml".to_string(), "_rels/.rels".to_string()]);
+    let mut custom_xml = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut pending: Vec<usize> = rels.iter().enumerate().filter(|(_, rp)| rp.name.eq_ignore_ascii_case("_rels/.rels")).map(|(i, _)| i).collect();
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) {
             continue;
         }
-        let rname = rels_part_name(&part).to_ascii_lowercase();
-        if let Some(i) = by_name.get(&rname) {
-            let rp = &rels[*i];
-            for r in &rp.rels {
-                if let Some(t) = &r.target_abs {
-                    seen.insert(t.to_ascii_lowercase());
-                    queue.push(t.clone());
+        for rel in &rels[index].rels {
+            if let Some(target) = &rel.target_abs {
+                let key = target.to_ascii_lowercase();
+                if rel.role.kind() == Some("customXml") {
+                    custom_xml.insert(key.clone());
+                }
+                seen.insert(key);
+                if let Some(&next) = by_name.get(&rels_part_name(target).to_ascii_lowercase()) {
+                    pending.push(next);
                 }
             }
         }
     }
-    seen
+    (seen, custom_xml)
 }
 
 /// Resolve an internal relationship target against a source directory into a package path,

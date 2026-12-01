@@ -1154,3 +1154,41 @@ fn partial_root_never_upgrades_a_visible_main_candidate() {
         }
     }
 }
+
+#[test]
+fn custom_xml_doctype_grading_follows_the_rooted_walk_at_the_entry_boundary() {
+    for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+        for (dtd, root) in [(r#"<!ENTITY greeting "hello">"#, "Relationships"), (r#"<!ATTLIST Relationships value CDATA "hello">"#, "Relationships")]
+        {
+            for on_graph in [true, false] {
+                for reverse in [false, true] {
+                    let owner_rels = common::rels_xml("").into_iter().skip_while(|b| *b != b'>').skip(1).collect::<Vec<_>>();
+                    let mut doctype = format!("<!DOCTYPE {root} [{dtd}]>").into_bytes();
+                    doctype.extend(owner_rels);
+                    let selection = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item.xml"/>"#));
+                    let rels_name = "word/_rels/document.xml.rels";
+                    let mut entries = vec![
+                        ("[Content_Types].xml".into(), common::content_types_xml(&[("bin", "application/octet-stream")], &[])),
+                        ("_rels/.rels".into(), common::package_rels_xml()),
+                        ("word/document.xml".into(), common::document_xml("<w:p/>")),
+                        ("customXml/item.xml".into(), b"<root/>".to_vec()),
+                        ("customXml/_rels/item.xml.rels".into(), doctype),
+                        (rels_name.into(), if on_graph { selection.clone() } else { common::rels_xml("") }),
+                    ];
+                    if reverse {
+                        entries.reverse();
+                    }
+                    let filler_count = total - entries.len() - usize::from(!on_graph);
+                    push_bin_fillers(&mut entries, filler_count);
+                    if !on_graph {
+                        entries.push(("word/_rels/off-graph.xml.rels".into(), selection));
+                    }
+                    let report = validate_bytes(&stored_zip(&entries));
+                    let finding = report.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
+                    let grade = if on_graph { (Severity::Error, Evidence::Observed) } else { (Severity::Warning, Evidence::ByConstruction) };
+                    assert_eq!((finding.severity, finding.evidence), grade, "{total}: {finding:?}");
+                }
+            }
+        }
+    }
+}

@@ -838,7 +838,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
 fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
-        collections: "field.bytes*1,field.content_types*3,field.entries*1";
+        collections: "field.bytes*1,field.content_types*3,field.entries*1,field.reachable_custom_xml*2";
         scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
         loss: "unavailable part bytes, undecidable or unsupported encoding, unreadable prolog, or open main/relationship/content-type discovery";
         fallback: "The probed matrix contains 56 part-role and declaration-form combinations, 47 with an adverse outcome and 9 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships and diagram layout, colors, and quickStyle parts in the internal entity and ATTLIST forms, and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence, including a main document positively selected by an examined _rels/.rels when archive truncation withholds uniqueness. When open main, customXml relationship-target, or truncated content-type discovery hides the selecting evidence for a role-plausible candidate, retain Error with Inferred evidence rather than downgrading to Warning; provably unselectable parts and potentially tolerated footnotes relationships keep Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations on complete discovery receive a Warning with ByConstruction evidence as an expedient interim pending the measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
@@ -848,7 +848,6 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     acc.ran("XML-DOCTYPE");
     let mut roles = None;
     let mut alt_chunk_targets = None;
-    let mut custom_xml_targets = None;
     for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
             Some(text) => scan::doctype_in_prolog(text),
@@ -893,7 +892,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     let content_type = pkg.content_types.of(owner);
                     (form == InternalEntity && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
-                        || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
+                        || pkg.reachable_custom_xml.contains(owner)
                         || (form == InternalEntity
                             && matches!(
                                 content_type,
@@ -910,10 +909,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
                         || is_measured_adverse_doctype(form, content_type)
-                        || (form == InternalEntity
-                            && custom_xml_targets
-                                .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                                .contains(entry.name.to_ascii_lowercase().as_str()))
+                        || (form == InternalEntity && pkg.reachable_custom_xml.contains(entry.name.to_ascii_lowercase().as_str()))
                 }
             };
             if is_measured_adverse {
