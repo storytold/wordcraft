@@ -5,10 +5,11 @@
 //! setting an agent changes and the same setting changed here take one path. Settings the app keeps
 //! outside the engine are written directly by [`OptionsModel::set`].
 
-use craft::behavior::{MotionMode, keyed};
+use craft::behavior::{EditEvent, MotionMode, keyed};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show, ShowCollection, ShowContainer};
 use craft::ui::display::{Elide, Shade, Text};
+use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::list::{List, ListRow};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
@@ -128,6 +129,8 @@ struct Strings {
     numeral_id: String,
     proofing_language: String,
     autosave_reason: String,
+    /// The Initials box's placeholder: the initials an empty box falls back to (#8018).
+    initials_hint: String,
 }
 
 impl Strings {
@@ -198,6 +201,7 @@ impl Strings {
             numeral_id,
             proofing_language,
             autosave_reason: crate::AutoSaveBlock::Browser.reason().to_string(),
+            initials_hint: app.session.user_initials(),
         }
     }
 }
@@ -268,6 +272,7 @@ impl<'a> OptionsModel<'a> {
                 ("proofing.ignoreInternet", Bool(prefs.ignore_internet)),
                 ("proofing.checkSpelling", Bool(view.proofing)),
                 ("proofing.markGrammar", Bool(prefs.mark_grammar)),
+                ("proofing.customDictionaryFile", Text(String::new())),
             ],
             "save" => vec![("save.removePersonalInfo", Bool(false)), ("save.removeDateTime", Bool(false))],
             "language" => vec![("language.interface", Choice(crate::i18n::AUTO.to_string())), ("language.dictionariesFolder", Text(String::new()))],
@@ -301,7 +306,6 @@ impl PreferencesModel for OptionsModel<'_> {
         use crate::StatusCount;
         use crate::scroll::ScrollSpeed;
         use crate::theme::{Animations, Appearance};
-        use wordcraft_engine::speech::{MAX_RATE, MIN_RATE};
         let app = &*self.app;
         let s = &self.strings;
         let prefs = &app.session.prefs;
@@ -356,7 +360,7 @@ impl PreferencesModel for OptionsModel<'_> {
                     Some(tl!("Personalize")),
                     vec![
                         RowSpec::new("general.userName", tl!("User name:"), RowKind::Text(&app.session.author)).enabled(!protected),
-                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)),
+                        RowSpec::new("general.initials", tl!("Initials:"), RowKind::Text(&app.session.initials)).placeholder(&s.initials_hint),
                     ],
                 ),
             ],
@@ -374,7 +378,8 @@ impl PreferencesModel for OptionsModel<'_> {
                         b("display.spaces", tl!("Spaces"), marks.spaces),
                         b("display.paragraphs", tl!("Paragraph marks"), marks.paragraphs),
                         b("display.hidden", tl!("Hidden text"), marks.hidden),
-                        b("display.allMarks", tl!("Show all formatting marks"), app.session.view.marks),
+                        b("display.allMarks", tl!("Show all formatting marks"), app.session.view.marks)
+                            .help(tl!("These marks show even when Show/Hide ¶ is off.")),
                     ],
                 ),
                 GroupSpec::new(
@@ -403,8 +408,7 @@ impl PreferencesModel for OptionsModel<'_> {
                     ],
                 ),
             ],
-        )
-        .footnote(tl!("These marks show even when Show/Hide ¶ is off."));
+        );
 
         let proofing = page_of(
             "proofing",
@@ -426,7 +430,14 @@ impl PreferencesModel for OptionsModel<'_> {
                         b("proofing.markGrammar", tl!("Mark grammar errors as you type"), prefs.mark_grammar).enabled(app.session.view.proofing),
                     ],
                 ),
-                GroupSpec::new(Some(tl!("Custom dictionary")), vec![custom("proofing.customDictionary", tl!("Custom dictionary"))]),
+                GroupSpec::new(
+                    Some(tl!("Custom dictionary")),
+                    vec![
+                        RowSpec::new("proofing.customDictionaryFile", tl!("Dictionary file:"), RowKind::Custom)
+                            .help(tl!("A custom-word dictionary file (.dic or plain text) used in conjunction with the main dictionary. Empty uses custom-dictionary.txt.")),
+                        custom("proofing.customDictionary", tl!("Custom dictionary")),
+                    ],
+                ),
             ],
         );
 
@@ -437,7 +448,11 @@ impl PreferencesModel for OptionsModel<'_> {
                 GroupSpec::new(Some(tl!("Save documents")), {
                     // The browser can't write to the user's files, so AutoSave can't be turned on there (#176).
                     let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), app.autosave && !browser).enabled(!browser);
-                    vec![if browser { row.help(&s.autosave_reason) } else { row }]
+                    vec![row.help(if browser {
+                        &s.autosave_reason
+                    } else {
+                        tl!("AutoSave writes your changes to the file a moment after you stop typing.")
+                    })]
                 }),
                 // The open document's `file.privacyOptions` (#1062): saved with it, honoured when it is saved.
                 GroupSpec::new(
@@ -452,12 +467,12 @@ impl PreferencesModel for OptionsModel<'_> {
                             "save.removeDateTime",
                             tl!("Leave out the date and time of comments and tracked changes when saving"),
                             settings.remove_date_time,
-                        ),
+                        )
+                        .help(tl!("The document you are editing keeps the names and dates; only the saved file leaves them out.")),
                     ],
                 ),
             ],
-        )
-        .footnote(tl!("AutoSave writes your changes to the file a moment after you stop typing."));
+        );
 
         let language = page_of(
             "language",
@@ -478,11 +493,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 GroupSpec::new(
                     Some(tl!("Dictionaries")),
                     vec![
-                        RowSpec::new(
-                            "language.dictionariesFolder",
-                            tl!("Dictionaries folder:"),
-                            RowKind::Text(prefs.dictionaries_folder.as_deref().unwrap_or("")),
-                        )
+                        RowSpec::new("language.dictionariesFolder", tl!("Dictionaries folder:"), RowKind::Custom)
                         .help(tl!("Hunspell .aff and .dic files here (pl_PL, pt_BR, it_IT, hr_HR, tr_TR) are used before the system's.\nAn installed Language pack is used after this folder.")),
                         custom("language.dictionaryFiles", tl!("Dictionary files")),
                     ],
@@ -515,12 +526,7 @@ impl PreferencesModel for OptionsModel<'_> {
                 GroupSpec::new(
                     Some(tl!("Read Aloud")),
                     vec![
-                        RowSpec::new(
-                            "accessibility.readAloudSpeed",
-                            tl!("Speed"),
-                            RowKind::float(app.session.read_aloud.rate() as f64, (MIN_RATE as f64)..=(MAX_RATE as f64), 2),
-                        )
-                        .step(0.05),
+                        RowSpec::new("accessibility.readAloudSpeed", tl!("Speed"), RowKind::Custom),
                         b("accessibility.skipCitations", tl!("Skip citations & bibliography"), app.session.read_aloud.skip_citations),
                     ],
                 ),
@@ -578,12 +584,8 @@ impl PreferencesModel for OptionsModel<'_> {
             groups.push(GroupSpec::new(
                 Some(tl!("File locations")),
                 vec![
-                    RowSpec::new(
-                        "advanced.templatesFolder",
-                        tl!("User templates:"),
-                        RowKind::Text(prefs.user_templates_folder.as_deref().unwrap_or("")),
-                    )
-                    .help(tl!("File › New lists the .dotx and .dotm templates here under Personal; Save as Word Template starts here.")),
+                    RowSpec::new("advanced.templatesFolder", tl!("User templates:"), RowKind::Custom)
+                        .help(tl!("File › New lists the .dotx and .dotm templates here under Personal; Save as Word Template starts here.")),
                 ],
             ));
         }
@@ -666,6 +668,10 @@ impl PreferencesModel for OptionsModel<'_> {
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
             ("save.removeDateTime", Bool(v)) => self.run("file.privacyOptions", json!({"removeDateTime": v})),
             ("language.interface", Choice(c)) => self.run("ui.language", json!({"value": c})),
+            ("proofing.customDictionaryFile", Text(t)) => {
+                let t = t.trim();
+                self.options(json!({"customDictionary": if t.is_empty() { "auto" } else { t }}));
+            }
             ("language.dictionariesFolder", Text(t)) => {
                 let t = t.trim();
                 self.options(json!({"dictionariesFolder": if t.is_empty() { "auto" } else { t }}));
@@ -693,39 +699,47 @@ impl PreferencesModel for OptionsModel<'_> {
         }
     }
 
-    fn custom_row(&mut self, ui: &mut Ui, key: &str) {
+    fn custom_row(&mut self, ui: &mut Ui, key: &str) -> bool {
         match key {
             "general.defaultApp" => default_app_row(self.app, ui),
-            "proofing.autoCorrect" => {
-                if Button::new(tl!("AutoCorrect Options")).show(ui).clicked() {
-                    self.run("tools.autocorrect", json!({}));
-                }
+            "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
+            "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
+            "language.dictionariesFolder" => {
+                let saved = self.app.session.prefs.dictionaries_folder.clone().unwrap_or_default();
+                self.folder_row(ui, key, tl!("Dictionaries folder:"), saved, tl!("Not set: the system's usual places").to_string())
+            }
+            "advanced.templatesFolder" => {
+                let saved = self.app.session.prefs.user_templates_folder.clone().unwrap_or_default();
+                let default = self.app.services.templates_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
+                self.folder_row(ui, key, tl!("User templates:"), saved, default.unwrap_or_else(|| tl!("Not set").to_string()))
             }
             "proofing.customDictionary" => self.custom_dictionary(ui),
             "language.proofingLanguage" => {
                 Text::new(self.strings.proofing_language.clone()).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+                false
             }
             // PLAN: assumed `your_languages(app: &mut WordApp, ui: &mut Ui)` (chrome-w12)
-            "language.yourLanguages" => crate::language_packs::your_languages(self.app, ui),
-            "language.dictionaryFiles" => dictionary_files(ui),
-            "advanced.customizeKeyboard" => {
-                if Button::new(tl!("Customize…")).show(ui).clicked() {
-                    self.run("tools.customizeKeyboard", json!({}));
-                }
+            "language.yourLanguages" => {
+                crate::language_packs::your_languages(self.app, ui);
+                false
             }
-            "advanced.customizeRibbon" if Button::new(tl!("Customize…")).show(ui).clicked() => {
-                self.run("tools.customizeRibbon", json!({}));
+            "language.dictionaryFiles" => {
+                dictionary_files(ui);
+                false
             }
-            _ => {}
+            "accessibility.readAloudSpeed" => self.read_aloud_speed(ui),
+            "advanced.customizeKeyboard" => self.command_button(ui, tl!("Customize…"), "tools.customizeKeyboard"),
+            "advanced.customizeRibbon" => self.command_button(ui, tl!("Customize…"), "tools.customizeRibbon"),
+            _ => false,
         }
     }
 
-    fn custom_page(&mut self, ui: &mut Ui, page: &str) {
+    fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
         if page == "agents" {
-            Text::new(tl!("Agents")).role(TypeRole::Heading).show(ui);
             Text::new(tl!("Every command is available to scripts and AI agents: run `wordcraft-cli mcp` for an MCP server, or start the app with `--control <port>` for the JSON control channel."))
                 .show(ui);
         }
+        false
     }
 
     fn reset_page(&mut self, page: &str) {
@@ -744,9 +758,87 @@ const CUSTOM_WORDS_SHOWN: u16 = 8;
 struct NewWord(String);
 
 impl OptionsModel<'_> {
+    /// The Dictionary file field. A text row reports every typed draft, and each would bind (and
+    /// later write to) whatever file the half-typed path names, so the path is committed only on
+    /// Enter or focus loss. The field is given the saved path and never writes it: the framework
+    /// holds the draft while an edit is open and drops it when the saved path changes (an agent's
+    /// `file.options`) or the page is left, so no edit open always shows the saved path.
+    /// A button that runs `command` when clicked; whether it did.
+    fn command_button(&mut self, ui: &mut Ui, label: impl Into<craft::ui::runtime::env::Label>, command: &str) -> bool {
+        let clicked = Button::new(label).show(ui).clicked();
+        if clicked {
+            self.run(command, json!({}));
+        }
+        clicked
+    }
+
+    /// The Read Aloud speed: a slider with its number, as the player's.
+    fn read_aloud_speed(&mut self, ui: &mut Ui) -> bool {
+        use wordcraft_engine::speech::{MAX_RATE, MIN_RATE};
+        let rate = f64::from(self.app.session.read_aloud.rate());
+        let out = SliderField::new(tl!("Speed"), Bind::given(rate), f64::from(MIN_RATE)..=f64::from(MAX_RATE))
+            .step(0.05)
+            .layout(SliderFieldLayout::Inline)
+            .short(true)
+            .unit(tl!("×"))
+            .show(ui);
+        // Committed, not live, so a drag doesn't restart the sentence on every frame.
+        let committed = out.edit.events.committed().copied();
+        if let Some(v) = committed {
+            self.set("accessibility.readAloudSpeed", PrefValue::Float(v));
+        }
+        committed.is_some()
+    }
+
+    /// A folder setting (v0.19.1's): the saved path or a placeholder, Apply (or Enter) saves the typed path,
+    /// Clear returns to the default. The draft follows the saved path whenever that changes.
+    fn folder_row(&mut self, ui: &mut Ui, key: &str, label: &'static str, saved: String, placeholder: String) -> bool {
+        #[derive(Clone, Default)]
+        struct Draft {
+            text: String,
+            seen: Option<String>,
+        }
+        let mut changed = false;
+        Row::new().id_salt(key).show(ui, |ui, cx| {
+            let draft = &mut cx.keep::<Draft>();
+            if draft.seen.as_deref() != Some(saved.as_str()) {
+                draft.text = saved.clone();
+                draft.seen = Some(saved.clone());
+            }
+            let out = TextField::new(label, Bind::bound(&mut draft.text)).limit(None).placeholder(placeholder.clone()).submits().show(ui);
+            let typed = draft.text.trim().to_string();
+            let differs = typed != saved;
+            let apply = Button::new(tl!("Apply")).enabled(differs).show(ui).clicked() || (out.submitted && differs);
+            let clear = Button::new(tl!("Clear")).enabled(!saved.is_empty()).show(ui).clicked();
+            if apply {
+                self.set(key, PrefValue::Text(typed));
+                changed = true;
+            } else if clear {
+                self.set(key, PrefValue::Text(String::new()));
+                draft.text.clear();
+                changed = true;
+            }
+        });
+        changed
+    }
+
+    fn custom_dictionary_file(&mut self, ui: &mut Ui) -> bool {
+        let saved = self.app.session.prefs.custom_dictionary.clone().unwrap_or_default();
+        let out = TextField::new(tl!("Dictionary file:"), Bind::given(saved)).limit(None).show(ui);
+        let committed = out.events.into_iter().find_map(|event| match event {
+            EditEvent::Commit { after, .. } => Some(after),
+            _ => None,
+        });
+        let changed = committed.is_some();
+        if let Some(path) = committed {
+            self.set("proofing.customDictionaryFile", PrefValue::Text(path));
+        }
+        changed
+    }
+
     /// The custom dictionary: the words Add to Dictionary kept, each with a Remove button, and a
     /// field to add one.
-    fn custom_dictionary(&mut self, ui: &mut Ui) {
+    fn custom_dictionary(&mut self, ui: &mut Ui) -> bool {
         let words = wordcraft_engine::proof::user_dictionary();
         if words.is_empty() {
             Text::new(tl!("No words yet. Add to Dictionary on a misspelled word puts it here.")).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
@@ -763,8 +855,10 @@ impl OptionsModel<'_> {
                 }
             })
         });
+        let mut changed = false;
         if let Some(w) = removed.take() {
             self.options(json!({"removeWords": [w]}));
+            changed = true;
         }
         // Enter or Add files the draft and clears it.
         Row::new().show(ui, |ui, cx| {
@@ -776,8 +870,10 @@ impl OptionsModel<'_> {
             if ok && (add || out.submitted) {
                 self.options(json!({"addWords": [word]}));
                 draft.clear();
+                changed = true;
             }
         });
+        changed
     }
 }
 
@@ -815,6 +911,8 @@ fn language_name(lang: wordcraft_engine::proof::ProofLang) -> &'static str {
         ProofLang::EsMx => tl!("Spanish (Mexico)"),
         ProofLang::Es419 => tl!("Spanish (Latin America)"),
         ProofLang::EsUy => tl!("Spanish (Uruguay)"),
+        ProofLang::Gu => tl!("Gujarati"),
+        ProofLang::Hi => tl!("Hindi"),
         // English uses its bundled word list; Bulgarian and German have no dictionary yet.
         ProofLang::En
         | ProofLang::EnGb
@@ -831,7 +929,7 @@ fn language_name(lang: wordcraft_engine::proof::ProofLang) -> &'static str {
 /// the host can (`Services::make_default_app`: Windows opens Default apps, Linux and BSD use
 /// `xdg-mime`); macOS shows how to do it in Finder, the web shows nothing.
 #[cfg(not(target_arch = "wasm32"))]
-fn default_app_row(app: &mut WordApp, ui: &mut Ui) {
+fn default_app_row(app: &mut WordApp, ui: &mut Ui) -> bool {
     if app.services.make_default_app.is_some() {
         let hint = if cfg!(target_os = "windows") {
             tl!("Opens Settings › Default apps, where you choose WordCraft for .docx and the other document types.")
@@ -842,6 +940,7 @@ fn default_app_row(app: &mut WordApp, ui: &mut Ui) {
         // Only a person's click changes system defaults: an automation client's pass does not.
         if clicked && !WindowHost::of(ui.ctx()).injected_pass() {
             let _ = app.make_default_app();
+            return true;
         }
     } else if cfg!(target_os = "macos") {
         Text::new(tl!("To open Word documents with WordCraft by default: select one in Finder, choose File › Get Info, pick WordCraft under Open with, then click Change All."))
@@ -849,11 +948,14 @@ fn default_app_row(app: &mut WordApp, ui: &mut Ui) {
             .shade(Shade::Faint)
             .show(ui);
     }
+    false
 }
 
 /// The web has no system default apps to change: nothing to show.
 #[cfg(target_arch = "wasm32")]
-fn default_app_row(_app: &mut WordApp, _ui: &mut Ui) {}
+fn default_app_row(_app: &mut WordApp, _ui: &mut Ui) -> bool {
+    false
+}
 
 /// The Options page.
 pub fn page(app: &mut WordApp, ui: &mut Ui) {

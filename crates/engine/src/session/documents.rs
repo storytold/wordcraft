@@ -256,6 +256,7 @@ impl Session {
             // Names the document it belongs to, so it never applies to another one.
             review_style: _,
             user_dict_path: _,
+            default_user_dict_path: _,
             clipboard: _,
             clipboard_text: _,
             clipboard_html: _,
@@ -287,6 +288,7 @@ impl Session {
             last_highlight: _,
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
+            format_state: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
