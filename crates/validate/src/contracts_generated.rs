@@ -8,6 +8,7 @@ pub(crate) const PACKAGE_ABSENCE_RULES: &[&str] = &[
     "ID-COMMENT-REF",
     "NOTE-PR-DANGLING",
     "NOTE-PR-LISTING",
+    "NOTE-PR-MISSING-PART",
     "NUM-DANGLING",
     "PKG-NO-CONTENT-TYPES",
     "PKG-NO-MAIN",

@@ -14,5 +14,6 @@ mod round21_recording;
 mod round22;
 mod round23;
 mod selected_sources;
+mod settings_notes;
 mod validate;
 mod whole_surface;

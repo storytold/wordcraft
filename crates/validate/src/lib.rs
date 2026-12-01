@@ -482,6 +482,9 @@ pub(crate) const NOTE_PR_LISTING: RuleSpec = RuleSpec { id: "NOTE-PR-LISTING", s
 /// rejecting such a listing; it is dead configuration, reported at the
 /// lowest grade.
 pub(crate) const NOTE_PR_DANGLING: RuleSpec = RuleSpec { id: "NOTE-PR-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
+/// `NOTE-PR-MISSING-PART`: settings lists a footnote or endnote and the owner reaches no notes
+/// part of that family. Word for Windows refused both shapes in control-gated batches 24–25 (#8262).
+pub(crate) const NOTE_PR_MISSING_PART: RuleSpec = RuleSpec { id: "NOTE-PR-MISSING-PART", severity: Severity::Error, evidence: Evidence::Observed };
 /// `STRUCT-DELTEXT`: a `w:t` inside `w:del`, or a `w:delText` outside one. Observed (web): lenient
 /// recovery, the text renders as a tracked deletion anyway, so Warning.
 pub(crate) const STRUCT_DELTEXT: RuleSpec = RuleSpec { id: "STRUCT-DELTEXT", severity: Severity::Warning, evidence: Evidence::Observed };
@@ -520,6 +523,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     MOVE_RANGE_COUNT,
     NOTE_PR_LISTING,
     NOTE_PR_DANGLING,
+    NOTE_PR_MISSING_PART,
     PROTECTION_PASSWORD,
     HEADERSOURCE_PRESENT,
     CONTENTPART_TYPE,
@@ -1253,6 +1257,7 @@ struct PartFacts {
     exemptions: Observed<Vec<RelId>>,
     facts: scan::StoryFacts,
     listings: (Observed<Vec<(DecimalId, String)>>, Observed<Vec<(DecimalId, String)>>),
+    note_references: Option<[bool; 2]>,
     special_notes: Observed<Vec<(String, DecimalId, bool, String)>>,
 }
 impl PartFacts {
@@ -1264,6 +1269,7 @@ impl PartFacts {
         note_role_known: bool,
         references_complete: bool,
         drawing_refs_complete: bool,
+        note_references: Option<[bool; 2]>,
     ) -> Self {
         observation_contract! {
             rules: "-";
@@ -1288,6 +1294,7 @@ impl PartFacts {
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
+            note_references,
             special_notes: Observed::with_status(Vec::new(), note_status),
         }
     }
@@ -1536,7 +1543,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                scanned.syntax_complete,
+                !role.conflicting(),
+                references_complete,
+                drawing_refs_complete,
+                scanned.note_references,
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -1849,7 +1864,7 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
 /// Word for the web loads them, but Word for Mac wedged on the same shape (batch Mac-2).
 fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
-        rules: "NOTE-PR-DANGLING,NOTE-PR-LISTING";
+        rules: "NOTE-PR-DANGLING,NOTE-PR-LISTING,NOTE-PR-MISSING-PART";
         collections: "field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
@@ -1862,6 +1877,7 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 
     acc.ran("NOTE-PR-LISTING");
     acc.ran("NOTE-PR-DANGLING");
+    acc.ran("NOTE-PR-MISSING-PART");
     let owner_map = &xml.graph;
     let roles = story_roles(pkg);
     for (index, owner) in owner_scopes(pkg).iter().enumerate() {
@@ -1921,6 +1937,9 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             acc.note(format!("the footnotePr/endnotePr listings for {} could not be fully joined (ownership, declarations, or source facts were not fully examined)", owner.root().unwrap_or("the package")));
             acc.set_incomplete();
         }
+        if let (Some(root), [Resolution::One(settings), footnotes, endnotes]) = (owner.root(), selected) {
+            check_settings_note_parts(xml, root, settings, [footnotes, endnotes], forward_ok, acc);
+        }
         check_owner_note_pr(
             xml,
             owner_map,
@@ -1944,6 +1963,44 @@ fn check_note_pr(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     {
         acc.note("the footnotePr/endnotePr join skipped facts whose document ownership could not be established".to_string());
         acc.set_incomplete();
+    }
+}
+
+/// A settings reference requires an established notes part of the corresponding family.
+fn check_settings_note_parts(
+    xml: &XmlScan,
+    owner: &str,
+    settings: &package::Entry,
+    notes: [Resolution<&package::Entry>; 2],
+    settings_complete: [bool; 2],
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "NOTE-PR-MISSING-PART";
+        collections: "field.parts*1";
+        scope: "one established owner's settings and its own official footnotes and endnotes relationship targets";
+        loss: "settings syntax, namespace or listing source incomplete; skipped AlternateContent; notes part identity or relationship discovery unavailable or ambiguous";
+        fallback: "require a complete settings observation and established absence of that note family; report Incomplete for withheld comparisons through local coverage or the caller";
+        package_loss: "NOTE-PR-MISSING-PART";
+    }
+
+    let missing = [matches!(notes[0], Resolution::Absent), matches!(notes[1], Resolution::Absent)];
+    if !missing.into_iter().zip(settings_complete).any(|(absent, complete)| absent && complete) {
+        return;
+    }
+    let Some(references) = xml.parts.get(&PartId::new(&settings.name)).and_then(|part| part.note_references) else {
+        acc.note(format!("the note references in {} were not fully examined because mc:AlternateContent was skipped", settings.name));
+        acc.set_incomplete();
+        return;
+    };
+    for (index, note) in ["footnote", "endnote"].into_iter().enumerate() {
+        if missing[index] && settings_complete[index] && references[index] {
+            acc.add(
+                "NOTE-PR-MISSING-PART",
+                Some(settings.name.clone()),
+                format!("w:{note}Pr in {} contains a w:{note} reference, but {owner} has no related {note}s part", settings.name),
+            );
+        }
     }
 }
 

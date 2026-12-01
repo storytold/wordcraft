@@ -80,6 +80,7 @@ const ALL_CHECKS: &[&str] = &[
     "CUSTOMXML-SCHEMA",
     "NOTE-PR-LISTING",
     "NOTE-PR-DANGLING",
+    "NOTE-PR-MISSING-PART",
     "MEDIA-MAGIC",
 ];
 
