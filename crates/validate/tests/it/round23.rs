@@ -1,8 +1,9 @@
 //! Round 23 regressions adapted from the confirmation rerun-2 fixtures.
 //! Independent STORED builder; all verdicts go through public `validate_bytes`.
 
+use crate::validate_bytes;
 use std::io::{Cursor, Write};
-use wordcraft_validate::{Report, Verdict, validate_bytes};
+use wordcraft_validate::{Report, Verdict};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 

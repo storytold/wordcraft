@@ -3,9 +3,10 @@
 #[path = "../common/raw_zip.rs"]
 mod raw_zip;
 use crate::common::*;
+use crate::{validate_bytes, validate_path};
 use raw_zip::Record;
 use std::io::{Cursor, Write};
-use wordcraft_validate::{Report, Severity, Verdict, validate_bytes, validate_path};
+use wordcraft_validate::{Report, Severity, Verdict};
 
 // Deflated payloads from ZipWriter; unique placeholders let it write records that will collapse.
 fn zipit(records: &[Record]) -> Vec<u8> {
