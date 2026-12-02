@@ -874,6 +874,52 @@ fn parse_jobs_validates_bounds_and_duplicates() {
     assert!(parse_jobs(&args(&["--jobs", "1", "--jobs", "2", "a.docx"])).is_err());
 }
 
+/// Omitting `--jobs` applies the four-worker default cap, whereas an explicit `--jobs N` overrides
+/// that cap and is still bounded by the number of collected files.
+#[test]
+fn explicit_jobs_overrides_default_cap_and_remains_bounded_by_file_count() {
+    let default_explicit = parse_jobs(&args(&["a.docx", "b.docx"])).unwrap();
+    let default_jobs = resolve_batch_jobs(default_explicit, || 16);
+    assert_eq!(default_jobs, VALIDATE_MAX_DEFAULT_JOBS);
+
+    let override_explicit = parse_jobs(&args(&["--jobs", "8", "a.docx"])).unwrap();
+    assert_eq!(override_explicit, Some(8));
+    let override_jobs = resolve_batch_jobs(override_explicit, || 2);
+    assert_eq!(override_jobs, 8);
+    assert!(override_jobs > VALIDATE_MAX_DEFAULT_JOBS);
+
+    // Pin actual worker spawning against 6 collected files:
+    // - default (4 workers): spawns index 3 (4th worker), does not spawn index 4 (5th worker).
+    // - explicit --jobs 8: spawns past the 4-worker default cap up to index 5 (6th worker), and
+    //   stops at the 6-file bound without spawning index 6 (7th worker).
+    let scratch = Scratch::new("batch-jobs-contract");
+    let file = scratch.0.join("one.docx");
+    std::fs::write(&file, b"x").unwrap();
+    let operands = vec![file; 6];
+
+    let mut out = Vec::new();
+    assert_eq!(
+        run_validate_batch_to(&operands, default_jobs, false, false, false, &mut out, Some(VALIDATE_MAX_DEFAULT_JOBS - 1)),
+        Err(Failure::Status(3))
+    );
+    assert!(out.is_empty());
+
+    out.clear();
+    assert_eq!(
+        run_validate_batch_to(&operands, default_jobs, false, false, false, &mut out, Some(VALIDATE_MAX_DEFAULT_JOBS)),
+        Err(Failure::Status(1))
+    );
+    assert!(!out.is_empty());
+
+    out.clear();
+    assert_eq!(run_validate_batch_to(&operands, override_jobs, false, false, false, &mut out, Some(5)), Err(Failure::Status(3)));
+    assert!(out.is_empty());
+
+    out.clear();
+    assert_eq!(run_validate_batch_to(&operands, override_jobs, false, false, false, &mut out, Some(6)), Err(Failure::Status(1)));
+    assert!(!out.is_empty());
+}
+
 /// Batch operands: directories expand recursively for `*.docx` (case-insensitive), regular files
 /// stay as-is, missing operands become per-file error outcomes, and the work list is sorted.
 #[test]

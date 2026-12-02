@@ -973,7 +973,7 @@ fn run_validate(operands: &[PathBuf], rest: &[String]) -> Result<(), Failure> {
     if !batch {
         return run_validate_single(&operands[0], rest);
     }
-    run_validate_batch(operands, jobs.unwrap_or_else(default_jobs), rest)
+    run_validate_batch(operands, resolve_batch_jobs(jobs, available_cores), rest)
 }
 
 /// Parse `--jobs N`: a single positive worker-pool bound.
@@ -994,9 +994,15 @@ fn default_jobs_for(cores: usize) -> usize {
     cores.clamp(1, VALIDATE_MAX_DEFAULT_JOBS)
 }
 
-/// Default batch pool size for this host.
-fn default_jobs() -> usize {
-    default_jobs_for(std::thread::available_parallelism().map_or(VALIDATE_MAX_DEFAULT_JOBS, |n| n.get()))
+/// Host logical core count for default batch concurrency (falls back to `VALIDATE_MAX_DEFAULT_JOBS`).
+fn available_cores() -> usize {
+    std::thread::available_parallelism().map_or(VALIDATE_MAX_DEFAULT_JOBS, |n| n.get())
+}
+
+/// Resolve batch concurrency: an explicit `--jobs N` overrides the four-worker default cap; when
+/// omitted, default concurrency is `default_jobs_for(default_cores())`.
+fn resolve_batch_jobs(explicit: Option<usize>, default_cores: impl FnOnce() -> usize) -> usize {
+    explicit.unwrap_or_else(|| default_jobs_for(default_cores()))
 }
 
 /// The original single-file `validate` behaviour, byte-for-byte unchanged.
