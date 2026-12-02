@@ -445,7 +445,8 @@ fn xml_doctype_package_relationships_evidence_uses_the_relationships_role() {
     for (declaration, severity, evidence) in [
         (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Severity::Error, Evidence::Observed),
         (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Severity::Error, Evidence::Observed),
-        ("<!DOCTYPE Relationships SYSTEM 'wordcraft-test.dtd'>", Severity::Warning, Evidence::ByConstruction),
+        ("<!DOCTYPE Relationships SYSTEM 'wordcraft-test.dtd'>", Severity::Error, Evidence::Observed),
+        ("<!DOCTYPE Relationships>", Severity::Warning, Evidence::ByConstruction),
     ] {
         let mut doc = Doc::minimal();
         doc.add_with_override(part, CT_STYLES, with_doctype(original.clone(), declaration));
@@ -571,6 +572,444 @@ fn xml_doctype_external_identifier_in_xhtml_altchunk_warns() {
     let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
     assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     assert_eq!(report.findings.len(), 1, "{report:?}");
+}
+
+#[test]
+fn xml_doctype_batch1_part_roles_grade_error_observed_in_attlist_and_external() {
+    const CT_CORE_PROPS: &str = "application/vnd.openxmlformats-package.core-properties+xml";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let cases = [
+        ("word/header1.xml", CT_HEADER, "w:hdr", format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#)),
+        ("word/footer1.xml", CT_FOOTER, "w:ftr", format!(r#"<w:ftr xmlns:w="{W_NS}"><w:p/></w:ftr>"#)),
+        ("word/footnotes.xml", CT_FOOTNOTES, "w:footnotes", format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#)),
+        ("word/endnotes.xml", CT_ENDNOTES, "w:endnotes", format!(r#"<w:endnotes xmlns:w="{W_NS}"/>"#)),
+        ("word/comments.xml", CT_COMMENTS, "w:comments", format!(r#"<w:comments xmlns:w="{W_NS}"/>"#)),
+        ("word/glossary/document.xml", CT_GLOSSARY, "w:glossaryDocument", format!(r#"<w:glossaryDocument xmlns:w="{W_NS}"/>"#)),
+        (
+            "word/charts/chart1.xml",
+            CT_CHART,
+            "c:chartSpace",
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#.into(),
+        ),
+        (
+            "docProps/core.xml",
+            CT_CORE_PROPS,
+            "cp:coreProperties",
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#.into(),
+        ),
+    ];
+    for (part, content_type, root, xml) in cases {
+        for (declaration, verdict, severity, evidence) in [
+            (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::Observed),
+            (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::Observed),
+            (format!("<!DOCTYPE {root}>"), Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+        ] {
+            let mut doc = Doc::minimal();
+            doc.add_with_override(part, content_type, format!("{declaration}{xml}"));
+            let report = validate(&doc);
+            assert_eq!(report.verdict, verdict, "{part} ({declaration}): {report:?}");
+            let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+            assert_eq!((finding.severity, finding.evidence), (severity, evidence), "{part} ({declaration})");
+        }
+    }
+
+    // Custom XML item part is identified via a customXml relationship target.
+    for (declaration, verdict, severity, evidence) in [
+        (r#"<!DOCTYPE item [<!ATTLIST item probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+        (r#"<!DOCTYPE item SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+        ("<!DOCTYPE item>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+    ] {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rCx" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+        doc.add_with_override("customXml/item1.xml", "application/xml", format!("{declaration}<item/>"));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, verdict, "customXml/item1.xml ({declaration}): {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("customXml/item1.xml"));
+        assert_eq!((finding.severity, finding.evidence), (severity, evidence), "customXml/item1.xml ({declaration})");
+    }
+}
+
+#[test]
+fn xml_doctype_batch2a_part_roles_grade_error_observed_in_attlist_and_external() {
+    let cases = [
+        ("word/commentsExtended.xml", CT_COMMENTS_EXT, "w15:commentsEx", format!(r#"<w15:commentsEx xmlns:w15="{W15_NS}"/>"#)),
+        ("word/commentsIds.xml", CT_COMMENTS_IDS, "w16cid:commentsIds", format!(r#"<w16cid:commentsIds xmlns:w16cid="{W16CID_NS}"/>"#)),
+        ("word/people.xml", CT_PEOPLE, "w15:people", format!(r#"<w15:people xmlns:w15="{W15_NS}"/>"#)),
+        (
+            "docMetadata/LabelInfo.xml",
+            "application/vnd.ms-office.classificationlabels+xml",
+            "clbl:labelList",
+            r#"<clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>"#.into(),
+        ),
+        (
+            "word/webextensions/webextension1.xml",
+            "application/vnd.ms-office.webextension+xml",
+            "we:webextension",
+            r#"<we:webextension xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11"/>"#.into(),
+        ),
+    ];
+    for (part, content_type, root, xml) in cases {
+        for (declaration, verdict, severity, evidence) in [
+            (format!(r#"<!DOCTYPE {root} [<!ATTLIST {root} probe CDATA #IMPLIED>]>"#), Verdict::Fail, Severity::Error, Evidence::Observed),
+            (format!(r#"<!DOCTYPE {root} SYSTEM "wordcraft-test.dtd">"#), Verdict::Fail, Severity::Error, Evidence::Observed),
+            (format!("<!DOCTYPE {root}>"), Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+        ] {
+            let mut doc = Doc::minimal();
+            doc.add_with_override(part, content_type, format!("{declaration}{xml}"));
+            let report = validate(&doc);
+            assert_eq!(report.verdict, verdict, "{part} ({declaration}): {report:?}");
+            let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+            assert_eq!((finding.severity, finding.evidence), (severity, evidence), "{part} ({declaration})");
+        }
+    }
+}
+
+#[test]
+fn xml_doctype_batch2b_diagram_data_grades_error_observed_while_definitions_warn() {
+    let ns = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+    let data_part = "word/diagrams/data1.xml";
+    let data_ct = "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml";
+    for (declaration, verdict, severity, evidence) in [
+        (r#"<!DOCTYPE dgm:dataModel [<!ATTLIST dgm:dataModel probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+        (r#"<!DOCTYPE dgm:dataModel SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+        ("<!DOCTYPE dgm:dataModel>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+    ] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(data_part, data_ct, format!(r#"{declaration}<dgm:dataModel xmlns:dgm="{ns}"/>"#));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, verdict, "{data_part} ({declaration}): {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(data_part));
+        assert_eq!((finding.severity, finding.evidence), (severity, evidence), "{data_part} ({declaration})");
+    }
+
+    // Batch 2b measured external SYSTEM form tolerated on Windows and web for all three diagram definitions (external PUBLIC is unmeasured and remains Warning/ByConstruction).
+    for (part, root, kind) in [
+        ("word/diagrams/layout1.xml", "layoutDef", "diagramLayout"),
+        ("word/diagrams/colors1.xml", "colorsDef", "diagramColors"),
+        ("word/diagrams/quickStyle1.xml", "styleDef", "diagramStyle"),
+    ] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(
+            part,
+            &format!("application/vnd.openxmlformats-officedocument.drawingml.{kind}+xml"),
+            format!(r#"<!DOCTYPE dgm:{root} SYSTEM "wordcraft-test.dtd"><dgm:{root} xmlns:dgm="{ns}"/>"#),
+        );
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{part}: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{part}");
+    }
+}
+
+#[test]
+fn xml_doctype_batch2a_story_owner_rels_grade_error_observed_in_attlist_and_external() {
+    let cases = [
+        ("word/header1.xml", "word/_rels/header1.xml.rels", CT_HEADER, format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#)),
+        ("word/footer1.xml", "word/_rels/footer1.xml.rels", CT_FOOTER, format!(r#"<w:ftr xmlns:w="{W_NS}"><w:p/></w:ftr>"#)),
+        ("word/endnotes.xml", "word/_rels/endnotes.xml.rels", CT_ENDNOTES, format!(r#"<w:endnotes xmlns:w="{W_NS}"/>"#)),
+        ("word/comments.xml", "word/_rels/comments.xml.rels", CT_COMMENTS, format!(r#"<w:comments xmlns:w="{W_NS}"/>"#)),
+    ];
+    for (owner, rels_part, owner_ct, owner_xml) in cases {
+        for (declaration, verdict, severity, evidence) in [
+            (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+            (r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#, Verdict::Fail, Severity::Error, Evidence::Observed),
+            ("<!DOCTYPE Relationships>", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
+        ] {
+            let mut doc = Doc::minimal();
+            doc.add_with_override(owner, owner_ct, owner_xml.clone());
+            doc.set(rels_part, with_doctype(rels_xml(""), declaration));
+            let report = validate(&doc);
+            assert_eq!(report.verdict, verdict, "{rels_part} ({declaration}): {report:?}");
+            let finding = assert_finding(&report, "XML-DOCTYPE", Some(rels_part));
+            assert_eq!((finding.severity, finding.evidence), (severity, evidence), "{rels_part} ({declaration})");
+        }
+    }
+}
+
+#[test]
+fn xml_doctype_batch2a_external_rels_grade_error_observed_and_unmoved_cells_hold() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let external = r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#;
+    let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
+
+    // Package rels (_rels/.rels): external moves to Error/Observed.
+    {
+        let mut doc = Doc::minimal();
+        let original = doc.get("_rels/.rels").to_vec();
+        doc.set("_rels/.rels", with_doctype(original, external));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("_rels/.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+
+    // Main-document rels: external moves to Error/Observed; ATTLIST remains Warning/ByConstruction.
+    for (declaration, verdict, severity, evidence) in
+        [(external, Verdict::Fail, Severity::Error, Evidence::Observed), (attlist, Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction)]
+    {
+        let mut doc = Doc::minimal();
+        doc.set("word/_rels/document.xml.rels", with_doctype(rels_xml(""), declaration));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, verdict, "word/_rels/document.xml.rels ({declaration}): {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/document.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (severity, evidence));
+    }
+
+    // Custom XML item rels: external moves to Error/Observed.
+    {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rCx" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+        doc.add_with_override("customXml/item1.xml", "application/xml", "<item/>");
+        doc.set("customXml/_rels/item1.xml.rels", with_doctype(rels_xml(""), external));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("customXml/_rels/item1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+
+    // Chart-owner rels: external moves to Error/Observed; ATTLIST remains Error/Observed (already measured in 2026-11-22–23).
+    for declaration in [external, attlist] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(
+            "word/charts/chart1.xml",
+            CT_CHART,
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#,
+        );
+        doc.set("word/charts/_rels/chart1.xml.rels", with_doctype(rels_xml(""), declaration));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "chart rels ({declaration}): {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/charts/_rels/chart1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+
+    // Footnotes-owner rels: external moves to Error/Observed; ATTLIST stays Warning/ByConstruction (measured tolerated).
+    for (declaration, verdict, severity, evidence) in
+        [(external, Verdict::Fail, Severity::Error, Evidence::Observed), (attlist, Verdict::Incomplete, Severity::Warning, Evidence::ByConstruction)]
+    {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rFn" Type="{REL_NS}/footnotes" Target="footnotes.xml"/>"#));
+        doc.add_with_override("word/footnotes.xml", CT_FOOTNOTES, format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
+        doc.set("word/_rels/footnotes.xml.rels", with_doctype(rels_xml(""), declaration));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, verdict, "footnotes rels ({declaration}): {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/footnotes.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (severity, evidence));
+    }
+}
+
+#[test]
+fn xml_doctype_ownerless_rels_grade_warning_by_construction() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
+    let external = r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#;
+
+    // Orphan header Override without a `word/header1.xml` entry must not supply observed owner evidence.
+    for declaration in [attlist, external] {
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{declaration}");
+    }
+
+    // Orphan chart Override without a `word/charts/chart1.xml` entry must not supply observed owner evidence.
+    {
+        let mut doc = Doc::minimal();
+        doc.set("[Content_Types].xml", content_types_xml(&[], &[("/word/charts/chart1.xml", CT_CHART)]));
+        doc.set("word/charts/_rels/chart1.xml.rels", with_doctype(rels_xml(""), external));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/charts/_rels/chart1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    // Dangling customXml relationship target without a `customXml/item1.xml` entry must not supply observed owner evidence.
+    {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rCx" Type="{REL_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+        doc.set("customXml/_rels/item1.xml.rels", with_doctype(rels_xml(""), external));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("customXml/_rels/item1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+}
+
+#[test]
+fn xml_doctype_ambiguous_rels_owner_grades_warning_by_construction() {
+    let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
+    let external = r#"<!DOCTYPE Relationships SYSTEM "wordcraft-test.dtd">"#;
+    let header_xml = format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#);
+
+    // Case-colliding header owner entries are not uniquely resolved.
+    for declaration in [attlist, external] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
+        doc.set("word/Header1.xml", header_xml.clone());
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
+        let report = validate(&doc);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "case collision: {declaration}");
+    }
+
+    // Duplicate ZIP archive records for the header owner collapse its identity and are not uniquely resolved.
+    for declaration in [attlist, external] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
+        doc.set("word/header2.xml", header_xml.clone());
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
+        let zip = replace_all(&doc.build(), b"word/header2.xml", b"word/header1.xml");
+        let report = validate_bytes(&zip);
+        assert_finding(&report, "PKG-DUP-ENTRY", None);
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction), "duplicate entry: {declaration}");
+    }
+}
+
+#[test]
+fn xml_doctype_incomplete_identity_rels_owner_grades_warning_by_construction() {
+    let attlist = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]>"#;
+    let header_xml = format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#);
+
+    // An unexplained directory-record residual (triggered here by `word/pad.xml` alongside
+    // `/word/pad.xml`) leaves package entry-identity discovery incomplete (`identity_incomplete`),
+    // so a single visible header entry must not supply Error/Observed owner evidence.
+    let mut doc = Doc::minimal();
+    doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
+    doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), attlist));
+    doc.set("word/pad.xml", "<pad/>");
+    doc.set("xword/pad.xml", "<pad/>");
+    let incomplete_zip = replace_all(&doc.build(), b"xword/pad.xml", b"/word/pad.xml");
+    let report = validate_bytes(&incomplete_zip);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("unaccounted records were not examined")),
+        "expected unexplained directory residual note: {:?}",
+        report.coverage_notes
+    );
+    let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+    assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+    // Control: the same shape without the unexplained residual has complete discovery and grades Error/Observed.
+    let report = validate(&doc);
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+    assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+}
+
+#[test]
+fn xml_doctype_classificationlabels_external_public_warns_while_system_errors() {
+    let part = "docMetadata/LabelInfo.xml";
+    let content_type = "application/vnd.ms-office.classificationlabels+xml";
+    let xml = r#"<clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>"#;
+
+    // Batch 3 (#7735, 2026-11-28): PUBLIC is tolerated on both Windows and web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(
+            part,
+            content_type,
+            format!(r#"<!DOCTYPE clbl:labelList PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">{xml}"#),
+        );
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{part} PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    // Batch 2a (#7735, 2026-11-28): SYSTEM is refused on Word for the web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(part, content_type, format!(r#"<!DOCTYPE clbl:labelList SYSTEM "wordcraft-test.dtd">{xml}"#));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{part} SYSTEM: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+}
+
+#[test]
+fn xml_doctype_webextension_external_public_warns_while_system_errors() {
+    let part = "word/webextensions/webextension1.xml";
+    let content_type = "application/vnd.ms-office.webextension+xml";
+    let xml = r#"<we:webextension xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11"/>"#;
+
+    // Batch 3 (#7735, 2026-11-28): PUBLIC is tolerated on both Windows and web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(
+            part,
+            content_type,
+            format!(r#"<!DOCTYPE we:webextension PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">{xml}"#),
+        );
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "{part} PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    // Batch 2a (#7735, 2026-11-28): SYSTEM is refused on Word for the web.
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(part, content_type, format!(r#"<!DOCTYPE we:webextension SYSTEM "wordcraft-test.dtd">{xml}"#));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{part} SYSTEM: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+}
+
+#[test]
+fn xml_doctype_other_promoted_external_public_cells_grade_error_observed() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let rels_public = r#"<!DOCTYPE Relationships PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">"#;
+
+    // Other promoted part roles retain Error/Observed under PUBLIC syntax (batch 3).
+    for (part, content_type, root, xml) in [
+        ("word/header1.xml", CT_HEADER, "w:hdr", format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#)),
+        ("word/commentsExtended.xml", CT_COMMENTS_EXT, "w15:commentsEx", format!(r#"<w15:commentsEx xmlns:w15="{W15_NS}"/>"#)),
+        (
+            "word/diagrams/data1.xml",
+            "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+            "dgm:dataModel",
+            r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>"#.into(),
+        ),
+    ] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override(part, content_type, format!(r#"<!DOCTYPE {root} PUBLIC "-//WordCraft//DTD Test//EN" "wordcraft-test.dtd">{xml}"#));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "{part} PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{part} PUBLIC");
+    }
+
+    // Promoted relationships External PUBLIC cases retain Error/Observed (batch 3).
+    {
+        let mut doc = Doc::minimal();
+        let original = doc.get("_rels/.rels").to_vec();
+        doc.set("_rels/.rels", with_doctype(original, rels_public));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "_rels/.rels PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("_rels/.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+    {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("word/header1.xml", CT_HEADER, format!(r#"<w:hdr xmlns:w="{W_NS}"><w:p/></w:hdr>"#));
+        doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), rels_public));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "header rels PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/header1.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
+    {
+        let mut doc = Doc::minimal();
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rFn" Type="{REL_NS}/footnotes" Target="footnotes.xml"/>"#));
+        doc.add_with_override("word/footnotes.xml", CT_FOOTNOTES, format!(r#"<w:footnotes xmlns:w="{W_NS}"/>"#));
+        doc.set("word/_rels/footnotes.xml.rels", with_doctype(rels_xml(""), rels_public));
+        let report = validate(&doc);
+        assert_eq!(report.verdict, Verdict::Fail, "footnotes rels PUBLIC: {report:?}");
+        let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/_rels/footnotes.xml.rels"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+    }
 }
 
 #[test]

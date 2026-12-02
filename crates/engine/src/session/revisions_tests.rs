@@ -35,10 +35,12 @@ fn continuous_revision_deletions_ignore_clock_seconds_and_keep_direction_boundar
         run(&mut s, command, json!({}));
         let date = "2000-01-01T00:00:00Z".to_string();
         s.doc.revisions[0].date = date.clone();
+        s.doc.revisions[0].date_utc = Some(date.clone());
         run(&mut s, command, json!({}));
         run(&mut s, command, json!({}));
         assert_eq!(ids(&s, RevisionKind::Delete), [0], "{command}");
         assert_eq!(s.doc.revisions[0].date, date);
+        assert_eq!(s.doc.revisions[0].instant(), date);
         run(&mut s, "review.rejectAll", json!({}));
         assert_eq!(text(&s), "abc中文");
     }
@@ -232,7 +234,8 @@ fn continuous_revision_json_and_docx_destroy_reopen_edit_save() {
     for docx in [false, true] {
         let mut s = tracked("");
         insert(&mut s, "是吗");
-        s.doc.revisions[0].date = "2000-01-01T00:00:00Z".into();
+        s.doc.revisions[0].date = "2000-01-01T08:00:00Z".into();
+        s.doc.revisions[0].date_utc = Some("2000-01-01T00:00:00Z".into());
         insert(&mut s, "？我总觉得有点问题");
         let expected = text(&s);
         let date = s.doc.revisions[0].date.clone();
@@ -245,6 +248,7 @@ fn continuous_revision_json_and_docx_destroy_reopen_edit_save() {
         assert_eq!(ids(&reopened, RevisionKind::Insert).len(), 1);
         assert_eq!(reopened.doc.revisions[0].author, "Alice");
         assert_eq!(reopened.doc.revisions[0].date, date);
+        assert_eq!(reopened.doc.revisions[0].instant(), "2000-01-01T00:00:00Z");
         assert!(reopened.doc.settings.track_changes);
         reopened.sel = Selection::caret(Pos::body(0, expected.len()));
         insert(&mut reopened, "，继续");

@@ -1,7 +1,7 @@
 //! Revision allocation for an edit transaction (#6188). Dates describe when it began;
 //! they are not an identity and cannot split typing at the next clock second.
 
-use wordcraft_doc::{Revision, RevisionKind};
+use wordcraft_doc::RevisionKind;
 
 use super::{Selection, Session};
 
@@ -97,7 +97,7 @@ impl Session {
         {
             return i;
         }
-        self.doc.revisions.push(Revision { kind, author: self.author.clone(), date: crate::cmd::now_iso(), move_name: None });
+        self.doc.revisions.push(crate::cmd::made_revision(kind, self.author.clone(), crate::cmd::now_iso()));
         let i = self.doc.revisions.len().saturating_sub(1) as u32;
         if let Some(slot) = slot {
             *slot = Some(i);
