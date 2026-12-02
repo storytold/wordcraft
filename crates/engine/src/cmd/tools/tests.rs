@@ -3691,6 +3691,7 @@ fn compare_maps_original_revision_ranges_across_normalized_whitespace() {
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 8, &|c| c.ins = Some(0)); // covers "New     "
@@ -3722,6 +3723,7 @@ fn compare_preserves_pre_existing_formatting_revisions_on_matched_text() {
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let old_props = CharProps { bold: Some(false), ..Default::default() };
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
@@ -3758,6 +3760,7 @@ fn compare_maps_revision_ranges_across_lowercase_expansions() {
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 4, &|c| c.ins = Some(0)); // covers "i\u{0307} "
@@ -3789,6 +3792,7 @@ fn compare_deleted_token_retains_original_revision_metadata() {
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 9, &|c| c.ins = Some(0)); // covers "DeleteMe "
@@ -3937,6 +3941,7 @@ fn compare_preserves_pre_existing_props_mark_and_section_formatting_revisions() 
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let old_para_props = wordcraft_doc::ParaProps { indent_left: Some(36.0), ..Default::default() };
@@ -3996,6 +4001,7 @@ fn compare_removes_pre_existing_revisions_on_section_replacement_blocks() {
         author: "RevAuthor".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     // rev body[0] has no section, but carries a pre-existing deletion
     if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
@@ -4121,6 +4127,7 @@ fn compare_maps_revision_ranges_across_greek_final_sigma() {
         author: "Author".into(),
         date: "2026-11-11T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         // Mark "ΟΣ        " (12 bytes) as inserted
@@ -4182,6 +4189,7 @@ fn compare_preserved_revision_metadata_does_not_count_as_new_change() {
         author: "Original Author".to_string(),
         date: "2026-01-01T00:00:00Z".to_string(),
         move_name: None,
+        date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
         let _ = p.format(0, 9, &|c| c.ins = Some(0));
@@ -4213,6 +4221,7 @@ fn compare_inserted_paragraph_clears_foreign_paragraph_and_section_fmt_change() 
         author: "Foreign Author".to_string(),
         date: "2026-01-01T00:00:00Z".to_string(),
         move_name: None,
+        date_utc: None,
     });
     if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
         p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::ParaProps::default());
