@@ -436,7 +436,8 @@ impl<'e> Breaker<'e> {
                 }
                 let table_h = if matches!(self.rp.line_spacing, LineSpacing::Exactly(_)) { self.table_h } else { v.height };
                 let row = (self.top, v.height, table_h);
-                let spans = row_spans(self.exclusions, row, (sc.row_lo, self.base_right), self.tight_indent);
+                // From the row's left edge as `next_span` takes it: behind a drop cap on its lines.
+                let spans = row_spans(self.exclusions, row, (self.row_left(pl), self.base_right), self.tight_indent);
                 let current = spans
                     .as_ref()
                     .ok()
@@ -1017,7 +1018,15 @@ impl Scan {
                 }
                 self.x += w;
             }
-            _ => self.pending_tab = Some((j, stop, self.x)),
+            _ => {
+                // Its room is given as the text after it is laid out. A line scanned again (at a
+                // new height or in another span) starts that room from nothing, not from what the
+                // earlier scan gave it.
+                if let Some(c) = pl.clusters.get_mut(j) {
+                    c.adv = 0.0;
+                }
+                self.pending_tab = Some((j, stop, self.x));
+            }
         }
         if stop.leader != TabLeader::None {
             self.leaders.push((j, stop.leader));

@@ -298,7 +298,8 @@ fn multiple_spacing_uses_the_current_run_for_its_first_row_placement() {
         .unwrap();
     assert_eq!(lines.len(), 2);
     assert!((lines[0] - 72.0).abs() < 0.01, "the short first row ends before the float: {lines:?}");
-    assert!(lines[1] > 130.0, "the taller second row moves below the float: {lines:?}");
+    // The shape starts at 88 pt and is 50 pt tall.
+    assert!(lines[1] >= 138.0 - 0.01, "the taller second row moves below the float's bottom: {lines:?}");
 }
 
 #[test]
@@ -350,4 +351,58 @@ fn a_taller_measured_line_rebreaks_in_a_square_float_span_at_the_same_top() {
     assert!(height > 100.0, "the tall run makes the measured line overlap the float: {height}");
     assert!((top - 72.0).abs() < 0.01, "the line fits the open span beside the float: {top}");
     assert!(right <= 172.0, "the rebroken line fits the left span: {right}");
+}
+
+#[test]
+fn a_dropped_capitals_lines_stay_beside_it_when_a_tall_line_rebreaks_beside_a_float() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, ShapeKind, Wrap};
+    use wordcraft_doc::{CharProps, Paragraph, Pos};
+
+    crate::test_fonts();
+    let small = CharProps { font: Some("Source Sans 3".into()), size: Some(11.0), ..Default::default() };
+    // The second line, beside the dropped capital, is short; its large word makes it taller than
+    // the row its first word gave, and only that height reaches the float on the right.
+    let text = format!("Every line of this paragraph wraps around a large first letter.\nab Tall\n{}", "More text after it. ".repeat(20));
+    let mut p = Paragraph::with_text(&text, small.clone());
+    let tall = text.find("Tall").unwrap();
+    p.format(tall, tall + 4, &|c| c.size = Some(50.0)).unwrap();
+    p.mark = small;
+    p.props = wordcraft_doc::props::ParaProps {
+        space_before: Some(0.0),
+        space_after: Some(0.0),
+        drop_cap: Some(3),
+        widow_control: Some(false),
+        ..Default::default()
+    };
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 100.0,
+        h: 60.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 440.0, y: 120.0, ..Default::default() },
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 20), shape, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let pl = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { path, para, story: StoryRef::Body, .. } if path.0.len() == 1 => Some(para.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let (_, dropped, w) = pl.drop_cap.unwrap_or((0, 0, 0.0));
+    assert!(dropped >= 2 && w > 10.0, "setup: a dropped capital beside the first lines");
+    let line = &pl.lines[1];
+    assert!(line.height > 40.0 && line.right < 400.0, "setup: the tall second line is narrowed by the float: {} {}", line.height, line.right);
+    assert!(line.left >= w - 0.5, "the rebroken line starts inside the dropped capital at {}", line.left);
 }
