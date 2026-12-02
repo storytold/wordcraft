@@ -2203,3 +2203,89 @@ fn cr8303_r2_item1_candidates_qualify_per_relationships_body_in_both_load_orders
         }
     }
 }
+
+/// PR #8303 round-2 item 2 (CodeRabbit 4765717032): a reached `.rels` body whose parse returns
+/// `incomplete` (e.g., an unresolved-prefix `Relationship`) must leave the DOCTYPE reachability
+/// frontier open (withholding Warning -> Incomplete), while still walking retained edges so proven
+/// adverse roles keep `Error / Observed`; a complete-empty control and a disconnected incomplete
+/// body must keep `Warning / ByConstruction`.
+#[test]
+fn cr8303_r2_item2_incomplete_reached_rels_opens_doctype_frontier_while_empty_offgraph_and_retained_keep_grades() {
+    let ct = common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)]);
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
+    let unresolved_rel = format!(r#"<u:Relationship Id="rU" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
+    let incomplete_rels = common::rels_xml(&unresolved_rel);
+
+    // 1. Reached incomplete `word/_rels/document.xml.rels` -> withhold XML-DOCTYPE (no Warning downgrade).
+    let r_incomplete = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), incomplete_rels.clone()),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ]));
+    assert!(
+        !r_incomplete.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
+        "incomplete reached .rels must withhold XML-DOCTYPE rather than downgrade to Warning: {:?}",
+        r_incomplete.findings
+    );
+    assert!(r_incomplete.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_incomplete.coverage_notes);
+
+    // 2. Complete-empty control -> closes frontier -> Warning/ByConstruction.
+    let r_empty = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ]));
+    let f_empty = r_empty.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_empty.severity, f_empty.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+    // 3. Disconnected incomplete body has no effect on the frontier -> Warning/ByConstruction.
+    let r_offgraph = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("word/_rels/orphan.xml.rels".to_string(), incomplete_rels),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ]));
+    let f_offgraph = r_offgraph.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_offgraph.severity, f_offgraph.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+    // 4. Retained edges from an incomplete reached `.rels` are still walked -> Error/Observed.
+    let mixed_doc_rels = common::rels_xml(&format!(r#"{unresolved_rel}<Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#));
+    let header_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let r_retained = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), mixed_doc_rels),
+        ("word/header1.xml".to_string(), header),
+        ("word/_rels/header1.xml.rels".to_string(), header_rels),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ]));
+    let f_retained = r_retained.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_retained.severity, f_retained.evidence), (Severity::Error, Evidence::Observed));
+
+    // 5. ATTLIST default supplying omitted Type/Target on a reached Relationship also opens the frontier.
+    let attlist_missing_attrs = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship Type CDATA "{R_NS}/customXml" Target CDATA "../customXml/item1.xml">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rD"/></Relationships>"#
+    )
+    .into_bytes();
+    let r_attlist = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), attlist_missing_attrs),
+        ("customXml/item1.xml".to_string(), item),
+    ]));
+    assert!(
+        !r_attlist.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
+        "reached .rels with ATTLIST-defaulted Relationship attrs must withhold XML-DOCTYPE: {:?}",
+        r_attlist.findings
+    );
+    assert!(r_attlist.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_attlist.coverage_notes);
+}

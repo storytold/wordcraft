@@ -269,6 +269,8 @@ pub(crate) struct RelsPart {
     pub rels: Vec<Rel>,
     /// Later relationships were not examined, so missing IDs/kinds are unknown.
     pub incomplete: bool,
+    /// Unexamined markup or DTD defaults could still hide an internal relationship edge.
+    pub edges_incomplete: bool,
     /// Declaration or XML parse budgets truncated this relationships part.
     pub truncated: bool,
     /// The relationships body could not be read or decoded, so none of its declarations were examined.
@@ -1701,6 +1703,7 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
                 name: e.name.clone(),
                 rels: Vec::new(),
                 incomplete: true,
+                edges_incomplete: true,
                 truncated: false,
                 unreadable: true,
                 inventory_complete: false,
@@ -1712,7 +1715,7 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
         // declaration is that declaration. The expansion is a read-only view for this walk; the part's decoded
         // source (what the XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
         let expanded = crate::scan::expand_content_entities(text);
-        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
+        let (parsed, c, complete, edges_complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
         if c {
             acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
             acc.set_incomplete();
@@ -1730,6 +1733,7 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             name: e.name.clone(),
             rels: parsed,
             incomplete: !complete,
+            edges_incomplete: !edges_complete || c || guard.exhausted(),
             truncated: c || guard.exhausted(),
             unreadable: false,
             inventory_complete,
@@ -1890,7 +1894,7 @@ fn reachability(
     while let Some(index) = pending.pop() {
         let rp = &rels[index];
         let rp_lower = rp.name.to_ascii_lowercase();
-        if rp.truncated || rp.unreadable || in_suffix(&rp_lower) || has_unexamined_dup(&rp_lower) || is_collapsed(&rp_lower) {
+        if rp.edges_incomplete || rp.truncated || rp.unreadable || in_suffix(&rp_lower) || has_unexamined_dup(&rp_lower) || is_collapsed(&rp_lower) {
             truncated = true;
         }
         for rel in &rp.rels {
@@ -2093,7 +2097,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
     let mut count = 0usize;
     let mut capped = false;
-    let (complete, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
+    let (complete, _, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
         if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
             return true;
         }
@@ -2111,15 +2115,18 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
-/// Returns traversal completeness and whether the traversal can certify an OPC inventory.
-/// Other checks can still diagnose the declarations obtained from a source with inventory loss.
+/// Returns `(complete, edges_complete, inventory_complete)`: general traversal completeness,
+/// whether internal relationship edge discovery is complete (an unevaluated DTD with no entity
+/// references can add an internal edge only via defaults on an unrecognized container/declaration
+/// or a declaration omitting `Id`/`Type`/`Target`), and whether the traversal can certify an OPC
+/// inventory. Other checks can still diagnose the declarations obtained from a source with loss.
 fn parse_opc_children(
     text: &str,
     container: &[u8],
     namespace: &[u8],
     guard: &mut ParseGuard,
     mut visit: impl FnMut(&BytesStart) -> bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     observation_contract! {
         rules: "-";
         collections: "access.is_complete*1,parser.parse_doctype_entities*1,parser.parse_opc_children*1,type.Vec*1";
@@ -2142,29 +2149,31 @@ fn parse_opc_children(
     // internal entities (an ATTLIST default changes attributes without any reference), a reference to an entity
     // this walk does not expand, and an attribute value that uses one. Nothing absent from an unexamined part
     // is established.
-    let mut unknown_namespace = false;
+    let mut structural_loss = false;
+    let mut doctype_loss = false;
+    let mut dtd_edge_risk = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
     loop {
         if !guard.tick() {
-            return (false, false);
+            return (false, false, false);
         }
-        let Ok(event) = reader.read_event_into(&mut buf) else { return (false, false) };
+        let Ok(event) = reader.read_event_into(&mut buf) else { return (false, false, false) };
         let opens = matches!(event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 if opens && !guard.enter() {
-                    return (false, false);
+                    return (false, false, false);
                 }
                 let res = reader.resolver();
                 let ns = crate::xml::resolve_element(res, e.name()).0;
                 let local = e.local_name();
-                unknown_namespace |= references_unexpanded_entity(e.attributes_raw());
+                structural_loss |= references_unexpanded_entity(e.attributes_raw());
                 let recognized = matches!(&ns, ResolveResult::Bound(uri) if uri.as_ref() == namespace);
                 // Only the root and a depth-1 element with a declaration's own local name could be one the walk did
                 // not visit; an unresolved element of any other name is not a missing declaration.
-                unknown_namespace |= matches!(&ns, ResolveResult::Unknown(_))
+                structural_loss |= matches!(&ns, ResolveResult::Unknown(_))
                     && (depth == 0 || (depth == 1 && matches!(local.as_ref(), b"Relationship" | b"Override" | b"Default")));
                 if inventory_complete {
                     inventory_complete = !matches!(&ns, ResolveResult::Unknown(_))
@@ -2176,11 +2185,15 @@ fn parse_opc_children(
                     valid_root = recognized && local.as_ref() == container;
                 } else if valid_root && recognized {
                     if depth == 1 {
-                        inventory_complete &= visit(&e);
+                        let ok = visit(&e);
+                        inventory_complete &= ok;
+                        dtd_edge_risk |= !ok;
                     } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
                         // A known declaration in the wrong location was discarded.
                         inventory_complete = false;
                     }
+                } else if depth == 1 && container == b"Relationships" && local.as_ref() == b"Relationship" {
+                    dtd_edge_risk = true;
                 }
                 depth += usize::from(opens);
             }
@@ -2193,7 +2206,7 @@ fn parse_opc_children(
             }
             Event::GeneralRef(e) => {
                 let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
-                unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
+                structural_loss |= !defined && !e.as_ref().starts_with(b"#");
                 inventory_complete &= depth > 0 && (defined || e.resolve_char_ref().is_ok_and(|c| c.is_some_and(craft_xml::is_xml_char)));
             }
             Event::CData(_) => inventory_complete &= depth > 0,
@@ -2209,9 +2222,13 @@ fn parse_opc_children(
             // that this walk does not traverse.
             Event::DocType(e) => {
                 inventory_complete = false;
-                unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                doctype_loss |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
             }
-            Event::Eof => return (depth == 0 && !unknown_namespace, depth == 0 && roots == 1 && valid_root && inventory_complete),
+            Event::Eof => {
+                let complete = depth == 0 && !structural_loss && !doctype_loss;
+                let edges_complete = depth == 0 && !structural_loss && !(doctype_loss && (dtd_edge_risk || roots != 1 || !valid_root));
+                return (complete, edges_complete, depth == 0 && roots == 1 && valid_root && inventory_complete);
+            }
         }
         at_start = false;
         buf.clear();
@@ -2390,7 +2407,7 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
 /// stopped further relationships from being recorded. The depth bound is tracked like every other
 /// parser (J1), so a deeply nested relationships part stops before a later (possibly dangling)
 /// relationship is read.
-fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec<Rel>, bool, bool, bool) {
+fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec<Rel>, bool, bool, bool, bool) {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_opc_children*1,parser.parse_rels*1,type.Vec*2";
@@ -2402,11 +2419,11 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec
 
     let mut rels = Vec::new();
     let mut capped = false;
-    let (complete, inventory_complete) =
+    let (complete, edges_complete, inventory_complete) =
         parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e| {
             push_rel(dir, e, &mut rels, cap, &mut capped)
         });
-    (rels, capped, complete && !capped, inventory_complete)
+    (rels, capped, complete && !capped, edges_complete && !capped, inventory_complete)
 }
 
 /// Record one `<Relationship>` element, returning false when a declaration is lost or partial.
@@ -2504,6 +2521,7 @@ mod tests {
                 name: "_rels/.rels".to_string(),
                 rels: root_rels,
                 incomplete: false,
+                edges_incomplete: false,
                 truncated: false,
                 unreadable: false,
                 inventory_complete: true,
@@ -2512,6 +2530,7 @@ mod tests {
                 name: "word/_rels/document.xml.rels".to_string(),
                 rels: vec![make_rel("rH1", header, "word/header1.xml"), make_rel("rSelf", office, "")],
                 incomplete: false,
+                edges_incomplete: false,
                 truncated: false,
                 unreadable: false,
                 inventory_complete: true,
@@ -2520,6 +2539,7 @@ mod tests {
                 name: "word/_rels/DOCUMENT.XML.RELS".to_string(),
                 rels: vec![make_rel("rH2", header, "word/header2.xml")],
                 incomplete: false,
+                edges_incomplete: false,
                 truncated: false,
                 unreadable: false,
                 inventory_complete: true,
@@ -2528,6 +2548,7 @@ mod tests {
                 name: "WORD/_rels/document.xml.rels".to_string(),
                 rels: Vec::new(),
                 incomplete: false,
+                edges_incomplete: false,
                 truncated: false,
                 unreadable: false,
                 inventory_complete: true,
@@ -2536,6 +2557,7 @@ mod tests {
                 name: "Word/_Rels/Document.xml.rels".to_string(),
                 rels: Vec::new(),
                 incomplete: false,
+                edges_incomplete: false,
                 truncated: false,
                 unreadable: false,
                 inventory_complete: true,
@@ -2574,6 +2596,7 @@ mod tests {
             name: "_rels/.rels".to_string(),
             rels: root_rels,
             incomplete: false,
+            edges_incomplete: false,
             truncated: false,
             unreadable: false,
             inventory_complete: true,
