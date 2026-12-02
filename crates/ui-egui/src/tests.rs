@@ -2356,10 +2356,16 @@ fn clicks_on_ribbon_and_status_bar_chrome_keep_typing_in_the_document() {
     type_after_click(&mut h, "empty ribbon space", " blank");
 
     // The status bar's view buttons.
-    h.get_by_role_and_label(Role::Button, "Web Layout").click();
+    // The View ribbon has buttons of the same names; the status bar's are the toggles.
+    fn status_view_button<'h, S>(h: &'h egui_kittest::Harness<'_, S>, name: &'h str) -> egui_kittest::Node<'h> {
+        h.query_all(egui_kittest::kittest::By::new().role(Role::Button).label(name))
+            .find(|n| egui_kittest::kittest::NodeT::accesskit_node(n).toggled().is_some())
+            .expect("the status bar view toggle")
+    }
+    status_view_button(&h, "Web Layout").click();
     type_after_click(&mut h, "Web Layout", " web");
     assert_eq!(h.state().session.view.mode, wordcraft_layout::ViewMode::Web);
-    h.get_by_role_and_label(Role::Button, "Print Layout").click();
+    status_view_button(&h, "Print Layout").click();
     type_after_click(&mut h, "Print Layout", " print");
     assert_eq!(h.state().session.view.mode, wordcraft_layout::ViewMode::Print);
 
@@ -3391,6 +3397,28 @@ fn check_spelling_off_in_a_second_window_stays_off_in_every_window() {
     let mut b = app();
     b.apply_prefs(serde_json::from_slice(&saved).unwrap());
     assert!(!b.session.view.proofing && !b.session.prefs.check_spelling, "saved off, whichever window was drawn");
+}
+
+/// #7841: in dark mode the app draws its interface text with its own lighter curve, not egui's dark default, and
+/// light mode keeps egui's light one.
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn dark_interface_text_uses_the_app_s_lighter_curve() {
+    let ctx = crate::test_harness::context();
+    let mut a = app();
+    let curve = |a: &mut WordApp, theme: theme::Appearance| {
+        a.ui.theme = theme;
+        for _ in 0..2 {
+            crate::test_harness::pass(&ctx, a, egui::RawInput::default());
+        }
+        ctx.global_style().visuals.text_options.color_transfer_function
+    };
+    let dark = curve(&mut a, theme::Appearance::Dark);
+    let light = curve(&mut a, theme::Appearance::Light);
+    let lighter = egui::epaint::FontColorTransferFunction::Gamma(0.8);
+    assert_eq!(dark, lighter, "dark mode draws with the app's curve");
+    assert_eq!(light, egui::Visuals::light().text_options.color_transfer_function, "light mode keeps egui's");
+    assert_eq!(curve(&mut a, theme::Appearance::Dark), lighter, "back to dark gets the app's curve again");
 }
 
 /// #1861: the registered Interface Theme command drives the same setting as Options:
