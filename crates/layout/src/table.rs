@@ -589,7 +589,8 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         indent - first_cell_left_margin_in(t, margins_def)
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
-    let room = (avail - start_offset.max(0.0)).max(1.0);
+    // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
+    let room = (avail - start_offset.max(0.0)).max(acc.min(avail) / 2.0).max(1.0);
     if ctx.opts.view == ViewMode::Read && acc > room && !matches!(t.props.align, Some(Align::Center | Align::Right)) {
         let k = room / acc;
         colx.iter_mut().for_each(|c| *c *= k);
