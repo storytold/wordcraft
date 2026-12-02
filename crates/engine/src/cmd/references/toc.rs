@@ -475,7 +475,7 @@ fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
                 }
                 off
             });
-            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(end + 1), off });
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(end + 1), off, affinity: None });
         }
     }
     s.clamp_selection();

@@ -512,7 +512,7 @@ fn prune_text_boxes_keeps_nested_group_boxes_and_drops_unreachable() {
     d.insert_object(&Pos::body(0, 0), nested_group(3, test_shape(Some(depth3))), &CharProps::default()).unwrap();
     d.insert_object(&Pos::body(0, 0), nested_group(40, test_shape(Some(deep))), &CharProps::default()).unwrap();
     d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(linked_live))), &CharProps::default()).unwrap();
-    let at_orphan = Pos { story: StoryRef::Part(orphan), path: Path::top(0), off: 0 };
+    let at_orphan = Pos { story: StoryRef::Part(orphan), path: Path::top(0), off: 0, affinity: None };
     d.insert_object(&at_orphan, nested_group(2, test_shape(Some(orphan_nested))), &CharProps::default()).unwrap();
 
     assert_eq!(d.prune_text_boxes(), 2);
@@ -535,7 +535,7 @@ fn prune_text_boxes_terminates_on_cyclic_nested_group_stories() {
     let dead_c = d.add_part(PartKind::TextBox, para_of("dead c"));
     let dead_d = d.add_part(PartKind::TextBox, para_of("dead d"));
 
-    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 };
+    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0, affinity: None };
     // Reachable cycle: body -> nested group -> a -> nested group -> b -> nested group -> (a, b).
     d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(a))), &CharProps::default()).unwrap();
     d.insert_object(&at(a), nested_group(2, test_shape(Some(b))), &CharProps::default()).unwrap();
@@ -1155,7 +1155,7 @@ fn next_shape_id_accounts_for_shapes_in_nested_groups() {
 
     // Nested group inside a secondary story (part).
     let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("hdr", CharProps::default()))]);
-    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0 };
+    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0, affinity: None };
     d.insert_object(&at_hdr, nested_group_of(3, shape_with_id(150, None)), &CharProps::default()).unwrap();
     assert_eq!(d.next_shape_id(), 151);
 }
@@ -1195,7 +1195,7 @@ fn next_shape_id_avoids_reissuing_u32_max_on_overflow() {
 
     // Once u32::MAX is in use inside a nested group, allocator must not reissue any in-use id.
     let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("hdr", CharProps::default()))]);
-    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0 };
+    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0, affinity: None };
     d.insert_object(&Pos::body(0, 0), shape_with_id(1, None), &CharProps::default()).unwrap();
     d.insert_object(&at_hdr, nested_group_of(2, shape_with_id(2, None)), &CharProps::default()).unwrap();
     d.insert_object(&Pos::body(0, 0), nested_group_of(3, shape_with_id(u32::MAX, None)), &CharProps::default()).unwrap();
@@ -1224,7 +1224,7 @@ fn next_shape_id_terminates_on_cyclic_nested_group_stories() {
     let mut d = Document::from_text("body");
     let a = d.add_part(PartKind::TextBox, para_of("a"));
     let b = d.add_part(PartKind::TextBox, para_of("b"));
-    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 };
+    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0, affinity: None };
 
     d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(5, Some(a))), &CharProps::default()).unwrap();
     d.insert_object(&at(a), nested_group_of(2, shape_with_id(10, Some(b))), &CharProps::default()).unwrap();

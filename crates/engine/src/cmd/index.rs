@@ -565,11 +565,11 @@ End.",
             let at = if in_box {
                 s.run("insert.textBox", &json!({"text": "Box"})).unwrap();
                 let id = s.doc.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(id, _)| *id).unwrap();
-                Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 }
+                Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0, affinity: None }
             } else {
                 s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
                 let cell = s.doc.para_paths(StoryRef::Body).into_iter().find(|path| path.depth() > 0).unwrap();
-                Pos { story: StoryRef::Body, path: cell, off: 0 }
+                Pos { story: StoryRef::Body, path: cell, off: 0, affinity: None }
             };
             // A range field, as a Word file holds its index.
             let p = s.doc.para_mut(at.story, &at.path).unwrap();

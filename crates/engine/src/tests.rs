@@ -5481,7 +5481,7 @@ fn replacing_a_toc_keeps_its_title_above_the_section_break() {
 #[test]
 fn replacing_a_toc_above_a_section_break_leaves_the_caret_after_it() {
     let mut s = word_toc_above_a_section_break("TOCHeading");
-    s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 2 });
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 2, affinity: None });
     run(&mut s, "references.toc", json!({"levels": 1}));
     // Past the last entry, not in the title or the entries.
     let last_entry = s.doc.body.iter().rposition(|b| b.as_para().is_some_and(|p| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC"))));
