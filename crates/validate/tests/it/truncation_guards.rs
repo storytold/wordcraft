@@ -1746,3 +1746,55 @@ fn cr8303_item1_unrelated_suffix_preserves_rel_ref_missing_while_suffix_spelling
         assert!(!r.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{label} in suffix must withhold REL-REF-MISSING: {:?}", r.findings);
     }
 }
+
+/// PR #8303 item 3: pins the three-way DOCTYPE grading contract for an internal-entity generic XML
+/// part — Error/Observed when selected at 20,000, withheld + Incomplete when selecting discovery is
+/// truncated at 20,001, and Warning/ByConstruction with a readable empty selector — and checks that
+/// the rendered observation contract documents all three branches.
+#[test]
+fn cr8303_item3_doctype_three_way_grading_and_contract_row() {
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let base_ct = common::content_types_xml(&[], &[]);
+    let cx_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
+    let make_rels = |filler_decls: usize, decisive: &str| {
+        let mut s = String::with_capacity(filler_decls * 110 + 256);
+        for i in 0..filler_decls {
+            s.push_str(&format!(r#"<Relationship Id="rP{i}" Type="{R_NS}/hyperlink" Target="https://example.invalid/{i}" TargetMode="External"/>"#));
+        }
+        s.push_str(decisive);
+        common::rels_xml(&s)
+    };
+    let run = |rels_bytes: Vec<u8>| {
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), base_ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("customXml/item1.xml".to_string(), item.clone()),
+            ("word/_rels/document.xml.rels".to_string(), rels_bytes),
+        ]))
+    };
+
+    // 1. Selected at declaration 20,000 -> Error/Observed.
+    let r_selected = run(make_rels(ENTRY_LIMIT - 1, &cx_rel));
+    assert_eq!(r_selected.verdict, Verdict::Fail, "{r_selected:?}");
+    let f_sel = r_selected.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_sel.severity, f_sel.evidence), (Severity::Error, Evidence::Observed));
+
+    // 2. Selecting declaration pushed past 20,000 -> withheld + coverage note + Incomplete.
+    let r_withheld = run(make_rels(ENTRY_LIMIT, &cx_rel));
+    assert_eq!(r_withheld.verdict, Verdict::Incomplete, "{r_withheld:?}");
+    assert!(!r_withheld.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")));
+    assert!(r_withheld.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")));
+
+    // 3. Readable empty selector -> no remaining uncertainty -> Warning/ByConstruction.
+    let r_empty = run(common::rels_xml(""));
+    assert_eq!(r_empty.verdict, Verdict::Pass, "{r_empty:?}");
+    let f_warn = r_empty.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_warn.severity, f_warn.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+    // Rendered contract row includes the withhold-on-uncertainty branch and qualifies Warning.
+    let md = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/observation-contracts.md")).unwrap();
+    let row = md.lines().find(|l| l.starts_with("| lib.rs::check_doctypes |")).expect("check_doctypes row");
+    assert!(row.contains("withhold XML-DOCTYPE"), "{row}");
+    assert!(row.contains("remaining uncertainty cannot affect this declaration form and role"), "{row}");
+}
