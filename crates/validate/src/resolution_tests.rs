@@ -309,6 +309,75 @@ fn check_owned_ids_retained_refs_fire_when_refs_capped() {
     assert_eq!(clean_report.verdict, Verdict::Incomplete, "{clean_report:?}");
 }
 
+/// PR #8303 item 9: per-entry `entry_consumption` must retain at most the IDs admitted into the
+/// pooled `contentPart` and exemption stores (bounded by their combined allowances) while keeping
+/// complete variants, exact entry identities, incomplete status, and pooled positive facts.
+#[test]
+fn cr8303_item9_entry_consumption_respects_pooled_fact_allowances() {
+    const CT_HEADER: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
+    const CT_INK: &str = "application/inkml+xml";
+    let mut d = Doc::minimal();
+    d.add_with_override("word/ink0.xml", CT_INK, "<ink/>");
+
+    let make_body = |tag: &str, count: usize| {
+        let mut body = String::new();
+        for i in 0..count {
+            body.push_str(&format!(r#"<w:contentPart r:id="rC{i}"/>"#));
+            body.push_str(&format!(r#"<w14:contentPart r:id="rI{i}"/>"#));
+        }
+        if tag == "document" {
+            format!(r#"<?xml version="1.0"?><w:document {NS} xmlns:w14="{NS_W14}"><w:body><w:p>{body}</w:p></w:body></w:document>"#)
+        } else {
+            format!(r#"<?xml version="1.0"?><w:hdr {NS} xmlns:w14="{NS_W14}"><w:p>{body}</w:p></w:hdr>"#)
+        }
+    };
+    let make_rels = |count: usize| {
+        let mut s = String::new();
+        for i in 0..count {
+            s.push_str(&format!(
+                r#"<Relationship Id="rI{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="ink0.xml"/>"#
+            ));
+        }
+        format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{s}</Relationships>"#)
+    };
+
+    // Owner 1 fits cleanly within facts=4 (2 contentPart + 2 ink exemption = 4 refs).
+    d.set("word/document.xml", make_body("document", 2));
+    d.set("word/_rels/document.xml.rels", make_rels(2));
+    // Owners 2..5 each carry 4 contentPart + 4 ink exemptions, exhausting both pools at owner 2.
+    for h in 1..=4 {
+        d.add_with_override(&format!("word/header{h}.xml"), CT_HEADER, make_body("hdr", 4));
+        d.set(&format!("word/_rels/header{h}.xml.rels"), make_rels(4));
+    }
+
+    let limits = Limits { facts: 4, ..Limits::default() };
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(limits)).unwrap();
+    let mut scan_acc = Acc::with_limits(limits);
+    let xml = check_xml(&pkg, &mut scan_acc);
+
+    let total_retained: usize = xml.entry_consumption.values().map(|obs| obs.prefix().len()).sum();
+    assert!(total_retained <= 2 * limits.facts, "per-entry retention ({total_retained}) exceeded combined pool allowance ({})", 2 * limits.facts);
+
+    let index_of = |name: &str| pkg.entries.iter().position(|e| e.name == name).unwrap();
+    let doc_obs = xml.entry_consumption.get(&index_of("word/document.xml")).expect("document entry_consumption");
+    assert!(doc_obs.is_complete(), "first complete owner must stay Complete");
+    assert_eq!(doc_obs.prefix().len(), 4);
+
+    let doc_facts = xml.parts.get(&PartId::new("word/document.xml")).unwrap();
+    assert_eq!(doc_facts.content.prefix().len(), 2, "pooled contentPart positive facts preserved");
+    assert_eq!(doc_facts.exemptions.prefix().len(), 2, "pooled exemption positive facts preserved");
+
+    let h1_obs = xml.entry_consumption.get(&index_of("word/header1.xml")).expect("header1 entry_consumption");
+    assert!(!h1_obs.is_complete(), "partially capped owner must be Incomplete");
+    assert_eq!(h1_obs.prefix().len(), 4, "partially capped owner keeps admitted slice only");
+
+    for h in 2..=4 {
+        let obs = xml.entry_consumption.get(&index_of(&format!("word/header{h}.xml"))).expect("later owner entry_consumption");
+        assert!(!obs.is_complete(), "header{h} must be Incomplete");
+        assert!(obs.prefix().is_empty(), "header{h} after pool exhaustion must retain 0 IDs, got {}", obs.prefix().len());
+    }
+}
+
 /// CodeRabbit PR#18: failing decompression still charges partially read bytes against total_bytes.
 #[test]
 fn failed_decompression_counts_partial_bytes_against_total_budget() {

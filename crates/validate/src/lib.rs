@@ -1588,7 +1588,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
         );
         let mut entry_consumption_incomplete = scanned.content_part_capped;
-        let mut entry_ids: HashSet<RelId> = scanned.content_parts.iter().cloned().collect();
+        let content_room = acc.limits.facts.saturating_sub(content_part_total);
+        let mut entry_ids: HashSet<RelId> = scanned.content_parts.iter().take(content_room).cloned().collect();
         if scanned.content_part_capped {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
@@ -1602,8 +1603,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
         let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
-        entry_ids.extend(scanned.content_part_exemptions.iter().cloned());
-        entry_ids.extend(scanned.ink_content_parts.iter().cloned());
+        let exempt_room = acc.limits.facts.saturating_sub(content_part_exemptions_total);
+        entry_ids.extend(scanned.content_part_exemptions.iter().take(exempt_room).cloned());
         let mut exemptions_capped = append_content_parts(
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
@@ -1611,6 +1612,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             scanned.content_part_exemptions,
             acc.limits.facts,
         );
+        let ink_room = acc.limits.facts.saturating_sub(content_part_exemptions_total);
+        entry_ids.extend(scanned.ink_content_parts.iter().take(ink_room).cloned());
         exemptions_capped |= append_content_parts(
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
