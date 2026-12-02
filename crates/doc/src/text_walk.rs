@@ -94,7 +94,16 @@ pub(crate) fn walk_between(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Pat
         let m = q.len().min(x.len());
         q[..m].cmp(&x[..m])
     };
-    for (i, blk) in bl.iter().enumerate() {
+    // The blocks before the one the range starts in are not in it: the walk starts at that
+    // one, so a range late in a long document costs what it covers and not what comes before
+    // it (Replace All over a long document was quadratic).
+    let level = prefix.len();
+    let start = match a.get(level) {
+        Some(from) if prefix.as_slice() == a.get(..level).unwrap_or_default() => *from as usize,
+        _ => 0,
+    };
+    for (offset, blk) in bl[start.min(bl.len())..].iter().enumerate() {
+        let i = start + offset;
         crate::work::steps(1);
         prefix.push(i as u32);
         if side(prefix, b) == Greater {
