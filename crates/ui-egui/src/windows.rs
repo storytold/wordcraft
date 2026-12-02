@@ -633,9 +633,7 @@ impl WordApp {
         // so a search box or a dialog field keeps it (#5263). A closed window's canvas keeps
         // egui's focus until that pass's end, so after an adoption the ask waits a pass. The
         // pass's page takes the ask at its end, as it takes a new window's.
-        if self.windows.get_mut(key).is_some_and(|w| w.refocus)
-            && (self.canvas.focused(&ctx) || !focus::has_any(&ctx))
-        {
+        if self.windows.get_mut(key).is_some_and(|w| w.refocus) && (self.canvas.focused(&ctx) || !focus::has_any(&ctx)) {
             if let Some(w) = self.windows.get_mut(key) {
                 w.refocus = false;
             }
