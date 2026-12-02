@@ -151,8 +151,13 @@ fn resolve_text_format(s: &mut Session, t: &StyleTarget, accept: bool) -> Result
     let (a, b) = t.sel.ordered();
     let para = s.doc.para_mut(a.story, &a.path)?;
     let mut changed = false;
-    if para.props.fmt_change.as_ref().is_some_and(|ch| ch.rev == t.rev) {
+    if let Some(ch) = para.props.fmt_change.as_ref().filter(|ch| ch.rev == t.rev) {
+        // A paragraph style change (Define styles) also changed the mark under the same revision.
+        let restyled = ch.old.style != para.props.style;
         fmt_revisions::resolve_para(&mut para.props, accept);
+        if restyled && para.mark.fmt_change.as_ref().is_some_and(|ch| ch.rev == t.rev) {
+            fmt_revisions::resolve_char(&mut para.mark, accept);
+        }
         changed = true;
     }
     let ranges: Vec<_> = para

@@ -1427,6 +1427,46 @@ fn define_styles_preserves_run_languages_and_proofing() {
 }
 
 #[test]
+fn define_styles_skips_a_heading_that_changes_the_language_when_another_matches() {
+    let mut s = typed_like_heading("Results", 1);
+    let styles = Arc::make_mut(&mut s.doc.styles);
+    let heading1 = styles.get("Heading1").cloned().unwrap();
+    let heading2 = styles.get_mut("Heading2").unwrap();
+    (heading2.chr, heading2.para) = (heading1.chr.clone(), heading1.para.clone());
+    styles.get_mut("Heading1").unwrap().chr.lang = Some("de-DE".into());
+    let before = looks(&s, 0);
+    typ(&mut s, "\n");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading2"));
+    assert_eq!(looks(&s, 0).lang, before.lang);
+}
+
+#[test]
+fn rejecting_a_defined_style_restores_the_paragraph_mark() {
+    let mut s = s();
+    run(&mut s, "tools.autocorrect", json!({"defineStyles": true}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    typ(&mut s, "Results");
+    format_like_heading(&mut s, 0, 1);
+    let st = s.doc.styles.get("Heading1").cloned().unwrap_or_default();
+    let p = s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap();
+    (p.mark.font, p.mark.size, p.mark.color, p.mark.italic) = (st.chr.font.clone(), st.chr.size, st.chr.color, st.chr.italic);
+    p.touch();
+    let mark = s.doc.para_at(&Pos::body(0, 0)).unwrap().mark.formatting();
+    typ(&mut s, "\n");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+    assert!(p.mark.fmt_change.is_some(), "the mark's formatting change is tracked");
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "review.nextChange", json!({}));
+    run(&mut s, "review.reject", json!({}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.props.style.as_deref().is_none_or(|st| st == "Normal"));
+    assert!(p.mark.fmt_change.is_none(), "{:?}", p.mark.fmt_change);
+    assert_eq!(p.mark.formatting(), mark);
+}
+
+#[test]
 fn define_styles_clears_an_explicit_body_text_outline_level() {
     let mut s = typed_like_heading("Results", 1);
     s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().props.outline_level = Some(9);

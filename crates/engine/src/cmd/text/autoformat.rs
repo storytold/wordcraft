@@ -532,7 +532,16 @@ pub(super) fn defined_style(s: &Session, at: &Pos) -> Option<wordcraft_doc::Para
         if styles.resolve_para(&numbered).numbering.is_some_and(|n| n.num != 0) {
             continue;
         }
-        if char_look(s, Some(&id), &Default::default()) == look && laid_out(s, &props, &heading_mark(s, &id, para)) == before {
+        // A heading style that would change the text's language or proofing setting is not a
+        // candidate either.
+        let keeps_proofing = || {
+            para.run_ranges().all(|(_, c)| {
+                let old = styles.resolve_char(para.props.style.as_deref(), c);
+                let new = styles.resolve_char(Some(&id), c);
+                old.lang == new.lang && old.no_proof == new.no_proof
+            })
+        };
+        if char_look(s, Some(&id), &Default::default()) == look && laid_out(s, &props, &heading_mark(s, &id, para)) == before && keeps_proofing() {
             if found.is_some() {
                 return None;
             }

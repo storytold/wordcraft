@@ -205,6 +205,7 @@ your formatting when enabled. The option defaults to `false`. Enable it with
 `execute` using `{"command": "tools.autocorrect", "params": {"defineStyles": true}}`.
 Enter gives a manually formatted Normal paragraph the matching Heading 1, 2, or 3 style
 when exactly one heading matches and conversion preserves its appearance and proofing settings.
+A heading that would change the text's language or proofing setting does not count as a match.
 The `defineStyles` parameter accepts only a boolean.
 
 ### Several documents

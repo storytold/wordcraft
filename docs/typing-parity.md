@@ -322,6 +322,8 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   (`shading_the_heading_gives_is_removed`). A heading counts as a match only when its style would
   leave the paragraph unnumbered, with the paragraph's own numbering setting applied, so text that
   looks like a numbered heading and like one unnumbered heading takes the unnumbered one (`a_numbered_heading_that_looks_the_same_does_not_block_an_unnumbered_one`).
+  A heading that would change the text's language or proofing setting does not count as a match either
+  (`define_styles_skips_a_heading_that_changes_the_language_when_another_matches`).
   Conversion clears a direct Body Text outline level and keeps direct indents when numbering
   is explicitly off. A paragraph stays as typed if conversion would change contextual spacing,
   its paragraph mark's visibility, a run's language, or whether a run is proofread.
