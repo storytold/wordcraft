@@ -2315,10 +2315,11 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
     // Empty reference sets are obligations too: they cannot launder a skipped active part.
     for facts in xml.parts.values() {
         let part = &facts.name;
+        let rels_name = rels_part_name(part);
         // The part's own `.rels` could not be read: which relationships it declares is unknown, so
         // its `r:id`/`r:embed`/`r:link` values are not established as unresolved.
         if pkg.collapsed_names.contains(part)
-            || pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(&rels_part_name(part)))
+            || pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(&rels_name))
             || package::relationships_incomplete(pkg, part)
             || !facts.references.is_complete()
         {
@@ -2330,14 +2331,20 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
             continue;
         };
         let values = facts.references.prefix();
-        if !values.is_empty() && (pkg.entries_truncated || pkg.has_unexamined_duplicate(part) || pkg.has_unexamined_duplicate(&rels_part_name(part)))
+        if !values.is_empty()
+            && (pkg.identity_incomplete
+                || pkg.indexed_parts(part).iter().any(|v| v.entry_index.is_none())
+                || pkg.indexed_parts(&rels_name).iter().any(|v| v.entry_index.is_none())
+                || pkg.has_unexamined_duplicate(part)
+                || pkg.has_unexamined_duplicate(&rels_name))
         {
-            // Unexamined reader-collapsed duplicates or suffix entries beyond the entry budget can
-            // supply a competing body or leading-slash/case spelling of this part or its `.rels`.
+            // Unexamined reader-collapsed duplicates, unresolved entry identities, or suffix
+            // spellings beyond the entry budget can supply a competing body of this part or its
+            // `.rels`.
             completion.skipped = true;
             continue;
         }
-        completion.active |= !values.is_empty() || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&rels_part_name(part)));
+        completion.active |= !values.is_empty() || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&rels_name));
         let mut reported: HashSet<&str> = HashSet::new();
         for r in values {
             if ids.missing(&r.value) && reported.insert(r.value.as_str()) {

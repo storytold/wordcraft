@@ -44,6 +44,6 @@
     "! pkg . entries_truncated && ! pkg . identity_incomplete && (match content_unavailable (pkg , \"_rels/.rels\") { Resolution :: One (unavailable) => ! unavailable , Resolution :: Absent => true , Resolution :: Unknown (_) => false , Resolution :: Ambiguous (_) => false , }) && ! pkg . rels . iter () . any (| rp | rp . name . eq_ignore_ascii_case (\"_rels/.rels\") && rp . incomplete)"
   ],
   "lib.rs::check_part_refs": [
-    "! values . is_empty () && (pkg . entries_truncated || pkg . has_unexamined_duplicate (part) || pkg . has_unexamined_duplicate (& rels_part_name (part)))"
+    "! values . is_empty () && (pkg . identity_incomplete || pkg . indexed_parts (part) . iter () . any (| v | v . entry_index . is_none ()) || pkg . indexed_parts (& rels_name) . iter () . any (| v | v . entry_index . is_none ()) || pkg . has_unexamined_duplicate (part) || pkg . has_unexamined_duplicate (& rels_name))"
   ]
 }
