@@ -1676,3 +1676,343 @@ fn compare_ruby_boundary_whitespace_collapses_repeats_and_trims_paragraph_edges(
     );
     assert_eq!(doc_rt.body[0].as_para().unwrap().objects.len(), 2, "reading change must still diff Ruby");
 }
+
+/// #8049 fix round 3: with `whiteSpace=false`, a single separator space (or tab/Unicode space)
+/// in plain text adjacent to an unchanged Ruby object is preserved in `word_diff` keys just like
+/// a boundary space inside the Ruby base, so Accept/Reject restore both endpoints accurately.
+#[test]
+fn compare_ruby_text_side_separator_preserved_in_word_diff() {
+    let r_a = || ruby_with_text("A", "read", false);
+    let r_b = || ruby_with_text("B", "read2", false);
+    let para_two_rubies = |mid: &str, tail: &str| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, r_a(), &CharProps::default()).unwrap();
+        let at = p.len();
+        if !mid.is_empty() {
+            p.insert_text(at, mid, &CharProps::default()).unwrap();
+        }
+        let at = p.len();
+        p.insert_object(at, r_b(), &CharProps::default()).unwrap();
+        let at = p.len();
+        if !tail.is_empty() {
+            p.insert_text(at, tail, &CharProps::default()).unwrap();
+        }
+        p
+    };
+
+    // 1. Thread 4741045354 exact case: separator in plain text before an unchanged Ruby object,
+    //    plus an independent edit ("old" -> "new") forcing word_diff, in both directions and solo.
+    for (tag, orig_p, rev_p, want_acc, want_rej) in [
+        (
+            "ruby-text-sep-before-1v0-wd",
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("Before", r_a(), " new"),
+            "BeforeA new",
+            "Before A old",
+        ),
+        (
+            "ruby-text-sep-before-0v1-wd",
+            para_with_surrounding_text_and_ruby("Before", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " new"),
+            "Before A new",
+            "BeforeA old",
+        ),
+        (
+            "ruby-text-sep-before-1v0-solo",
+            para_with_prefix_and_ruby("Before ", r_a()),
+            para_with_prefix_and_ruby("Before", r_a()),
+            "BeforeA",
+            "Before A",
+        ),
+        (
+            "ruby-text-sep-after-1v0-wd",
+            para_with_surrounding_text_and_ruby("old ", r_a(), " After"),
+            para_with_surrounding_text_and_ruby("new ", r_a(), "After"),
+            "new AAfter",
+            "old A After",
+        ),
+        (
+            "ruby-text-sep-after-0v1-wd",
+            para_with_surrounding_text_and_ruby("old ", r_a(), "After"),
+            para_with_surrounding_text_and_ruby("new ", r_a(), " After"),
+            "new A After",
+            "old AAfter",
+        ),
+        (
+            "ruby-text-sep-after-1v0-solo",
+            para_with_surrounding_text_and_ruby("", r_a(), " After"),
+            para_with_surrounding_text_and_ruby("", r_a(), "After"),
+            "AAfter",
+            "A After",
+        ),
+        (
+            "ruby-text-sep-before-tab-wd",
+            para_with_surrounding_text_and_ruby("Before\t", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("Before", r_a(), " new"),
+            "BeforeA new",
+            "Before\tA old",
+        ),
+        (
+            "ruby-text-sep-after-tab-wd",
+            para_with_surrounding_text_and_ruby("old ", r_a(), "\tAfter"),
+            para_with_surrounding_text_and_ruby("new ", r_a(), "After"),
+            "new AAfter",
+            "old A\tAfter",
+        ),
+        (
+            "ruby-text-sep-before-ideographic-wd",
+            para_with_surrounding_text_and_ruby("Before\u{3000}", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("Before", r_a(), " new"),
+            "BeforeA new",
+            "Before\u{3000}A old",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects, vec![r_a()], "{tag}: unchanged Ruby object must stay untracked");
+        let off = p.text.find(wordcraft_doc::para::OBJ).unwrap();
+        let props = p.props_of_char(off);
+        assert!(props.ins.is_none() && props.del.is_none(), "{tag}: unchanged Ruby must not carry ins/del");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+
+    // 2. Separator in plain text between two unchanged Ruby objects (space and tab).
+    for (tag, mid, want_rej) in [("ruby-text-sep-between-space", " ", "A B old"), ("ruby-text-sep-between-tab", "\t", "A\tB old")] {
+        let (_, doc) = compare_ruby_docs(tag, para_two_rubies(mid, " old"), para_two_rubies("", " new"), json!({"whiteSpace": false}));
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects.len(), 2, "{tag}: both Ruby objects must stay matched");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), "AB new", "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+
+    // 3. Moving a boundary separator between Ruby base and adjacent text preserves exact
+    //    Accept and Reject endpoints in both directions without doubling or dropping the space.
+    for (tag, orig_p, rev_p) in [
+        (
+            "ruby-sep-moved-base-to-text",
+            para_with_prefix_and_ruby("Before", ruby_with_text(" A", "read", false)),
+            para_with_prefix_and_ruby("Before ", r_a()),
+        ),
+        (
+            "ruby-sep-moved-text-to-base",
+            para_with_prefix_and_ruby("Before ", r_a()),
+            para_with_prefix_and_ruby("Before", ruby_with_text(" A", "read", false)),
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert_eq!(doc.body[0].as_para().unwrap().objects.len(), 2, "{tag}: moved boundary space must diff Ruby");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), "Before A", "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), "Before A", "{tag}: Reject mismatch");
+    }
+
+    // 4. Character-level diff preserves the text-side separator next to an unchanged Ruby object.
+    let (_, doc_char) = compare_ruby_docs(
+        "ruby-text-sep-before-char-wd",
+        para_with_surrounding_text_and_ruby("Before ", r_a(), " old"),
+        para_with_surrounding_text_and_ruby("Before", r_a(), " new"),
+        json!({"whiteSpace": false, "level": "character"}),
+    );
+    assert_eq!(doc_char.body[0].as_para().unwrap().objects, vec![r_a()]);
+    assert_eq!(plain_text_after_review_cmd(&doc_char, "review.acceptAll"), "BeforeA new");
+    assert_eq!(plain_text_after_review_cmd(&doc_char, "review.rejectAll"), "Before A old");
+
+    // 5. Deleting or inserting a Ruby object next to spaced plain text does not double or drop
+    //    the adjacent space at either endpoint.
+    for (tag, orig_p, rev_p, want_acc, want_rej) in [
+        (
+            "ruby-deleted-adjacent-space",
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " old"),
+            Paragraph::with_text("Before old", CharProps::default()),
+            "Before old",
+            "Before A old",
+        ),
+        (
+            "ruby-inserted-adjacent-space",
+            Paragraph::with_text("Before old", CharProps::default()),
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " old"),
+            "Before A old",
+            "Before old",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+}
+
+/// #8049 fix round 3: repeated spaces and equivalent whitespace kinds at a Ruby boundary collapse
+/// symmetrically under `whiteSpace=false` whether owned by adjacent text or the Ruby base, while
+/// `whiteSpace=true` still tracks exact whitespace and `caseChanges=false` remains symmetric.
+#[test]
+fn compare_ruby_text_side_repeated_spaces_collapse_and_options_match_base_ownership() {
+    let r_a = || ruby_with_text("A", "read", false);
+    let r_b = || ruby_with_text("B", "read2", false);
+    let para_two_rubies = |mid: &str, tail: &str| {
+        let mut p = Paragraph::new();
+        p.insert_object(0, r_a(), &CharProps::default()).unwrap();
+        let at = p.len();
+        if !mid.is_empty() {
+            p.insert_text(at, mid, &CharProps::default()).unwrap();
+        }
+        let at = p.len();
+        p.insert_object(at, r_b(), &CharProps::default()).unwrap();
+        let at = p.len();
+        if !tail.is_empty() {
+            p.insert_text(at, tail, &CharProps::default()).unwrap();
+        }
+        p
+    };
+    let tracked_runs = |doc: &Document| -> Vec<(String, bool, bool)> {
+        let p = doc.body[0].as_para().unwrap();
+        p.run_ranges()
+            .filter(|(_, c)| c.ins.is_some() || c.del.is_some())
+            .map(|(rng, c)| (p.text[rng].to_string(), c.ins.is_some(), c.del.is_some()))
+            .collect()
+    };
+
+    // 1. Repeated spaces (and tab vs space) in adjacent text collapse in word_diff under
+    //    whiteSpace=false with no spurious whitespace deletion, matching base-owned behaviour.
+    for (tag, orig_p, rev_p, want_objs, want_tracked, want_acc, want_rej) in [
+        (
+            "ruby-text-before-repeat-wd",
+            para_with_surrounding_text_and_ruby("Before  ", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " new"),
+            1usize,
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+            "Before A new",
+            "Before A old",
+        ),
+        (
+            "ruby-text-after-repeat-wd",
+            para_with_surrounding_text_and_ruby("old ", r_a(), "  After"),
+            para_with_surrounding_text_and_ruby("new ", r_a(), " After"),
+            1usize,
+            vec![("old ".to_string(), false, true), ("new ".to_string(), true, false)],
+            "new A After",
+            "old A After",
+        ),
+        (
+            "ruby-text-between-repeat-wd",
+            para_two_rubies("  ", " old"),
+            para_two_rubies(" ", " new"),
+            2usize,
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+            "A B new",
+            "A B old",
+        ),
+        (
+            "ruby-text-before-tab-vs-space-wd",
+            para_with_surrounding_text_and_ruby("Before\t", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " new"),
+            1usize,
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+            "Before A new",
+            "Before A old",
+        ),
+        (
+            "ruby-text-after-tab-vs-space-wd",
+            para_with_surrounding_text_and_ruby("old ", r_a(), "\tAfter"),
+            para_with_surrounding_text_and_ruby("new ", r_a(), " After"),
+            1usize,
+            vec![("old ".to_string(), false, true), ("new ".to_string(), true, false)],
+            "new A After",
+            "old A After",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert_eq!(doc.body[0].as_para().unwrap().objects.len(), want_objs, "{tag}: Ruby object count mismatch");
+        assert_eq!(tracked_runs(&doc), want_tracked, "{tag}: repeated/equivalent boundary whitespace must not produce spurious edits");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+
+    // 2. Character-level repeated spaces before Ruby also collapse under whiteSpace=false.
+    let (_, doc_char_rep) = compare_ruby_docs(
+        "ruby-text-before-repeat-char-wd",
+        para_with_surrounding_text_and_ruby("Before  ", r_a(), " old"),
+        para_with_surrounding_text_and_ruby("Before ", r_a(), " new"),
+        json!({"whiteSpace": false, "level": "character"}),
+    );
+    assert_eq!(tracked_runs(&doc_char_rep), vec![("old".to_string(), false, true), ("new".to_string(), true, false)]);
+    assert_eq!(plain_text_after_review_cmd(&doc_char_rep, "review.acceptAll"), "Before A new");
+    assert_eq!(plain_text_after_review_cmd(&doc_char_rep, "review.rejectAll"), "Before A old");
+
+    // 3. Repeated spaces in text before/after Ruby report zero changes in same_objects under
+    //    whiteSpace=false, matching base-owned behaviour.
+    for (tag, orig_p, rev_p) in [
+        ("ruby-text-before-repeat-same", para_with_prefix_and_ruby("Before  ", r_a()), para_with_prefix_and_ruby("Before ", r_a())),
+        (
+            "ruby-text-after-repeat-same",
+            para_with_surrounding_text_and_ruby("", r_a(), "  After"),
+            para_with_surrounding_text_and_ruby("", r_a(), " After"),
+        ),
+    ] {
+        let (r, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": false}));
+        assert_eq!(r["changes"], 0, "{tag}: repeated text-side boundary space must report zero changes");
+        assert!(tracked_runs(&doc).is_empty(), "{tag}: must have no tracked runs");
+    }
+
+    // 4. Controls under whiteSpace=true: repeated text-side and base-side spaces still track
+    //    exact differences and restore double spaces on Reject.
+    for (tag, orig_p, rev_p, want_acc, want_rej) in [
+        (
+            "ruby-text-before-repeat-ws-true",
+            para_with_surrounding_text_and_ruby("Before  ", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " new"),
+            "Before A new",
+            "Before  A old",
+        ),
+        (
+            "ruby-text-after-repeat-ws-true",
+            para_with_surrounding_text_and_ruby("old ", r_a(), "  After"),
+            para_with_surrounding_text_and_ruby("new ", r_a(), " After"),
+            "new A After",
+            "old A  After",
+        ),
+        (
+            "ruby-base-lead-repeat-ws-true",
+            para_with_surrounding_text_and_ruby("Before", ruby_with_text("  A", "read", false), " old"),
+            para_with_surrounding_text_and_ruby("Before", ruby_with_text(" A", "read", false), " new"),
+            "Before A new",
+            "Before  A old",
+        ),
+        (
+            "ruby-base-trail-repeat-ws-true",
+            para_with_surrounding_text_and_ruby("old ", ruby_with_text("A  ", "read", false), "After"),
+            para_with_surrounding_text_and_ruby("new ", ruby_with_text("A ", "read", false), "After"),
+            "new A After",
+            "old A  After",
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"whiteSpace": true}));
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.acceptAll"), want_acc, "{tag}: Accept mismatch");
+        assert_eq!(plain_text_after_review_cmd(&doc, "review.rejectAll"), want_rej, "{tag}: Reject mismatch");
+    }
+
+    // 5. Case option ownership symmetry under caseChanges=false (text before, text after, base).
+    for (tag, orig_p, rev_p, want_tracked) in [
+        (
+            "ruby-case-text-before-off",
+            para_with_surrounding_text_and_ruby("Before ", r_a(), " old"),
+            para_with_surrounding_text_and_ruby("before ", r_a(), " new"),
+            vec![("old".to_string(), false, true), ("new".to_string(), true, false)],
+        ),
+        (
+            "ruby-case-text-after-off",
+            para_with_surrounding_text_and_ruby("old ", r_a(), " After"),
+            para_with_surrounding_text_and_ruby("new ", r_a(), " after"),
+            vec![("old ".to_string(), false, true), ("new ".to_string(), true, false)],
+        ),
+        (
+            "ruby-case-base-off",
+            para_with_surrounding_text_and_ruby("old ", ruby_with_text("ABC", "read", false), ""),
+            para_with_surrounding_text_and_ruby("new ", ruby_with_text("abc", "read", false), ""),
+            vec![("old ".to_string(), false, true), ("new ".to_string(), true, false)],
+        ),
+    ] {
+        let (_, doc) = compare_ruby_docs(tag, orig_p, rev_p, json!({"caseChanges": false}));
+        assert_eq!(doc.body[0].as_para().unwrap().objects.len(), 1, "{tag}: Ruby must stay matched");
+        assert_eq!(tracked_runs(&doc), want_tracked, "{tag}: case-only diff must not track");
+    }
+}
