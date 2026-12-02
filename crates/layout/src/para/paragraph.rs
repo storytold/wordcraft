@@ -453,6 +453,11 @@ impl<'a> Shaped<'a> {
                 let (t, page_dep) = field_text_on(instr, result, cx.env.fields, cx.env.fields.page_at(start));
                 self.has_page_fields |= page_dep;
                 self.b.shape_atomic(&t, start, end, &linked(rc, instr));
+                // A field that shows nothing (an index entry) is no place to break, like a bookmark:
+                // a comma after it stays with the word before it.
+                if t.is_empty() {
+                    self.bare.push(start..end);
+                }
             }
         }
     }
