@@ -629,7 +629,8 @@ mod tests {
         let record = std::cell::RefCell::new(PaintRecord::default());
         let mut frames = Frames::new();
         let shapes = frames.frame_shapes(|ui| {
-            let env = DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel };
+            let env =
+                DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel, mark: Default::default() };
             let icon = IconSpec::svg(IconId::new(KEY));
             Draw::new(ui.painter(), &record, env).icon(Rect::from_min_size(Pos2::ZERO, egui::vec2(20.0, 20.0)), &icon);
         });

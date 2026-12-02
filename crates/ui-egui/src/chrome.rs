@@ -18,6 +18,9 @@ pub(crate) struct ChromeOpen {
     pub(crate) undo: bool,
     /// The actions marked in the open Undo drop-down; back to none whenever the drop-down is closed.
     pub(crate) undo_mark: craft::ui::list::UndoMark,
+    /// The rows and mark the Undo drop-down had when it closed, drawn through its exit fade: a pick has already
+    /// undone those steps, so the live history would empty the list as it fades (#8141).
+    pub(crate) undo_closing: Option<(Vec<String>, craft::ui::list::UndoMark)>,
     /// The command search.
     pub(crate) search: bool,
     /// How the title bar's controls at the end fit the room the leading controls leave them.
