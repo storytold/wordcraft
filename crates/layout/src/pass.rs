@@ -79,6 +79,7 @@ fn new_ctx<'a>(
     });
     Ctx {
         doc,
+        numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
         cache,
         opts,
         hide_deleted: opts.hides_deleted(StoryRef::Body),
@@ -110,6 +111,7 @@ fn new_ctx<'a>(
         track_totals: true,
         pct_base: None,
         quiet_marks: Vec::new(),
+        joined: None,
         stacked_marks: Vec::new(),
         mirror: false,
         table_keys: Vec::new(),
@@ -211,6 +213,7 @@ fn new_page_builder<'p>(
         orig_bottom: 0.0,
         prev: None,
         after_break_mark: false,
+        joint: None,
         next_starts_page: false,
         restart_at: None,
         excl: Vec::new(),
@@ -222,9 +225,11 @@ fn new_page_builder<'p>(
         seps: NoteSeps::default(),
         para_end: None,
         behind: Vec::new(),
+        front: Vec::new(),
         max_y: 0.0,
         content_bottom: 0.0,
         balance: None,
+        relaxed: false,
         col_break_page: None,
         sect_beneath: false,
         beneath: false,
@@ -234,6 +239,18 @@ fn new_page_builder<'p>(
         settle,
         column_lines: None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn with_flow_page(doc: &Document, test: impl FnOnce(&mut Ctx<'_>, &mut PageBuilder<'_>)) {
+    let mut cache = LayoutCache::new();
+    let opts = LayoutOptions::default();
+    let mut ctx = new_ctx(doc, &mut cache, &opts, (&HashMap::new(), None, &Totals::first_guess(1)));
+    let sect = &doc.last_section;
+    let early = EarlyFloats::new();
+    let mut page = new_page_builder(sect, sect.page_num_format, &early, false, false);
+    page.new_page(0, sect.margin_top);
+    test(&mut ctx, &mut page);
 }
 
 /// Endnotes in document order, with the section of their reference; placed at the end of a
@@ -441,6 +458,7 @@ fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionPro
         pb.flush_notes();
     }
     pb.carry.clear();
+    pb.raise_front();
     let mut pages = pb.pages;
     if !web {
         for p in &mut pages {
@@ -645,9 +663,9 @@ struct Snap<'a> {
 impl<'a> Snap<'a> {
     fn take(pb: &mut PageBuilder<'a>, ctx: &Ctx) -> Self {
         // The pages stay out of the copy: it would cost the whole document per block.
-        let (pages, behind) = (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind));
+        let (pages, behind, front) = (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind), std::mem::take(&mut pb.front));
         let copy = pb.clone();
-        (pb.pages, pb.behind) = (pages, behind);
+        (pb.pages, pb.behind, pb.front) = (pages, behind, front);
         Snap {
             pb: copy,
             pages: pb.pages.len(),
@@ -664,9 +682,15 @@ impl<'a> Snap<'a> {
     /// Go back to this state: drop the pages added since and what was added to the last one
     /// (appended, or inserted at the front behind the text).
     fn restore(&self, pb: &mut PageBuilder<'a>, ctx: &mut Ctx) {
-        let (mut pages, mut behind) = (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind));
+        let (mut pages, mut behind, mut front) = (std::mem::take(&mut pb.pages), std::mem::take(&mut pb.behind), std::mem::take(&mut pb.front));
         pages.truncate(self.pages);
         behind.truncate(self.pages);
+        front.truncate(self.pages);
+        // The objects in front of the text that were added to the last page since go with them.
+        let kept = self.items.saturating_sub(self.behind);
+        if let Some(f) = front.last_mut() {
+            f.retain(|r| r.end <= kept);
+        }
         if let Some(pg) = pages.last_mut() {
             let k = behind.last().copied().unwrap_or(0).saturating_sub(self.behind).min(pg.items.len());
             pg.items.drain(..k);
@@ -676,7 +700,7 @@ impl<'a> Snap<'a> {
             *b = self.behind;
         }
         *pb = self.pb.clone();
-        (pb.pages, pb.behind) = (pages, behind);
+        (pb.pages, pb.behind, pb.front) = (pages, behind, front);
         ctx.counters = self.counters.clone();
         ctx.eq_count = self.eq_count;
         ctx.fields.page = self.page_field;
@@ -694,7 +718,9 @@ fn balance_pass<'a>(
     (page, top, h): (usize, f32, f32),
     body_top: f32,
 ) -> bool {
+    let relaxed = pb.relaxed;
     snap.restore(pb, ctx);
+    pb.relaxed = relaxed;
     pb.balance = Some((page, h));
     pb.cap_columns();
     for block in first..end {
@@ -773,12 +799,25 @@ fn balance_columns<'a>(ctx: &mut Ctx, pb: &mut PageBuilder<'a>, blocks: (usize, 
         last = Some((mid, ok));
     }
     // End on the best height (the full column, as laid out first, when none was shorter).
+    let mut fits = true;
     if last != Some((hi, true)) {
         thrown = discard(ctx);
-        if !pass(ctx, pb, hi) && hi < full {
+        fits = pass(ctx, pb, hi);
+        if !fits && hi < full {
             thrown = discard(ctx);
-            pass(ctx, pb, full);
+            fits = pass(ctx, pb, full);
         }
+    }
+    // From Word 2013's layout the strict widow/orphan and keep rules (`Flow::strict_widow_control`)
+    // can push text past even the full column (on a page whose columns are only a couple of lines
+    // high, where moving a line on to the next column never helps). The layout first made, without
+    // them, always fit it, so lay the page out as it was then rather than leave the pass that
+    // spilled to a new page.
+    if !fits {
+        thrown = discard(ctx);
+        pb.relaxed = true;
+        pass(ctx, pb, full);
+        pb.relaxed = false;
     }
     thrown
 }
