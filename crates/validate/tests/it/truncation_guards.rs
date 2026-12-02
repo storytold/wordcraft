@@ -2016,3 +2016,73 @@ fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_indepen
         r_unrelated.coverage_notes
     );
 }
+
+/// PR #8303 item 8: an unreadable reached `.rels` body leaves the DOCTYPE reachability frontier
+/// open (withholding Warning -> Incomplete), while a readable empty `.rels` closes the branch, an
+/// off-graph unreadable `.rels` does not open it, and an observed adverse `customXml` edge retains
+/// `Error / Observed`.
+#[test]
+fn cr8303_item8_unreadable_reached_rels_opens_doctype_frontier_while_empty_offgraph_and_observed_keep_grades() {
+    let ct = common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)]);
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let unreadable_rels =
+        br#"<?xml version="1.0" encoding="Shift_JIS"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+    let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
+
+    // 1. Reached unreadable `word/_rels/document.xml.rels` -> withhold XML-DOCTYPE + Incomplete.
+    let r_reached = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), unreadable_rels.clone()),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ]));
+    assert_eq!(r_reached.verdict, Verdict::Incomplete, "{r_reached:?}");
+    assert!(
+        !r_reached.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
+        "unreadable reached .rels must withhold XML-DOCTYPE: {:?}",
+        r_reached.findings
+    );
+    assert!(r_reached.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_reached.coverage_notes);
+
+    // 2. Readable empty `word/_rels/document.xml.rels` -> closes branch -> Warning/ByConstruction.
+    let r_empty = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ]));
+    let f_empty = r_empty.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_empty.severity, f_empty.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+    // 3. Off-graph unreadable `.rels` cannot open the frontier -> Warning/ByConstruction preserved.
+    let r_offgraph = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("word/_rels/orphan.xml.rels".to_string(), unreadable_rels.clone()),
+        ("customXml/item1.xml".to_string(), item.clone()),
+    ]));
+    let f_offgraph = r_offgraph.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_offgraph.severity, f_offgraph.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+    // 4. Observed adverse customXml edge retains Error/Observed even when another reached `.rels` is unreadable.
+    let doc_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>
+           <Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
+    ));
+    let r_observed = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), doc_rels),
+        ("word/header1.xml".to_string(), header),
+        ("word/_rels/header1.xml.rels".to_string(), unreadable_rels),
+        ("customXml/item1.xml".to_string(), item),
+    ]));
+    let f_obs = r_observed.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
+    assert_eq!((f_obs.severity, f_obs.evidence), (Severity::Error, Evidence::Observed));
+}
