@@ -7138,6 +7138,36 @@ fn multiple_line_spacing_adds_its_leading_below_the_text() {
 }
 
 #[test]
+fn a_picture_alone_in_multiple_spacing_fits_at_the_page_foot_without_its_leading() {
+    // Word for Mac 16.93, a 56.7 pt picture alone in 1.5-spaced 12 pt text: at the foot of a page
+    // it stays as soon as the picture fits above the bottom margin (57 pt of room: its bottom
+    // 0.4 pt above it), the spacing and the font's descent running into the margin; at 56 pt it
+    // moves on.
+    use wordcraft_doc::props::LineSpacing;
+    let pic = 56.7;
+    let doc = |spare: f32| {
+        let mut d = Document::from_text("Text");
+        let s = d.last_section.clone();
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(s.page_h - s.margin_bottom - s.margin_top - 20.0 - pic - spare);
+        let mut q = wordcraft_doc::Paragraph::with_text("", Default::default());
+        q.props.line_spacing = Some(LineSpacing::Multiple(1.5));
+        q.props.space_before = Some(0.0);
+        q.insert_object(0, picture(56.7, pic, Default::default()), &Default::default()).unwrap();
+        d.body.push(wordcraft_doc::para_block(q));
+        d
+    };
+    let on_first = |spare: f32| {
+        let l = lay(&doc(spare));
+        l.pages[0].items.iter().any(|i| matches!(i, Placed::Lines { para, l0, .. } if para.lines.get(*l0).is_some_and(|x| x.text_asc >= pic)))
+    };
+    assert!(on_first(0.3), "the picture fits: it should stay on page 1");
+    assert!(!on_first(-0.3), "the picture ends past the margin: it should move on");
+}
+
+#[test]
 fn list_label_does_not_inflate_an_inline_picture_floor() {
     crate::test_fonts();
     use wordcraft_doc::props::{LineSpacing, NumRef};
@@ -7153,13 +7183,11 @@ fn list_label_does_not_inflate_an_inline_picture_floor() {
         let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
         let line = &para.lines[0];
         let st = &para.styles[para.clusters[0].style as usize];
-        let label = para.label.as_ref().unwrap().runs.iter().map(|r| &para.styles[r.style as usize]);
-        let (a, d) = label.fold((st.ascent, st.descent), |(a, d), s| (a.max(s.ascent), d.max(s.descent)));
-        // Multiple spacing: the picture plus its share of the font's height, the label's being a
-        // font too (Word, measured: 144 pt at 1.25 with a 24 pt label takes 144 + 0.25 * 27.6);
-        // at least: the picture and the descent.
+        // Multiple spacing: the picture plus its share of the picture run's font height, the
+        // label's font not counting (Word for Mac 16.93, 144 pt at 1.25 spacing: 3.60 pt below the
+        // picture both without a label and with a 24 pt one); at least: the picture and the descent.
         let want = match spacing {
-            LineSpacing::Multiple(m) => 144.0 + (m - 1.0) * (a + d),
+            LineSpacing::Multiple(m) => 144.0 + (m - 1.0) * (st.ascent + st.descent),
             _ => 144.0 + st.descent,
         };
         assert!((line.height - want).abs() < 0.01, "{spacing:?}: {} (want {want})", line.height);
@@ -17832,6 +17860,164 @@ fn turned_cell_float_keeps_its_along_text_offset() {
         let confined = place(direction, false);
         let reference = place(direction, true);
         assert!((confined.y - reference.y).abs() < 0.01, "{direction:?}: {confined:?} vs {reference:?}");
+    }
+}
+
+/// A caption kept with the next paragraph (`keepNext`) before a table goes over with the table
+/// when the table's repeated header row and the start of its first row don't fit under it, as in
+/// Word, instead of staying alone at the foot of the page: keep with next asked a table for a
+/// flat 24 pt. The first row need not fit whole: Word keeps the caption where the row splits
+/// under it with two lines (widow/orphan control in the cell). Swept over the filler lines above,
+/// so the caption lands at every offset from the foot of the page.
+#[test]
+fn a_caption_kept_with_a_table_goes_over_with_the_start_of_its_first_row() {
+    let mut split_under_it = false;
+    for fill in 20..40 {
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        // No space after: what a kept paragraph's space after adds is not this test's.
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(0.0);
+        })
+        .unwrap();
+        let mut t = Table::new(2, 1, 468.0);
+        t.rows[0].props.header = true;
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Header", Default::default()))];
+        t.rows[1].cells[0].blocks =
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&"first row words go on and on ".repeat(60), Default::default()))];
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let page = l
+            .pages
+            .iter()
+            .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
+            .unwrap();
+        // Lines of the first row's text on a page.
+        let first_row_lines = |pi: usize| -> usize {
+            l.pages.get(pi).map_or(0, |p| {
+                p.items
+                    .iter()
+                    .filter_map(|it| match it {
+                        Placed::Lines { path, l0, l1, .. } if path.0.len() > 1 && path.0.get(1) == Some(&1) => Some(l1 - l0),
+                        _ => None,
+                    })
+                    .sum()
+            })
+        };
+        let here = first_row_lines(page);
+        assert!(here >= 2, "{fill} filler lines: the caption's page {} holds {here} lines of the first row", page + 1);
+        split_under_it |= first_row_lines(page + 1) > 0;
+    }
+    assert!(split_under_it, "the caption never stays above a first row that splits");
+}
+
+/// Looking ahead at a table for keep with next lays it out once more: the list items in its cells
+/// are still counted once, where the table is placed.
+#[test]
+fn list_items_in_a_table_after_a_kept_caption_are_counted_once() {
+    let mut d = Document::from_text("Caption");
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.keep_next = Some(true)).unwrap();
+    let items = numbered(&mut d, &["first item", "second item"], ParaProps::default());
+    let mut t = Table::new(1, 1, 468.0);
+    t.rows[0].cells[0].blocks = items.into_iter().map(wordcraft_doc::para_block).collect();
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    assert_eq!(labels(&lay(&d)), ["1.", "2."]);
+}
+
+/// A first row that can't split starts under a kept caption only where it fits with the border
+/// below it, as placing it needs: otherwise the caption goes over with it instead of staying
+/// alone at the foot of the page. Swept over the caption's space before in 1 pt steps, so the
+/// room left lands between the row's height and its height with the border.
+#[test]
+fn a_caption_kept_with_an_unsplittable_row_counts_the_border_below_it() {
+    for fill in 20..34 {
+        for push in 0..24 {
+            let mut d = ruled_table(fill, 3, 6.0);
+            let Some(wordcraft_doc::Block::Table(t)) = d.body.get_mut(fill).map(std::sync::Arc::make_mut) else { panic!("no table") };
+            t.rows[0].props.cant_split = true;
+            let mut caption = wordcraft_doc::Paragraph::with_text("Caption", Default::default());
+            caption.props.keep_next = Some(true);
+            caption.props.space_before = Some(push as f32);
+            // No space after: what a kept paragraph's space after adds is not this test's.
+            caption.props.space_after = Some(0.0);
+            d.insert_block(StoryRef::Body, &Path::top(fill), wordcraft_doc::Block::Para(caption)).unwrap();
+            let l = lay(&d);
+            let page_of = |hit: &dyn Fn(&Placed) -> bool| l.pages.iter().position(|p| p.items.iter().any(hit)).unwrap();
+            let caption = page_of(&|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill)));
+            let row = page_of(&|it| matches!(it, Placed::Cell { row: 0, .. }));
+            assert_eq!(caption, row, "{fill} filler lines, {push} pt before the caption: the caption stays on page {} alone", caption + 1);
+        }
+    }
+}
+
+/// A double-spaced caption kept with a table fits by itself where its text does, its last line's
+/// leading running into the bottom margin, and so it goes over with the table that doesn't fit
+/// under it. Measured in Word for Mac (Times New Roman 12 pt, double spacing, the caption's top
+/// 0, 4 and 8 pt below the foot of 52 exactly 12 pt lines): not kept, the caption stays at the
+/// foot of page 1; kept, it starts page 2 with the table.
+#[test]
+fn a_kept_caption_whose_leading_runs_into_the_bottom_margin_goes_with_the_table() {
+    use wordcraft_doc::props::LineSpacing;
+    let fill = 52;
+    for push in [0.0f32, 4.0, 8.0] {
+        for keep in [false, true] {
+            let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+            let styles = Arc::make_mut(&mut d.styles);
+            styles.default_chr.font = Some(WRAP_TEST_FONT.into());
+            styles.default_chr.size = Some(12.0);
+            for i in 0..=fill {
+                let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                p.props.line_spacing = Some(if i < fill { LineSpacing::Exactly(12.0) } else { LineSpacing::Multiple(2.0) });
+                p.props.space_before = Some(if i < fill { 0.0 } else { push });
+                p.props.space_after = Some(0.0);
+                p.props.keep_next = Some(i == fill && keep);
+            }
+            let mut t = Table::new(3, 1, 468.0);
+            t.rows[0].props.cant_split = true;
+            for row in &mut t.rows {
+                row.cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("row", Default::default()))];
+            }
+            d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+            let l = lay(&d);
+            let caption = l
+                .pages
+                .iter()
+                .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
+                .unwrap();
+            assert_eq!(caption, usize::from(keep), "{push} pt before the caption, kept with the table: {keep}");
+        }
+    }
+}
+
+/// A paragraph kept with a table counts its space after: the table starts below it, so the
+/// caption goes over with the table when the header row and the start of the first row fit under
+/// the caption but not under its space after (measured in Word for Mac, 12 pt after the caption,
+/// compatibility modes 12 and 15). The bottom margin shrinks a point at a time.
+#[test]
+fn a_caption_kept_with_a_table_counts_its_space_after() {
+    for extra in 0..40 {
+        let fill = 22;
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        d.last_section.margin_bottom -= extra as f32;
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(12.0);
+        })
+        .unwrap();
+        let mut t = Table::new(2, 1, 468.0);
+        t.rows[0].props.header = true;
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Header", Default::default()))];
+        t.rows[1].cells[0].blocks =
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&"first row words go on and on ".repeat(60), Default::default()))];
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let page = l
+            .pages
+            .iter()
+            .find(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
+            .unwrap();
+        let rows: Vec<usize> = page.items.iter().filter_map(|it| if let Placed::Cell { row, .. } = it { Some(*row) } else { None }).collect();
+        assert!(rows.contains(&1), "bottom margin -{extra}: the caption's page holds rows {rows:?}");
     }
 }
 
