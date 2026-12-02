@@ -28,20 +28,20 @@ impl CompareOptions {
         if self.case { t } else { t.to_lowercase() }
     }
 
-    /// Normalizes a Ruby object's base text for comparison. When `white_space` is ignored, a
-    /// leading or trailing space that separates the base from non-whitespace text elsewhere in
-    /// the paragraph is preserved as a single space; paragraph-edge whitespace is trimmed and
-    /// repeated internal whitespace is collapsed, matching [`Self::key`] on ordinary text.
-    fn ruby_base_key(&self, base: &str, boundary: RubyBoundary) -> String {
-        let core = self.key(base);
-        if self.white_space {
+    /// Normalizes text at a Ruby boundary for comparison. When `white_space` is ignored, a single
+    /// leading or trailing space is preserved where that edge touches a Ruby boundary and
+    /// separates non-whitespace text on both sides of the boundary; paragraph-edge whitespace is
+    /// trimmed and repeated whitespace is collapsed, matching [`Self::key`] on ordinary text.
+    fn ruby_boundary_key(&self, text: &str, boundary: TextRubyBoundary) -> String {
+        let core = self.key(text);
+        if self.white_space || (!boundary.ruby_left && !boundary.ruby_right) {
             return core;
         }
         if core.is_empty() {
-            return if !base.is_empty() && boundary.before && boundary.after { " ".to_string() } else { core };
+            return if !text.is_empty() && boundary.before_non_ws && boundary.after_non_ws { " ".to_string() } else { core };
         }
-        let lead = boundary.before && base.chars().next().is_some_and(char::is_whitespace);
-        let trail = boundary.after && base.chars().next_back().is_some_and(char::is_whitespace);
+        let lead = boundary.ruby_left && boundary.before_non_ws && text.chars().next().is_some_and(char::is_whitespace);
+        let trail = boundary.ruby_right && boundary.after_non_ws && text.chars().next_back().is_some_and(char::is_whitespace);
         if !lead && !trail {
             return core;
         }
@@ -54,6 +54,15 @@ impl CompareOptions {
             out.push(' ');
         }
         out
+    }
+
+    /// Normalizes a Ruby object's base text for comparison (both edges of the base sit on the Ruby
+    /// boundary).
+    fn ruby_base_key(&self, base: &str, boundary: RubyBoundary) -> String {
+        self.ruby_boundary_key(
+            base,
+            TextRubyBoundary { before_non_ws: boundary.before, after_non_ws: boundary.after, ruby_left: true, ruby_right: true },
+        )
     }
 }
 
@@ -1976,6 +1985,16 @@ struct RubyBoundary {
     after: bool,
 }
 
+/// Boundary context for a text segment touching a Ruby object: whether non-whitespace plain text
+/// appears before/after it in the paragraph, and whether its left/right edge touches a Ruby object.
+#[derive(Clone, Copy, Default)]
+struct TextRubyBoundary {
+    before_non_ws: bool,
+    after_non_ws: bool,
+    ruby_left: bool,
+    ruby_right: bool,
+}
+
 /// Byte offsets of the first and last non-whitespace plain-text positions in a paragraph, used to
 /// distinguish interior Ruby boundary spaces (which separate the base from neighbouring text) from
 /// paragraph-edge spaces (which [`CompareOptions::key`] trims for ordinary text).
@@ -2137,6 +2156,183 @@ fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
     v
 }
 
+fn is_ruby_tok(t: &Tok<'_>) -> bool {
+    matches!(t, Tok::Obj(InlineObject::Ruby { .. }, _))
+}
+
+fn is_transparent_obj_tok(t: &Tok<'_>) -> bool {
+    matches!(t, Tok::Obj(o, _) if !matches!(o, InlineObject::Ruby { .. }) && o.plain_text().is_empty())
+}
+
+fn is_ws_only_tok(t: &Tok<'_>) -> bool {
+    matches!(t, Tok::Text(s, _) if !s.is_empty() && s.chars().all(char::is_whitespace))
+}
+
+fn tok_has_non_ws(t: &Tok<'_>) -> bool {
+    match t {
+        Tok::Text(s, _) => s.chars().any(|c| !c.is_whitespace()),
+        Tok::Obj(o, _) => o.plain_text().chars().any(|c| !c.is_whitespace()),
+    }
+}
+
+fn split_text_at(text: String, range: std::ops::Range<usize>, mid: usize) -> ((String, std::ops::Range<usize>), (String, std::ops::Range<usize>)) {
+    let (left_range, right_range) =
+        if range.len() == text.len() { (range.start..range.start + mid, range.start + mid..range.end) } else { (range.clone(), range) };
+    let (left, right) = text.split_at(mid);
+    ((left.to_string(), left_range), (right.to_string(), right_range))
+}
+
+fn push_or_coalesce_ws(out: &mut Vec<Tok<'_>>, ws: String, range: std::ops::Range<usize>) {
+    if let Some(Tok::Text(prev, prev_range)) = out.last_mut()
+        && !prev.is_empty()
+        && prev.chars().all(char::is_whitespace)
+    {
+        prev.push_str(&ws);
+        prev_range.end = prev_range.end.max(range.end);
+    } else {
+        out.push(Tok::Text(ws, range));
+    }
+}
+
+fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
+    let mut transparent_start = out.len();
+    while transparent_start > 0 && out.get(transparent_start - 1).is_some_and(is_transparent_obj_tok) {
+        transparent_start -= 1;
+    }
+    let mut ws_start = transparent_start;
+    while ws_start > 0 && out.get(ws_start - 1).is_some_and(is_ws_only_tok) {
+        ws_start -= 1;
+    }
+    if ws_start == transparent_start {
+        return;
+    }
+    let absorb_into_prev = ws_start > 0
+        && matches!(
+            out.get(ws_start - 1),
+            Some(Tok::Text(prev, _)) if prev.chars().next_back().is_some_and(char::is_whitespace)
+        );
+    let (target_idx, merge_from) = if absorb_into_prev { (ws_start - 1, ws_start) } else { (ws_start, ws_start + 1) };
+    if merge_from >= transparent_start {
+        return;
+    }
+    let mut extra = String::new();
+    let mut end = 0usize;
+    for tok in out.drain(merge_from..transparent_start) {
+        if let Tok::Text(s, r) = tok {
+            extra.push_str(&s);
+            end = end.max(r.end);
+        }
+    }
+    if let Some(Tok::Text(target, target_range)) = out.get_mut(target_idx) {
+        target.push_str(&extra);
+        target_range.end = target_range.end.max(end);
+    }
+}
+
+/// Normalizes whitespace runs immediately touching Ruby objects when `white_space` is ignored:
+/// - Leading whitespace (including tabs / Unicode spaces) right after a Ruby object is split off
+///   and contiguous whitespace tokens after Ruby are coalesced into one whitespace token.
+/// - Contiguous whitespace tokens right before a Ruby object are absorbed into a preceding
+///   whitespace-terminated word token (or coalesced into one whitespace token when standalone).
+///
+/// This makes repeated spaces at a Ruby boundary collapse to a single comparable token while
+/// preserving every original character for Accept/Reject output.
+fn normalize_ruby_boundary_tokens<'a>(toks: Vec<Tok<'a>>) -> Vec<Tok<'a>> {
+    let mut out: Vec<Tok<'a>> = Vec::with_capacity(toks.len());
+    let mut after_ruby = false;
+    for tok in toks {
+        match tok {
+            Tok::Obj(o, range) => {
+                if matches!(o, InlineObject::Ruby { .. }) {
+                    coalesce_ws_before_ruby(&mut out);
+                    after_ruby = true;
+                } else if !o.plain_text().is_empty() {
+                    after_ruby = false;
+                }
+                out.push(Tok::Obj(o, range));
+            }
+            Tok::Text(s, range) if after_ruby => {
+                if s.chars().all(char::is_whitespace) {
+                    push_or_coalesce_ws(&mut out, s, range);
+                } else if let Some(ws_end) = s.char_indices().find(|&(_, c)| !c.is_whitespace()).map(|(i, _)| i)
+                    && ws_end > 0
+                {
+                    let ((ws, ws_range), (rest, rest_range)) = split_text_at(s, range, ws_end);
+                    push_or_coalesce_ws(&mut out, ws, ws_range);
+                    out.push(Tok::Text(rest, rest_range));
+                    after_ruby = false;
+                } else {
+                    out.push(Tok::Text(s, range));
+                    after_ruby = false;
+                }
+            }
+            Tok::Text(s, range) => {
+                out.push(Tok::Text(s, range));
+            }
+        }
+    }
+    out
+}
+
+fn touches_ruby_left(toks: &[Tok<'_>], idx: usize) -> bool {
+    let mut j = idx;
+    while j > 0 && toks.get(j - 1).is_some_and(is_transparent_obj_tok) {
+        j -= 1;
+    }
+    j > 0 && toks.get(j - 1).is_some_and(is_ruby_tok)
+}
+
+fn touches_ruby_right(toks: &[Tok<'_>], idx: usize) -> bool {
+    let mut j = idx + 1;
+    while toks.get(j).is_some_and(is_transparent_obj_tok) {
+        j += 1;
+    }
+    toks.get(j).is_some_and(is_ruby_tok)
+}
+
+/// Builds comparison keys for a token stream, preserving a single interior separator space at Ruby
+/// boundaries on both Ruby bases and adjacent text tokens when `opts.white_space` is false.
+fn word_diff_keys(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    opts: &CompareOptions,
+    toks: &[Tok<'_>],
+    span: Option<ParaTextSpan>,
+) -> Vec<Key> {
+    let (first_non_ws, last_non_ws) = if span.is_some() {
+        let mut first = None;
+        let mut last = None;
+        for (i, t) in toks.iter().enumerate() {
+            if tok_has_non_ws(t) {
+                first.get_or_insert(i);
+                last = Some(i);
+            }
+        }
+        (first, last)
+    } else {
+        (None, None)
+    };
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| match t {
+            Tok::Text(text, _) => {
+                let key = if span.is_some() {
+                    let boundary = TextRubyBoundary {
+                        before_non_ws: first_non_ws.is_some_and(|f| f < i),
+                        after_non_ws: last_non_ws.is_some_and(|l| l > i),
+                        ruby_left: touches_ruby_left(toks, i),
+                        ruby_right: touches_ruby_right(toks, i),
+                    };
+                    opts.ruby_boundary_key(text, boundary)
+                } else {
+                    opts.key(text)
+                };
+                Key::Text(key)
+            }
+            Tok::Obj(o, range) => obj_key(parts, opts, o, span.map(|s| s.boundary(range.start)).unwrap_or_default()),
+        })
+        .collect()
+}
+
 /// One side's run formatting for `word_diff`: the paragraph's run ranges (from
 /// [`Paragraph::run_ranges`]), walked with a forward cursor. `word_diff` consumes each side's
 /// tokens in increasing offset order, so the cursor makes a token's lookup amortised O(1)
@@ -2242,20 +2438,13 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         false
     };
     let plain_revised = ctx.plain_revised;
-    let (ta, tb) = (tokens(a, chars), tokens(b, chars));
-    let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
     let (span_a, span_b) = (ruby_text_span(a, ctx.opts), ruby_text_span(b, ctx.opts));
-    let (ka, kb): (Vec<_>, Vec<_>) = {
-        let keys = |toks: &[Tok<'_>], span: Option<ParaTextSpan>| -> Vec<Key> {
-            toks.iter()
-                .map(|t| match t {
-                    Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-                    Tok::Obj(o, range) => obj_key(&doc.parts, ctx.opts, o, span.map(|s| s.boundary(range.start)).unwrap_or_default()),
-                })
-                .collect()
-        };
-        (keys(&ta, span_a), keys(&tb, span_b))
-    };
+    let (ta, tb) = (
+        if span_a.is_some() { normalize_ruby_boundary_tokens(tokens(a, chars)) } else { tokens(a, chars) },
+        if span_b.is_some() { normalize_ruby_boundary_tokens(tokens(b, chars)) } else { tokens(b, chars) },
+    );
+    let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
+    let (ka, kb) = (word_diff_keys(&doc.parts, ctx.opts, &ta, span_a), word_diff_keys(&doc.parts, ctx.opts, &tb, span_b));
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
