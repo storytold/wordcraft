@@ -422,10 +422,12 @@ fn empty_window_offers_ways_to_make_or_open_a_document() {
     h.get_by_role_and_label(Role::Button, "Blank document").click();
     h.run_steps(4);
     assert!(h.query_by_label("No document is open. Create a document or open one first.").is_none(), "the page takes over");
-    let a = h.state_mut();
-    assert!(a.has_document() && !a.ui.backstage, "Blank document opens one");
-    a.run("text.insert", json!({"text": "Hello"})).unwrap();
-    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Hello");
+    assert!(h.state().has_document() && !h.state().ui.backstage, "Blank document opens one");
+    assert!(h.state().canvas.focused(&h.ctx), "Blank document gives the page the keyboard");
+    // Typed through the harness, as a user types, so the text only lands if the page has focus.
+    h.event(egui::Event::Text("Hello".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Hello");
 }
 
 /// #1129: a template or a file opened from the Start screen (or handed over later) is the
