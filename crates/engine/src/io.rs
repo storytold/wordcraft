@@ -284,14 +284,17 @@ fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
         || matches!(ext.as_str(), "mht" | "mhtml")
         || mht::is_mht(b)
     {
-        mht::import(b).ok()?
+        mht::import(b).map_err(|e| log::warn!("altChunk {}: the MHT cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("rtf") || ext == "rtf" || b.starts_with(b"{\\rtf") {
-        rtf::import(b).ok()?
+        rtf::import(b).map_err(|e| log::warn!("altChunk {}: the RTF cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("html") || matches!(ext.as_str(), "html" | "htm" | "xhtml") {
-        html::import_page(&html::decode_as(b, charset), &|_| None).ok()?
+        html::import_page(&html::decode_as(b, charset), &|_| None)
+            .map_err(|e| log::warn!("altChunk {}: the HTML cannot be read: {e}", c.part))
+            .ok()?
     } else if ct == "text/plain" || ext == "txt" {
         txt::import(b)
     } else {
+        log::warn!("altChunk {}: its type ({ct}) is not one WordCraft reads", c.part);
         return None;
     };
     // shortcut: pictures fit the chunk's default page, not the section it lands in; fit them there if wide pictures in chunks overflow narrow sections.
