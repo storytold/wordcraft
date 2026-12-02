@@ -1600,3 +1600,105 @@ fn m6_straddling_collision_and_conflicting_case_variant_types() {
         assert!(r.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "reversed={reversed}: {:?}", r.findings);
     }
 }
+
+fn clause7_base_entries() -> Vec<(String, Vec<u8>)> {
+    let mut rels = format!(r#"<Relationship Id="notes" Type="{R_NS}/footnotes" Target="footnotes.xml"/>"#);
+    rels.push_str(&format!(r#"<Relationship Id="comments" Type="{R_NS}/comments" Target="comments.xml"/>"#));
+    vec![
+        (
+            "[Content_Types].xml".into(),
+            common::content_types_xml(
+                &[("bin", "application/octet-stream")],
+                &[("/word/footnotes.xml", common::CT_FOOTNOTES), ("/word/comments.xml", common::CT_COMMENTS)],
+            ),
+        ),
+        ("_rels/.rels".into(), common::package_rels_xml()),
+        (
+            "word/document.xml".into(),
+            common::document_xml(r#"<w:p><w:r><w:footnoteReference w:id="11"/><w:commentReference w:id="12"/></w:r></w:p>"#),
+        ),
+        ("word/_rels/document.xml.rels".into(), common::rels_xml(&rels)),
+        ("word/footnotes.xml".into(), format!("<w:footnotes {NS}/>").into_bytes()),
+        ("word/comments.xml".into(), format!("<w:comments {NS}/>").into_bytes()),
+    ]
+}
+
+/// Round-3 Clause 7 matrix: at both N=100 and N=20,001, missing-ID keeps Error/Observed under an
+/// unrelated padding duplicate while the root-duplicate converse (`_rels/.rels` duplicated)
+/// withholds REF-NOTE and ID-COMMENT-REF and marks Incomplete (owner-unresolved).
+#[test]
+fn clause7_note_and_comment_owner_missing_id_and_root_duplicate_converse() {
+    let totals = [100usize, ENTRY_LIMIT + 1];
+
+    for total in totals {
+        // Direction 1: missing-ID with unrelated padding duplicate -> keeps Error/Observed.
+        for reverse in [false, true] {
+            let mut entries = clause7_base_entries();
+            entries.push(("pad/first.bin".into(), vec![u8::from(reverse)]));
+            let fillers = total - entries.len() - 1;
+            push_bin_fillers(&mut entries, fillers);
+            entries.push(("pad/other.bin".into(), vec![u8::from(!reverse)]));
+            let bytes = common::replace_all(&stored_zip(&entries), b"pad/other.bin", b"pad/first.bin");
+            let report = validate_bytes(&bytes);
+            assert_eq!(report.verdict, Verdict::Fail, "missing-ID total={total}, reverse={reverse}: {report:?}");
+            for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
+                let finding = report.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("{rule} total={total}: {report:?}"));
+                assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{rule} total={total}: {finding:?}");
+                assert!(report.checks_run.contains(&rule), "{rule} total={total}: {report:?}");
+            }
+        }
+
+        // Direction 2: root-duplicate converse -> withholds REF-NOTE & ID-COMMENT-REF, marks Incomplete (owner-unresolved).
+        for first_valid in [true, false] {
+            let valid_root = common::package_rels_xml();
+            let empty_root = common::rels_xml("");
+            let (first, second) = if first_valid { (valid_root, empty_root) } else { (empty_root, valid_root) };
+            let mut entries = clause7_base_entries();
+            entries[1].1 = first;
+            let fillers = total - entries.len() - 1;
+            push_bin_fillers(&mut entries, fillers);
+            entries.push(("_rels/.xels".into(), second));
+            let bytes = common::replace_all(&stored_zip(&entries), b"_rels/.xels", b"_rels/.rels");
+            let report = validate_bytes(&bytes);
+            for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
+                assert!(
+                    !report.findings.iter().any(|f| f.rule == rule),
+                    "root-dup converse total={total}, first_valid={first_valid} must withhold {rule}: {:?}",
+                    report.findings
+                );
+                assert!(
+                    !report.checks_run.contains(&rule),
+                    "root-dup converse total={total}, first_valid={first_valid} must not credit {rule}: {:?}",
+                    report.checks_run
+                );
+            }
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("_rels/.rels") && n.contains("package main is unproven")),
+                "root-dup converse total={total}, first_valid={first_valid} must explain owner-unresolved: {:?}",
+                report.coverage_notes
+            );
+            if total > ENTRY_LIMIT {
+                assert_eq!(report.verdict, Verdict::Incomplete, "root-dup converse total={total}, first_valid={first_valid}: {report:?}");
+                assert!(report.findings.is_empty(), "root-dup converse total={total}: {:?}", report.findings);
+            }
+        }
+
+        // Case-variant root-duplicate converse names both competing root candidates.
+        let mut case_entries = clause7_base_entries();
+        let fillers = total - case_entries.len() - 1;
+        push_bin_fillers(&mut case_entries, fillers);
+        case_entries.push(("_RELS/.RELS".into(), common::rels_xml("")));
+        let case_report = validate_bytes(&stored_zip(&case_entries));
+        for rule in ["REF-NOTE", "ID-COMMENT-REF"] {
+            assert!(!case_report.findings.iter().any(|f| f.rule == rule), "case root-dup total={total}: {:?}", case_report.findings);
+        }
+        assert!(
+            case_report.coverage_notes.iter().any(|n| n.contains("_rels/.rels") && n.contains("_RELS/.RELS")),
+            "case root-dup total={total} must name competing root candidates: {:?}",
+            case_report.coverage_notes
+        );
+        if total > ENTRY_LIMIT {
+            assert_eq!(case_report.verdict, Verdict::Incomplete, "case root-dup total={total}: {case_report:?}");
+        }
+    }
+}
