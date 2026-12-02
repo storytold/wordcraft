@@ -639,7 +639,10 @@ impl CheckoutIndex {
         let top_str = std::str::from_utf8(&top.stdout).map_err(|e| format!("non-UTF-8 git checkout path: {e}"))?.trim_end_matches(['\r', '\n']);
         let root = std::fs::canonicalize(Path::new(top_str)).map_err(|e| format!("failed to canonicalize git checkout root {top_str:?}: {e}"))?;
 
-        let ls = git_command(&root).args(["ls-tree", "-r", "-z", "HEAD"]).output().map_err(|e| format!("git ls-tree HEAD failed: {e}"))?;
+        let ls = git_command(&root)
+            .args(["--no-replace-objects", "ls-tree", "-r", "-z", "HEAD"])
+            .output()
+            .map_err(|e| format!("git ls-tree HEAD failed: {e}"))?;
         if !ls.status.success() {
             return Err(format!("git ls-tree HEAD failed ({}): {}", ls.status, String::from_utf8_lossy(&ls.stderr).trim()));
         }
@@ -660,7 +663,10 @@ impl CheckoutIndex {
     }
 
     fn read_blob(&self, oid: &str) -> Result<Vec<u8>, String> {
-        let out = git_command(&self.root).args(["cat-file", "blob", oid]).output().map_err(|e| format!("git cat-file blob {oid} failed: {e}"))?;
+        let out = git_command(&self.root)
+            .args(["--no-replace-objects", "cat-file", "blob", oid])
+            .output()
+            .map_err(|e| format!("git cat-file blob {oid} failed: {e}"))?;
         if !out.status.success() {
             return Err(format!("git cat-file blob {oid} failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
         }
@@ -2649,6 +2655,75 @@ fn mutation_anchored_fixture_hashes_head_blob_and_rejects_working_tree_drift() {
     assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE-SHAPE"), "{vs:?}");
     assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE-DRIFT"), "{vs:?}");
     assert!(!verified.verified_anchors.contains("probe-adverse"));
+}
+
+#[test]
+fn mutation_anchored_fixture_ignores_git_replace_refs() {
+    let sandbox = unique_temp_dir("replace-ref-test");
+    let repo_root = sandbox.0.join("repo");
+    let crate_root = repo_root.join("crates/validate");
+    let fixture_dir = crate_root.join("corpus/calibration");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+
+    let live_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let good_bytes = std::fs::read(live_root.join("corpus/calibration/01-not-zip.docx")).unwrap();
+    let bad_bytes = b"committed-bad-bytes-masked-by-replace-ref".to_vec();
+    let fixture = fixture_dir.join("01-not-zip.docx");
+    let git_path = "crates/validate/corpus/calibration/01-not-zip.docx";
+
+    init_temp_git_repo(&repo_root);
+    std::fs::write(&fixture, &bad_bytes).unwrap();
+    run_test_git(&repo_root, &["add", git_path]);
+    commit_test_git(&repo_root, "commit bad fixture");
+    let bad_commit = run_test_git(&repo_root, &["rev-parse", "HEAD"]).trim().to_string();
+    let bad_blob = run_test_git(&repo_root, &["rev-parse", &format!("HEAD:{git_path}")]).trim().to_string();
+
+    std::fs::write(&fixture, &good_bytes).unwrap();
+    run_test_git(&repo_root, &["add", git_path]);
+    commit_test_git(&repo_root, "commit good fixture");
+    let good_commit = run_test_git(&repo_root, &["rev-parse", "HEAD"]).trim().to_string();
+    let good_blob = run_test_git(&repo_root, &["rev-parse", &format!("HEAD:{git_path}")]).trim().to_string();
+
+    // Move HEAD back to bad_commit, while placing good_bytes in the working tree.
+    run_test_git(&repo_root, &["reset", "--hard", &bad_commit]);
+    std::fs::write(&fixture, &good_bytes).unwrap();
+
+    let base_reg = registry_subset(&["probe-adverse"]);
+
+    // 1. Blob replace ref: Git's default view swaps bad_blob -> good_blob, but the audit must
+    //    pass --no-replace-objects to cat-file and still see bad_bytes from HEAD.
+    run_test_git(&repo_root, &["replace", &bad_blob, &good_blob]);
+    let default_cat = git_command(&repo_root).args(["cat-file", "blob", &bad_blob]).output().unwrap();
+    assert!(default_cat.status.success());
+    assert_eq!(default_cat.stdout, good_bytes, "sanity: blob replace ref should alter default git cat-file");
+
+    let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+    assert!(vs.iter().any(|v| v.invariant == "REG-SHA256-MISMATCH"), "blob replace ref must not mask bad HEAD blob: {vs:?}");
+    assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE-DRIFT"), "blob replace ref must not mask working-tree drift: {vs:?}");
+    assert!(!verified.verified_anchors.contains("probe-adverse"));
+    run_test_git(&repo_root, &["replace", "-d", &bad_blob]);
+
+    // 2. Commit replace ref: Git's default view swaps bad_commit -> good_commit, but the audit
+    //    must pass --no-replace-objects to ls-tree and still see bad_blob in HEAD's tree.
+    run_test_git(&repo_root, &["replace", &bad_commit, &good_commit]);
+    let default_ls = run_test_git(&repo_root, &["ls-tree", "-r", "HEAD", git_path]);
+    assert!(default_ls.contains(&good_blob), "sanity: commit replace ref should alter default git ls-tree: {default_ls}");
+
+    let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+    assert!(vs.iter().any(|v| v.invariant == "REG-SHA256-MISMATCH"), "commit replace ref must not mask bad HEAD tree: {vs:?}");
+    assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE-DRIFT"), "commit replace ref must not mask working-tree drift: {vs:?}");
+    assert!(!verified.verified_anchors.contains("probe-adverse"));
+    run_test_git(&repo_root, &["replace", "-d", &bad_commit]);
+
+    // 3. Converse: a valid HEAD fixture remains verifiable even when local replace refs point
+    //    both HEAD and its blob at bad objects.
+    run_test_git(&repo_root, &["reset", "--hard", &good_commit]);
+    run_test_git(&repo_root, &["replace", &good_blob, &bad_blob]);
+    run_test_git(&repo_root, &["replace", &good_commit, &bad_commit]);
+
+    let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+    assert!(vs.is_empty(), "valid HEAD must be immune to hostile replace refs: {vs:?}");
+    assert!(verified.verified_anchors.contains("probe-adverse"));
 }
 
 #[test]
