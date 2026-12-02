@@ -1802,15 +1802,21 @@ fn mutation_source_sealing_rejects_corrupted_sources_and_missing_targets() {
     let loaded = load_sealing_sources();
     let refs: Vec<_> = loaded.iter().map(|(name, body)| (name.as_str(), body.as_str())).collect();
     assert!(check_source_sealing(&refs, GRADES_RS).is_empty());
-    for &(required, _) in &refs {
+    for &required in REQUIRED_SOURCE_FILES {
         let missing: Vec<_> = refs.iter().copied().filter(|(name, _)| *name != required).collect();
         let errors = check_source_sealing(&missing, GRADES_RS);
         assert!(errors.contains(&format!("missing required source target {required}")), "{errors:?}");
-
-        let empty = missing.into_iter().chain([(required, "// production body removed")]).collect::<Vec<_>>();
-        let errors = check_source_sealing(&empty, GRADES_RS);
-        assert!(errors.contains(&format!("empty required source target {required}")), "{errors:?}");
     }
+    for &(name, _) in &refs {
+        let empty: Vec<_> = refs.iter().copied().filter(|(other, _)| *other != name).chain([(name, "// production body removed")]).collect();
+        let errors = check_source_sealing(&empty, GRADES_RS);
+        assert!(errors.contains(&format!("empty required source target {name}")), "{errors:?}");
+    }
+    let with_optional: Vec<_> = refs.iter().copied().chain([("optional_extra.rs", "pub(crate) fn helper() {}")]).collect();
+    assert!(check_source_sealing(&with_optional, GRADES_RS).is_empty());
+    let empty_optional: Vec<_> = refs.iter().copied().chain([("optional_extra.rs", "// production body removed")]).collect();
+    let optional_errors = check_source_sealing(&empty_optional, GRADES_RS);
+    assert!(optional_errors.contains(&"empty required source target optional_extra.rs".to_string()), "{optional_errors:?}");
     let missing_grades = check_source_sealing(&refs, "");
     assert!(missing_grades.iter().any(|e| e == "empty required source target grades.rs"), "{missing_grades:?}");
 
