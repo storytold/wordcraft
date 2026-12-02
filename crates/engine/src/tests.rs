@@ -4839,17 +4839,17 @@ fn horizontal_caret_skips_hidden_tracked_deletions() {
     run(&mut s, "select.text", json!({"text": "é🧪"}));
     run(&mut s, "text.delete", json!({}));
 
-    s.sel = Selection::caret(before.clone());
+    s.sel = crate::Selection::caret(before.clone());
     run(&mut s, "caret.right", json!({}));
     assert_eq!(s.sel.focus, Pos::body(0, "Aé".len()), "visible markup still has ordinary caret stops");
 
     run(&mut s, "review.markup", json!({"value": "noMarkup"}));
-    s.sel = Selection::caret(before.clone());
+    s.sel = crate::Selection::caret(before.clone());
     run(&mut s, "caret.right", json!({"extend": true}));
     assert_eq!(s.sel.anchor, before);
     assert_eq!(s.sel.focus, Pos::body(0, text.len()), "Right crosses the next visible character in one step");
 
-    s.sel = Selection::caret(after);
+    s.sel = crate::Selection::caret(after);
     run(&mut s, "caret.left", json!({}));
     assert_eq!(s.sel.focus, Pos::body(0, 0), "Left crosses the previous visible character in one step");
     assert!(s.sel.is_collapsed());
