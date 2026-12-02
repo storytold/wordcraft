@@ -311,6 +311,9 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
     let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(()) };
     let end = Pos { off: after_end, ..r.end.clone() };
     let props = s.doc.para_at(&r.start).map(|p| p.props_of_char(r.start.off).clone()).unwrap_or_default();
+    // Text after the field's end in its paragraph (a page break and the next heading) keeps that
+    // paragraph's style, not the first entry's, or the update would take it for an entry.
+    let end_para = s.doc.para_at(&r.end).map(|p| p.props.clone());
     let mut at = s.doc.delete_range(&r.start, &end)?;
     // A range that filled its own paragraphs right under a TOC heading (as Word and other writers
     // lay it out) leaves an empty paragraph behind, which would show as a blank line above the
@@ -351,7 +354,13 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
     };
     let after = s.doc.insert_object(&at, field, &props)?;
     if s.doc.para_at(&after).is_some_and(|p| after.off < p.len()) {
-        s.doc.split_paragraph(&after)?;
+        let rest = s.doc.split_paragraph(&after)?;
+        if let Some(pp) = end_para
+            && let Ok(p) = s.doc.para_mut(StoryRef::Body, &rest.path)
+        {
+            p.props = pp;
+            p.touch();
+        }
     }
     s.clamp_selection();
     Ok(())
