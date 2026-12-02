@@ -9358,6 +9358,7 @@ name = "wordcraft-pdf"
 version = "0.18.1"
 dependencies = [
  "chrono",
+ "craft",
  "craft-metafile",
  "craft-pdf",
  "hayro-cmap",
