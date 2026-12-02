@@ -290,7 +290,17 @@ fn tab_name(v: &toml_edit::Value) -> Option<String> {
     Some(name.map_or_else(|| v.to_string().trim().to_string(), str::to_lowercase))
 }
 
-/// Reads the `ui.json` older builds wrote: the [`LegacyFile::parse`](craft::settings::LegacyFile) of the
+/// [`legacy_ui_json`] over the one `ui.json` slot craft-libs' legacy import hands the parse
+/// (desktop `ui.json`, web `wordcraft.ui`).
+pub fn legacy_ui_json_slots(slots: &[Result<Option<&[u8]>, &std::io::Error>]) -> Result<(Prefs, Vec<SectionError>), String> {
+    match slots.first() {
+        Some(Ok(Some(bytes))) => legacy_ui_json(bytes),
+        Some(Ok(None)) | None => Err("ui.json is missing".to_string()),
+        Some(Err(e)) => Err(e.to_string()),
+    }
+}
+
+/// Reads the `ui.json` older builds wrote, for [`legacy_ui_json_slots`] in the
 /// one-time import. A setting with a value of the wrong type (or a newer or older version's idea of
 /// it) falls back to its default and is reported as a [`SectionError`] with its path; unknown keys are
 /// dropped. `Err` only when the file isn't a JSON object.

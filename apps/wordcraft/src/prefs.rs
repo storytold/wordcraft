@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SettingsStore, SharedSettings, Source};
 use craft::window::restore::Store;
-use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json};
+use wordcraft_ui_egui::prefs::{Prefs, import_legacy_window, legacy_ui_json_slots};
 
 /// The most of an old `ui.json` read for its window entry; the file is a few kilobytes.
 const LEGACY_LIMIT: u64 = 8 << 20;
@@ -41,7 +41,7 @@ fn open_in(dir: Option<PathBuf>, placement: &mut Store) -> (SharedSettings<Prefs
         None => OpenOptions::new(Location::Memory),
     };
     if let Some(dir) = &dir {
-        options = options.legacy(vec![LegacyFile { path: dir.join("ui.json"), parse: legacy_ui_json }]);
+        options = options.legacy(vec![LegacyFile { paths: vec![dir.join("ui.json")], parse: legacy_ui_json_slots }]);
     }
     let (store, report) = SettingsStore::<Prefs>::open_with(options);
     if let Source::Legacy(path) = &report.source {

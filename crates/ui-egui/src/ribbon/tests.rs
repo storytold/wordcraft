@@ -928,7 +928,7 @@ fn bullets_dropdown_renders_compact_bullet_tiles() {
     h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
 
     // The SplitButton has two button nodes: the command part and the arrow part.
-    let arrow = h.query_all(By::new().role(Role::Button).label("Bullets")).nth(1).expect("Bullets split-button menu arrow");
+    let arrow = h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets split-button menu arrow");
     arrow.click();
     crate::test_harness::frames(&mut h, 3);
 

@@ -440,6 +440,116 @@ fn prune_text_boxes_drops_only_unshown_ones() {
     assert_eq!(d.prune_text_boxes(), 0);
 }
 
+/// A text-box shape (`story: Some(id)`) or plain shape (`story: None`) for nested-group tests.
+fn test_shape(story: Option<u32>) -> InlineObject {
+    InlineObject::Shape {
+        kind: para::ShapeKind::TextBox,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    }
+}
+
+/// A group holding `children`.
+fn test_group(children: Vec<InlineObject>) -> InlineObject {
+    InlineObject::Group {
+        w: 100.0,
+        h: 100.0,
+        float: Default::default(),
+        ch_w: 100.0,
+        ch_h: 100.0,
+        children: children.into_iter().map(|obj| para::GroupChild { x: 0.0, y: 0.0, obj }).collect(),
+        canvas: None,
+    }
+}
+
+/// `obj` wrapped inside `levels` nested [`InlineObject::Group`]s.
+fn nested_group(levels: usize, obj: InlineObject) -> InlineObject {
+    (0..levels).fold(obj, |inner, _| test_group(vec![inner]))
+}
+
+#[test]
+fn nested_group_text_boxes_are_collected_and_slots_repointed_in_order() {
+    let mut outer = test_group(vec![
+        test_shape(Some(1)),
+        test_shape(None),
+        nested_group(1, test_shape(Some(2))),                                        // depth 2 from outer
+        test_group(vec![nested_group(1, test_shape(Some(3))), test_shape(Some(4))]), // depth 3 and depth 2
+        nested_group(39, test_shape(Some(5))),                                       // depth 40 from outer
+    ]);
+    assert_eq!(outer.text_boxes(), vec![1, 2, 3, 4, 5]);
+    let slots = outer.text_box_slots();
+    assert_eq!(slots.len(), 6);
+    for id in slots.into_iter().flatten() {
+        *id += 100;
+    }
+    assert_eq!(outer.text_boxes(), vec![101, 102, 103, 104, 105]);
+}
+
+#[test]
+fn prune_text_boxes_keeps_nested_group_boxes_and_drops_unreachable() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let depth2 = d.add_part(PartKind::TextBox, para_of("depth 2"));
+    let depth3 = d.add_part(PartKind::TextBox, para_of("depth 3"));
+    let deep = d.add_part(PartKind::TextBox, para_of("depth 40"));
+    let linked_live = d.add_part(PartKind::TextBox, para_of("linked follower"));
+    let orphan = d.add_part(PartKind::TextBox, para_of("unreachable"));
+    let orphan_nested = d.add_part(PartKind::TextBox, para_of("inside unreachable"));
+
+    // Live link between two nested-group boxes and a dangling link to an unreachable box.
+    d.parts.get_mut(&depth2).unwrap().body.next = Some(linked_live);
+    d.parts.get_mut(&depth3).unwrap().body.next = Some(orphan);
+
+    d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(depth2))), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group(3, test_shape(Some(depth3))), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group(40, test_shape(Some(deep))), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(linked_live))), &CharProps::default()).unwrap();
+    let at_orphan = Pos { story: StoryRef::Part(orphan), path: Path::top(0), off: 0 };
+    d.insert_object(&at_orphan, nested_group(2, test_shape(Some(orphan_nested))), &CharProps::default()).unwrap();
+
+    assert_eq!(d.prune_text_boxes(), 2);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![depth2, depth3, deep, linked_live]);
+    assert_eq!(d.plain_text(StoryRef::Part(depth2)), "depth 2");
+    assert_eq!(d.plain_text(StoryRef::Part(depth3)), "depth 3");
+    assert_eq!(d.plain_text(StoryRef::Part(deep)), "depth 40");
+    assert_eq!(d.parts.get(&depth2).unwrap().body.next, Some(linked_live), "live chain link stays");
+    assert_eq!(d.parts.get(&depth3).unwrap().body.next, None, "dangling chain link is cleared");
+    assert_eq!(d.prune_text_boxes(), 0);
+}
+
+#[test]
+fn prune_text_boxes_terminates_on_cyclic_nested_group_stories() {
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let a = d.add_part(PartKind::TextBox, para_of("a"));
+    let b = d.add_part(PartKind::TextBox, para_of("b"));
+    let dead_c = d.add_part(PartKind::TextBox, para_of("dead c"));
+    let dead_d = d.add_part(PartKind::TextBox, para_of("dead d"));
+
+    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 };
+    // Reachable cycle: body -> nested group -> a -> nested group -> b -> nested group -> (a, b).
+    d.insert_object(&Pos::body(0, 0), nested_group(2, test_shape(Some(a))), &CharProps::default()).unwrap();
+    d.insert_object(&at(a), nested_group(2, test_shape(Some(b))), &CharProps::default()).unwrap();
+    d.insert_object(&at(b), nested_group(2, test_group(vec![test_shape(Some(a)), test_shape(Some(b))])), &CharProps::default()).unwrap();
+    // Unreachable cycle: dead_c <-> dead_d through nested groups.
+    d.insert_object(&at(dead_c), nested_group(2, test_shape(Some(dead_d))), &CharProps::default()).unwrap();
+    d.insert_object(&at(dead_d), nested_group(2, test_shape(Some(dead_c))), &CharProps::default()).unwrap();
+
+    assert_eq!(d.prune_text_boxes(), 2);
+    let kept: Vec<u32> = d.parts.keys().copied().collect();
+    assert_eq!(kept, vec![a, b]);
+    assert_eq!(d.counted_stories(), vec![StoryRef::Body, StoryRef::Part(a), StoryRef::Part(b)]);
+}
+
 /// `blocks` in the only cell of `levels` tables, each nested in the next.
 fn nested_tables(levels: usize, blocks: Blocks) -> Blocks {
     (0..levels).fold(blocks, |inner, _| {
@@ -817,4 +927,303 @@ fn missing_pictures_are_capped_deduplicated_and_not_content() {
     assert!(d.same_content(&e));
     assert!(!serde_json::to_string(&d).unwrap().contains("p0"));
     assert_eq!(MissingPictureReason::ExternalTarget.label(), "external target");
+}
+
+#[test]
+fn normalize_runs_reconciles_objects_with_markers() {
+    let c = CharProps::default();
+    let markers = |p: &Paragraph| p.text.chars().filter(|ch| *ch == '\u{FFFC}').count();
+    let build = || {
+        let mut d = Document::from_text("abc");
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.insert_object(1, fs("A"), &c).unwrap();
+        p.insert_object(5, fs("B"), &c).unwrap();
+        d
+    };
+    // More objects than markers (as a hand-edited .json can say): the surplus goes.
+    let mut d = build();
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.push(fs("C"));
+    d.normalize_runs();
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!((markers(p), p.objects.len()), (2, 2));
+    assert_eq!(p.objects, vec![fs("A"), fs("B")]);
+    // More markers than objects: the unmatched marker goes, runs still cover the text.
+    let mut d = build();
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.text.push('\u{FFFC}');
+    p.runs[0].len += 3;
+    d.normalize_runs();
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!((markers(p), p.objects.len()), (2, 2));
+    assert_eq!(p.runs.iter().map(|r| r.len).sum::<usize>(), p.text.len());
+    // Deleting the first marker keeps B on the second.
+    p.delete(1, 4).unwrap();
+    assert_eq!(p.objects, vec![fs("B")]);
+    // The cost is linear: the markers and runs `reconcile_objects` walks (`crate::work`), not a
+    // timing. 8x the unmatched markers cost about 8x the steps, far more if each removal rescans.
+    let reconcile = |extra: usize| {
+        let mut p = Paragraph::default();
+        p.objects = vec![fs("A")];
+        p.text = format!("\u{FFFC}{}x", "\u{FFFC}".repeat(extra));
+        p.runs = vec![Run { len: p.text.len(), props: c.clone() }];
+        crate::work::count(|| {
+            p.reconcile_objects();
+            assert_eq!(p.text, "\u{FFFC}x");
+            std::hint::black_box(&p);
+        })
+    };
+    let (s1, s8) = (reconcile(2_000), reconcile(16_000));
+    assert!(s1 > 0, "no steps counted, so the walk this test watches no longer counts them (crate::work)");
+    let ratio = s8 as f64 / s1 as f64;
+    assert!(ratio <= 12.0, "8x the markers cost {ratio:.1}x the steps ({s1} -> {s8})");
+}
+
+#[test]
+fn reconcile_objects_drops_many_unmatched_markers_in_one_pass() {
+    let c = CharProps::default();
+    let mut d = Document::from_text("");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.insert_object(0, fs("A"), &c).unwrap();
+    p.insert_object(p.text.len(), fs("B"), &c).unwrap();
+    let extra = 50_000;
+    // "<A>x<B>" followed by many unmatched markers around more text, in one run.
+    p.text = format!("\u{FFFC}x\u{FFFC}{}y{}z", "\u{FFFC}".repeat(extra), "\u{FFFC}".repeat(extra));
+    p.runs = vec![Run { len: p.text.len(), props: c.clone() }];
+    p.reconcile_objects();
+    assert_eq!(p.text, "\u{FFFC}x\u{FFFC}yz");
+    assert_eq!(p.objects, vec![fs("A"), fs("B")]);
+    assert_eq!(p.runs.iter().map(|r| r.len).sum::<usize>(), p.text.len());
+}
+
+#[test]
+fn reconcile_objects_keeps_every_matched_object() {
+    let c = CharProps::default();
+    let n = 100_050;
+    let mut d = Document::from_text("");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.text = "\u{FFFC}".repeat(n);
+    p.objects = (0..n).map(|_| fs("A")).collect();
+    p.runs = vec![Run { len: p.text.len(), props: c }];
+    p.reconcile_objects();
+    assert_eq!(p.objects.len(), n);
+    assert_eq!(p.text.matches('\u{FFFC}').count(), n);
+    assert_eq!(p.runs.iter().map(|r| r.len).sum::<usize>(), p.text.len());
+}
+
+#[test]
+fn reconcile_objects_keeps_run_props_across_several_runs() {
+    let (plain, bold) = (CharProps::default(), CharProps { bold: Some(true), ..CharProps::default() });
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    let mut d = Document::from_text("");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.objects = vec![fs("A")];
+    // Runs: plain "a<A>b<X>" | bold "<X><X>" (only unmatched, becomes empty) | italic "<X>c<X>" | plain "d".
+    let x = "\u{FFFC}";
+    let parts = [
+        (format!("a\u{FFFC}b{x}"), plain.clone()),
+        (format!("{x}{x}"), bold),
+        (format!("{x}c{x}"), italic.clone()),
+        ("d".to_string(), plain.clone()),
+    ];
+    p.text = parts.iter().map(|(t, _)| t.as_str()).collect();
+    p.runs = parts.iter().map(|(t, c)| Run { len: t.len(), props: c.clone() }).collect();
+    p.reconcile_objects();
+    assert_eq!(p.text, "a\u{FFFC}bcd");
+    assert_eq!(p.objects, vec![fs("A")]);
+    let got: Vec<(usize, CharProps)> = p.runs.iter().map(|r| (r.len, r.props.clone())).collect();
+    // "a<A>b" plain (5 bytes: 1 + 3 + 1), "c" italic, "d" plain.
+    assert_eq!(got, vec![(5, plain.clone()), (1, italic), (1, plain)]);
+}
+
+#[test]
+fn reconcile_objects_marker_on_run_boundary_shrinks_the_right_run() {
+    let (plain, bold) = (CharProps::default(), CharProps { bold: Some(true), ..CharProps::default() });
+    let mut d = Document::from_text("");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let x = "\u{FFFC}";
+    // plain "ab" | bold "<X>cd" : the marker is the first byte of the second run.
+    p.text = format!("ab{x}cd");
+    p.runs = vec![Run { len: 2, props: plain.clone() }, Run { len: 2 + x.len(), props: bold.clone() }];
+    p.reconcile_objects();
+    assert_eq!(p.text, "abcd");
+    let got: Vec<(usize, CharProps)> = p.runs.iter().map(|r| (r.len, r.props.clone())).collect();
+    assert_eq!(got, vec![(2, plain), (2, bold)]);
+}
+
+#[test]
+fn reconcile_objects_all_unmatched_markers_empties_the_paragraph() {
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let mut d = Document::from_text("");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.text = "\u{FFFC}".repeat(3);
+    p.runs = vec![Run { len: p.text.len(), props: bold.clone() }];
+    p.mark = CharProps { ins: Some(7), ..CharProps::default() };
+    p.reconcile_objects();
+    assert_eq!(p.text, "");
+    assert!(p.objects.is_empty());
+    assert!(p.runs.is_empty());
+    // The mark takes the deleted formatting but keeps its own revision.
+    assert_eq!(p.mark, CharProps { bold: Some(true), ins: Some(7), ..CharProps::default() });
+}
+
+fn shape_with_id(id: u32, story: Option<u32>) -> InlineObject {
+    InlineObject::Shape {
+        kind: para::ShapeKind::Rectangle,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story,
+        freeform: None,
+        effects: Default::default(),
+        extra: connector::ShapeExtra { id, ..Default::default() },
+    }
+}
+
+fn group_of(children: Vec<InlineObject>) -> InlineObject {
+    InlineObject::Group {
+        w: 100.0,
+        h: 100.0,
+        float: Default::default(),
+        ch_w: 100.0,
+        ch_h: 100.0,
+        children: children.into_iter().map(|obj| para::GroupChild { x: 0.0, y: 0.0, obj }).collect(),
+        canvas: None,
+    }
+}
+
+fn nested_group_of(depth: usize, leaf: InlineObject) -> InlineObject {
+    (0..depth).fold(leaf, |inner, _| group_of(vec![inner]))
+}
+
+#[test]
+fn next_shape_id_accounts_for_shapes_in_nested_groups() {
+    // Doubly-nested group carrying shape id 1: must not reissue id 1.
+    let mut d = Document::from_text("body");
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(1, None)), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 2);
+
+    // Deeper nesting (5-level and 40-level groups) with mixed siblings.
+    d.insert_object(
+        &Pos::body(0, 0),
+        nested_group_of(5, group_of(vec![shape_with_id(42, None), nested_group_of(35, shape_with_id(99, None))])),
+        &CharProps::default(),
+    )
+    .unwrap();
+    assert_eq!(d.next_shape_id(), 100);
+
+    // Nested group inside a secondary story (part).
+    let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("hdr", CharProps::default()))]);
+    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0 };
+    d.insert_object(&at_hdr, nested_group_of(3, shape_with_id(150, None)), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 151);
+}
+
+#[test]
+fn next_shape_id_preserves_flat_group_and_ungrouped_allocation() {
+    let mut d = Document::from_text("body");
+    assert_eq!(d.next_shape_id(), 1);
+
+    // Ungrouped shapes (including id 0).
+    d.insert_object(&Pos::body(0, 0), shape_with_id(0, None), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 1);
+    d.insert_object(&Pos::body(0, 0), shape_with_id(3, None), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), shape_with_id(7, None), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 8);
+
+    // Flat (1-level) group.
+    d.insert_object(&Pos::body(0, 0), group_of(vec![shape_with_id(12, None), shape_with_id(4, None)]), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), 13);
+
+    // At u32::MAX, overflow falls back to an unused non-zero id rather than reissuing u32::MAX.
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(u32::MAX, None)), &CharProps::default()).unwrap();
+    let id = d.next_shape_id();
+    assert_ne!(id, 0);
+    for used in [3, 4, 7, 12, u32::MAX] {
+        assert_ne!(id, used);
+    }
+    assert_eq!(id, 1);
+}
+
+#[test]
+fn next_shape_id_avoids_reissuing_u32_max_on_overflow() {
+    // Non-overflow boundary: u32::MAX - 1 still advances to u32::MAX.
+    let mut d = Document::from_text("body");
+    d.insert_object(&Pos::body(0, 0), shape_with_id(u32::MAX - 1, None), &CharProps::default()).unwrap();
+    assert_eq!(d.next_shape_id(), u32::MAX);
+
+    // Once u32::MAX is in use inside a nested group, allocator must not reissue any in-use id.
+    let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("hdr", CharProps::default()))]);
+    let at_hdr = Pos { story: StoryRef::Part(hdr), path: Path::top(0), off: 0 };
+    d.insert_object(&Pos::body(0, 0), shape_with_id(1, None), &CharProps::default()).unwrap();
+    d.insert_object(&at_hdr, nested_group_of(2, shape_with_id(2, None)), &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), nested_group_of(3, shape_with_id(u32::MAX, None)), &CharProps::default()).unwrap();
+
+    let in_use = [1, 2, u32::MAX - 1, u32::MAX];
+    let first = d.next_shape_id();
+    assert_ne!(first, 0);
+    assert!(!in_use.contains(&first), "reissued in-use shape id {first}");
+    assert_eq!(first, 3);
+
+    // Using the returned id advances to the next unused id rather than repeating it.
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(first, None)), &CharProps::default()).unwrap();
+    let second = d.next_shape_id();
+    assert_ne!(second, 0);
+    assert_ne!(second, first);
+    assert!(!in_use.contains(&second), "reissued in-use shape id {second}");
+    assert_eq!(second, 4);
+}
+
+#[test]
+fn next_shape_id_terminates_on_cyclic_nested_group_stories() {
+    // InlineObject::Group owns Vec<GroupChild> by value (and unsafe is forbidden), so a cyclic
+    // in-memory Group tree cannot be constructed in safe Rust; mirror #8068 by constructing a
+    // cyclic text-box story graph through nested groups instead.
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let mut d = Document::from_text("body");
+    let a = d.add_part(PartKind::TextBox, para_of("a"));
+    let b = d.add_part(PartKind::TextBox, para_of("b"));
+    let at = |id| Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 };
+
+    d.insert_object(&Pos::body(0, 0), nested_group_of(2, shape_with_id(5, Some(a))), &CharProps::default()).unwrap();
+    d.insert_object(&at(a), nested_group_of(2, shape_with_id(10, Some(b))), &CharProps::default()).unwrap();
+    d.insert_object(&at(b), nested_group_of(2, shape_with_id(25, Some(a))), &CharProps::default()).unwrap();
+
+    assert_eq!(d.next_shape_id(), 26);
+}
+
+#[test]
+fn next_shape_id_accounts_for_shapes_in_note_separators() {
+    let blocks_with = |obj: InlineObject| -> Blocks {
+        let mut p = Paragraph::with_text("sep", CharProps::default());
+        p.insert_object(0, obj, &CharProps::default()).unwrap();
+        vec![para_block(p)]
+    };
+
+    // A shape ID used only in a footnote separator story must not be reissued.
+    let mut d = Document::from_text("body");
+    d.footnote_separators.separator = Some(blocks_with(shape_with_id(1, None)));
+    assert_eq!(d.next_shape_id(), 2);
+
+    // Every footnote and endnote separator slot is walked, including nested groups and tables.
+    d.footnote_separators.continuation_separator = Some(blocks_with(nested_group_of(2, shape_with_id(2, None))));
+    d.footnote_separators.continuation_notice = Some(nested_tables(1, blocks_with(shape_with_id(5, None))));
+    assert_eq!(d.next_shape_id(), 6);
+
+    d.endnote_separators.separator = Some(blocks_with(shape_with_id(9, None)));
+    assert_eq!(d.next_shape_id(), 10);
+
+    d.endnote_separators.continuation_separator = Some(blocks_with(nested_group_of(3, shape_with_id(14, None))));
+    assert_eq!(d.next_shape_id(), 15);
+
+    // Overflow fallback also respects IDs held exclusively in note-separator stories.
+    d.endnote_separators.continuation_notice = Some(blocks_with(nested_group_of(2, shape_with_id(u32::MAX, None))));
+    let allocated = d.next_shape_id();
+    assert_ne!(allocated, 0);
+    for used in [1, 2, 5, 9, 14, u32::MAX] {
+        assert_ne!(allocated, used);
+    }
+    assert_eq!(allocated, 3);
 }

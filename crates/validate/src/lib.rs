@@ -839,9 +839,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.content_types*3,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
+        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 56 part-role and declaration-form combinations, 47 with an adverse outcome and 9 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships and diagram layout, colors, and quickStyle parts in the internal entity and ATTLIST forms, and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured and remain Warning with ByConstruction evidence under the general unmeasured rule), XHTML altChunk in external identifier form without an internal subset, and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -867,7 +867,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     || rels_owner
                         .as_ref()
                         .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
-                || (form == ExternalOnly
+                || (matches!(form, ExternalOnly(_))
                     && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
                     && alt_chunk_targets
                         .get_or_insert_with(|| relationship_targets(pkg, "aFChunk"))
@@ -883,32 +883,32 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             };
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
-                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => internal_form,
-                (InternalEntity | InternalAttlist, Some(owner)) => {
+                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
+                (_, Some(owner)) if has_unique_rels_owner(pkg, owner) => {
                     let content_type = pkg.content_types.of(owner);
-                    (form == InternalEntity && is_main_document(owner, content_type))
+                    (form != InternalAttlist && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
                         || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || (form == InternalEntity
-                            && matches!(
-                                content_type,
-                                Some(
-                                    package::HEADER_CONTENT_TYPE
-                                        | package::FOOTER_CONTENT_TYPE
-                                        | package::ENDNOTES_CONTENT_TYPE
-                                        | package::COMMENTS_CONTENT_TYPE
-                                )
-                            ))
+                        || matches!(
+                            content_type,
+                            Some(
+                                package::HEADER_CONTENT_TYPE
+                                    | package::FOOTER_CONTENT_TYPE
+                                    | package::ENDNOTES_CONTENT_TYPE
+                                    | package::COMMENTS_CONTENT_TYPE
+                            )
+                        )
+                        || (matches!(form, ExternalOnly(_))
+                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
                 }
-                (ExternalOnly, Some(_)) => false,
+                (_, Some(_)) => false,
                 (_, None) => {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
                         || is_measured_adverse_doctype(form, content_type)
-                        || (form == InternalEntity
-                            && custom_xml_targets
-                                .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                                .contains(entry.name.to_ascii_lowercase().as_str()))
+                        || custom_xml_targets
+                            .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
+                            .contains(entry.name.to_ascii_lowercase().as_str())
                 }
             };
             if is_measured_adverse {
@@ -920,8 +920,47 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
-/// The adverse non-relationships roles in the isolated, closure, and forms probe series.
+/// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
+/// archive entry-identity and duplicate discovery.
+fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
+        scope: "relationships owner part identity; requires complete archive entry-identity and duplicate discovery and an observed entry with no duplicate or case-colliding archive record";
+        loss: "archive entry cap, raw central-directory record cap, or unreadable entry with unrecoverable identity";
+        fallback: "incomplete discovery or absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
+        package_loss: "independent";
+    }
+
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
+        return false;
+    }
+    let owner = owner.trim_start_matches('/');
+    let Resolution::One(_) = canonical_entry(pkg, owner) else {
+        return false;
+    };
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(owner)) {
+        return false;
+    }
+    let mut matched = 0usize;
+    for entry in &pkg.entries {
+        if !entry.is_dir && entry.name.eq_ignore_ascii_case(owner) {
+            matched += 1;
+            if matched > 1 {
+                return false;
+            }
+        }
+    }
+    matched == 1
+}
+
+/// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
 fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
+    use scan::{DoctypeForm, ExternalIdSyntax};
+
+    if form == DoctypeForm::Other {
+        return false;
+    }
     // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
     if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
         return true;
@@ -932,10 +971,8 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::FONT_TABLE_CONTENT_TYPE
             | package::THEME_CONTENT_TYPE
             | package::NUMBERING_CONTENT_TYPE
-            | "application/vnd.ms-word.stylesWithEffects+xml",
-        ) => true,
-        Some(
-            package::HEADER_CONTENT_TYPE
+            | "application/vnd.ms-word.stylesWithEffects+xml"
+            | package::HEADER_CONTENT_TYPE
             | package::FOOTER_CONTENT_TYPE
             | package::FOOTNOTES_CONTENT_TYPE
             | package::ENDNOTES_CONTENT_TYPE
@@ -946,10 +983,13 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::COMMENTS_IDS_CONTENT_TYPE
             | package::PEOPLE_CONTENT_TYPE
             | "application/vnd.openxmlformats-package.core-properties+xml"
-            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
-            | "application/vnd.ms-office.classificationlabels+xml"
-            | "application/vnd.ms-office.webextension+xml",
-        ) => form == scan::DoctypeForm::InternalEntity,
+            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+        ) => true,
+        // Batch 3 (#7735, 2026-11-28): external PUBLIC is tolerated on both Windows and web for
+        // classification labels and web extensions, while external SYSTEM is refused on web.
+        Some("application/vnd.ms-office.classificationlabels+xml" | "application/vnd.ms-office.webextension+xml") => {
+            matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::ExternalOnly(ExternalIdSyntax::System))
+        }
         _ => false,
     }
 }
@@ -4263,7 +4303,7 @@ fn report_missing_note(acc: &mut Acc, refs: &[(DecimalId, String)], defs: &Compl
 fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*1";
+        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
@@ -4275,7 +4315,10 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let mut drawing_targets = None;
     let mut decode_bytes = acc.limits.total_bytes;
     let mut decode_limited_at = None;
-    let mut tiff_directory_incomplete_at = None;
+    let mut tiff_decode_limited = Vec::new();
+    let mut tiff_directory_incomplete = Vec::new();
+    let mut tiff_directory_bound = Vec::new();
+    let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
     let mut warnings = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
@@ -4294,21 +4337,32 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
                     false
                 }
-                Some(format) => match decode_alternate_image(format, bytes, acc.limits.part_bytes, &mut decode_bytes) {
-                    Ok(AlternateAssessment::Usable) => true,
-                    Ok(AlternateAssessment::Unusable) => false,
-                    Ok(AlternateAssessment::Unassessed) => {
+                Some(format) => match decode_alternate_image_step(format, bytes, acc.limits.part_bytes, &mut decode_bytes, true) {
+                    Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
+                    Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
+                    Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
                         acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
                         false
                     }
-                    Ok(AlternateAssessment::IncompleteTiffDirectory) => {
-                        tiff_directory_incomplete_at.get_or_insert(&e.name);
+                    Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound))) => {
+                        tiff_directory_incomplete.push(e.name.as_str());
+                        if let Some(reason) = bound {
+                            tiff_directory_bound.push((e.name.as_str(), reason));
+                        }
                         false
+                    }
+                    Ok(AlternateStep::DeferredTiff(deferred)) => {
+                        deferred_tiffs.push((e.name.as_str(), kind, deferred));
+                        continue;
                     }
                     // A budget stop is a lost assessment, never evidence the pixels failed to decode: no verdict
                     // is made from it in either direction (neither the Error nor the Warning grade).
                     Err(CodecError::LimitExceeded(reason)) => {
-                        decode_limited_at.get_or_insert((&e.name, reason));
+                        if format == Format::Tiff {
+                            tiff_decode_limited.push((e.name.as_str(), reason));
+                        } else {
+                            decode_limited_at.get_or_insert((e.name.as_str(), reason));
+                        }
                         continue;
                     }
                     // Compare variants without binding the external enum's named fields.
@@ -4340,17 +4394,71 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             acc.add("MEDIA-MAGIC", Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
         }
     }
+    // Pass 2: resume TIFF walks that paused at a continuation point after all neighbouring parts
+    // finished their initial assessments. Run undecided walks before already-malformed ones, and
+    // order by part name so continuation scheduling is independent of ZIP entry order.
+    deferred_tiffs.sort_by(|a, b| (a.2.walk.has_established_defect(), a.0).cmp(&(b.2.walk.has_established_defect(), b.0)));
+    for (part, kind, deferred) in deferred_tiffs {
+        let mut part_remaining = deferred.part_remaining;
+        let mut reserve = |cost: u64| {
+            if cost > part_remaining || cost > decode_bytes {
+                return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
+            }
+            part_remaining -= cost;
+            decode_bytes -= cost;
+            Ok(())
+        };
+        match deferred.walk.resume(&mut reserve) {
+            Ok(tiff_admission::Admission::Admitted(_, _)) => {
+                // A paused walk already hit a defect or traversal bound and cannot admit.
+            }
+            Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
+                tiff_directory_incomplete.push(part);
+                if let Some(reason) = bound {
+                    tiff_directory_bound.push((part, reason));
+                }
+                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
+            Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
+                tiff_decode_limited.push((part, reason));
+            }
+            Err(_) => {
+                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+            }
+        }
+    }
     if let Some((part, reason)) = decode_limited_at {
         acc.note(format!(
             "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
         ));
         acc.set_incomplete();
     }
-    if let Some(part) = tiff_directory_incomplete_at {
-        // Only a malformed or cyclic graph reaches here: every bound of the walk is a lost assessment above.
-        acc.note(format!(
-            "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
-        ));
+    if !tiff_decode_limited.is_empty() {
+        tiff_decode_limited.sort();
+        for (part, reason) in tiff_decode_limited {
+            acc.note(format!(
+                "MEDIA-MAGIC: alternate image assessment stopped at {part} at a validator bound ({reason}); the pixels there were not assessed, so the signature mismatch was not graded"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    if !tiff_directory_incomplete.is_empty() {
+        tiff_directory_incomplete.sort_unstable();
+        // Only a malformed or cyclic graph reaches here: a bound without an established defect is a lost assessment above.
+        for part in tiff_directory_incomplete {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory assessment stopped at {part} because its directories are malformed or cyclic; affected signature mismatches kept their Error grade"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    if !tiff_directory_bound.is_empty() {
+        tiff_directory_bound.sort();
+        for (part, reason) in tiff_directory_bound {
+            acc.note(format!(
+                "MEDIA-MAGIC: TIFF directory traversal at {part} also reached a validator bound ({reason}); unexplored branches were not examined"
+            ));
+        }
         acc.set_incomplete();
     }
     for (e, kind) in warnings {
@@ -4407,11 +4515,39 @@ enum AlternateAssessment {
     Usable,
     Unusable,
     Unassessed,
-    IncompleteTiffDirectory,
+    IncompleteTiffDirectory(Option<String>),
+}
+
+struct DeferredTiff<'a> {
+    walk: Box<tiff_admission::PausedWalk<'a>>,
+    part_remaining: u64,
+}
+
+enum AlternateStep<'a> {
+    Done(AlternateAssessment),
+    DeferredTiff(DeferredTiff<'a>),
 }
 
 /// Verify the raster with a bounded decoder and charge the assessment even on failure.
+#[cfg(test)]
 fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining: &mut u64) -> Result<AlternateAssessment, CodecError> {
+    match decode_alternate_image_step(format, bytes, per_part, remaining, false)? {
+        AlternateStep::Done(assessment) => Ok(assessment),
+        AlternateStep::DeferredTiff(_) => Ok(AlternateAssessment::Unassessed),
+    }
+}
+
+/// Verify the raster with a bounded decoder and charge the assessment even on failure. When
+/// `defer_tiff_continuation` is set, a TIFF walk that reaches a continuation point with queued
+/// branches remaining returns [`AlternateStep::DeferredTiff`] so the caller can finish initial
+/// assessments of neighbouring parts before spending shared decode budget on continuation work.
+fn decode_alternate_image_step<'a>(
+    format: Format,
+    bytes: &'a [u8],
+    per_part: u64,
+    remaining: &mut u64,
+    defer_tiff_continuation: bool,
+) -> Result<AlternateStep<'a>, CodecError> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -4436,16 +4572,33 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
     let mut main_chain = Vec::new();
     let bytes = if format == Format::Tiff {
         reserve(8192)?;
-        let Some((payload, chain)) = tiff_admission::payload(bytes, reserve)? else {
-            return Ok(AlternateAssessment::IncompleteTiffDirectory);
+        let admission = if defer_tiff_continuation {
+            match tiff_admission::start(bytes, &mut reserve)? {
+                tiff_admission::AdmissionStep::Done(admission) => admission,
+                tiff_admission::AdmissionStep::Paused(walk) => {
+                    return Ok(AlternateStep::DeferredTiff(DeferredTiff { walk, part_remaining: per_part.saturating_sub(preflight) }));
+                }
+            }
+        } else {
+            tiff_admission::payload(bytes, reserve)?
         };
-        main_chain = chain;
-        payload
+        match admission {
+            tiff_admission::Admission::Admitted(payload, chain) => {
+                main_chain = chain;
+                payload
+            }
+            tiff_admission::Admission::MalformedOrCyclic(bound) => {
+                return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound)));
+            }
+            tiff_admission::Admission::Limited(reason) => {
+                return Err(CodecError::LimitExceeded(reason));
+            }
+        }
     } else {
         let factor = match format {
             Format::Jpeg => 4,
             Format::Png | Format::Gif | Format::Bmp | Format::WebP => 2,
-            _ => return Ok(AlternateAssessment::Unassessed),
+            _ => return Ok(AlternateStep::Done(AlternateAssessment::Unassessed)),
         };
         let payload = media_boundary::coded_image(format, bytes);
         reserve((payload.len() as u64).saturating_mul(factor).max(8192))?;
@@ -4475,14 +4628,14 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
         }
         Format::Tiff => {
             let Some((index, page)) = probe_alternate_tiff(bytes, &main_chain)? else {
-                return Ok(AlternateAssessment::IncompleteTiffDirectory);
+                return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(None)));
             };
             let dimensions = (page.width, page.height, 0);
             tiff_page = Some(page);
             tiff_index = Some(index);
             dimensions
         }
-        _ => return Ok(AlternateAssessment::Unassessed),
+        _ => return Ok(AlternateStep::Done(AlternateAssessment::Unassessed)),
     };
     let pixels = u64::from(width) * u64::from(height);
     // Allow one output buffer plus decoder working space, encoded metadata and JPEG coefficients.
@@ -4503,7 +4656,7 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
     *remaining -= charge - preflight;
     if format == Format::Png {
         // The encoded-byte reserve covers raw ancillary chunks alongside pixel working space.
-        return decode_png_pixels(bytes, allocation.saturating_add(encoded)).map(|()| AlternateAssessment::Usable);
+        return decode_png_pixels(bytes, allocation.saturating_add(encoded)).map(|()| AlternateStep::Done(AlternateAssessment::Usable));
     }
     let side = width.max(height);
     let options = DecodeOptions { limits: CodecLimits::new(side, side, pixels, allocation.saturating_add(coefficients)), keep_orientation: true };
@@ -4516,10 +4669,21 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
     // is available once decoding succeeds, and a repaired scan cannot prove usability here.
     for warning in image.warnings {
         if warning == (DecodeWarning::Truncated { format }) {
-            return Ok(AlternateAssessment::Unusable);
+            return Ok(AlternateStep::Done(AlternateAssessment::Unusable));
         }
     }
-    Ok(AlternateAssessment::Usable)
+    // `tiff` 0.11 splices `JPEGTables` (tag 347) onto every `ModernJPEG` chunk before handing the
+    // concatenation to `zune-jpeg`, hiding a frame header placed in `JPEGTables` or missing from
+    // the strip. Per TIFF Technical Note #2, `JPEGTables` is a tables-only abbreviated stream and
+    // each strip or tile must carry its own frame header.
+    if let Some(page) = tiff_page.as_ref() {
+        match media_workspace::tiff_jpeg_tables_conforming(bytes, page) {
+            Some(true) => {}
+            Some(false) => return Ok(AlternateStep::Done(AlternateAssessment::Unusable)),
+            None => return Err(CodecError::LimitExceeded("alternate image header inspection limit".into())),
+        }
+    }
+    Ok(AlternateStep::Done(AlternateAssessment::Usable))
 }
 
 /// The page to assess (its index in the codec's listing) and its description, for an image whose directory graph
@@ -4962,16 +5126,27 @@ mod budget_tests {
         for index in 0..slots.len().pow(3) {
             let graph = [slots[index / slots.len() / slots.len()], slots[index / slots.len() % slots.len()], slots[index % slots.len()]];
             let bytes = build(&graph);
-            let admitted = tiff_admission::payload(&bytes, |_| Ok(())).unwrap().is_some();
-            assert_eq!(admitted, !cyclic(&graph), "{graph:?}");
+            let expected = match tiff_admission::payload(&bytes, |_| Ok(())).unwrap() {
+                tiff_admission::Admission::Admitted(_, _) => {
+                    assert!(!cyclic(&graph), "{graph:?}");
+                    (Verdict::Pass, Severity::Warning)
+                }
+                tiff_admission::Admission::MalformedOrCyclic(bound) => {
+                    assert!(cyclic(&graph), "{graph:?}");
+                    assert!(bound.is_none(), "{graph:?}: unexpected traversal bound {bound:?}");
+                    rejected += 1;
+                    (Verdict::Fail, Severity::Error)
+                }
+                tiff_admission::Admission::Limited(_) => {
+                    panic!("{graph:?}: unexpected Limited admission on three-directory fixture");
+                }
+            };
             // The report level is the same function: a sample of every shape.
             if index % 97 == 0 {
                 let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
                 let grade = (report.verdict, report.findings.first().map(|f| (f.rule, f.severity)));
-                let expected = if admitted { (Verdict::Pass, Severity::Warning) } else { (Verdict::Fail, Severity::Error) };
                 assert_eq!(grade, (expected.0, Some(("MEDIA-MAGIC", expected.1))), "{graph:?}: {report:?}");
             }
-            rejected += usize::from(!admitted);
         }
         let count = slots.len().pow(3);
         assert!(rejected > 0 && rejected < count, "{rejected} of {count}");
@@ -5056,7 +5231,7 @@ mod budget_tests {
                 Ok(AlternateAssessment::Usable) => "usable".to_string(),
                 Ok(AlternateAssessment::Unusable) => "unusable".to_string(),
                 Ok(AlternateAssessment::Unassessed) => "unassessed".to_string(),
-                Ok(AlternateAssessment::IncompleteTiffDirectory) => "directory".to_string(),
+                Ok(AlternateAssessment::IncompleteTiffDirectory(_)) => "directory".to_string(),
                 Err(error) => format!("{error:?}"),
             };
             (result, (1u64 << 20) - remaining)
@@ -5189,7 +5364,9 @@ mod budget_tests {
 
     /// The page the validator assesses, from the admission walk's main chain.
     fn probe_page(bytes: &[u8]) -> codecs::TiffPage {
-        let (_, chain) = tiff_admission::payload(bytes, |_| Ok(())).unwrap().unwrap();
+        let tiff_admission::Admission::Admitted(_, chain) = tiff_admission::payload(bytes, |_| Ok(())).unwrap() else {
+            panic!("expected admitted TIFF");
+        };
         probe_alternate_tiff(bytes, &chain).unwrap().unwrap().1
     }
 
@@ -5215,7 +5392,9 @@ mod budget_tests {
             for damaged in [None, Some(0), Some(1)] {
                 let strips = [pixel + u32::from(damaged == Some(0)), pixel + u32::from(damaged == Some(1))];
                 let bytes = layout(strips);
-                let (_, chain) = tiff_admission::payload(&bytes, |_| Ok(())).unwrap().unwrap();
+                let tiff_admission::Admission::Admitted(_, chain) = tiff_admission::payload(&bytes, |_| Ok(())).unwrap() else {
+                    panic!("expected admitted TIFF");
+                };
                 let (_, selected) = probe_alternate_tiff(&bytes, &chain).unwrap().unwrap();
                 assert_eq!(selected.ifd_offset, chain[1], "subifd {subifd}: the full-resolution main-chain page is selected");
                 let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
@@ -5254,12 +5433,1001 @@ mod budget_tests {
         for (chain, back, admitted) in [(10, false, true), (10, true, true), (11, false, false), (11, true, false)] {
             let bytes = graph(chain, back);
             match tiff_admission::payload(&bytes, |_| Ok(())) {
-                Ok(admission) => assert!(admitted && admission.is_some(), "{chain} edges, back edge {back}"),
-                Err(error) => assert!(!admitted && matches!(error, CodecError::LimitExceeded(_)), "{chain} edges, back edge {back}: {error}"),
+                Ok(tiff_admission::Admission::Admitted(_, _)) => assert!(admitted, "{chain} edges, back edge {back}"),
+                Ok(tiff_admission::Admission::Limited(_)) => assert!(!admitted, "{chain} edges, back edge {back}"),
+                Ok(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
+                    panic!("{chain} edges, back edge {back}: unexpected malformed/cyclic (bound={bound:?})")
+                }
+                Err(error) => panic!("{chain} edges, back edge {back}: {error}"),
             }
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
             assert_eq!(report.verdict == Verdict::Incomplete && report.findings.is_empty(), !admitted, "{chain} edges, back edge {back}: {report:?}");
         }
+        // TIFF 6.0 §2: the main IFD `next` chain is a flat list of peers at depth 0, so a 12-page
+        // chain (> max_depth = 10) never trips the nesting-depth bound and decodes cleanly.
+        let image_node = |sub: Option<usize>, next: Option<usize>| {
+            let mut entries = vec![(256u16, 4u16, None, 1u32), (257, 4, None, 1), (258, 3, None, 8), (259, 3, None, 1), (262, 3, None, 1)];
+            entries.extend([(273, 4, None, 0), (277, 3, None, 1), (278, 4, None, 1), (279, 4, None, 1)]);
+            entries.extend(sub.map(|to| (330, 4, Some(to), 0)));
+            entries.extend(next.map(|to| (0xffff, 4, Some(to), 0)));
+            entries
+        };
+        let build_decodable = |mut directories: Vec<Vec<(u16, u16, Option<usize>, u32)>>| {
+            let pixel = graph_tiff(&directories).len() as u32 - 1;
+            for entry in directories.iter_mut().flatten().filter(|entry| entry.0 == 273) {
+                entry.3 = pixel;
+            }
+            graph_tiff(&directories)
+        };
+        let peer_chain = build_decodable((0..12).map(|i| image_node(None, (i + 1 < 12).then_some(i + 1))).collect());
+        let peer_report = validate_bytes(&media_zip(&[("word/media/drawn.png", &peer_chain)], DRAWN, "png"));
+        assert_eq!(
+            (peer_report.verdict, peer_report.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "12-page peer chain must stay at depth 0: {peer_report:?}"
+        );
+        // SubIFD depth 6 (> tiff_ifd's MAX_SUB_DEPTH = 4, <= max_depth = 10) still decodes IFD0 cleanly,
+        // while depth 11 stops at the validator depth bound as Incomplete without grading.
+        let sub_tree = |depth: usize| {
+            let mut dirs = vec![image_node(Some(1), None)];
+            dirs.extend((1..=depth).map(|i| node((i < depth).then_some(i + 1), None)));
+            build_decodable(dirs)
+        };
+        let depth6 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(6))], DRAWN, "png"));
+        assert_eq!(
+            (depth6.verdict, depth6.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "valid IFD0 with depth-6 SubIFD tree must decode: {depth6:?}"
+        );
+        let depth11 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(11))], DRAWN, "png"));
+        assert_eq!((depth11.verdict, depth11.findings.is_empty()), (Verdict::Incomplete, true), "{depth11:?}");
+    }
+
+    #[test]
+    fn probe_f08_2_tiff_cycle_visible_before_depth_11_must_not_be_discarded() {
+        // Complete 1x1 TIFF pages with valid pixel offsets:
+        // D0 -> SubIFD D1 (with optional back edge D1 -> SubIFD D0 forming a depth-1 cycle)
+        // and independent sibling branch D0 -> next B0 -> SubIFD B1 -> ... -> SubIFD B{depth}.
+        let page_dir = |sub: Option<usize>, next: Option<usize>| {
+            let mut entries = vec![
+                (256u16, 4u16, None, 1u32),
+                (257, 4, None, 1),
+                (258, 3, None, 8),
+                (259, 3, None, 1),
+                (262, 3, None, 1),
+                (273, 4, None, 0),
+                (277, 3, None, 1),
+                (278, 4, None, 1),
+                (279, 4, None, 1),
+            ];
+            entries.extend(sub.map(|to| (330, 4, Some(to), 0)));
+            entries.extend(next.map(|to| (0xffff, 4, Some(to), 0)));
+            entries
+        };
+        let build = |cyclic: bool, sibling_depth: usize| {
+            // 0 = D0, 1 = D1, 2 = B0, 3.. = B1..B{sibling_depth}
+            let mut dirs = vec![page_dir(Some(1), Some(2)), page_dir(cyclic.then_some(0), None), page_dir((sibling_depth > 0).then_some(3), None)];
+            for step in 1..=sibling_depth {
+                dirs.push(page_dir((step < sibling_depth).then_some(3 + step), None));
+            }
+            let strip = 8 + dirs.iter().map(|entries| 6 + 12 * entries.len() as u32).sum::<u32>();
+            for entry in dirs.iter_mut().flatten().filter(|entry| entry.0 == 273) {
+                entry.3 = strip;
+            }
+            graph_tiff(&dirs)
+        };
+        let run = |cyclic: bool, sibling_depth: usize| {
+            let bytes = build(cyclic, sibling_depth);
+            validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"))
+        };
+
+        // Acyclic controls at depth 0 and 10: Pass / MEDIA-MAGIC Warning, no coverage notes.
+        for depth in [0, 10] {
+            let report = run(false, depth);
+            assert_eq!(report.verdict, Verdict::Pass, "acyclic depth {depth}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "acyclic depth {depth}: {report:?}");
+            assert_eq!(
+                (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Warning, Evidence::Observed)
+            );
+            assert!(report.coverage_notes.is_empty(), "acyclic depth {depth}: {report:?}");
+        }
+        // Acyclic control at depth 11: Incomplete, zero findings, depth-bound note only.
+        let acyclic_11 = run(false, 11);
+        assert_eq!((acyclic_11.verdict, acyclic_11.findings.len()), (Verdict::Incomplete, 0), "{acyclic_11:?}");
+        assert!(acyclic_11.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "{acyclic_11:?}");
+
+        // Depth-1 cycle at sibling depth 0 and 10: Fail / MEDIA-MAGIC Error + malformed-or-cyclic note.
+        for depth in [0, 10] {
+            let report = run(true, depth);
+            assert_eq!(report.verdict, Verdict::Fail, "cyclic depth {depth}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "cyclic depth {depth}: {report:?}");
+            assert_eq!(
+                (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed)
+            );
+            assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "cyclic depth {depth}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "cyclic depth {depth}: {report:?}");
+        }
+        // Depth-1 cycle at sibling depth 11: cycle is already established within the examined subgraph,
+        // so Fail / MEDIA-MAGIC Error stands AND the depth bound on the unexplored branch is disclosed.
+        let cyclic_11 = run(true, 11);
+        assert_eq!(
+            (cyclic_11.verdict, cyclic_11.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.severity == Severity::Error)),
+            (Verdict::Fail, true),
+            "cycle visible at depth 1 must not be discarded by depth-11 branch: {cyclic_11:?}"
+        );
+        assert_eq!(cyclic_11.findings.len(), 1, "{cyclic_11:?}");
+        assert_eq!(cyclic_11.findings[0].evidence, Evidence::Observed, "{cyclic_11:?}");
+        assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{cyclic_11:?}");
+        assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "{cyclic_11:?}");
+        assert!(
+            !cyclic_11.coverage_notes.iter().any(|n| n.contains("was not graded")),
+            "graded signature mismatch must not claim it was not graded: {cyclic_11:?}"
+        );
+    }
+
+    /// Build a classic LE TIFF of complete 1×1 grayscale pages supporting multi-valued SubIFD lists,
+    /// Exif/GPS/Interop single pointers, optional `next` chain links, and extra raw `(tag, ty, count, raw_value)` entries.
+    fn multi_graph_tiff(nodes: &[(Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>)], trailing_bytes: &[u8]) -> Vec<u8> {
+        // Entry count per directory: 9 base 1x1 page tags + optional SubIFD + optional pointer + extras.
+        let mut dir_offsets = Vec::with_capacity(nodes.len());
+        let mut at = 8u32;
+        for (subs, ptr, _, extras) in nodes {
+            dir_offsets.push(at);
+            let count = 9 + usize::from(!subs.is_empty()) + usize::from(ptr.is_some()) + extras.len();
+            at += 6 + 12 * count as u32;
+        }
+        // Out-of-line SubIFD arrays (for count > 1) live right after the directory tables.
+        let mut sub_array_offsets = vec![0u32; nodes.len()];
+        for (idx, (subs, _, _, _)) in nodes.iter().enumerate() {
+            if subs.len() > 1 {
+                sub_array_offsets[idx] = at;
+                at += 4 * subs.len() as u32;
+            }
+        }
+        let strip_offset = at;
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        for (idx, (subs, ptr, next, extras)) in nodes.iter().enumerate() {
+            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+                (256, 4, 1, 1),
+                (257, 4, 1, 1),
+                (258, 3, 1, 8),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_offset),
+                (277, 3, 1, 1),
+                (278, 4, 1, 1),
+                (279, 4, 1, 1),
+            ];
+            if subs.len() == 1 {
+                entries.push((330, 4, 1, dir_offsets[subs[0]]));
+            } else if subs.len() > 1 {
+                entries.push((330, 4, subs.len() as u32, sub_array_offsets[idx]));
+            }
+            if let Some((tag, target)) = *ptr {
+                entries.push((tag, 4, 1, dir_offsets[target]));
+            }
+            entries.extend_from_slice(extras);
+            bytes.extend((entries.len() as u16).to_le_bytes());
+            for (tag, ty, count, val) in entries {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(val.to_le_bytes());
+            }
+            let next_off = next.map_or(0, |target| dir_offsets[target]);
+            bytes.extend(next_off.to_le_bytes());
+        }
+        for (subs, _, _, _) in nodes {
+            if subs.len() > 1 {
+                for &target in subs {
+                    bytes.extend(dir_offsets[target].to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(bytes.len() as u32, strip_offset);
+        bytes.push(0x7f);
+        bytes.extend_from_slice(trailing_bytes);
+        bytes
+    }
+
+    #[test]
+    fn media_magic_tiff_established_cycle_survives_depth_bound_across_shapes() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
+            let start = nodes.len();
+            for step in 0..depth {
+                let child = if step + 1 < depth { vec![start + step + 1] } else { Vec::new() };
+                nodes.push(plain(child, None, None));
+            }
+            start
+        };
+        let assert_defect_with_bound = |label: &str, bytes: &[u8], expected_bound: &str| {
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
+            assert_eq!(
+                (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                "{label}: {report:?}"
+            );
+            assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("was not graded")), "{label}: {report:?}");
+        };
+        let assert_incomplete_only = |label: &str, bytes: &[u8], expected_bound: &str| {
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+            assert_eq!((report.verdict, report.findings.len()), (Verdict::Incomplete, 0), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+        };
+
+        // 1. Depth-0 self-loop via `next` alongside a depth-11 SubIFD branch.
+        {
+            let mut nodes = vec![plain(vec![1], None, Some(0))];
+            append_deep_branch(&mut nodes, 11);
+            assert_defect_with_bound("depth-0 next self-loop + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 2. Depth-0 self-loop via SubIFD alongside a depth-11 branch.
+        {
+            let mut nodes = vec![plain(vec![0, 1], None, None)];
+            append_deep_branch(&mut nodes, 11);
+            assert_defect_with_bound("depth-0 SubIFD self-loop + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 3. Depth-0 main-chain cycle (D0 -> next D1 -> next D0) alongside a depth-11 branch.
+        {
+            let mut nodes = vec![plain(vec![2], None, Some(1)), plain(vec![], None, Some(0))];
+            append_deep_branch(&mut nodes, 11);
+            assert_defect_with_bound("depth-0 chain cycle + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 4. Cycles established at depths 5 and 10 (exact max_depth boundary) alongside a depth-11 sibling,
+        //    plus unreached cycle at depth 11 (must remain Incomplete).
+        for (cycle_depth, back_to_self) in [(5usize, false), (10, false), (10, true)] {
+            let mut nodes = vec![plain(vec![1], None, None)];
+            for step in 1..=cycle_depth {
+                let child = if step < cycle_depth {
+                    vec![step + 1]
+                } else if back_to_self {
+                    vec![step]
+                } else {
+                    vec![cycle_depth / 2]
+                };
+                nodes.push(plain(child, None, None));
+            }
+            let deep = append_deep_branch(&mut nodes, 11);
+            nodes[0].0.push(deep);
+            assert_defect_with_bound(
+                &format!("cycle at depth {cycle_depth} (self={back_to_self}) + depth-11"),
+                &multi_graph_tiff(&nodes, &[]),
+                "TIFF directory depth bound",
+            );
+        }
+        {
+            // Cycle ONLY closed at depth 11 (unreached): must NOT grade as Fail.
+            let mut nodes = vec![plain(vec![1], None, None)];
+            for step in 1..=11 {
+                let child = if step < 11 { vec![step + 1] } else { vec![0] };
+                nodes.push(plain(child, None, None));
+            }
+            assert_incomplete_only("unreached depth-11 cycle", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+        // 5. Multiple independent deep siblings (depths 11, 11, 12) alongside a depth-1 cycle + acyclic control.
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1], None, None), plain(if cyclic { vec![0] } else { vec![] }, None, None)];
+            let b1 = append_deep_branch(&mut nodes, 11);
+            let b2 = append_deep_branch(&mut nodes, 11);
+            let b3 = append_deep_branch(&mut nodes, 12);
+            nodes[0].0.extend([b1, b2, b3]);
+            let bytes = multi_graph_tiff(&nodes, &[]);
+            if cyclic {
+                assert_defect_with_bound("multiple deep siblings + cycle", &bytes, "TIFF directory depth bound");
+            } else {
+                assert_incomplete_only("multiple deep siblings acyclic control", &bytes, "TIFF directory depth bound");
+            }
+        }
+        // 6. Deep branch INSIDE the cycle's own subgraph: D0 -> D1 -> [D0, B2 -> ... -> B11] + acyclic control.
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1], None, None), plain(vec![], None, None)];
+            let b2 = append_deep_branch(&mut nodes, 10); // D1 is depth 1, so 10 more hops reaches depth 11
+            if cyclic {
+                nodes[1].0.push(0);
+            }
+            nodes[1].0.push(b2);
+            let bytes = multi_graph_tiff(&nodes, &[]);
+            if cyclic {
+                assert_defect_with_bound("deep branch inside cycle subgraph", &bytes, "TIFF directory depth bound");
+            } else {
+                assert_incomplete_only("deep branch inside cycle subgraph acyclic control", &bytes, "TIFF directory depth bound");
+            }
+        }
+        // 7. Exif-to-SubIFD role promotion at depth 11: D0 -> Exif X (depth 1, X.next = D0),
+        //    D0 -> B1..B10 -> SubIFD [B11, X] and [X, B11]. Because nearest[X] == 1 <= 10,
+        //    X's chain role is within the depth bound in BOTH sibling orders and closes D0 -> X -> D0.
+        for x_first in [false, true] {
+            let mut nodes = vec![plain(vec![], Some((34665, 1)), None), plain(vec![], None, Some(0))];
+            let b1 = append_deep_branch(&mut nodes, 10); // B1..B10 at depths 1..10
+            let b10 = b1 + 9;
+            let b11 = nodes.len();
+            nodes.push(plain(vec![], None, None));
+            nodes[0].0.push(b1);
+            nodes[b10].0 = if x_first { vec![1, b11] } else { vec![b11, 1] };
+            assert_defect_with_bound(
+                &format!("Exif role promotion at depth 11 (x_first={x_first})"),
+                &multi_graph_tiff(&nodes, &[]),
+                "TIFF directory depth bound",
+            );
+        }
+        // 8. Harmless diamond DAG + depth-11 sibling: not cyclic, stays Incomplete.
+        {
+            // D0 -> SubIFD [D1, D2, B1..B11], D1 -> SubIFD D3, D2 -> SubIFD D3.
+            let mut nodes = vec![plain(vec![1, 2], None, None), plain(vec![3], None, None), plain(vec![3], None, None), plain(vec![], None, None)];
+            let b1 = append_deep_branch(&mut nodes, 11);
+            nodes[0].0.push(b1);
+            assert_incomplete_only("harmless diamond DAG + depth-11", &multi_graph_tiff(&nodes, &[]), "TIFF directory depth bound");
+        }
+    }
+
+    #[test]
+    fn media_magic_tiff_established_defect_survives_other_traversal_bounds() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
+            let start = nodes.len();
+            for step in 0..depth {
+                let child = if step + 1 < depth { vec![start + step + 1] } else { Vec::new() };
+                nodes.push(plain(child, None, None));
+            }
+            start
+        };
+        let check = |label: &str, bytes: &[u8], limits: Limits, expect_fail: bool, expected_bound: &str| {
+            let report = validate_bytes_limited(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"), limits);
+            if expect_fail {
+                assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+                assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
+                assert_eq!(
+                    (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                    ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                    "{label}: {report:?}"
+                );
+                assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+                assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+                assert!(!report.coverage_notes.iter().any(|n| n.contains("was not graded")), "{label}: {report:?}");
+            } else {
+                assert_eq!((report.verdict, report.findings.len()), (Verdict::Incomplete, 0), "{label}: {report:?}");
+                assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+                assert!(!report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+            }
+        };
+
+        // 1. Directory count bound (max_ifds = 1024): depth-1 cycle + sibling 1025-dir chain.
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1, 2], None, None), plain(if cyclic { vec![0] } else { vec![] }, None, None)];
+            let chain_start = nodes.len();
+            for i in 0..1025 {
+                let next = (i + 1 < 1025).then_some(chain_start + i + 1);
+                nodes.push(plain(vec![], None, next));
+            }
+            check(
+                &format!("directory count bound (cyclic={cyclic})"),
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                cyclic,
+                "TIFF directory count bound",
+            );
+        }
+
+        // 2. Per-directory entry bound (max_entries = 8192): sibling B1 with 8193 entries + sibling D1
+        //    closing a depth-1 cycle OR malformed (duplicate tag), in BOTH SubIFD orders [D1, B1] and [B1, D1].
+        let bloated_entries: Vec<(u16, u16, u32, u32)> = (0..8184u16).map(|i| (40000 + i, 4, 1, u32::from(i))).collect();
+        for (label, d1_node, expect_fail) in [
+            ("entry bound acyclic control", plain(vec![], None, None), false),
+            ("entry bound + cycle", plain(vec![0], None, None), true),
+            ("entry bound + malformed duplicate tag", (vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)]), true),
+        ] {
+            for bloated_first in [false, true] {
+                let subs = if bloated_first { vec![2, 1] } else { vec![1, 2] };
+                let nodes = vec![plain(subs, None, None), d1_node.clone(), (vec![], None, None, bloated_entries.clone())];
+                check(
+                    &format!("{label} (bloated_first={bloated_first})"),
+                    &multi_graph_tiff(&nodes, &[]),
+                    Limits::default(),
+                    expect_fail,
+                    "TIFF directory entry bound",
+                );
+            }
+        }
+
+        // 2b. Total entry bound (max_entries_total = 65536) across directories each within max_entries (8192):
+        //     depth-1 cycle D0 -> D1 -> D0 + sibling chain of 10 directories with 7000 entries each.
+        let chunk_entries: Vec<(u16, u16, u32, u32)> = (0..6991u16).map(|i| (40000 + i, 4, 1, u32::from(i))).collect();
+        for cyclic in [false, true] {
+            let mut nodes = vec![plain(vec![1, 2], None, None), plain(if cyclic { vec![0] } else { vec![] }, None, None)];
+            let chain_start = nodes.len();
+            for i in 0..10 {
+                let next = (i + 1 < 10).then_some(chain_start + i + 1);
+                nodes.push((vec![], None, next, chunk_entries.clone()));
+            }
+            check(
+                &format!("total entry bound (cyclic={cyclic})"),
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                cyclic,
+                "TIFF directory entry bound",
+            );
+        }
+
+        // 3. Work/byte reservation budget (alternate image decode budget): depth-1 cycle established before
+        //    sibling B1 tries to reserve a large out-of-line tag span exceeding part_bytes.
+        for cyclic in [false, true] {
+            // Sibling B1 declares a 16 KiB ASCII tag (charged 16 KiB * 8 = 128 KiB > part_bytes = 32 KiB).
+            let nodes = vec![
+                plain(vec![1, 2], None, None),
+                plain(if cyclic { vec![0] } else { vec![] }, None, None),
+                (vec![], None, None, vec![(270, 2, 16_384, 8)]),
+            ];
+            let trailing = vec![b'A'; 16_384];
+            check(
+                &format!("work budget bound (cyclic={cyclic})"),
+                &multi_graph_tiff(&nodes, &trailing),
+                Limits { part_bytes: 32 * 1024, ..Limits::default() },
+                cyclic,
+                "alternate image decode budget",
+            );
+        }
+
+        // 4. Non-cycle decisive results (malformed directory & malformed child pointer) + depth-11 sibling,
+        //    plus unreached malformed directory at depth 11 (must remain Incomplete).
+        {
+            // Duplicate tag in D1 at depth 1 + depth-11 sibling.
+            let mut nodes = vec![plain(vec![1], None, None), (vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)])];
+            let b1 = append_deep_branch(&mut nodes, 11);
+            nodes[0].0.push(b1);
+            check(
+                "malformed duplicate tag at depth 1 + depth-11",
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                true,
+                "TIFF directory depth bound",
+            );
+        }
+        {
+            // Malformed Exif pointer (count == 2) on D0 + D0 -> next B0 -> SubIFD B1..B11.
+            let mut nodes = vec![(vec![], None, Some(1), vec![(34665, 4, 2, 8)])];
+            let b0 = nodes.len();
+            nodes.push(plain(vec![], None, None));
+            let b1 = append_deep_branch(&mut nodes, 11);
+            nodes[b0].0.push(b1);
+            check("malformed Exif count=2 on D0 + depth-11", &multi_graph_tiff(&nodes, &[]), Limits::default(), true, "TIFF directory depth bound");
+        }
+        {
+            // Malformed directory ONLY at depth 11 (unreached past max_depth): must remain Incomplete.
+            let mut nodes = vec![plain(vec![1], None, None)];
+            for step in 1..11 {
+                nodes.push(plain(vec![step + 1], None, None));
+            }
+            nodes.push((vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)]));
+            check(
+                "unreached malformed directory at depth 11",
+                &multi_graph_tiff(&nodes, &[]),
+                Limits::default(),
+                false,
+                "TIFF directory depth bound",
+            );
+        }
+
+        // 5. Multi-image package containing BOTH a cyclic+depth-11 TIFF and an acyclic+depth-11 TIFF
+        //    in BOTH ZIP entry orders: cyclic image keeps Fail/Error, acyclic image stays ungraded,
+        //    and both bounds are truthfully disclosed.
+        let mut cyc_nodes = vec![plain(vec![1], None, None), plain(vec![0], None, None)];
+        let cyc_b1 = append_deep_branch(&mut cyc_nodes, 11);
+        cyc_nodes[0].0.push(cyc_b1);
+        let cyc_tiff = multi_graph_tiff(&cyc_nodes, &[]);
+
+        let mut acyc_nodes = vec![plain(vec![1], None, None), plain(vec![], None, None)];
+        let acyc_b1 = append_deep_branch(&mut acyc_nodes, 11);
+        acyc_nodes[0].0.push(acyc_b1);
+        let acyc_tiff = multi_graph_tiff(&acyc_nodes, &[]);
+
+        let two_drawn = format!("{}{}", DRAWN.replace("rImg", "rImg1"), DRAWN.replace("rImg", "rImg2").replace("id=\"1\"", "id=\"2\""),);
+        let two_rels = concat!(
+            r#"<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/cyc.png"/>"#,
+            r#"<Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/acyc.png"/>"#,
+        );
+        let main = package::MAIN_CONTENT_TYPE;
+        let types = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{main}"/></Types>"#
+        );
+        let doc = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:wp="{NS_WP}"><w:body>{two_drawn}</w:body></w:document>"#);
+        for entries in [
+            vec![("word/media/cyc.png", cyc_tiff.as_slice()), ("word/media/acyc.png", acyc_tiff.as_slice())],
+            vec![("word/media/acyc.png", acyc_tiff.as_slice()), ("word/media/cyc.png", cyc_tiff.as_slice())],
+        ] {
+            let mut zip_entries: Vec<(&str, Vec<u8>)> = vec![
+                ("[Content_Types].xml", types.as_bytes().to_vec()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc.as_bytes().to_vec()),
+                ("word/_rels/document.xml.rels", rels(two_rels)),
+            ];
+            for (name, data) in entries {
+                zip_entries.push((name, data.to_vec()));
+            }
+            let report = validate_bytes(&tiny_zip(&zip_entries));
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(report.findings.len(), 1, "{report:?}");
+            assert_eq!(report.findings[0].part.as_deref(), Some("word/media/cyc.png"), "{report:?}");
+            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Error), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/cyc.png") && n.contains("malformed or cyclic")), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/cyc.png") && n.contains("TIFF directory depth bound")), "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/acyc.png") && n.contains("was not graded")), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn media_magic_tiff_established_edges_survive_budget_stops() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        fn run_payload(bytes: &[u8], budget: u64) -> tiff_admission::Admission<'_> {
+            let mut rem = budget;
+            tiff_admission::payload(bytes, |cost| {
+                if cost > rem {
+                    return Err(CodecError::LimitExceeded("alternate image decode budget".into()));
+                }
+                rem -= cost;
+                Ok(())
+            })
+            .unwrap()
+        }
+        let assert_pair = |label: &str, cyclic: &[u8], acyclic: &[u8], stop_budget: u64| {
+            assert!(
+                matches!(
+                    run_payload(cyclic, stop_budget),
+                    tiff_admission::Admission::MalformedOrCyclic(Some(reason)) if reason.contains("alternate image decode budget")
+                ),
+                "{label}: cyclic must grade MalformedOrCyclic"
+            );
+            assert!(
+                matches!(
+                    run_payload(acyclic, stop_budget),
+                    tiff_admission::Admission::Limited(reason) if reason.contains("alternate image decode budget")
+                ),
+                "{label}: acyclic control must stay Limited"
+            );
+            let limits = Limits { part_bytes: 8192 + stop_budget, ..Limits::default() };
+            let cyclic_report = validate_bytes_limited(&media_zip(&[("word/media/drawn.png", cyclic)], DRAWN, "png"), limits);
+            assert_eq!(cyclic_report.verdict, Verdict::Fail, "{label}: {cyclic_report:?}");
+            assert_eq!(cyclic_report.findings.len(), 1, "{label}: {cyclic_report:?}");
+            assert_eq!(
+                (cyclic_report.findings[0].rule, cyclic_report.findings[0].severity, cyclic_report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                "{label}: {cyclic_report:?}"
+            );
+            assert!(cyclic_report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {cyclic_report:?}");
+            assert!(cyclic_report.coverage_notes.iter().any(|n| n.contains("alternate image decode budget")), "{label}: {cyclic_report:?}");
+            assert!(!cyclic_report.coverage_notes.iter().any(|n| n.contains("was not graded")), "{label}: {cyclic_report:?}");
+
+            let acyclic_report = validate_bytes_limited(&media_zip(&[("word/media/drawn.png", acyclic)], DRAWN, "png"), limits);
+            assert_eq!((acyclic_report.verdict, acyclic_report.findings.len()), (Verdict::Incomplete, 0), "{label}: {acyclic_report:?}");
+            assert!(acyclic_report.coverage_notes.iter().any(|n| n.contains("alternate image decode budget")), "{label}: {acyclic_report:?}");
+            assert!(!acyclic_report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {acyclic_report:?}");
+        };
+
+        // 1a. First chain directory with `next` self-loop + image-data reservation stop:
+        //     `directory(first)` completes and caches `next` before `record_image_data` stops on
+        //     the decode budget.
+        let cyclic_next = multi_graph_tiff(&[plain(vec![], None, Some(0))], &[]);
+        let acyclic_next = multi_graph_tiff(&[plain(vec![], None, None)], &[]);
+        let mut dir_reservations = Vec::new();
+        assert!(matches!(
+            tiff_admission::payload(&acyclic_next, |cost| {
+                dir_reservations.push(cost);
+                Ok(())
+            }),
+            Ok(tiff_admission::Admission::Admitted(_, _))
+        ));
+        // The final reservation of a childless 1-strip directory is `record_image_data`'s 8 bytes.
+        assert_eq!(dir_reservations.last().copied(), Some(8), "{dir_reservations:?}");
+        let stop_at_image_data: u64 = dir_reservations.iter().sum::<u64>() - 1;
+        assert_pair("next self-loop + image-data stop", &cyclic_next, &acyclic_next, stop_at_image_data);
+
+        // 1b. Decoded prefix of a directory's child-pointer list (`SUB_IFDS`) survives when a later
+        //     child-pointer tag (`EXIF_IFD`) hits the reservation budget.
+        let cyclic_sub = multi_graph_tiff(&[plain(vec![0], Some((34665, 1)), None), plain(vec![], None, None)], &[]);
+        let acyclic_sub = multi_graph_tiff(&[plain(vec![1], Some((34665, 1)), None), plain(vec![], None, None)], &[]);
+        let mut sub_reservations = Vec::new();
+        assert!(matches!(
+            tiff_admission::payload(&acyclic_sub, |cost| {
+                sub_reservations.push(cost);
+                Ok(())
+            }),
+            Ok(tiff_admission::Admission::Admitted(_, _))
+        ));
+        let d1_start = sub_reservations.iter().enumerate().skip(1).find(|&(_, &c)| c == 512).unwrap().0;
+        assert_eq!(&sub_reservations[d1_start - 2..d1_start], &[8, 8], "{sub_reservations:?}");
+        let stop_at_exif: u64 = sub_reservations[..d1_start - 1].iter().sum();
+        assert_pair("SubIFD prefix + Exif reserve stop", &cyclic_sub, &acyclic_sub, stop_at_exif);
+    }
+
+    #[test]
+    fn media_magic_tiff_directory_count_charges_entry_capped_directories() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        // Default ParseOptions: max_ifds = 1024, max_entries = 8192.
+        // D0 (1) -> SubIFD [D_bloated (2, 8193 entries -> per-directory BranchBound),
+        //                   D_chain_0..D_chain_{chain_len-1} (next links) -> D_last (duplicate tag)].
+        let bloated_entries: Vec<(u16, u16, u32, u32)> = (0..8184u16).map(|i| (40000 + i, 4, 1, u32::from(i))).collect();
+        let build = |chain_len: usize, duplicate_in_last: bool| {
+            let mut nodes = vec![plain(vec![1, 2], None, None), (vec![], None, None, bloated_entries.clone())];
+            let chain_start = nodes.len();
+            for i in 0..chain_len {
+                nodes.push(plain(vec![], None, Some(chain_start + i + 1)));
+            }
+            let last_extras = if duplicate_in_last { vec![(40000, 4, 1, 1), (40000, 4, 1, 2)] } else { Vec::new() };
+            nodes.push((vec![], None, None, last_extras));
+            multi_graph_tiff(&nodes, &[])
+        };
+
+        // Total distinct tables = 1 (D0) + 1 (D_bloated) + 1022 (chain) + 1 (D_last) = 1025.
+        // D_last is the 1025th distinct table (beyond max_ifds = 1024) and MUST NOT be examined.
+        let beyond_malformed = validate_bytes(&media_zip(&[("word/media/drawn.png", &build(1022, true))], DRAWN, "png"));
+        assert_eq!((beyond_malformed.verdict, beyond_malformed.findings.len()), (Verdict::Incomplete, 0), "{beyond_malformed:?}");
+        assert!(beyond_malformed.coverage_notes.iter().any(|n| n.contains("TIFF directory entry bound")), "{beyond_malformed:?}");
+        assert!(!beyond_malformed.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{beyond_malformed:?}");
+
+        let beyond_clean = validate_bytes(&media_zip(&[("word/media/drawn.png", &build(1022, false))], DRAWN, "png"));
+        assert_eq!((beyond_clean.verdict, beyond_clean.findings.len()), (Verdict::Incomplete, 0), "{beyond_clean:?}");
+
+        // Control: 1021 chain directories puts D_last at table #1024 (WITHIN max_ifds = 1024),
+        // so its duplicate tag IS examined and graded Fail / MEDIA-MAGIC Error.
+        let within_malformed = validate_bytes(&media_zip(&[("word/media/drawn.png", &build(1021, true))], DRAWN, "png"));
+        assert_eq!(within_malformed.verdict, Verdict::Fail, "{within_malformed:?}");
+        assert_eq!(within_malformed.findings.len(), 1, "{within_malformed:?}");
+        assert_eq!(within_malformed.findings[0].severity, Severity::Error, "{within_malformed:?}");
+        assert!(within_malformed.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{within_malformed:?}");
+        assert!(within_malformed.coverage_notes.iter().any(|n| n.contains("TIFF directory entry bound")), "{within_malformed:?}");
+    }
+
+    #[test]
+    fn media_magic_tiff_walk_continuation_does_not_starve_neighbouring_parts() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
+            let start = nodes.len();
+            for step in 0..depth {
+                let child = if step + 1 < depth { vec![start + step + 1] } else { Vec::new() };
+                nodes.push(plain(child, None, None));
+            }
+            start
+        };
+
+        // Malformed TIFF whose continuation explores 10+ sibling directories (D0 -> [D1 (malformed),
+        // B1..B11]), paired with an independently usable JPEG under a tight package allowance.
+        let malformed_dir = (vec![], None, None, vec![(40000, 4, 1, 1), (40000, 4, 1, 2)]);
+        let mut tiff_nodes = vec![plain(vec![1], None, None), malformed_dir.clone()];
+        let b1 = append_deep_branch(&mut tiff_nodes, 11);
+        tiff_nodes[0].0.push(b1);
+        let malformed_tiff = multi_graph_tiff(&tiff_nodes, &[]);
+
+        // Measure the exact base cost of the malformed TIFF (D0 with a 2-element SubIFD list + D1 up
+        // to its duplicate tag, with no extra sibling directories) plus the independently usable JPEG.
+        let base_only_tiff = multi_graph_tiff(&[plain(vec![1, 1], None, None), malformed_dir], &[]);
+        let jpeg = test_jpeg(16);
+        let mut tiff_rem = 1u64 << 24;
+        assert!(matches!(
+            decode_alternate_image(Format::Tiff, &base_only_tiff, 1 << 24, &mut tiff_rem),
+            Ok(AlternateAssessment::IncompleteTiffDirectory(None))
+        ));
+        let base_tiff_cost = (1u64 << 24) - tiff_rem;
+        let mut jpeg_rem = 1u64 << 24;
+        assert!(matches!(decode_alternate_image(Format::Jpeg, &jpeg, 1 << 24, &mut jpeg_rem), Ok(AlternateAssessment::Usable)));
+        let jpeg_cost = (1u64 << 24) - jpeg_rem;
+        let tight_total = base_tiff_cost + jpeg_cost;
+
+        let two_drawn = format!("{}{}", DRAWN.replace("rImg", "rImg1"), DRAWN.replace("rImg", "rImg2").replace("id=\"1\"", "id=\"2\""));
+        let two_rels = concat!(
+            r#"<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/tiff.png"/>"#,
+            r#"<Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/jpeg.png"/>"#,
+        );
+        let main = package::MAIN_CONTENT_TYPE;
+        let types = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{main}"/></Types>"#
+        );
+        let doc = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:wp="{NS_WP}"><w:body>{two_drawn}</w:body></w:document>"#);
+        let build_pkg = |entries: [(&str, &[u8]); 2]| {
+            let mut zip_entries: Vec<(&str, Vec<u8>)> = vec![
+                ("[Content_Types].xml", types.as_bytes().to_vec()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc.as_bytes().to_vec()),
+                ("word/_rels/document.xml.rels", rels(two_rels)),
+            ];
+            for (name, data) in entries {
+                zip_entries.push((name, data.to_vec()));
+            }
+            tiny_zip(&zip_entries)
+        };
+        fn finding_summary(report: &Report) -> Vec<(Option<&str>, &'static str, Severity, Evidence)> {
+            report.findings.iter().map(|f| (f.part.as_deref(), f.rule, f.severity, f.evidence)).collect()
+        }
+        let expected_findings = vec![
+            (Some("word/media/jpeg.png"), "MEDIA-MAGIC", Severity::Warning, Evidence::Observed),
+            (Some("word/media/tiff.png"), "MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+        ];
+
+        // Under the exact base package allowance, both ZIP orders must emit TIFF Error + JPEG Warning
+        // (matching base's per-part findings) instead of starving the JPEG when the TIFF appears first.
+        for entries in [
+            [("word/media/tiff.png", malformed_tiff.as_slice()), ("word/media/jpeg.png", jpeg.as_slice())],
+            [("word/media/jpeg.png", jpeg.as_slice()), ("word/media/tiff.png", malformed_tiff.as_slice())],
+        ] {
+            let report = validate_bytes_limited(&build_pkg(entries), Limits { total_bytes: tight_total, ..Limits::default() });
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(finding_summary(&report), expected_findings, "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/tiff.png") && n.contains("malformed or cyclic")), "{report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("word/media/tiff.png") && n.contains("alternate image decode budget")),
+                "{report:?}"
+            );
+        }
+
+        // Under default limits, both ZIP orders still emit TIFF Error + JPEG Warning AND disclose the
+        // TIFF's depth-11 branch bound.
+        for entries in [
+            [("word/media/tiff.png", malformed_tiff.as_slice()), ("word/media/jpeg.png", jpeg.as_slice())],
+            [("word/media/jpeg.png", jpeg.as_slice()), ("word/media/tiff.png", malformed_tiff.as_slice())],
+        ] {
+            let report = validate_bytes(&build_pkg(entries));
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(finding_summary(&report), expected_findings, "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains("word/media/tiff.png") && n.contains("malformed or cyclic")), "{report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("word/media/tiff.png") && n.contains("TIFF directory depth bound")),
+                "{report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn media_magic_tiff_bound_notes_disclose_all_affected_parts_in_both_orders() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+        let append_deep_branch = |nodes: &mut Vec<Node>, depth: usize| -> usize {
+            let start = nodes.len();
+            for step in 0..depth {
+                let child = if step + 1 < depth { vec![start + step + 1] } else { Vec::new() };
+                nodes.push(plain(child, None, None));
+            }
+            start
+        };
+
+        let mut cyc_nodes = vec![plain(vec![1], None, None), plain(vec![0], None, None)];
+        let b1 = append_deep_branch(&mut cyc_nodes, 11);
+        cyc_nodes[0].0.push(b1);
+        let cyc_tiff = multi_graph_tiff(&cyc_nodes, &[]);
+
+        let two_drawn = format!("{}{}", DRAWN.replace("rImg", "rImg1"), DRAWN.replace("rImg", "rImg2").replace("id=\"1\"", "id=\"2\""));
+        let two_rels = concat!(
+            r#"<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/cyc_a.png"/>"#,
+            r#"<Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/cyc_b.png"/>"#,
+        );
+        let main = package::MAIN_CONTENT_TYPE;
+        let types = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{main}"/></Types>"#
+        );
+        let doc = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:wp="{NS_WP}"><w:body>{two_drawn}</w:body></w:document>"#);
+        let build_pkg = |entries: [(&str, &[u8]); 2]| {
+            let mut zip_entries: Vec<(&str, Vec<u8>)> = vec![
+                ("[Content_Types].xml", types.as_bytes().to_vec()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc.as_bytes().to_vec()),
+                ("word/_rels/document.xml.rels", rels(two_rels)),
+            ];
+            for (name, data) in entries {
+                zip_entries.push((name, data.to_vec()));
+            }
+            tiny_zip(&zip_entries)
+        };
+
+        let pkg_ab = build_pkg([("word/media/cyc_a.png", cyc_tiff.as_slice()), ("word/media/cyc_b.png", cyc_tiff.as_slice())]);
+        let pkg_ba = build_pkg([("word/media/cyc_b.png", cyc_tiff.as_slice()), ("word/media/cyc_a.png", cyc_tiff.as_slice())]);
+        let report_ab = validate_bytes(&pkg_ab);
+        let report_ba = validate_bytes(&pkg_ba);
+
+        for report in [&report_ab, &report_ba] {
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert_eq!(report.findings.len(), 2, "{report:?}");
+            for part in ["word/media/cyc_a.png", "word/media/cyc_b.png"] {
+                assert!(
+                    report.findings.iter().any(|f| f.part.as_deref() == Some(part) && f.rule == "MEDIA-MAGIC" && f.severity == Severity::Error),
+                    "missing Error for {part}: {report:?}"
+                );
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains(part) && n.contains("malformed or cyclic")),
+                    "missing malformed-or-cyclic note for {part}: {report:?}"
+                );
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains(part) && n.contains("TIFF directory depth bound")),
+                    "missing depth-bound note for {part}: {report:?}"
+                );
+            }
+        }
+        assert_eq!(report_ab.coverage_notes, report_ba.coverage_notes, "coverage notes must be ZIP-order independent");
+
+        // Tight note budget still caps coverage notes and emits the deterministic truncation marker.
+        let capped = validate_bytes_limited(&pkg_ab, Limits { notes: 3, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Fail, "{capped:?}");
+        assert_eq!(capped.coverage_notes.len(), 3, "{capped:?}");
+        assert!(capped.coverage_notes.iter().any(|n| n.contains("coverage-note budget exhausted")), "{capped:?}");
+    }
+
+    #[test]
+    fn media_magic_tiff_cached_chain_role_survives_global_stop_in_both_orders() {
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>, ptr: Option<(u16, usize)>, next: Option<usize>| -> Node { (subs, ptr, next, Vec::new()) };
+
+        let assert_fail_with_bound = |label: &str, bytes: &[u8], limits: Limits, expected_bound: &str| {
+            let report = validate_bytes_limited(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"), limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
+            assert_eq!(
+                (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                "{label}: {report:?}"
+            );
+            assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("was not graded")), "{label}: {report:?}");
+        };
+        let assert_incomplete_only = |label: &str, bytes: &[u8], limits: Limits, expected_bound: &str| {
+            let report = validate_bytes_limited(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"), limits);
+            assert_eq!((report.verdict, report.findings.len()), (Verdict::Incomplete, 0), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(expected_bound)), "{label}: {report:?}");
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
+        };
+
+        // 1. Report-level byte-reservation stop on Astra's Exif-to-SubIFD shape (within max_depth=10):
+        //    D0 -> Exif X (depth 1, X.next = D0), D0 -> SubIFD B1 -> SubIFD B2 -> SubIFD [B3, X] vs [X, B3].
+        //    Stop budget exhausts right before B3's examination. Both sibling orders must grade Fail
+        //    with the byte bound disclosed; acyclic control with duplicate-tag B3 must stay Incomplete.
+        let build_byte_stop_graph = |x_first: bool, cyclic: bool, b3_malformed: bool| {
+            let subs_b2 = if x_first { vec![1, 4] } else { vec![4, 1] };
+            let b3_extras = if b3_malformed { vec![(40000, 4, 1, 1), (40000, 4, 1, 2)] } else { Vec::new() };
+            let nodes = vec![
+                plain(vec![2], Some((34665, 1)), None),
+                plain(vec![], None, cyclic.then_some(0)),
+                plain(vec![3], None, None),
+                plain(subs_b2, None, None),
+                (vec![], None, None, b3_extras),
+            ];
+            multi_graph_tiff(&nodes, &[])
+        };
+        // Measure the exact reservations of D0, B1, X, B2 (4 tables) right before B3's reserve(512).
+        let probe = build_byte_stop_graph(false, false, false);
+        let mut reservations = Vec::new();
+        assert!(matches!(
+            tiff_admission::payload(&probe, |cost| {
+                reservations.push(cost);
+                Ok(())
+            }),
+            Ok(tiff_admission::Admission::Admitted(_, _))
+        ));
+        let b3_start = reservations.iter().enumerate().filter(|&(_, &c)| c == 512).nth(4).unwrap().0;
+        let stop_before_b3: u64 = reservations[..b3_start].iter().sum();
+        let byte_limits = Limits { part_bytes: 8192 + stop_before_b3, ..Limits::default() };
+
+        for x_first in [false, true] {
+            let cyclic = build_byte_stop_graph(x_first, true, false);
+            let acyclic = build_byte_stop_graph(x_first, false, true);
+            assert_fail_with_bound(
+                &format!("Exif/SubIFD byte stop cyclic (x_first={x_first})"),
+                &cyclic,
+                byte_limits,
+                "alternate image decode budget",
+            );
+            assert_incomplete_only(
+                &format!("Exif/SubIFD byte stop acyclic + malformed B3 (x_first={x_first})"),
+                &acyclic,
+                byte_limits,
+                "alternate image decode budget",
+            );
+        }
+
+        // 2. Report-level directory-count stop under Limits::default() (max_ifds = 1024):
+        //    D0 (1) -> Exif X (2, X.next = D0) + SubIFD C0 -> next C1 -> ... -> next C1021 (1022 dirs,
+        //    total 1024 examined tables). C1021 -> SubIFD [B_over, X] vs [X, B_over] at depth 2.
+        //    B_over is table #1025 (hits TIFF directory count bound). Both sibling orders must grade
+        //    Fail with the count bound disclosed; acyclic control keeps malformed B_over unexamined.
+        let build_count_stop_graph = |x_first: bool, cyclic: bool, b_over_malformed: bool| {
+            let mut nodes = vec![plain(vec![2], Some((34665, 1)), None), plain(vec![], None, cyclic.then_some(0))];
+            let chain_start = nodes.len(); // 2
+            let b_over_idx = chain_start + 1022;
+            for i in 0..1022 {
+                let is_last = i + 1 == 1022;
+                let subs = if is_last { if x_first { vec![1, b_over_idx] } else { vec![b_over_idx, 1] } } else { Vec::new() };
+                let next = (!is_last).then_some(chain_start + i + 1);
+                nodes.push(plain(subs, None, next));
+            }
+            let b_over_extras = if b_over_malformed { vec![(40000, 4, 1, 1), (40000, 4, 1, 2)] } else { Vec::new() };
+            nodes.push((vec![], None, None, b_over_extras));
+            multi_graph_tiff(&nodes, &[])
+        };
+        for x_first in [false, true] {
+            let cyclic = build_count_stop_graph(x_first, true, false);
+            let acyclic = build_count_stop_graph(x_first, false, true);
+            assert_fail_with_bound(
+                &format!("Exif/SubIFD count stop cyclic (x_first={x_first})"),
+                &cyclic,
+                Limits::default(),
+                "TIFF directory count bound",
+            );
+            assert_incomplete_only(
+                &format!("Exif/SubIFD count stop acyclic + malformed B_over (x_first={x_first})"),
+                &acyclic,
+                Limits::default(),
+                "TIFF directory count bound",
+            );
+        }
+    }
+
+    #[test]
+    fn media_magic_jpeg_decode_stop_notes_preserve_base_behaviour() {
+        // Round-2 Item 2: multi-part bound-note disclosure is confined to TIFF parts.
+        // A JPEG-only package with two drawn JPEGs stopped by the same per-part allowance must
+        // preserve base's exact single coverage note naming the first stopped JPEG in ZIP order.
+        let jpeg = test_jpeg(16);
+        let mut rem = 1u64 << 24;
+        assert!(matches!(decode_alternate_image(Format::Jpeg, &jpeg, 1 << 24, &mut rem), Ok(AlternateAssessment::Usable)));
+        let jpeg_cost = (1u64 << 24) - rem;
+        let tight_part = Limits { part_bytes: jpeg_cost - 1, ..Limits::default() };
+
+        let two_drawn = format!("{}{}", DRAWN.replace("rImg", "rImg1"), DRAWN.replace("rImg", "rImg2").replace("id=\"1\"", "id=\"2\""));
+        let two_rels = concat!(
+            r#"<Relationship Id="rImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/jpeg_a.png"/>"#,
+            r#"<Relationship Id="rImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/jpeg_b.png"/>"#,
+        );
+        let main = package::MAIN_CONTENT_TYPE;
+        let types = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{main}"/></Types>"#
+        );
+        let doc = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:wp="{NS_WP}"><w:body>{two_drawn}</w:body></w:document>"#);
+        let build_pkg = |entries: [(&str, &[u8]); 2]| {
+            let mut zip_entries: Vec<(&str, Vec<u8>)> = vec![
+                ("[Content_Types].xml", types.as_bytes().to_vec()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc.as_bytes().to_vec()),
+                ("word/_rels/document.xml.rels", rels(two_rels)),
+            ];
+            for (name, data) in entries {
+                zip_entries.push((name, data.to_vec()));
+            }
+            tiny_zip(&zip_entries)
+        };
+
+        for (first, second) in [("word/media/jpeg_a.png", "word/media/jpeg_b.png"), ("word/media/jpeg_b.png", "word/media/jpeg_a.png")] {
+            let report = validate_bytes_limited(&build_pkg([(first, jpeg.as_slice()), (second, jpeg.as_slice())]), tight_part);
+            assert_eq!((report.verdict, report.findings.len()), (Verdict::Incomplete, 0), "first={first}: {report:?}");
+            let expected_note = format!(
+                "MEDIA-MAGIC: alternate image assessment stopped at {first} at a validator bound (alternate image decode budget); the pixels there were not assessed, so the signature mismatch was not graded"
+            );
+            assert_eq!(report.coverage_notes, vec![expected_note], "first={first}: must match base's single-part JPEG note");
+        }
+
+        // Control: two decode-stopped TIFFs (acyclic depth-11) still disclose BOTH TIFF parts in
+        // canonical order regardless of ZIP order.
+        type Node = (Vec<usize>, Option<(u16, usize)>, Option<usize>, Vec<(u16, u16, u32, u32)>);
+        let plain = |subs: Vec<usize>| -> Node { (subs, None, None, Vec::new()) };
+        let mut deep_nodes = Vec::new();
+        for step in 0..=11 {
+            deep_nodes.push(plain(if step < 11 { vec![step + 1] } else { Vec::new() }));
+        }
+        let deep_tiff = multi_graph_tiff(&deep_nodes, &[]);
+        let tiff_ab = validate_bytes(&build_pkg([("word/media/jpeg_a.png", deep_tiff.as_slice()), ("word/media/jpeg_b.png", deep_tiff.as_slice())]));
+        let tiff_ba = validate_bytes(&build_pkg([("word/media/jpeg_b.png", deep_tiff.as_slice()), ("word/media/jpeg_a.png", deep_tiff.as_slice())]));
+        assert_eq!((tiff_ab.verdict, tiff_ab.findings.len()), (Verdict::Incomplete, 0), "{tiff_ab:?}");
+        assert_eq!(tiff_ab.coverage_notes, tiff_ba.coverage_notes);
+        assert_eq!(tiff_ab.coverage_notes.len(), 2, "{tiff_ab:?}");
+        assert!(tiff_ab.coverage_notes[0].contains("word/media/jpeg_a.png"));
+        assert!(tiff_ab.coverage_notes[1].contains("word/media/jpeg_b.png"));
     }
 
     #[test]
@@ -5332,6 +6500,183 @@ mod budget_tests {
             let report = validate(&bytes);
             assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
         }
+    }
+
+    #[test]
+    fn media_magic_tiff_jpegtables_sof_is_charged_from_the_spliced_stream() {
+        // TIFF Technical Note #2 defines JPEGTables (tag 347) as an abbreviated tables-only
+        // datastream (SOI..EOI), but tiff 0.11 strips its last two bytes and prepends them to each
+        // strip after stripping the strip's first two bytes, handing the spliced stream straight
+        // to zune-jpeg. The workspace estimator must therefore walk that spliced stream so an SOF
+        // in JPEGTables (or framing shifted across the splice) cannot undercharge zune-jpeg.
+        let sof = |marker: u8, side: u16| [&[0xff, marker, 0, 11, 8][..], &side.to_be_bytes(), &side.to_be_bytes(), &[1, 1, 0x11, 0]].concat();
+        let sos: &[u8] = &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0];
+        let wrap = |body: &[u8]| [&[0xff, 0xd8][..], body, &[0xff, 0xd9]].concat();
+        // Build a one-strip Compression=7 8x8 grayscale TIFF carrying JPEGTables (tag 347, UNDEFINED).
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            assert_eq!(bytes.len() as u32, tables_at);
+            bytes.extend(tables);
+            assert_eq!(bytes.len() as u32, strip_at);
+            bytes.extend(strip);
+            bytes
+        };
+        let debit = |bytes: &[u8]| {
+            let page = probe_page(bytes);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| media_workspace::decode(Format::Tiff, bytes, page.width, page.height, Some(&page)).unwrap())
+        };
+        let baseline_8 = debit(&tiff_with_tables(&wrap(&[]), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        // 1. SOF2 (64x64) lives in JPEGTables while the strip holds only SOS: must charge 64x64 progressive.
+        let sof_in_tables = debit(&tiff_with_tables(&wrap(&sof(0xc2, 64)), &wrap(sos)));
+        assert!(sof_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_in_tables}");
+        // 2. SOF2 (64x64) + SOS in JPEGTables ahead of a decoy SOF0 (8x8) in the strip.
+        let sof_and_sos_in_tables =
+            debit(&tiff_with_tables(&wrap(&[sof(0xc2, 64), sos.to_vec()].concat()), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        assert!(sof_and_sos_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_and_sos_in_tables}");
+        // 3. A COM segment in JPEGTables whose length crosses the splice swallows the decoy SOF0 (8x8)
+        //    in the strip and exposes SOF2 (64x64) right after it.
+        let decoy = sof(0xc0, 8);
+        let com_len = (2 + decoy.len()) as u16;
+        let tables_straddle = wrap(&[&[0xff, 0xfe][..], &com_len.to_be_bytes()].concat());
+        let strip_straddle = wrap(&[decoy, sof(0xc2, 64), sos.to_vec()].concat());
+        let straddled = debit(&tiff_with_tables(&tables_straddle, &strip_straddle));
+        assert!(straddled - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {straddled}");
+        // 4. Valid TIFF Tech Note #2 split: move DQT/DHT from an encoded 8x8 JPEG into JPEGTables and
+        //    keep SOF0+SOS+scan in the strip; validation still decodes cleanly to a Warning.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        let sof_pos = full_jpeg.windows(2).position(|w| w == [0xff, 0xc0]).expect("baseline SOF0");
+        let valid_tables = [&full_jpeg[..sof_pos], &[0xff, 0xd9]].concat();
+        let valid_strip = [&[0xff, 0xd8][..], &full_jpeg[sof_pos..]].concat();
+        let valid_tiff = tiff_with_tables(&valid_tables, &valid_strip);
+        let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &valid_tiff)], DRAWN, "png"));
+        assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
+    }
+
+    #[test]
+    fn media_magic_tiff_jpegtables_requires_frame_header_in_strip_not_only_in_tables() {
+        // Per TIFF Technical Note #2, JPEGTables (tag 347) is an abbreviated tables-only stream
+        // and each strip or tile must carry its own frame header (SOF). Because `tiff` 0.11
+        // splices tag 347 onto each chunk before handing the concatenation to `zune-jpeg`, an
+        // image whose sole SOF lives in tag 347 decodes unless each stream is checked
+        // independently.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        assert_eq!(&full_jpeg[..2], b"\xff\xd8");
+        assert_eq!(&full_jpeg[full_jpeg.len() - 2..], b"\xff\xd9");
+
+        // Parse JPEG segments by length up to SOS, placing every DQT and DHT in shared tables
+        // and isolating the SOF segment and the SOS..EOI scan tail.
+        let mut tables_body = Vec::new();
+        let mut sof_seg = Vec::new();
+        let mut at = 2usize;
+        let sos_start = loop {
+            assert_eq!(full_jpeg[at], 0xff);
+            let seg_start = at;
+            while full_jpeg[at] == 0xff {
+                at += 1;
+            }
+            let code = full_jpeg[at];
+            at += 1;
+            if code == 0xda {
+                break seg_start;
+            }
+            let len = usize::from(u16::from_be_bytes([full_jpeg[at], full_jpeg[at + 1]]));
+            let end = at + len;
+            match code {
+                0xdb | 0xc4 => tables_body.extend_from_slice(&full_jpeg[seg_start..end]),
+                0xc0..=0xcf if !matches!(code, 0xc4 | 0xc8 | 0xcc) => sof_seg.extend_from_slice(&full_jpeg[seg_start..end]),
+                _ => {}
+            }
+            at = end;
+        };
+        assert!(!tables_body.is_empty(), "encoded JPEG must have DQT/DHT segments");
+        assert!(!sof_seg.is_empty(), "encoded JPEG must have an SOF segment");
+        let scan_to_eoi = &full_jpeg[sos_start..];
+
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(tables);
+            bytes.extend(strip);
+            bytes
+        };
+        let grade = |tables: &[u8], strip: &[u8]| {
+            let tiff = tiff_with_tables(tables, strip);
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &tiff)], DRAWN, "png"));
+            (report.verdict, report.findings.first().map(|f| (f.rule, f.severity)))
+        };
+
+        // 1. Shared tables only (all DQT/DHT in tag 347), frame and scan in strip -> Pass / Warning.
+        let shared_tables = [&[0xff, 0xd8][..], &tables_body, &[0xff, 0xd9]].concat();
+        let frame_and_scan_strip = [&[0xff, 0xd8][..], &sof_seg, scan_to_eoi].concat();
+        assert_eq!(
+            grade(&shared_tables, &frame_and_scan_strip),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "proper Tech Note #2 split must pass with MEDIA-MAGIC Warning"
+        );
+
+        // 2. Shared tables plus sole SOF in tag 347, scan only in strip -> must NOT earn Warning.
+        let tables_with_sof = [&[0xff, 0xd8][..], &tables_body, &sof_seg, &[0xff, 0xd9]].concat();
+        let scan_only_strip = [&[0xff, 0xd8][..], scan_to_eoi].concat();
+        assert_eq!(
+            grade(&tables_with_sof, &scan_only_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "sole SOF in JPEGTables must not satisfy the structural check"
+        );
+
+        // 3. Shared tables only, strip with no frame or scan -> Fail / Error.
+        let empty_strip = [0xff, 0xd8, 0xff, 0xd9];
+        assert_eq!(
+            grade(&shared_tables, &empty_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "strip with no frame or scan must fail with MEDIA-MAGIC Error"
+        );
     }
 
     #[test]
@@ -6307,7 +7652,10 @@ mod budget_tests {
         assert_eq!(cell(&format!("q:p {q}")).verdict, Verdict::Incomplete);
         let math = |wrapper: &str| story(&format!(r#"<w:p><{wrapper} xmlns:q="urn:&year;"><m:f/></{wrapper}></w:p>"#));
         assert_eq!(rules(&math("q:vendor")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:gc")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:wrap")), ["MATH-PLACEMENT"]);
         assert_eq!(math("q:num").verdict, Verdict::Incomplete);
+        assert_eq!(math("q:deg").verdict, Verdict::Incomplete);
         // The same holds where a block level or a deletion is decided by an ancestor: undecided, never silent.
         let deleted = |wrapper: &str| {
             let name = wrapper.split(' ').next().unwrap_or_default();
@@ -7676,6 +9024,109 @@ mod budget_tests {
             "the duplicate must still be reported under a generous budget: {:?}",
             full.findings
         );
+    }
+
+    /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
+    /// Error/Observed evidence for relationships-part XML-DOCTYPE findings, even when one header
+    /// entry is visible in the examined prefix.
+    #[test]
+    fn xml_doctype_incomplete_discovery_rels_owner_grades_warning_by_construction() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let header = format!(r#"<w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let header_rels = br#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        fn doctype_finding(report: &Report) -> &Finding {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/header1.xml.rels"))
+                .unwrap_or_else(|| panic!("expected XML-DOCTYPE on header1.xml.rels: {report:?}"))
+        }
+
+        // Case 1: entry-count cap (`entries_truncated = true`) leaves a sixth entry unexamined
+        // while one header entry and its rels sit inside the examined prefix.
+        let truncated_entries_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct.clone()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/header1.xml", header.clone()),
+            ("word/_rels/header1.xml.rels", header_rels.clone()),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 5, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Incomplete, "entry-capped package should be Incomplete: {capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.contains("only the first 5 were examined")),
+            "expected entry-truncation coverage note: {:?}",
+            capped.coverage_notes
+        );
+        let finding = doctype_finding(&capped);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: the same package under complete discovery grades Error/Observed.
+        let full = validate_bytes_limited(&truncated_entries_zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Fail, "complete discovery control should Fail: {full:?}");
+        let finding = doctype_finding(&full);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
+        // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
+        // pushes raw directory records from 6 to 7.
+        let truncated_dir_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels.clone()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 6, ..Limits::default() });
+        assert!(
+            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_dir.coverage_notes
+        );
+        let finding = doctype_finding(&capped_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: with complete central-directory discovery, the duplicate is unrelated (`word/pad.xml`),
+        // so `word/header1.xml` is uniquely resolved and grades Error/Observed.
+        let full_dir = validate_bytes_limited(&truncated_dir_zip, Limits::default());
+        assert_eq!(full_dir.verdict, Verdict::Fail, "complete directory control should Fail: {full_dir:?}");
+        let finding = doctype_finding(&full_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
+        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
+        let hidden_dup_header_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels),
+                ("word/xeader1.xml", header),
+            ]),
+            b"word/xeader1.xml",
+            b"word/header1.xml",
+        );
+        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 5, ..Limits::default() });
+        assert!(
+            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_hidden.coverage_notes
+        );
+        let finding = doctype_finding(&capped_hidden);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]

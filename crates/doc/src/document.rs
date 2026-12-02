@@ -703,25 +703,44 @@ impl Document {
     }
 
     /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
+    ///
+    /// Returns one past the largest in-use shape id across the body, all secondary parts, and
+    /// footnote/endnote separator stories (walking nested groups and tables); if `u32::MAX` is
+    /// already in use, falls back via [`free_id`] to the smallest unused non-zero id (or `0` only
+    /// if every non-zero `u32` id is taken).
     pub fn next_shape_id(&self) -> u32 {
-        let mut max = 0u32;
+        let mut largest: Option<u32> = None;
+        let mut used: Vec<u32> = Vec::new();
+        let mut record = |id: u32| {
+            if id != 0 {
+                largest = largest.max(Some(id));
+                used.push(id);
+            }
+        };
         let mut see = |o: &InlineObject| match o {
-            InlineObject::Shape { extra, .. } => max = max.max(extra.id),
+            InlineObject::Shape { extra, .. } => record(extra.id),
             InlineObject::Group { children, .. } => {
-                for c in children {
-                    if let InlineObject::Shape { extra, .. } = &c.obj {
-                        max = max.max(extra.id);
+                let mut todo: Vec<&InlineObject> = children.iter().map(|c| &c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { extra, .. } => record(extra.id),
+                        InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                        _ => {}
                     }
                 }
             }
             _ => {}
         };
-        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)) {
+        let sep_stories = [&self.footnote_separators, &self.endnote_separators]
+            .into_iter()
+            .flat_map(|s| [&s.separator, &s.continuation_separator, &s.continuation_notice])
+            .flatten();
+        for blocks in std::iter::once(&self.body).chain(self.parts.values().map(|p| &p.blocks)).chain(sep_stories) {
             for b in blocks {
                 edit::each_para(b, 0, &mut |p| p.objects.iter().for_each(&mut see));
             }
         }
-        max.saturating_add(1).max(1)
+        free_id(largest, used.into_iter(), 1).unwrap_or(0)
     }
 
     /// Change every inline object in every story (paragraphs inside tables too), copying only
@@ -798,7 +817,10 @@ impl Document {
         stories.extend(self.parts.values_mut().map(|p| &mut p.blocks));
         for blocks in stories {
             for b in blocks.iter_mut() {
-                edit::each_para_mut(Arc::make_mut(b), 0, &mut Paragraph::normalize);
+                edit::each_para_mut(Arc::make_mut(b), 0, &mut |p: &mut Paragraph| {
+                    p.normalize();
+                    p.reconcile_objects();
+                });
             }
         }
     }

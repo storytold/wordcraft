@@ -5,6 +5,9 @@
   "lib.rs::absence_suppressed": [
     "self . unknown_unreadable && matches ! (severity , Severity :: Corrupt | Severity :: Error) && contracts_generated :: PACKAGE_ABSENCE_RULES . contains (& rule)"
   ],
+  "lib.rs::has_unique_rels_owner": [
+    "pkg . entries_truncated || pkg . identity_incomplete || pkg . directory_truncated"
+  ],
   "lib.rs::discovery_unavailable": [
     "pkg . entries_truncated || pkg . identity_incomplete"
   ],

@@ -291,25 +291,47 @@ impl InlineObject {
             _ => None,
         }
     }
-    /// The text box stories this object shows: a text box's, or its group members'.
+    /// The text box stories this object shows: a text box's, or its group members' (nested groups
+    /// included, in member order).
     pub fn text_boxes(&self) -> Vec<u32> {
         match self {
             InlineObject::Shape { story: Some(id), .. } => vec![*id],
-            InlineObject::Group { children, .. } => children.iter().filter_map(|c| c.obj.text_box()).collect(),
+            InlineObject::Group { children, .. } => {
+                let mut out = Vec::new();
+                let mut todo: Vec<&InlineObject> = children.iter().rev().map(|c| &c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { story: Some(id), .. } => out.push(*id),
+                        InlineObject::Group { children, .. } => {
+                            todo.extend(children.iter().rev().map(|c| &c.obj));
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
-    /// The text box story slots of this object and its group members, to repoint.
+    /// The text box story slots of this object and its group members (nested groups included, in
+    /// member order), to repoint.
     pub fn text_box_slots(&mut self) -> Vec<&mut Option<u32>> {
         match self {
             InlineObject::Shape { story, .. } => vec![story],
-            InlineObject::Group { children, .. } => children
-                .iter_mut()
-                .filter_map(|c| match &mut c.obj {
-                    InlineObject::Shape { story, .. } => Some(story),
-                    _ => None,
-                })
-                .collect(),
+            InlineObject::Group { children, .. } => {
+                let mut out = Vec::new();
+                let mut todo: Vec<&mut InlineObject> = children.iter_mut().rev().map(|c| &mut c.obj).collect();
+                while let Some(obj) = todo.pop() {
+                    match obj {
+                        InlineObject::Shape { story, .. } => out.push(story),
+                        InlineObject::Group { children, .. } => {
+                            todo.extend(children.iter_mut().rev().map(|c| &mut c.obj));
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }

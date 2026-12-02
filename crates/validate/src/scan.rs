@@ -863,10 +863,16 @@ pub(crate) fn decoded_prefix(bytes: &[u8]) -> Option<Cow<'_, str>> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalIdSyntax {
+    System,
+    Public,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DoctypeForm {
     InternalEntity,
     InternalAttlist,
-    ExternalOnly,
+    ExternalOnly(ExternalIdSyntax),
     Other,
 }
 
@@ -904,28 +910,28 @@ fn doctype_form(decl: &str) -> DoctypeForm {
     let tail = decl[root_end..].trim_start_matches(xml_space);
     if let Some(subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         internal_subset_form(subset)
-    } else if external_id_only(tail) {
-        DoctypeForm::ExternalOnly
+    } else if let Some(syntax) = external_id_only(tail) {
+        DoctypeForm::ExternalOnly(syntax)
     } else {
         DoctypeForm::Other
     }
 }
 
-fn external_id_only(tail: &str) -> bool {
-    let Some((keyword, literals)) = tail.split_once(xml_space) else { return false };
+fn external_id_only(tail: &str) -> Option<ExternalIdSyntax> {
+    let (keyword, literals) = tail.split_once(xml_space)?;
     let literals = literals.trim_start_matches(xml_space);
-    let system_literal = match keyword {
-        "SYSTEM" => literals,
+    let (syntax, system_literal) = match keyword {
+        "SYSTEM" => (ExternalIdSyntax::System, literals),
         "PUBLIC" => {
-            let Some((_, rest)) = split_quoted_literal(literals) else { return false };
+            let (_, rest) = split_quoted_literal(literals)?;
             if !rest.starts_with(xml_space) {
-                return false;
+                return None;
             }
-            rest.trim_start_matches(xml_space)
+            (ExternalIdSyntax::Public, rest.trim_start_matches(xml_space))
         }
-        _ => return false,
+        _ => return None,
     };
-    split_quoted_literal(system_literal).is_some_and(|(_, rest)| rest.trim_matches(xml_space).is_empty())
+    split_quoted_literal(system_literal).is_some_and(|(_, rest)| rest.trim_matches(xml_space).is_empty()).then_some(syntax)
 }
 
 /// Recognize the measured forms from top-level declarations, skipping comments and PIs.
@@ -1366,15 +1372,17 @@ fn note_scan_incomplete(part: &str, state: &State, out: &PartScan, scan_complete
         // No INCOMPLETE is marked by a malformed part itself, but here a completion-dependent
         // pairing check could not run and would have reported something: the run could not examine
         // everything a finding depends on. Name the part and the check that could not complete.
-        acc.note(format!("{part} ends before its field/move/bookmark pairing checks could complete; they were not run"));
+        acc.note(format!("{part} ends before its field/move/bookmark/comment pairing checks could complete; they were not run"));
         acc.set_incomplete();
     } else if skipped_content && completion_dependent_pending(state) {
-        acc.note(format!("{part} has open field/move/bookmark ranges across skipped mc:AlternateContent; pairing checks were not run"));
+        acc.note(format!(
+            "{part} contains an element treated as mc:AlternateContent (mc:AlternateContent or AlternateContent of unresolved namespace) whose contents are not scanned for pairing, and has pending field/move/bookmark/comment pairing; completion-dependent pairing checks were not run"
+        ));
         acc.set_incomplete();
     }
     if unresolved_pairing_pending(state) {
         acc.note(format!(
-            "{part} has field/move/bookmark ranges that depend on elements whose namespace is not resolved; those pairing checks were not run"
+            "{part} has field/move/bookmark/comment ranges that depend on elements whose namespace is not resolved; those pairing checks were not run"
         ));
         acc.set_incomplete();
     }
@@ -3028,134 +3036,138 @@ fn attr_unknown(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, local: 
     })
 }
 
-/// The local names of Office Math (ECMA-376 Part 1 §22.1.2) elements: an unresolved ancestor is a possible math
-/// ancestor of a stray `m:*` element only when it is named like one.
+/// The 124 local names of Office Math (ECMA-376 Part 1 §22.1.2, `shared-math.xsd`) elements,
+/// in ASCII-sorted order: an unresolved ancestor is a possible math ancestor of a stray `m:*`
+/// element only when it is named like one.
+const OMML_NAMES: &[&str] = &[
+    "acc",
+    "accPr",
+    "aln",
+    "alnScr",
+    "argPr",
+    "argSz",
+    "bar",
+    "barPr",
+    "baseJc",
+    "begChr",
+    "borderBox",
+    "borderBoxPr",
+    "box",
+    "boxPr",
+    "brk",
+    "brkBin",
+    "brkBinSub",
+    "cGp",
+    "cGpRule",
+    "cSp",
+    "chr",
+    "count",
+    "ctrlPr",
+    "d",
+    "dPr",
+    "defJc",
+    "deg",
+    "degHide",
+    "den",
+    "diff",
+    "dispDef",
+    "e",
+    "endChr",
+    "eqArr",
+    "eqArrPr",
+    "f",
+    "fName",
+    "fPr",
+    "func",
+    "funcPr",
+    "groupChr",
+    "groupChrPr",
+    "grow",
+    "hideBot",
+    "hideLeft",
+    "hideRight",
+    "hideTop",
+    "intLim",
+    "interSp",
+    "intraSp",
+    "jc",
+    "lMargin",
+    "lim",
+    "limLoc",
+    "limLow",
+    "limLowPr",
+    "limUpp",
+    "limUppPr",
+    "lit",
+    "m",
+    "mPr",
+    "mathFont",
+    "mathPr",
+    "maxDist",
+    "mc",
+    "mcJc",
+    "mcPr",
+    "mcs",
+    "mr",
+    "nary",
+    "naryLim",
+    "naryPr",
+    "noBreak",
+    "nor",
+    "num",
+    "oMath",
+    "oMathPara",
+    "oMathParaPr",
+    "objDist",
+    "opEmu",
+    "phant",
+    "phantPr",
+    "plcHide",
+    "pos",
+    "postSp",
+    "preSp",
+    "r",
+    "rMargin",
+    "rPr",
+    "rSp",
+    "rSpRule",
+    "rad",
+    "radPr",
+    "sPre",
+    "sPrePr",
+    "sSub",
+    "sSubPr",
+    "sSubSup",
+    "sSubSupPr",
+    "sSup",
+    "sSupPr",
+    "scr",
+    "sepChr",
+    "show",
+    "shp",
+    "smallFrac",
+    "strikeBLTR",
+    "strikeH",
+    "strikeTLBR",
+    "strikeV",
+    "sty",
+    "sub",
+    "subHide",
+    "sup",
+    "supHide",
+    "t",
+    "transp",
+    "type",
+    "vertJc",
+    "wrapIndent",
+    "wrapRight",
+    "zeroAsc",
+    "zeroDesc",
+    "zeroWid",
+];
+
 fn is_omml_name(local: &str) -> bool {
-    matches!(
-        local,
-        "acc"
-            | "accPr"
-            | "aln"
-            | "alnScr"
-            | "argPr"
-            | "argSz"
-            | "bar"
-            | "barPr"
-            | "baseJc"
-            | "begChr"
-            | "borderBox"
-            | "borderBoxPr"
-            | "box"
-            | "boxPr"
-            | "brk"
-            | "brkBin"
-            | "brkBinSub"
-            | "cGp"
-            | "cGpRule"
-            | "chr"
-            | "count"
-            | "cSp"
-            | "ctrlPr"
-            | "d"
-            | "degHide"
-            | "den"
-            | "diff"
-            | "dispDef"
-            | "dPr"
-            | "e"
-            | "endChr"
-            | "eqArr"
-            | "eqArrPr"
-            | "f"
-            | "fName"
-            | "fPr"
-            | "func"
-            | "funcPr"
-            | "gc"
-            | "groupChr"
-            | "groupChrPr"
-            | "grow"
-            | "hideBot"
-            | "hideLeft"
-            | "hideRight"
-            | "hideTop"
-            | "interSp"
-            | "intLim"
-            | "intraSp"
-            | "jc"
-            | "lim"
-            | "limLoc"
-            | "limLow"
-            | "limLowPr"
-            | "limUpp"
-            | "limUppPr"
-            | "lit"
-            | "lMargin"
-            | "m"
-            | "mathFont"
-            | "mathPr"
-            | "maxDist"
-            | "mc"
-            | "mcJc"
-            | "mcPr"
-            | "mcs"
-            | "mPr"
-            | "mr"
-            | "nary"
-            | "naryLim"
-            | "naryPr"
-            | "noBreak"
-            | "nor"
-            | "num"
-            | "objDist"
-            | "oMath"
-            | "oMathPara"
-            | "oMathParaPr"
-            | "opEmu"
-            | "phant"
-            | "phantPr"
-            | "plcHide"
-            | "pos"
-            | "postSp"
-            | "preSp"
-            | "r"
-            | "rad"
-            | "radPr"
-            | "rMargin"
-            | "rPr"
-            | "rSp"
-            | "rSpRule"
-            | "scr"
-            | "sepChr"
-            | "show"
-            | "shp"
-            | "smallFrac"
-            | "sPre"
-            | "sPrePr"
-            | "sSub"
-            | "sSubPr"
-            | "sSubSup"
-            | "sSubSupPr"
-            | "sSup"
-            | "sSupPr"
-            | "strikeBLTR"
-            | "strikeH"
-            | "strikeTLBR"
-            | "strikeV"
-            | "sty"
-            | "sub"
-            | "subHide"
-            | "sup"
-            | "supHide"
-            | "t"
-            | "transp"
-            | "type"
-            | "vertJc"
-            | "wrap"
-            | "zeroAsc"
-            | "zeroDesc"
-            | "zeroWid"
-    )
+    OMML_NAMES.binary_search(&local).is_ok()
 }
 
 fn unresolved_roles(id: &ElemId) -> u8 {
@@ -4975,5 +4987,59 @@ mod tests {
         let found = next_named_entity_ref(&text, 0);
         assert_eq!(found, Some(("target", text.len())));
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "scanning took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn omml_name_list_matches_ecma_376_shared_math_elements() {
+        // Strictly ascending so binary_search is valid and duplicates are impossible.
+        assert!(OMML_NAMES.windows(2).all(|w| w[0] < w[1]));
+        let mut expected: Vec<&str> = crate::model::ELEMENTS.iter().filter_map(|el| el.name.strip_prefix("m:")).collect();
+        expected.sort_unstable();
+        assert_eq!(expected.len(), 124, "ECMA-376 Part 1 §22.1.2 defines 124 OMML elements");
+        assert_eq!(OMML_NAMES, expected.as_slice());
+        for name in ["defJc", "deg", "wrapIndent", "wrapRight"] {
+            assert!(is_omml_name(name), "ECMA-376 OMML element {name} must be recognised");
+        }
+        for bogus in ["gc", "wrap"] {
+            assert!(!is_omml_name(bogus), "non-ECMA name {bogus} must not be recognised as OMML");
+        }
+    }
+
+    #[test]
+    fn unresolved_comment_range_note_names_comment_pairing() {
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "http://schemas.openxmlformats.org/wordprocessingml/2006/main">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&ns;"><w:body><w:p><w:commentRangeStart w:id="1"/><u:commentRangeEnd w:id="1"/></w:p></w:body></w:document>"#;
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("comment") && n.contains("namespace is not resolved")),
+            "pairing coverage note must name comment ranges: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    #[test]
+    fn skipped_alternate_content_pairing_note_avoids_positional_overclaim() {
+        // A completed mc:AlternateContent precedes the only range start in the part; the pairing
+        // coverage note must describe the skipped content and withheld completion checks without
+        // claiming a range was open across the skipped AlternateContent.
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:r/></mc:Choice><mc:Fallback><w:r/></mc:Fallback></mc:AlternateContent><w:commentRangeStart w:id="1"/></w:p></w:body></w:document>"#;
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
+        let pairing_notes: Vec<&str> =
+            report.coverage_notes.iter().map(String::as_str).filter(|n| n.contains("comment") && n.contains("mc:AlternateContent")).collect();
+        assert_eq!(pairing_notes.len(), 1, "expected one pairing coverage note naming comment and mc:AlternateContent: {:?}", report.coverage_notes);
+        let pairing_note = pairing_notes[0];
+        assert!(
+            pairing_note.contains("completion-dependent pairing checks were not run"),
+            "note must describe the withheld completion checks: {pairing_note}"
+        );
+        assert!(
+            !pairing_note.contains("across skipped") && !pairing_note.contains("open "),
+            "note must not claim a range was open across skipped mc:AlternateContent: {pairing_note}"
+        );
     }
 }
