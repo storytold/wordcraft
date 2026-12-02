@@ -392,6 +392,22 @@ fn contextual_tabs_follow_the_selection() {
     }
 }
 
+/// #7974: SmartArt Design keeps its Layouts gallery to one strip, as tall as the other groups, and the Size
+/// fields show their H: and W: labels.
+#[test]
+fn smart_art_design_layouts_are_one_strip_and_size_is_labelled() {
+    use egui::accesskit::Role;
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    a.run("insert.smartArt", json!({"layout": "cycle"})).unwrap();
+    let h = tab_harness(a, "SmartArt Design");
+    let height = |name: &str| h.get_by_role_and_label(Role::Group, name).rect().height();
+    assert!(height("Layouts") <= height("Create Graphic") * 1.2, "Layouts: {} vs {}", height("Layouts"), height("Create Graphic"));
+    for side in ["H:", "W:"] {
+        let roles: Vec<Role> = h.query_all(By::new().label(side)).map(|n| n.accesskit_node().role()).collect();
+        assert_eq!(roles, [Role::SpinButton], "{side} names its field once");
+    }
+}
+
 /// No group's content runs into its label: View › Show stacked four check boxes in a column
 /// made for three, so "Hide White Space" was drawn under "Show". Every tab, every language: each
 /// control lies inside its group's access node.
@@ -912,7 +928,7 @@ fn bullets_dropdown_renders_compact_bullet_tiles() {
     h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
 
     // The SplitButton has two button nodes: the command part and the arrow part.
-    let arrow = h.query_all(By::new().role(Role::Button).label("Bullets")).nth(1).expect("Bullets split-button menu arrow");
+    let arrow = h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets split-button menu arrow");
     arrow.click();
     crate::test_harness::frames(&mut h, 3);
 
@@ -1372,4 +1388,30 @@ fn symbol_tip_names_known_characters_and_falls_back_to_the_code_point() {
     let unnamed = symbol_tip("\u{2602}", "");
     assert!(unnamed.contains("2602") && unnamed.contains("Miscellaneous Symbols"), "unnamed character: {unnamed}");
     assert_eq!(symbol_tip("", ""), "");
+}
+
+#[test]
+fn picture_and_shape_size_fields_show_unit_hints() {
+    use egui::accesskit::Role;
+
+    let cases = [
+        (false, "Shape Format", "Type a size in any unit, such as 3 cm or 300 px."),
+        (true, "Picture Format", "Type a size in any unit, such as 5 cm or 300 px. The other side follows, so the picture keeps its proportions."),
+    ];
+    for (picture, tab, expected) in cases {
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        if picture {
+            a.run("insert.picture", json!({"data": png_data()})).unwrap();
+        } else {
+            a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+        }
+        let mut h = tab_harness(a, tab);
+        for side in ["W:", "H:"] {
+            let desc = h.get_by_role_and_label(Role::SpinButton, side).accesskit_node().description().unwrap_or_default();
+            assert_eq!(desc, expected, "{tab} {side} description");
+        }
+        h.get_by_role_and_label(Role::SpinButton, "W:").hover();
+        crate::test_harness::frames(&mut h, 40);
+        assert!(h.query_by_label_contains(expected).is_some(), "{tab} W: hover tooltip shows unit hint");
+    }
 }
