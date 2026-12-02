@@ -17,6 +17,47 @@ fn rest_for_tip(h: &mut H) {
 mod markup;
 mod overlays;
 
+/// A double-click in the body while editing a header closes the header and ends the gesture.
+#[test]
+fn double_clicking_body_while_editing_header_clears_drag_state() {
+    use egui::{Event, PointerButton};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    app.run("insert.header", json!({"text": "Header text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let caret = h.state_mut().session.layout().caret(&Pos::body(0, 0)).expect("body text caret");
+    let at = page_to_screen(h.state_mut(), caret.page, caret.x as f32, caret.top + caret.height * 0.5).expect("body text is on screen");
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.event(Event::PointerMoved(at));
+    for click in 0..2 {
+        h.event(button(true));
+        h.app_frame();
+        if click == 1 {
+            assert!(h.state().canvas.dragging, "the second press starts the gesture");
+            assert!(h.state().canvas.unit_drag.is_none(), "the header switch disables word dragging");
+        }
+        h.event(button(false));
+        h.app_frame();
+        if click == 0 {
+            h.app_frame();
+        }
+    }
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "the double-click closes the header");
+    assert!(!h.state().canvas.dragging, "the press/release gesture has ended");
+    assert!(h.state().canvas.column_drag.is_none(), "column drag state has ended");
+    assert!(h.state().canvas.unit_drag.is_none(), "unit drag state has ended");
+}
+
 /// #3931: while Insert › Table's grid asks for a preview the page is laid out with that
 /// table; the document, its revision and undo history stay as they were, and without a
 /// request the page is the document's own again.
