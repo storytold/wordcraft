@@ -937,14 +937,14 @@ fn bullets_dropdown_renders_compact_bullet_tiles() {
 fn the_bullet_and_symbol_menus_draw_their_symbols_without_optional_or_installed_fonts() {
     use egui::accesskit::Role;
 
-    for (tab, menu, symbols) in [("Home", "Bullets", ["○", "▪", "◆", "✓"]), ("Insert", "Symbol", ["✓", "★", "♥", "©"])] {
+    for (tab, menu, symbols) in [("Home", "Bullets options", ["○", "▪", "◆", "✓"]), ("Insert", "Symbol", ["✓", "★", "♥", "©"])] {
         let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
         let mut h = tab_harness(app, tab);
         crate::app::fonts::ui_fonts_with_optional_faces(crate::i18n::Lang::EN, &[])
             .system_fonts(craft::ui::fonts::SystemFonts::Off)
             .stack()
             .install(&h.ctx);
-        // Bullets is a split button whose second node opens the menu; Symbol has one node.
+        // Bullets is a split button whose arrow node ("Bullets options") opens the menu; Symbol has one node.
         h.query_all(By::new().role(Role::Button).label(menu)).last().expect("the menu's button").click();
         crate::test_harness::frames(&mut h, 3);
         for symbol in symbols {
