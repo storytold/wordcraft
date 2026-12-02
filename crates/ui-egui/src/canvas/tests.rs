@@ -998,25 +998,21 @@ fn right_clicking_a_link_hides_the_hover_tooltip() {
     assert_eq!(tips(&h), 0, "the link tooltip is gone, so it can't cover the menu");
 }
 
-/// #6068: the text context menu offers Clear All Formatting, which clears the selection's direct
-/// character formatting (the ribbon's own command).
+/// #6068: the text context menu offers Reset Character Formatting, which clears the selection's
+/// direct character formatting and keeps a heading's style and list number.
 #[test]
-fn context_menu_clears_all_formatting() {
+fn context_menu_resets_character_formatting() {
     use egui_kittest::kittest::Queryable;
-    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Bold\nTarget")), Default::default());
-    // The popup can also draw the mini toolbar, whose own Clear All Formatting button runs the same
-    // command: with it off, the label below the viewport can only be the menu item (`mini_toolbar`'s
-    // test covers the bar's button).
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Item one")), Default::default());
+    // The popup can also draw the mini toolbar, whose own button runs the same command: with it
+    // off, the label below the viewport can only be the menu item (`mini_toolbar`'s test covers
+    // the bar's button).
     a.ui.mini_toolbar = false;
-    a.session
-        .doc
-        .format_range(&Pos::body(0, 0), &Pos::body(0, 4), &|c| {
-            c.bold = Some(true);
-            c.italic = Some(true);
-        })
-        .unwrap();
+    a.run("select.text", json!({"text": "Item one"})).unwrap();
+    a.run("para.heading1", json!({})).unwrap();
+    a.run("para.numbering", json!({})).unwrap();
+    a.run("format.bold", json!({})).unwrap();
     a.session.relayout();
-    a.run("select.text", json!({"text": "Bold"})).unwrap();
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -1037,11 +1033,16 @@ fn context_menu_clears_all_formatting() {
     // The ribbon's own Clear All Formatting stays above the document viewport; only the
     // context popup may offer it here, so the menu item is what this finds.
     let top = h.state().canvas.canvas_rect().expect("the canvas is shown").top();
-    let item = h.query_all_by_label_contains("Clear All Formatting").find(|n| n.rect().min.y > top).expect("the menu offers Clear All Formatting");
+    let item = h
+        .query_all_by_label_contains("Reset Character Formatting")
+        .find(|n| n.rect().min.y > top)
+        .expect("the menu offers Reset Character Formatting");
     item.click();
     steps(&mut h, 3);
     let p = h.state().session.doc.para_at(&Pos::body(0, 0)).expect("the paragraph");
-    assert_eq!((p.props_of_char(0).bold, p.props_of_char(0).italic), (None, None), "the selection's direct formatting is gone");
+    assert_eq!(p.props_of_char(0).bold, None, "the direct bold is gone");
+    assert_eq!(p.props.style.as_deref(), Some("Heading1"), "the paragraph keeps its style");
+    assert!(p.props.numbering.is_some(), "the paragraph keeps its list number");
 }
 
 /// #4501 follow-up: a press the canvas handles (here Ctrl+click following a link) is done with
