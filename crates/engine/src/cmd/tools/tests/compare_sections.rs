@@ -2502,3 +2502,247 @@ fn gained_header_on_deleted_break_matched_to_inserted_break_attaches_to_survivin
     assert_eq!(rejected.sections()[1].1.footers.default, None, "Reject All restores Alpha's empty footer");
     assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "Final Section Header", "surv-rej-end");
 }
+
+/// #6276 (PR #8096 thread 4754436828): Section deletion detection must come from deleted breaks in
+/// the body trace rather than net section counts, so equal-count delete+insert swaps (3 -> 3) and
+/// net-increase swaps (3 -> 4) still mark deleted sections' exclusive headers/footers deleted and
+/// adopt inserted sections' headers/footers cleanly across Accept All and Reject All.
+#[test]
+fn equal_and_increased_section_count_delete_insert_swaps_mark_deleted_and_adopt_inserted() {
+    let tmp = TempTestDir::new("wc-cmp-6276-delete-insert-swap");
+
+    // Case A (3 -> 3): lose middle section (exclusive header + footer), gain leading section.
+    let mut base_a = Document::new();
+    let h0 = add_hf(&mut base_a, false, "Orig Sec 0 Header");
+    let h1 = add_hf(&mut base_a, false, "Deleted Middle Header");
+    let f1 = add_hf(&mut base_a, true, "Deleted Middle Footer");
+    let h2 = add_hf(&mut base_a, false, "Orig Final Header");
+    base_a.body = vec![
+        text_para("Keep A1"),
+        text_para("Keep A2"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h0), ..Default::default() }, ..Default::default() }),
+        text_para("Drop Middle"),
+        break_para(SectionProps {
+            headers: HeaderSet { default: Some(h1), ..Default::default() },
+            footers: HeaderSet { default: Some(f1), ..Default::default() },
+            ..Default::default()
+        }),
+        text_para("Keep End"),
+    ];
+    base_a.last_section.headers.default = Some(h2);
+
+    let mut rev_a = Document::new();
+    let r_lead_h = add_hf(&mut rev_a, false, "Inserted Lead Header");
+    let r_lead_f = add_hf(&mut rev_a, true, "Inserted Lead Footer");
+    let rh0 = add_hf(&mut rev_a, false, "Orig Sec 0 Header");
+    let rh2 = add_hf(&mut rev_a, false, "Orig Final Header");
+    rev_a.body = vec![
+        text_para("New Lead"),
+        break_para(SectionProps {
+            headers: HeaderSet { default: Some(r_lead_h), ..Default::default() },
+            footers: HeaderSet { default: Some(r_lead_f), ..Default::default() },
+            ..Default::default()
+        }),
+        text_para("Keep A1"),
+        text_para("Keep A2"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh0), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev_a.last_section.headers.default = Some(rh2);
+    assert_eq!(base_a.sections().len(), rev_a.sections().len());
+
+    let (cmp_a, rt_a) = compare_and_roundtrip(&tmp, "swap-eq-mid", base_a.clone(), &rev_a);
+    for (label, doc) in [("eq-mid-mem", &cmp_a), ("eq-mid-rt", &rt_a)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let del_brk =
+            doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.section.is_some() && p.mark.del.is_some()).expect("deleted middle break present");
+        let del_sec = del_brk.section.as_ref().unwrap();
+        assert_part_wholly_deleted(doc, del_sec.headers.default.expect("deleted middle header ref"), label);
+        assert_part_wholly_deleted(doc, del_sec.footers.default.expect("deleted middle footer ref"), label);
+
+        let ins_brk = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.section.is_some() && p.mark.ins.is_some() && p.mark.del.is_none())
+            .expect("inserted leading break present");
+        let ins_sec = ins_brk.section.as_ref().unwrap();
+        assert_part_wholly_inserted(doc, ins_sec.headers.default.expect("inserted lead header"), "Inserted Lead Header", label);
+        assert_part_wholly_inserted(doc, ins_sec.footers.default.expect("inserted lead footer"), "Inserted Lead Footer", label);
+    }
+
+    let acc_a = resolve_and_roundtrip(&tmp, "swap-eq-mid", rt_a.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_a, "eq-mid-acc");
+    assert_eq!(acc_a.sections().len(), 3);
+    assert_eq!(acc_a.plain_text(StoryRef::Body), rev_a.plain_text(StoryRef::Body));
+    assert!(!stored_hf_ids(&acc_a).iter().any(|&id| live_part_text(&acc_a, id).contains("Deleted Middle")));
+    assert_part_live(&acc_a, acc_a.sections()[0].1.headers.default.unwrap(), "Inserted Lead Header", "eq-mid-acc-h0");
+    assert_part_live(&acc_a, acc_a.sections()[0].1.footers.default.unwrap(), "Inserted Lead Footer", "eq-mid-acc-f0");
+    assert_part_live(&acc_a, acc_a.sections()[1].1.headers.default.unwrap(), "Orig Sec 0 Header", "eq-mid-acc-h1");
+    assert_part_live(&acc_a, acc_a.last_section.headers.default.unwrap(), "Orig Final Header", "eq-mid-acc-h2");
+
+    let rej_a = resolve_and_roundtrip(&tmp, "swap-eq-mid", rt_a, false);
+    assert_no_dangling_or_orphaned_hf(&rej_a, "eq-mid-rej");
+    assert_eq!(rej_a.sections().len(), 3);
+    assert_eq!(rej_a.plain_text(StoryRef::Body), base_a.plain_text(StoryRef::Body));
+    assert!(!stored_hf_ids(&rej_a).iter().any(|&id| live_part_text(&rej_a, id).contains("Inserted Lead")));
+    assert_part_live(&rej_a, rej_a.sections()[0].1.headers.default.unwrap(), "Orig Sec 0 Header", "eq-mid-rej-h0");
+    assert_part_live(&rej_a, rej_a.sections()[1].1.headers.default.unwrap(), "Deleted Middle Header", "eq-mid-rej-h1");
+    assert_part_live(&rej_a, rej_a.sections()[1].1.footers.default.unwrap(), "Deleted Middle Footer", "eq-mid-rej-f1");
+    assert_part_live(&rej_a, rej_a.last_section.headers.default.unwrap(), "Orig Final Header", "eq-mid-rej-h2");
+
+    // Case B (3 -> 3): lose FINAL section (exclusive header, `title_page = false`) and gain a
+    // leading section while surviving section 1 (`title_page = true`) becomes the new final section.
+    let mut base_b = Document::new();
+    let bh0 = add_hf(&mut base_b, false, "Sec A Header");
+    let bh1 = add_hf(&mut base_b, false, "Sec B Header");
+    let bh2 = add_hf(&mut base_b, false, "Deleted Final Header");
+    base_b.body = vec![
+        text_para("Keep A"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(bh0), ..Default::default() }, ..Default::default() }),
+        text_para("Keep B"),
+        break_para(SectionProps { title_page: true, headers: HeaderSet { default: Some(bh1), ..Default::default() }, ..Default::default() }),
+        text_para("Drop End"),
+    ];
+    base_b.last_section.headers.default = Some(bh2);
+
+    let mut rev_b = Document::new();
+    let rb_lead = add_hf(&mut rev_b, false, "Lead B Header");
+    let rbh0 = add_hf(&mut rev_b, false, "Sec A Header");
+    let rbh1 = add_hf(&mut rev_b, false, "Sec B Header");
+    rev_b.body = vec![
+        text_para("New Lead B"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rb_lead), ..Default::default() }, ..Default::default() }),
+        text_para("Keep A"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rbh0), ..Default::default() }, ..Default::default() }),
+        text_para("Keep B"),
+    ];
+    rev_b.last_section.title_page = true;
+    rev_b.last_section.headers.default = Some(rbh1);
+
+    let (cmp_b, rt_b) = compare_and_roundtrip(&tmp, "swap-eq-final", base_b.clone(), &rev_b);
+    for (label, doc) in [("eq-fin-mem", &cmp_b), ("eq-fin-rt", &rt_b)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_part_wholly_deleted(doc, doc.last_section.headers.default.expect("last_section retains deleted header"), label);
+        assert!(doc.last_section.fmt_change.is_some(), "{label}: last_section tracks title_page change");
+    }
+    let acc_b = resolve_and_roundtrip(&tmp, "swap-eq-final", rt_b.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_b, "eq-fin-acc");
+    assert_eq!(acc_b.sections().len(), 3);
+    assert!(acc_b.last_section.title_page);
+    assert!(!stored_hf_ids(&acc_b).iter().any(|&id| live_part_text(&acc_b, id).contains("Deleted Final")));
+    assert_part_live(&acc_b, acc_b.sections()[0].1.headers.default.unwrap(), "Lead B Header", "eq-fin-acc-0");
+    assert_part_live(&acc_b, acc_b.sections()[1].1.headers.default.unwrap(), "Sec A Header", "eq-fin-acc-1");
+    assert_part_live(&acc_b, acc_b.last_section.headers.default.unwrap(), "Sec B Header", "eq-fin-acc-2");
+
+    let rej_b = resolve_and_roundtrip(&tmp, "swap-eq-final", rt_b, false);
+    assert_no_dangling_or_orphaned_hf(&rej_b, "eq-fin-rej");
+    assert_eq!(rej_b.sections().len(), 3);
+    assert!(!rej_b.last_section.title_page);
+    assert_part_live(&rej_b, rej_b.sections()[0].1.headers.default.unwrap(), "Sec A Header", "eq-fin-rej-0");
+    assert_part_live(&rej_b, rej_b.sections()[1].1.headers.default.unwrap(), "Sec B Header", "eq-fin-rej-1");
+    assert_part_live(&rej_b, rej_b.last_section.headers.default.unwrap(), "Deleted Final Header", "eq-fin-rej-2");
+
+    // Case C (3 -> 4, net section INCREASE): lose middle section and gain two leading sections.
+    let mut rev_c = Document::new();
+    let rc_l1 = add_hf(&mut rev_c, false, "Lead One Header");
+    let rc_l2 = add_hf(&mut rev_c, false, "Lead Two Header");
+    let rc_h0 = add_hf(&mut rev_c, false, "Orig Sec 0 Header");
+    let rc_h2 = add_hf(&mut rev_c, false, "Orig Final Header");
+    rev_c.body = vec![
+        text_para("Lead One"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rc_l1), ..Default::default() }, ..Default::default() }),
+        text_para("Lead Two"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rc_l2), ..Default::default() }, ..Default::default() }),
+        text_para("Keep A1"),
+        text_para("Keep A2"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rc_h0), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev_c.last_section.headers.default = Some(rc_h2);
+
+    let (_, rt_c) = compare_and_roundtrip(&tmp, "swap-inc-mid", base_a.clone(), &rev_c);
+    assert_no_dangling_or_orphaned_hf(&rt_c, "inc-mid-rt");
+    let acc_c = resolve_and_roundtrip(&tmp, "swap-inc-mid", rt_c.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_c, "inc-mid-acc");
+    assert_eq!(acc_c.sections().len(), 4);
+    assert!(!stored_hf_ids(&acc_c).iter().any(|&id| live_part_text(&acc_c, id).contains("Deleted Middle")));
+    assert_part_live(&acc_c, acc_c.sections()[0].1.headers.default.unwrap(), "Lead One Header", "inc-mid-acc-0");
+    assert_part_live(&acc_c, acc_c.sections()[1].1.headers.default.unwrap(), "Lead Two Header", "inc-mid-acc-1");
+    assert_part_live(&acc_c, acc_c.sections()[2].1.headers.default.unwrap(), "Orig Sec 0 Header", "inc-mid-acc-2");
+    assert_part_live(&acc_c, acc_c.last_section.headers.default.unwrap(), "Orig Final Header", "inc-mid-acc-3");
+
+    let rej_c = resolve_and_roundtrip(&tmp, "swap-inc-mid", rt_c, false);
+    assert_no_dangling_or_orphaned_hf(&rej_c, "inc-mid-rej");
+    assert_eq!(rej_c.sections().len(), 3);
+    assert_eq!(rej_c.plain_text(StoryRef::Body), base_a.plain_text(StoryRef::Body));
+    assert_part_live(&rej_c, rej_c.sections()[1].1.headers.default.unwrap(), "Deleted Middle Header", "inc-mid-rej-1");
+}
+
+/// #6276 (PR #8096 thread 4754436828): When a deleted original section sits inside an inserted
+/// replacement section's merge window with no shared body blocks and a different header, alignment
+/// must not spuriously pair them on empty-slot agreement alone: the deleted section's header must
+/// be marked deleted and the replacement section must adopt its own revised header.
+#[test]
+fn replaced_leading_section_with_different_header_does_not_spuriously_reuse_deleted_header() {
+    let tmp = TempTestDir::new("wc-cmp-6276-replace-lead");
+
+    let mut base = Document::new();
+    let h_old = add_hf(&mut base, false, "Old Deleted Header");
+    let h_end = add_hf(&mut base, false, "End Header");
+    let mut p_old = Paragraph::with_text("Old Inline Section", CharProps::default());
+    p_old.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_old), ..Default::default() }, ..Default::default() }));
+    base.body = vec![Arc::new(Block::Para(p_old)), text_para("Keep End")];
+    base.last_section.headers.default = Some(h_end);
+
+    let mut rev = Document::new();
+    let rh_new = add_hf(&mut rev, false, "New Replacement Header");
+    let rh_end = add_hf(&mut rev, false, "End Header");
+    let mut tbl = wordcraft_doc::table::Table::new(1, 1, 720.0);
+    tbl.rows[0].cells[0].blocks = vec![text_para("Replacement Table")];
+    rev.body = vec![
+        Arc::new(Block::Table(tbl)),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_new), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev.last_section.headers.default = Some(rh_end);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "replace-lead", base.clone(), &rev);
+    for (label, doc) in [("rep-mem", &compared), ("rep-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let del_brk = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.section.is_some() && p.mark.del.is_some())
+            .expect("deleted original break present");
+        assert_part_wholly_deleted(doc, del_brk.section.as_ref().unwrap().headers.default.expect("old header ref"), label);
+
+        let ins_brk = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.section.is_some() && p.mark.ins.is_some() && p.mark.del.is_none())
+            .expect("inserted replacement break present");
+        assert_part_wholly_inserted(
+            doc,
+            ins_brk.section.as_ref().unwrap().headers.default.expect("replacement adopts header"),
+            "New Replacement Header",
+            label,
+        );
+    }
+
+    let acc = resolve_and_roundtrip(&tmp, "replace-lead", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc, "rep-acc");
+    assert_eq!(acc.sections().len(), 2);
+    assert!(!stored_hf_ids(&acc).iter().any(|&id| live_part_text(&acc, id).contains("Old Deleted Header")));
+    assert_part_live(&acc, acc.sections()[0].1.headers.default.unwrap(), "New Replacement Header", "rep-acc-0");
+    assert_part_live(&acc, acc.last_section.headers.default.unwrap(), "End Header", "rep-acc-1");
+
+    let rej = resolve_and_roundtrip(&tmp, "replace-lead", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rej, "rep-rej");
+    assert_eq!(rej.sections().len(), 2);
+    assert!(!stored_hf_ids(&rej).iter().any(|&id| live_part_text(&rej, id).contains("New Replacement Header")));
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "Old Deleted Header", "rep-rej-0");
+    assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "End Header", "rep-rej-1");
+}

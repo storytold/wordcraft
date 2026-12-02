@@ -1156,9 +1156,14 @@ fn hf_part_signature(
     Some(HfPartSig { blocks: hf_blocks_signature(parts, &part.blocks, opts, media_interner, media_lookup, 0, &mut active_stories) })
 }
 
-/// Counts the sections in a document body (`body` section breaks plus `last_section`).
-fn count_sections(body: &[Arc<Block>]) -> usize {
-    body.iter().filter(|b| b.as_para().is_some_and(|p| p.section.is_some())).count().saturating_add(1)
+/// Whether the body diff trace left any original section break marked deleted in `out`,
+/// indicating a section-deletion candidate regardless of net section counts (e.g. equal or
+/// increased counts from simultaneous section insertions).
+fn has_deleted_section_break(trace: &BodySectionTrace, out: &[Arc<Block>], del: u32) -> bool {
+    trace
+        .out_breaks
+        .iter()
+        .any(|&(out_idx, _)| matches!(out.get(out_idx).map(|b| &**b), Some(Block::Para(p)) if p.section.is_some() && p.mark.del == Some(del)))
 }
 
 /// Collects section bounds, link-to-previous effective header/footer slots, and interned content
@@ -1821,8 +1826,9 @@ enum AlignStep {
 }
 
 /// Finds the maximum-weight order-preserving matching of required revised sections (and optional
-/// inserted revised sections) onto original sections (`n > m >= 1`). Returns `(orig_sec_idx,
-/// rev_sec_idx)` pairs in order.
+/// inserted revised sections) onto original sections (`n >= 1`, `m >= 1`). Works across net
+/// section decreases, equal section counts (delete+insert swaps), and net increases when deleted
+/// original breaks exist. Returns `(orig_sec_idx, rev_sec_idx)` pairs in order.
 fn align_sections(
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
     old: &[Arc<Block>],
@@ -1832,8 +1838,8 @@ fn align_sections(
 ) -> Vec<(usize, usize)> {
     let n = orig_secs.len();
     let m = rev_secs.len();
-    if m == 0 || n <= m {
-        return (0..n.min(m)).map(|i| (i, i)).collect();
+    if n == 0 || m == 0 {
+        return Vec::new();
     }
 
     // Count non-empty matched body blocks and exact break matches per `(orig_sec, rev_sec)`.
@@ -1854,6 +1860,17 @@ fn align_sections(
         let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { return i64::MIN / 4 };
         let shared = shared_body.get(&(u, v)).copied().unwrap_or(0);
         let brk = matched_breaks.contains(&(u, v));
+        // An optional inserted break only claims a deleted original break in its merge window when
+        // there is positive section-identity evidence (shared body blocks, matched break, or a
+        // matching non-empty header/footer); agreement on empty slots alone must not prevent the
+        // deleted section's header from being marked deleted and the inserted section from adopting
+        // its own header.
+        if topo.is_optional_rev(v) {
+            let has_shared_hf = !plain_revised && o.eff_sig.iter().zip(&r.eff_sig).any(|(os, rs)| os.is_some() && os == rs);
+            if shared == 0 && !brk && !has_shared_hf {
+                return -1;
+            }
+        }
         section_pair_score(o, r, shared, brk, plain_revised)
     };
 
@@ -2246,14 +2263,16 @@ fn adopt_gained_section_parts(
 /// compare result (#6276), while keeping surviving sections — including a surviving final section
 /// — untouched.
 ///
-/// When `orig` has more sections than `revised`, aligns surviving sections in document order,
-/// marks header/footer parts owned exclusively by deleted sections as tracked deletions (so no
-/// deleted section's header/footer survives as live text, Accept All strips them cleanly before
-/// section breaks merge, and Reject All restores them intact), adopts newly explicit revised
-/// header/footer slots on surviving sections as wholly-inserted parts (so Accept All retains the
-/// revised explicit story and Reject All restores the original inherited state), and records a
-/// `w:sectPrChange` on `doc.last_section` when the original final section was deleted and
-/// non-header/footer section properties (such as `title_page`) changed.
+/// When the body diff trace contains at least one deleted original section break (including net
+/// decreases, equal-count delete+insert swaps, or net increases with deletions), aligns surviving
+/// sections in document order, marks header/footer parts owned exclusively by deleted sections as
+/// tracked deletions (so no deleted section's header/footer survives as live text, Accept All
+/// strips them cleanly before section breaks merge, and Reject All restores them intact), adopts
+/// newly explicit revised header/footer slots on surviving sections and unmatched inserted
+/// sections as wholly-inserted parts (so Accept All retains the revised explicit stories and
+/// Reject All restores the original state), and records a `w:sectPrChange` on `doc.last_section`
+/// when the original final section was deleted and non-header/footer section properties (such as
+/// `title_page`) changed.
 fn reconcile_deleted_sections(
     doc: &mut Document,
     (old, new): (&[Arc<Block>], &[Arc<Block>]),
@@ -2263,10 +2282,9 @@ fn reconcile_deleted_sections(
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
 ) {
-    // Only act when sections were actually removed. Check section counts before collecting
-    // section metadata or building header/footer signatures so compares with no removed section
-    // pay zero signature-building cost.
-    if count_sections(old) <= count_sections(new) {
+    // Fast path: when no original section break was marked deleted in the body trace, skip
+    // section metadata collection and header/footer signature building completely.
+    if !has_deleted_section_break(trace, out, ctx.del) {
         return;
     }
 
