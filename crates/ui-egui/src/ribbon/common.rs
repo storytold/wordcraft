@@ -56,6 +56,18 @@ pub(crate) fn icon_only<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     )
 }
 
+/// Shows `add` with its inline buttons keeping their labels in a compact group (#7985): the ribbon then gains nothing by
+/// compacting the group, so a wider group (Window) gives way first, as in v0.19.1.
+pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    craft::ui::runtime::env::with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(craft::ui::buttons::GroupLevel::Full);
+        },
+        add,
+    )
+}
+
 /// Custom groups (Customize Ribbon, #379): up to three commands as stacked buttons, more as inline
 /// buttons in columns of three. Each shows the command's own icon and label.
 pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: &[wordcraft_engine::ribbon::CustomGroup]) {
@@ -91,11 +103,17 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: 
 /// resizes the one side only.
 pub(super) fn size_field(ui: &mut Ui, app: &mut WordApp, label: &str, key: &str, pt: f32, lock_aspect: bool, range: RangeInclusive<f32>) {
     let lengths = crate::options::lengths(app.session.units());
+    let hint = if lock_aspect {
+        tl!("Type a size in any unit, such as 5 cm or 300 px. The other side follows, so the picture keeps its proportions.")
+    } else {
+        tl!("Type a size in any unit, such as 3 cm or 300 px.")
+    };
     let mut events = None;
     // The label shows beside the field, as the old ribbon drew `H: 252 pt`; the Field makes it the control's one accessible name.
     Field::new(tl!(label).to_string()).id_salt(("size_field_label", key)).sizing(Sizing::Content).show(ui, |ui, _| {
         let field = NumberField::length(tl!(label).to_string(), Bind::given(Some(f64::from(pt))), lengths)
             .range(f64::from(*range.start())..=f64::from(*range.end()))
+            .tooltip(TooltipSpec::new(hint.to_string()))
             .id_salt(("size_field", key));
         events = Some(field.show(ui).edit.events);
     });
