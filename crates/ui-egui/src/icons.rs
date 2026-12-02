@@ -347,8 +347,13 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
 ];
 
 /// The app icon set. Every document is drawn with the pen width 1.25 of the 20-unit view box,
-/// which the framework scales to its own stroke.
-pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE);
+/// which the framework scales to its own stroke. The Format Painter's yellow bar is a fill drawn
+/// under the icon, so its outline keeps its full stroke instead of the fixed layer covering it.
+pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE).with_fills(&[(
+    "painter",
+    include_bytes!("../icons/painter-fill.svg"),
+    [0xF2, 0xC8, 0x11, 0xFF],
+)]);
 
 /// Registers the app icon set beside the framework's catalog; runs before the first pass.
 pub fn register() {
@@ -624,7 +629,8 @@ mod tests {
         let record = std::cell::RefCell::new(PaintRecord::default());
         let mut frames = Frames::new();
         let shapes = frames.frame_shapes(|ui| {
-            let env = DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel };
+            let env =
+                DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel, mark: Default::default() };
             let icon = IconSpec::svg(IconId::new(KEY));
             Draw::new(ui.painter(), &record, env).icon(Rect::from_min_size(Pos2::ZERO, egui::vec2(20.0, 20.0)), &icon);
         });
