@@ -52,8 +52,14 @@ USAGE:
   wordcraft-cli commands [--json]             list every command
   wordcraft-cli parity [--markdown]           feature-catalog parity
   wordcraft-cli validate <file>... [--json] [--jobs N] [--quiet]
-                                              structural integrity check; multiple files or a directory run
-                                              as a batch (exit 0 pass, 1 fail, 2 incomplete, 3 usage/IO)
+                                              structural integrity check; multiple files, a directory,
+                                              --jobs, or --quiet run as a batch (exit 0 pass, 1 fail,
+                                              2 incomplete, 3 usage/IO).
+                                              Batch workers default to min(available parallelism, 4)
+                                              (falling back to 4; derived from a 4 GiB worker memory
+                                              envelope at 1 GiB per file). An explicit positive
+                                              --jobs N overrides the four-worker default cap and is
+                                              still bounded by the number of collected files.
   wordcraft-cli mcp --automation-read-root DIR --automation-write-root DIR [--author NAME]
                                               MCP server on stdio, with a headless session.
                                               Both roots are required: the agent's commands read
