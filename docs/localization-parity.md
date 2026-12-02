@@ -22,7 +22,7 @@ native-speaker review (human).
 ## What WordCraft ships (measured)
 
 - **31 interface languages**: English plus `zh-hans`, `zh-hant`, `ja`, Korean `ko` (#1216), `uk`, `es`, `pt-br`,
-  Serbian `sr`/`sr-latn` (#250), Estonian `et`, Turkish `tr`, Russian `ru`, Italian `it` (#594), German `de` (#574), Polish `pl`, Czech `cs`, Hungarian `hu`, French `fr`, Bulgarian `bg`, Vietnamese `vi` (#1434), Swedish `sv` (#1219), Croatian `hr` (#1271), Romanian `ro`, Slovenian `sl`, Dutch `nl`, Danish `da` (#2722) Arabic `ar` (#1195), Bosnian `bs`, Hindi `hi` and Georgian `ka`. Catalogs have 2,061–3,081 entries
+  Serbian `sr`/`sr-latn` (#250), Estonian `et`, Turkish `tr`, Russian `ru`, Italian `it` (#594), German `de` (#574), Polish `pl`, Czech `cs`, Hungarian `hu`, French `fr`, Bulgarian `bg`, Vietnamese `vi` (#1434), Swedish `sv` (#1219), Croatian `hr` (#1271), Romanian `ro`, Slovenian `sl`, Dutch `nl`, Danish `da` (#2722) Arabic `ar` (#1195), Bosnian `bs`, Hindi `hi` and Georgian `ka`. Catalogs have 2,061–3,160 entries
   each; Polish has every key of every other catalog, including the built-in style names and the equation gallery, except the citation style names only Hungarian, Bulgarian, Swedish, Romanian and Slovenian translate so far. A missing translation falls back to English and never fails a test or
   build. `cargo xtask i18n-report`, part of `cargo xtask ci`, prints per language the interface
   strings its catalog lacks: everything the interface audit saw looked up, the ribbon tabs, command
@@ -102,7 +102,7 @@ Hindi (`hi-IN` system locales, `{"value":"hi"}`) is Devanagari script, drawn by 
 Hungarian follows `hu-HU` system locales and `{"value":"hu"}`, with a complete catalog of 2,419 entries: every key of
 the Russian catalog, built-in style names shown translated, plus the citation style names. Hungarian proofing is not included; terminology and conventions:
 [`localization-hu.md`](localization-hu.md).
-Georgian (`ka`, ქართული) has 3,081 entries in craft-i18n's `locales/ka/wordcraft.tsv`: every key of the
+Georgian (`ka`, ქართული) has 3,160 entries in craft-i18n's `locales/ka/wordcraft.tsv`: every key of the
 other catalogs and everything the interface audit finds. It follows `ka-GE` system locales and
 `{"value":"ka"}`. A native speaker reviewed the 2,610 entries of 2026-10-13 string by string against
 one shared glossary; of the rows added since, only the doubtful terms were reviewed. Counts use
