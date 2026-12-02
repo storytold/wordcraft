@@ -211,8 +211,7 @@ impl Strings {
 pub(crate) struct OptionsModel<'a> {
     app: &'a mut WordApp,
     strings: Strings,
-    /// Whether the runtime's resolved motion runs animations in full: what "Use system setting"
-    /// comes to while the app's choice is System.
+    /// Whether the runtime runs animations in full after applying the app's motion policy.
     motion_full: bool,
 }
 
@@ -504,10 +503,12 @@ impl PreferencesModel for OptionsModel<'_> {
         );
 
         let animations_help = if app.ui.animations == Animations::System {
-            Some(if self.motion_full {
-                tl!("Your system has animation effects turned on.")
-            } else {
+            Some(if !app.system_animations() {
                 tl!("Your system has animation effects turned off.")
+            } else if app.software_drawing && !self.motion_full {
+                tl!("Animation effects are turned off because the window is drawn using software rendering.")
+            } else {
+                tl!("Your system has animation effects turned on.")
             })
         } else {
             None
@@ -966,8 +967,6 @@ pub fn page(app: &mut WordApp, ui: &mut Ui) {
     Text::new(tl!("Options")).role(TypeRole::Display).show(ui);
     let current = if PANES.contains(&app.ui.options_pane.as_str()) { app.ui.options_pane.clone() } else { "general".to_string() };
     let native = ui.ctx().native_pixels_per_point().unwrap_or(1.0);
-    // The page says what the system answered, so it reads the resolved choice: the env's own
-    // motion still holds `System` while that is followed.
     let motion_full = app.resolved_root().motion == MotionMode::Full;
     // The page list is the state's; a command that set `options_pane` since the last pass wins.
     // PLAN: assumed field `options_state: PreferencesState` on WordApp (app-hub)
