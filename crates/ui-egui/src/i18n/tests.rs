@@ -150,6 +150,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("sl", &["sl", "sl-SI", "SL-si"], Some("Slovenščina")),
     ("bs", &["bs", "bs-BA", "bs-Latn-BA"], Some("Bosanski")),
     ("hi", &["hi", "hi-IN", "hi_IN.UTF-8", "hi-Deva-IN"], Some("हिन्दी")),
+    ("ca", &["ca", "ca-ES", "ca-AD", "ca_ES.UTF-8", "ca-ES-valencia"], Some("Català")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
 ];
 
