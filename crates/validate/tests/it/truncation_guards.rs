@@ -231,7 +231,8 @@ fn hazard4_xml_doctype_requires_observed_roles() {
     let f = above_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
     assert_eq!(f.severity, Severity::Error, "main DOCTYPE must not downgrade to Warning: {f:?}");
 
-    // Subcase B: customXml DOCTYPE with defining .rels past entry 20,000 -> Error only with an observed relationship.
+    // Subcase B: customXml DOCTYPE with defining .rels past entry 20,000 -> Error below limit,
+    // withheld + explicit Incomplete (no grade) once the selecting source crosses the boundary.
     let below_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(0));
     assert_eq!(below_cx.verdict, Verdict::Fail, "below customXml doctype: {below_cx:?}");
     let f = below_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
@@ -239,8 +240,12 @@ fn hazard4_xml_doctype_requires_observed_roles() {
 
     let above_cx = validate_bytes(&hazard4_doctype_custom_xml_fixture(ENTRY_LIMIT));
     assert_eq!(above_cx.verdict, Verdict::Incomplete, "above customXml doctype: {above_cx:?}");
-    let f = above_cx.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
-    assert_eq!(f.severity, Severity::Warning);
+    assert!(
+        !above_cx.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
+        "customXml DOCTYPE must be withheld rather than downgraded when selecting source crosses cap: {:?}",
+        above_cx.findings
+    );
+    assert!(above_cx.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "expected XML-DOCTYPE coverage note: {:?}", above_cx.coverage_notes);
 }
 
 /// Hazard 5: `Compat` flag defaults to `Off` instead of `Unknown` when `word/settings.xml` lies
@@ -729,17 +734,24 @@ fn finding3_xml_grading_does_not_promote_unselectable_or_tolerated_parts() {
             let r = validate_bytes(&stored_zip(&entries));
             if total > ENTRY_LIMIT {
                 assert_eq!(r.verdict, Verdict::Incomplete, "footnotes rels ({label}, total={total}): {r:?}");
+                assert!(
+                    !r.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/fn.xml.rels")),
+                    "unestablished footnotes .rels ({label}, total={total}) must be withheld rather than downgraded or promoted: {:?}",
+                    r.findings
+                );
+                assert!(r.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r.coverage_notes);
+            } else {
+                let f = r
+                    .findings
+                    .iter()
+                    .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/fn.xml.rels"))
+                    .expect("expected XML-DOCTYPE on word/_rels/fn.xml.rels");
+                assert_eq!(
+                    (f.severity, f.evidence),
+                    (Severity::Warning, Evidence::ByConstruction),
+                    "tolerated footnotes .rels ({label}, total={total}) must stay Warning/ByConstruction: {f:?}"
+                );
             }
-            let f = r
-                .findings
-                .iter()
-                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/fn.xml.rels"))
-                .expect("expected XML-DOCTYPE on word/_rels/fn.xml.rels");
-            assert_eq!(
-                (f.severity, f.evidence),
-                (Severity::Warning, Evidence::ByConstruction),
-                "tolerated footnotes .rels ({label}, total={total}) must stay Warning/ByConstruction: {f:?}"
-            );
         }
     }
 }
@@ -796,16 +808,21 @@ fn finding4_per_part_incomplete_rels_grades_observed_edges() {
         ];
         let r = validate_bytes(&stored_zip(&entries));
         assert_eq!(r.verdict, if decl_pos > ENTRY_LIMIT { Verdict::Incomplete } else { Verdict::Fail });
-        let f = r
-            .findings
-            .iter()
-            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
-            .expect("expected XML-DOCTYPE on customXml/item1.xml");
-        assert_eq!(
-            (f.severity, f.evidence),
-            if decl_pos > ENTRY_LIMIT { (Severity::Warning, Evidence::ByConstruction) } else { (Severity::Error, Evidence::Observed) },
-            "decl_pos={decl_pos}: {f:?}"
-        );
+        if decl_pos > ENTRY_LIMIT {
+            assert!(
+                !r.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")),
+                "decl_pos={decl_pos}: must withhold rather than downgrade: {:?}",
+                r.findings
+            );
+            assert!(r.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "decl_pos={decl_pos}: {:?}", r.coverage_notes);
+        } else {
+            let f = r
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml"))
+                .expect("expected XML-DOCTYPE on customXml/item1.xml");
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "decl_pos={decl_pos}: {f:?}");
+        }
     }
 }
 
@@ -923,8 +940,13 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
         push_bin_fillers(&mut entries, ENTRY_LIMIT - 2);
         entries.push(("_rels/.rels".to_string(), common::package_rels_xml()));
         let r_past = validate_bytes(&stored_zip(&entries));
-        let f = r_past.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
-        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "{f:?}");
+        assert_eq!(r_past.verdict, Verdict::Incomplete, "{r_past:?}");
+        assert!(
+            !r_past.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")),
+            "main DOCTYPE with _rels/.rels past cap must be withheld rather than downgraded: {:?}",
+            r_past.findings
+        );
+        assert!(r_past.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_past.coverage_notes);
     }
 
     // Compat scope and wording with 16,381 paired bookmarks (in a header story so bookmark
@@ -1101,9 +1123,13 @@ fn xml_doctype_guard_at_entry_boundary() {
 
         let r4b = validate_bytes(&hazard4_doctype_custom_xml_fixture(total - 5));
         assert_eq!(r4b.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H4b total={total}: {r4b:?}");
-        let f4b = r4b.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
-        assert_eq!(f4b.severity, if truncated { Severity::Warning } else { Severity::Error }, "H4b total={total}: {f4b:?}");
-        assert_eq!(f4b.evidence, if truncated { Evidence::ByConstruction } else { Evidence::Observed }, "H4b total={total}: {f4b:?}");
+        if truncated {
+            assert!(!r4b.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "H4b total={total}: {:?}", r4b.findings);
+            assert!(r4b.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "H4b total={total}: {:?}", r4b.coverage_notes);
+        } else {
+            let f4b = r4b.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
+            assert_eq!((f4b.severity, f4b.evidence), (Severity::Error, Evidence::Observed), "H4b total={total}: {f4b:?}");
+        }
     }
 }
 
@@ -1179,8 +1205,17 @@ fn partial_root_never_upgrades_a_visible_main_candidate() {
                 ];
                 let report = validate_bytes(&stored_zip(&entries));
                 let part = format!("word/{first}");
-                let finding = report.findings.iter().find(|f| f.rule == rule && f.part.as_deref() == Some(part.as_str())).unwrap();
-                assert_eq!((finding.severity, finding.evidence), grade, "{position}: {finding:?}");
+                if rule == "XML-DOCTYPE" && position > ENTRY_LIMIT {
+                    assert!(
+                        !report.findings.iter().any(|f| f.rule == rule && f.part.as_deref() == Some(part.as_str())),
+                        "{position}: partial root must withhold XML-DOCTYPE rather than grade: {:?}",
+                        report.findings
+                    );
+                    assert!(report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{position}: {:?}", report.coverage_notes);
+                } else {
+                    let finding = report.findings.iter().find(|f| f.rule == rule && f.part.as_deref() == Some(part.as_str())).unwrap();
+                    assert_eq!((finding.severity, finding.evidence), grade, "{position}: {finding:?}");
+                }
             }
         }
     }
@@ -1356,6 +1391,93 @@ fn unrelated_padding_duplicate_keeps_owned_note_and_comment_checks() {
                 let finding = report.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("{rule}: {report:?}"));
                 assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
                 assert!(report.checks_run.contains(&rule), "{rule}: {report:?}");
+            }
+        }
+    }
+}
+
+fn h4_owner_rels_doctype_bytes(dtd: &str) -> Vec<u8> {
+    format!(r#"<?xml version="1.0"?><!DOCTYPE Relationships [{dtd}]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#)
+        .into_bytes()
+}
+
+fn h4_assert_outcome(report: &wordcraft_validate::Report, crossed: bool, ctx: &str) {
+    if crossed {
+        assert_eq!(report.verdict, Verdict::Incomplete, "{ctx}: {report:?}");
+        assert!(!report.findings.iter().any(|f| f.rule == "XML-DOCTYPE"), "{ctx}: must withhold rather than downgrade: {:?}", report.findings);
+        assert!(report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{ctx}: {:?}", report.coverage_notes);
+    } else {
+        assert_eq!(report.verdict, Verdict::Fail, "{ctx}: {report:?}");
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/_rels/item1.xml.rels"))
+            .unwrap_or_else(|| panic!("{ctx}: missing XML-DOCTYPE: {report:?}"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{ctx}: {finding:?}");
+    }
+}
+
+/// Round-3 H4 matrix: entity and ATTLIST DOCTYPEs on the custom XML owner's own `.rels` at
+/// N in {19,999; 20,000; 20,001; 20,002} — both when the selecting declaration stays within
+/// the cap (evidence complete -> Error/Observed) and when the declaration or whole selecting
+/// source crosses the boundary (withheld + Incomplete with no grade).
+#[test]
+fn h4_doctype_on_owners_own_rels_boundary_matrix() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/customXml/item1.xml", "application/xml")]);
+    let cx_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
+    let forms = [("entity", r#"<!ENTITY greeting "hello">"#), ("attlist", r#"<!ATTLIST Relationships value CDATA "hello">"#)];
+    let totals = [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1, ENTRY_LIMIT + 2];
+
+    for (label, dtd) in forms {
+        let owner_rels = h4_owner_rels_doctype_bytes(dtd);
+        for n in totals {
+            // 1. Selecting source in prefix, padding drives archive entry count across 20,000.
+            let mut entries = vec![
+                ("[Content_Types].xml".into(), ct.clone()),
+                ("_rels/.rels".into(), common::package_rels_xml()),
+                ("word/document.xml".into(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".into(), common::rels_xml(&cx_rel)),
+                ("customXml/item1.xml".into(), b"<root/>".to_vec()),
+                ("customXml/_rels/item1.xml.rels".into(), owner_rels.clone()),
+            ];
+            let fillers = n - entries.len();
+            push_bin_fillers(&mut entries, fillers);
+            h4_assert_outcome(&validate_bytes(&stored_zip(&entries)), false, &format!("{label} prefix-selected N={n}"));
+
+            // 2. Whole-selecting-source-shifts-by-one: document.xml.rels sits at entry N.
+            let mut shifted = vec![
+                ("[Content_Types].xml".into(), ct.clone()),
+                ("_rels/.rels".into(), common::package_rels_xml()),
+                ("word/document.xml".into(), common::document_xml("<w:p/>")),
+                ("customXml/item1.xml".into(), b"<root/>".to_vec()),
+                ("customXml/_rels/item1.xml.rels".into(), owner_rels.clone()),
+            ];
+            let shifted_fillers = n - shifted.len() - 1;
+            push_bin_fillers(&mut shifted, shifted_fillers);
+            shifted.push(("word/_rels/document.xml.rels".into(), common::rels_xml(&cx_rel)));
+            h4_assert_outcome(&validate_bytes(&stored_zip(&shifted)), n > ENTRY_LIMIT, &format!("{label} source-at-{n}"));
+
+            // 3. Selecting declaration inside document.xml.rels at position 1 vs position N.
+            let mut prefix_decls = String::with_capacity(n * 100);
+            prefix_decls.push_str(&cx_rel);
+            let mut tail_decls = String::with_capacity(n * 100);
+            for i in 1..n {
+                let filler =
+                    format!(r#"<Relationship Id="rP{i}" Type="{R_NS}/hyperlink" Target="https://example.invalid/{i}" TargetMode="External"/>"#);
+                prefix_decls.push_str(&filler);
+                tail_decls.push_str(&filler);
+            }
+            tail_decls.push_str(&cx_rel);
+            for (tag, decls, crossed) in [("decl-at-1", prefix_decls, false), ("decl-at-N", tail_decls, n > ENTRY_LIMIT)] {
+                let decl_entries = vec![
+                    ("[Content_Types].xml".into(), ct.clone()),
+                    ("_rels/.rels".into(), common::package_rels_xml()),
+                    ("word/document.xml".into(), common::document_xml("<w:p/>")),
+                    ("word/_rels/document.xml.rels".into(), common::rels_xml(&decls)),
+                    ("customXml/item1.xml".into(), b"<root/>".to_vec()),
+                    ("customXml/_rels/item1.xml.rels".into(), owner_rels.clone()),
+                ];
+                h4_assert_outcome(&validate_bytes(&stored_zip(&decl_entries)), crossed, &format!("{label} {tag} N={n}"));
             }
         }
     }
