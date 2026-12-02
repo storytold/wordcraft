@@ -198,14 +198,15 @@ owns keyboard focus. Shortcuts, dialogs and document protection still apply. The
 not activate the native window.
 
 `ui.click`, `ui.move`, `ui.release`, `ui.wheel`, `ui.key`, `ui.type`, `ui.ime`, `ui.capsLock`,
-`ui.drop` and `ui.focus` reply (`"result": null`) once the app has processed the input, so the
-next request sees its effect. `ui.clickText` replies at once with the window point it clicks
-(`"screen": [x, y]`), before the click is processed. Input sent after it is queued behind the
-click, but other requests, such as `ui.inspect` or `engine.execute`, can run before the click
-lands. `ui.click` with `"coordinates": "document"` and the same `page`, `x` and `y` clicks the
-same point and replies once the click is processed. Inspect the resulting document or widget
-state before continuing with an operation that depends on it: input that went to another widget
-changed nothing in the document, and sending it again won't either.
+`ui.drop` and `ui.focus` defer their successful replies (`"result": null`). The current app
+can send a deferred reply during the final input pass, before the UI has applied that pass.
+`ui.clickText` replies at once with the window point it clicks (`"screen": [x, y]`), before
+the click is processed. `ui.type` sent after it is queued behind the click, but other requests,
+such as `ui.inspect` or `engine.execute`, can run before the click lands. `ui.click` with
+`"coordinates": "document"` and the same `page`, `x` and `y` clicks the same point and defers
+its reply. Check that the resulting document or widget state is the one expected before
+continuing with an operation that depends on it; do not replay an edit merely because its
+effect is not yet visible.
 
 ### Closing the document
 
