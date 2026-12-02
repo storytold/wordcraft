@@ -18298,3 +18298,22 @@ fn many_list_definitions_keep_the_list_numbering_in_order() {
     assert_eq!(labels.first().copied(), Some("1."));
     assert_eq!(labels.last().copied(), Some("512."));
 }
+
+/// The right-tab rule above is for right tabs only: a decimal tab whose number doesn't fit by the
+/// margin still wraps, as on main (the review's case: with the rule applied to decimal tabs too
+/// the number stayed on the line and ran 38 pt past the margin).
+#[test]
+fn a_decimal_tab_by_the_margin_still_wraps_its_number() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let text = format!("{}\t12.3456789", "x".repeat(84));
+    let n = text.chars().count();
+    let mut d = Document::from_text(&text);
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.indent_right = Some(6.0);
+        p.tabs = Some(vec![TabStop { pos: 468.0, align: TabAlign::Decimal, leader: TabLeader::None }]);
+    })
+    .unwrap();
+    let l = lay(&d);
+    let (first, end) = (l.caret(&Pos::body(0, 0)).unwrap(), l.caret(&Pos::body(0, n)).unwrap());
+    assert!(end.top > first.top, "the number stays on the first line and ends at {}", end.x);
+}
