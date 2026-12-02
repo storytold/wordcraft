@@ -2384,10 +2384,16 @@ fn run_test_git(repo_root: &Path, args: &[&str]) -> String {
 fn init_temp_git_repo(repo_root: &Path) {
     run_test_git(repo_root, &["init"]);
     let reported_top = run_test_git(repo_root, &["rev-parse", "--show-toplevel"]);
-    let reported_root = std::fs::canonicalize(Path::new(reported_top.trim_end_matches(['\r', '\n']))).unwrap();
+    let git_root = Path::new(reported_top.trim_end_matches(['\r', '\n']));
+    let reported_root = std::fs::canonicalize(git_root).unwrap();
     let expected_root = std::fs::canonicalize(repo_root).unwrap();
     assert_eq!(reported_root, expected_root, "temporary git repo must resolve to its own root before staging");
-    run_test_git(repo_root, &["config", "core.autocrlf", "false"]);
+    let empty_hooks = git_root.join(".git").join("wordcraft-empty-hooks");
+    assert!(empty_hooks.is_absolute(), "empty hooks path must be absolute: {}", empty_hooks.display());
+    std::fs::create_dir(&empty_hooks).unwrap();
+    let empty_hooks_arg = empty_hooks.to_str().expect("temp hooks path must be UTF-8");
+    run_test_git(repo_root, &["config", "--local", "core.autocrlf", "false"]);
+    run_test_git(repo_root, &["config", "--local", "core.hooksPath", empty_hooks_arg]);
 }
 
 fn commit_test_git(repo_root: &Path, message: &str) {
@@ -2778,6 +2784,103 @@ fn mutation_check_registry_loads_fresh_checkout_index_per_call() {
     let trace = std::fs::read_to_string(&trace_path).unwrap();
     let ls_tree_calls = trace.lines().filter(|line| line.contains("ls-tree")).count();
     assert_eq!(ls_tree_calls, 2, "two live check_registry calls must each load a fresh HEAD tree:\n{trace}");
+}
+
+#[test]
+fn mutation_temp_git_repo_ignores_developer_hooks() {
+    const CHILD_ENV: &str = "WORDCRAFT_VALIDATE_HOOKS_CHILD";
+    const CHILD_DONE_MARKER: &str = "WORDCRAFT_VALIDATE_HOOKS_CHILD_VERIFIED";
+    const HOOK_REJECT_MSG: &str = "hostile developer hook rejected synthetic commit";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let sandbox = unique_temp_dir("hooks-child");
+        let canon_sandbox = std::fs::canonicalize(&sandbox.0).unwrap();
+
+        #[cfg(unix)]
+        {
+            let raw_repo = sandbox.0.join("raw-repo");
+            std::fs::create_dir_all(&raw_repo).unwrap();
+            run_test_git(&raw_repo, &["init"]);
+            std::fs::write(raw_repo.join("probe.txt"), b"x").unwrap();
+            run_test_git(&raw_repo, &["add", "probe.txt"]);
+            let rejected = git_command(&raw_repo)
+                .args([
+                    "-c",
+                    "user.name=WordCraft Test",
+                    "-c",
+                    "user.email=test@wordcraft.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-m",
+                    "commit fixture",
+                ])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&rejected.stderr);
+            assert!(!rejected.status.success() && stderr.contains(HOOK_REJECT_MSG), "sanity: global hook should reject unisolated commit: {stderr}");
+        }
+
+        let repo_root = sandbox.0.join("repo");
+        let crate_root = repo_root.join("crates/validate");
+        let fixture_dir = crate_root.join("corpus/calibration");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+
+        let source_bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/calibration/01-not-zip.docx")).unwrap();
+        std::fs::write(fixture_dir.join("01-not-zip.docx"), &source_bytes).unwrap();
+
+        init_temp_git_repo(&repo_root);
+        let configured_hooks = run_test_git(&repo_root, &["config", "--get", "core.hooksPath"]);
+        let hooks_path = Path::new(configured_hooks.trim_end_matches(['\r', '\n']));
+        assert!(hooks_path.is_absolute(), "local core.hooksPath must be absolute: {}", hooks_path.display());
+        assert!(
+            std::fs::canonicalize(hooks_path).unwrap().starts_with(&canon_sandbox),
+            "local core.hooksPath must live inside sandbox: {}",
+            hooks_path.display()
+        );
+        assert!(std::fs::read_dir(hooks_path).unwrap().next().is_none(), "local core.hooksPath directory must be empty");
+
+        run_test_git(&repo_root, &["add", "crates/validate/corpus/calibration/01-not-zip.docx"]);
+        commit_test_git(&repo_root, "commit fixture");
+
+        let base_reg = registry_subset(&["probe-adverse"]);
+        let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+        assert!(vs.is_empty(), "{vs:?}");
+        assert!(verified.verified_anchors.contains("probe-adverse"));
+        println!("{CHILD_DONE_MARKER}");
+        return;
+    }
+
+    let sandbox = unique_temp_dir("hooks-parent");
+    let hostile_hooks = sandbox.0.join("hostile-hooks");
+    std::fs::create_dir_all(&hostile_hooks).unwrap();
+    let script = format!("#!/bin/sh\necho '{HOOK_REJECT_MSG}' >&2\nexit 1\n");
+    for hook in ["pre-commit", "commit-msg"] {
+        let hook_path = hostile_hooks.join(hook);
+        std::fs::write(&hook_path, &script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let global_cfg = sandbox.0.join("global.gitconfig");
+    let hooks_cfg_val = hostile_hooks.to_string_lossy().replace('\\', "/");
+    std::fs::write(&global_cfg, format!("[core]\n\thooksPath = {hooks_cfg_val}\n")).unwrap();
+
+    let out = Command::new(std::env::current_exe().unwrap())
+        .env(CHILD_ENV, "1")
+        .env("GIT_CONFIG_GLOBAL", &global_cfg)
+        .args(["--exact", "evidence_audit_tests::mutation_temp_git_repo_ignores_developer_hooks", "--nocapture"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.lines().any(|line| line.trim_end_matches('\r') == CHILD_DONE_MARKER),
+        "hook-immunity child failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
