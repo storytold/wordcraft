@@ -703,7 +703,7 @@ impl Package {
 pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*3,field.entries*1,field.incomplete*2,field.rels*5,lookup.entry_by_name*4";
+        collections: "field.content_types*4,field.entries*1,field.incomplete*2,field.rels*5,lookup.entry_by_name*4";
         scope: "package settings-part discovery sources under archive truncation or unexamined duplicates";
         loss: "entry cap or unexamined reader-collapsed duplicates leaving settings discovery incomplete";
         fallback: "report discovery incompleteness only when a missing discovery source or unexamined duplicate can supply or alter a settings part";
@@ -732,8 +732,20 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
             || pkg.content_types.incomplete
             || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| matches!(entry_by_name(pkg, part), Resolution::Unknown(_)))
     } else if pkg.unexamined_reader_dups {
-        pkg.entries.iter().any(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(SETTINGS_CONTENT_TYPE))
-            || pkg.rels.iter().any(|rp| rp.rels.iter().any(|r| !r.external && r.role.kind() == Some("settings")))
+        pkg.has_unexamined_duplicate("[Content_Types].xml")
+            || pkg.has_unexamined_duplicate("_rels/.rels")
+            || observed_or_main.is_some_and(|m| pkg.has_unexamined_duplicate(&rels_part_name(m)))
+            || pkg.rels.iter().any(|rp| {
+                pkg.has_unexamined_duplicate(&rp.name)
+                    || rp.rels.iter().any(|r| {
+                        !r.external && r.role.kind() == Some("settings") && r.target_abs.as_deref().is_some_and(|t| pkg.has_unexamined_duplicate(t))
+                    })
+            })
+            || pkg
+                .entries
+                .iter()
+                .any(|e| !e.is_dir && pkg.content_types.of(&e.name) == Some(SETTINGS_CONTENT_TYPE) && pkg.has_unexamined_duplicate(&e.name))
+            || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| pkg.has_unexamined_duplicate(part))
     } else {
         false
     }
