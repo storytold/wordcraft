@@ -2,14 +2,23 @@ use super::{
     Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, Outline, OutlineNode, Placed, Point, StoryRef, Target,
     XyzDestination, krilla, write,
 };
+use wordcraft_doc::PartKind;
 
 impl Exporter<'_> {
     /// Where a bookmark is: (output page, x, y) — the page and line its start lands on, which
-    /// in a paragraph split across pages need not be the paragraph's first page.
+    /// in a paragraph split across pages need not be the paragraph's first page. Bookmarks in
+    /// footnotes, endnotes and text boxes count too (#7287, #7286); with two of one name, the
+    /// body's wins. Headers, footers and comments are left out: they have no single place.
     pub(crate) fn bookmark(&self, name: &str) -> Option<(usize, f32, f32)> {
         let (exact, folded) = self.bookmarks.get_or_init(|| {
             let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
-            for (n, pos) in self.doc.bookmarks() {
+            let parts = self
+                .doc
+                .parts
+                .iter()
+                .filter(|(_, part)| matches!(part.kind, PartKind::Footnote | PartKind::Endnote | PartKind::TextBox))
+                .flat_map(|(id, _)| self.doc.story_bookmarks(StoryRef::Part(*id)));
+            for (n, pos) in self.doc.bookmarks().into_iter().chain(parts) {
                 folded.entry(n.to_ascii_lowercase()).or_insert_with(|| pos.clone());
                 exact.entry(n).or_insert(pos);
             }

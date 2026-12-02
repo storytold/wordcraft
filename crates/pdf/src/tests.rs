@@ -2045,6 +2045,75 @@ fn ref_fields_export_cached_links() {
     }
 }
 
+/// Exports a first page with a link to bookmark `name`, which marks the text of a `kind` part
+/// (a footnote, an endnote or a text box) anchored on the second page, and returns, for each link
+/// annotation on the first page, whether it jumps to a later page.
+fn link_to_part_bookmark(name: &str, kind: wordcraft_doc::PartKind) -> Vec<bool> {
+    use hayro_syntax::object::{Array, Dict};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::{Float, NoteKind, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let link = CharProps { link: Some(format!("#{name}")), ..Default::default() };
+    d.body = vec![para_block(Paragraph::with_text("Go there", link))];
+    let mut marked = Paragraph::with_text("Marked text", CharProps::default());
+    marked.insert_object(0, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+    let id = d.add_part(kind, vec![para_block(marked)]);
+    let mut anchor = Paragraph::with_text("Second page", CharProps::default());
+    anchor.props.page_break_before = Some(true);
+    let object = match kind {
+        PartKind::Footnote => InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() },
+        PartKind::Endnote => InlineObject::NoteRef { kind: NoteKind::Endnote, id, custom: String::new() },
+        _ => InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 120.0,
+            h: 60.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float: Float { wrap: Wrap::Inline, ..Default::default() },
+            story: Some(id),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        },
+    };
+    anchor.insert_object(anchor.len(), object, &CharProps::default()).unwrap();
+    d.body.push(para_block(anchor));
+
+    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert!(pdf.pages().len() >= 2, "{name}: the bookmarked text is after the first page");
+    let later: Vec<_> = pdf.pages()[1..].iter().map(|p| p.raw().obj_id()).collect();
+    pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .into_iter()
+        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .filter_map(|a| a.get::<Array>(b"Dest"))
+        .map(|dest| later.contains(&dest.iter::<Dict>().next().unwrap().obj_id()))
+        .collect()
+}
+
+/// A link to a bookmark in a footnote or an endnote stays clickable and jumps to the page that
+/// shows the note (#7287), as a link to a body bookmark does.
+#[test]
+fn links_to_bookmarks_in_notes_export() {
+    for (name, kind) in [("InFootnote", wordcraft_doc::PartKind::Footnote), ("InEndnote", wordcraft_doc::PartKind::Endnote)] {
+        let jumps = link_to_part_bookmark(name, kind);
+        assert_eq!(jumps.len(), 1, "{name}: the link to the bookmark has an annotation");
+        assert!(jumps[0], "{name}: the link jumps past the first page, to the note");
+    }
+}
+
+/// A link to a bookmark in a floating text box stays clickable and jumps to the page that shows
+/// the box (#7286).
+#[test]
+fn links_to_bookmarks_in_text_boxes_export() {
+    let jumps = link_to_part_bookmark("InBox", wordcraft_doc::PartKind::TextBox);
+    assert_eq!(jumps.len(), 1, "the link to the bookmark has an annotation");
+    assert!(jumps[0], "the link jumps past the first page, to the text box");
+}
+
 #[test]
 fn outline_after_leading_breaks() {
     use hayro_syntax::object::{Array, Dict};
