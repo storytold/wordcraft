@@ -162,24 +162,56 @@ pub fn metafile_text_run(t: &craft_metafile::Text) -> (wordcraft_fonts::FaceRef,
         return (face, wordcraft_fonts::shape(&face, &t.text, &[], |c| c));
     }
     let unicode = |c| wordcraft_doc::symbol_fonts::symbol_char(family, c).unwrap_or(c);
+    let private = |c| matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}');
+    let missing_private = |c| private(unicode(c)) && (resolved.substituted || !resolved.face.covers(c));
     let own = |c| if !resolved.substituted && resolved.face.covers(c) { c } else { unicode(c) };
-    if t.text.chars().all(|c| face.covers(own(c))) {
+    if t.text.chars().all(|c| !missing_private(c) && face.covers(own(c))) {
         return (face, wordcraft_fonts::shape(&face, &t.text, &[], own));
     }
-    let shown: Vec<char> = t.text.chars().map(unicode).collect();
-    // Unmapped private-use codes belong to the requested font. Another font's
-    // glyph at the same code could be an unrelated icon, not a valid fallback.
-    if shown.iter().all(|c| !matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}')) {
+    let shown: Vec<char> = t.text.chars().map(unicode).filter(|c| !private(*c)).collect();
+    // A named font's own private glyph cannot move to another face. Unmapped
+    // codes it cannot draw must not prevent fallback for the recognized portion.
+    let owns_private = !resolved.substituted && t.text.chars().any(|c| private(unicode(c)) && resolved.face.covers(c));
+    if !shown.is_empty() && !owns_private {
         if shown.iter().all(|c| face.covers(*c)) {
-            return (face, wordcraft_fonts::shape(&face, &t.text, &[], unicode));
+            return (face, shape_metafile_symbols(face, &t.text, unicode, |c| private(unicode(c))));
         }
         if let Some(fallback) = wordcraft_fonts::FontDb::global().fallback_for_run(&shown, face.id(), t.font.weight >= 600, t.font.italic) {
             face = wordcraft_fonts::FaceRef::of(&fallback);
-            return (face, wordcraft_fonts::shape(&face, &t.text, &[], unicode));
+            return (face, shape_metafile_symbols(face, &t.text, unicode, |c| private(unicode(c))));
         }
     }
-    let shaped = wordcraft_fonts::shape(&face, &t.text, &[], own);
+    let shaped = shape_metafile_symbols(face, &t.text, own, missing_private);
     (face, shaped)
+}
+
+/// Shape the recognized spans without exposing unknown private-use codes to a
+/// substitute's cmap or substitutions: a glyph there could be an unrelated icon.
+fn shape_metafile_symbols(
+    face: wordcraft_fonts::FaceRef,
+    text: &str,
+    shown: impl Fn(char) -> char,
+    missing: impl Fn(char) -> bool,
+) -> Vec<ShapedGlyph> {
+    let mut out = Vec::new();
+    let append = |out: &mut Vec<ShapedGlyph>, start, end| {
+        if let Some(span) = text.get(start..end) {
+            for mut glyph in wordcraft_fonts::shape(&face, span, &[], &shown) {
+                glyph.cluster += start;
+                out.push(glyph);
+            }
+        }
+    };
+    let mut start = 0;
+    for (offset, c) in text.char_indices() {
+        if missing(c) {
+            append(&mut out, start, offset);
+            out.push(ShapedGlyph { gid: 0, cluster: offset, x_advance: face.advance(0).round() as i32, x_offset: 0, y_offset: 0 });
+            start = offset + c.len_utf8();
+        }
+    }
+    append(&mut out, start, text.len());
+    out
 }
 
 /// The face a metafile font with no face name is drawn in.

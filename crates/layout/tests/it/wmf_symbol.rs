@@ -110,6 +110,42 @@ fn symbol_parenthesis_pieces_choose_a_covering_fallback_face() {
 }
 
 #[test]
+fn an_unmapped_symbol_code_does_not_hide_supported_parenthesis_pieces() {
+    fixed_fonts();
+    let bytes = wmf("Symbol", 2, &[0xE6, 0xE7, 0xE8, 0x80, 0xF6, 0xF7, 0xF8], &[11, 13, 17, 19, 23, 29, 31]);
+    let t = text(&bytes);
+    let (face, shaped) = metafile_text_run(&t);
+    let mut doc = Document::new();
+    let media = doc.add_media(bytes, "wmf");
+    let mut paragraph = wordcraft_doc::Paragraph::new();
+    paragraph
+        .insert_object(
+            0,
+            InlineObject::Image {
+                media,
+                w: 150.0,
+                h: 50.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    doc.body = vec![wordcraft_doc::para_block(paragraph)];
+    let laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+    let missing = laid.missing_glyphs(&doc, &DisplayOptions::default(), None);
+    assert_eq!(missing.chars, vec![('\u{F080}', 1)], "only the unmapped code may be missing");
+    assert_eq!(shaped.iter().filter(|g| g.gid == 0).map(|g| g.cluster).collect::<Vec<_>>(), vec![9]);
+    assert_eq!(shaped.iter().map(|g| g.cluster).collect::<Vec<_>>(), t.text.char_indices().map(|(i, _)| i).collect::<Vec<_>>());
+    let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
+    let placed = layout_metafile_text(&t, face.upem, face.ascent, face.descent, &glyphs).unwrap();
+    assert_eq!(placed.glyphs.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0.0, 11.0, 24.0, 41.0, 60.0, 83.0, 112.0]);
+}
+
+#[test]
 fn ordinary_wmf_text_keeps_its_decoded_characters_and_shaping() {
     fixed_fonts();
     let t = text(&wmf("Source Sans 3", 0, &[b'A', 0xE9], &[]));
