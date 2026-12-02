@@ -1766,6 +1766,22 @@ fn a_command_that_fails_puts_the_lead_in_back() {
 }
 
 #[test]
+fn restoring_a_snapshot_puts_the_lead_in_back() {
+    // Text typed past the lead-in's punctuation and then taken back with a snapshot: typing again
+    // ends the lead-in at its punctuation as before.
+    let mut s = with_list_lead_in();
+    typ(&mut s, "* Label: explanation");
+    format_then_end(&mut s, "Label", "format.bold", json!({}), 0);
+    typ(&mut s, "\n");
+    let snap = s.edit_snapshot();
+    typ(&mut s, "Next: ");
+    s.restore(snap);
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).map(|p| p.text.clone()).as_deref(), Some(""));
+    typ(&mut s, "Next: more");
+    assert_eq!((char_at(&s, 1, 0).bold, char_at(&s, 1, 4).bold, char_at(&s, 1, 6).bold), (Some(true), Some(true), None));
+}
+
+#[test]
 fn backspace_or_delete_in_a_lead_in_keeps_the_lead_in() {
     let mut s = with_list_lead_in();
     typ(&mut s, "* Label: explanation");

@@ -349,7 +349,8 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   AutoCorrect or AutoFormat adds, such as "don't" for "dont"
   (`text_after_punctuation_autoformat_adds_takes_the_formatting_after_the_lead_in`); Backspace and
   Delete inside the lead-in keep it (`backspace_or_delete_in_a_lead_in_keeps_the_lead_in`); a command that fails leaves it as it was
-  (`a_command_that_fails_puts_the_lead_in_back`); Undo and Redo take it with the typed text, also Undo
+  (`a_command_that_fails_puts_the_lead_in_back`), and so does an edit taken back with a snapshot
+  (`restoring_a_snapshot_puts_the_lead_in_back`); Undo and Redo take it with the typed text, also Undo
   of a period AutoFormat added after two spaces
   (`undo_and_redo_take_the_repeated_lead_in_with_the_typing`,
   `typing_after_undo_or_redo_in_a_lead_in_goes_on_with_the_lead_in`); with Track Changes on the text is a

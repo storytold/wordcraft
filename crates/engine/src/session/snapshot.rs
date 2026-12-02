@@ -52,7 +52,7 @@ impl Session {
     /// A snapshot to put back with [`Session::restore`], for a caller that runs a command and
     /// may want to take it back without a trace (cheap: the document's blocks are shared).
     ///
-    /// Covered: `doc`, `sel`, `pending` with `pending_at`, the undo stack (its length, and its oldest steps when it is near
+    /// Covered: `doc`, `sel`, `pending` with `pending_at` and `lead_in`, the undo stack (its length, and its oldest steps when it is near
     /// the limit), `redo`, the open typing group, the pending `join_next_undo`,
     /// `join_next_equation_edit` and body replacement promises, whether the typing group has a
     /// step of its own, and `dirty`. `rev`,
@@ -118,9 +118,9 @@ impl Session {
             layout: _,
             // The word being typed, like `column`: valid only while `sel` is where typing left it.
             typing: _,
-            // A list item's lead-in, like `typing`: in effect only while `sel` and `pending` are
-            // where typing left them.
-            lead_in: _,
+            // A list item's lead-in goes with `pending`: in effect only while `sel` and `pending`
+            // are where typing left them, and only in the document it was started in.
+            lead_in,
             originals: _,
             md_source: _,
             md_file: _,
@@ -191,6 +191,7 @@ impl Session {
             sel: sel.clone(),
             pending: pending.clone(),
             pending_at: pending_at.clone(),
+            lead_in: lead_in.clone(),
             history_len: history.len(),
             evicted: *undo_evicted,
             head,
@@ -214,6 +215,7 @@ impl Session {
             sel,
             pending,
             pending_at,
+            lead_in,
             history_len,
             evicted,
             head,
@@ -237,6 +239,8 @@ impl Session {
         self.sel = sel;
         self.pending = pending;
         self.pending_at = pending_at;
+        // A lead-in started in another document stays inactive: `lead_in::active` checks it.
+        self.lead_in = lead_in;
         self.also_selected.clear();
         self.member = None;
         self.history.truncate(history_len);
