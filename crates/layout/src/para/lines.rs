@@ -578,17 +578,18 @@ impl<'e> Breaker<'e> {
         };
         // A picture alone on its line ends at its own bottom, text at its descent.
         let leading = (self.top + height - baseline - below).max(0.0);
-        Measure { height, baseline, text_asc, text_desc, leading }
+        Measure { height, baseline, text_asc, text_desc, leading, on_grid: centred }
     }
 
     /// Each cluster's baseline shift under the paragraph's `w:textAlignment` (ECMA-376 §17.3.1.39),
     /// for the clusters `c0..c1` of a line measured as `v`. A character's box runs from its ascent
     /// above its baseline to its descent below it (a picture's rises its height from the baseline).
-    /// The boxes align within the line's text extent (its tallest ascent to its deepest descent),
-    /// not the room line spacing adds: `Top` puts each box's top on the extent's top, `Bottom` its
-    /// bottom on the extent's bottom, and `Center` its middle on the extent's middle, so text of one
-    /// size stays on the baseline. Word, Arial 10 pt at "at least" 12.5 pt with `w:textAlignment`
-    /// centre: the lines sit where they do without it. Empty when the characters stay on the baseline.
+    /// On a document-grid line the boxes align within its line pitches: `Top` puts each box's top on
+    /// the line's top, `Bottom` its bottom on the line's bottom, `Center` its middle on the line's
+    /// middle. Off the grid they align within the line's text extent (its tallest ascent to its
+    /// deepest descent), not the room line spacing adds, so text of one size stays on its baseline:
+    /// Word draws Arial 10 pt at "at least" 12.5 pt, centred, where it does without the attribute.
+    /// Empty when the characters stay on the baseline.
     fn text_shifts(&self, pl: &ParaLayout, (c0, c1): (usize, usize), v: &Measure) -> Vec<f32> {
         let align = self.rp.text_alignment;
         if matches!(align, TextAlignment::Auto | TextAlignment::Baseline) {
@@ -612,7 +613,7 @@ impl<'e> Breaker<'e> {
                     let (a, d) = st.line_extent();
                     (a.max(c.obj_h + st.shift), d)
                 };
-                let (top, bottom) = (base - v.text_asc, base + v.text_desc);
+                let (top, bottom) = if v.on_grid { (0.0, v.height) } else { (base - v.text_asc, base + v.text_desc) };
                 let at = match align {
                     TextAlignment::Top => top + a,
                     TextAlignment::Bottom => bottom - d,
@@ -801,6 +802,8 @@ struct Measure {
     text_desc: f32,
     /// Room at the bottom of the line below its text or picture (see `Line::leading`).
     leading: f32,
+    /// The document grid set the line's height (whole line pitches).
+    on_grid: bool,
 }
 
 /// Where the line's content ends: trailing spaces and markers hang.
