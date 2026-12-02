@@ -3925,13 +3925,13 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 if let Some(reason) = bound {
                     tiff_directory_bound.push((part, reason));
                 }
-                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
             Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
                 tiff_decode_limited.push((part, reason));
             }
             Err(_) => {
-                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
         }
     }
@@ -5030,7 +5030,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "acyclic depth {depth}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Warning, Evidence::Observed)
+                ("MEDIA-MAGIC", Severity::Warning, Evidence::Inferred)
             );
             assert!(report.coverage_notes.is_empty(), "acyclic depth {depth}: {report:?}");
         }
@@ -5046,7 +5046,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "cyclic depth {depth}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed)
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred)
             );
             assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "cyclic depth {depth}: {report:?}");
             assert!(!report.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "cyclic depth {depth}: {report:?}");
@@ -5060,7 +5060,7 @@ mod budget_tests {
             "cycle visible at depth 1 must not be discarded by depth-11 branch: {cyclic_11:?}"
         );
         assert_eq!(cyclic_11.findings.len(), 1, "{cyclic_11:?}");
-        assert_eq!(cyclic_11.findings[0].evidence, Evidence::Observed, "{cyclic_11:?}");
+        assert_eq!(cyclic_11.findings[0].evidence, Evidence::Inferred, "{cyclic_11:?}");
         assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{cyclic_11:?}");
         assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "{cyclic_11:?}");
         assert!(
@@ -5152,7 +5152,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                 "{label}: {report:?}"
             );
             assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
@@ -5290,7 +5290,7 @@ mod budget_tests {
                 assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
                 assert_eq!(
                     (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                    ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                    ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                     "{label}: {report:?}"
                 );
                 assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
@@ -5502,7 +5502,7 @@ mod budget_tests {
             assert_eq!(cyclic_report.findings.len(), 1, "{label}: {cyclic_report:?}");
             assert_eq!(
                 (cyclic_report.findings[0].rule, cyclic_report.findings[0].severity, cyclic_report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                 "{label}: {cyclic_report:?}"
             );
             assert!(cyclic_report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {cyclic_report:?}");
@@ -5652,8 +5652,8 @@ mod budget_tests {
             report.findings.iter().map(|f| (f.part.as_deref(), f.rule, f.severity, f.evidence)).collect()
         }
         let expected_findings = vec![
-            (Some("word/media/jpeg.png"), "MEDIA-MAGIC", Severity::Warning, Evidence::Observed),
-            (Some("word/media/tiff.png"), "MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+            (Some("word/media/jpeg.png"), "MEDIA-MAGIC", Severity::Warning, Evidence::Inferred),
+            (Some("word/media/tiff.png"), "MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
         ];
 
         // Under the exact base package allowance, both ZIP orders must emit TIFF Error + JPEG Warning
@@ -5773,7 +5773,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                 "{label}: {report:?}"
             );
             assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
