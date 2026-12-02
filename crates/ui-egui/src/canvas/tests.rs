@@ -658,6 +658,67 @@ fn an_armed_format_painter_changes_the_pointer() {
     assert!(matches!(bar, None | Some(Cursor::System(CursorIcon::Default))), "the selection bar keeps its arrow: {bar:?}");
 }
 
+/// The text pointer shows over the paper only: the grey beside a page keeps the arrow.
+#[test]
+fn the_text_pointer_stays_off_the_grey_around_the_page() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.step();
+    }
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, 4)).expect("caret");
+    let y = c.top + c.height / 2.0;
+    let on_page = page_to_screen(h.state_mut(), c.page, c.x, y).expect("on screen");
+    let beside = page_to_screen(h.state_mut(), c.page, -40.0, y).expect("on screen");
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "text pointer on the paper");
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow on the grey beside the page");
+
+    // A drag that starts on the page retains its text pointer after moving off it.
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: on_page, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "a drag that began on the page keeps its text pointer");
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+
+    // A drag that begins in the grey area must not inherit the text cursor merely because the
+    // canvas response is dragged. Keep the pointer off the page for the whole drag.
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    let further_beside = beside + egui::vec2(20.0, 0.0);
+    h.event(egui::Event::PointerMoved(further_beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow during a drag that began in the grey area");
+    h.event(egui::Event::PointerButton { pos: further_beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+
+    // A press on the page and a move onto the grey that arrive in one frame: the press decides.
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: on_page, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "press and move in one frame keep the text pointer");
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+}
+
 /// #4410: with the Format Painter armed, a double-click on a word paints that word, and the
 /// painter goes off again (it was only dragging across the text that painted it).
 #[test]
@@ -2483,4 +2544,64 @@ fn hostile_numbers_are_ignored() {
     h.run_steps(1);
     assert!(h.state().canvas.view.zoom.is_finite() && h.state().canvas.view.zoom > 0.0);
     assert!(h.state().canvas.view.offset.0.is_finite() && h.state().canvas.view.offset.1.is_finite());
+}
+
+/// A window in the background shows no caret and asks for no frames to blink one (#7674). The page keeps the keyboard
+/// focus, so the caret blinks again once the window is active again.
+#[test]
+fn the_caret_blinks_only_while_the_window_is_active() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    // No glide or fade: the caret's frames are the blink's alone.
+    a.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page has the keyboard focus");
+    let blink = std::time::Duration::from_millis(530);
+    let next_frame =
+        |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |viewport| viewport.repaint_delay);
+    assert!(next_frame(&h) <= blink, "an active window asks for a frame within a blink");
+    // The caret is a stroke from its top to its bottom where the layout puts it. The blink runs on the wall clock:
+    // restarted, it is in its on half for the next 530 ms, so a caret the window draws at all is in the frame after.
+    let (top, bottom) = {
+        let app = h.state_mut();
+        let focus = app.session.sel.focus.clone();
+        let c = app.session.layout().caret(&focus).expect("the caret has a place");
+        let mut at = |y| crate::canvas::page_to_screen(app, c.page, c.x, y).expect("the caret's page is on screen");
+        (at(c.top), at(c.top + c.height))
+    };
+    let caret_drawn = |h: &mut H| {
+        h.state_mut().canvas.glide.restart(craft::platform::clock::monotonic_ms());
+        h.app_frame();
+        h.output().shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Path(path) => path.points.len() == 2 && path.points[0].distance(top) < 1.5 && path.points[1].distance(bottom) < 1.5,
+            _ => false,
+        })
+    };
+    assert!(caret_drawn(&mut h), "an active window draws the caret");
+
+    h.input_mut().focused = false;
+    h.event(egui::Event::WindowFocused(false));
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard focus");
+    assert!(next_frame(&h) > blink, "a window in the background asks for no frame to blink the caret");
+    assert!(!caret_drawn(&mut h), "a window in the background draws no caret");
+
+    h.input_mut().focused = true;
+    h.event(egui::Event::WindowFocused(true));
+    h.app_frame();
+    assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
 }
