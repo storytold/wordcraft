@@ -319,9 +319,14 @@ A real-world corpus document (`d60c276dc845`) containing a `wps` custom-geometry
 shape (`a:custGeom`) inside `mc:AlternateContent` whose four `a:arcTo` elements
 carried decimal `wR`/`hR` values was refused by Word for Windows (census) and
 fell into the open-failure class on Word for Mac. Rounding only those eight
-values to integers caused the
-full original document to open cleanly. `DML-COORDINATE` is graded `Error` with
-`Observed` evidence for invalid numeric literals in the custom geometry attributes typed as
-`ST_AdjCoordinate`, `ST_AdjAngle`, or `ST_PositiveCoordinate`. The desktop
-measurement isolates arc radii. The sibling attributes are covered by their
-schema types. Guide names and unit-qualified coordinate measures are preserved.
+values to integers caused the full original document to open cleanly.
+
+`DML-COORDINATE` is graded `Error` with `Observed` evidence only for fixed-point
+decimal literals (`[+-]?[0-9]+\.[0-9]+` with an `i64`-representable whole part)
+in `wR`/`hR` on `a:arcTo`, matching the desktop measurement. Unmeasured
+schema-typed sibling attributes (`ST_AdjCoordinate`, `ST_AdjAngle`,
+`ST_PositiveCoordinate`) and other unmeasured invalid numeric lexical classes
+(empty values, lone signs, lone dots, leading/trailing dots, scientific
+notation, out-of-`i64`-range integers, and non-integer path dimensions) are
+graded `Warning` with `MsDocumented` evidence and do not fail a package. Guide
+names and unit-qualified coordinate measures are preserved.

@@ -6152,20 +6152,22 @@ fn dml_coordinate_arc_radii_inside_alternate_content() {
             </a:path></a:pathLst></a:custGeom>"#
         )
     };
-    let report = geometry_report(&custom("12.5"), true);
-    assert_eq!(report.verdict, Verdict::Fail);
-    for attr in ["wR", "hR"] {
-        assert!(
-            report.findings.iter().any(|finding| {
-                finding.rule == "DML-COORDINATE"
-                    && finding.part.as_deref() == Some("word/document.xml")
-                    && finding.severity == Severity::Error
-                    && finding.evidence == Evidence::Observed
-                    && finding.message.contains(attr)
-            }),
-            "{:?}",
-            report.findings
-        );
+    for (radius, alternate) in [("12.5", true), ("407.666666666667", false)] {
+        let report = geometry_report(&custom(radius), alternate);
+        assert_eq!(report.verdict, Verdict::Fail, "{radius}: {:?}", report.findings);
+        for attr in ["wR", "hR"] {
+            assert!(
+                report.findings.iter().any(|finding| {
+                    finding.rule == "DML-COORDINATE"
+                        && finding.part.as_deref() == Some("word/document.xml")
+                        && finding.severity == Severity::Error
+                        && finding.evidence == Evidence::Observed
+                        && finding.message.contains(attr)
+                }),
+                "{radius}/{attr}: {:?}",
+                report.findings
+            );
+        }
     }
     for (geometry, alternate) in [
         (custom("13"), true),
@@ -6190,6 +6192,7 @@ fn dml_coordinate_checks_sibling_geometry_attributes() {
         <a:arcTo wR="10" hR="10" stAng="8.5" swAng="3cd4"></a:arcTo></a:path></a:pathLst>
         </a:custGeom>"#;
     let report = geometry_report(geometry, false);
+    assert_eq!(report.verdict, Verdict::Pass, "unmeasured sibling attributes must not fail: {:?}", report.findings);
     let invalid = [
         "ahXY attribute minX",
         "pos attribute x",
@@ -6203,9 +6206,35 @@ fn dml_coordinate_checks_sibling_geometry_attributes() {
     let findings: Vec<_> = report.findings.iter().filter(|finding| finding.rule == "DML-COORDINATE").collect();
     assert_eq!(findings.len(), invalid.len(), "{:?}", report.findings);
     for attr in invalid {
-        assert!(findings.iter().any(|finding| finding.message.contains(attr)), "missing {attr}: {findings:?}");
+        let finding = findings.iter().find(|finding| finding.message.contains(attr));
+        let Some(finding) = finding else {
+            panic!("missing {attr}: {findings:?}");
+        };
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{attr}: {finding:?}");
     }
     let report = geometry_report(&geometry.replace(".5", ""), false);
     assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn dml_coordinate_unmeasured_arc_radii_lexical_classes_warn_without_observed_failure() {
+    for raw in ["", "+", "-", ".", "+.", ".5", "12.", "1e2", "1.5e2", "1E-2", "99999999999999999999", "99999999999999999999.5"] {
+        let geometry = format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{raw}" hR="{raw}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        );
+        let report = geometry_report(&geometry, true);
+        assert_eq!(report.verdict, Verdict::Pass, "{raw:?}: {:?}", report.findings);
+        let findings: Vec<_> = report.findings.iter().filter(|finding| finding.rule == "DML-COORDINATE").collect();
+        assert_eq!(findings.len(), 2, "{raw:?}: {findings:?}");
+        for attr in ["wR", "hR"] {
+            let finding = findings.iter().find(|finding| finding.message.contains(attr));
+            let Some(finding) = finding else {
+                panic!("missing {attr} for {raw:?}: {findings:?}");
+            };
+            assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{raw:?}/{attr}: {finding:?}");
+        }
+    }
 }

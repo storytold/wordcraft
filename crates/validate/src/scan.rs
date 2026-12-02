@@ -1965,17 +1965,45 @@ enum CoordKind {
     Adjustable,
 }
 
-/// Check unqualified numeric literals. Other tokens in adjustable attributes may be
+/// Classification of a custom geometry attribute value against its lexical domain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoordLiteral {
+    /// Valid integer, or (for adjustable attributes) a non-numeric guide name or universal measure.
+    Valid,
+    /// Fixed-point decimal literal (`[+-]?[0-9]+\.[0-9]+` with an `i64`-representable whole part),
+    /// matching the measured decimal form in #8231.
+    Decimal,
+    /// Any other invalid numeric literal (empty, lone sign, lone dot, leading/trailing dot,
+    /// scientific notation, integer outside `i64` range, or non-integer on an integer-only type).
+    OtherInvalid,
+}
+
+/// Whether `value` is a fixed-point decimal literal with digits on both sides of `.`
+/// and an `i64`-representable whole part (`[+-]?[0-9]+\.[0-9]+`).
+fn is_decimal_literal(value: &str) -> bool {
+    let Some((signed_whole, frac)) = value.split_once('.') else { return false };
+    let whole = signed_whole.strip_prefix(['+', '-']).unwrap_or(signed_whole);
+    !whole.is_empty()
+        && !frac.is_empty()
+        && whole.chars().all(|c| c.is_ascii_digit())
+        && frac.chars().all(|c| c.is_ascii_digit())
+        && signed_whole.parse::<i64>().is_ok()
+}
+
+/// Classify unqualified numeric literals. Other tokens in adjustable attributes may be
 /// guide names (including `3cd4`), or a unit-qualified `ST_UniversalMeasure` for coordinates.
-fn dml_coord_valid(raw: &str, kind: CoordKind) -> bool {
+fn classify_dml_coord(raw: &str, kind: CoordKind) -> CoordLiteral {
     let value = raw.trim_matches([' ', '\t', '\r', '\n']);
     if value.parse::<i64>().is_ok() {
-        return true;
+        return CoordLiteral::Valid;
+    }
+    if is_decimal_literal(value) {
+        return CoordLiteral::Decimal;
     }
     let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
     let numeric =
         unsigned.is_empty() || unsigned == "." || (unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') && value.parse::<f64>().is_ok());
-    matches!(kind, CoordKind::Adjustable) && !numeric
+    if matches!(kind, CoordKind::Adjustable) && !numeric { CoordLiteral::Valid } else { CoordLiteral::OtherInvalid }
 }
 
 /// The parser keeps each custom geometry scope even inside AlternateContent.
@@ -1991,8 +2019,16 @@ fn in_custom_geometry(state: &State, id: &ElemId) -> bool {
     (id.a() && id.local == "custGeom") || state.frames.last().is_some_and(|frame| frame.in_custom_geometry)
 }
 
-/// Attributes of CT_Path2D, CT_Path2DArcTo, CT_AdjPoint2D, CT_GeomRect,
-/// CT_XYAdjustHandle, CT_PolarAdjustHandle and CT_ConnectionSite in the model.
+/// Observed-Error custom geometry attributes (#8231): only decimal literals in
+/// `wR`/`hR` on `a:arcTo` have desktop consumer refusal measurements.
+fn is_observed_decimal_attr(local: &str, attr: &str) -> bool {
+    local == "arcTo" && matches!(attr, "wR" | "hR")
+}
+
+/// Schema-typed custom geometry attributes of CT_Path2D, CT_Path2DArcTo, CT_AdjPoint2D,
+/// CT_GeomRect, CT_XYAdjustHandle, CT_PolarAdjustHandle and CT_ConnectionSite in the model.
+/// Entries outside [`is_observed_decimal_attr`] (and non-decimal invalid literals on any entry)
+/// are unmeasured and graded Warning / MsDocumented.
 fn dml_coord_spec(local: &str, is_path: bool) -> &'static [(&'static str, CoordKind)] {
     use CoordKind::{Adjustable, Integer};
     match local {
@@ -2014,7 +2050,7 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         collections: "field.frames*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "report observed invalid values in the scanned prefix";
+        fallback: "decimal literals in a:arcTo wR/hR receive Error with Observed evidence; other invalid schema-typed custom geometry attributes and lexical classes receive Warning with MsDocumented evidence; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2027,12 +2063,24 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         && state.frames.iter().rev().find(|frame| !frame.alt && frame.alt_branch_prev.is_none()).is_some_and(|frame| frame.is_path_lst);
     for &(attr_name, kind) in dml_coord_spec(&id.local, is_path) {
         let Some(raw) = attr_plain(attrs, attr_name.as_bytes()) else { continue };
-        if !dml_coord_valid(&raw, kind) {
-            acc.add(
-                DML_COORDINATE.id,
-                Some(part.to_string()),
-                format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw:?} in {part}", id.local),
-            );
+        match classify_dml_coord(&raw, kind) {
+            CoordLiteral::Valid => {}
+            CoordLiteral::Decimal if is_observed_decimal_attr(&id.local, attr_name) => {
+                acc.add(
+                    DML_COORDINATE.id,
+                    Some(part.to_string()),
+                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw:?} in {part}", id.local),
+                );
+            }
+            CoordLiteral::Decimal | CoordLiteral::OtherInvalid => {
+                acc.add_graded(
+                    DML_COORDINATE.id,
+                    crate::Severity::Warning,
+                    crate::Evidence::MsDocumented,
+                    Some(part.to_string()),
+                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw:?} in {part}", id.local),
+                );
+            }
         }
     }
 }

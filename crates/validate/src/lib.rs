@@ -434,12 +434,15 @@ pub(crate) const PROTECTION_PASSWORD: RuleSpec =
 /// Batch b6 (Word for the web, 2026-11-07): corruption banner, view-only
 /// — observed.
 pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
-/// `DML-COORDINATE`: a non-integer literal in an integer-typed DrawingML
+/// `DML-COORDINATE`: an invalid numeric literal in an integer-typed DrawingML
 /// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
 /// `ST_AdjCoordinate`, `ST_AdjAngle`).
 /// Observed (#8231): Word on Windows and Mac refused a document whose
 /// `a:arcTo` elements carried decimal `wR`/`hR` values, and opened the
 /// full document clean after rounding only those values to integers.
+/// Only decimal literals in `a:arcTo` `wR`/`hR` emit `Error` / `Observed`;
+/// unmeasured sibling attributes and other invalid numeric lexical classes
+/// emit `Warning` / `MsDocumented` via [`Acc::add_graded`].
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
