@@ -163,3 +163,23 @@ fn a_joined_paragraphs_later_lines_start_below_a_taller_shared_line() {
         }
     }
 }
+
+#[test]
+fn a_joined_first_line_moved_below_the_shared_line_takes_its_own_height() {
+    // "Omega"'s first word does not fit after "Alpha", so its first line no longer shares that
+    // line; a much larger word later in the paragraph must not hold the second line below that
+    // first line's own height.
+    let omega = format!("{} tail {}big", "W".repeat(48), "word ".repeat(80));
+    let len = omega.len();
+    let mut d = Document::from_text(&format!("Alpha\n{omega}"));
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+    d.format_range(&Pos::body(1, len - 3), &Pos::body(1, len), &|c| c.size = Some(60.0)).unwrap();
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.line_spacing = Some(LineSpacing::Multiple(1.0));
+    let l = lay(&d);
+    let lines = hit::page_lines(&l.pages[0], StoryRef::Body);
+    let alpha = lines.iter().find(|h| h.path == &Path::top(0)).unwrap();
+    let body: Vec<_> = lines.iter().filter(|h| h.path == &Path::top(1)).collect();
+    assert!(body.len() > 2, "setup: the body text runs to several lines");
+    assert!(body[0].top > alpha.top + 1.0, "setup: the first word moved below the shared line");
+    assert!(body[1].top <= body[0].bottom + 0.5, "the second line at {} starts below the first's bottom at {}", body[1].top, body[0].bottom);
+}

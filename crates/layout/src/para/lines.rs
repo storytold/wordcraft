@@ -738,8 +738,10 @@ impl<'e> Breaker<'e> {
             let row_height = even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
             // A joined paragraph's first line shares the row above. Use its paragraph estimate to
             // keep the following line below the shared row; `Joint::fit` sizes its exclusion with
-            // the same estimate for any remaining border.
-            let shared_height = self.joined && self.row_first == 0 && self.lines.len() == 1;
+            // the same estimate for any remaining border. A first line an exclusion pushed below
+            // the shared row no longer shares it (as `ParaLayout::shares_line`), so its own
+            // height is the row's.
+            let shared_height = self.joined && self.row_first == 0 && self.lines.len() == 1 && self.lines.first().is_some_and(|l| l.top <= 0.01);
             self.top += if shared_height { row_height.max(self.est_h) } else { row_height };
             self.reset_row_height(pl);
         }

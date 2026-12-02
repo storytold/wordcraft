@@ -204,6 +204,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-02 | trivial | Gap 4: a joined first line pushed off the shared row takes its own height for the next line (#4859). |
 | 2026-11-28 | trivial | Gap 4: float exclusion uses the measured grid-aware multiple height, with regressions for both estimate boundaries (#4859); broader font and pitch coverage remains open. |
 | 2026-10-30 | trivial | #29: Left and Right step into an equation next to the caret and leave it on the far side (#4138); right-to-left paragraphs stay open in typing-parity's known gaps; readiness estimates unchanged |
 | 2026-11-21 | trivial | Pagination gap #4: strict column balancing measures kept paragraphs again after moving them to account for wrap areas in the new column (#6821). Readiness estimates unchanged |
