@@ -3,6 +3,44 @@ use super::{
     json, p, para_block,
 };
 
+fn slot_of(slot: wordcraft_layout::HfSlot, set: &wordcraft_doc::section::HeaderSet) -> Option<u32> {
+    match slot {
+        wordcraft_layout::HfSlot::First => set.first,
+        wordcraft_layout::HfSlot::Even => set.even,
+        wordcraft_layout::HfSlot::Default => set.default,
+    }
+}
+
+fn slot_of_mut(slot: wordcraft_layout::HfSlot, set: &mut wordcraft_doc::section::HeaderSet) -> &mut Option<u32> {
+    match slot {
+        wordcraft_layout::HfSlot::First => &mut set.first,
+        wordcraft_layout::HfSlot::Even => &mut set.even,
+        wordcraft_layout::HfSlot::Default => &mut set.default,
+    }
+}
+
+/// The header (or footer) shown on the caret's page/section (including an inherited one from an
+/// earlier section), or a newly created one in the caret's section if none exists yet (#5855).
+pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
+    let sec = crate::cmd::page::hf_section_of_focus(s);
+    let slot = {
+        let layout = s.layout();
+        let page = if s.sel.focus.story == StoryRef::Body { layout.page_of(&s.sel.focus) } else { Some(s.page_hint) };
+        page.and_then(|pg| layout.pages.get(pg)).map(|pg| pg.hf_slot).unwrap_or_default()
+    };
+    let sections = s.doc.sections();
+    if let Some(id) = sections
+        .iter()
+        .take(sec + 1)
+        .rev()
+        .find_map(|(_, sp)| slot_of(slot, if header { &sp.headers } else { &sp.footers }))
+        .filter(|id| s.doc.parts.contains_key(id))
+    {
+        return id;
+    }
+    hf_part(s, header)
+}
+
 /// The header (or footer) of the caret's section in the slot the caret's page uses (first page,
 /// even page or the default), made when there is none: with Different First Page on, a header
 /// inserted on page 1 is the one page 1 shows (#2826).
@@ -11,22 +49,15 @@ pub(super) fn hf_part(s: &mut Session, header: bool) -> u32 {
     let layout = s.layout();
     let page = if s.sel.focus.story == StoryRef::Body { layout.page_of(&s.sel.focus) } else { Some(s.page_hint) };
     let slot = page.and_then(|pg| layout.pages.get(pg)).map(|pg| pg.hf_slot).unwrap_or_default();
-    fn slot_of(slot: wordcraft_layout::HfSlot, set: &mut wordcraft_doc::section::HeaderSet) -> &mut Option<u32> {
-        match slot {
-            wordcraft_layout::HfSlot::First => &mut set.first,
-            wordcraft_layout::HfSlot::Even => &mut set.even,
-            wordcraft_layout::HfSlot::Default => &mut set.default,
-        }
-    }
-    let mut sect = s.doc.section_mut(block).clone();
-    let existing = *slot_of(slot, if header { &mut sect.headers } else { &mut sect.footers });
+    let sect = s.doc.section_mut(block).clone();
+    let existing = slot_of(slot, if header { &sect.headers } else { &sect.footers });
     if let Some(id) = existing.filter(|id| s.doc.parts.contains_key(id)) {
         return id;
     }
     let style = if header { "Header" } else { "Footer" };
     let id = s.doc.add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))]);
     let sect = s.doc.section_mut(block);
-    *slot_of(slot, if header { &mut sect.headers } else { &mut sect.footers }) = Some(id);
+    *slot_of_mut(slot, if header { &mut sect.headers } else { &mut sect.footers }) = Some(id);
     id
 }
 
