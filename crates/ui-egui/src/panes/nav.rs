@@ -1,15 +1,16 @@
 use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
-use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, ListDrag, Props, ReorderMove, ReorderRule, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
+use craft::ui::menu::Menu;
 use craft::ui::primitives::Span;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
 use egui::Ui;
-use serde_json::json;
+use serde_json::{Value, json};
 use wordcraft_doc::numbering::{Counters, LevelSuffix};
 use wordcraft_doc::section::NumFormat;
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
@@ -98,6 +99,47 @@ fn picked_row(event: &CollectionEvent<usize, RowEvent>) -> Option<usize> {
         CollectionEvent::Activate(key) => Some(*key),
         _ => None,
     }
+}
+
+/// The heading the pane marks as current. A range selection begins in the section the user is
+/// working in; using its focus would mark the *next* section when a whole section was selected up
+/// to the next heading's start (V1.4 bug, preserved from the old pane).
+fn nav_current(items: &[(Path, u8, String)], sel: &wordcraft_engine::Selection) -> Option<usize> {
+    let start = sel.ordered().0;
+    items.iter().rposition(|(path, ..)| *path <= start.path)
+}
+
+/// The `before` path for a whole-section move. `ReorderMove::to` counts the rows left after the
+/// dragged rows are taken out; the engine's `nav.move` wants the path of the row to land before,
+/// with `null` meaning the end of the document.
+fn move_before(items: &[(Path, u8, String)], moved: &ReorderMove<usize>) -> Value {
+    let remaining: Vec<usize> = (0..items.len()).filter(|i| !moved.keys.contains(i)).collect();
+    remaining.get(moved.to).map(|i| json!(items[*i].0.0)).unwrap_or(Value::Null)
+}
+
+/// A heading's context menu. The menu is opened by the list's context request and kept across
+/// passes in `id`'s temp slot, like the style pane's row menu.
+fn heading_menu(ui: &mut Ui, label: &str, opener: &egui::Response, asked: Option<usize>, id: egui::Id) -> Option<(usize, &'static str)> {
+    let row = asked.or_else(|| ui.data(|d| d.get_temp::<usize>(id)))?;
+    let entries = |_: usize| {
+        vec![
+            Entry::new("nav.select", tl!("Select Section").to_owned()),
+            Entry::new("nav.copy", tl!("Copy Section").to_owned()),
+            Entry::new("nav.cut", tl!("Cut Section").to_owned()),
+            Entry::separator(),
+            Entry::new("nav.promote", tl!("Promote").to_owned()),
+            Entry::new("nav.demote", tl!("Demote").to_owned()),
+            Entry::separator(),
+            Entry::new("nav.remove", tl!("Delete Section").to_owned()),
+        ]
+    };
+    let menu = Menu::context(label.to_owned(), opener).pick(ui, &entries(row));
+    if menu.closed.is_some() {
+        ui.data_mut(|d| d.remove::<usize>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, row));
+    }
+    menu.picked.map(|picked| (row, picked))
 }
 
 fn pages(app: &mut WordApp, ui: &mut Ui) {
@@ -225,13 +267,16 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         Text::new(tl!("Create an interactive outline of your document.\n\nIt's a great way to keep track of where you are or quickly move your content around.\n\nTo get started, go to the Home tab and apply Heading styles to the headings in your document.").to_owned()).show(ui);
         return;
     }
-    let caret = app.session.sel.focus.clone();
-    let current = items.iter().rposition(|(path, ..)| *path <= caret.path);
+    let current = nav_current(&items, &app.session.sel);
     let outline = Outline::new(app, &items);
     let out = List::<usize>::new(tl!("Headings").to_owned())
         .natural_height(true)
         .tree(true)
         .select(SelectMode::Single)
+        .reorder(ReorderRule::new())
+        .can_drag(|_: &usize| true)
+        .accepts(|drag: &ListDrag<usize>, over: Option<&usize>, _: usize| over.is_none_or(|row| !drag.keys.contains(row)))
+        .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &outline, &mut |key, _| {
             let Some((_, level, text)) = items.get(*key) else { return ListRow::new(String::new()) };
@@ -240,20 +285,45 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         });
     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
     let mut go = None;
+    let mut asked = None;
+    let mut moved = None;
     for event in &out.events {
-        if let CollectionEvent::Open(change) = event {
-            let targets = if change.all { groups.clone() } else { vec![change.key] };
-            for i in targets {
-                let Some((path, ..)) = items.get(i) else { continue };
-                if change.open {
-                    let _ = app.ui.nav_collapsed.remove(path);
-                } else {
-                    let _ = app.ui.nav_collapsed.insert(path.clone());
+        match event {
+            CollectionEvent::Open(change) => {
+                let targets = if change.all { groups.clone() } else { vec![change.key] };
+                for i in targets {
+                    let Some((path, ..)) = items.get(i) else { continue };
+                    if change.open {
+                        let _ = app.ui.nav_collapsed.remove(path);
+                    } else {
+                        let _ = app.ui.nav_collapsed.insert(path.clone());
+                    }
                 }
             }
-        } else if let Some(i) = picked_row(event) {
-            go = Some(i);
+            CollectionEvent::ContextMenu(request) => asked = Some(request.key),
+            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) if !after.copy => moved = Some(after.clone()),
+            _ => {
+                if let Some(i) = picked_row(event) {
+                    go = Some(i);
+                }
+            }
         }
+    }
+    if let Some(after) = moved
+        && let Some((path, ..)) = items.get(after.key)
+    {
+        let before = move_before(&items, &after);
+        let _ = app.run("nav.move", json!({"path": path.0, "before": before}));
+        app.canvas.focus_page(ctx);
+    }
+    let menu_id = app.window_id("nav_row_menu");
+    if let Some((row, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id)
+        && let Some((path, ..)) = items.get(row)
+    {
+        // The menu takes focus away from the canvas; give it back so Command+C copies a section
+        // selected by the menu (the V1.12 fix).
+        let _ = app.run(picked, json!({"path": path.0}));
+        app.canvas.focus_page(ctx);
     }
     if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
         let _ = app.run("caret.set", json!({"pos": Pos { story: StoryRef::Body, path: path.clone(), off: 0 }}));
@@ -282,11 +352,17 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
             .and_then(|n| counters.next_label(&doc.numbering, n.num, n.level))
             .filter(|(label, def)| !label.is_empty() && !matches!(def.format, NumFormat::Bullet | NumFormat::None));
         if let Some(lv) = rp.outline_level {
+            if rp.style.starts_with("TOC") {
+                continue;
+            }
             let txt = p.plain_text().trim().to_string();
-            if txt.is_empty() || rp.style.starts_with("TOC") {
+            // Word still lists a heading with no words when its automatic number is visible.
+            // Only an empty heading with nothing to show is left out.
+            if txt.is_empty() && number.is_none() {
                 continue;
             }
             let txt = match number {
+                Some((label, _)) if txt.is_empty() => label,
                 Some((label, def)) if def.suffix == LevelSuffix::Nothing => format!("{label}{txt}"),
                 Some((label, _)) => format!("{label} {txt}"),
                 None => txt,

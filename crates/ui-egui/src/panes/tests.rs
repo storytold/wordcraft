@@ -207,6 +207,9 @@ fn built_in_styles_grey_out_delete_in_the_styles_pane() {
     fn delete_is_disabled(style: &str) -> bool {
         let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
         app.run("styles.create", serde_json::json!({"name": "Callout"})).unwrap();
+        // The Nav port keeps the Styles pane on "Styles in use" by default; this #3032 case
+        // needs the built-in row too, so show every style as the old pane did.
+        app.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
         // Fonts take effect the frame after they are set, so the first frame only installs them.
         let mut fonts = false;
         let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 1200.0)).build_ui_state(
