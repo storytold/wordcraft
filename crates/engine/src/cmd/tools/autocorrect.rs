@@ -321,6 +321,9 @@ pub fn lenient_autocorrect<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Aut
 
 /// `tools.autocorrect`: change AutoCorrect Options and report them.
 pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
+    if v.get("defineStyles").is_some_and(|value| !value.is_boolean()) {
+        return Err(CmdError::Params("`defineStyles` must be a boolean".into()));
+    }
     let ac = &mut s.prefs.autocorrect;
     for (k, f) in [
         ("enabled", &mut ac.enabled as &mut bool),

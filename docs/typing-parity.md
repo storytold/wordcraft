@@ -303,10 +303,9 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   editable region right after a protected short line breaks the paragraph and leaves that line
   as it is (`enter_in_an_editable_region_after_a_protected_short_line_breaks_the_paragraph`).
 - Define styles based on your formatting (`tools.autocorrect {"defineStyles": true}`, off by
-  default): Word's AutoFormat as you type help describes the option as giving manually
-  formatted text the built-in style it is formatted like
-  (https://support.microsoft.com/en-us/word/autoformat-as-you-type), and Word 2003's help gives
-  it as off by default. The rest is WordCraft's own rule: Enter at the end of a Normal paragraph
+  default): WordCraft applies a heading style when Enter finishes a matching paragraph.
+  The option is described at https://support.microsoft.com/en-us/word/autoformat-as-you-type.
+  Enter at the end of a Normal paragraph
   of the main text whose characters are all formatted alike and look exactly like Heading 1, 2
   or 3 (font, size, color and the other character formatting, alignment, indents and spacing)
   gives it that heading style, removes the direct formatting the style now gives, and leaves its
@@ -323,6 +322,9 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   (`shading_the_heading_gives_is_removed`). A heading counts as a match only when its style would
   leave the paragraph unnumbered, with the paragraph's own numbering setting applied, so text that
   looks like a numbered heading and like one unnumbered heading takes the unnumbered one (`a_numbered_heading_that_looks_the_same_does_not_block_an_unnumbered_one`).
+  Conversion clears a direct Body Text outline level and keeps direct indents when numbering
+  is explicitly off. A paragraph stays as typed if conversion would change contextual spacing,
+  its paragraph mark's visibility, a run's language, or whether a run is proofread.
   ⌘Z right after brings back
   the Normal style and the direct formatting, and the Enter stays
   (`undo_right_after_define_styles_keeps_the_enter`); with Track Changes on, the change is a

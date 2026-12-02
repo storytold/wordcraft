@@ -108,7 +108,7 @@ pub struct Session {
     pub new_header_parts: Vec<u32>,
     /// The body selection a command left for a header or footer: `insert.closeHeader` puts it back.
     pub hf_return: Option<Selection>,
-    /// The style-definition change Next / Previous Change selected, for the Accept or Reject that
+    /// The formatting change Next / Previous Change selected, for the Accept or Reject that
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
     pub(crate) review_style: Option<crate::cmd::review::StyleTarget>,

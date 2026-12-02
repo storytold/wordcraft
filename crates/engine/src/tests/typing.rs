@@ -1317,6 +1317,182 @@ fn enter_after_text_formatted_like_a_heading_gives_it_the_heading_style() {
 }
 
 #[test]
+fn rejecting_a_defined_style_keeps_the_authors_pending_insertion() {
+    for accept in [false, true] {
+        let mut s = s();
+        run(&mut s, "tools.autocorrect", json!({"defineStyles": true}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        typ(&mut s, "Results");
+        format_like_heading(&mut s, 0, 1);
+        let before = looks(&s, 0);
+        typ(&mut s, "\n");
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+        assert!(p.props.fmt_change.is_some());
+        assert!(p.run_ranges().all(|(_, c)| c.ins.is_some() && c.fmt_change.is_some()));
+        run(&mut s, "caret.docStart", json!({}));
+        run(&mut s, "review.nextChange", json!({}));
+        assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(0, 7)));
+        run(&mut s, if accept { "review.accept" } else { "review.reject" }, json!({}));
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert_eq!(p.text, "Results");
+        assert_eq!(p.props.style.as_deref(), accept.then_some("Heading1"));
+        assert!(p.props.fmt_change.is_none());
+        assert!(p.run_ranges().all(|(_, c)| c.ins.is_some() && c.fmt_change.is_none()));
+        if !accept {
+            assert_eq!(looks(&s, 0), before);
+        }
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+    }
+}
+
+#[test]
+fn define_styles_preserves_contextual_spacing_next_to_normal_and_heading_paragraphs() {
+    for previous_style in ["Normal", "Heading1"] {
+        for contextual_before in [false, true] {
+            let mut s = s();
+            run(&mut s, "tools.autocorrect", json!({"defineStyles": true}));
+            typ(&mut s, "Previous\nResults");
+            format_like_heading(&mut s, 1, 1);
+            let p = s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap();
+            p.props.style = Some(previous_style.into());
+            p.props.contextual_spacing = Some(!contextual_before);
+            p.props.space_after = Some(12.0);
+            if contextual_before {
+                Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap().para.contextual_spacing = Some(true);
+                s.doc.para_mut(StoryRef::Body, &Pos::body(1, 0).path).unwrap().props.contextual_spacing = Some(true);
+            }
+            typ(&mut s, "\n");
+            let p = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+            assert!(p.props.style.as_deref().is_none_or(|st| st == "Normal"), "{previous_style}, contextual_before {contextual_before}");
+            assert_eq!(p.text, "Results");
+        }
+    }
+}
+
+#[test]
+fn define_styles_preserves_run_languages_and_proofing() {
+    for proofing in [false, true] {
+        for direct_override in [false, true] {
+            let mut s = typed_like_heading("Results", 1);
+            let heading = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap();
+            if proofing {
+                heading.chr.no_proof = Some(true);
+            } else {
+                heading.chr.lang = Some("de-DE".into());
+            }
+            if direct_override {
+                let p = s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap();
+                p.format(0, 7, &|c| {
+                    c.lang = Some("en-US".into());
+                    c.no_proof = Some(false);
+                })
+                .unwrap();
+            }
+            let before = looks(&s, 0);
+            typ(&mut s, "\n");
+            let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+            if direct_override {
+                assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+            } else {
+                assert!(p.props.style.as_deref().is_none_or(|st| st == "Normal"));
+            }
+            assert!(p.run_ranges().all(|(_, c)| {
+                let after = s.doc.styles.resolve_char(p.props.style.as_deref(), c);
+                after.lang == before.lang && after.no_proof == before.no_proof
+            }));
+        }
+    }
+    for change_language in [false, true] {
+        let mut s = typed_like_heading("Results", 1);
+        if change_language {
+            Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap().chr.lang = Some("de-DE".into());
+        }
+        s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().format(0, 3, &|c| c.lang = Some("de-DE".into())).unwrap();
+        let languages = |s: &Session| {
+            let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+            p.run_ranges().map(|(r, c)| (r, s.doc.styles.resolve_char(p.props.style.as_deref(), c).lang)).collect::<Vec<_>>()
+        };
+        let before = languages(&s);
+        typ(&mut s, "\n");
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        if change_language {
+            assert!(p.props.style.as_deref().is_none_or(|st| st == "Normal"));
+        } else {
+            assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+        }
+        assert_eq!(languages(&s), before);
+    }
+}
+
+#[test]
+fn define_styles_clears_an_explicit_body_text_outline_level() {
+    let mut s = typed_like_heading("Results", 1);
+    s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().props.outline_level = Some(9);
+    typ(&mut s, "\n");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+    assert_eq!(p.props.outline_level, None);
+    assert_eq!(s.doc.styles.resolve_para(&p.props).outline_level, Some(0));
+}
+
+#[test]
+fn define_styles_keeps_direct_indents_when_numbering_is_off() {
+    for characters in [false, true] {
+        let mut s = typed_like_heading("Results", 1);
+        let heading = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap();
+        if characters {
+            heading.para.indent_left_chars = Some(2.0);
+            heading.para.indent_first_chars = Some(1.0);
+        } else {
+            heading.para.indent_left = Some(24.0);
+            heading.para.indent_first = Some(12.0);
+        }
+        let indents = heading.para.clone();
+        let size = s.doc.styles.resolve_char(Some("Heading1"), &Default::default()).size;
+        let p = s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap();
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+        p.props.indent_left = indents.indent_left;
+        p.props.indent_first = indents.indent_first;
+        p.props.indent_left_chars = indents.indent_left_chars;
+        p.props.indent_first_chars = indents.indent_first_chars;
+        p.mark.size = Some(size);
+        typ(&mut s, "\n");
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+        assert_eq!((p.props.indent_left, p.props.indent_first), (indents.indent_left, indents.indent_first));
+        assert_eq!((p.props.indent_left_chars, p.props.indent_first_chars), (indents.indent_left_chars, indents.indent_first_chars));
+        assert_eq!(p.props.numbering.map(|n| n.num), Some(0));
+    }
+}
+
+#[test]
+fn define_styles_preserves_a_visible_mark_after_hidden_text() {
+    let mut s = typed_like_heading("Results", 1);
+    Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap().chr.hidden = Some(true);
+    let p = s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap();
+    p.format(0, 7, &|c| c.hidden = Some(true)).unwrap();
+    assert!(!s.doc.styles.resolve_char(None, &s.doc.para_at(&Pos::body(0, 0)).unwrap().mark).hidden);
+    typ(&mut s, "\n");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(p.props.style.as_deref().is_none_or(|st| st == "Normal"));
+    assert!(!s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
+    assert!(p.run_ranges().all(|(_, c)| s.doc.styles.resolve_char(p.props.style.as_deref(), c).hidden));
+}
+
+#[test]
+fn define_styles_rejects_non_boolean_options_before_changing_preferences() {
+    for value in [json!("true"), json!(1), json!(null), json!([]), json!({})] {
+        let mut s = s();
+        let enabled = s.prefs.autocorrect.enabled;
+        assert!(matches!(s.run("tools.autocorrect", &json!({"enabled": !enabled, "defineStyles": value})), Err(crate::CmdError::Params(_))));
+        assert_eq!(s.prefs.autocorrect.enabled, enabled);
+        assert!(!s.prefs.autocorrect.define_styles);
+    }
+}
+
+#[test]
 fn text_that_does_not_look_exactly_like_a_heading_stays_as_typed() {
     let normal = |s: &Session| styled(s).iter().all(|(_, st)| st.as_deref().is_none_or(|st| st == "Normal"));
     // Off by default.

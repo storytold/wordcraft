@@ -427,6 +427,46 @@ fn consume_para_formatting(p: &mut wordcraft_doc::props::ParaProps) {
     (p.line_spacing, p.contextual_spacing, p.shading, p.borders, p.bidi) = (None, None, None, None, None);
 }
 
+/// Compare contextual spacing at the paragraph's edges and around the new paragraph Enter adds.
+fn same_contextual_spacing(s: &Session, at: &Pos, before: &wordcraft_doc::Paragraph, after: &wordcraft_doc::Paragraph) -> bool {
+    let styles = &s.doc.styles;
+    let suppressed = |left: &wordcraft_doc::resolve::ResolvedPara, right: &wordcraft_doc::resolve::ResolvedPara| {
+        let same = left.style == right.style;
+        (same && left.contextual_spacing && left.space_after > 0.0, same && right.contextual_spacing && right.space_before > 0.0)
+    };
+    let continuation = |p: &wordcraft_doc::Paragraph| {
+        let mut props = p.props.clone();
+        if let Some(id) = props.style.as_deref()
+            && let Some(next) = styles.get(id).and_then(|st| st.next.as_ref()).filter(|next| next.as_str() != id)
+        {
+            props.style = Some(next.clone());
+            props.numbering = None;
+        }
+        styles.resolve_para(&props)
+    };
+    let (old, new) = (styles.resolve_para(&before.props), styles.resolve_para(&after.props));
+    let (old_next, new_next) = (continuation(before), continuation(after));
+    if suppressed(&old, &old_next) != suppressed(&new, &new_next) {
+        return false;
+    }
+    let i = at.path.last();
+    if i > 0
+        && let Some(prev) = s.doc.para(at.story, &at.path.with_last(i - 1))
+    {
+        let prev = styles.resolve_para(&prev.props);
+        if suppressed(&prev, &old) != suppressed(&prev, &new) {
+            return false;
+        }
+    }
+    if let Some(next) = s.doc.para(at.story, &at.path.with_last(i + 1)) {
+        let next = styles.resolve_para(&next.props);
+        if suppressed(&old_next, &next) != suppressed(&new_next, &next) {
+            return false;
+        }
+    }
+    true
+}
+
 /// AutoFormat Define styles based on your formatting: Enter at the end of a Normal paragraph of
 /// the main text whose text, all formatted alike, looks exactly like Heading 1, 2 or 3 (font,
 /// size, color and the other character formatting, alignment, indents and spacing). Returns the
@@ -503,6 +543,13 @@ pub(super) fn defined_style(s: &Session, at: &Pos) -> Option<wordcraft_doc::Para
     let mut styled = para.clone();
     styled.props.style = Some(id.clone());
     consume_para_formatting(&mut styled.props);
+    styled.props.outline_level = None;
+    if para.props.numbering.is_some_and(|n| n.num == 0) {
+        styled.props.indent_left = para.props.indent_left;
+        styled.props.indent_first = para.props.indent_first;
+        styled.props.indent_left_chars = para.props.indent_left_chars;
+        styled.props.indent_first_chars = para.props.indent_first_chars;
+    }
     styled.format(0, styled.len(), &consume_char_formatting).ok()?;
     styled.mark = heading_mark(s, &id, para);
     styled.normalize();
@@ -511,10 +558,17 @@ pub(super) fn defined_style(s: &Session, at: &Pos) -> Option<wordcraft_doc::Para
     let after = styles.resolve_para(&styled.props);
     let mark = mark_metrics(&char_look(s, Some(&id), &styled.mark));
     let same = laid_out(s, &styled.props, &styled.mark) == before
+        && same_contextual_spacing(s, at, para, &styled)
+        && char_look(s, Some(&id), &styled.mark).hidden == char_look(s, None, &para.mark).hidden
         && (mark == mark_metrics(&char_look(s, None, &para.mark)) || mark == mark_metrics(&look))
         && after.numbering.is_none_or(|n| n.num == 0)
         && styled.text == para.text
-        && styled.run_ranges().all(|(_, c)| char_look(s, Some(&id), c) == look);
+        && styled.run_ranges().all(|(_, c)| char_look(s, Some(&id), c) == look)
+        && para.run_ranges().all(|(_, c)| {
+            let old = styles.resolve_char(para.props.style.as_deref(), c);
+            let new = styles.resolve_char(Some(&id), c);
+            old.lang == new.lang && old.no_proof == new.no_proof
+        });
     same.then_some(styled)
 }
 
