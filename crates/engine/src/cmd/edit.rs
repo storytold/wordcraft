@@ -749,8 +749,14 @@ fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
     need_query(s, v)?;
     read_opts(s, v);
     let mut found = Vec::new();
+    // A protected document only lets the editable regions change: matches elsewhere (in a header,
+    // say) stay as they are, so they don't make the whole command fail.
+    let editable = super::protect::editable_ranges(s);
     for story in replace_stories(s) {
-        let results = search_full(s, story, true)?;
+        let mut results = search_full(s, story, true)?;
+        if let Some(ranges) = &editable {
+            results.retain(|f| ranges.iter().any(|(from, to)| f.a.story == from.story && f.a >= *from && f.b <= *to));
+        }
         if results.is_empty() {
             continue;
         }
