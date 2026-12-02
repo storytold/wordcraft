@@ -3250,22 +3250,29 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     }
 
     let want = rels_part_name(owner);
-    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
-        return Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner)));
-    };
-    let mut target: Option<&str> = None;
-    for r in &rp.rels {
-        if r.external || r.role.kind() != Some(kind) {
-            continue;
-        }
-        if let Some(t) = r.target_abs.as_deref() {
-            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+    let mut selection: Option<Option<&str>> = None;
+    for rp in pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want)) {
+        let mut body_target: Option<&str> = None;
+        for t in rp.rels.iter().filter(|r| !r.external && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
+            if body_target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
                 return Resolution::Ambiguous("distinct official targets compete");
             }
-            target = Some(t);
+            body_target = Some(t);
+        }
+        if let Some(prev) = selection {
+            let same = match (prev, body_target) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            if !same {
+                return Resolution::Ambiguous("competing relationships spellings select different targets");
+            }
+        } else {
+            selection = Some(body_target);
         }
     }
-    match target {
+    match selection.flatten() {
         Some(name) => match entry_by_name(pkg, name) {
             Resolution::One(entry) => Resolution::One(entry),
             Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
