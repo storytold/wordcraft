@@ -211,13 +211,13 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
     s.clipboard_text = f.clipboard_text();
     s.clip_history.push(&f, &s.clipboard_text);
     s.clipboard = Some(f);
-    Ok(copy_result(s))
+    copy_result(s)
 }
 
 /// What Copy and Cut return: the clipboard's text, and the copy as HTML (equations as MathML,
 /// #816) and as RTF for the host to put on the system clipboard too, so other programs keep the
 /// formatting; and for a copy of one equation alone, its MathML (#1297).
-pub(crate) fn copy_result(s: &mut Session) -> Value {
+pub(crate) fn copy_result(s: &mut Session) -> CmdResult {
     (s.clipboard_html, s.clipboard_rtf) = match &s.clipboard {
         Some(f) => {
             let mut d = f.to_document();
@@ -225,7 +225,11 @@ pub(crate) fn copy_result(s: &mut Session) -> Value {
             if d.media.is_empty() {
                 d.media = s.doc.media.clone();
             }
-            (wordcraft_formats::html::export_fragment(&d), wordcraft_formats::rtf::export(&d))
+            // A copy that cannot be exported is an error, not a copy of nothing.
+            (
+                wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?,
+                wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?,
+            )
         }
         None => (String::new(), String::new()),
     };
@@ -242,7 +246,7 @@ pub(crate) fn copy_result(s: &mut Session) -> Value {
     if let Some((linear, display)) = s.clipboard.as_ref().and_then(|f| f.sole_equation()) {
         r["mathml"] = json!(wordcraft_formats::mathml::linear_to_mathml(linear, display));
     }
-    r
+    Ok(r)
 }
 
 /// Cut the selection, selected object, or whole table cells to the clipboard and remove it from the document.

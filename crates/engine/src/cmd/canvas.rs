@@ -365,7 +365,7 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     s.clipboard_text = f.clipboard_text();
     s.clip_history.push(&f, &s.clipboard_text);
     s.clipboard = Some(f);
-    Ok(super::edit::copy_result(s))
+    super::edit::copy_result(s)
 }
 
 /// Take member `index` out of the canvas at `pos`; the canvas stays selected.
