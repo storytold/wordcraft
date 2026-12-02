@@ -135,10 +135,7 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
             if is_left != rtl {
-                match s.doc.para_at(&from) {
-                    Some(para) if start > 0 => at(para.prev_boundary(start)),
-                    _ => left(s, &at(0)),
-                }
+                left(s, &at(start))
             } else if !last_line {
                 at(stop)
             } else {
