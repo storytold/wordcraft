@@ -415,34 +415,40 @@ fn report_launch_profile_error(error: &str) {
 
 /// Select the immutable launch profile before any startup service or side effect.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
-    // The trusted Launcher protocol is decided before logging, crash handling, the update helper,
+    // The launch profile is decided before logging, crash handling, the update helper,
     // fonts, preferences or the settings folder.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    // Plain `--version`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`: answered before root validation, process identity, IPC or any window.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv))
-    {
+    // Plain `--version` / `-V` on nightly: answered before root resolution, validation,
+    // process identity, IPC or any window.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         let line = build_flavor::version(build_flavor::COMPILED, env!("WORDCRAFT_BUILT_VERSION"));
         let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| launch_profile::prepare(launch, launch_profile::validate_root))
+    let had_separator = launch_profile::had_launcher_separator(&argv);
+    let early = craft_nightly::prepare_launch(build_flavor::COMPILED, &profile_root::spec(), argv, &craft_nightly::StartupOptions::new())
         .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
+            report_launch_profile_error(&error.to_string());
             std::process::exit(2)
         });
+    // Launcher `--launch-profile nightly-v1 --profile-root <dir> [--] --version` / `-V`:
+    // `craft_nightly::prepare_launch` skips root validation and profile installation for
+    // version queries, so answer and exit before any startup side effect.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        let line = build_flavor::version(build_flavor::COMPILED, env!("WORDCRAFT_BUILT_VERSION"));
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
+        return None;
+    }
+    if let Err(error) = initialize_nightly_process_identity() {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2);
+    }
     let identity = if early.profile.is_nightly() {
         wordcraft_ui_egui::os_window::LaunchIdentity::NightlyV1
     } else {
         wordcraft_ui_egui::os_window::LaunchIdentity::Stable
     };
-    if let Err(error) = launch_profile::install(early.profile).and_then(|()| wordcraft_ui_egui::os_window::select_identity(identity)) {
+    if let Err(error) = wordcraft_ui_egui::os_window::select_identity(identity) {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
@@ -454,7 +460,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
-    Some(early.args)
+    Some(launch_profile::passthrough_args(early.passthrough_args, had_separator))
 }
 
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
@@ -1199,14 +1205,22 @@ mod command_line_tests {
     use super::{documents_to_open, split_at_delimiter};
 
     /// The argv the Launcher starts a nightly with, as `prepare_launch` hands it on. The root is the one this
-    /// platform would pass: `/nightly-data/...` has no drive prefix, so on Windows `parse` rightly refuses it.
+    /// platform would pass: `/nightly-data/...` has no drive prefix, so on Windows validation rightly refuses it.
     fn launcher_argv(tail: &[&str]) -> Vec<String> {
         let mut argv: Vec<std::ffi::OsString> = ["--launch-profile", "nightly-v1", "--profile-root", super::launch_profile::launcher_root(), "--"]
             .iter()
             .map(std::ffi::OsString::from)
             .collect();
         argv.extend(tail.iter().map(std::ffi::OsString::from));
-        super::launch_profile::parse(argv).unwrap().args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        let had_separator = super::launch_profile::had_launcher_separator(&argv);
+        let launch = craft_nightly::parse_startup(
+            crate::build_flavor::BuildFlavor::NightlyV1,
+            &crate::profile_root::spec(),
+            argv,
+            &craft_nightly::StartupOptions::new(),
+        )
+        .unwrap();
+        super::launch_profile::passthrough_args(launch.passthrough_args, had_separator).iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
