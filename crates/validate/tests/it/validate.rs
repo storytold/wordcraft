@@ -3784,7 +3784,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
     assert_eq!((f.severity, f.evidence), (Severity::Warning, wordcraft_validate::Evidence::Inferred));
 
     // Drawn PNG-declared arbitrary opaque binary (Astra review fixture) keeps Error severity with
-    // Inferred evidence — only JPEG signature stubs and plain-text payloads are Observed.
+    // Inferred evidence.
     let mut drawn_opaque = Doc::minimal();
     drawn_opaque.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
     drawn_opaque.set_document(drawn_body);
@@ -3843,7 +3843,7 @@ fn media_magic_splits_probed_png_from_unprobed_expected_kinds() {
 }
 
 #[test]
-fn media_magic_observed_requires_positive_drawing_and_manifest_png() {
+fn media_magic_remains_inferred_across_reference_and_manifest_cases() {
     let drawn_body = r#"<w:p><w:r><w:drawing><wp:inline><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rIdI"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
     let hyperlink_body = r#"<w:p><w:hyperlink r:id="rIdI"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>"#;
     let unknown_ref_body = r#"<w:p><w:r><w:t r:other="unrelated">text</w:t></w:r></w:p>"#;
@@ -3911,8 +3911,9 @@ fn media_magic_observed_requires_positive_drawing_and_manifest_png() {
         assert_eq!((f.severity, f.evidence), (want_sev, wordcraft_validate::Evidence::Inferred), "{name}: {report:?}");
     }
 
-    // Manifest declaration taking precedence over `.png` extension: `.png` declared `image/jpeg` or
-    // `application/octet-stream` keeps its severity with Inferred evidence (never Observed).
+    // The recognized `.png` extension selects PNG signature checking under both `image/jpeg` and
+    // `application/octet-stream` manifest declarations, pinning Error/Inferred for stub/text and
+    // Warning/Inferred for usable JPEG.
     for ct in ["image/jpeg", "application/octet-stream"] {
         for (name, payload, want_sev) in [
             ("manifest-stub", &stub, Severity::Error),
