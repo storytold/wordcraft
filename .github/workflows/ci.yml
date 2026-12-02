@@ -26,3 +26,11 @@ jobs:
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
         libgtk-3-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+      timeout-minutes: 90
+      # This verification branch applies the two scoped prerequisites to the locked source.
+      command: |
+        source .github/qa/print-framework.sh d73e274a01408ef433a291a667e6014937d72165
+        cargo test --locked -p wordcraft-pdf --lib booklet
+        cargo test --locked -p wordcraft-ui-egui --test it booklet
+        cargo test --locked -p wordcraft-ui-egui --lib printer_properties_open_for_the_selected_queue_and_apply_to_one_submission
+        cargo check --locked -p wordcraft
