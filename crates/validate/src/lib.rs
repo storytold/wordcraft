@@ -841,7 +841,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
         collections: "field.bytes*1,field.content_types*3,field.entries*1,field.reachable_custom_xml*2";
         scope: "original prolog of each XML and relationships part; main role from complete root selection, custom XML role from the rooted relationship walk, and other measured roles from content type, part identity or relationship evidence";
         loss: "unavailable bytes or undecidable encoding, unreadable prolog, or unavailable selecting evidence";
-        fallback: "emit Error/Observed for measured adverse role and declaration-form combinations supported by available evidence; emit Warning/ByConstruction for tolerated combinations and when a measured adverse role is unestablished; existing coverage checks report unavailable evidence";
+        fallback: "emit Error/Observed for measured adverse role and declaration-form combinations supported by available evidence; withhold XML-DOCTYPE with a coverage note and mark Incomplete when remaining discovery uncertainty can still establish a measured adverse role for this declaration form and part; emit Warning/ByConstruction for tolerated combinations and when remaining uncertainty cannot affect this declaration form and role; existing coverage checks report unavailable evidence";
         package_loss: "independent";
     }
 
