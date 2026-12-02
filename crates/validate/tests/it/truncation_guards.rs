@@ -2133,3 +2133,73 @@ fn cr8303_item8_unreadable_reached_rels_opens_doctype_frontier_while_empty_offgr
     let f_obs = r_observed.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("customXml/item1.xml")).unwrap();
     assert_eq!((f_obs.severity, f_obs.evidence), (Severity::Error, Evidence::Observed));
 }
+
+/// PR #8303 round-2 item 1 (CodeRabbit 4765717021): native InkML and skipped `w:contentPart`
+/// candidates must be qualified per loaded relationships body (first binding and effective target
+/// content type) before intersecting across owner variants, never folded across case-spelling
+/// relationships bodies in ZIP load order.
+#[test]
+fn cr8303_r2_item1_candidates_qualify_per_relationships_body_in_both_load_orders() {
+    const NS_W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+
+    let cases = [
+        (
+            "native-ink",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document {NS} xmlns:w14="{NS_W14}"><w:body><w:p><w14:contentPart r:id="rC"/></w:p></w:body></w:document>"#
+            ),
+            "application/inkml+xml",
+            "word/ink1.xml",
+            r#"<ink xmlns="http://www.w3.org/2003/InkML"/>"#.as_bytes().to_vec(),
+        ),
+        (
+            "skipped-contentpart",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document {NS}><w:body><mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r><w:contentPart r:id="rC"/></w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent></w:body></w:document>"#
+            ),
+            "text/xml",
+            "word/text1.xml",
+            b"<root/>".to_vec(),
+        ),
+    ];
+
+    for (label, doc_xml, exempt_ct, exempt_part, exempt_bytes) in cases {
+        let exempt_rel_target = exempt_part.strip_prefix("word/").unwrap();
+        let ct = common::content_types_xml(&[("png", "image/png")], &[(format!("/{exempt_part}").as_str(), exempt_ct)]);
+        let exempt_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="{exempt_rel_target}"/>"#));
+        let png_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="media/pic.png"/>"#));
+
+        for exempt_first in [true, false] {
+            let mut entries = vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), doc_xml.as_bytes().to_vec()),
+                (exempt_part.to_string(), exempt_bytes.clone()),
+                ("word/media/pic.png".to_string(), b"\x89PNG\r\n\x1a\n".to_vec()),
+            ];
+            let pair =
+                [("word/_rels/document.xml.rels".to_string(), exempt_rels.clone()), ("WORD/_RELS/DOCUMENT.XML.RELS".to_string(), png_rels.clone())];
+            if exempt_first {
+                entries.extend(pair);
+            } else {
+                entries.extend(pair.into_iter().rev());
+            }
+
+            let report = validate_bytes(&stored_zip(&entries));
+            let ct_mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+            assert_eq!(
+                ct_mismatches.len(),
+                1,
+                "{label} exempt_first={exempt_first}: expected only PNG target to draw CT-MISMATCH, got: {ct_mismatches:?}"
+            );
+            assert_eq!(
+                ct_mismatches[0].part.as_deref(),
+                Some("word/media/pic.png"),
+                "{label} exempt_first={exempt_first}: wrong CT-MISMATCH part: {:?}",
+                ct_mismatches[0]
+            );
+        }
+    }
+}
