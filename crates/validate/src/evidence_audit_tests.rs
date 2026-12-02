@@ -1484,6 +1484,24 @@ fn check_stale_debt(
     }
 }
 
+fn raw_string_open(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    let after_prefix = if bytes[i] == b'r' {
+        i + 1
+    } else if i + 1 < bytes.len() && matches!(bytes[i], b'b' | b'c') && bytes[i + 1] == b'r' {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut j = after_prefix;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' { Some((j, j - after_prefix)) } else { None }
+}
+
 /// Strip comments, string literals, and inline `#[cfg(test)] mod ... { ... }` blocks from a
 /// Rust source file so static sealing checks inspect production code only.
 fn strip_test_modules_and_comments(src: &str) -> String {
@@ -1511,6 +1529,20 @@ fn strip_test_modules_and_comments(src: &str) -> String {
                     }
                     i += 1;
                 }
+            }
+        } else if let Some((open_quote, hashes)) = raw_string_open(bytes, i) {
+            masked[open_quote] = b'"';
+            i = open_quote + 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' && i + 1 + hashes <= bytes.len() && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#') {
+                    masked[i] = b'"';
+                    i += 1 + hashes;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    masked[i] = b'\n';
+                }
+                i += 1;
             }
         } else if bytes[i] == b'"' {
             masked[i] = b'"';
@@ -1795,6 +1827,33 @@ fn mutation_source_sealing_rejects_corrupted_sources_and_missing_targets() {
     let grades_errs = check_source_sealing(&refs, &bad_grades);
     assert!(grades_errs.iter().any(|e| e.contains("DerefMut")), "{grades_errs:?}");
     assert!(grades_errs.iter().any(|e| e.contains("RuleSpec literal count")), "{grades_errs:?}");
+}
+
+#[test]
+fn source_sealing_masks_raw_string_literals_by_hash_count() {
+    let loaded = load_sealing_sources();
+    let refs: Vec<_> = loaded.iter().map(|(name, body)| (name.as_str(), body.as_str())).collect();
+
+    let clean_raw = concat!(
+        "const A: &str = r#\"expected \" Finding { text\"#;\n",
+        "const B: &str = r##\"nested \"# Finding { \"##;\n",
+        "const C: &[u8] = br#\"bytes \" RuleSpec { \"#;\n",
+        "const D: &std::ffi::CStr = cr#\"cstr \" SiteGrade { \"#;\n",
+        "const E: &str = r\"trailing backslash\\\";\n",
+    );
+    let with_clean_raw: Vec<_> = refs.iter().copied().chain([("extra_raw.rs", clean_raw)]).collect();
+    let errs = check_source_sealing(&with_clean_raw, GRADES_RS);
+    assert!(errs.is_empty(), "{errs:?}");
+
+    let raw_then_real = concat!("const A: &str = r#\"expected \" text\"#;\n", "fn cheat() { let _ = Finding { }; }\n",);
+    let with_real: Vec<_> = refs.iter().copied().chain([("extra_raw.rs", raw_then_real)]).collect();
+    let errs = check_source_sealing(&with_real, GRADES_RS);
+    assert!(errs.iter().any(|e| e.contains("must not construct Finding")), "{errs:?}");
+
+    let raw_backslash_then_real = concat!("const E: &str = r\"trailing backslash\\\";\n", "fn cheat() { let _ = Finding { }; }\n",);
+    let with_backslash_real: Vec<_> = refs.iter().copied().chain([("extra_raw.rs", raw_backslash_then_real)]).collect();
+    let errs = check_source_sealing(&with_backslash_real, GRADES_RS);
+    assert!(errs.iter().any(|e| e.contains("must not construct Finding")), "{errs:?}");
 }
 
 fn format_violations(vs: &[Violation]) -> String {
