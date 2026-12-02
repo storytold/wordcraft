@@ -56,6 +56,18 @@ pub(crate) fn icon_only<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     )
 }
 
+/// Shows `add` with its inline buttons keeping their labels in a compact group (#7985): the ribbon then gains nothing by
+/// compacting the group, so a wider group (Window) gives way first, as in v0.19.1.
+pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    craft::ui::runtime::env::with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(craft::ui::buttons::GroupLevel::Full);
+        },
+        add,
+    )
+}
+
 /// Two rows of small controls spread over the ribbon's body, `row(ui, 0)` above `row(ui, 1)`, with as much room above
 /// the first, between them and under the second, so a two-row group fills the height of the three rows beside it and
 /// leaves no empty band over its title.

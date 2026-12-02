@@ -80,7 +80,7 @@ pub(crate) fn no_ribbon() -> RibbonOutput<String> {
 /// points high, the least target size the accessibility standard asks for (and the old ribbon's
 /// 24-point-wide icon buttons), a tight gap apart; tabs in the text colour over a 3-point
 /// underline; the body on its own lighter fill, ruled above and below.
-pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 17).arrow(10).row(24).tabs(3).body();
+pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 17).arrow(10).row(24).tabs(3).body(craft::menu::ribbon::RibbonBody::Band);
 
 /// Draws the Read toolbar or the full ribbon, switching to and from the contextual Equation and
 /// Outlining tabs and showing the available tab strip. The output carries the record of the ribbon's
