@@ -1798,3 +1798,84 @@ fn cr8303_item3_doctype_three_way_grading_and_contract_row() {
     assert!(row.contains("withhold XML-DOCTYPE"), "{row}");
     assert!(row.contains("remaining uncertainty cannot affect this declaration form and role"), "{row}");
 }
+
+/// PR #8303 item 4: when an owner has two loaded case spellings of its `.rels` part that disagree
+/// on a supporting role (e.g. comments A vs comments B), the join for that role must be withheld
+/// regardless of archive order, while identical selections on the same owner (footnotes) and
+/// independent owners (glossary) are preserved.
+#[test]
+fn cr8303_item4_owner_rel_part_withholds_spelling_dependent_join_and_preserves_agreed_and_independent() {
+    let ct = common::content_types_xml(
+        &[],
+        &[
+            ("/word/commentsA.xml", common::CT_COMMENTS),
+            ("/word/commentsB.xml", common::CT_COMMENTS),
+            ("/word/footnotes.xml", common::CT_FOOTNOTES),
+            ("/word/header1.xml", common::CT_HEADER),
+            ("/word/glossary/document.xml", common::CT_GLOSSARY),
+            ("/word/glossary/comments.xml", common::CT_COMMENTS),
+        ],
+    );
+    let doc = common::document_xml(r#"<w:p><w:r><w:footnoteReference w:id="7"/></w:r></w:p>"#);
+    let header = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p><w:r><w:commentReference w:id="12"/></w:r></w:p></w:hdr>"#).into_bytes();
+    let comments_empty = format!(r#"<?xml version="1.0"?><w:comments {NS}/>"#).into_bytes();
+    let comments_def_12 = format!(r#"<?xml version="1.0"?><w:comments {NS}><w:comment w:id="12"><w:p/></w:comment></w:comments>"#).into_bytes();
+    let footnotes_empty = format!(r#"<?xml version="1.0"?><w:footnotes {NS}/>"#).into_bytes();
+    let glossary_doc = format!(
+        r#"<?xml version="1.0"?><w:glossaryDocument {NS}><w:docParts><w:docPart><w:docPartBody><w:p><w:r><w:commentReference w:id="99"/></w:r></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+    )
+    .into_bytes();
+    let glossary_rels = common::rels_xml(&format!(r#"<Relationship Id="rGC" Type="{R_NS}/comments" Target="comments.xml"/>"#));
+
+    let shared_rels = format!(
+        r#"<Relationship Id="rF" Type="{R_NS}/footnotes" Target="footnotes.xml"/>
+           <Relationship Id="rG" Type="{R_NS}/glossaryDocument" Target="glossary/document.xml"/>"#
+    );
+    let rels_a = common::rels_xml(&format!(r#"{shared_rels}<Relationship Id="rC" Type="{R_NS}/comments" Target="commentsA.xml"/>"#));
+    let rels_b = common::rels_xml(&format!(
+        r#"{shared_rels}<Relationship Id="rC" Type="{R_NS}/comments" Target="commentsB.xml"/>
+           <Relationship Id="rH" Type="{R_NS}/header" Target="header1.xml"/>"#
+    ));
+
+    for a_first in [true, false] {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/header1.xml".to_string(), header.clone()),
+            ("word/commentsA.xml".to_string(), comments_empty.clone()),
+            ("word/commentsB.xml".to_string(), comments_def_12.clone()),
+            ("word/footnotes.xml".to_string(), footnotes_empty.clone()),
+            ("word/glossary/document.xml".to_string(), glossary_doc.clone()),
+            ("word/glossary/comments.xml".to_string(), comments_empty.clone()),
+            ("word/glossary/_rels/document.xml.rels".to_string(), glossary_rels.clone()),
+        ];
+        if a_first {
+            entries.push(("word/_rels/document.xml.rels".to_string(), rels_a.clone()));
+            entries.push(("word/_rels/DOCUMENT.XML.RELS".to_string(), rels_b.clone()));
+        } else {
+            entries.push(("word/_rels/DOCUMENT.XML.RELS".to_string(), rels_b.clone()));
+            entries.push(("word/_rels/document.xml.rels".to_string(), rels_a.clone()));
+        }
+
+        let report = validate_bytes(&stored_zip(&entries));
+        // Main owner's header comment reference (id=12) must be withheld in both orders.
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "ID-COMMENT-REF" && f.part.as_deref() == Some("word/header1.xml")),
+            "a_first={a_first}: spelling-dependent comments join must be withheld on word/header1.xml: {:?}",
+            report.findings
+        );
+        // Agreed footnotes target across both spellings still flags missing footnote 7 on main.
+        assert!(
+            report.findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/document.xml")),
+            "a_first={a_first}: identical footnotes selection across spellings must be preserved: {:?}",
+            report.findings
+        );
+        // Independent glossary owner still flags missing comment 99 on word/glossary/document.xml.
+        assert!(
+            report.findings.iter().any(|f| f.rule == "ID-COMMENT-REF" && f.part.as_deref() == Some("word/glossary/document.xml")),
+            "a_first={a_first}: independent glossary owner join must be preserved: {:?}",
+            report.findings
+        );
+    }
+}
