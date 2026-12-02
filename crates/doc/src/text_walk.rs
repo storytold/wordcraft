@@ -95,6 +95,7 @@ pub(crate) fn walk_between(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Pat
         q[..m].cmp(&x[..m])
     };
     for (i, blk) in bl.iter().enumerate() {
+        crate::work::steps(1);
         prefix.push(i as u32);
         if side(prefix, b) == Greater {
             prefix.pop();
