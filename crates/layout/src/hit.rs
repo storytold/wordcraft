@@ -752,9 +752,10 @@ impl DocLayout {
             let cx = para.caret_limit(li).map_or(cx, |m| cx.min(m));
             // In the lines' own frame (turned text turns it onto the page).
             let top = l.top - first.top;
-            // Caret spans the text height (ascent + descent), not the full line spacing.
+            // Caret spans the text height (ascent + descent), not the full line spacing, and
+            // moves with the character before it when text alignment moved that one.
             let (asc, desc) = para.caret_metrics(li);
-            let base = top + (l.baseline - l.top);
+            let base = top + (l.baseline - l.top) + caret_shift(para, l, pos.off);
             let ctop = (base - asc).max(top);
             let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
             return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
@@ -764,7 +765,8 @@ impl DocLayout {
 
     /// The style run text typed at `pos` would take (the character's before it, or at the start
     /// of a paragraph the first character's) and the baseline it sits on, on the page: `pos`'s
-    /// line's, raised or lowered by the run's shift (superscript, `w:position`). An input method's
+    /// line's, moved with that character by text alignment (`w:textAlignment`) and raised or
+    /// lowered by the run's shift (superscript, `w:position`). An input method's
     /// composition is drawn with them, as Word draws it in the text's own font and size. `None` in
     /// turned text, whose lines aren't horizontal.
     pub fn typing_style(&self, pos: &Pos, page_hint: usize) -> Option<(StyleRun, f32)> {
@@ -779,9 +781,12 @@ impl DocLayout {
             }
             let first = para.lines.get(*l0)?;
             let line = para.lines.get(li)?;
-            let at = |off: usize| para.clusters.iter().find(|c| c.start <= off && off < c.end).and_then(|c| para.styles.get(c.style as usize));
-            let run = pos.off.checked_sub(1).and_then(at).or_else(|| at(pos.off)).or_else(|| para.styles.first())?;
-            return Some((run.clone(), y + line.baseline - first.top - run.shift));
+            let at = |off: usize| para.clusters.iter().position(|c| c.start <= off && off < c.end);
+            let k = pos.off.checked_sub(1).and_then(at).or_else(|| at(pos.off));
+            let style = |k: usize| para.clusters.get(k).and_then(|c| para.styles.get(c.style as usize));
+            let run = k.and_then(style).or_else(|| para.styles.first())?;
+            let aligned = k.map_or(0.0, |k| line.shift_at(k));
+            return Some((run.clone(), y + line.baseline - first.top + aligned - run.shift));
         }
         None
     }
@@ -1067,7 +1072,7 @@ impl DocLayout {
                 let math = para.maths.iter().find(|(o, _)| *o == oi)?.1.clone();
                 let cx = l.cl_left(k)?;
                 let top = y + (l.top - first.top);
-                let base = top + (l.baseline - l.top);
+                let base = top + (l.baseline - l.top) + l.shift_at(k);
                 // A line holds its tallest piece, so it holds the equation too; `max` keeps
                 // the box around it should the line's own box come out shorter.
                 let (top, bottom) = ((base - math.ascent).min(top), (base + math.descent).max(top + l.height));
@@ -1082,11 +1087,12 @@ impl DocLayout {
         let p = self.pages.get(page)?;
         for l in page_lines(p, story) {
             let Some(line) = l.para.lines.get(l.li) else { continue };
-            let base = l.top + (line.baseline - line.top);
             for k in line.c0..line.c1 {
                 let Some(c) = l.para.clusters.get(k) else { continue };
                 let crate::para::ClKind::Object(oi) = c.kind else { continue };
                 let Some((_, ml)) = l.para.maths.iter().find(|(o, _)| *o == oi) else { continue };
+                // Text alignment can move the equation off the line's baseline.
+                let base = l.top + (line.baseline - line.top) + line.shift_at(k);
                 let x0 = l.x + line.cl_left(k).unwrap_or(0.0);
                 let pad = 2.0;
                 if x < x0 - pad || x > x0 + ml.width + pad || y < base - ml.ascent - pad || y > base + ml.descent + pad {
@@ -1133,6 +1139,16 @@ fn score(l: &LineHit, x: f32, y: f32) -> f32 {
         0.0
     };
     dy * 4.0 + dx
+}
+
+/// How far text alignment moved the character the caret at `off` follows on line `l`: the one
+/// before it, or at the line's start the one after it (0 when the line keeps its baseline).
+fn caret_shift(para: &crate::para::ParaLayout, l: &crate::para::Line, off: usize) -> f32 {
+    if l.shifts.is_empty() {
+        return 0.0;
+    }
+    let on_line = |off: usize| (l.c0..l.c1).find(|&k| para.clusters.get(k).is_some_and(|c| c.start <= off && off < c.end));
+    off.checked_sub(1).and_then(on_line).or_else(|| on_line(off)).map_or(0.0, |k| l.shift_at(k))
 }
 
 #[cfg(test)]

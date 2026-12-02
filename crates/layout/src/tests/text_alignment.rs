@@ -331,3 +331,39 @@ fn one_size_text_stays_on_the_baseline_in_a_line_taller_than_its_text() {
         assert!(!draws.is_empty() && draws == plain_draws, "{align:?}: glyphs at {draws:?}, without alignment at {plain_draws:?}");
     }
 }
+
+/// Top alignment raises "Alpha" beside the tall picture: the caret in it, and the baseline an
+/// input method's composition is drawn on, go with the drawn text, not the line's baseline.
+#[test]
+fn the_caret_and_typing_baseline_follow_the_aligned_text() {
+    for align in [None, Some(TextAlignment::Top)] {
+        let d = picture_after_text(align);
+        let l = lay(&d);
+        let (glyph_y, _) = drawn(&d, &l);
+        let at = Pos::body(0, 3);
+        let (_, base) = l.typing_style(&at, 0).expect("typing style in the text");
+        assert!((base - glyph_y).abs() < 0.01, "{align:?}: typing baseline {base} vs drawn {glyph_y}");
+        let c = l.caret(&at).expect("caret in the text");
+        assert!(c.top < glyph_y && glyph_y < c.top + c.height, "{align:?}: caret {c:?} vs drawn baseline {glyph_y}");
+    }
+}
+
+/// An equation that text alignment moves is framed and hit where it is drawn.
+#[test]
+fn an_aligned_equation_is_framed_and_hit_where_it_moved() {
+    let boxed = |align: Option<TextAlignment>| {
+        let mut d = picture_after_text(align);
+        let math = wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear("x=a/b"), ..Default::default() };
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.insert_object(5, wordcraft_doc::InlineObject::Equation { linear: "x=a/b".into(), display: false, math }, &Default::default()).unwrap();
+        let l = lay(&d);
+        let b = l.equation_box(&Pos::body(0, 5), 0).expect("the equation's box");
+        (l, b)
+    };
+    let (_, auto) = boxed(None);
+    let (l, top) = boxed(Some(TextAlignment::Top));
+    assert!(top.base < auto.base - 1.0, "Top raises the equation: {} vs {}", top.base, auto.base);
+    let middle = top.base - (top.math.ascent - top.math.descent) / 2.0;
+    let hit = l.equation_hit(top.page, top.x + top.math.width / 2.0, middle, StoryRef::Body);
+    assert_eq!(hit.map(|(pos, _)| pos.off), Some(5), "a click in the raised equation finds it");
+}
