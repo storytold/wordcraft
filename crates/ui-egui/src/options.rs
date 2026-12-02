@@ -18,7 +18,7 @@ use craft::ui::runtime::memory::Remember;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::style::TypeRole;
-use craft::ui::text::TextField;
+use craft::ui::text::{NamedOr, NumberField, NumberName, NumberPick, TextField};
 use egui::Ui;
 use serde_json::{Value, json};
 use wordcraft_engine::cmd::options::{MAX_INITIALS_CHARS, MAX_WORD_CHARS, PANES};
@@ -116,8 +116,8 @@ fn page_of<'a>(id: &'a str, title: &'a str, groups: Vec<GroupSpec<'a>>) -> PageS
 
 /// Labels and ids built from the session for one pass; a row borrows them.
 struct Strings {
-    sizes: Vec<(String, String)>,
-    size_id: String,
+    /// Interface size's Auto entry label (`"Auto (200%)"`).
+    auto_size: String,
     languages: Vec<(String, String)>,
     units: Vec<(String, String)>,
     unit_id: String,
@@ -143,10 +143,7 @@ impl Strings {
         let drawn = InterfaceSize::AUTO.drawn_percent_within(native, app.auto_scale_limit);
         // The template keeps the percent sign outside its placeholder, so `fmt` isolates the number
         // without it and a right-to-left line draws "(%200)": the sign goes inside the isolate.
-        let auto = crate::i18n::fmt(tl!("Auto ({percent}%)"), &[("percent", &drawn.to_string())]).replace("\u{2069}%", "%\u{2069}");
-        let mut sizes = vec![("auto".to_string(), auto)];
-        sizes.extend(InterfaceSize::PRESETS.iter().map(|p| (p.to_string(), format!("{p}%"))));
-        let size_id = app.ui.interface_size.percent().map_or_else(|| "auto".to_string(), |p| p.to_string());
+        let auto_size = crate::i18n::fmt(tl!("Auto ({percent}%)"), &[("percent", &drawn.to_string())]).replace("\u{2069}%", "%\u{2069}");
 
         let system = crate::i18n::system_lang();
         let mut languages = vec![(AUTO.to_string(), crate::i18n::fmt(tl!("Automatic ({language})"), &[("language", system.name())]))];
@@ -188,8 +185,7 @@ impl Strings {
                 .unwrap_or_else(|| crate::i18n::fmt(tl!("Spelling and grammar are checked in {language}."), &[("language", &lang)]))
         };
         Strings {
-            sizes,
-            size_id,
+            auto_size,
             languages,
             units,
             unit_id,
@@ -332,7 +328,7 @@ impl PreferencesModel for OptionsModel<'_> {
                             tl!("Interface theme:"),
                             RowKind::choice(app.ui.theme.code(), entries(Appearance::ALL.iter().map(|a| (a.code(), tl!(a.label()))))),
                         ),
-                        RowSpec::new("general.interfaceSize", tl!("Interface size:"), RowKind::choice(&s.size_id, owned(&s.sizes))).help(tl!(
+                        RowSpec::new("general.interfaceSize", tl!("Interface size:"), RowKind::Custom).help(tl!(
                             "Makes the ribbon, menus and dialogs larger or smaller. Auto follows your system's display scaling; 100% is one screen pixel per point. Document zoom is separate."
                         )),
                         RowSpec::new("general.paperColor", tl!("Screen paper color:"), RowKind::choice(&s.paper_id, owned(&s.paper))).help(tl!(
@@ -701,6 +697,7 @@ impl PreferencesModel for OptionsModel<'_> {
 
     fn custom_row(&mut self, ui: &mut Ui, key: &str) -> bool {
         match key {
+            "general.interfaceSize" => self.interface_size_row(ui),
             "general.defaultApp" => default_app_row(self.app, ui),
             "proofing.autoCorrect" => self.command_button(ui, tl!("AutoCorrect Options"), "tools.autocorrect"),
             "proofing.customDictionaryFile" => self.custom_dictionary_file(ui),
@@ -770,6 +767,54 @@ impl OptionsModel<'_> {
             self.run(command, json!({}));
         }
         clicked
+    }
+
+    /// Interface size: a free percentage (50–300%) with `Auto` and preset percentages in its
+    /// presets list.
+    fn interface_size_row(&mut self, ui: &mut Ui) -> bool {
+        use crate::theme::InterfaceSize;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum InterfaceAuto {
+            Auto,
+        }
+        impl NumberName for InterfaceAuto {
+            fn id(self) -> u32 {
+                0
+            }
+            fn from_id(id: u32) -> Option<Self> {
+                (id == 0).then_some(InterfaceAuto::Auto)
+            }
+        }
+
+        let current = match self.app.ui.interface_size.percent() {
+            None => NamedOr::Named(InterfaceAuto::Auto),
+            Some(pct) => NamedOr::Number(f64::from(pct)),
+        };
+        let mut presets = vec![
+            Entry::new(NumberPick::Choice(InterfaceAuto::Auto.id()), self.strings.auto_size.clone()).checked(self.app.ui.interface_size.is_auto()),
+        ];
+        presets.extend(InterfaceSize::PRESETS.iter().map(|&p| Entry::new(NumberPick::Number(f64::from(p)), format!("{p}%"))));
+
+        let out = NumberField::named(tl!("Interface size:"), Bind::given(current))
+            .range(f64::from(InterfaceSize::MIN)..=f64::from(InterfaceSize::MAX))
+            .step(1.0)
+            .unit_kind(UnitKind::Percent)
+            .presets(&presets)
+            .show(ui);
+
+        let committed = out.edit.events.committed().copied();
+        if let Some(next) = committed {
+            match next {
+                NamedOr::Named(InterfaceAuto::Auto) => self.set("general.interfaceSize", PrefValue::Choice("auto".into())),
+                NamedOr::Number(n) => {
+                    let pct = n.round().clamp(f64::from(InterfaceSize::MIN), f64::from(InterfaceSize::MAX)) as u16;
+                    self.set("general.interfaceSize", PrefValue::Choice(pct.to_string()));
+                }
+                _ => {}
+            }
+        }
+        committed.is_some()
     }
 
     /// The Read Aloud speed: a slider with its number, as the player's.

@@ -572,3 +572,29 @@ fn empty_initials_box_paints_the_default_initials() {
     };
     assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }
+
+#[test]
+fn interface_size_accepts_free_number_between_presets() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    assert!(h.state().ui.interface_size.is_auto());
+
+    let field = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:");
+    field.click();
+    options_frames(&mut h, 2);
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface size:").type_text("110");
+    h.key_press(egui::Key::Enter);
+    options_frames(&mut h, 3);
+
+    assert_eq!(h.state().ui.interface_size.percent(), Some(110), "free interface size 110% between 100% and 125%");
+}
