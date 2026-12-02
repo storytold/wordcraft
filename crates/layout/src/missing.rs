@@ -147,15 +147,38 @@ pub fn watermark_run(wm: &wordcraft_doc::Watermark, max_chars: usize) -> Option<
     Some((face, text, shaped))
 }
 
-/// How a metafile text run is shaped for output, as the PDF export and the page raster both do:
-/// in the face its font name resolves to (no fallback face), so a character that face lacks shapes
-/// to glyph id 0. Strict export checks these same glyphs, so the check and the exporters can't
-/// drift.
+/// How a metafile text run is shaped for output, as the PDF export and the page raster both do.
+/// Known symbol encodings use their Unicode equivalents when the named font cannot draw its
+/// codes. Clusters still address the original text, preserving WMF character advances. Strict
+/// export checks these same glyphs, so the check and the exporters can't drift.
 pub fn metafile_text_run(t: &craft_metafile::Text) -> (wordcraft_fonts::FaceRef, Vec<ShapedGlyph>) {
     let family = t.font.family.trim();
     let family = if family.is_empty() { METAFILE_DEFAULT_FONT } else { family };
-    let face = wordcraft_fonts::word::resolve(family, t.font.weight >= 600, t.font.italic).face;
-    let shaped = wordcraft_fonts::shape(&face, &t.text, &[], |c| c);
+    let resolved = wordcraft_fonts::word::resolve(family, t.font.weight >= 600, t.font.italic);
+    let mut face = resolved.face;
+    let encoded = wordcraft_doc::symbol_fonts::is_symbol_font(family)
+        && (t.font.charset == craft_metafile::SYMBOL_CHARSET || t.text.chars().any(|c| matches!(c, '\u{F020}'..='\u{F0FF}')));
+    if !encoded {
+        return (face, wordcraft_fonts::shape(&face, &t.text, &[], |c| c));
+    }
+    let unicode = |c| wordcraft_doc::symbol_fonts::symbol_char(family, c).unwrap_or(c);
+    let own = |c| if !resolved.substituted && resolved.face.covers(c) { c } else { unicode(c) };
+    if t.text.chars().all(|c| face.covers(own(c))) {
+        return (face, wordcraft_fonts::shape(&face, &t.text, &[], own));
+    }
+    let shown: Vec<char> = t.text.chars().map(unicode).collect();
+    // Unmapped private-use codes belong to the requested font. Another font's
+    // glyph at the same code could be an unrelated icon, not a valid fallback.
+    if shown.iter().all(|c| !matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}')) {
+        if shown.iter().all(|c| face.covers(*c)) {
+            return (face, wordcraft_fonts::shape(&face, &t.text, &[], unicode));
+        }
+        if let Some(fallback) = wordcraft_fonts::FontDb::global().fallback_for_run(&shown, face.id(), t.font.weight >= 600, t.font.italic) {
+            face = wordcraft_fonts::FaceRef::of(&fallback);
+            return (face, wordcraft_fonts::shape(&face, &t.text, &[], unicode));
+        }
+    }
+    let shaped = wordcraft_fonts::shape(&face, &t.text, &[], own);
     (face, shaped)
 }
 
