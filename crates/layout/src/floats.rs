@@ -548,7 +548,7 @@ fn anchor_floats_but(
             let Some((_, _, float)) = floating(o) else { continue };
             let Some(&area) = areas.get(&oi) else { continue };
             let Some(&r) = rects.get(&oi) else { continue };
-            if area.is_none_or(|(_, b)| float.y < 0.0 && b < y0 + lead - 0.5) {
+            if float.y < 0.0 && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5 {
                 // Only down: across it stays where it was placed (`settle_early` may have moved it).
                 let moved = Rect { y: float_rect(Some(frame), (col_x, width), top + lead, r.w, r.h, float).y, ..r };
                 // A wrap area moved onto the first line would cover text laid out without it.
