@@ -204,6 +204,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-02 | trivial | Gap 4: a tall line too long for the span beside a float wraps there when its first word fits (#4859). |
 | 2026-12-02 | trivial | Gap 4: a tall line rescanned beside a float stays clear of a dropped capital, and its pending tabs start again from no room (#4859). |
 | 2026-12-02 | trivial | Gap 4: a joined first line pushed off the shared row takes its own height for the next line (#4859). |
 | 2026-11-28 | trivial | Gap 4: float exclusion uses the measured grid-aware multiple height, with regressions for both estimate boundaries (#4859); broader font and pitch coverage remains open. |

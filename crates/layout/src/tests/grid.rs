@@ -341,9 +341,12 @@ fn a_taller_measured_line_rebreaks_in_a_square_float_span_at_the_same_top() {
         .items
         .iter()
         .find_map(|it| match it {
-            Placed::Lines { path, para, y, story: StoryRef::Body, .. } if path.0.len() == 1 => {
+            Placed::Lines { path, para, x, y, story: StoryRef::Body, .. } if path.0.len() == 1 => {
                 let line = para.lines.first()?;
-                Some((y + line.top, line.height, line.xs.last().copied().unwrap_or(0.0)))
+                // Where the line's last cluster ends, on the page.
+                let last = line.c1.checked_sub(1).filter(|&k| k >= line.c0)?;
+                let end = line.xs.get(last - line.c0).copied()? + para.clusters.get(last)?.adv;
+                Some((y + line.top, line.height, x + end))
             }
             _ => None,
         })
@@ -405,4 +408,54 @@ fn a_dropped_capitals_lines_stay_beside_it_when_a_tall_line_rebreaks_beside_a_fl
     let line = &pl.lines[1];
     assert!(line.height > 40.0 && line.right < 400.0, "setup: the tall second line is narrowed by the float: {} {}", line.height, line.right);
     assert!(line.left >= w - 0.5, "the rebroken line starts inside the dropped capital at {}", line.left);
+}
+
+#[test]
+fn a_tall_line_too_long_for_the_span_beside_a_float_wraps_there_at_the_same_top() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, ShapeKind, Wrap};
+    use wordcraft_doc::{CharProps, Paragraph, Pos};
+
+    crate::test_fonts();
+    let small = CharProps { font: Some("Source Sans 3".into()), size: Some(11.0), ..Default::default() };
+    // The first line runs the full width; its large word makes it taller than the row its first
+    // word gave, and only that height reaches the float on the right. The line is too long for
+    // the span left of the float, but its words fit there.
+    let text = format!("Some words before the Tall word on a line {}", "that goes on with more words. ".repeat(20));
+    let mut p = Paragraph::with_text(&text, small.clone());
+    let tall = text.find("Tall").unwrap();
+    p.format(tall, tall + 4, &|c| c.size = Some(50.0)).unwrap();
+    p.mark = small;
+    p.props = wordcraft_doc::props::ParaProps { space_before: Some(0.0), space_after: Some(0.0), widow_control: Some(false), ..Default::default() };
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 100.0,
+        h: 60.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::Square, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 440.0, y: 110.0, ..Default::default() },
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    d.insert_object(&Pos::body(0, 5), shape, &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let (x, y, pl) = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Lines { path, para, x, y, story: StoryRef::Body, .. } if path.0.len() == 1 => Some((*x, *y, para.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let line = &pl.lines[0];
+    assert!(line.height > 40.0, "setup: the large word is on the first line: {}", line.height);
+    assert!((y + line.top - 72.0).abs() < 0.01, "the first line stays at the top, beside the float: {}", y + line.top);
+    let last = line.c1 - 1;
+    let end = x + line.xs[last - line.c0] + pl.clusters[last].adv;
+    assert!(end <= 440.0 + 0.01, "the first line wraps left of the float, ending at {end}");
 }

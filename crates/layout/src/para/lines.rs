@@ -448,11 +448,17 @@ impl<'e> Breaker<'e> {
                     self.row_h = v.height;
                     self.row_rest = spans.as_ref().ok().into_iter().flat_map(|spans| spans.iter().skip(current + 1).copied()).collect();
                 } else {
+                    // The room the line needs: all of it, or at least its first word, since a
+                    // line that is too long for a narrower span wraps there.
+                    let lead = (sc.line_start_x - sc.left).max(0.0);
                     let line_width = (content_end(pl, &sc, c1) - sc.line_start_x).max(0.0);
-                    let fits = spans.as_ref().is_ok_and(|spans| spans.iter().any(|(left, right)| *right - *left + 0.01 >= line_width));
+                    let first_word = self.widths.get(sc.c0).copied().unwrap_or(line_width);
+                    let need = lead + line_width.min(first_word);
+                    let fits = spans.as_ref().is_ok_and(|spans| spans.iter().any(|(left, right)| *right - *left + 0.01 >= need));
                     if fits {
-                        // The measured line meets an exclusion, but it can fit in one of the
-                        // remaining spans. Rebreak it there at this top using its measured height.
+                        // The measured line meets an exclusion, but it, or its start, fits in one
+                        // of the remaining spans. Rebreak it there at this top using its measured
+                        // height.
                         self.row_h = v.height;
                         self.row_rest = spans.as_ref().ok().into_iter().flat_map(|spans| spans.iter().copied()).collect();
                         sc = self.scan_line(pl);
