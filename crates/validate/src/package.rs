@@ -563,7 +563,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = load_glossary(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable, main_ambiguous, acc);
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let (reachable, reachable_custom_xml, walk_truncated) =
+    let (reachable, reachable_custom_xml, walk_truncated, _) =
         reachability(&rels, &collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
     let reachable_truncated = unnamed_entry || walk_truncated;
     Some(Package {
@@ -1823,14 +1823,15 @@ fn suffix_rels_set(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> Option
 }
 
 /// Compute the set of lowercased package paths reached by recorded root edges, together with
-/// whether the rooted walk met an open frontier from truncation or competing relationship records.
+/// whether the rooted walk met an open frontier from truncation or competing relationship records
+/// and the peak pending queue length.
 fn reachability(
     rels: &[RelsPart],
     collapsed_names: &HashSet<String>,
     suffix_rels: Option<&CompleteSet<String>>,
     unexamined_reader_dups: bool,
     unexamined_duplicate_names: Option<&SuffixDuplicates>,
-) -> (HashSet<String>, HashSet<String>, bool) {
+) -> (HashSet<String>, HashSet<String>, bool, usize) {
     observation_contract! {
         rules: "-";
         collections: "access.missing*2,field.rels*1,type.CompleteSet*1,type.HashMap*2,type.HashSet*6,type.Vec*2";
@@ -1850,13 +1851,11 @@ fn reachability(
     }
     let mut seen = HashSet::from(["[content_types].xml".to_string(), "_rels/.rels".to_string()]);
     let mut custom_xml = HashSet::new();
-    let mut visited = HashSet::new();
+    let mut scheduled = HashSet::from(["_rels/.rels".to_string()]);
     let mut truncated = in_suffix("_rels/.rels") || has_unexamined_dup("_rels/.rels") || is_collapsed("_rels/.rels");
     let mut pending: Vec<usize> = by_name.get("_rels/.rels").cloned().unwrap_or_default();
+    let mut peak_pending = pending.len();
     while let Some(index) = pending.pop() {
-        if !visited.insert(index) {
-            continue;
-        }
         let rp = &rels[index];
         let rp_lower = rp.name.to_ascii_lowercase();
         if rp.truncated || in_suffix(&rp_lower) || has_unexamined_dup(&rp_lower) || is_collapsed(&rp_lower) {
@@ -1870,16 +1869,19 @@ fn reachability(
                 }
                 seen.insert(key);
                 let next_rels = rels_part_name(target).to_ascii_lowercase();
-                if in_suffix(&next_rels) || has_unexamined_dup(&next_rels) {
-                    truncated = true;
-                }
-                if let Some(indices) = by_name.get(&next_rels) {
-                    pending.extend(indices.iter().copied());
+                if scheduled.insert(next_rels.clone()) {
+                    if in_suffix(&next_rels) || has_unexamined_dup(&next_rels) {
+                        truncated = true;
+                    }
+                    if let Some(indices) = by_name.get(&next_rels) {
+                        pending.extend(indices.iter().copied());
+                        peak_pending = peak_pending.max(pending.len());
+                    }
                 }
             }
         }
     }
-    (seen, custom_xml, truncated)
+    (seen, custom_xml, truncated, peak_pending)
 }
 
 /// Resolve an internal relationship target against a source directory into a package path,
@@ -2441,4 +2443,70 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
+
+    /// PR #8303 item 2: repeated edges to the same target across multiple loaded case spellings
+    /// must schedule each folded `.rels` group once (bounding peak queue size by `rels.len()`)
+    /// while preserving per-edge target and `customXml` observations.
+    #[test]
+    fn cr8303_item2_reachability_schedules_each_folded_rels_group_once() {
+        let make_rel = |id: &str, kind: &str, target: &str| Rel {
+            id: id.into(),
+            role: RelationKind::parse(kind),
+            kind: kind.to_string(),
+            target_abs: Some(target.to_string()),
+            external: false,
+        };
+        let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        let custom_xml = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
+        let header = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header";
+
+        // 16 repeated edges to the same target (including a later customXml edge and a root-cycle edge)
+        // with 4 loaded case spellings of its `.rels` part.
+        let mut root_rels = Vec::new();
+        for i in 0..15 {
+            root_rels.push(make_rel(&format!("r{i}"), office, "word/document.xml"));
+        }
+        root_rels.push(make_rel("rCx", custom_xml, "word/document.xml"));
+
+        let rels = vec![
+            RelsPart { name: "_rels/.rels".to_string(), rels: root_rels, incomplete: false, truncated: false, inventory_complete: true },
+            RelsPart {
+                name: "word/_rels/document.xml.rels".to_string(),
+                rels: vec![make_rel("rH1", header, "word/header1.xml"), make_rel("rSelf", office, "")],
+                incomplete: false,
+                truncated: false,
+                inventory_complete: true,
+            },
+            RelsPart {
+                name: "word/_rels/DOCUMENT.XML.RELS".to_string(),
+                rels: vec![make_rel("rH2", header, "word/header2.xml")],
+                incomplete: false,
+                truncated: false,
+                inventory_complete: true,
+            },
+            RelsPart {
+                name: "WORD/_rels/document.xml.rels".to_string(),
+                rels: Vec::new(),
+                incomplete: false,
+                truncated: false,
+                inventory_complete: true,
+            },
+            RelsPart {
+                name: "Word/_Rels/Document.xml.rels".to_string(),
+                rels: Vec::new(),
+                incomplete: false,
+                truncated: false,
+                inventory_complete: true,
+            },
+        ];
+        let empty_suffix = Observed::complete(HashSet::new()).into_complete_set();
+        let (seen, reached_custom_xml, truncated, peak_pending) = reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), false, None);
+
+        assert!(!truncated);
+        assert!(peak_pending <= rels.len(), "peak pending {peak_pending} exceeded rels.len() {}", rels.len());
+        assert!(seen.contains("word/document.xml"));
+        assert!(seen.contains("word/header1.xml"));
+        assert!(seen.contains("word/header2.xml"));
+        assert!(reached_custom_xml.contains("word/document.xml"), "later customXml edge on already-scheduled group must still be recorded");
+    }
 }
