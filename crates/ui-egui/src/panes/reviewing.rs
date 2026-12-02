@@ -1,4 +1,14 @@
-use super::{Stroke, Tokens, Ui, Value, WordApp, json, regular, semibold};
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, Entry, Props, Show, ShowContainer, Sizing};
+use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::pickers::Select;
+use craft::ui::sections::GroupBox;
+use craft::ui::style::TypeRole;
+use egui::Ui;
+use serde_json::{Value, json};
+
+use super::WordApp;
 
 /// Longest change text a card shows; the rest is elided.
 const PREVIEW_CHARS: usize = 300;
@@ -8,6 +18,7 @@ const PREVIEW_CHARS: usize = 300;
 /// when, the text) with Go to, Accept and Reject. Accept and Reject on a card resolve that change
 /// alone (`review.accept {"change": n}`), even where it shares its text with another author's.
 pub(super) fn reviewing(app: &mut WordApp, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
     let all = app.session.run("review.changes", &json!({})).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
     let comments = app
         .session
@@ -15,10 +26,9 @@ pub(super) fn reviewing(app: &mut WordApp, ui: &mut Ui) {
         .ok()
         .and_then(|v| v.as_array().map(|a| a.iter().filter(|c| c.get("parent").is_none_or(Value::is_null)).count()))
         .unwrap_or(0);
-    let t = Tokens::get(ui.ctx());
     let author = |c: &Value| c.get("author").and_then(Value::as_str).unwrap_or("").to_string();
     let kind = |c: &Value| c.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
-    // Reviewers in the order they first appear, each with a colour of the balloon palette.
+    // Reviewers in the order they first appear.
     let mut authors: Vec<String> = Vec::new();
     for c in &all {
         let a = author(c);
@@ -26,14 +36,10 @@ pub(super) fn reviewing(app: &mut WordApp, ui: &mut Ui) {
             authors.push(a);
         }
     }
-    let colour = |a: &str| {
-        let i = authors.iter().position(|x| x == a).unwrap_or(0);
-        t.author_colors.get(i % t.author_colors.len()).copied().unwrap_or(t.text)
-    };
 
     let count = |kinds: &[&str]| all.iter().filter(|c| kinds.contains(&kind(c).as_str())).count();
     let summary = if all.len() == 1 { tl!("1 revision").to_string() } else { format!("{} {}", all.len(), tl!("revisions")) };
-    ui.label(egui::RichText::new(summary).font(semibold(13.0)));
+    Text::new(summary).role(TypeRole::BodyStrong).show(ui);
     let detail = [
         (tl!("Insertions"), count(&["insert"])),
         (tl!("Deletions"), count(&["delete"])),
@@ -45,7 +51,7 @@ pub(super) fn reviewing(app: &mut WordApp, ui: &mut Ui) {
     .map(|(name, n)| format!("{name}: {n}"))
     .collect::<Vec<_>>()
     .join("  ·  ");
-    ui.label(egui::RichText::new(detail).small().weak());
+    Text::new(detail).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
 
     // Which reviewer's changes are shown; a reviewer whose changes are all gone falls back to all.
     let document = app.session.document_id();
@@ -56,34 +62,32 @@ pub(super) fn reviewing(app: &mut WordApp, ui: &mut Ui) {
     }
     let name = |a: &str| if a.is_empty() { tl!("Unknown author").to_string() } else { a.to_string() };
     let mut action: Option<(&'static str, Value)> = None;
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        let shown = filter.as_deref().map_or_else(|| tl!("All reviewers").to_string(), name);
-        let show = ui.label(tl!("Show:"));
-        let combo = craft_ui::ComboBox::from_id_salt("reviewing_pane_filter").selected_text(shown).show_ui(ui, |ui| {
-            ui.selectable_value(&mut filter, None, tl!("All reviewers"));
-            for a in &authors {
-                ui.selectable_value(&mut filter, Some(a.clone()), name(a));
-            }
-        });
-        combo.response.labelled_by(show.id);
+    // Entry 0 is every reviewer; entry n is the nth reviewer.
+    let entries: Vec<Entry<usize>> = std::iter::once(Entry::new(0, tl!("All reviewers").to_string()))
+        .chain(authors.iter().enumerate().map(|(i, a)| Entry::new(i + 1, name(a))))
+        .collect();
+    let shown = filter.as_ref().and_then(|f| authors.iter().position(|a| a == f)).map_or(0, |i| i + 1);
+    if let Some(picked) = Select::new(tl!("Show:").to_string(), Bind::given(shown), &entries).sizing(Sizing::FillWidth).show(ui).value().copied() {
+        filter = picked.checked_sub(1).and_then(|i| authors.get(i).cloned());
+    }
+    Row::new().wrap(true).show(ui, |ui, _| {
         let params = filter.as_ref().map_or_else(|| json!({}), |a| json!({"author": a}));
         let (accept, reject) =
             if filter.is_some() { (tl!("Accept All Shown"), tl!("Reject All Shown")) } else { (tl!("Accept All"), tl!("Reject All")) };
-        if ui.add_enabled(!all.is_empty(), egui::Button::new(accept).small()).clicked() {
+        if Button::new(accept.to_string()).enabled(!all.is_empty()).show(ui).clicked() {
             action = Some(("review.acceptAll", params.clone()));
         }
-        if ui.add_enabled(!all.is_empty(), egui::Button::new(reject).small()).clicked() {
+        if Button::new(reject.to_string()).enabled(!all.is_empty()).show(ui).clicked() {
             action = Some(("review.rejectAll", params));
         }
     });
     ui.data_mut(|d| d.insert_temp(filter_key, filter.clone()));
-    ui.separator();
+    Divider::horizontal().show(ui);
 
     if all.is_empty() {
-        ui.label(egui::RichText::new(tl!("No tracked changes.")).small().weak());
+        Text::new(tl!("No tracked changes.").to_string()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
     }
-    egui::ScrollArea::vertical().id_salt("reviewing_pane_list").show(ui, |ui| {
+    Stack::new().fill_width().show(ui, |ui, _| {
         for (i, c) in all.iter().enumerate() {
             let who = author(c);
             if filter.as_ref().is_some_and(|f| *f != who) {
@@ -98,12 +102,12 @@ pub(super) fn reviewing(app: &mut WordApp, ui: &mut Ui) {
                 _ => tl!("Formatted"),
             };
             let when = c.get("date").and_then(Value::as_str).map(crate::local_time::revision_time).unwrap_or_default();
-            egui::Frame::NONE.fill(t.input).stroke(Stroke::new(1.0, t.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(name(&who)).font(semibold(12.0)).color(colour(&who)));
-                    ui.label(egui::RichText::new(what).font(regular(12.0)));
-                    ui.label(egui::RichText::new(when).small().weak());
+            GroupBox::new(name(&who), None).show(ui, |ui, _| {
+                Row::new().wrap(true).show(ui, |ui, _| {
+                    Text::new(what.to_string()).role(TypeRole::BodyStrong).show(ui);
+                    if !when.is_empty() {
+                        Text::new(when.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                    }
                 });
                 let text = if k == "format" {
                     let props = c.get("props").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -117,34 +121,29 @@ pub(super) fn reviewing(app: &mut WordApp, ui: &mut Ui) {
                     s
                 };
                 if !text.trim().is_empty() {
-                    let mut rich = egui::RichText::new(text).font(regular(12.5));
-                    rich = match k.as_str() {
-                        "delete" | "moveFrom" => rich.strikethrough(),
-                        "insert" | "moveTo" => rich.underline(),
-                        _ => rich,
-                    };
-                    ui.label(rich);
+                    Text::new(text.clone()).show(ui);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button(tl!("Go to")).clicked()
+                Row::new().wrap(true).show(ui, |ui, _| {
+                    if Button::new(tl!("Go to").to_string()).show(ui).clicked()
                         && let (Some(a), Some(b)) = (c.get("start"), c.get("end"))
                     {
                         action = Some(("select.range", json!({"anchor": a, "focus": b})));
                     }
-                    if ui.small_button(tl!("Accept")).clicked() {
+                    if Button::new(tl!("Accept").to_string()).show(ui).clicked() {
                         action = Some(("review.accept", json!({"change": i})));
                     }
-                    if ui.small_button(tl!("Reject")).clicked() {
+                    if Button::new(tl!("Reject").to_string()).show(ui).clicked() {
                         action = Some(("review.reject", json!({"change": i})));
                     }
                 });
             });
-            ui.add_space(6.0);
         }
     });
     // One action a frame: a resolved change shifts the indices of the ones after it.
     if let Some((id, params)) = action {
         let _ = app.run(id, params);
-        app.canvas.want_focus = id == "select.range";
+        if id == "select.range" {
+            app.canvas.focus_page(&ctx);
+        }
     }
 }
