@@ -536,7 +536,7 @@ fn a_deletion_of_your_own_insertion_under_another_revision_is_not_listed() {
     let mut doc = wordcraft_doc::Document::new();
     for (kind, date) in [(wordcraft_doc::RevisionKind::Insert, "2026-11-01T10:00:00Z"), (wordcraft_doc::RevisionKind::Delete, "2026-11-02T10:00:00Z")]
     {
-        doc.revisions.push(wordcraft_doc::Revision { kind, author: "Alice".into(), date: date.into(), move_name: None });
+        doc.revisions.push(wordcraft_doc::Revision::new(kind, "Alice", date));
     }
     let mut p = wordcraft_doc::Paragraph::with_text("Hello world", wordcraft_doc::CharProps { ins: Some(0), ..Default::default() });
     p.format(5, 11, &|c| c.del = Some(1)).expect("format");
