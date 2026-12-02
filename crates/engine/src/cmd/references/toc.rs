@@ -144,8 +144,16 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             continue;
         }
         let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
-        let by_style =
-            styles.iter().find(|(n, _)| s.doc.styles.get(style).is_some_and(|st| st.name.eq_ignore_ascii_case(n)) || n == style).map(|(_, l)| *l);
+        // `\t` names a built-in style as the user's Word shows it (`Kop 5` for `heading 5`), and
+        // Word's id for such a style is that name without its spaces (`Kop5`).
+        let by_style = styles
+            .iter()
+            .find(|(n, _)| {
+                s.doc.styles.get(style).is_some_and(|st| st.name.eq_ignore_ascii_case(n))
+                    || n == style
+                    || n.split_whitespace().collect::<String>().eq_ignore_ascii_case(style)
+            })
+            .map(|(_, l)| *l);
         // `Some(9)` direct outline level is body text: "Do Not Show in Table of Contents".
         let by_outline = f.has('u').then_some(p.props.outline_level).flatten().filter(|l| *l < 9).map(|l| l + 1).filter(|l| *l <= max);
         let hidden = f.has('u') && p.props.outline_level == Some(9);

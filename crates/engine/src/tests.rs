@@ -5297,6 +5297,43 @@ fn update_table_keeps_the_formatting_of_localized_toc_styles() {
     assert_eq!(entries, [("Arial".to_string(), true, false, 0.0), (level3, false, true, 11.0)], "{}", text(&s));
 }
 
+/// A TOC whose `\t` names a built-in style by its localized name (`Kop 5`), which Word writes
+/// as the style's id without the space (`Kop5`) while the style's own name stays `heading 5`:
+/// Update Table lists those headings rather than leave the table empty.
+#[test]
+fn update_table_finds_a_style_by_its_localized_name() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \t "Kop 5;1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = [
+        p("Inhoud1", &format!("{begin}{}", t("Old\t1"))),
+        r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#.to_string(),
+        p("Kop5", &t("Overview")),
+        p("Kop6", &t("Details")),
+        p("Kop5", &t("Summary")),
+    ]
+    .concat();
+    let styles = [
+        style_xml("Kop1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        r#"<w:style w:type="paragraph" w:styleId="Kop5"><w:name w:val="heading 5"/><w:basedOn w:val="Kop1"/><w:pPr><w:outlineLvl w:val="4"/></w:pPr></w:style>"#.to_string(),
+        style_xml("Kop6", "heading 6", r#"<w:outlineLvl w:val="5"/>"#, ""),
+        style_xml("Inhoud1", "toc 1", "", ""),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    run(&mut s, "references.updateToc", json!({}));
+    let entries: Vec<String> = s
+        .doc
+        .body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .filter(|p| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") || st.starts_with("Inhoud")))
+        .map(|p| p.plain_text().split('\t').next().unwrap_or("").to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert_eq!(entries, ["Overview", "Summary"], "{}", text(&s));
+}
+
 /// #3889: Word's TOC in two columns, written by Word in Portuguese. The TOC heading ends a
 /// one-column section; the entries, styled `Sumrio1`/`Sumrio2` (`toc 1`/`toc 2`), fill a continuous
 /// two-column one, and the field's end and the control's end share a paragraph after them. Update
