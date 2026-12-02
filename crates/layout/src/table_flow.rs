@@ -346,6 +346,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             match split {
                 Some((a, b)) => {
                     place(pb, &a);
+                    // Word closes every cell at the cut, a vertical merge that ends in the split
+                    // row or starts in it included, and draws their top edge again at the head of
+                    // the next page (synthetic control, Word for Mac 16.93).
                     close(pb, &b.open);
                     table_notes(ctx, pb, &a.items);
                     rest = Some(b);
