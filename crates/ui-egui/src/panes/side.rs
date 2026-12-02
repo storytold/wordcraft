@@ -2,16 +2,18 @@ use std::borrow::Cow;
 
 use craft::behavior::{IconId, Selection, SelectionChange, keyed};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props, SelectMode, Show, ShowCollection, ShowContainer, clicked};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props, SelectMode, Show, ShowCollection, ShowContainer, Sizing, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::menu::Menu;
+use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::primitives::IconSpec;
 use egui::Ui;
 use serde_json::{Value, json};
 
 use super::WordApp;
+use crate::dialogs::StyleFilter;
 
 /// Items collected by Copy and Cut, newest first; clicking one pastes it at the caret.
 pub(super) fn clipboard(app: &mut WordApp, ui: &mut Ui) {
@@ -97,14 +99,43 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
         let _ = app.run("styles.inspector", json!({}));
     }
-    let mut list: Vec<(String, String, bool, bool)> = app
-        .session
-        .doc
-        .styles
-        .styles
+    // The same Show filter as Manage Styles, kept between runs. Used styles by default: an
+    // unreferenced linked character twin ("标题 7 字符") stays out of this pane too.
+    let mut filter = app.ui.styles_pane_filter;
+    let options: Vec<Entry<StyleFilter>> = [StyleFilter::InUse, StyleFilter::All, StyleFilter::Custom]
+        .into_iter()
+        .map(|f| Entry::new(f, tl!(f.label()).to_owned()))
+        .collect();
+    let _ = Select::new(tl!("Show:").to_owned(), Bind::bound(&mut filter), &options)
+        .id_salt("styles_pane_filter")
+        .look(SelectLook::Quiet)
+        .sizing(Sizing::Content)
+        .show(ui);
+    app.ui.styles_pane_filter = filter;
+    // One source of truth with Manage Styles: `manage_list` folds a linked pair into its
+    // paragraph half, marks `inUse`/`custom` for the filter, and carries `useCount`.
+    let all = wordcraft_engine::cmd::para::manage_list(&app.session, false);
+    let all = all.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut list: Vec<(String, String, bool, bool, usize)> = all
         .iter()
-        .filter(|s| !s.hidden && s.kind != wordcraft_doc::StyleKind::Table)
-        .map(|s| (s.id.clone(), crate::i18n::style_name(s), s.kind == wordcraft_doc::StyleKind::Character, s.builtin))
+        .filter(|st| filter.keep(st))
+        .filter_map(|st| {
+            if st.get("type").and_then(Value::as_str) == Some("table") || st.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
+            let id = st.get("id")?.as_str()?.to_string();
+            let name = app
+                .session
+                .doc
+                .styles
+                .get(&id)
+                .map(crate::i18n::style_name)
+                .unwrap_or_else(|| st.get("name").and_then(Value::as_str).unwrap_or(&id).to_string());
+            let is_char = st.get("type").and_then(Value::as_str) == Some("character");
+            let builtin = st.get("builtIn").and_then(Value::as_bool).unwrap_or(false);
+            let count = st.get("useCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            Some((id, name, is_char, builtin, count))
+        })
         .collect();
     list.sort_by_key(|s| s.1.to_lowercase());
     let names: Vec<(usize, String)> = list.iter().enumerate().map(|(at, s)| (at, s.1.clone())).collect();
@@ -118,7 +149,7 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &source, &mut |key, _| {
-            let (_, name, is_char, _) = &list[*key];
+            let (_, name, is_char, _, _) = &list[*key];
             // The marker tells a character style from a paragraph style.
             ListRow::new(name.clone()).trailing(if *is_char { "a" } else { "¶" })
         });
@@ -137,8 +168,12 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     }
     let menu_id = app.window_id("styles_row_menu");
     let entries = |row: usize| {
-        let builtin = list.get(row).is_some_and(|s| s.3);
+        let (builtin, count) = list.get(row).map(|s| (s.3, s.4)).unwrap_or((false, 0));
+        let used = crate::i18n::fmt(tl!("Used in {count} places"), &[("count", &count.to_string())]);
         vec![
+            Entry::new("select_all".to_owned(), tl!("Select All Instances").to_owned()).description(used.clone()),
+            Entry::new("reapply".to_owned(), tl!("Reapply Style").to_owned()).description(used),
+            Entry::separator(),
             Entry::new("modify".to_owned(), tl!("Modify…").to_owned()),
             Entry::new("update".to_owned(), tl!("Update to Match Selection").to_owned()),
             Entry::new("delete".to_owned(), tl!("Delete").to_owned()).enabled(!builtin),
@@ -148,6 +183,14 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         && let Some((id, ..)) = list.get(row)
     {
         match picked.as_str() {
+            "select_all" => {
+                let _ = app.run("styles.selectAll", json!({"style": id}));
+                app.canvas.focus_page(&ctx);
+            }
+            "reapply" => {
+                let _ = app.run("styles.reapply", json!({"style": id}));
+                app.canvas.focus_page(&ctx);
+            }
             "modify" => {
                 let _ = crate::dialogs::style_forms::modify_style(app, id);
             }

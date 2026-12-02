@@ -449,3 +449,45 @@ fn diagram_tab_display_keeps_the_legacy_identity() {
     assert_eq!(location("SmartArt Design › Diagram Styles"), "Diagram-FX › Styles-FX");
     apply_language(Lang::EN);
 }
+
+#[test]
+fn macro_and_report_entries_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Macros…"), "宏…");
+    assert_eq!(tr(zh, "Enhanced Tools"), "增强工具");
+    assert_eq!(tr(zh, "Macro result"), "宏执行结果");
+    assert_eq!(tr(zh, "Apply Heading Styles"), "套用标题样式");
+    assert_eq!(tr(zh, "Clean Manual Numbering"), "清理手动编号");
+    assert_eq!(tr(zh, "Clean Unused Styles"), "清理垃圾样式");
+    assert_eq!(tr(zh, "Select All Tables"), "选中所有表格");
+    assert_eq!(tr(zh, "name"), "按样式名称");
+    assert_eq!(tr(zh, "outline"), "按大纲级别");
+    assert_eq!(tr(zh, "prefix"), "按编号前缀");
+    assert_eq!(tr(zh, "keep"), "保持原样");
+    assert_eq!(tr(zh, "No unused styles found."), "未发现未使用的样式。");
+    assert_eq!(tr(zh, "All table cells are selected."), "已选中所有表格单元格。");
+}
+
+#[test]
+fn chinese_font_section_and_all_heading_targets_are_translated() {
+    needs_catalogs!();
+    let zh = lang("zh-hans");
+    assert_eq!(tr(zh, "Chinese & East Asian Fonts"), "中文 / 东亚字体");
+    assert_eq!(tr(zh, "Normal"), "正文");
+    for (en, cn) in [
+        ("Heading 1", "标题 1"),
+        ("Heading 2", "标题 2"),
+        ("Heading 3", "标题 3"),
+        ("Heading 4", "标题 4"),
+        ("Heading 5", "标题 5"),
+        ("Heading 6", "标题 6"),
+        ("Heading 7", "标题 7"),
+        ("Heading 8", "标题 8"),
+        ("Heading 9", "标题 9"),
+    ] {
+        assert_eq!(tr(zh, en), cn, "{en}");
+    }
+    assert_eq!(tr(zh, "Keep as is"), "保持原样");
+    assert_eq!(tr(zh, "Body text"), "正文");
+}

@@ -1936,6 +1936,61 @@ fn updating_a_style_to_match_a_symbol_does_not_take_its_font() {
 }
 
 #[test]
+fn selecting_and_reapplying_all_instances_of_a_style() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    for i in [0, 2] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 5}}));
+        run(&mut s, "format.bold", json!({}));
+        assert!(bold_at(&s, i, 0), "direct bold was set on paragraph {i}");
+    }
+
+    let selected = run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    assert_eq!(selected["count"], json!(2), "{selected}");
+    assert_eq!(s.sel.ordered().0, Pos::body(0, 0));
+    assert_eq!(s.sel.ordered().1, Pos::body(0, 5));
+    assert_eq!(
+        s.column_segments(),
+        Some(&[
+            (Pos::body(0, 0), Pos::body(0, 5)),
+            (Pos::body(2, 0), Pos::body(2, 5)),
+        ][..]),
+        "only the Heading1 paragraphs are selected, not the body text between them"
+    );
+    assert_eq!(s.selected_text(), "Alpha\nGamma", "the body paragraph must not be in the selection");
+
+    let reapplied = run(&mut s, "styles.reapply", json!({"style": "Heading1"}));
+    assert_eq!(reapplied["count"], json!(2), "{reapplied}");
+    assert!(!bold_at(&s, 0, 0), "reapplying Heading1 must clear its direct bold");
+    assert!(!bold_at(&s, 2, 0), "reapplying Heading1 must clear its direct bold");
+    assert_eq!(text(&s), "Alpha\nBody\nGamma\nTail");
+}
+
+#[test]
+fn applying_a_style_after_select_all_instances_skips_the_text_between() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\nBody\nGamma\nTail"}));
+    for (i, style) in [(0, "Heading1"), (1, "Normal"), (2, "Heading1"), (3, "Normal")] {
+        run(&mut s, "select.range", json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}}));
+        run(&mut s, "para.style", json!({"style": style}));
+    }
+
+    run(&mut s, "styles.selectAll", json!({"style": "Heading1"}));
+    run(&mut s, "para.style", json!({"style": "Heading2"}));
+
+    let style_at = |i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props.style.clone();
+    assert_eq!(style_at(0).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(2).as_deref(), Some("Heading2"));
+    assert_eq!(style_at(1).as_deref(), Some("Normal"), "the body between heading instances must stay untouched");
+    assert_eq!(style_at(3).as_deref(), Some("Normal"));
+}
+
+#[test]
 fn replacing_a_symbol_with_text_gives_the_text_no_symbol_font() {
     let mut s = text_then_symbol();
     run(&mut s, "edit.replaceAll", json!({"text": "\u{F0FC}", "with": "OK"}));
@@ -9347,6 +9402,99 @@ fn asian_typography_sets_flags_on_selected_paragraphs_and_undoes() {
     // Without flags it only reports them.
     let r = run(&mut s, "para.asianTypography", json!({}));
     assert_eq!(r["asianTypography"]["kinsoku"], true);
+}
+
+#[test]
+fn manage_styles_marks_which_styles_are_in_use() {
+    let mut s = s();
+    // Use a custom paragraph style so it is definitely "in use".
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyUsed".into(),
+        name: "My Used".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+        id: "MyGhost".into(),
+        name: "My Ghost".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+    s.run("document.setText", &json!({"text": "正文\n普通正文"})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+    s.run("para.style", &json!({"style": "My Used"})).unwrap();
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let list = list.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("My Used")["inUse"], true, "a referenced style is in use");
+    assert_eq!(find("My Used")["custom"], true, "a non-built-in style is custom");
+    assert_eq!(find("My Ghost")["inUse"], false, "an unreferenced style is not in use");
+    assert_eq!(find("My Ghost")["custom"], true);
+    assert_eq!(find("Normal")["inUse"], true, "the default body style is in use");
+    assert_eq!(find("Normal")["custom"], false, "built-in styles are not custom");
+}
+
+#[test]
+fn manage_styles_counts_usage_and_recommended_sort_reorders_custom_styles() {
+    let mut s = s();
+    for id in ["Alpha", "Beta", "Gamma"] {
+        Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+            id: id.into(),
+            name: id.into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            ..Default::default()
+        });
+    }
+    s.run("document.setText", &json!({"text": "一\n二\n三\n四"})).unwrap();
+    let apply = |s: &mut Session, block: u32, style: &str| {
+        s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+        s.run("para.style", &json!({"style": style})).unwrap();
+    };
+    apply(&mut s, 0, "Beta");
+    apply(&mut s, 1, "Beta");
+    apply(&mut s, 2, "Gamma");
+
+    let recommended = run(&mut s, "styles.manage", json!({}));
+    let list = recommended.as_array().unwrap();
+    let find = |name: &str| list.iter().find(|x| x["name"] == name).unwrap_or_else(|| panic!("{name} listed"));
+    assert_eq!(find("Beta")["useCount"], json!(2), "two paragraphs use Beta");
+    assert_eq!(find("Gamma")["useCount"], json!(1));
+    assert_eq!(find("Alpha")["useCount"], json!(0), "unused custom style");
+    assert_eq!(find("Alpha")["inUse"], false, "an unused custom style is filtered out by default");
+    assert!(find("Normal")["useCount"].as_u64().unwrap() >= 1, "implicit Normal paragraphs count too");
+    let pos = |name: &str| list.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos("Beta") < pos("Gamma") && pos("Gamma") < pos("Alpha"), "recommended sorts by usage: {recommended}");
+
+    let alphabetical = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let a = alphabetical.as_array().unwrap();
+    let pos_a = |name: &str| a.iter().position(|x| x["name"] == name).unwrap();
+    assert!(pos_a("Alpha") < pos_a("Beta") && pos_a("Beta") < pos_a("Gamma"), "the two orders really differ: {alphabetical}");
+}
+
+#[test]
+fn manage_styles_folds_a_linked_character_twin_into_its_paragraph_style() {
+    let mut s = s();
+    let mut para = wordcraft_doc::Style {
+        id: "MyHead".into(),
+        name: "My Head".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    };
+    para.linked = Some("MyHeadChar".into());
+    let mut chr = wordcraft_doc::Style {
+        id: "MyHeadChar".into(),
+        name: "My Head 字符".into(),
+        kind: wordcraft_doc::StyleKind::Character,
+        ..Default::default()
+    };
+    chr.linked = Some("MyHead".into());
+    Arc::make_mut(&mut s.doc.styles).styles.extend([para, chr]);
+
+    let list = run(&mut s, "styles.manage", json!({"sort": "alphabetical"}));
+    let names: Vec<&str> = list.as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+    assert!(names.contains(&"My Head"), "the paragraph half stays listed");
+    assert!(!names.contains(&"My Head 字符"), "Word hides a linked char twin; the Styles pane must too");
 }
 
 #[test]

@@ -4,12 +4,14 @@
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::AboutTab;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::WordApp;
 
 mod bookmarks;
 pub(crate) mod chrome;
+mod clean_styles;
 mod customize_keyboard;
 mod enclose;
 mod find;
@@ -17,6 +19,7 @@ mod find_replace;
 mod font;
 mod forms;
 pub(crate) mod host;
+mod heading_map;
 mod link;
 mod macros;
 mod mailings;
@@ -26,6 +29,7 @@ mod paragraph;
 mod paste_special;
 mod phonetic;
 pub(crate) mod prompts;
+pub(crate) mod reports;
 mod search_commands;
 mod simple_forms;
 pub(crate) mod style_forms;
@@ -38,6 +42,36 @@ pub(crate) use host::close_all;
 #[cfg(test)]
 pub(crate) use mailings::{FilterRow, RecipientDraft, RecipientFilter, RecipientListDialog, hold_rows, merge_order, visible_recipients};
 pub(crate) use page_setup::PAPER_LABELS;
+
+/// The "show which styles" filter, shared by the Styles pane and the Manage Styles data.
+/// Defaults to used styles so an unused linked character twin (e.g. "标题 7 字符") stays hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StyleFilter {
+    #[default]
+    InUse,
+    All,
+    Custom,
+}
+
+impl StyleFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            StyleFilter::InUse => "Styles in use",
+            StyleFilter::All => "All styles",
+            StyleFilter::Custom => "Custom styles",
+        }
+    }
+
+    pub fn keep(self, st: &Value) -> bool {
+        let used = st.get("inUse").and_then(Value::as_bool).unwrap_or(false);
+        let custom = st.get("custom").and_then(Value::as_bool).unwrap_or(false);
+        match self {
+            StyleFilter::InUse => used,
+            StyleFilter::All => true,
+            StyleFilter::Custom => custom,
+        }
+    }
+}
 
 /// `max_rows` for a `TileGrid` that shows `rows` rows of `columns` tiles. The collection counts the cap in
 /// items (the tile `rows` in, not the grid row it is in), so a cap of `rows` shows one row; a cap past the item
@@ -95,6 +129,8 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "customizeKeyboard" => customize_keyboard::open(app, name, params, parent),
         "customizeRibbon" | "customizeQuickAccess" => dialogs_ribbon::open(app, name, params, parent),
         "macros" => macros::open(app, name, params, parent),
+        "cleanUnusedStyles" => clean_styles::open(app, name, params, parent),
+        "applyHeadingStyles" => heading_map::open(app, name, params, parent),
         "controlProperties" => dialogs_controls::open(app, name, params, parent),
         // Search opens in the title bar's box when the window shows it; its module decides.
         "commands" => search_commands::open(app, name, params, parent),

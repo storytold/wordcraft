@@ -1,7 +1,9 @@
 use super::format::fmt;
 use super::lists::touch_all;
 use super::{CharProps, CmdError, CmdResult, ParaProps, Session, Style, StyleKind, Value, json, p, sel_result};
+use crate::Selection;
 use std::sync::Arc;
+use wordcraft_doc::{Path, StoryRef};
 
 pub(super) fn style_id(s: &Session, name: &str) -> Result<String, CmdError> {
     s.doc.styles.find(name).map(|x| x.id.clone()).ok_or_else(|| CmdError::Params(format!("no style `{name}`")))
@@ -139,6 +141,99 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
         clear_resets(para, 0, len, true, &reset)?;
     }
     Ok(())
+}
+
+/// Every place in the body that uses `id`: whole paragraphs for paragraph styles, exact runs for
+/// character styles. Table-cell paragraphs are included through the body's paragraph paths.
+fn styled_ranges(s: &Session, id: &str, kind: StyleKind) -> Vec<(StoryRef, Path, usize, usize)> {
+    let mut out = Vec::new();
+    for path in s.doc.para_paths(StoryRef::Body) {
+        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+        if kind == StyleKind::Character {
+            let mut at = 0;
+            for run in &p.runs {
+                if run.len > 0 && run.props.style.as_deref() == Some(id) {
+                    out.push((StoryRef::Body, path.clone(), at, at + run.len));
+                }
+                at += run.len;
+            }
+        } else if p.props.style.as_deref() == Some(id) {
+            out.push((StoryRef::Body, path, 0, p.len()));
+        }
+    }
+    out
+}
+
+/// Word's Styles pane "Select All Instances": select every use of the style, not one continuous
+/// span from the first to the last. WordCraft already carries disjoint line pieces in a
+/// `ColumnBlock`; reuse that path so copying, formatting and the UI highlight see only the actual
+/// paragraph/run instances (V1.13 bug). The ordinary selection is left on the first instance as
+/// the block's anchor.
+pub(super) fn select_all_of_style(s: &mut Session, v: &Value) -> CmdResult {
+    let id = style_id(s, p::req_str(v, "style")?)?;
+    let kind = s.doc.styles.get(&id).map(|x| x.kind).unwrap_or_default();
+    let ranges = styled_ranges(s, &id, kind);
+    s.column = None;
+    if let Some(first) = ranges.first() {
+        s.sel = Selection {
+            anchor: wordcraft_doc::Pos { story: first.0, path: first.1.clone(), off: first.2 },
+            focus: wordcraft_doc::Pos { story: first.0, path: first.1.clone(), off: first.3 },
+        };
+        let segments = ranges
+            .iter()
+            .map(|(story, path, from, to)| {
+                (
+                    wordcraft_doc::Pos { story: *story, path: path.clone(), off: *from },
+                    wordcraft_doc::Pos { story: *story, path: path.clone(), off: *to },
+                )
+            })
+            .collect();
+        s.column = Some(crate::ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: 0.0,
+            focus_x: 0.0,
+            segments,
+            cells: None,
+        });
+        s.column_mode = false;
+        s.widened = None;
+        s.goal_x = None;
+        s.pending = None;
+    }
+    let mut out = sel_result(s)?;
+    out["count"] = json!(ranges.len());
+    Ok(out)
+}
+
+/// Word's "Reapply Style": put the style back on every instance and drop the direct font,
+/// size and colour that was layered on top of it. Unlike selecting a span, this changes only the
+/// paragraphs/runs that actually use the style, so other styles in between are left alone.
+pub(super) fn reapply_style(s: &mut Session, v: &Value) -> CmdResult {
+    let id = style_id(s, p::req_str(v, "style")?)?;
+    let kind = s.doc.styles.get(&id).map(|x| x.kind).unwrap_or_default();
+    let ranges = styled_ranges(s, &id, kind);
+    let count = ranges.len();
+    for (story, path, from, to) in ranges {
+        let para = s.doc.para_mut(story, &path)?;
+        para.format(from, to, &|c| {
+            // Reapply clears direct formatting (bold, size, colour, …) but keeps a character
+            // style layered on top of the paragraph style, just as Word does.
+            let style = c.style.clone();
+            let mut cleared = c.cleared();
+            cleared.style = style;
+            *c = cleared;
+        })?;
+        let style = para.mark.style.clone();
+        para.mark = para.mark.cleared();
+        para.mark.style = style;
+    }
+    if count == 0 {
+        return sel_result(s);
+    }
+    touch_all(s);
+    let mut out = sel_result(s)?;
+    out["count"] = json!(count);
+    Ok(out)
 }
 
 pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {

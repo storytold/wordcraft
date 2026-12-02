@@ -2106,6 +2106,8 @@ fn shortcuts_run_after_a_pane_resize() {
         |h: &H| h.query_all(By::new().role(Role::Group).label("Styles")).map(|n| n.rect()).find(|r| r.height() > 300.0).expect("Styles pane frame");
 
     let mut a = app();
+    // The Nav port defaults the pane to used styles; show all so the frame is tall enough to drag.
+    a.ui.styles_pane_filter = crate::dialogs::StyleFilter::All;
     a.run("view.stylesPane", json!({"value": true})).unwrap();
     let mut h = harness(a);
     h.step();

@@ -51,6 +51,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("styles.copyFrom", "Copy Styles", "View › Templates › Organizer", copy_from)
             .params(r#"{"path": string, "data"?: base64, "styles": [name or id]} → {"added", "replaced", "skipped"}"#),
+        CommandSpec::new("styles.copyTo", "Copy Styles to File", "View › Templates › Organizer", copy_to)
+            .params(r#"{"path": string, "styles": [name or id]} → {"added", "replaced", "skipped", "path"}"#),
         CommandSpec::new("styles.rename", "Rename Style", "View › Templates › Organizer", rename)
             .params(r#"{"style": string (name or id; custom styles only), "name": string}"#),
     ]
@@ -157,6 +159,34 @@ fn copy_from(s: &mut Session, v: &Value) -> CmdResult {
     }
     let report = copy_styles(&mut s.doc, &src, &ids);
     touch_all(s);
+    Ok(report)
+}
+
+/// The Organizer's other direction: copy styles from this document into the file on the right.
+/// The file is written in place; the current document is untouched and no undo step is recorded.
+fn copy_to(s: &mut Session, v: &Value) -> CmdResult {
+    let path = p::req_str(v, "path")?.to_string();
+    let names: Vec<&str> = match v.get("styles") {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).take(MAX_COPY).collect(),
+        Some(Value::String(one)) => vec![one.as_str()],
+        _ => return Err(CmdError::Params("`styles` (list of style names or ids) is required".into())),
+    };
+    if names.is_empty() {
+        return Err(CmdError::Params("`styles` is empty".into()));
+    }
+    let base = s.path.clone();
+    let file = local_path(&path, base.as_deref()).ok_or_else(|| CmdError::Failed(format!("`{path}` is not a local file")))?;
+    let mut dst = load_other(&path, p::str(v, "data"), base.as_deref())?;
+    let mut ids = Vec::new();
+    for n in names {
+        let st = s.doc.styles.find(n).ok_or_else(|| CmdError::Params(format!("this document has no style `{n}`")))?;
+        ids.push(st.id.clone());
+    }
+    let mut report = copy_styles(&mut dst, &s.doc, &ids);
+    crate::io::save_path(&file, &dst).map_err(CmdError::Failed)?;
+    if let Some(o) = report.as_object_mut() {
+        o.insert("path".into(), json!(path));
+    }
     Ok(report)
 }
 
@@ -490,6 +520,25 @@ mod tests {
 
     /// The template path comes from the document, so opening never reads it, even with
     /// "Automatically update document styles" on: only an explicit `tools.updateStyles` does.
+    #[test]
+    fn organizer_copies_styles_to_a_file() {
+        // The Organizer's left column is this document; Export must be able to write a style
+        // from there into the file shown on the right, not only import from right to left.
+        let path = save("copy-to", &Document::new());
+        let p = path.to_string_lossy().to_string();
+        let mut s = Session::new(template());
+        let r = s.run("styles.copyTo", &json!({"path": p, "styles": ["Callout"]})).unwrap();
+        let added = r["added"].as_array().unwrap();
+        assert!(added.iter().any(|n| n == "Callout"), "{r}");
+        assert!(added.iter().any(|n| n == "Box"), "the missing base must come along: {r}");
+
+        let file = crate::io::open_path(&path).unwrap();
+        assert_eq!(file.styles.get("Callout").unwrap().chr.italic, Some(true));
+        assert_eq!(file.styles.get("Callout").unwrap().based_on.as_deref(), Some("Box"));
+        assert!(s.doc.styles.get("Callout").is_some(), "the current document is unchanged");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn opening_a_linked_document_never_reads_its_template() {
         let path = save("open", &template());
