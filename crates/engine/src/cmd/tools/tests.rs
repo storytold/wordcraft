@@ -4211,6 +4211,7 @@ fn compare_ignored_long_whitespace_runs_preserves_pending_marks_linearly() {
         author: "Author".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let len = orig.body[0].as_para().unwrap().len();
     orig.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap().format(0, len, &|c| c.ins = Some(0)).unwrap();
