@@ -1291,6 +1291,16 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                 } else {
                     0
                 };
+                // A page or column break ends the lines on this page and skips widow control
+                // (`ends_page`, `settled_end`): only the lines up to it need the room.
+                let last = if pl.rp.keep_lines || web {
+                    last
+                } else {
+                    pl.lines[..=last.min(pl.lines.len().saturating_sub(1))]
+                        .iter()
+                        .position(|l| matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak))
+                        .map_or(last, |k| k.min(last))
+                };
                 let need = if pl.rp.keep_lines { pl.height } else { to(last) };
                 // Placement requires the full line height when its candidate range has notes;
                 // only note-free multiple-spacing leading may extend into the bottom margin.

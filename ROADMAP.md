@@ -460,6 +460,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 
 | Date | What landed |
 | 2026-11-20 | trivial | Progress log: `wordcraft-cli mcp` needs both automation roots; `--connect` refused (#7124) |
+| 2026-12-02 | trivial | #5095 follow-up: the widow-control lookahead after a kept paragraph stops at a page or column break in the next paragraph, where placement skips widow control; regression `keep_with_next_needs_only_the_lines_before_a_page_break`. After merging main, the synthetic A4 control still matches Word for Mac 16.93 on all 8 kept headings, 336 markers and 14 pages. |
 | 2026-11-15 | trivial | #5095 follow-up: a terminal keep-with-next reserves its own eligible last-line leading consistently; synthetic 1.5x/2x spacing controls, no new native Word qualification. |
 | 2026-11-17 | trivial | Progress log: file formats, codecs and protocols come from craft-libs (#778) |
 | 2026-11-15 | trivial | Progress log: Get the Missing Fonts (download pages for missing fonts their publisher gives away) |
