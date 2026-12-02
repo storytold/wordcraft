@@ -1238,7 +1238,7 @@ fn check_measured_basis<'a>(
             continue;
         };
         let shape_matches = match isolation {
-            Isolation::OneFactor => rec.shape_key == expected_shape,
+            Isolation::OneFactor => rec.shape_key == expected_shape && rec.combined_shapes.iter().all(|s| s == expected_shape),
             Isolation::CombinedSet => rec.shape_key == expected_shape || rec.combined_shapes.iter().any(|s| s == expected_shape),
         };
         if !shape_matches {
@@ -2072,6 +2072,46 @@ fn mutation_probe_reused_by_two_shapes_with_combined_set_is_accepted() {
     record.harness_version = Some("synthetic-harness-v1".into());
     let vs = run_synthetic(&grades, &prov, &registry, &[]);
     assert!(vs.is_empty(), "{vs:?}");
+}
+
+#[test]
+fn mutation_one_factor_rejects_two_shape_anchor_with_sole_claimant() {
+    let grades = [
+        GradeEntry { rule: "REL-TYPED".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed },
+        GradeEntry { rule: "REF-HEADER".into(), variant: "default".into(), severity: Severity::Warning, evidence: Evidence::Inferred },
+    ];
+    let prov = [
+        ProvenanceEntry {
+            rule: "REL-TYPED",
+            variant: "default",
+            basis: Basis::Measured { probes: &["probe-combined"], isolation: Isolation::OneFactor, spec: None },
+        },
+        ProvenanceEntry {
+            rule: "REF-HEADER",
+            variant: "default",
+            basis: Basis::Inferred { rationale: "unclaimed second shape", field_report: None },
+        },
+    ];
+    let mut registry = registry_subset(&["probe-combined"]);
+    let record = &mut registry.records[0];
+    record.shape_key = "REL-TYPED::default".into();
+    record.combined_shapes = vec!["REF-HEADER::default".into()];
+    record.status = RecordStatus::Anchored;
+    let path = "corpus/calibration/13-rel-typed.docx";
+    let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+    record.fixture_path = Some(path.into());
+    record.fixture_sha256 = Some(sha256_hex(&bytes));
+    record.harness_version = Some("synthetic-harness-v1".into());
+    assert!(record.has_complete_attestation());
+
+    let vs = run_synthetic(&grades, &prov, &registry, &[]);
+    assert!(vs.iter().any(|v| v.rule == "REL-TYPED" && v.invariant == "I1-SHAPE-MISMATCH"), "{vs:?}");
+    assert!(vs.iter().any(|v| v.rule == "REL-TYPED" && v.invariant == "I1-INCOMPLETE-ATTESTATION"), "{vs:?}");
+
+    // A repeated primary key adds no distinct second factor and remains valid for OneFactor.
+    registry.records[0].combined_shapes = vec!["REL-TYPED::default".into()];
+    let vs_repeated = run_synthetic(&grades, &prov, &registry, &[]);
+    assert!(vs_repeated.is_empty(), "{vs_repeated:?}");
 }
 
 #[test]
