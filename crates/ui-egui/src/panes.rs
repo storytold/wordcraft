@@ -16,6 +16,7 @@ mod comments;
 mod host;
 mod inspector;
 mod nav;
+mod reviewing;
 mod side;
 mod state;
 
@@ -29,6 +30,7 @@ pub use host::show;
 pub(crate) use inspector::describe_props;
 use inspector::inspector;
 use nav::nav;
+use reviewing::reviewing;
 use side::{clipboard, styles};
 pub(crate) use state::float_rect;
 #[cfg(test)]
@@ -51,6 +53,8 @@ pub enum Pane {
     RestrictEditing,
     Proofing,
     Comments,
+    /// Review › Tracking › Reviewing Pane: the tracked changes.
+    Reviewing,
 }
 
 impl Pane {
@@ -67,6 +71,7 @@ impl Pane {
             Self::RestrictEditing => "Restrict Editing",
             Self::Proofing => "Proofing",
             Self::Comments => "Comments",
+            Self::Reviewing => "Reviewing Pane",
         }
     }
 
@@ -85,6 +90,8 @@ impl Pane {
             Self::RestrictEditing => (PaneEdge::End, 270.0),
             Self::Proofing => (PaneEdge::End, 400.0),
             Self::Comments => (PaneEdge::End, 290.0),
+            // Word docks its vertical Reviewing Pane on the left.
+            Self::Reviewing => (PaneEdge::Start, 300.0),
         }
     }
 
@@ -118,10 +125,11 @@ impl Pane {
             Self::RestrictEditing => "restrictEditing",
             Self::Proofing => "proofing",
             Self::Comments => "comments",
+            Self::Reviewing => "reviewing",
         }
     }
 
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::SmartArtText,
         Self::Navigation,
         Self::Clipboard,
@@ -133,6 +141,7 @@ impl Pane {
         Self::RestrictEditing,
         Self::Proofing,
         Self::Comments,
+        Self::Reviewing,
     ];
 
     fn from_key(key: &str) -> Option<Self> {
@@ -151,6 +160,7 @@ impl Pane {
             Self::AltText => Some("view.altTextPane"),
             Self::FormatShape => Some("view.formatShapePane"),
             Self::Comments => Some("view.commentsPane"),
+            Self::Reviewing => Some("view.reviewingPane"),
             Self::RestrictEditing | Self::Proofing => None,
         }
     }
@@ -170,6 +180,7 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
         Pane::RestrictEditing => crate::restrict_pane::show(app, ui),
         Pane::Proofing => crate::proofing_pane::show(app, ui),
         Pane::Comments => comments(app, ui),
+        Pane::Reviewing => reviewing(app, ui),
     }
 }
 

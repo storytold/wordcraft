@@ -112,9 +112,11 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .radio_mark(!all)
                         .show(ui);
                 });
-                Button::command(CommandRef::new("review.changes"))
+                let pane = app.session.view.reviewing_pane;
+                ToggleButton::command(CommandRef::with_params("view.reviewingPane", json!({"value": !pane})))
                     .label(tl!("Reviewing Pane").to_string())
                     .icon(IconId::new("reviewingPane"))
+                    .selected(pane)
                     .show(ui);
             });
         },
