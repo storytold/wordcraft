@@ -3032,7 +3032,13 @@ fn drop_cap_options_round_trip() {
 #[test]
 fn style_definition_property_changes_roundtrip() {
     let mut doc = Document::new();
-    doc.revisions.push(Revision { kind: RevisionKind::Format, author: "Editor".into(), date: "2026-11-07T00:00:00Z".into(), move_name: None });
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Format,
+        author: "Editor".into(),
+        date: "2026-11-07T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     let old_para = ParaProps { space_after: Some(6.0), align: Some(Align::Left), ..ParaProps::default() };
     let old_chr = CharProps { size: Some(14.0), bold: Some(false), ..CharProps::default() };
     let st = Style {
@@ -3240,8 +3246,20 @@ fn style_definition_child_old_list_uses_base_old_numbering() {
 #[test]
 fn style_revisions_continue_xml_id_sequence_past_body() {
     let mut doc = Document::new();
-    doc.revisions.push(Revision { kind: RevisionKind::Insert, author: "Author1".into(), date: "2026-11-07T00:00:00Z".into(), move_name: None });
-    doc.revisions.push(Revision { kind: RevisionKind::Format, author: "Editor".into(), date: "2026-11-07T00:00:00Z".into(), move_name: None });
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Insert,
+        author: "Author1".into(),
+        date: "2026-11-07T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Format,
+        author: "Editor".into(),
+        date: "2026-11-07T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
 
     // Body run with tracked insertion (revision 0 -> w:id="1"):
     doc.body = vec![Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph {

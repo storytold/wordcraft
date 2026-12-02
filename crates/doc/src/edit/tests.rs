@@ -1123,10 +1123,22 @@ fn adopted_style_tracked_revisions_remap_offset_and_author() {
 
     for keep in [false, true] {
         let mut ours = doc(&["ours"]);
-        ours.revisions.push(Revision { author: "Alice".into(), kind: RevisionKind::Format, date: "2026-01-01T00:00:00Z".into(), move_name: None });
+        ours.revisions.push(Revision {
+            author: "Alice".into(),
+            kind: RevisionKind::Format,
+            date: "2026-01-01T00:00:00Z".into(),
+            move_name: None,
+            date_utc: None,
+        });
 
         let mut theirs = doc(&["theirs"]);
-        theirs.revisions.push(Revision { author: "Bob".into(), kind: RevisionKind::Format, date: "2026-02-02T00:00:00Z".into(), move_name: None });
+        theirs.revisions.push(Revision {
+            author: "Bob".into(),
+            kind: RevisionKind::Format,
+            date: "2026-02-02T00:00:00Z".into(),
+            move_name: None,
+            date_utc: None,
+        });
 
         Arc::make_mut(&mut theirs.styles).upsert(Style {
             id: "CustomCallout".into(),
@@ -1158,7 +1170,13 @@ fn adopted_style_out_of_range_revisions_are_dropped() {
     use crate::{Revision, RevisionKind};
 
     let mut ours = doc(&["ours"]);
-    ours.revisions.push(Revision { author: "Alice".into(), kind: RevisionKind::Format, date: "2026-01-01T00:00:00Z".into(), move_name: None });
+    ours.revisions.push(Revision {
+        author: "Alice".into(),
+        kind: RevisionKind::Format,
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
 
     let mut theirs = doc(&["theirs"]);
     // Theirs has NO revisions, so rev 0 or 99 is out of range.
@@ -1185,7 +1203,13 @@ fn adopted_style_rejection_baseline_gets_source_defaults() {
     use crate::{Revision, RevisionKind};
 
     let mut ours = doc(&["ours"]);
-    ours.revisions.push(Revision { author: "Alice".into(), kind: RevisionKind::Format, date: "2026-01-01T00:00:00Z".into(), move_name: None });
+    ours.revisions.push(Revision {
+        author: "Alice".into(),
+        kind: RevisionKind::Format,
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
 
     let mut theirs = doc(&["theirs"]);
     {
@@ -1194,7 +1218,13 @@ fn adopted_style_rejection_baseline_gets_source_defaults() {
         styles.default_chr.size = Some(15.0);
         styles.default_para.space_after = Some(11.0);
     }
-    theirs.revisions.push(Revision { author: "Bob".into(), kind: RevisionKind::Format, date: "2026-02-02T00:00:00Z".into(), move_name: None });
+    theirs.revisions.push(Revision {
+        author: "Bob".into(),
+        kind: RevisionKind::Format,
+        date: "2026-02-02T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
     Arc::make_mut(&mut theirs.styles).upsert(Style {
         id: "ImportedQuote".into(),
         name: "Imported Quote".into(),

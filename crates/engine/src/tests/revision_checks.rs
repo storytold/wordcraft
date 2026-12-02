@@ -589,8 +589,20 @@ fn rejecting_an_explicit_old_list_survives_save_and_reload() {
             ..Default::default()
         });
     }
-    doc.revisions.push(Revision { kind: RevisionKind::Format, author: "Editor".into(), date: "2026-01-01T00:00:00Z".into(), move_name: None });
-    doc.revisions.push(Revision { kind: RevisionKind::Format, author: "Editor".into(), date: "2026-01-01T00:00:00Z".into(), move_name: None });
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Format,
+        author: "Editor".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    doc.revisions.push(Revision {
+        kind: RevisionKind::Format,
+        author: "Editor".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
 
     crate::cmd::fmt_revisions::resolve_styles(Arc::make_mut(&mut doc.styles), false);
     let child = doc.styles.styles.iter().find(|s| s.id == "Child").expect("Child style");

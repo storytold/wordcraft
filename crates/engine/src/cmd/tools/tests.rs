@@ -3642,6 +3642,7 @@ fn compare_style_carried_forward_fmt_change_no_extra_count() {
         author: "PriorAuthor".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
         h.chr.size = Some(20.0);
@@ -3691,6 +3692,7 @@ fn compare_style_same_author_keeps_the_first_old_value() {
         author: "Reviewer".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
         h.chr.size = Some(20.0);
@@ -3805,6 +3807,7 @@ fn compare_style_records_old_numbering_provenance() {
         author: "Reviewer".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     }];
     let mut revisions = before.clone();
     let mut new = wordcraft_doc::Style {

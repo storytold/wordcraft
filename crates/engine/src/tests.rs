@@ -4330,6 +4330,7 @@ fn docx_style_change_replaced_by_second_author_clears_on_accept() {
         author: "Author A".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     if let Some(h) = Arc::make_mut(&mut doc.styles).get_mut("Heading1") {
         h.chr.italic = Some(true);

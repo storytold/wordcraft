@@ -4041,6 +4041,7 @@ fn a_style_definition_format_change_does_not_draw_change_bars_on_every_line() {
         author: "Editor".into(),
         date: String::new(),
         move_name: None,
+        date_utc: None,
     });
     // Style definition has a tracked change, but neither paragraph nor runs have direct changes.
     if let Some(h) = std::sync::Arc::make_mut(&mut d.styles).get_mut("Heading1") {
