@@ -768,7 +768,7 @@ fn iso_time(v: &str) -> Option<String> {
     let s = v.trim();
     if let Some(rest) = s.strip_prefix('P') {
         let (mut d, mut h, mut m, mut sec) = (0u64, 0u64, 0u64, 0f64);
-        let (days_part, time_part) = rest.split_once('T').unwrap_or(("", rest));
+        let (days_part, time_part) = rest.split_once('T').unwrap_or((rest, ""));
         let mut num = String::new();
         for c in days_part.chars() {
             match c {
@@ -777,7 +777,9 @@ fn iso_time(v: &str) -> Option<String> {
                 _ => return None,
             }
         }
-        num.clear();
+        if !num.is_empty() {
+            return None;
+        }
         for c in time_part.chars() {
             match c {
                 'H' => h = std::mem::take(&mut num).parse().ok()?,
@@ -786,6 +788,9 @@ fn iso_time(v: &str) -> Option<String> {
                 c if num.len() < 20 => num.push(c),
                 _ => return None,
             }
+        }
+        if !num.is_empty() {
+            return None;
         }
         h = h.saturating_add(d.saturating_mul(24));
         let mut s = sec.round() as u64;
@@ -1093,6 +1098,9 @@ mod tests {
         assert_eq!(iso_time("PT59.9S").as_deref(), Some("00:01"));
         assert_eq!(iso_time("PT1H90M").as_deref(), Some("02:30"));
         assert_eq!(iso_time("P1DT2H30M").as_deref(), Some("26:30"));
+        assert_eq!(iso_time("P2D").as_deref(), Some("48:00"));
+        assert_eq!(iso_time("P1W"), None);
+        assert_eq!(iso_time("P1M"), None);
         assert_eq!(iso_time("13:45:00").as_deref(), Some("13:45"));
         assert_eq!(iso_time("13:45:30").as_deref(), Some("13:45:30"));
     }
