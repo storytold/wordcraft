@@ -142,7 +142,7 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
 /// A list item that moves to another level takes that level's indents: a direct indent (a ruler
 /// drag, a pasted block, a Word file's `w:ind`) would otherwise win over them and leave the item
 /// out of line with its level (#4287).
-pub(super) fn drop_direct_indents(p: &mut ParaProps) {
+pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
     p.indent_left = None;
     p.indent_first = None;
     p.indent_left_chars = None;

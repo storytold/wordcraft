@@ -17,6 +17,7 @@ mod outline;
 mod styles;
 mod tabs_borders;
 
+pub(super) use format::drop_direct_indents;
 use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog};
 pub use format::{fmt, indent, outdent};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};

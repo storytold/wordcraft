@@ -3879,6 +3879,32 @@ fn changing_a_list_level_drops_a_direct_indent() {
     for (command, params) in [("para.listLevel", json!({"level": 1})), ("para.indent", json!({}))] {
         assert_eq!(dragged(command, params.clone()), fresh(command, params), "{command}");
     }
+    // Tab at the start of the item takes it down a level the same way.
+    let tabbed = |drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 120.0, "firstLine": -6.0}));
+        }
+        run(&mut s, "caret.home", json!({}));
+        run(&mut s, "text.tab", json!({}));
+        label_and_text_x(&mut s)
+    };
+    assert_eq!(tabbed(true), tabbed(false), "text.tab");
+    // Shift+Tab takes it back up.
+    let backtabbed = |drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        run(&mut s, "para.listLevel", json!({"level": 1}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 200.0, "firstLine": -30.0}));
+        }
+        run(&mut s, "text.backTab", json!({}));
+        label_and_text_x(&mut s)
+    };
+    assert_eq!(backtabbed(true), backtabbed(false), "text.backTab");
     // Back out (Shift+Tab) from level 2 to 1 as well.
     let back = |drag: bool| {
         let mut s = s();
