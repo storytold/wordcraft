@@ -1558,6 +1558,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-12 | minor | Progress log: layout.fitOnePage condenses a multi-page document by one page while preserving typography hierarchy (#6433) |
 | 2026-11-03 | trivial | Progress log: a line breaks after a hyphen before a slash (#3408) |
 | 2026-10-19 | trivial | Progress log: Latin text in right-to-left lines keeps its order (#2150) |
+| 2026-10-30 | trivial | Progress log: Left and Right step into an equation next to the caret (#4138); readiness estimates unchanged |
 
 ### Format Painter integration refresh, 2026-10-30
 
