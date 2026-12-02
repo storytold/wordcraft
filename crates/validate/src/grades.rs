@@ -237,10 +237,12 @@ pub(crate) const REL_TYPED: RuleSpec = RuleSpec { id: "REL-TYPED", severity: Sev
 pub(crate) const REL_REF_MISSING: RuleSpec = RuleSpec { id: "REL-REF-MISSING", severity: Severity::Error, evidence: Evidence::Inferred };
 /// `CT-MISMATCH`: a part reached through a fixed-type relationship has the wrong content type.
 /// Error. The pairing table is the ECMA-376 Part 1 part catalogue; findings are graded at the site.
-/// `glossaryDocument` is `Observed` (Word for the web, 2026-11-06). The three extension rows
-/// (`commentsExtended`, `commentsIds`, `people`) are also `Observed`, on one combined A/B
-/// observation (`spelling-msword.docx` vs `spelling-ooxml.docx`). The rest of the Part 1 catalogue
-/// is `MsDocumented`.
+/// `glossaryDocument` (`CT_MISMATCH_GLOSSARY`) and the three extension rows (`commentsExtended`,
+/// `commentsIds`, `people`; `CT_MISMATCH_EXTENSION`) are emitted as `Error`/`ByConstruction`
+/// pending reproducible consumer attestation, with historical probe results on record (Word for
+/// the web, 2026-11-06 for `glossaryDocument`, and the combined A/B probe `spelling-msword.docx`
+/// vs `spelling-ooxml.docx` for the three extension rows). The rest of the Part 1 catalogue is
+/// emitted as `Error`/`MsDocumented`.
 pub(crate) const CT_MISMATCH: RuleSpec = RuleSpec { id: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::MsDocumented };
 /// `CT-DUP-MAIN`: more than one part carries the package's main-document content type. Observed:
 /// the same 2026-11-06 corpus defect (a main-typed glossary part beside the real main part), which
@@ -436,10 +438,12 @@ pub(crate) static XML_DOCTYPE_UNMEASURED: SiteGrade =
 pub(crate) static XML_MALFORMED_REACHABLE: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Error, evidence: Evidence::Inferred };
 /// `XML-MALFORMED` in an unreferenced XML part (Word for the web opens clean; `09-xml-malformed-unused`).
 pub(crate) static XML_MALFORMED_UNUSED: SiteGrade = SiteGrade { rule: "XML-MALFORMED", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `CT-MISMATCH` on the `glossaryDocument` pairing (observed 2026-11-06).
+/// `CT-MISMATCH` on the `glossaryDocument` pairing: emitted as `Error`/`ByConstruction` pending
+/// attestation (historical Word for the web probe, 2026-11-06).
 pub(crate) static CT_MISMATCH_GLOSSARY: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
-/// `CT-MISMATCH` on the three MS-DOCX extension pairings (`commentsExtended`, `commentsIds`, `people`)
-/// backed by the combined A/B probe (`spelling-msword.docx` vs `spelling-ooxml.docx`).
+/// `CT-MISMATCH` on the three MS-DOCX extension pairings (`commentsExtended`, `commentsIds`, `people`):
+/// emitted as `Error`/`ByConstruction` pending attestation (historical combined A/B probe
+/// `spelling-msword.docx` vs `spelling-ooxml.docx`).
 pub(crate) static CT_MISMATCH_EXTENSION: SiteGrade = SiteGrade { rule: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::ByConstruction };
 /// `MEDIA-MAGIC` Warning branch: unused media mismatches and usable alternate raster encodings
 /// (downgraded to `Inferred` until target selection is one predicate over resolved relationship
