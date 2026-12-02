@@ -31,6 +31,9 @@ pub(crate) struct ChromeOpen {
     pub(crate) search: bool,
     /// How the title bar's controls at the end fit the room the leading controls leave them.
     pub(crate) title_fit: Fit,
+    /// How the Quick Access Toolbar fits the room the controls at the end leave it at their most compact: from step 1
+    /// the Undo and Redo History lists open from its … menu instead of arrows on the bar (#7847).
+    pub(crate) qat_fit: Fit,
     /// How the status bar's controls fit the room the page leaves them.
     pub(crate) status_fit: Fit,
     /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
@@ -65,6 +68,11 @@ impl Fit {
             }
         }
         FIT_STEPS - 1
+    }
+
+    /// The width the most compact step took when last shown, if it has been measured.
+    pub(crate) fn most_compact(&self) -> Option<f32> {
+        self.widths.last().copied().flatten()
     }
 
     /// Notes the width `step` took and the room the group had in this pass; true when either changed, so the next pass

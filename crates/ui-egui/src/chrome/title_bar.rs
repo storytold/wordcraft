@@ -48,6 +48,8 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     // The controls at the end give way in a narrow window (#5886): the step that fits the room the leading controls
     // left in the last pass.
     let step = app.chrome.title_fit.step();
+    // The Quick Access Toolbar gives way only when those controls at their most compact still leave it too little room.
+    let qat_step = app.chrome.qat_fit.step();
     // The bar runs the leading closure and then the trailing one, never one inside the other
     // (`TitleBar::show_titled`), so each borrow below succeeds.
     let app = RefCell::new(app);
@@ -58,7 +60,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         title,
         |ui, _| {
             if let Ok(mut a) = app.try_borrow_mut() {
-                lead.set(leading(&mut a, ui));
+                lead.set(leading(&mut a, ui, qat_step));
             }
         },
         |ui, _| {
@@ -74,6 +76,14 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         let room = span - TITLE_FIT_GAP;
         if a.chrome.title_fit.note(step, t.width(), room) {
             ui.ctx().request_repaint();
+        }
+        // The leading controls' room is the whole span less the end controls at their most compact, whatever step
+        // they show now, so it doesn't change when the toolbar gives way and the toolbar doesn't flip back.
+        if let Some(compact) = a.chrome.title_fit.most_compact() {
+            let whole = if super::interface_direction().is_rtl() { l.max.x - t.min.x } else { t.max.x - l.min.x };
+            if a.chrome.qat_fit.note(qat_step, l.width(), whole - TITLE_FIT_GAP - compact) {
+                ui.ctx().request_repaint();
+            }
         }
     }
     if out.title_activated
@@ -93,11 +103,12 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
 /// either side of the title's place.
 const TITLE_FIT_GAP: f32 = 16.0;
 
-/// AutoSave and the Quick Access Toolbar, at the start of the bar; returns the rect they took.
-fn leading(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
+/// AutoSave and the Quick Access Toolbar, at the start of the bar; returns the rect they took. From `qat_step` 1 the
+/// toolbar gives way: the Undo and Redo History lists open from its … menu.
+fn leading(app: &mut WordApp, ui: &mut Ui, qat_step: usize) -> Option<egui::Rect> {
     let switch = autosave(app, ui);
     // Hidden (#1945): neither the buttons nor the … menu; the title centres as before.
-    let toolbar = if app.ui.quick_access_toolbar { quick_access(app, ui) } else { None };
+    let toolbar = if app.ui.quick_access_toolbar { quick_access(app, ui, qat_step == 0) } else { None };
     super::union([Some(switch), toolbar].into_iter().flatten())
 }
 
@@ -133,11 +144,12 @@ fn autosave(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
 }
 
 /// The user's Quick Access Toolbar commands, then the menu button that customizes it (#376); returns the rect they
-/// took.
-fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
+/// took. Without `arrows` (a window too narrow for them) the Undo and Redo History lists open from the … menu.
+fn quick_access(app: &mut WordApp, ui: &mut Ui, arrows: bool) -> Option<egui::Rect> {
     let ids: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
     let ctx = ui.ctx().clone();
     let mut rects = Vec::new();
+    let mut in_menu = Vec::new();
     // The buttons are an inspected region, so the keytips badge them.
     inspect::record(ui, crate::keytips::qat_region(), |ui| {
         for id in &ids {
@@ -159,12 +171,26 @@ fn quick_access(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
                 "edit.redo" => Some(History::Redo),
                 _ => None,
             };
-            if let Some(history) = history {
-                rects.push(history_arrow(app, ui, history, enabled && app.session.md_source.is_none()));
+            let list_enabled = enabled && app.session.md_source.is_none();
+            match history {
+                Some(history) if arrows => rects.push(history_arrow(app, ui, history, list_enabled)),
+                Some(history) => in_menu.push((history, list_enabled)),
+                None => {}
             }
         }
     });
-    rects.push(qat_menu(app, ui));
+    let (menu, picked) = qat_menu(app, ui, &in_menu);
+    rects.push(menu.rect);
+    // The lists that left the bar hang from the … button; a press on it closes one that is open.
+    for (history, _) in in_menu {
+        let (open, ..) = history.state(&mut app.chrome);
+        if picked == Some(history) {
+            *open = true;
+        } else if menu.clicked() {
+            *open = false;
+        }
+        history_list(app, ui, history, &menu, false);
+    }
     super::union(rects)
 }
 
@@ -249,13 +275,20 @@ impl History {
 /// The small arrow beside Undo or Redo: a list of steps to undo or redo several at once, with a footer that names
 /// how many a pick takes, or Cancel while none is marked (#1903, #7847). Returns the arrow's rect.
 fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool) -> egui::Rect {
-    let name = history.name();
     // The small filled triangle of the old toolbar.
-    let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW)).label(name.clone()).enabled(enabled).show(ui);
+    let out = IconButton::new(IconSpec::glyph(&crate::ribbon::common::MENU_ARROW)).label(history.name()).enabled(enabled).show(ui);
+    history_list(app, ui, history, &out.response, out.response.clicked());
+    out.response.rect
+}
+
+/// The Undo or Redo History list hanging from `opener`, opened or closed by `toggle`; a pick undoes or redoes the steps
+/// up to the picked row.
+fn history_list(app: &mut WordApp, ui: &mut Ui, history: History, opener: &egui::Response, toggle: bool) {
+    let name = history.name();
     let (open_state, mark_state, closing_state) = history.state(&mut app.chrome);
     let was_open = *open_state;
     let mut open = was_open;
-    if out.response.clicked() {
+    if toggle {
         open = !open;
     }
     // Through the exit fade the list draws what it had when it closed.
@@ -263,7 +296,7 @@ fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool
     let mut mark = closing.as_ref().map_or(*mark_state, |(_, m)| *m);
     let mut picked = None;
     let mut drawn = None;
-    Popover::new(name.clone(), Bind::bound(&mut open)).opened_by(&out.response).show(ui, |ui, cx| {
+    Popover::new(name.clone(), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, cx| {
         // Built inside the body, which runs only while the popover shows or fades.
         let labels = closing.as_ref().map_or_else(|| history.rows(app), |(l, _)| l.clone());
         let rows = UndoRows::new(&labels);
@@ -321,15 +354,24 @@ fn history_arrow(app: &mut WordApp, ui: &mut Ui, history: History, enabled: bool
         app.canvas.focus_page_after_pass();
         ui.ctx().request_repaint();
     }
-    out.response.rect
 }
 
-/// The menu button (…): common commands to show or hide, More Commands…, and Hide. Returns the button's rect.
-fn qat_menu(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
+/// The menu button (…): the Undo and Redo History lists in `histories` when the bar has no room for their arrows,
+/// common commands to show or hide, More Commands…, and Hide. Returns the button's response and the list picked.
+fn qat_menu(app: &mut WordApp, ui: &mut Ui, histories: &[(History, bool)]) -> (egui::Response, Option<History>) {
+    let mut picked = None;
     let out =
         IconButton::new(IconId::new("wordcraft.more")).label(tl!("Customize Quick Access Toolbar").to_string()).glyphs(GlyphRole::Tool).show(ui);
     // No `open` binding: with one the framework leaves the opening to the app, without it the opener opens the menu.
     Menu::new(tl!("Customize Quick Access Toolbar").to_string()).opened_by(&out.response, Trigger::Click).show(ui, |ui, _| {
+        for &(history, enabled) in histories {
+            if MenuItem::new(history.name()).enabled(enabled).show(ui).ran {
+                picked = Some(history);
+            }
+        }
+        if !histories.is_empty() {
+            Divider::horizontal().show(ui);
+        }
         MenuItem::heading(tl!("Customize Quick Access Toolbar").to_string()).show(ui);
         for &id in &QAT_MENU {
             let Some(spec) = app.session.registry.get(id) else { continue };
@@ -350,7 +392,7 @@ fn qat_menu(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
             .label(tl!("Hide Quick Access Toolbar").to_string())
             .show(ui);
     });
-    out.response.rect
+    (out.response, picked)
 }
 
 /// Solid accent pill look for the full title bar Discord button (#656, #7311).
