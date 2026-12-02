@@ -2,13 +2,15 @@
 //!
 //! Validates `RULES ∪ SITE_GRADES ∪ DOCTYPE_CELLS` against the parallel `PROVENANCE` table
 //! and the typed run records in `corpus/evidence.json` (joining strictly on registry IDs and
-//! typed enum fields; never parsing or matching against human prose). No subprocesses or
-//! external interpreters are invoked.
+//! typed enum fields; never parsing or matching against human prose). No external interpreters
+//! are invoked; anchored fixture membership is verified against Git.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -589,9 +591,109 @@ fn check_record_manifest(registry: &EvidenceRegistry, manifest: &BTreeMap<String
     violations
 }
 
+struct CheckoutIndex {
+    root: PathBuf,
+    tracked_files: HashSet<String>,
+}
+
+impl CheckoutIndex {
+    fn load(crate_root: &Path) -> Result<Self, String> {
+        let top = Command::new("git")
+            .current_dir(crate_root)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .map_err(|e| format!("git rev-parse --show-toplevel failed: {e}"))?;
+        if !top.status.success() {
+            return Err(format!("git rev-parse --show-toplevel failed ({}): {}", top.status, String::from_utf8_lossy(&top.stderr).trim()));
+        }
+        let top_str = std::str::from_utf8(&top.stdout).map_err(|e| format!("non-UTF-8 git checkout path: {e}"))?.trim_end_matches(['\r', '\n']);
+        let root = std::fs::canonicalize(Path::new(top_str)).map_err(|e| format!("failed to canonicalize git checkout root {top_str:?}: {e}"))?;
+
+        let ls =
+            Command::new("git").current_dir(&root).args(["ls-files", "-z", "--stage"]).output().map_err(|e| format!("git ls-files failed: {e}"))?;
+        if !ls.status.success() {
+            return Err(format!("git ls-files failed ({}): {}", ls.status, String::from_utf8_lossy(&ls.stderr).trim()));
+        }
+        let mut tracked_files = HashSet::new();
+        for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let Some(tab) = entry.iter().position(|&b| b == b'\t') else { continue };
+            let meta = &entry[..tab];
+            if !(meta.starts_with(b"100644 ") || meta.starts_with(b"100755 ")) {
+                continue;
+            }
+            if let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) {
+                tracked_files.insert(path.to_string());
+            }
+        }
+        Ok(Self { root, tracked_files })
+    }
+}
+
+enum CheckoutRef<'a> {
+    Borrowed(&'a Result<CheckoutIndex, String>),
+    Owned(Result<CheckoutIndex, String>),
+}
+
+impl CheckoutRef<'_> {
+    fn as_result(&self) -> Result<&CheckoutIndex, &str> {
+        match self {
+            Self::Borrowed(r) => r.as_ref().map_err(String::as_str),
+            Self::Owned(r) => r.as_ref().map_err(String::as_str),
+        }
+    }
+}
+
+fn checkout_index_for(crate_root: &Path) -> CheckoutRef<'static> {
+    if crate_root == Path::new(env!("CARGO_MANIFEST_DIR")) {
+        static LIVE: OnceLock<Result<CheckoutIndex, String>> = OnceLock::new();
+        CheckoutRef::Borrowed(LIVE.get_or_init(|| CheckoutIndex::load(crate_root)))
+    } else {
+        CheckoutRef::Owned(CheckoutIndex::load(crate_root))
+    }
+}
+
+fn is_relative_fixture_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    let p = Path::new(path);
+    p.is_relative() && !p.components().any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+}
+
+fn resolve_tracked_fixture(crate_root: &Path, path: &str, checkout: Result<&CheckoutIndex, &str>) -> Result<PathBuf, String> {
+    if !is_relative_fixture_path(path) {
+        return Err(format!("fixture_path {path:?} must be a relative path within the checkout"));
+    }
+    let checkout = checkout.map_err(|err| format!("cannot verify tracked fixture {path:?}: {err}"))?;
+    let full = crate_root.join(path);
+    let resolved = std::fs::canonicalize(&full).map_err(|_| format!("fixture_path {path:?} does not exist at {}", full.display()))?;
+    if !resolved.is_file() {
+        return Err(format!("fixture_path {path:?} resolved to non-file {}", resolved.display()));
+    }
+    let repo_rel = resolved
+        .strip_prefix(&checkout.root)
+        .map_err(|_| format!("fixture_path {path:?} resolves outside the repository checkout ({})", resolved.display()))?;
+    let mut parts = Vec::new();
+    for comp in repo_rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| format!("fixture_path {path:?} resolved to non-UTF-8 path"))?;
+                parts.push(s);
+            }
+            _ => return Err(format!("fixture_path {path:?} resolved to unexpected path {}", repo_rel.display())),
+        }
+    }
+    let git_path = parts.join("/");
+    if !checkout.tracked_files.contains(&git_path) {
+        return Err(format!("fixture_path {path:?} resolves to untracked path {git_path:?}; anchored fixtures must be tracked in Git"));
+    }
+    Ok(resolved)
+}
+
 struct RecordCheckCtx<'a> {
     known_shapes: Option<&'a HashSet<String>>,
     crate_root: &'a Path,
+    checkout: Result<&'a CheckoutIndex, &'a str>,
 }
 
 #[derive(Default)]
@@ -623,7 +725,12 @@ pub(crate) fn check_registry(
         push_violation(&mut violations, "<registry>", "records", "REG-EMPTY", "evidence.json registry must contain at least one record".to_string());
     }
 
-    let ctx = RecordCheckCtx { known_shapes, crate_root };
+    let checkout_ref = registry.records.iter().any(|r| r.fixture_path.is_some()).then(|| checkout_index_for(crate_root));
+    let checkout = match &checkout_ref {
+        Some(index) => index.as_result(),
+        None => Err("checkout index not loaded"),
+    };
+    let ctx = RecordCheckCtx { known_shapes, crate_root, checkout };
     let mut seen_ids = HashSet::new();
     for rec in &registry.records {
         check_record(rec, &ctx, &mut seen_ids, &mut verified, &mut violations);
@@ -738,47 +845,51 @@ fn check_record<'a>(
     }
 
     if let Some(path) = &rec.fixture_path {
-        let full = ctx.crate_root.join(path);
-        match std::fs::read(&full) {
-            Ok(bytes) => {
-                let actual_sha = sha256_hex(&bytes);
-                if let Some(expected_sha) = &rec.fixture_sha256
-                    && actual_sha != *expected_sha
-                {
-                    push_violation(
-                        violations,
-                        "<registry>",
-                        &rec.id,
-                        "REG-SHA256-MISMATCH",
-                        format!("record {:?} fixture_sha256 {} does not match bytes of {} ({})", rec.id, expected_sha, path, actual_sha),
-                    );
-                }
-                if rec.status == RecordStatus::Anchored && rec.fixture_sha256.as_ref() == Some(&actual_sha) {
-                    let shapes = validate_fixture_shapes(&bytes);
-                    let missing: Vec<_> =
-                        std::iter::once(&rec.shape_key).chain(&rec.combined_shapes).filter(|shape| !shapes.contains(*shape)).collect();
-                    if missing.is_empty() {
-                        verified.verified_anchors.insert(rec.id.clone());
-                    } else {
+        match resolve_tracked_fixture(ctx.crate_root, path, ctx.checkout) {
+            Ok(resolved) => match std::fs::read(&resolved) {
+                Ok(bytes) => {
+                    let actual_sha = sha256_hex(&bytes);
+                    if let Some(expected_sha) = &rec.fixture_sha256
+                        && actual_sha != *expected_sha
+                    {
                         push_violation(
                             violations,
                             "<registry>",
                             &rec.id,
-                            "REG-FIXTURE-SHAPE",
-                            format!("fixture {path:?} did not emit claimed shapes {missing:?}"),
+                            "REG-SHA256-MISMATCH",
+                            format!("record {:?} fixture_sha256 {} does not match bytes of {} ({})", rec.id, expected_sha, path, actual_sha),
                         );
                     }
+                    if rec.status == RecordStatus::Anchored && rec.fixture_sha256.as_ref() == Some(&actual_sha) {
+                        let shapes = validate_fixture_shapes(&bytes);
+                        let missing: Vec<_> =
+                            std::iter::once(&rec.shape_key).chain(&rec.combined_shapes).filter(|shape| !shapes.contains(*shape)).collect();
+                        if missing.is_empty() {
+                            verified.verified_anchors.insert(rec.id.clone());
+                        } else {
+                            push_violation(
+                                violations,
+                                "<registry>",
+                                &rec.id,
+                                "REG-FIXTURE-SHAPE",
+                                format!("fixture {path:?} did not emit claimed shapes {missing:?}"),
+                            );
+                        }
+                    }
+                    verified.computed_shas.insert(rec.id.clone(), actual_sha);
                 }
-                verified.computed_shas.insert(rec.id.clone(), actual_sha);
-            }
-            Err(_) => {
-                push_violation(
-                    violations,
-                    "<registry>",
-                    &rec.id,
-                    "REG-FIXTURE",
-                    format!("record {:?} fixture_path {:?} does not exist at {}", rec.id, path, full.display()),
-                );
+                Err(_) => {
+                    push_violation(
+                        violations,
+                        "<registry>",
+                        &rec.id,
+                        "REG-FIXTURE",
+                        format!("record {:?} fixture_path {:?} could not be read at {}", rec.id, path, resolved.display()),
+                    );
+                }
+            },
+            Err(reason) => {
+                push_violation(violations, "<registry>", &rec.id, "REG-FIXTURE", format!("record {:?} {reason}", rec.id));
             }
         }
     }
@@ -2059,6 +2170,79 @@ fn mutation_missing_fixture_path_is_rejected() {
     reg.records[0].fixture_path = Some("corpus/calibration/does-not-exist.docx".into());
     let (vs, _) = check_registry(&reg, None, Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE"), "{vs:?}");
+}
+
+#[test]
+fn mutation_anchored_fixture_requires_relative_tracked_checkout_path() {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let sandbox = TempDirGuard(std::env::temp_dir().join(format!("wordcraft-validate-anchor-test-{}-{nanos}", std::process::id())));
+    let repo_root = sandbox.0.join("repo");
+    let crate_root = repo_root.join("crates/validate");
+    let fixture_dir = crate_root.join("corpus/calibration");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+
+    let source_bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/calibration/01-not-zip.docx")).unwrap();
+    let tracked = fixture_dir.join("01-not-zip.docx");
+    let untracked = fixture_dir.join("untracked.docx");
+    let outside = sandbox.0.join("outside.docx");
+    std::fs::write(&tracked, &source_bytes).unwrap();
+    std::fs::write(&untracked, &source_bytes).unwrap();
+    std::fs::write(&outside, &source_bytes).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(&repo_root).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init"]);
+    run_git(&["add", "crates/validate/corpus/calibration/01-not-zip.docx"]);
+
+    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+    let prov = [ProvenanceEntry {
+        rule: "PKG-NOT-ZIP",
+        variant: "default",
+        basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
+    }];
+
+    // Baseline: relative tracked fixture inside the checkout succeeds and enters verified_anchors.
+    let base_reg = registry_subset(&["probe-adverse"]);
+    let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+    assert!(vs.is_empty(), "{vs:?}");
+    assert!(verified.verified_anchors.contains("probe-adverse"));
+    assert!(check_grades(&grades, &prov, &base_reg, &[], &crate_root).is_empty());
+
+    let mut bad_paths: Vec<(&str, String)> = vec![
+        ("absolute-tracked", tracked.to_string_lossy().into_owned()),
+        ("untracked-in-checkout", "corpus/calibration/untracked.docx".into()),
+        ("parent-escape-outside-checkout", "../../../outside.docx".into()),
+    ];
+
+    #[cfg(unix)]
+    {
+        let link_untracked = fixture_dir.join("link-untracked.docx");
+        let link_outside = fixture_dir.join("link-outside.docx");
+        std::os::unix::fs::symlink(&untracked, &link_untracked).unwrap();
+        std::os::unix::fs::symlink(&outside, &link_outside).unwrap();
+        run_git(&["add", "crates/validate/corpus/calibration/link-untracked.docx", "crates/validate/corpus/calibration/link-outside.docx"]);
+        bad_paths.push(("tracked-symlink-to-untracked", "corpus/calibration/link-untracked.docx".into()));
+        bad_paths.push(("tracked-symlink-to-outside", "corpus/calibration/link-outside.docx".into()));
+    }
+
+    for (label, path) in bad_paths {
+        let mut reg = registry_subset(&["probe-adverse"]);
+        reg.records[0].fixture_path = Some(path);
+        let (vs, verified) = check_registry(&reg, None, &crate_root);
+        assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE"), "{label}: {vs:?}");
+        assert!(!verified.verified_anchors.contains("probe-adverse"), "{label} must not verify anchor");
+        let grade_vs = check_grades(&grades, &prov, &reg, &[], &crate_root);
+        assert!(grade_vs.iter().any(|v| v.invariant == "I1-INCOMPLETE-ATTESTATION"), "{label}: {grade_vs:?}");
+    }
 }
 
 #[test]
