@@ -253,6 +253,9 @@ pub(crate) struct Package {
     pub entries_truncated: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
+    /// The raw central directory held more records than the entry budget (or was unavailable),
+    /// so duplicate entry checking stopped early and later archive records were not checked.
+    pub directory_truncated: bool,
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
@@ -377,6 +380,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
+    let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
     let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
@@ -489,6 +493,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         xml_parts,
         entries_truncated,
         identity_incomplete: unknown_unreadable,
+        directory_truncated,
     })
 }
 
@@ -858,12 +863,13 @@ fn decode_zip_name<'a>(mut raw: &'a [u8], utf8: bool, extra: &'a [u8]) -> Option
     }
 }
 
-/// Reject records the reader cannot include in its central table. `by_index_raw`
-/// would parse local headers, initialize data-start caches and seek the archive;
-/// do not make directory identity depend on opening a part a second time.
-/// The walk already bounds these fields to their 16-bit lengths. Reader-rejected
-/// metadata leaves identity unknown rather than allowing a retry to invent duplicates.
-fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<()> {
+/// Reject records the reader cannot include in its central table, returning the resolved
+/// `(local_header_offset, compressed_size)` pair on acceptance. `by_index_raw` would parse local
+/// headers, initialize data-start caches and seek the archive; do not make directory identity
+/// depend on opening a part a second time. The walk already bounds these fields to their 16-bit
+/// lengths. Reader-rejected metadata leaves identity unknown rather than allowing a retry to
+/// invent duplicates.
+fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<(u64, u64)> {
     let mut local = u64::from(u32_at(header, 42)?);
     let mut compressed = u64::from(u32_at(header, 20)?);
     let mut uncompressed = u64::from(u32_at(header, 24)?);
@@ -932,7 +938,7 @@ fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], di
     }
     // The reader checks the final method after applying AES extra fields and the
     // final ZIP64 local offset before accepting this record into its table.
-    if (method == 99 && !aes) || local >= directory_start { None } else { Some(()) }
+    if (method == 99 && !aes) || local >= directory_start { None } else { Some((local, compressed)) }
 }
 
 /// CP437's upper half; ASCII/control bytes in the lower half keep their byte values.
@@ -986,15 +992,22 @@ fn reader_checked_directory<'a>(
 ) -> (Option<CentralDirectory<'a>>, bool) {
     let selection = find_eocd(bytes);
     let cd = selection.as_ref().and_then(|selected| central_directory(bytes, limit, selected));
-    let structural_disagreement = selection.as_ref().is_some_and(|selected| {
+    let reader_matches = cd.as_ref().is_some_and(|dir| dir.consistent && directory_matches_reader(dir, zip));
+    let disputed = selection.as_ref().is_some_and(|selected| {
         selected.disputed
-            || (cd.is_none()
+            && !(selected.exact_end
+                && reader_matches
+                && cd.as_ref().is_some_and(|dir| !dir.truncated && competing_footers_unreachable(bytes, selected, dir)))
+    });
+    let structural_disagreement = disputed
+        || selection.as_ref().is_some_and(|selected| {
+            cd.is_none()
                 && selected
                     .directory
                     .as_ref()
-                    .is_some_and(|directory| usize::try_from(directory.start).ok().and_then(|start| u32_at(bytes, start)) == Some(0x0201_4B50)))
-    });
-    if structural_disagreement || cd.as_ref().is_some_and(|dir| !dir.consistent || !directory_matches_reader(dir, zip)) {
+                    .is_some_and(|directory| usize::try_from(directory.start).ok().and_then(|start| u32_at(bytes, start)) == Some(0x0201_4B50))
+        });
+    if structural_disagreement || cd.as_ref().is_some_and(|_| !reader_matches) {
         // A different directory or an inconsistent count can invent duplicates even when
         // decoded names and the residual agree. No finding may rely on those identities.
         acc.note("the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped".to_string());
@@ -1107,14 +1120,24 @@ impl DirectoryView {
     }
 }
 
+struct EocdCandidate {
+    /// Start of the footer span (the adjacent ZIP64 EOCD record when present, else the ZIP64
+    /// locator 20 bytes before the EOCD when attached, else the EOCD itself).
+    span_start: usize,
+    /// Exclusive end of the EOCD comment (`eocd + 22 + comment_len`).
+    comment_end: usize,
+    directory: Option<DirectoryView>,
+}
+
 struct EocdSelection {
     directory: Option<DirectoryView>,
+    /// Whether the first (latest) selected candidate's comment ended at EOF.
+    exact_end: bool,
     disputed: bool,
 }
 
-/// The locator-targeted ZIP64 record only; never follow the reader's forward scan.
-fn zip64_directory(bytes: &[u8], eocd: usize) -> Option<DirectoryView> {
-    let locator = eocd.checked_sub(20)?;
+/// Outer-file offset of an adjacent ZIP64 EOCD record referenced by `locator`.
+fn zip64_adjacent_record_start(bytes: &[u8], locator: usize) -> Option<usize> {
     if u32_at(bytes, locator)? != 0x0706_4B50 {
         return None;
     }
@@ -1124,13 +1147,16 @@ fn zip64_directory(bytes: &[u8], eocd: usize) -> Option<DirectoryView> {
         return None;
     }
     let size = u64_at(bytes, off + 4)?;
-    let count = u64_at(bytes, off + 32)?;
-    let cd_off = u64_at(bytes, off + 48)?;
     // The locator is only a hint to the reader. A non-adjacent record can steer this
     // parser to a decoy; reject it rather than following the reader's forward scan.
-    if size < 44
-        || size.checked_add(12)? != expected
-        || u32_at(bytes, locator + 16)? > 1
+    (size >= 44 && size.checked_add(12)? == expected).then_some(off)
+}
+
+/// The locator-targeted ZIP64 record only; never follow the reader's forward scan.
+fn zip64_directory(bytes: &[u8], locator: usize, off: usize) -> Option<DirectoryView> {
+    let count = u64_at(bytes, off + 32)?;
+    let cd_off = u64_at(bytes, off + 48)?;
+    if u32_at(bytes, locator + 16)? > 1
         || u32_at(bytes, off + 20)? != u32_at(bytes, locator + 4)?
         || u32_at(bytes, off + 16)? != u32_at(bytes, off + 20)?
         || u64_at(bytes, off + 24)? > count
@@ -1140,6 +1166,198 @@ fn zip64_directory(bytes: &[u8], eocd: usize) -> Option<DirectoryView> {
         return None;
     }
     Some(DirectoryView { start: cd_off, count, zip64: true, footer_consistent: true })
+}
+
+/// Inspect a single EOCD signature at `i`, advancing `last_header` backward as needed.
+/// Returns `None` when `i` is not a finder-acceptable candidate.
+fn eocd_candidate_at(bytes: &[u8], i: usize, last_header: &mut Option<usize>) -> Option<EocdCandidate> {
+    const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    let comment_end = i.checked_add(22)?.checked_add(usize::from(u16_at(bytes, i + 20)?))?;
+    if comment_end > bytes.len() {
+        return None;
+    }
+    if last_header.is_some_and(|header| header.checked_add(4).is_none_or(|after| after > i)) {
+        *last_header = bytes.get(..i)?.windows(4).rposition(|w| w == CDFH);
+    }
+    let total = u64::from(u16_at(bytes, i + 10)?);
+    let offset = u64::from(u32_at(bytes, i + 16)?);
+    let locator =
+        (total == 0xFFFF || offset == 0xFFFF_FFFF).then(|| i.checked_sub(20)).flatten().filter(|&loc| u32_at(bytes, loc) == Some(0x0706_4B50));
+    let (directory, span_start) = if let Some(loc) = locator {
+        // An unsupported locator target is not permission to choose an earlier
+        // footer: the reader may accept it by scanning. Keep identity unknown.
+        match zip64_adjacent_record_start(bytes, loc) {
+            Some(record_off) => (zip64_directory(bytes, loc, record_off), record_off),
+            None => (None, loc),
+        }
+    } else {
+        if total != 0
+            && (offset >= u64::try_from(i).ok()? || !last_header.is_some_and(|header| u64::try_from(header).is_ok_and(|header| header >= offset)))
+        {
+            return None;
+        }
+        // read.rs uses files-on-this-disk for ZIP32, not the total field.
+        let count = u64::from(u16_at(bytes, i + 8)?);
+        let dir = DirectoryView {
+            start: offset,
+            count,
+            zip64: false,
+            // Disk mismatch is rejected only after spec.rs selects this footer.
+            // Reject its identities rather than silently selecting an earlier one.
+            footer_consistent: count == total && u16_at(bytes, i + 4)? == u16_at(bytes, i + 6)?,
+        };
+        (Some(dir), i)
+    };
+    Some(EocdCandidate { span_start, comment_end, directory })
+}
+
+/// Resolve the local header's compressed size, following the local ZIP64 extra field
+/// when the 32-bit field holds the `0xFFFF_FFFF` sentinel.
+fn local_compressed_size(local_header: &[u8], local_extra: &[u8]) -> Option<u64> {
+    let raw = u32_at(local_header, 18)?;
+    if raw != u32::MAX {
+        return Some(u64::from(raw));
+    }
+    let mut offset = 0usize;
+    while offset < local_extra.len() {
+        let tag = u16_at(local_extra, offset)?;
+        let len = usize::from(u16_at(local_extra, offset + 2)?);
+        offset = offset.checked_add(4)?;
+        let end = offset.checked_add(len)?;
+        let field = local_extra.get(offset..end)?;
+        if tag == 0x0001 {
+            // APPNOTE §4.5.3: local ZIP64 extra field stores uncompressed (0..8) then compressed (8..16).
+            return u64_at(field, 8);
+        }
+        offset = end;
+    }
+    None
+}
+
+/// Verified `[data_start, data_end)` payload range for one central-directory record.
+/// Confirms local header signature, filename bytes, compression method, data-descriptor flag
+/// consistency, and compressed-size agreement (allowing zeroed local sizes when the
+/// data-descriptor flag is set), while permitting legitimate local vs central extra-field
+/// differences. Bounded strictly before the central directory.
+fn entry_payload_span(
+    bytes: &[u8],
+    local_offset: u64,
+    compressed_size: u64,
+    central_header: &[u8],
+    central_name: &[u8],
+    directory_start: u64,
+) -> Option<(usize, usize)> {
+    let local = usize::try_from(local_offset).ok()?;
+    let local_header = bytes.get(local..local.checked_add(30)?)?;
+    if u32_at(local_header, 0)? != 0x0403_4B50 {
+        return None;
+    }
+    let name_len = usize::from(u16_at(local_header, 26)?);
+    let extra_len = usize::from(u16_at(local_header, 28)?);
+    let name_start = local.checked_add(30)?;
+    let name_end = name_start.checked_add(name_len)?;
+    if bytes.get(name_start..name_end)? != central_name {
+        return None;
+    }
+    let data_start = name_end.checked_add(extra_len)?;
+    let local_extra = bytes.get(name_end..data_start)?;
+    if u16_at(local_header, 8)? != u16_at(central_header, 10)? {
+        return None;
+    }
+    let local_dd = u16_at(local_header, 6)? & 0x0008 != 0;
+    let central_dd = u16_at(central_header, 8)? & 0x0008 != 0;
+    if local_dd != central_dd {
+        return None;
+    }
+    if local_dd {
+        let zeroed_local = u32_at(local_header, 18)? == 0 && u32_at(local_header, 22)? == 0;
+        if !zeroed_local && local_compressed_size(local_header, local_extra)? != compressed_size {
+            return None;
+        }
+    } else if local_compressed_size(local_header, local_extra)? != compressed_size {
+        return None;
+    }
+    let compressed = usize::try_from(compressed_size).ok()?;
+    let data_end = data_start.checked_add(compressed)?;
+    let cd_start = usize::try_from(directory_start).ok()?;
+    (data_end <= cd_start && data_end <= bytes.len()).then_some((data_start, data_end))
+}
+
+/// Verified payload interval of the final record in a complete central directory, provided it is
+/// also physically last: every preceding central record must have a verified local-header payload
+/// ending at or before this entry's local header (so no other entry extends past its payload end
+/// or overlaps it). Only that central-and-physically-last record may shield a competing earlier
+/// footer.
+fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usize, usize)> {
+    if dir.total == 0 {
+        return None;
+    }
+    let mut i = usize::try_from(dir.start).ok()?;
+    let mut max_other_end = 0usize;
+    for idx in 0..dir.total {
+        if u32_at(bytes, i)? != 0x0201_4B50 {
+            return None;
+        }
+        let name_len = usize::from(u16_at(bytes, i + 28)?);
+        let extra_len = usize::from(u16_at(bytes, i + 30)?);
+        let comment_len = usize::from(u16_at(bytes, i + 32)?);
+        let header = bytes.get(i..i + 46)?;
+        let name = bytes.get(i + 46..i + 46 + name_len)?;
+        let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
+        let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
+        let next = i.checked_add(46 + name_len + extra_len + comment_len)?;
+        bytes.get(..next)?;
+        let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
+        let (data_start, data_end) = entry_payload_span(bytes, local, compressed, header, name, dir.start)?;
+        if idx + 1 == dir.total {
+            let local_start = usize::try_from(local).ok()?;
+            return (max_other_end <= local_start).then_some((data_start, data_end));
+        }
+        max_other_end = max_other_end.max(data_end);
+        i = next;
+    }
+    None
+}
+
+/// Whether every competing earlier EOCD candidate is provably unreachable: the first (latest)
+/// candidate already ends at EOF and matched the reader across its full central directory, and
+/// every disagreeing earlier candidate ends before EOF and lies entirely within the verified
+/// local-header payload of the central-and-physically-last entry (e.g. a trailing stored nested
+/// ZIP).
+fn competing_footers_unreachable(bytes: &[u8], selected: &EocdSelection, dir: &CentralDirectory) -> bool {
+    const SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    let Some(first_tuple) = selected.directory.as_ref().map(DirectoryView::tuple) else {
+        return false;
+    };
+    let Some((payload_start, payload_end)) = final_entry_payload_span(bytes, dir) else {
+        return false;
+    };
+    let start = bytes.len().saturating_sub(22 + 0xFFFF);
+    let Some(end) = bytes.len().checked_sub(22) else {
+        return false;
+    };
+    let mut last_header = bytes.get(..end).and_then(|prefix| prefix.windows(4).rposition(|w| w == CDFH));
+    let mut seen_first = false;
+    for i in (start..=end).rev() {
+        if bytes.get(i..i + 4) != Some(&SIG) {
+            continue;
+        }
+        let Some(candidate) = eocd_candidate_at(bytes, i, &mut last_header) else {
+            continue;
+        };
+        if !seen_first {
+            seen_first = true;
+            continue;
+        }
+        if candidate.directory.as_ref().map(DirectoryView::tuple) == Some(first_tuple) {
+            continue;
+        }
+        if candidate.comment_end >= bytes.len() || candidate.span_start < payload_start || candidate.comment_end > payload_end {
+            return false;
+        }
+    }
+    seen_first
 }
 
 /// Select in the reader's backward order, then reject competing selection tuples.
@@ -1162,44 +1380,19 @@ fn find_eocd(bytes: &[u8]) -> Option<EocdSelection> {
         }
         let comment_end = i.checked_add(22)?.checked_add(usize::from(u16_at(bytes, i + 20)?))?;
         exact_end |= comment_end == bytes.len();
-        if comment_end > bytes.len() {
+        let Some(candidate) = eocd_candidate_at(bytes, i, &mut last_header) else {
             continue;
-        }
-        if last_header.is_some_and(|header| header.checked_add(4).is_none_or(|after| after > i)) {
-            last_header = bytes.get(..i)?.windows(4).rposition(|w| w == CDFH);
-        }
-        let total = u64::from(u16_at(bytes, i + 10)?);
-        let offset = u64::from(u32_at(bytes, i + 16)?);
-        let zip64 = (total == 0xFFFF || offset == 0xFFFF_FFFF) && i.checked_sub(20).and_then(|locator| u32_at(bytes, locator)) == Some(0x0706_4B50);
-        let directory = if zip64 {
-            // An unsupported locator target is not permission to choose an earlier
-            // footer: the reader may accept it by scanning. Keep identity unknown.
-            zip64_directory(bytes, i)
-        } else {
-            if total != 0
-                && (offset >= u64::try_from(i).ok()? || !last_header.is_some_and(|header| u64::try_from(header).is_ok_and(|header| header >= offset)))
-            {
-                continue;
-            }
-            // read.rs uses files-on-this-disk for ZIP32, not the total field.
-            let count = u64::from(u16_at(bytes, i + 8)?);
-            Some(DirectoryView {
-                start: offset,
-                count,
-                zip64: false,
-                // Disk mismatch is rejected only after spec.rs selects this footer.
-                // Reject its identities rather than silently selecting an earlier one.
-                footer_consistent: count == total && u16_at(bytes, i + 4)? == u16_at(bytes, i + 6)?,
-            })
         };
         if let Some(first) = selected.as_mut() {
             // No tuple can be established for an unsupported ZIP64 target. It
             // cannot certify agreement with another candidate either.
-            if first.directory.as_ref().map(DirectoryView::tuple) != directory.as_ref().map(DirectoryView::tuple) || directory.is_none() {
+            if first.directory.as_ref().map(DirectoryView::tuple) != candidate.directory.as_ref().map(DirectoryView::tuple)
+                || candidate.directory.is_none()
+            {
                 first.disputed = true;
             }
         } else {
-            selected = Some(EocdSelection { directory, disputed: false });
+            selected = Some(EocdSelection { directory: candidate.directory, exact_end: candidate.comment_end == bytes.len(), disputed: false });
         }
     }
     if exact_end { selected } else { None }
