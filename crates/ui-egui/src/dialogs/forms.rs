@@ -386,6 +386,10 @@ impl TableForm {
     /// a 600-point text column is 50%. A text width that is zero or not finite converts as 100 points.
     pub fn switch_width_unit(&mut self, unit: &str) {
         let unit = if unit.is_empty() { "length" } else { unit };
+        // An empty unit is a length: an old serialized form leaves the field out.
+        if self.width_unit.is_empty() {
+            self.width_unit = "length".into();
+        }
         if unit == self.width_unit {
             return;
         }

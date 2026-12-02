@@ -159,6 +159,42 @@ fn table_properties_width_unit_switch_converts() {
     assert_eq!(legacy.changes(&points), json!({}), "an empty unit is a length");
 }
 
+/// #7885 review: a form without a unit is a length. Selecting length keeps its points; selecting
+/// percent still converts through the text column; non-empty same-unit picks do nothing.
+#[test]
+fn table_properties_width_unit_switch_normalizes_a_legacy_unit() {
+    let mut legacy = dialogs::TableForm::default();
+    legacy.width_on = true;
+    legacy.width = 300.0;
+    legacy.width_unit.clear();
+    legacy.text_width = 600.0;
+
+    let mut kept = legacy.clone();
+    kept.switch_width_unit("length");
+    assert_eq!((kept.width_unit.as_str(), kept.width), ("length", 300.0), "an empty unit is a length, not a percentage");
+    assert_eq!(kept.changes(&legacy), json!({}), "normalizing the unit changes no value");
+
+    let mut percent = legacy.clone();
+    percent.switch_width_unit("percent");
+    assert_eq!((percent.width_unit.as_str(), percent.width), ("percent", 50.0), "300 points at a 600-point column is 50%");
+    assert_eq!(percent.changes(&legacy), json!({"widthPct": 50.0}), "the switch sends the percentage");
+
+    let mut points = legacy.clone();
+    points.width_unit = "length".into();
+    let mut same = points.clone();
+    same.switch_width_unit("length");
+    assert_eq!((same.width_unit.as_str(), same.width), ("length", 300.0), "length to length is a no-op");
+    assert_eq!(same.changes(&points), json!({}), "a same-unit pick sends nothing");
+
+    let mut pct = points.clone();
+    pct.width_unit = "percent".into();
+    pct.width = 50.0;
+    let mut same_pct = pct.clone();
+    same_pct.switch_width_unit("percent");
+    assert_eq!((same_pct.width_unit.as_str(), same_pct.width), ("percent", 50.0), "percent to percent is a no-op");
+    assert_eq!(same_pct.changes(&pct), json!({}), "a same-unit pick sends nothing");
+}
+
 /// #7885: Table Properties' Width in select offers `%`; the number converts to that unit, and a
 /// percentage width is written as `widthPct` and reopens showing the percentage.
 #[test]
