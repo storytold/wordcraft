@@ -18177,6 +18177,21 @@ fn before_word_2013_layout_cells_of_a_table_without_a_style_drop_widow_control()
     }
 }
 
+/// A layout cache reused after the compatibility mode changes lays the cells' paragraphs out
+/// again: their widow control depends on the mode.
+#[test]
+fn a_reused_layout_cache_follows_a_change_of_compatibility_mode() {
+    let mut d = Document::from_text("before");
+    let mut t = Table::new(1, 1, 468.0);
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell", Default::default()))];
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let mut cache = LayoutCache::new();
+    d.settings.compat_mode = wordcraft_doc::LEGACY_COMPAT_MODE;
+    assert!(!cell_para(&layout(&d, &mut cache, &LayoutOptions::default()), 0, 0).rp.widow_control);
+    d.settings.compat_mode = wordcraft_doc::COMPAT_MODE_CURRENT;
+    assert!(cell_para(&layout(&d, &mut cache, &LayoutOptions::default()), 0, 0).rp.widow_control);
+}
+
 /// A header paragraph beside a Square float on its last lines only: those lines are shorter than
 /// the first. A click on the first line past the short last line's end is still on the header's
 /// text, so a Behind Text picture under it is not grabbed there (#5601 review).
