@@ -2494,9 +2494,22 @@ fn mutation_anchored_fixture_requires_relative_tracked_checkout_path() {
     }
 }
 
+fn verify_child_test_output(out: &std::process::Output, marker: &str) -> Result<(), String> {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("child test failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}", out.status));
+    }
+    if !stdout.lines().any(|line| line.trim_end_matches('\r') == marker) {
+        return Err(format!("child test exited successfully without exact completion marker {marker:?}:\nstdout:\n{stdout}\nstderr:\n{stderr}"));
+    }
+    Ok(())
+}
+
 #[test]
 fn mutation_anchored_fixture_ignores_inherited_git_env_overrides() {
     const CHILD_ENV: &str = "WORDCRAFT_VALIDATE_GIT_ENV_CHILD";
+    const CHILD_DONE_MARKER: &str = "WORDCRAFT_VALIDATE_GIT_ENV_CHILD_VERIFIED";
 
     let cmd = git_command(Path::new(env!("CARGO_MANIFEST_DIR")));
     let removed: HashSet<&str> = cmd.get_envs().filter_map(|(k, v)| v.is_none().then(|| k.to_str()).flatten()).collect();
@@ -2525,6 +2538,7 @@ fn mutation_anchored_fixture_ignores_inherited_git_env_overrides() {
         let (vs, verified) = check_registry(&base_reg, None, &crate_root);
         assert!(vs.is_empty(), "{vs:?}");
         assert!(verified.verified_anchors.contains("probe-adverse"));
+        println!("{CHILD_DONE_MARKER}");
         return;
     }
 
@@ -2542,13 +2556,28 @@ fn mutation_anchored_fixture_ignores_inherited_git_env_overrides() {
         .args(["--exact", "evidence_audit_tests::mutation_anchored_fixture_ignores_inherited_git_env_overrides", "--nocapture"])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "child test failed under poisoned Git env ({}):\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    verify_child_test_output(&out, CHILD_DONE_MARKER).unwrap_or_else(|err| panic!("poisoned Git env {err}"));
+}
+
+#[test]
+fn mutation_child_test_verification_rejects_vacuous_exit_zero_filter() {
+    const MARKER: &str = "WORDCRAFT_VALIDATE_GIT_ENV_CHILD_VERIFIED";
+
+    let stale_out = Command::new(std::env::current_exe().unwrap())
+        .env("WORDCRAFT_VALIDATE_GIT_ENV_CHILD", "1")
+        .args(["--exact", "evidence_audit_tests::nonexistent_stale_child_test", "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(stale_out.status.success(), "sanity: libtest exits 0 when exact filter matches zero tests");
+    assert!(verify_child_test_output(&stale_out, MARKER).is_err(), "vacuous exit-0 child without completion marker must be rejected");
+
+    let mut substring_only = stale_out.clone();
+    substring_only.stdout = format!("prefix-{MARKER}-suffix\n").into_bytes();
+    assert!(verify_child_test_output(&substring_only, MARKER).is_err(), "partial line match must not satisfy exact marker check");
+
+    let mut exact_match = stale_out;
+    exact_match.stdout = format!("running 1 test\n{MARKER}\ntest result: ok.\n").into_bytes();
+    verify_child_test_output(&exact_match, MARKER).unwrap();
 }
 
 #[test]
@@ -2774,13 +2803,7 @@ fn mutation_check_registry_loads_fresh_checkout_index_per_call() {
         .args(["--exact", "evidence_audit_tests::mutation_check_registry_loads_fresh_checkout_index_per_call", "--nocapture"])
         .output()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && stdout.lines().any(|line| line.trim_end_matches('\r') == CHILD_DONE_MARKER),
-        "live fresh-index child failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    verify_child_test_output(&out, CHILD_DONE_MARKER).unwrap_or_else(|err| panic!("live fresh-index {err}"));
     let trace = std::fs::read_to_string(&trace_path).unwrap();
     let ls_tree_calls = trace.lines().filter(|line| line.contains("ls-tree")).count();
     assert_eq!(ls_tree_calls, 2, "two live check_registry calls must each load a fresh HEAD tree:\n{trace}");
@@ -2874,13 +2897,7 @@ fn mutation_temp_git_repo_ignores_developer_hooks() {
         .args(["--exact", "evidence_audit_tests::mutation_temp_git_repo_ignores_developer_hooks", "--nocapture"])
         .output()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && stdout.lines().any(|line| line.trim_end_matches('\r') == CHILD_DONE_MARKER),
-        "hook-immunity child failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    verify_child_test_output(&out, CHILD_DONE_MARKER).unwrap_or_else(|err| panic!("hook-immunity {err}"));
 }
 
 #[test]
