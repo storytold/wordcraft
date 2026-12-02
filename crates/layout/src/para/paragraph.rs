@@ -859,6 +859,15 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara) -> Vec
     if !before_slash.is_empty() {
         found.extend(before_slash);
     }
+    // Word breaks after a space whatever follows it, where UAX #14 keeps a space with a closing
+    // bracket or punctuation after it (LB13: "x :=", "false );", "JDK} ,") and an opening bracket
+    // with the space after it (LB14: "( word"). Measured in Word for Mac and Windows: the next line
+    // starts with ":=", ";", ",", ".", ")", "]", "}", "!", "?", "%", or with "word" after "( ". Not
+    // before another space or a no-break space: the spaces stay together; nor before a word joiner
+    // or a zero-width space, which UAX #14 never lets start a line (LB11, LB7).
+    found.extend(text.match_indices(' ').map(|(i, _)| i + 1).filter(|&i| {
+        text.get(i..).and_then(|t| t.chars().next()).is_some_and(|c| !c.is_whitespace() && !matches!(c, '\u{2060}' | '\u{FEFF}' | '\u{200B}'))
+    }));
 
     // Word breaks after a hyphen even when a digit follows ("2016-" / "2022"), where UAX #14
     // keeps a hyphen and a number together (LB25), and when a slash and a letter follow
