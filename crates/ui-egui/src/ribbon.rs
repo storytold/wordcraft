@@ -68,7 +68,7 @@ pub use tabs::{
 use view::{outlining, view};
 
 /// What a pass with no ribbon reports.
-fn no_ribbon() -> RibbonOutput<String> {
+pub(crate) fn no_ribbon() -> RibbonOutput<String> {
     // PLAN: assumed `RibbonOutput::tab_ids` (S-L361) has a `Default` value; the field replaces `menu`.
     RibbonOutput { shown: None, picked: None, controls: None, tabs: None, tab_ids: Default::default() }
 }
@@ -77,7 +77,7 @@ fn no_ribbon() -> RibbonOutput<String> {
 /// points square and the rest 17, its menu arrows as filled triangles in 10 points, and its small
 /// rows 22 points apart (20-point buttons a tight gap apart); its tabs rest in the text colour
 /// over a 3-point underline; its body stands on its own lighter fill, ruled above and below.
-const RIBBON_LOOK: RibbonLook = RibbonLook::new(32, 17).arrow(10).row(20).tabs(3).body();
+const RIBBON_LOOK: RibbonLook = RibbonLook::new(32, 17).arrow(10).row(20).tabs(3).body(craft::menu::ribbon::RibbonBody::Band);
 
 /// Draws the Read toolbar or the full ribbon, switching to and from the contextual Equation and
 /// Outlining tabs and showing the available tab strip. The output carries the record of the ribbon's
@@ -150,11 +150,10 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
             .checked(track),
     ];
     let ends = [
-        // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. As the old
-        // strip drew them: Comments and Editing outlined, Share a filled accent button.
-        StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane"))
-            .variant(Variant::SECONDARY),
-        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes).variant(Variant::SECONDARY),
+        // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
+        // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
+        StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
+        StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes),
         StripEnd::command(
             tl!("Share").to_string(),
             IconSpec::svg(IconId::new("share")),
