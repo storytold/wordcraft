@@ -184,6 +184,14 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
+### Outline-cap limitations (#4074)
+
+Explicit DrawingML shape caps and VML end caps are supported, including VML shapetype
+inheritance. Picture-outline caps (`pic:spPr/a:ln/@cap`) are not imported or preserved on save.
+Shape caps inherited from theme line styles (`a:lnRef`) are not resolved; without an explicit
+cap they use flat ends. Native Word comparison remains unverified. These limitations are
+separate from the supported shape-outline import/save, raster and PDF paths.
+
 ## Revision history
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
@@ -215,6 +223,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-18 | trivial | DOCX validation reports unattached custom XML schemas in coverage notes. Inline custom XML inside revision or move wrappers still fails under `CUSTOMXML-SCHEMA`. |
 | 2026-11-15 | trivial | Balanced columns before a continuous break keep lines together from Word 2013's layout (compatibility mode 15): continued tails, short paragraphs at the top of the last page, kept paragraphs; mode 14 and keep with next on a continued paragraph's last lines still differ from Word (#6821, `layout::tests::balanced_tail`); no ranked gap closed, readiness estimates unchanged |
 | 2026-11-15 | trivial | #4: a missing font its publisher gives away (Microsoft's Aptos family, Cascadia Code and Mono) names the publisher's download page: `font.missing` reports it as `download`, and the app tells about it when such a document is opened (Get the Missing Fonts), so text set in Aptos can be shown in Aptos rather than a substitute that wraps differently |
+| 2026-11-14 | trivial | Outline-cap limits documented after #4074: picture-outline caps are not imported or saved, theme line-style caps are not resolved; field docs for shape and path caps and existing helpers and tests; documentation only, readiness estimates unchanged |
 | 2026-11-14 | trivial | Pagination gap #4: Word 2003's indent rules beside floating objects (`w:doNotSuppressIndentation`, a `.doc`'s `Copts.fWW11IndentRules`) followed below compatibility mode 15 for unnumbered paragraphs (#5939); files turn them on only once craft-libs reads the setting |
 | 2026-11-12 | minor | #5875 round 18: package entry and availability lookups carry explicit absence/unknown states; the observation gate resolves bounded helper/accessor aliases and pins completeness predicates and reader derives. Qualified standard macros and four inert attributes are supported; named-field bindings and trait bodies remain closed grammar. Synthetic controls only; independent endpoint review remains required and readiness estimates are unchanged. |
 | 2026-11-12 | minor | #5875 round 15: gate every owner root, report unresolved custom-property checks, suppress unused-comment absence on incomplete memberships, count unowned exclusions as out of scope, and harden the lexical contract gate; synthetic controls only, readiness estimates unchanged |

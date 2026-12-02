@@ -237,13 +237,16 @@ and save, in raster output and in PDF. Synthetic controls cover red rectangles, 
 connectors. Custom lists are capped at 64 pairs; painted spans are bounded to 0.01–20000 pt.
 Theme-inherited dash styles, ink and open freeform stroke dashes are not covered by the dash regressions.
 
-### Outline caps (cu20we)
+### Outline caps (#4074)
 
 Explicit DrawingML flat, square and round caps survive import/save and reach both preset-shape
 and path strokes in the screen renderer and PDF export. Missing or unknown caps use flat ends.
 Raster endpoint/corner probes and uncompressed PDF content checks cover preset lines and
 connectors. VML end caps, including shapetype inheritance, are kept when saved as DrawingML.
-Native Word screenshot comparison and theme-inherited caps remain unverified.
+Picture-outline caps (`pic:spPr/a:ln/@cap`) are not imported or preserved on save. Shape caps
+inherited from a theme line style (`a:lnRef`) are not resolved; without an explicit cap they use
+flat ends. These cases are outside the support above. Native Word screenshot comparison remains
+unverified.
 When content exceeds a preferred column width, AutoFit donors lose equal widths until they reach their content minima. Original synthetic Word probes cover donor reductions; cached field refresh and wrapping remain separate gaps.
 
 Behind-text pictures in table cells participate in centre and bottom vertical alignment without increasing row flow height.
@@ -329,6 +332,7 @@ The front-of-text opt-out is retained from the earlier implementation; this patc
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-15 | trivial | A paragraph that starts a table cell's part of a page, in a row split across pages (the row continues from the page before, or starts the page, also under repeated header rows and in a nested table), can split even when only one line fits: a lone first line stays, a three-line paragraph with room for two splits two and one, and a lone continuation line stays, instead of keeping nothing so that the row ran off the bottom of the page. A non-exact row marked Can't Split that is taller than a page goes to a new page first when it starts below text, then splits where the page ends, instead of running off it (#6823; measured with synthetic documents in Word for Windows 16.0, compatibility mode 15, widow control on; `layout::tests::table_first_line`). A paragraph below other content of its cell, or in a row that starts below other content of the page, keeps the widow/orphan rule, which matched Word there. Not matched: Word leaves the repeated header off some pages of such a row (observed, no rule found), WordCraft repeats it on every page |
+| 2026-11-14 | trivial | Outline-cap limits documented after #4074: picture-outline caps are not imported or saved, theme line-style caps are not resolved; field docs for shape and path caps and existing helpers and tests; documentation only, readiness estimates unchanged |
 | 2026-10-29 | trivial | A list item deleted whole under Track Changes shows its number in the deletion's colour and with its mark (struck through by default) with markup, and not at all without (#4828) |
 | 2026-11-11 | trivial | The line a paragraph shares with the one before, whose mark is hidden, shows that one's shading and borders: the next paragraph's shading and borders no longer cover the text before it and start on its own next line, and what follows the shared line starts below the first one's bottom border. The joined copy keeps the paragraph's revision, so the word being typed in it gets no squiggle and its layouts are reused between passes (#3986) |
 | 2026-10-29 | trivial | A paragraph whose mark is hidden is shown on one line with the next one, as in Word: the next paragraph's first line goes on beside its text, on its baseline, without a space before or a list number (still counted), in the body and in table cells, headers and text boxes; clicks on the joined text land in the paragraph it belongs to; a first word that doesn't fit goes on the next line at the paragraph's left indent, and a paragraph moved on to the next column or page is laid out on its own there; the shared line has one line number and stays one block for justified vertical alignment (#3986) |
