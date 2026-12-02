@@ -1943,3 +1943,76 @@ fn cr8303_item7_unrelated_raw_duplicate_preserves_established_off_settings() {
         r_settings_dup.coverage_notes
     );
 }
+
+/// PR #8303 item 6: when BOTH entry body truncation and unexamined raw-directory duplicates are
+/// present, a competing exact settings duplicate beyond the raw scan must still trigger
+/// `DiscoveryIncomplete` (never manufacturing `Off`), while established `On` precedence and
+/// mixed-loss packages with only an unrelated padding duplicate stay intact.
+#[test]
+fn cr8303_item6_simultaneous_body_and_raw_loss_tests_settings_duplicates_independently() {
+    let ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/settings.xml", common::CT_SETTINGS), ("/word/header1.xml", common::CT_HEADER)],
+    );
+    let mut bm = String::with_capacity(16_381 * 64);
+    bm.push_str(&format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p>"#));
+    for i in 0..16_381 {
+        bm.push_str(&format!(r#"<w:bookmarkStart w:id="{i}" w:name="b{i}"/><w:bookmarkEnd w:id="{i}"/>"#));
+    }
+    bm.push_str("</w:p></w:hdr>");
+    let bm_hdr = bm.into_bytes();
+    let settings_off = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let settings_on = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
+    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>"#));
+
+    let base_with_20001_unique = |first_settings: Vec<u8>| {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels.clone()),
+            ("word/settings.xml".to_string(), first_settings),
+            ("word/header1.xml".to_string(), bm_hdr.clone()),
+        ];
+        let fillers = ENTRY_LIMIT + 1 - entries.len();
+        push_bin_fillers(&mut entries, fillers);
+        entries
+    };
+
+    // 1. Reader retains Off while competing exact settings record has On -> DiscoveryIncomplete.
+    let mut mixed_off_retained = base_with_20001_unique(settings_on.clone());
+    mixed_off_retained.push(("word/settingx.xml".to_string(), settings_off.clone()));
+    let bytes_off = common::replace_all(&stored_zip(&mixed_off_retained), b"word/settingx.xml", b"word/settings.xml");
+    let r_off = validate_bytes(&bytes_off);
+    assert_eq!(r_off.verdict, Verdict::Incomplete, "{r_off:?}");
+    assert!(!r_off.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{:?}", r_off.findings);
+    assert!(
+        r_off.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+        "simultaneous body+raw loss with competing settings must emit compat note: {:?}",
+        r_off.coverage_notes
+    );
+
+    // 2. Reader retains On -> established On precedence emits BOOKMARK-COUNT.
+    let mut mixed_on_retained = base_with_20001_unique(settings_off.clone());
+    mixed_on_retained.push(("word/settingx.xml".to_string(), settings_on));
+    let bytes_on = common::replace_all(&stored_zip(&mixed_on_retained), b"word/settingx.xml", b"word/settings.xml");
+    let r_on = validate_bytes(&bytes_on);
+    assert!(
+        r_on.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"),
+        "established On settings must retain BOOKMARK-COUNT precedence: {:?}",
+        r_on.findings
+    );
+
+    // 3. Mixed loss with ONLY an unrelated padding duplicate preserves established Off.
+    let mut mixed_unrelated = base_with_20001_unique(settings_off);
+    mixed_unrelated.push(("pad/x00000.bin".to_string(), Vec::new()));
+    let bytes_unrelated = common::replace_all(&stored_zip(&mixed_unrelated), b"pad/x00000.bin", b"pad/f00000.bin");
+    let r_unrelated = validate_bytes(&bytes_unrelated);
+    assert_eq!(r_unrelated.verdict, Verdict::Incomplete, "{r_unrelated:?}");
+    assert!(!r_unrelated.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{:?}", r_unrelated.findings);
+    assert!(
+        !r_unrelated.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+        "mixed loss with only unrelated padding duplicate must not emit compat note: {:?}",
+        r_unrelated.coverage_notes
+    );
+}

@@ -714,7 +714,7 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
         Resolution::One(name) => Some(name.as_str()),
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => pkg.observed_main.as_deref(),
     };
-    if pkg.entries_truncated {
+    let body_loss = if pkg.entries_truncated {
         pkg.settings_in_entry_suffix
             || matches!(entry_by_name(pkg, "_rels/.rels"), Resolution::Unknown(_))
             || observed_or_main.is_some_and(|m| {
@@ -731,7 +731,10 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
             })
             || pkg.content_types.incomplete
             || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| matches!(entry_by_name(pkg, part), Resolution::Unknown(_)))
-    } else if pkg.unexamined_reader_dups {
+    } else {
+        false
+    };
+    let dup_loss = if pkg.unexamined_reader_dups {
         pkg.has_unexamined_duplicate("[Content_Types].xml")
             || pkg.has_unexamined_duplicate("_rels/.rels")
             || observed_or_main.is_some_and(|m| pkg.has_unexamined_duplicate(&rels_part_name(m)))
@@ -748,7 +751,8 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
             || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| pkg.has_unexamined_duplicate(part))
     } else {
         false
-    }
+    };
+    body_loss || dup_loss
 }
 
 fn main_selection(main: Option<String>, package_rels_collapsed: bool, main_ambiguous: bool, discovery_complete: bool) -> Resolution<String> {
