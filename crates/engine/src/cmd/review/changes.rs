@@ -94,23 +94,45 @@ fn resolve_cell(
         if let Some(cell) = row.cells.get_mut(c) {
             fmt_revisions::resolve_cell(cell, accept);
         }
-        // Rejecting keeps the row. Accepting removes it below, on its first cell's turn: a range
-        // resolves its cells last to first, so the row's other cells are done by then.
+        // Rejecting keeps the row. Accepting removes it: at the caret right here, for a range
+        // once all of its paragraphs are resolved (see `delete_marked_row`).
         if !accept && resolve_row_deletion {
             row.props.del = None;
         }
     }
-    let delete_row = resolve_row_deletion && accept && (c == 0 || caret_in_row) && t.rows.get(r).is_some_and(|x| x.props.del.is_some());
-    let delete_table = delete_row && t.rows.len() == 1;
-    if delete_table {
-        s.doc.remove_block(story, &tp)?;
-        s.sel = Selection::caret(s.doc.clamp(&Pos { story, path: tp, off: 0 }));
-        return Ok(true);
-    }
-    if delete_row {
-        t.delete_row(r);
+    if resolve_row_deletion && accept && caret_in_row {
+        delete_marked_row(s, story, &tp, r)?;
     }
     Ok(true)
+}
+
+/// Remove row `r` of the table at `tp` when it is marked as a tracked deletion; the table goes
+/// with its only row.
+fn delete_marked_row(s: &mut Session, story: StoryRef, tp: &wordcraft_doc::Path, r: usize) -> Result<(), CmdError> {
+    let Some(t) = s.doc.table(story, tp) else { return Ok(()) };
+    if t.rows.get(r).is_none_or(|x| x.props.del.is_none()) {
+        return Ok(());
+    }
+    if t.rows.len() == 1 {
+        s.doc.remove_block(story, tp)?;
+        s.sel = Selection::caret(s.doc.clamp(&Pos { story, path: tp.clone(), off: 0 }));
+    } else {
+        s.doc.table_mut(story, tp)?.delete_row(r);
+    }
+    Ok(())
+}
+
+/// Clear the tracked-deletion mark of the row the paragraph at `path` is in: some of its text was
+/// rejected, so the row stays.
+fn clear_row_deletion(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<(), CmdError> {
+    let Some((tp, r, _)) = path.cell() else { return Ok(()) };
+    if s.doc.table(story, &tp).and_then(|t| t.rows.get(r)).is_none_or(|x| x.props.del.is_none()) {
+        return Ok(());
+    }
+    if let Some(row) = s.doc.table_mut(story, &tp)?.rows.get_mut(r) {
+        row.props.del = None;
+    }
+    Ok(())
 }
 
 /// Whether a selection covers every paragraph in a row, including both cell boundaries.
@@ -349,11 +371,24 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
         resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        // Rejecting any of a deleted row's text keeps the row, so it must not stay marked deleted.
+        if !accept {
+            clear_row_deletion(s, a.story, &path)?;
+        }
         if ranged {
             let resolve_row_deletion = path.cell().is_some_and(|(table, row, _)| {
                 row_coverage.iter().any(|(covered_table, covered_row, covered)| *covered && *covered_table == table && *covered_row == row)
             });
             resolve_cell(s, a.story, &path, accept, resolve_row_deletion, false)?;
+        }
+    }
+    // An accepted deleted row goes once all of its paragraphs are resolved; later rows first, so
+    // the indices of the earlier ones hold.
+    if accept {
+        for (table, row, covered) in row_coverage.into_iter().rev() {
+            if covered {
+                delete_marked_row(s, a.story, &table, row)?;
+            }
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;

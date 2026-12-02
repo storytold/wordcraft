@@ -561,3 +561,63 @@ fn accepting_the_only_deleted_row_removes_its_table_and_keeps_a_valid_selection(
     assert!(table(&s).is_none());
     assert!(s.doc.para_at(&s.sel.focus).is_some());
 }
+
+/// A tracked-deleted first row whose first cell holds two paragraphs. With a row below, it has a
+/// tracked insertion of its own ("x" at the start of A2); otherwise the first row is the only one.
+fn deleted_row_with_two_paragraph_cell(row_below: bool) -> Session {
+    let mut s = table_session();
+    let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    if !row_below {
+        t.delete_row(1);
+    }
+    t.rows[0].cells[0].blocks.push(std::sync::Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::new())));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    if row_below {
+        caret_in(&mut s, 1, 0, 0);
+        run(&mut s, "text.insert", json!({"text": "x"}));
+    }
+    caret_in(&mut s, 0, 0, 0);
+    run(&mut s, "table.deleteRow", json!({}));
+    s
+}
+
+fn select_row_zero(s: &mut Session) {
+    let end = wordcraft_doc::Path(vec![0, 0, 1, 0]);
+    let end_off = s.doc.para(StoryRef::Body, &end).unwrap().len();
+    s.sel = Selection {
+        anchor: Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 0 },
+        focus: Pos { story: StoryRef::Body, path: end, off: end_off },
+    };
+}
+
+#[test]
+fn accepting_a_deleted_row_with_a_two_paragraph_first_cell_removes_it_once() {
+    // The table's only row: the table goes and the command does not fail.
+    let mut only = deleted_row_with_two_paragraph_cell(false);
+    select_row_zero(&mut only);
+    run(&mut only, "review.accept", json!({}));
+    assert!(table(&only).is_none());
+
+    // With a row below, that row keeps its own unselected change.
+    let mut two = deleted_row_with_two_paragraph_cell(true);
+    select_row_zero(&mut two);
+    run(&mut two, "review.accept", json!({}));
+    assert_eq!(cells(&two), [["xA2", "B2"]]);
+    let p = two.doc.para(StoryRef::Body, &wordcraft_doc::Path(vec![0, 0, 0, 0])).unwrap();
+    assert!(p.run_ranges().any(|(_, c)| c.ins.is_some()), "the next row's insertion is still tracked");
+}
+
+#[test]
+fn rejecting_a_deleted_rows_text_at_the_caret_clears_the_row_mark() {
+    let mut s = table_session();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    caret_in(&mut s, 1, 0, 0);
+    run(&mut s, "table.deleteRow", json!({}));
+    for c in 0..2 {
+        caret_in(&mut s, 1, c, 1);
+        run(&mut s, "review.reject", json!({}));
+    }
+    assert_eq!(row_del(&s), [false, false]);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(cells(&s), [["A1", "B1"], ["A2", "B2"]]);
+}
