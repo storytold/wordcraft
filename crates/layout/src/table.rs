@@ -514,8 +514,8 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         }
         total = tw;
     }
-    // A table with its own width keeps it, however far it runs past the margins (as in Word).
-    if target.is_none() && total > avail * 1.5 && !t.props.fixed {
+    // A table without its own width is squeezed to the available text area (measured in Word).
+    if target.is_none() && total > avail && !t.props.fixed {
         let k = avail / total.max(1.0);
         grid.iter_mut().for_each(|w| *w *= k);
         total = avail;
@@ -1629,6 +1629,9 @@ fn is_automatic(t: &Table) -> bool {
 /// Consistent cell widths replace a stale grid, even when their total differs from the grid.
 /// Conflicting widths, spans and percentages need the full shared-grid algorithm.
 fn apply_cell_widths(t: &Table, grid: &mut [f32]) {
+    if t.props.fixed || t.props.width.is_some() || t.props.width_pct.is_some() {
+        return;
+    }
     let Some(first) = t.rows.first() else { return };
     if first.cells.len() != grid.len() {
         return;

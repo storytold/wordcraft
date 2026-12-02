@@ -10425,6 +10425,10 @@ fn autofit_handles_spanning_cells_long_words_and_empty_tables() {
     let text = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
     let table_x = |t: Table, path: &[u32]| {
         let mut d = Document::from_text("After");
+        d.last_section.page_w = 595.28;
+        d.last_section.page_h = 841.89;
+        d.last_section.margin_left = 56.69;
+        d.last_section.margin_right = 56.69;
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         para_at(&lay(&d), path)
     };
@@ -14333,6 +14337,55 @@ fn autofit_cell_widths_override_grid_with_one_twip_mismatch() {
     let [(x0, _, _)] = para_at(&l, &[0, 1, 0, 0])[..] else { panic!("cell missing") };
     let [(x1, _, _)] = para_at(&l, &[0, 1, 1, 0])[..] else { panic!("cell missing") };
     assert!((x1 - x0 - 26.65).abs() < 0.01);
+}
+
+#[test]
+fn absolute_cell_width_overrides_match_word_table_width_rules() {
+    crate::test_fonts();
+    let widths = |t: Table| {
+        let mut d = Document::from_text("After");
+        d.last_section.page_w = 595.28;
+        d.last_section.page_h = 841.89;
+        d.last_section.margin_left = 56.69;
+        d.last_section.margin_right = 56.69;
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let mut cells: Vec<(usize, f32)> = l.pages[0]
+            .items
+            .iter()
+            .filter_map(|i| if let Placed::Cell { cell, rect, row: 0, .. } = i { Some((*cell, rect.w)) } else { None })
+            .collect();
+        cells.sort_by_key(|c| c.0);
+        cells.into_iter().map(|c| c.1).collect::<Vec<f32>>()
+    };
+    let make_table = |grid: [f32; 2], cells: [f32; 2], width: Option<f32>, fixed: bool| {
+        let mut t = Table::new(2, 2, grid.iter().sum());
+        t.props.width = width;
+        t.props.width_pct = None;
+        t.props.fixed = fixed;
+        t.grid = grid.to_vec();
+        for row in &mut t.rows {
+            for (cell, w) in row.cells.iter_mut().zip(cells) {
+                cell.props.width = Some(w);
+                cell.props.width_pct = None;
+                cell.blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("A", Default::default()))];
+            }
+        }
+        t
+    };
+
+    // Word for Mac, A4 with 2 cm margins, table T04: 100 + 581.9 pt requested
+    // over a 240.95 + 240.95 pt grid stays within the 481.9 pt text area (Word: 98.54 + 383 pt).
+    let got = widths(make_table([240.95, 240.95], [100.0, 581.9], None, false));
+    assert!(got.iter().sum::<f32>() <= 481.9 + 0.01, "no-width autofit exceeds the text area: {got:?}");
+
+    // Word keeps a fixed table's 100 + 100 pt grid despite 150 pt cell widths.
+    let got = widths(make_table([100.0, 100.0], [150.0, 150.0], None, true));
+    assert!(got.iter().zip([100.0, 100.0]).all(|(g, w)| (g - w).abs() < 0.01), "fixed table: {got:?}");
+
+    // Word scales the 100 + 300 pt grid to the explicit 400 pt table width.
+    let got = widths(make_table([100.0, 300.0], [150.0, 150.0], Some(400.0), false));
+    assert!(got.iter().zip([100.0, 300.0]).all(|(g, w)| (g - w).abs() < 0.01), "explicit table width: {got:?}");
 }
 
 #[test]
