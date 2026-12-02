@@ -7,24 +7,30 @@ use wordcraft_doc::PartKind;
 impl Exporter<'_> {
     /// Where a bookmark is: (output page, x, y) — the page and line its start lands on, which
     /// in a paragraph split across pages need not be the paragraph's first page. Bookmarks in
-    /// footnotes, endnotes and text boxes count too (#7287, #7286); with two of one name, the
-    /// body's wins. Headers, footers and comments are left out: they have no single place.
+    /// footnotes, endnotes and text boxes count too (#7287, #7286); with two of one name, in any
+    /// case, the body's wins. Headers, footers and comments are left out: they have no single place.
     pub(crate) fn bookmark(&self, name: &str) -> Option<(usize, f32, f32)> {
-        let (exact, folded) = self.bookmarks.get_or_init(|| {
-            let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
+        let stories = self.bookmarks.get_or_init(|| {
+            let index = |list: Vec<(String, wordcraft_doc::Pos)>| {
+                let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
+                for (n, pos) in list {
+                    folded.entry(n.to_ascii_lowercase()).or_insert_with(|| pos.clone());
+                    exact.entry(n).or_insert(pos);
+                }
+                (exact, folded)
+            };
             let parts = self
                 .doc
                 .parts
                 .iter()
                 .filter(|(_, part)| matches!(part.kind, PartKind::Footnote | PartKind::Endnote | PartKind::TextBox))
-                .flat_map(|(id, _)| self.doc.story_bookmarks(StoryRef::Part(*id)));
-            for (n, pos) in self.doc.bookmarks().into_iter().chain(parts) {
-                folded.entry(n.to_ascii_lowercase()).or_insert_with(|| pos.clone());
-                exact.entry(n).or_insert(pos);
-            }
-            (exact, folded)
+                .flat_map(|(id, _)| self.doc.story_bookmarks(StoryRef::Part(*id)))
+                .collect();
+            [index(self.doc.bookmarks()), index(parts)]
         });
-        let pos = exact.get(name).or_else(|| folded.get(&name.to_ascii_lowercase()))?.clone();
+        // The body first, by exact then any-case name, then the notes and text boxes.
+        let lower = name.to_ascii_lowercase();
+        let pos = stories.iter().find_map(|(exact, folded)| exact.get(name).or_else(|| folded.get(&lower)))?.clone();
         if let Some(c) = self.lay.caret(&pos)
             && let Some((out, fit)) = self.out_index.get(&c.page)
         {

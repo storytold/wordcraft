@@ -44,7 +44,7 @@ pub(crate) struct Exporter<'a> {
     /// take seconds to export.
     /// Bookmarks by exact name, and by ASCII-lowercased name for the case-blind fallback; the
     /// first in document order wins either way.
-    pub(crate) bookmarks: std::cell::OnceCell<(HashMap<String, wordcraft_doc::Pos>, HashMap<String, wordcraft_doc::Pos>)>,
+    pub(crate) bookmarks: std::cell::OnceCell<[(HashMap<String, wordcraft_doc::Pos>, HashMap<String, wordcraft_doc::Pos>); 2]>,
 }
 
 impl Exporter<'_> {

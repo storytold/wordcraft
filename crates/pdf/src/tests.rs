@@ -1961,7 +1961,7 @@ fn bookmark_destination_is_the_page_of_its_start() {
     assert_eq!(ex.bookmark("First").map(|b| b.0), Some(1));
     assert_eq!(ex.bookmark("FIRST").map(|b| b.0), Some(0));
     assert!(ex.bookmark("absent").is_none());
-    let (exact, folded) = ex.bookmarks.get().unwrap();
+    let [(exact, folded), _] = ex.bookmarks.get().unwrap();
     assert_eq!((exact.len(), folded.len()), (3, 2));
 
     // Whitespace in ISO date string is parsed successfully
@@ -2047,15 +2047,20 @@ fn ref_fields_export_cached_links() {
 
 /// Exports a first page with a link to bookmark `name`, which marks the text of a `kind` part
 /// (a footnote, an endnote or a text box) anchored on the second page, and returns, for each link
-/// annotation on the first page, whether it jumps to a later page.
-fn link_to_part_bookmark(name: &str, kind: wordcraft_doc::PartKind) -> Vec<bool> {
+/// annotation on the first page, the index of the page it jumps to. With `body_mark`, the linking
+/// paragraph on the first page also carries a body bookmark of that name.
+fn link_to_part_bookmark(name: &str, kind: wordcraft_doc::PartKind, body_mark: Option<&str>) -> Vec<Option<usize>> {
     use hayro_syntax::object::{Array, Dict};
     use wordcraft_doc::PartKind;
     use wordcraft_doc::para::{Float, NoteKind, ShapeKind, Wrap};
 
     let mut d = Document::new();
     let link = CharProps { link: Some(format!("#{name}")), ..Default::default() };
-    d.body = vec![para_block(Paragraph::with_text("Go there", link))];
+    let mut first = Paragraph::with_text("Go there", link);
+    if let Some(mark) = body_mark {
+        first.insert_object(0, InlineObject::BookmarkStart { name: mark.into() }, &CharProps::default()).unwrap();
+    }
+    d.body = vec![para_block(first)];
     let mut marked = Paragraph::with_text("Marked text", CharProps::default());
     marked.insert_object(0, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
     let id = d.add_part(kind, vec![para_block(marked)]);
@@ -2083,14 +2088,18 @@ fn link_to_part_bookmark(name: &str, kind: wordcraft_doc::PartKind) -> Vec<bool>
 
     let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
     assert!(pdf.pages().len() >= 2, "{name}: the bookmarked text is after the first page");
-    let later: Vec<_> = pdf.pages()[1..].iter().map(|p| p.raw().obj_id()).collect();
+    let pages: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
     pdf.pages()[0]
         .raw()
         .get::<Array>(b"Annots")
         .into_iter()
         .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
         .filter_map(|a| a.get::<Array>(b"Dest"))
-        .map(|dest| later.contains(&dest.iter::<Dict>().next().unwrap().obj_id()))
+        .map(|dest| {
+            // The raw reference: a destination on the first page refers to the page being read.
+            let target = dest.raw_iter().next().and_then(|o| o.as_obj_ref()).map(Into::into);
+            target.and_then(|t| pages.iter().position(|p| *p == Some(t)))
+        })
         .collect()
 }
 
@@ -2099,9 +2108,9 @@ fn link_to_part_bookmark(name: &str, kind: wordcraft_doc::PartKind) -> Vec<bool>
 #[test]
 fn links_to_bookmarks_in_notes_export() {
     for (name, kind) in [("InFootnote", wordcraft_doc::PartKind::Footnote), ("InEndnote", wordcraft_doc::PartKind::Endnote)] {
-        let jumps = link_to_part_bookmark(name, kind);
+        let jumps = link_to_part_bookmark(name, kind, None);
         assert_eq!(jumps.len(), 1, "{name}: the link to the bookmark has an annotation");
-        assert!(jumps[0], "{name}: the link jumps past the first page, to the note");
+        assert!(jumps[0].is_some_and(|p| p > 0), "{name}: the link jumps past the first page, to the note");
     }
 }
 
@@ -2109,9 +2118,21 @@ fn links_to_bookmarks_in_notes_export() {
 /// the box (#7286).
 #[test]
 fn links_to_bookmarks_in_text_boxes_export() {
-    let jumps = link_to_part_bookmark("InBox", wordcraft_doc::PartKind::TextBox);
+    let jumps = link_to_part_bookmark("InBox", wordcraft_doc::PartKind::TextBox, None);
     assert_eq!(jumps.len(), 1, "the link to the bookmark has an annotation");
-    assert!(jumps[0], "the link jumps past the first page, to the text box");
+    assert!(jumps[0].is_some_and(|p| p > 0), "the link jumps past the first page, to the text box");
+}
+
+/// A body bookmark wins over a note's or text box's bookmark whose name differs only in case,
+/// as it does over one of the same spelling.
+#[test]
+fn a_body_bookmark_wins_over_a_part_bookmark_in_another_case() {
+    use wordcraft_doc::PartKind;
+    for kind in [PartKind::Footnote, PartKind::Endnote, PartKind::TextBox] {
+        let jumps = link_to_part_bookmark("target", kind, Some("Target"));
+        assert_eq!(jumps.len(), 1, "{kind:?}: the link has an annotation");
+        assert_eq!(jumps[0], Some(0), "{kind:?}: the link stays on the first page, at the body bookmark");
+    }
 }
 
 #[test]
