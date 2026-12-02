@@ -1702,3 +1702,47 @@ fn clause7_note_and_comment_owner_missing_id_and_root_duplicate_converse() {
         }
     }
 }
+
+/// PR #8303 item 1: an unrelated binary suffix past the entry budget must not hide
+/// `REL-REF-MISSING` when the part and its complete `.rels` are loaded, while an unexamined
+/// suffix spelling of either the source part or its `.rels` must still withhold it.
+#[test]
+fn cr8303_item1_unrelated_suffix_preserves_rel_ref_missing_while_suffix_spelling_withholds() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let doc = common::document_xml(r#"<w:p><w:hyperlink r:id="rMissing"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p>"#);
+    let base = || {
+        vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ]
+    };
+
+    // Distinct binary filler beyond the body limit preserves REL-REF-MISSING.
+    let mut unrelated = base();
+    let unrelated_fillers = ENTRY_LIMIT + 1 - unrelated.len();
+    push_bin_fillers(&mut unrelated, unrelated_fillers);
+    let report = validate_bytes(&stored_zip(&unrelated));
+    assert_eq!(report.verdict, Verdict::Fail, "unrelated suffix: {report:?}");
+    assert!(
+        report.findings.iter().any(|f| f.rule == "REL-REF-MISSING" && f.part.as_deref() == Some("word/document.xml")),
+        "unrelated suffix must preserve REL-REF-MISSING: {:?}",
+        report.findings
+    );
+
+    // Unexamined suffix spellings of either the source part or its `.rels` still withhold it.
+    for (label, tail_name, tail_body) in [
+        ("case-variant rels", "word/_rels/DOCUMENT.XML.RELS", common::rels_xml("")),
+        ("slash-variant rels", "/word/_rels/document.xml.rels", common::rels_xml("")),
+        ("case-variant source", "word/DOCUMENT.XML", common::document_xml("<w:p/>")),
+    ] {
+        let mut entries = base();
+        let fillers = ENTRY_LIMIT - entries.len();
+        push_bin_fillers(&mut entries, fillers);
+        entries.push((tail_name.to_string(), tail_body));
+        let r = validate_bytes(&stored_zip(&entries));
+        assert_eq!(r.verdict, Verdict::Incomplete, "{label}: {r:?}");
+        assert!(!r.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{label} in suffix must withhold REL-REF-MISSING: {:?}", r.findings);
+    }
+}
