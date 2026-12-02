@@ -2811,6 +2811,11 @@ fn mutation_check_registry_loads_fresh_checkout_index_per_call() {
     assert_eq!(ls_tree_calls, 2, "two live check_registry calls must each load a fresh HEAD tree:\n{trace}");
 }
 
+fn write_git_config_hooks_path(dir: &Path, config_file: &Path, hooks_dir: &Path) {
+    let out = git_command(dir).arg("config").arg("--file").arg(config_file).arg("core.hooksPath").arg(hooks_dir).output().unwrap();
+    assert!(out.status.success(), "git config --file failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn mutation_temp_git_repo_ignores_developer_hooks() {
     const CHILD_ENV: &str = "WORDCRAFT_VALIDATE_HOOKS_CHILD";
@@ -2890,8 +2895,7 @@ fn mutation_temp_git_repo_ignores_developer_hooks() {
         }
     }
     let global_cfg = sandbox.0.join("global.gitconfig");
-    let hooks_cfg_val = hostile_hooks.to_string_lossy().replace('\\', "/");
-    std::fs::write(&global_cfg, format!("[core]\n\thooksPath = {hooks_cfg_val}\n")).unwrap();
+    write_git_config_hooks_path(&sandbox.0, &global_cfg, &hostile_hooks);
 
     let out = Command::new(std::env::current_exe().unwrap())
         .env(CHILD_ENV, "1")
@@ -2945,6 +2949,49 @@ fn mutation_sandbox_temp_dir_is_absolute_under_relative_tmpdir() {
     cmd.env("TMP", "rel-tmp").env("TEMP", "rel-tmp");
     let out = cmd.output().unwrap();
     verify_child_test_output(&out, CHILD_DONE_MARKER).unwrap_or_else(|err| panic!("relative-TMPDIR {err}"));
+}
+
+#[test]
+fn mutation_temp_git_repo_hooks_config_handles_hash_in_sandbox_path() {
+    const CHILD_ENV: &str = "WORDCRAFT_VALIDATE_HASH_TMPDIR_CHILD";
+    const CHILD_DONE_MARKER: &str = "WORDCRAFT_VALIDATE_HASH_TMPDIR_CHILD_VERIFIED";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        assert!(std::env::temp_dir().to_string_lossy().contains('#'), "sanity: child temp_dir must contain '#': {}", std::env::temp_dir().display());
+
+        let sandbox = unique_temp_dir("hash-hooks-check");
+        let hooks_dir = sandbox.0.join("hostile-hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let cfg = sandbox.0.join("global.gitconfig");
+        write_git_config_hooks_path(&sandbox.0, &cfg, &hooks_dir);
+
+        let read_back = git_command(&sandbox.0).arg("config").arg("--file").arg(&cfg).arg("--get").arg("core.hooksPath").output().unwrap();
+        assert!(read_back.status.success(), "git config --file --get failed: {}", String::from_utf8_lossy(&read_back.stderr));
+        let got = String::from_utf8(read_back.stdout).unwrap();
+        assert_eq!(Path::new(got.trim_end_matches(['\r', '\n'])), hooks_dir.as_path(), "core.hooksPath must round-trip full path containing '#'");
+
+        // Run the full hook-immunity regression under the '#'-containing temp root so both
+        // global core.hooksPath and local init_temp_git_repo core.hooksPath are verified end-to-end.
+        mutation_temp_git_repo_ignores_developer_hooks();
+
+        println!("{CHILD_DONE_MARKER}");
+        return;
+    }
+
+    let outer = unique_temp_dir("hash-tmpdir-parent");
+    let hash_tmp = outer.0.join("wordcraft#test");
+    std::fs::create_dir_all(&hash_tmp).unwrap();
+
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.env(CHILD_ENV, "1").env("TMPDIR", &hash_tmp).args([
+        "--exact",
+        "evidence_audit_tests::mutation_temp_git_repo_hooks_config_handles_hash_in_sandbox_path",
+        "--nocapture",
+    ]);
+    #[cfg(windows)]
+    cmd.env("TMP", &hash_tmp).env("TEMP", &hash_tmp);
+    let out = cmd.output().unwrap();
+    verify_child_test_output(&out, CHILD_DONE_MARKER).unwrap_or_else(|err| panic!("hash-TMPDIR {err}"));
 }
 
 #[test]
