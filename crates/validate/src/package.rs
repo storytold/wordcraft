@@ -1856,17 +1856,17 @@ fn suffix_rels_set(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> Option
 
 /// Compute the set of lowercased package paths reached by recorded root edges, together with
 /// whether the rooted walk met an open frontier from truncation or competing relationship records
-/// and the peak pending queue length.
+/// and `(peak_pending, peak_scheduling_keys)` bounds.
 fn reachability(
     rels: &[RelsPart],
     collapsed_names: &HashSet<String>,
     suffix_rels: Option<&CompleteSet<String>>,
     unexamined_reader_dups: bool,
     unexamined_duplicate_names: Option<&SuffixDuplicates>,
-) -> (HashSet<String>, HashSet<String>, bool, usize) {
+) -> (HashSet<String>, HashSet<String>, bool, (usize, usize)) {
     observation_contract! {
         rules: "-";
-        collections: "access.missing*2,field.rels*1,type.CompleteSet*1,type.HashMap*2,type.HashSet*6,type.Vec*2";
+        collections: "access.missing*2,field.rels*1,type.CompleteSet*1,type.HashMap*2,type.HashSet*5,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1881,11 +1881,11 @@ fn reachability(
     for (i, r) in rels.iter().enumerate() {
         by_name.entry(r.name.to_ascii_lowercase()).or_default().push(i);
     }
+    let mut peak_scheduling_keys = by_name.len();
     let mut seen = HashSet::from(["[content_types].xml".to_string(), "_rels/.rels".to_string()]);
     let mut custom_xml = HashSet::new();
-    let mut scheduled = HashSet::from(["_rels/.rels".to_string()]);
     let mut truncated = in_suffix("_rels/.rels") || has_unexamined_dup("_rels/.rels") || is_collapsed("_rels/.rels");
-    let mut pending: Vec<usize> = by_name.get("_rels/.rels").cloned().unwrap_or_default();
+    let mut pending: Vec<usize> = by_name.remove("_rels/.rels").unwrap_or_default();
     let mut peak_pending = pending.len();
     while let Some(index) = pending.pop() {
         let rp = &rels[index];
@@ -1901,19 +1901,18 @@ fn reachability(
                 }
                 seen.insert(key);
                 let next_rels = rels_part_name(target).to_ascii_lowercase();
-                if scheduled.insert(next_rels.clone()) {
-                    if in_suffix(&next_rels) || has_unexamined_dup(&next_rels) {
-                        truncated = true;
-                    }
-                    if let Some(indices) = by_name.get(&next_rels) {
-                        pending.extend(indices.iter().copied());
-                        peak_pending = peak_pending.max(pending.len());
-                    }
+                if !truncated && (in_suffix(&next_rels) || has_unexamined_dup(&next_rels)) {
+                    truncated = true;
                 }
+                if let Some(indices) = by_name.remove(&next_rels) {
+                    pending.extend(indices);
+                    peak_pending = peak_pending.max(pending.len());
+                }
+                peak_scheduling_keys = peak_scheduling_keys.max(by_name.len());
             }
         }
     }
-    (seen, custom_xml, truncated, peak_pending)
+    (seen, custom_xml, truncated, (peak_pending, peak_scheduling_keys))
 }
 
 /// Resolve an internal relationship target against a source directory into a package path,
@@ -2543,13 +2542,69 @@ mod tests {
             },
         ];
         let empty_suffix = Observed::complete(HashSet::new()).into_complete_set();
-        let (seen, reached_custom_xml, truncated, peak_pending) = reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), false, None);
+        let (seen, reached_custom_xml, truncated, (peak_pending, peak_scheduling_keys)) =
+            reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), false, None);
 
         assert!(!truncated);
         assert!(peak_pending <= rels.len(), "peak pending {peak_pending} exceeded rels.len() {}", rels.len());
+        assert!(peak_scheduling_keys <= rels.len(), "peak scheduling keys {peak_scheduling_keys} exceeded loaded rels {}", rels.len());
         assert!(seen.contains("word/document.xml"));
         assert!(seen.contains("word/header1.xml"));
         assert!(seen.contains("word/header2.xml"));
         assert!(reached_custom_xml.contains("word/document.xml"), "later customXml edge on already-scheduled group must still be recorded");
+    }
+
+    /// PR #8303 item 2 narrowing: one loaded root reaching many distinct leaf targets with no
+    /// loaded `.rels` bodies must not accumulate scheduling keys for group-less leaves, while
+    /// preserving suffix and unexamined-duplicate frontier checks for missing `.rels` groups.
+    #[test]
+    fn cr8303_item2_groupless_leaves_do_not_accumulate_scheduling_keys() {
+        let leaf_count = 256usize;
+        let image = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+        let root_rels: Vec<Rel> = (0..leaf_count)
+            .map(|i| Rel {
+                id: format!("r{i}").into(),
+                role: RelationKind::parse(image),
+                kind: image.to_string(),
+                target_abs: Some(format!("word/media/leaf{i}.png")),
+                external: false,
+            })
+            .collect();
+        let rels = vec![RelsPart {
+            name: "_rels/.rels".to_string(),
+            rels: root_rels,
+            incomplete: false,
+            truncated: false,
+            unreadable: false,
+            inventory_complete: true,
+        }];
+
+        // Complete empty suffix, no unexamined duplicates: scheduling keys stay bounded by the
+        // single loaded root group rather than growing with the 256 group-less leaves.
+        let empty_suffix = Observed::complete(HashSet::new()).into_complete_set();
+        let (seen, _, truncated, (peak_pending, peak_scheduling_keys)) = reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), false, None);
+        assert!(!truncated);
+        assert_eq!(seen.len(), leaf_count + 2);
+        assert!(peak_pending <= rels.len(), "peak pending {peak_pending} exceeded loaded rels {}", rels.len());
+        assert!(
+            peak_scheduling_keys <= rels.len(),
+            "group-less leaves must not grow scheduling keys: got {peak_scheduling_keys} for {} loaded rels",
+            rels.len()
+        );
+
+        // Missing `.rels` group present in suffix_rels must still open the frontier.
+        let suffix_hit = Observed::complete(HashSet::from(["word/media/_rels/leaf200.png.rels".to_string()])).into_complete_set();
+        let (_, _, suffix_truncated, (_, suffix_keys)) = reachability(&rels, &HashSet::new(), suffix_hit.as_ref(), false, None);
+        assert!(suffix_truncated, "missing group in suffix_rels must mark reachability truncated");
+        assert!(suffix_keys <= rels.len());
+
+        // Missing `.rels` group present in unexamined duplicates must still open the frontier.
+        let dup_hit = SuffixDuplicates {
+            exact: Observed::complete(HashSet::from(["word/media/_rels/leaf150.png.rels".to_string()])).into_complete_set().unwrap(),
+            folded: Observed::complete(HashSet::from(["word/media/_rels/leaf150.png.rels".to_string()])).into_complete_set().unwrap(),
+        };
+        let (_, _, dup_truncated, (_, dup_keys)) = reachability(&rels, &HashSet::new(), empty_suffix.as_ref(), true, Some(&dup_hit));
+        assert!(dup_truncated, "missing group in unexamined duplicates must mark reachability truncated");
+        assert!(dup_keys <= rels.len());
     }
 }
