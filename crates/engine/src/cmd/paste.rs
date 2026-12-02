@@ -319,6 +319,7 @@ pub enum Pasted {
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     let pasted = clipboard_content(s, v)?;
+    super::text::end_lead_in(s);
     // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
     // clipboard pastes nothing, so it stays.
     s.forget_carried();

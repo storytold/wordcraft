@@ -1395,6 +1395,120 @@ fn char_at(s: &Session, block: usize, off: usize) -> wordcraft_doc::props::CharP
 }
 
 #[test]
+fn moving_the_front_end_selection_away_and_back_ends_the_lead_in() {
+    let mut s = with_list_lead_in();
+    typ(&mut s, "* Label: explanation");
+    format_then_end(&mut s, "Label", "format.bold", json!({}), 0);
+    typ(&mut s, "\n");
+    assert_eq!(s.waiting().and_then(|c| c.bold), Some(true));
+    s.set_selection(crate::doc_state::Selection::caret(Pos::body(0, 12)));
+    assert!(s.waiting().is_none());
+    s.set_selection(crate::doc_state::Selection::caret(Pos::body(1, 0)));
+    typ(&mut s, "Next: more");
+    assert_eq!((char_at(&s, 1, 0).bold, char_at(&s, 1, 6).bold), (None, None));
+}
+
+#[test]
+fn character_styles_repeat_emphasis_without_excluded_lead_in_properties() {
+    use wordcraft_doc::props::CharProps;
+    use wordcraft_doc::styles::{Style, StyleKind};
+
+    for inherited in [false, true] {
+        let mut s = with_list_lead_in();
+        typ(&mut s, "* Label: explanation");
+        let props = CharProps {
+            bold: Some(true),
+            lang: Some("fr-FR".into()),
+            lang_bidi: Some("ar-SA".into()),
+            lang_ea: Some("ja-JP".into()),
+            no_proof: Some(true),
+            hidden: Some(true),
+            web_hidden: Some(true),
+            ..Default::default()
+        };
+        let styles = Arc::make_mut(&mut s.doc.styles);
+        styles.styles.push(Style {
+            id: "LeadBase".into(),
+            name: "Lead Base".into(),
+            kind: StyleKind::Character,
+            chr: props.clone(),
+            ..Default::default()
+        });
+        styles.styles.push(Style {
+            id: "Lead".into(),
+            name: "Lead".into(),
+            kind: StyleKind::Character,
+            based_on: inherited.then(|| "LeadBase".into()),
+            chr: if inherited { CharProps::default() } else { props },
+            ..Default::default()
+        });
+        format_then_end(&mut s, "Label", "format.charStyle", json!({"style": "Lead"}), 0);
+        typ(&mut s, "\nNext: more");
+        let p = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+        let lead = s.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(0));
+        let body = s.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(6));
+        assert!(lead.bold);
+        assert!(!body.bold);
+        assert_eq!(lead.lang, body.lang);
+        assert_eq!((lead.no_proof, lead.hidden), (body.no_proof, body.hidden));
+        let (lead, body) = (p.props_of_char(0), p.props_of_char(6));
+        assert_eq!(lead.style, body.style);
+        assert_eq!((&lead.lang_bidi, &lead.lang_ea, lead.web_hidden), (&body.lang_bidi, &body.lang_ea, body.web_hidden));
+    }
+}
+
+#[test]
+fn merge_formatting_paste_ends_the_lead_in_before_reading_destination_formatting() {
+    let mut s = with_list_lead_in();
+    typ(&mut s, "* Label: explanation");
+    format_then_end(&mut s, "Label", "format.bold", json!({}), 0);
+    typ(&mut s, "\n");
+    run(&mut s, "edit.pasteMerge", json!({"text": "Pasted words"}));
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "Pasted words");
+    assert_eq!((char_at(&s, 1, 0).bold, char_at(&s, 1, 11).bold), (None, None));
+    typ(&mut s, ": more");
+    assert_eq!(char_at(&s, 1, 14).bold, None);
+}
+
+#[test]
+fn an_autocorrect_link_ends_the_lead_in_at_its_first_punctuation() {
+    let mut s = with_list_lead_in();
+    run(&mut s, "tools.autocorrect", json!({"add": {"from": "site", "to": "https://example.com"}, "capSentences": false}));
+    typ(&mut s, "* Label: explanation");
+    format_then_end(&mut s, "Label", "format.bold", json!({}), 0);
+    typ(&mut s, "\nsite more");
+    assert_eq!(s.doc.para_at(&Pos::body(1, 0)).unwrap().text, "https://example.com more");
+    assert_eq!((char_at(&s, 1, 0).bold, char_at(&s, 1, 5).bold), (Some(true), Some(true)));
+    for off in [6, 10, 18, 19] {
+        assert_eq!(char_at(&s, 1, off).bold, None, "at {off}");
+    }
+    assert!(char_at(&s, 1, 0).link.is_some());
+    assert_eq!(char_at(&s, 1, 10).link, char_at(&s, 1, 0).link);
+    assert!(char_at(&s, 1, 19).link.is_none());
+}
+
+#[test]
+fn enter_after_emphasis_conversion_starts_the_next_list_lead_in() {
+    let mut s = with_list_lead_in();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true}));
+    typ(&mut s, "* *Label*\nNext: more");
+    assert_eq!(paras(&s), [para("Label", Some(0)), para("Next: more", Some(0))]);
+    assert_eq!(char_at(&s, 0, 0).bold, Some(true));
+    assert_eq!((char_at(&s, 1, 0).bold, char_at(&s, 1, 4).bold, char_at(&s, 1, 6).bold), (Some(true), Some(true), None));
+}
+
+#[test]
+fn delete_previous_sentence_preserves_explicit_typing_formatting() {
+    let mut s = s();
+    typ(&mut s, "Plain sentence.");
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "text.deleteSentenceBack", json!({}));
+    typ(&mut s, "Replacement");
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "Replacement");
+    assert_eq!(char_at(&s, 0, 0).bold, Some(true));
+}
+
+#[test]
 fn a_list_item_lead_in_takes_the_previous_items_lead_in_formatting() {
     for marker in ["* ", "1. "] {
         let mut s = with_list_lead_in();

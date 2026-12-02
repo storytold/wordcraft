@@ -154,6 +154,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
             s.sel = Selection::caret(new);
             let plain_doc = std::mem::replace(&mut s.doc, done_doc);
             let plain_sel = std::mem::replace(&mut s.sel, done_sel);
+            let lead = lead_in::candidate(s, &s.sel.focus);
             let new = split_para(s, &s.sel.focus.clone())?;
             let p = s.doc.para_mut(new.story, &new.path)?;
             // The new paragraph is formatted as after a plain Enter (the closing mark's
@@ -163,6 +164,7 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
             p.touch();
             s.sel = Selection::caret(new);
             s.goal_x = None;
+            lead_in::start(s, lead);
             s.push_undo("AutoFormat", plain_doc, plain_sel);
             return Ok(());
         }

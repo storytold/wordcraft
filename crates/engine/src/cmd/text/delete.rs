@@ -310,8 +310,9 @@ pub(super) fn delete_sentence_back(s: &mut Session, v: &Value) -> CmdResult {
     let start = para.sentence_at(previous).0;
     let lead_in = super::lead_in::is_active(s).then(|| s.lead_in.clone()).flatten();
     // Formatting a Backspace just carried over belongs to that deletion, not this one.
-    s.pending = None;
-    s.pending_at = None;
+    if s.pending_at.take().is_some() || lead_in.is_some() {
+        s.pending = None;
+    }
     s.sel = Selection { anchor: Pos { off: start, ..f.clone() }, focus: f };
     delete_selection(s)?;
     crate::cmd::controls::restore_placeholder(s)?;

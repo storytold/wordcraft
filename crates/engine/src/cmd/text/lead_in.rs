@@ -257,16 +257,31 @@ pub(super) fn candidate(s: &Session, at: &Pos) -> Option<Candidate> {
 }
 
 /// `base` with every property the runs share, set or unset alike, except [`KEPT`] ones.
-fn shared(runs: &[CharProps], base: &CharProps) -> Option<CharProps> {
+fn shared(s: &Session, runs: &[CharProps], base: &CharProps) -> Option<CharProps> {
     let object = |c: &CharProps| match serde_json::to_value(c) {
         Ok(Value::Object(m)) => Some(m),
         _ => None,
     };
-    let maps: Vec<Map<String, Value>> = runs.iter().map(object).collect::<Option<_>>()?;
+    let maps: Vec<Map<String, Value>> = runs
+        .iter()
+        .map(|c| {
+            let mut props = CharProps::default();
+            if let Some(id) = &c.style {
+                for style in s.doc.styles.chain(id) {
+                    if matches!(style.kind, wordcraft_doc::styles::StyleKind::Character) {
+                        props.overlay(&style.chr);
+                    }
+                }
+            }
+            props.overlay(c);
+            props.style = None;
+            object(&props)
+        })
+        .collect::<Option<_>>()?;
     let first = maps.first()?;
     let mut out = object(base)?;
     let keys: std::collections::BTreeSet<String> = maps.iter().flat_map(|m| m.keys().cloned()).chain(out.keys().cloned()).collect();
-    for k in keys.iter().filter(|k| !KEPT.contains(&k.as_str())) {
+    for k in keys.iter().filter(|k| k.as_str() != "style" && !KEPT.contains(&k.as_str())) {
         let value = first.get(k);
         if maps.iter().all(|m| m.get(k) == value) {
             match value {
@@ -289,7 +304,7 @@ pub(super) fn start(s: &mut Session, candidate: Option<Candidate>) {
         return;
     }
     let body = s.typing_props();
-    let Some(lead) = shared(&c.runs, &body).filter(|l| *l != body) else { return };
+    let Some(lead) = shared(s, &c.runs, &body).filter(|l| *l != body) else { return };
     let before = s.pending.replace(lead.clone());
     s.lead_in = Some(LeadIn { document: s.document_id(), at, numbering: c.numbering, lead, body, before });
 }
