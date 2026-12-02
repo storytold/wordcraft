@@ -1880,6 +1880,53 @@ fn cr8303_item4_owner_rel_part_withholds_spelling_dependent_join_and_preserves_a
     }
 }
 
+/// PR #8303 item 4 narrowing: multi-spelling owner resolution applies only to note/comment joins
+/// (`check_owned_ids`). Outside that scope, two complete loaded `.rels` spellings selecting
+/// distinct styles parts that each contain a duplicate style ID must still emit `STYLE-DUP-ID`
+/// on the archive-first selected styles part, matching `f59047a5`.
+#[test]
+fn cr8303_item4_narrowing_preserves_style_dup_id_outside_note_comment_scope() {
+    let ct = common::content_types_xml(&[], &[("/word/stylesA.xml", common::CT_STYLES), ("/word/stylesB.xml", common::CT_STYLES)]);
+    let doc = common::document_xml(r#"<w:p><w:r><w:t>plain</w:t></w:r></w:p>"#);
+    let dup_styles = format!(
+        r#"<?xml version="1.0"?><w:styles {NS}><w:style w:type="paragraph" w:styleId="DupStyle"><w:name w:val="Dup A"/></w:style><w:style w:type="paragraph" w:styleId="DupStyle"><w:name w:val="Dup B"/></w:style></w:styles>"#
+    )
+    .into_bytes();
+    let rels_a = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/styles" Target="stylesA.xml"/>"#));
+    let rels_b = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/styles" Target="stylesB.xml"/>"#));
+
+    for a_first in [true, false] {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc.clone()),
+            ("word/stylesA.xml".to_string(), dup_styles.clone()),
+            ("word/stylesB.xml".to_string(), dup_styles.clone()),
+        ];
+        let expected_part = if a_first {
+            entries.push(("word/_rels/document.xml.rels".to_string(), rels_a.clone()));
+            entries.push(("word/_rels/DOCUMENT.XML.RELS".to_string(), rels_b.clone()));
+            "word/stylesA.xml"
+        } else {
+            entries.push(("word/_rels/DOCUMENT.XML.RELS".to_string(), rels_b.clone()));
+            entries.push(("word/_rels/document.xml.rels".to_string(), rels_a.clone()));
+            "word/stylesB.xml"
+        };
+
+        let report = validate_bytes(&stored_zip(&entries));
+        assert!(
+            report.findings.iter().any(|f| f.rule == "STYLE-DUP-ID" && f.part.as_deref() == Some(expected_part)),
+            "a_first={a_first}: STYLE-DUP-ID must still fire on {expected_part} outside note/comment scope: {:?}",
+            report.findings
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|c| c.contains("ambiguous styles selection")),
+            "a_first={a_first}: unrelated styles selection must not be marked ambiguous: {:?}",
+            report.coverage_notes
+        );
+    }
+}
+
 /// PR #8303 item 7: when all unique entries fit inside the body limit and settings is readable Off,
 /// an unrelated raw duplicate beyond the central-directory scan must not manufacture
 /// `DiscoveryIncomplete` or a spurious compatibility coverage note, whereas a raw duplicate of
