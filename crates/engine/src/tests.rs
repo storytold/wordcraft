@@ -17,6 +17,7 @@ mod find_apostrophes;
 mod fit_one_page;
 mod font_sizes;
 mod fonts;
+mod home_borders_cells;
 mod ime_noop;
 mod page_number_formats_in_lists;
 mod para_tools;
@@ -1122,6 +1123,164 @@ fn applying_a_heading_clears_list_numbering() {
             "{style_cmd}: should clear direct list numbering"
         );
     }
+}
+
+/// Make the first `upto` bytes of body paragraph `block` 20 pt, red and bold.
+fn formatted_words(s: &mut Session, block: usize, upto: usize) {
+    select(s, (block, 0), (block, upto));
+    run(s, "format.size", json!({"size": 20}));
+    run(s, "format.color", json!({"color": "FF0000"}));
+    run(s, "format.bold", json!({"value": true}));
+}
+
+/// 39 characters, 40 with the paragraph mark.
+const WORDS: &str = "keep this text and some more words here";
+
+fn select(s: &mut Session, from: (usize, usize), to: (usize, usize)) {
+    run(s, "select.range", json!({"anchor": {"block": from.0, "off": from.1}, "focus": {"block": to.0, "off": to.1}}));
+}
+
+/// Size, colour and bold set directly on the character at `off` of body paragraph `block`.
+fn direct(s: &Session, block: usize, off: usize) -> (Option<f32>, bool, Option<bool>) {
+    let c = s.doc.para_at(&Pos::body(block, 0)).unwrap().props_of_char(off);
+    (c.size, c.color.is_some(), c.bold)
+}
+
+const KEPT: (Option<f32>, bool, Option<bool>) = (Some(20.0), true, Some(true));
+const RESET: (Option<f32>, bool, Option<bool>) = (None, false, None);
+
+#[test]
+fn a_paragraph_style_keeps_direct_formatting_on_less_than_half_the_paragraph() {
+    // #5947, as in Word: "keep" is 4 of 40 characters (the paragraph mark counts), so Heading 1
+    // keeps its size, colour and bold with the caret or the whole paragraph selected. Its size and
+    // colour used to go.
+    for (case, from, to) in [("caret", 37, 37), ("whole paragraph", 0, 39)] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": WORDS}));
+        formatted_words(&mut s, 0, 4);
+        select(&mut s, (0, from), (0, to));
+        run(&mut s, "para.heading1", json!({}));
+        assert_eq!(para_style(&s, 0).as_deref(), Some("Heading1"), "{case}");
+        assert_eq!(direct(&s, 0, 0), KEPT, "{case}");
+        let doc = crate::io::open_bytes("k.docx", &crate::io::save_bytes("k.docx", &s.doc).unwrap()).unwrap();
+        let back = doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(0);
+        assert_eq!((back.size, back.bold), (Some(20.0), Some(true)), "{case}: saved and reopened");
+    }
+    // Characters, not bytes: 6 of 16 characters, but 12 of 22 bytes.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} abcdefgh"}));
+    formatted_words(&mut s, 0, 12);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 20}}));
+    run(&mut s, "para.heading1", json!({}));
+    assert_eq!(direct(&s, 0, 0), KEPT);
+}
+
+#[test]
+fn a_paragraph_style_resets_direct_formatting_on_half_the_paragraph_or_more() {
+    // As in Word: "keep this text and some more" is 28 of 40 characters, so Heading 1 resets its
+    // size, colour and bold everywhere in the paragraph, wherever the caret is. Each property
+    // counts on its own: italic on "keep" alone stays, and highlight always stays.
+    {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": WORDS}));
+        formatted_words(&mut s, 0, 28);
+        run(&mut s, "format.highlight", json!({"color": "yellow"}));
+        select(&mut s, (0, 0), (0, 4));
+        run(&mut s, "format.italic", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 37}}));
+        run(&mut s, "para.heading1", json!({}));
+        for off in [0, 10, 27] {
+            assert_eq!(direct(&s, 0, off), RESET, "offset {off}");
+        }
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert_eq!(p.props_of_char(0).italic, Some(true), "italic on 4 characters stays");
+        assert!(p.props_of_char(10).highlight.is_some(), "highlight stays");
+    }
+    // Exactly half resets: 11 of 22. 10 of 21 doesn't, but a formatted paragraph mark makes the
+    // size 11 of 21.
+    for (text, upto, mark, want) in [
+        ("aaaa bbbb cccc ddddd.", 11, false, RESET),
+        ("aaaa bbbb cccc dddd.", 10, false, KEPT),
+        ("aaaa bbbb cccc dddd.", 10, true, (None, true, Some(true))),
+    ] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": text}));
+        formatted_words(&mut s, 0, upto);
+        if mark {
+            s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.size = Some(20.0);
+        }
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 18}}));
+        run(&mut s, "para.heading1", json!({}));
+        assert_eq!(direct(&s, 0, 0), want, "{upto} of {}, mark formatted: {mark}", text.len() + 1);
+    }
+}
+
+#[test]
+fn a_paragraph_style_on_part_of_a_paragraph_resets_only_the_selection() {
+    // As in Word: with part of one paragraph selected, the selection loses its direct formatting
+    // and nothing outside it changes, however much of the paragraph it covers. First the #5947
+    // case: "keep" formatted, "this" selected. Then 28 of 40 formatted: "words" selected keeps it
+    // all, "this" selected loses only its own. Checked at "keep", "this" and "more".
+    for (upto, from, to, want) in [(4, 5, 9, (KEPT, RESET, RESET)), (28, 29, 34, (KEPT, KEPT, KEPT)), (28, 5, 9, (KEPT, RESET, KEPT))] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": WORDS}));
+        formatted_words(&mut s, 0, upto);
+        select(&mut s, (0, from), (0, to));
+        run(&mut s, "para.heading1", json!({}));
+        assert_eq!(para_style(&s, 0).as_deref(), Some("Heading1"));
+        assert_eq!((direct(&s, 0, 0), direct(&s, 0, 6), direct(&s, 0, 24)), want, "{upto} formatted, {from}..{to} selected");
+    }
+}
+
+#[test]
+fn a_paragraph_style_on_several_paragraphs_follows_the_first() {
+    // As in Word: the selection from its start to the end of its first paragraph decides, and
+    // what it resets goes from every selected paragraph. Nothing was reset across paragraphs
+    // before. One undo takes it all back.
+    let two = |first: usize, second: usize| {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": format!("{WORDS}\n{WORDS}")}));
+        formatted_words(&mut s, 0, first);
+        formatted_words(&mut s, 1, second);
+        s
+    };
+    // 4 of 40 in the first: both keep theirs, the second's 28 of 40 too.
+    let mut s = two(4, 28);
+    select(&mut s, (0, 0), (1, 2));
+    run(&mut s, "para.heading1", json!({}));
+    assert_eq!((para_style(&s, 0).as_deref(), para_style(&s, 1).as_deref()), (Some("Heading1"), Some("Heading1")));
+    assert_eq!((direct(&s, 0, 0), direct(&s, 1, 0), direct(&s, 1, 10)), (KEPT, KEPT, KEPT));
+    // 28 of 40 in the first: both lose it, the second's 4 of 40 too.
+    let mut s = two(28, 4);
+    let before = s.doc.body.clone();
+    select(&mut s, (0, 0), (1, 2));
+    run(&mut s, "para.heading1", json!({}));
+    assert_eq!((direct(&s, 0, 0), direct(&s, 0, 10), direct(&s, 1, 0)), (RESET, RESET, RESET));
+    let after = s.doc.body.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body, before, "one undo");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.body, after, "redo");
+    // From "here" (unformatted, 5 characters with the mark) in the first: nothing is reset.
+    let mut s = two(28, 28);
+    select(&mut s, (0, 35), (1, 2));
+    run(&mut s, "para.heading1", json!({}));
+    assert_eq!((direct(&s, 0, 0), direct(&s, 1, 0)), (KEPT, KEPT));
+}
+
+#[test]
+fn a_style_created_from_formatted_text_carries_its_formatting() {
+    // New Style from the selection: the style takes the paragraph's look, so its direct
+    // formatting (all of the paragraph) goes and the text looks the same.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": WORDS}));
+    formatted_words(&mut s, 0, 39);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 6}}));
+    let id = run(&mut s, "styles.create", json!({"name": "Loud"}))["id"].as_str().unwrap().to_string();
+    let st = s.doc.styles.get(&id).unwrap();
+    assert_eq!((st.chr.size, st.chr.color.is_some(), st.chr.bold), KEPT);
+    assert_eq!(para_style(&s, 0).as_deref(), Some(id.as_str()));
+    assert_eq!(direct(&s, 0, 6), RESET, "the style carries it now");
 }
 
 #[test]
@@ -2535,6 +2694,40 @@ fn table_doc() -> Session {
     s
 }
 
+/// #6326: text typed into a row added by Insert Above, Insert Below or Tab in the last cell gets
+/// the font of the cells it was copied from, as in Word, not the default font.
+#[test]
+fn new_table_rows_type_in_the_rows_font() {
+    let mut s = table_doc();
+    for (text, font) in [("A1", "Courier New"), ("A2", "Courier New"), ("B1", "Georgia"), ("B2", "Georgia")] {
+        run(&mut s, "select.text", json!({"text": text}));
+        run(&mut s, "format.font", json!({"name": font}));
+        run(&mut s, "format.size", json!({"size": 16}));
+        run(&mut s, "format.bold", json!({}));
+    }
+    let typed = |s: &Session, r: usize, c: usize| {
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        let p = t.rows[r].cells[c].blocks[0].as_para().unwrap();
+        (p.plain_text(), p.props_at(0).font.clone(), p.props_at(0).size, p.props_at(0).bold)
+    };
+    let courier = |t: &str| (t.to_string(), Some("Courier New".to_string()), Some(16.0), Some(true));
+    let georgia = |t: &str| (t.to_string(), Some("Georgia".to_string()), Some(16.0), Some(true));
+    // (command, the caret's row, the new row)
+    for (cmd, src, r) in [("table.insertRowBelow", 0, 1), ("table.insertRowAbove", 2, 2)] {
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, src, 0, 0], "off": 1}}));
+        run(&mut s, cmd, json!({}));
+        run(&mut s, "text.insert", json!({"text": "new"}));
+        run(&mut s, "text.tab", json!({}));
+        run(&mut s, "text.insert", json!({"text": "cell"}));
+        assert_eq!((typed(&s, r, 0), typed(&s, r, 1)), (courier("new"), georgia("cell")), "{cmd}");
+    }
+    // Tab in the last cell adds a row like the last one.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 3, 1, 0], "off": 2}}));
+    run(&mut s, "text.tab", json!({}));
+    run(&mut s, "text.insert", json!({"text": "tab"}));
+    assert_eq!(typed(&s, 4, 0), courier("tab"));
+}
+
 fn body_table_cells(s: &Session) -> Vec<Vec<String>> {
     s.doc
         .body
@@ -3900,6 +4093,74 @@ fn layout_size_when_focus_is_in_header_updates_correct_section() {
     assert_eq!((s0.page_w, s0.page_h), (612.0, 792.0));
 }
 
+/// #3639: with the caret in section 2's header, the header and footer commands change section 2.
+/// The caret's block index counts the header's paragraphs, and block 0 of the body is in section 1.
+#[test]
+fn header_and_footer_commands_change_the_section_of_the_header_the_caret_is_in() {
+    use wordcraft_doc::{Block, Paragraph, PartKind, StoryRef};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "section 1"}));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "text.insert", json!({"text": "section 2"}));
+    assert_eq!(s.doc.sections().len(), 2);
+    let header = |s: &mut Session, text: &str| {
+        s.doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text(text, Default::default())))])
+    };
+    let (h1, h2) = (header(&mut s, "H1"), header(&mut s, "H2"));
+    let f1 = s.doc.add_part(PartKind::Footer, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text("F1", Default::default())))]);
+    s.doc.section_mut(0).headers.default = Some(h1);
+    s.doc.section_mut(0).footers.default = Some(f1);
+    s.doc.last_section.headers.default = Some(h2);
+    let first = s.doc.sections()[0].1.clone();
+    let in_h2 = |s: &mut Session| s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(h2)));
+
+    in_h2(&mut s);
+    run(&mut s, "hf.position", json!({"header": 50}));
+    assert_eq!(s.doc.last_section.header, 50.0);
+    in_h2(&mut s);
+    run(&mut s, "design.pageBorders", json!({"kind": "box"}));
+    assert!(s.doc.last_section.page_borders.is_some());
+    // Section 2 has no footer of its own and shows section 1's: Edit Footer opens that one and
+    // keeps the link.
+    in_h2(&mut s);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f1);
+    assert_eq!(s.doc.last_section.footers.default, None, "section 2 stays linked");
+    in_h2(&mut s);
+    run(&mut s, "insert.footer", json!({"text": "F2"}));
+    let f2 = s.doc.last_section.footers.default.expect("section 2 has the new footer");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(f2)), "F2");
+    in_h2(&mut s);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f2, "Edit Footer opens section 2's footer");
+    in_h2(&mut s);
+    run(&mut s, "layout.linkToPrevious", json!({}));
+    assert_eq!(s.doc.last_section.headers.default, None, "section 2 is linked to section 1");
+
+    assert_eq!(*s.doc.sections()[0].1, first, "section 1 is untouched");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(h1)), "H1");
+
+    // Section 2 now shows section 1's header and has its own footer. With the caret in that
+    // header on section 2's page, the commands change section 2, not section 1 that owns it.
+    let page2 = s.layout().pages.iter().position(|pg| pg.section == 1).expect("section 2 has a page");
+    assert_eq!(s.layout().pages[page2].header_story, Some(h1));
+    let in_h1 = |s: &mut Session, page: usize| {
+        s.sel = crate::Selection::caret(s.doc.start_of(StoryRef::Part(h1)));
+        s.page_hint = page;
+    };
+    in_h1(&mut s, page2);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f2, "Edit Footer opens the footer section 2 shows");
+    in_h1(&mut s, page2);
+    run(&mut s, "hf.position", json!({"header": 40}));
+    assert_eq!(s.doc.last_section.header, 40.0);
+    assert_eq!(*s.doc.sections()[0].1, first, "section 1 is untouched");
+    // On section 1's own page the same header is section 1's.
+    in_h1(&mut s, 0);
+    assert_eq!(run(&mut s, "insert.editFooter", json!({}))["story"], f1);
+    in_h1(&mut s, 0);
+    run(&mut s, "hf.position", json!({"header": 30}));
+    assert_eq!(s.doc.sections()[0].1.header, 30.0);
+    assert_eq!(s.doc.last_section.header, 40.0);
+}
+
 /// #1433: the smallest page there can be (0.1" wide, no margins, set straight through Page
 /// Setup's section) still lays out and exports text, a table and two columns.
 #[test]
@@ -4560,6 +4821,10 @@ fn set_author_refuses_blank_names_and_clamps_long_ones() {
     }
     run(&mut s, "file.setAuthor", json!({"name": "Ada\u{0}\u{1b} Lovelace"}));
     assert_eq!(s.author, "Ada Lovelace", "control characters can't reach the saved XML");
+    for name in ["\u{0} Ada  Lovelace", "\u{1b}\t Ada  Lovelace \u{0}"] {
+        run(&mut s, "file.setAuthor", json!({"name": name}));
+        assert_eq!(s.author, "Ada  Lovelace", "whitespace exposed by removing controls is trimmed; internal spaces stay");
+    }
     run(&mut s, "file.setAuthor", json!({"name": "é".repeat(100_000)}));
     assert_eq!(s.author.chars().count(), cmd::file::MAX_AUTHOR_CHARS);
 }
@@ -5209,6 +5474,22 @@ fn replacing_a_toc_keeps_its_title_above_the_section_break() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(toc_layout(&s), before, "{}", text(&s));
+}
+
+/// Replacing Word's TOC whose title sits above a section break leaves the caret after the table,
+/// as a plain replacement does: with the caret in the title, typing went into the title.
+#[test]
+fn replacing_a_toc_above_a_section_break_leaves_the_caret_after_it() {
+    let mut s = word_toc_above_a_section_break("TOCHeading");
+    s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 2 });
+    run(&mut s, "references.toc", json!({"levels": 1}));
+    // Past the last entry, not in the title or the entries.
+    let last_entry = s.doc.body.iter().rposition(|b| b.as_para().is_some_and(|p| p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC"))));
+    assert!(last_entry.is_some_and(|e| s.sel.focus.path.last() > e), "{:?}: {}", s.sel.focus, text(&s));
+    run(&mut s, "text.insert", json!({"text": "typed"}));
+    let (paras, _) = toc_layout(&s);
+    assert_eq!(paras.first().map(|(_, _, t)| t.as_str()), Some("Contents"), "the title is untouched: {paras:?}");
+    assert!(paras.iter().any(|(st, _, t)| t == "typed" && !st.starts_with("TOC")), "{paras:?}");
 }
 
 /// #4041: removing Word's TOC whose title sits above a section break takes the title, the blank
@@ -5964,6 +6245,22 @@ fn caret_navigation() {
 }
 
 #[test]
+fn select_text_does_not_wrap_large_occurrence_numbers() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "match match"}));
+    run(&mut s, "select.text", json!({"text": "match", "occurrence": 2}));
+    let selected = s.sel.clone();
+    let depth = s.undo_depth();
+    // On a 32-bit target, narrowing either number to usize would select the first match.
+    for occurrence in [4_294_967_297u64, 8_589_934_593] {
+        let result = s.run("select.text", &json!({"text": "match", "occurrence": occurrence}));
+        assert!(matches!(result, Err(crate::CmdError::Failed(_))), "{occurrence}: no such match");
+        assert_eq!(s.sel, selected, "{occurrence}: a failed search keeps the selection");
+        assert_eq!(s.undo_depth(), depth, "{occurrence}: a failed search adds no undo step");
+    }
+}
+
+#[test]
 fn text_box_insert_puts_the_caret_inside() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Before "}));
@@ -6281,8 +6578,8 @@ fn cut_and_copy_with_bare_caret_beside_object_change_nothing() {
     assert!(s.sel.is_collapsed());
     assert!(crate::cmd::objects::object_selection(&s).is_none());
 
-    let copy_res = run(&mut s, "edit.copy", json!({}));
-    assert_eq!(copy_res["text"], "", "copy on bare caret returns empty text");
+    let copy_res = s.run("edit.copy", &json!({}));
+    assert!(matches!(copy_res, Err(crate::CmdError::Disabled(_))), "copy on bare caret is disabled");
     assert!(s.clipboard.is_none(), "clipboard remains unset");
 
     let cut_res = s.run("edit.cut", &json!({}));
@@ -6297,8 +6594,8 @@ fn cut_and_copy_with_bare_caret_beside_object_change_nothing() {
     assert!(s.sel.is_collapsed());
     assert!(crate::cmd::objects::object_selection(&s).is_none());
 
-    let copy_res = run(&mut s, "edit.copy", json!({}));
-    assert_eq!(copy_res["text"], "", "copy on bare caret returns empty text");
+    let copy_res = s.run("edit.copy", &json!({}));
+    assert!(matches!(copy_res, Err(crate::CmdError::Disabled(_))), "copy on bare caret is disabled");
     assert!(s.clipboard.is_none(), "clipboard remains unset");
 
     let cut_res = s.run("edit.cut", &json!({}));
@@ -7111,7 +7408,7 @@ fn scratch_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn tiny_png() -> Vec<u8> {
+pub(crate) fn tiny_png() -> Vec<u8> {
     wordcraft_geom::picture::encode_format(
         &image::DynamicImage::from(image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255])).clone()),
         image::ImageFormat::Png,
@@ -7753,6 +8050,46 @@ fn props_colours_take_hex_strings() {
         assert!(matches!(r, Err(crate::CmdError::Params(_))), "{bad}: {r:?}");
         assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.shading, Some(Rgb(1, 2, 3)), "{bad} changes nothing");
     }
+}
+
+/// The Paragraph dialog's indents in points win over indents in characters, as in Word: a
+/// document from WPS with `w:firstLineChars="400" w:firstLine="1417"` set to a first line of
+/// 2.5 cm keeps 2.5 cm, not four characters. The paragraph's own characters and its style's are
+/// cancelled; a paragraph without any is left without, and characters given with it stay.
+#[test]
+fn para_set_indents_in_points_win_over_indents_in_characters() {
+    use wordcraft_doc::{Path, Pos};
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "One"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "Two"}));
+    let own = |s: &Session, i: usize| s.doc.para_at(&Pos::body(i, 0)).unwrap().props.clone();
+    let shown = |s: &Session, i: usize| s.doc.styles.resolve_para(&own(s, i));
+    {
+        let p = &mut s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props;
+        (p.indent_first_chars, p.indent_first) = (Some(4.0), Some(70.85));
+    }
+    assert!((shown(&s, 0).indent_first - 70.85).abs() > 1.0, "four characters, not the points beside them");
+    let cm = 2.5 * 72.0 / 2.54;
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "para.set", json!({"props": {"indentFirst": cm}}));
+    assert_eq!((own(&s, 0).indent_first, own(&s, 0).indent_first_chars), (Some(cm), Some(0.0)));
+    assert!((shown(&s, 0).indent_first - cm).abs() < 0.01, "2.5 cm on the page");
+
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut s, "para.set", json!({"props": {"indentFirst": cm}}));
+    assert_eq!(own(&s, 1).indent_first_chars, None, "no characters to cancel, none written");
+
+    // The style's characters, on the start edge through `onPage`, give way too.
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"indentLeftChars": 2.0}}));
+    run(&mut s, "para.set", json!({"props": {}, "onPage": {"left": 36.0}}));
+    assert_eq!((own(&s, 1).indent_left, own(&s, 1).indent_left_chars), (Some(36.0), Some(0.0)));
+    assert!((shown(&s, 1).indent_left - 36.0).abs() < 0.01);
+
+    // Characters given along with the points are kept.
+    run(&mut s, "para.set", json!({"props": {"indentFirst": 24.0, "indentFirstChars": 2.0}}));
+    assert_eq!(own(&s, 1).indent_first_chars, Some(2.0));
 }
 
 #[test]
@@ -10352,13 +10689,21 @@ fn convert_to_text_takes_each_separator() {
     let obj = wordcraft_doc::para::OBJ.to_string();
     for bad in [
         json!({"separator": "other"}),
+        json!({"separator": "other", "char": ""}),
         json!({"separator": "other", "char": "\n"}),
+        json!({"separator": "other", "char": "\r"}),
         json!({"separator": "other", "char": obj}),
         json!({"separator": "pipe"}),
     ] {
         let mut s = typed_table(2, &["a", "b", "c", "d"]);
         let depth = s.undo_depth();
-        assert!(s.run("table.toText", &bad).is_err(), "{bad}");
+        let err = s.run("table.toText", &bad).unwrap_err();
+        if bad["separator"] == "other" {
+            assert!(
+                matches!(err, crate::CmdError::Params(ref message) if message == "`char` with `other` must start with a character other than CR, LF or U+FFFC (the object marker); only the first character is used"),
+                "{bad}: {err}"
+            );
+        }
         assert!(s.doc.body.iter().any(|b| b.as_table().is_some()), "{bad}: the table stays");
         assert_eq!(s.undo_depth(), depth);
     }
@@ -10716,8 +11061,18 @@ fn convert_text_to_table_dialog_options() {
     let mut s1 = s();
     run(&mut s1, "document.setText", json!({"text": "a-b"}));
     run(&mut s1, "select.all", json!({}));
-    assert!(s1.run("table.fromText", &json!({"separator": "other"})).is_err(), "no character");
-    assert!(s1.run("table.fromText", &json!({"separator": "other", "char": ""})).is_err());
+    for bad in [
+        json!({"separator": "other"}),
+        json!({"separator": "other", "char": ""}),
+        json!({"separator": "other", "char": "\n"}),
+        json!({"separator": "other", "char": "\r"}),
+    ] {
+        let err = s1.run("table.fromText", &bad).unwrap_err();
+        assert!(
+            matches!(err, crate::CmdError::Params(ref message) if message == "`char` with `other` must start with a character other than CR or LF; only the first character is used"),
+            "{bad}: {err}"
+        );
+    }
     assert!(s1.run("table.fromText", &json!({"separator": "nonsense"})).is_err());
     assert!(s1.run("table.fromText", &json!({"autofit": "nonsense"})).is_err());
     assert_eq!(body_texts(&s1), ["a-b"]);
@@ -11527,6 +11882,49 @@ fn review_language_validates_tags_and_marks_text_unchecked() {
     // them; a real language such as fr-FR does wherever its system Hunspell dictionary is installed.
     run(&mut s, "review.language", json!({"lang": "zxx"}));
     assert_eq!(run(&mut s, "review.issues", json!({})), json!([]));
+}
+
+/// #6013: as in Word, a table inserted in French text is French. Its cells take the language at
+/// the caret, not the document's default, so what is typed in them is proofed in that language.
+#[test]
+fn a_new_table_is_in_the_language_at_the_caret() {
+    polish_test_dictionary();
+    let cell_langs = |s: &Session| -> Vec<Option<String>> {
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).filter_map(|b| b.as_para()).map(|p| p.mark.lang.clone()).collect()
+    };
+    let mut fr = s();
+    assert_eq!(fr.doc.styles.default_chr.lang.as_deref(), Some("en-US"));
+    run(&mut fr, "review.language", json!({"lang": "fr-FR"}));
+    run(&mut fr, "text.insert", json!({"text": "Bonjour"}));
+    run(&mut fr, "text.newParagraph", json!({}));
+    let at = run(&mut fr, "insert.table", json!({"rows": 2, "cols": 2}))["table"][0].clone();
+    assert_eq!(cell_langs(&fr), vec![Some("fr-FR".to_string()); 4]);
+    // Click in a cell, then type.
+    for (cell, word) in [(1, "Vin"), (2, "Fromage")] {
+        run(&mut fr, "caret.set", json!({"pos": {"story": "body", "path": [at, cell / 2, cell % 2, 0], "off": 0}}));
+        assert_eq!(run(&mut fr, "format.state", json!({}))["lang"], "fr-FR", "cell {cell}");
+        run(&mut fr, "text.insert", json!({"text": word}));
+    }
+    let t = fr.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    for (cell, word) in [(1, "Vin"), (2, "Fromage")] {
+        let p = t.rows[cell / 2].cells[cell % 2].blocks[0].as_para().unwrap();
+        assert_eq!((p.plain_text().as_str(), p.props_of_char(0).lang.as_deref()), (word, Some("fr-FR")));
+    }
+
+    // At the end of a Polish paragraph: Polish words typed in the cell aren't misspelt.
+    let mut pl = Session::new(wordcraft_doc::Document::from_text("Płynie rzeka."));
+    run(&mut pl, "select.all", json!({}));
+    run(&mut pl, "review.language", json!({"lang": "pl-PL"}));
+    run(&mut pl, "caret.docEnd", json!({}));
+    run(&mut pl, "insert.table", json!({"rows": 1, "cols": 1}));
+    run(&mut pl, "text.insert", json!({"text": "Zażółć gęślą jaźń."}));
+    assert_eq!(run(&mut pl, "review.issues", json!({})), json!([]));
+
+    // Text with no language of its own: the cells follow the document's default.
+    let mut plain = s();
+    run(&mut plain, "insert.table", json!({"rows": 1, "cols": 2}));
+    assert_eq!(cell_langs(&plain), vec![None, None]);
 }
 
 /// The editing language (set by the front end from the interface language): new blank
@@ -14943,6 +15341,143 @@ fn page_down_extends_a_selection_that_ends_in_collapsed_outline_text() {
     assert!(s.layout().caret(&s.sel.focus).is_some(), "to a place the outline shows");
 }
 
+/// #5428: an inserted or pasted picture fits where it goes, as in Word: a table cell's width
+/// (a nested cell's too), a column's, not the whole page's text width.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_inserted_or_pasted_picture_fits_where_it_goes() {
+    let png = |w: u32, h: u32| {
+        let mut b = Vec::new();
+        image::RgbaImage::from_pixel(w, h, image::Rgba([30, 90, 200, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png)
+            .unwrap();
+        cmd::insert::base64_encode(&b)
+    };
+    let widths = |s: &Session| {
+        let mut v = Vec::new();
+        for b in s.doc.body.iter() {
+            let mut b = (**b).clone();
+            cmd::paste::each_para(&mut b, 0, &mut |p| {
+                for o in &p.objects {
+                    if let wordcraft_doc::InlineObject::Image { w, h, .. } = o {
+                        v.push((*w, *h));
+                    }
+                }
+            });
+        }
+        v
+    };
+    let text_w = crate::io::text_width(&Session::new(wordcraft_doc::Document::new()).doc);
+    let in_cell = |cols: u32| {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": cols}));
+        assert!(s.sel.focus.path.depth() > 0, "the caret is in the first cell");
+        s
+    };
+    // Insert › Pictures and Paste in a cell of a three-column table.
+    let cell = text_w / 3.0;
+    let mut s = in_cell(3);
+    run(&mut s, "insert.picture", json!({"data": png(1000, 200)}));
+    let mut p = in_cell(3);
+    let html = format!("<p><img src=\"data:image/png;base64,{}\"></p>", png(1000, 200));
+    run(&mut p, "edit.pasteSpecial", json!({"as": "html", "html": html}));
+    for (how, s) in [("inserted", &s), ("pasted", &p)] {
+        let got = widths(s);
+        let [(w, h)] = got.as_slice() else { panic!("{how}: {got:?}") };
+        assert!(*w <= cell && *w > cell - 20.0, "{how}: {w} fits the cell's text area ({cell} less its margins)");
+        assert!((h * 5.0 - w).abs() < 0.1, "{how}: proportions kept: {w} × {h}");
+    }
+    // A table in that cell: its own narrower cell.
+    let mut s = in_cell(2);
+    let outer = s.room_at(&s.sel.focus.clone());
+    // (A table inserted in a cell takes the page's text width for its columns, so four columns
+    // make its cells narrower than the outer one.)
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 4}));
+    assert!(s.sel.focus.path.depth() > 1, "the caret is in the nested cell");
+    let nested = s.room_at(&s.sel.focus.clone());
+    assert!(nested < outer - 50.0, "the nested cell ({nested}) is narrower than the outer one ({outer})");
+    run(&mut s, "insert.picture", json!({"data": png(1000, 200)}));
+    let w = widths(&s)[0].0;
+    assert!((w - nested).abs() < 0.5 && w <= text_w / 4.0, "{w} fits the nested cell ({nested})");
+    // Two text columns: one column's width.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "layout.columns", json!({"count": 2}));
+    let column = s.doc.sections()[0].1.column_boxes()[0].1;
+    run(&mut s, "insert.picture", json!({"data": png(1000, 200)}));
+    let w = widths(&s)[0].0;
+    assert!((w - column).abs() < 0.5, "{w} fits the column ({column})");
+    // Body text keeps the full text width.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "insert.picture", json!({"data": png(1000, 200)}));
+    assert!((widths(&s)[0].0 - text_w).abs() < 0.5);
+}
+
+/// #5428 review: a page can hold several continuous sections; a picture goes by the section of the
+/// position, not of the page's first one (two columns, then a continuous single-column section).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_picture_after_a_continuous_break_fits_its_own_section() {
+    let sect = |cols: &str, kind: &str| format!(r#"<w:sectPr>{kind}<w:pgSz w:w="11906" w:h="16838"/><w:cols {cols} w:space="708"/></w:sectPr>"#);
+    let body = [
+        "<w:p><w:r><w:t>one</w:t></w:r></w:p>".to_string(),
+        format!("<w:p><w:pPr>{}</w:pPr></w:p>", sect(r#"w:num="2""#, "")),
+        "<w:p><w:r><w:t>two</w:t></w:r></w:p>".to_string(),
+        sect("", r#"<w:type w:val="continuous"/>"#),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, "")).unwrap());
+    let last = s.doc.body.len() - 1;
+    s.sel = crate::Selection::caret(Pos::body(last, 0));
+    let room = s.room_at(&s.sel.focus.clone());
+    let column = s.doc.sections()[0].1.column_boxes()[0].1;
+    assert!(room > column + 50.0, "{room} is the single column's width, not the earlier two columns' ({column})");
+}
+
+/// #5428 review: Web Layout and Read Mode reflow the text to the window, but a picture put in
+/// there is fitted to the page's text width, as in Print Layout: the size stays in the document.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_picture_put_in_in_web_layout_fits_the_page_not_the_window() {
+    let png = |w: u32, h: u32| {
+        let mut b = Vec::new();
+        image::RgbaImage::from_pixel(w, h, image::Rgba([30, 90, 200, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png)
+            .unwrap();
+        cmd::insert::base64_encode(&b)
+    };
+    let width = |s: &Session| {
+        s.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| p.objects.iter()).find_map(|o| match o {
+            wordcraft_doc::InlineObject::Image { w, .. } => Some(*w),
+            _ => None,
+        })
+    };
+    let text_w = crate::io::text_width(&Session::new(wordcraft_doc::Document::new()).doc);
+    let web = || {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "view.webLayout", json!({}));
+        // A narrow window, or a high zoom.
+        s.view.web_width = 350.0;
+        assert!(s.layout().pages[0].w < text_w, "the window is narrower than the page's text");
+        s
+    };
+    let mut s = web();
+    run(&mut s, "insert.picture", json!({"data": png(1000, 200)}));
+    let mut p = web();
+    let html = format!("<p><img src=\"data:image/png;base64,{}\"></p>", png(1000, 200));
+    run(&mut p, "edit.pasteSpecial", json!({"as": "html", "html": html}));
+    for (how, s) in [("inserted", &s), ("pasted", &p)] {
+        let w = width(s).unwrap();
+        assert!((w - text_w).abs() < 0.5, "{how}: {w} fits the page's text width ({text_w})");
+    }
+    // Read Mode's narrow pages don't set it either.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "Read"}));
+    run(&mut s, "view.readMode", json!({}));
+    s.view.read_width = 240.0;
+    let room = s.room_at(&s.sel.focus.clone());
+    assert!((room - text_w).abs() < 0.5, "Read Mode: {room} is the page's text width ({text_w})");
+}
+
 /// A picture an OpenDocument file gives no size is shown at its own, fitted to the text as other
 /// formats' are; one with a stated size keeps it, in line too.
 #[test]
@@ -14996,7 +15531,7 @@ fn sectioned_revision(delete: bool) -> Session {
     run(&mut s, "caret.set", json!({"pos": {"block": 2, "off": 0}}));
     run(&mut s, "para.style", json!({"style": "Heading1"}));
     let kind = if delete { RevisionKind::Delete } else { RevisionKind::Insert };
-    s.doc.revisions.push(Revision { kind, author: "Ada".into(), date: String::new(), move_name: None });
+    s.doc.revisions.push(Revision { kind, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     s.doc.last_section.margin_left = 72.0;
     let mut sect = s.doc.last_section.clone();
     sect.margin_left = 144.0;
@@ -15200,4 +15735,64 @@ fn a_range_paste_formatting_keeps_the_targets_link_and_tracked_marks() {
     let c = at_start(&s);
     assert!(c.ins.is_some(), "Paste Formatting kept the insertion mark");
     assert_eq!(c.bold, Some(true));
+}
+
+/// #8068: A text box reachable only inside nested shape groups survives mutating Session commands
+/// (which call `prune_text_boxes`) and copy/paste adoption, while an unreachable box is pruned.
+#[test]
+fn nested_group_text_box_survives_mutating_session_commands() {
+    use wordcraft_doc::para::{GroupChild, InlineObject, ShapeKind};
+    use wordcraft_doc::{CharProps, Document, Paragraph, PartKind, Path, para_block};
+
+    let mut d = Document::from_text("body");
+    let para_of = |t: &str| vec![para_block(Paragraph::with_text(t, CharProps::default()))];
+    let nested_tb = d.add_part(PartKind::TextBox, para_of("nested group box"));
+    let orphan_tb = d.add_part(PartKind::TextBox, para_of("orphan box"));
+
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 50.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(nested_tb),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let group = |obj: InlineObject| InlineObject::Group {
+        w: 100.0,
+        h: 100.0,
+        float: Default::default(),
+        ch_w: 100.0,
+        ch_h: 100.0,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj }],
+        canvas: None,
+    };
+    d.insert_object(&Pos::body(0, 0), group(group(shape)), &CharProps::default()).unwrap();
+
+    let mut s = Session::new(d);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": " edited"}));
+
+    assert!(s.doc.parts.contains_key(&nested_tb), "nested group text box must survive prune");
+    assert!(!s.doc.parts.contains_key(&orphan_tb), "unreachable text box must still be pruned");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(nested_tb)), "nested group box");
+    let objs = &s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects;
+    assert_eq!(objs.len(), 1);
+    assert_eq!(objs[0].text_boxes(), vec![nested_tb]);
+
+    // Copy/paste adopts the nested-group text box into a fresh story via text_box_slots() and survives prune.
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    let ids: Vec<u32> = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().objects.iter().flat_map(InlineObject::text_boxes).collect();
+    assert_eq!(ids.len(), 2, "original and pasted nested groups each hold a text box");
+    assert_ne!(ids[0], ids[1], "pasted nested group box gets its own story id");
+    for id in ids {
+        assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "nested group box");
+    }
 }
