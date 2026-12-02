@@ -240,6 +240,8 @@ pub(crate) struct RelsPart {
     pub rels: Vec<Rel>,
     /// Later relationships were not examined, so missing IDs/kinds are unknown.
     pub incomplete: bool,
+    /// Declaration or XML parse budgets truncated this relationships part.
+    pub truncated: bool,
     /// A negative package-wide target lookup requires a well-formed OPC container with no lost declarations.
     pub inventory_complete: bool,
 }
@@ -257,6 +259,8 @@ pub(crate) struct Package {
     /// Main target established by a complete, unambiguous root relationships source,
     /// even when the archive body budget prevents ordinary owner-dependent checks.
     pub observed_main: Option<String>,
+    /// Whether root `_rels/.rels` discovery or parsing was truncated, leaving main selection open.
+    pub root_selection_truncated: bool,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
@@ -265,6 +269,8 @@ pub(crate) struct Package {
     pub reachable: HashSet<String>,
     /// Lowercased custom XML targets selected by the same rooted walk.
     pub reachable_custom_xml: HashSet<String>,
+    /// Whether the rooted reachability walk met an open frontier from truncation or duplicates.
+    pub reachable_truncated: bool,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -293,7 +299,7 @@ pub(crate) struct Package {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "access.missing*1,field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*2";
+        collections: "access.missing*2,field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -317,6 +323,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
+    let mut unnamed_entry = false;
     for i in 0..limit {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
@@ -343,7 +350,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                     // by `zip.len()`, so this should be unreachable. If it happens, an entry of
                     // unknown identity exists: it could be any part, so no absence conclusion is
                     // established (see `Acc::set_unknown_unreadable` and `ABSENCE_RULES`).
-                    None => unknown_unreadable = true,
+                    None => {
+                        unknown_unreadable = true;
+                        unnamed_entry = true;
+                    }
                 }
                 continue;
             }
@@ -493,7 +503,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|t| canonical(&entries, t));
     let package_rels_present = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
-    let root_in_entry_suffix = zip.file_names().skip(limit).any(|name| name.trim_start_matches('/').eq_ignore_ascii_case("_rels/.rels"));
+    let suffix_rels = suffix_rels_set(&zip, limit);
+    let root_in_entry_suffix = suffix_rels.as_ref().is_none_or(|names| !names.missing(&"_rels/.rels".to_string()));
+    let root_selection_truncated =
+        unnamed_entry || root_has_unexamined_duplicate || root_in_entry_suffix || package_rels.is_some_and(|rp| rp.truncated);
     let observed_main = main.clone().filter(|_| {
         !unknown_unreadable
             && !main_ambiguous
@@ -514,7 +527,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = load_glossary(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable, main_ambiguous, acc);
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let (reachable, reachable_custom_xml) = reachability(&rels);
+    let (reachable, reachable_custom_xml, walk_truncated) =
+        reachability(&rels, &collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
+    let reachable_truncated = unnamed_entry || walk_truncated;
     Some(Package {
         entries,
         collapsed_names,
@@ -524,10 +539,12 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         rels,
         main,
         observed_main,
+        root_selection_truncated,
         glossary,
         roots_ambiguous,
         reachable,
         reachable_custom_xml,
+        reachable_truncated,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
@@ -1527,7 +1544,7 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             // An unreadable declaration source disables relationship-dependent joins too.
             acc.note(format!("{} declarations could not be read; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
-            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, inventory_complete: false });
+            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, truncated: false, inventory_complete: false });
             continue;
         };
         let mut guard = ParseGuard::new(limits.events, limits.depth);
@@ -1549,7 +1566,7 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
             acc.note(format!("{} declarations were not fully examined; dependent absence checks were skipped", e.name));
             acc.set_incomplete();
         }
-        rels.push(RelsPart { name: e.name.clone(), rels: parsed, incomplete: !complete, inventory_complete });
+        rels.push(RelsPart { name: e.name.clone(), rels: parsed, incomplete: !complete, truncated: c || guard.exhausted(), inventory_complete });
     }
     rels
 }
@@ -1648,40 +1665,86 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
     }
 }
 
-/// Compute the set of lowercased package paths reached by recorded root edges.
-fn reachability(rels: &[RelsPart]) -> (HashSet<String>, HashSet<String>) {
+/// Lowercased `.rels` part names whose archive entries lie past `limit`.
+fn suffix_rels_set(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.HashMap*1,type.HashSet*5,type.Vec*1";
+        collections: "access.into_complete_set*1,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
+        scope: "lowercased .rels entry names beyond the entry body budget";
+        loss: "none; built from the reader's complete decoded name table";
+        fallback: "positive presence indicates an unexamined relationships part in the suffix";
+        package_loss: "independent";
+    }
+
+    let names: HashSet<String> = zip
+        .file_names()
+        .skip(limit)
+        .filter_map(|name| {
+            let trimmed = name.trim_start_matches('/');
+            (!trimmed.ends_with(['/', '\\']) && trimmed.to_ascii_lowercase().ends_with(".rels")).then(|| trimmed.to_ascii_lowercase())
+        })
+        .collect();
+    Observed::complete(names).into_complete_set()
+}
+
+/// Compute the set of lowercased package paths reached by recorded root edges, together with
+/// whether the rooted walk met an open frontier from truncation or competing relationship records.
+fn reachability(
+    rels: &[RelsPart],
+    collapsed_names: &HashSet<String>,
+    suffix_rels: Option<&CompleteSet<String>>,
+    unexamined_reader_dups: bool,
+    unexamined_duplicate_names: Option<&SuffixDuplicates>,
+) -> (HashSet<String>, HashSet<String>, bool) {
+    observation_contract! {
+        rules: "-";
+        collections: "access.missing*2,field.rels*1,type.CompleteSet*1,type.HashMap*2,type.HashSet*6,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let by_name: HashMap<String, usize> = rels.iter().enumerate().map(|(i, r)| (r.name.to_ascii_lowercase(), i)).collect();
+    let has_unexamined_dup =
+        |lower: &str| unexamined_reader_dups && unexamined_duplicate_names.is_none_or(|names| !names.folded.missing(&lower.to_string()));
+    let in_suffix = |lower: &str| suffix_rels.is_none_or(|names| !names.missing(&lower.to_string()));
+    let is_collapsed = |lower: &str| collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(lower));
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, r) in rels.iter().enumerate() {
+        by_name.entry(r.name.to_ascii_lowercase()).or_default().push(i);
+    }
     let mut seen = HashSet::from(["[content_types].xml".to_string(), "_rels/.rels".to_string()]);
     let mut custom_xml = HashSet::new();
     let mut visited = HashSet::new();
-    let mut pending: Vec<usize> = rels.iter().enumerate().filter(|(_, rp)| rp.name.eq_ignore_ascii_case("_rels/.rels")).map(|(i, _)| i).collect();
+    let mut truncated = in_suffix("_rels/.rels") || has_unexamined_dup("_rels/.rels") || is_collapsed("_rels/.rels");
+    let mut pending: Vec<usize> = by_name.get("_rels/.rels").cloned().unwrap_or_default();
     while let Some(index) = pending.pop() {
         if !visited.insert(index) {
             continue;
         }
-        for rel in &rels[index].rels {
+        let rp = &rels[index];
+        let rp_lower = rp.name.to_ascii_lowercase();
+        if rp.truncated || in_suffix(&rp_lower) || has_unexamined_dup(&rp_lower) || is_collapsed(&rp_lower) {
+            truncated = true;
+        }
+        for rel in &rp.rels {
             if let Some(target) = &rel.target_abs {
                 let key = target.to_ascii_lowercase();
                 if rel.role.kind() == Some("customXml") {
                     custom_xml.insert(key.clone());
                 }
                 seen.insert(key);
-                if let Some(&next) = by_name.get(&rels_part_name(target).to_ascii_lowercase()) {
-                    pending.push(next);
+                let next_rels = rels_part_name(target).to_ascii_lowercase();
+                if in_suffix(&next_rels) || has_unexamined_dup(&next_rels) {
+                    truncated = true;
+                }
+                if let Some(indices) = by_name.get(&next_rels) {
+                    pending.extend(indices.iter().copied());
                 }
             }
         }
     }
-    (seen, custom_xml)
+    (seen, custom_xml, truncated)
 }
 
 /// Resolve an internal relationship target against a source directory into a package path,
