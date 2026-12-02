@@ -79,9 +79,6 @@ fn parse_csv_limited(text: &str, limits: &CsvLimits) -> Result<Vec<Vec<String>>,
         if text_bytes.saturating_add(cell.len()) > limits.text {
             return Err(CmdError::Failed(format!("the CSV can't have more than {} of text", text_size(limits.text))));
         }
-        if rows.len() > MAX_RECORDS + 1 {
-            return Err(CmdError::Failed("the CSV has too many records".into()));
-        }
     }
     // The last cell, when the file doesn't end with a line break.
     end_cell(&mut row, &mut cell, &mut text_bytes, limits)?;
@@ -104,6 +101,11 @@ fn end_cell(row: &mut Vec<String>, cell: &mut String, text_bytes: &mut usize, li
 /// over the limit is refused here, while it is read.
 fn end_row(rows: &mut Vec<Vec<String>>, row: &mut Vec<String>, widest: &mut usize, limits: &CsvLimits) -> Result<(), CmdError> {
     if row.iter().any(|x| !x.is_empty()) {
+        // The list includes its header. Check before admitting each nonempty record,
+        // regardless of whether a line break or EOF finished it.
+        if rows.len() > MAX_RECORDS {
+            return Err(CmdError::Failed("the CSV has too many records".into()));
+        }
         *widest = (*widest).max(row.len());
         rows.push(std::mem::take(row));
     } else {
@@ -412,7 +414,17 @@ mod budget_tests {
         assert!(parse_csv_limited("a,b,c", &limits).is_err());
         assert!(parse_csv_limited("abcde", &limits).is_err());
         assert!(parse_csv_limited("a\nb\n", &limits).is_ok());
+        assert_eq!(parse_csv_limited("a\nb", &limits).unwrap(), parse_csv_limited("a\nb\n", &limits).unwrap());
         assert!(parse_csv(&"x\n".repeat(MAX_RECORDS + 2)).is_err());
+    }
+    #[test]
+    fn completing_a_record_respects_the_list_capacity() {
+        let mut rows = vec![Vec::new(); MAX_RECORDS + 1];
+        let mut row = vec!["Name".to_owned()];
+        let mut widest = 1;
+        assert!(end_row(&mut rows, &mut row, &mut widest, &RECIPIENT_LIMITS).is_err());
+        assert_eq!(rows.len(), MAX_RECORDS + 1);
+        assert_eq!(row, vec!["Name"]);
     }
     #[test]
     fn rejected_csv_and_json_keep_the_existing_list() {
