@@ -1,5 +1,6 @@
 //! The page area with no document open (#3126).
 
+use craft::theme::Variant;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _, clicked};
 use craft::ui::display::{Shade, Text};
@@ -29,9 +30,9 @@ pub(crate) fn empty_state(app: &mut WordApp, ui: &mut Ui) {
             let _ = app.run("ui.openFileDialog", json!({}));
         }
         ui.add_space(8.0);
-        // A Quiet button, so it reads as a link beside the two actions; the ribbon's Home tab
+        // A ghost button, so it reads as a link beside the two actions; the ribbon's Home tab
         // is a button above it, so the test takes the lower one with the label.
-        if clicked(&Button::new(tl!("Home")).id_salt("empty-home").show(ui)) {
+        if clicked(&Button::new(tl!("Home")).variant(Variant::GHOST).id_salt("empty-home").show(ui)) {
             let _ = app.run("ui.backstage", json!({"value": true, "page": "home"}));
         }
     });
