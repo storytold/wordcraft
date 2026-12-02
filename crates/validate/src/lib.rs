@@ -3040,7 +3040,7 @@ fn check_owned_ids(
             acc.set_incomplete();
             continue;
         }
-        let source = supporting_part(pkg, owner.root(), kind, ct, acc);
+        let source = owned_id_supporting_part(pkg, owner.root(), kind, ct, acc);
         let observed = match source {
             Resolution::One(entry) => {
                 if pkg.collapsed_names.iter().any(|n| n.eq_ignore_ascii_case(&entry.name))
@@ -3253,29 +3253,22 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
     }
 
     let want = rels_part_name(owner);
-    let mut selection: Option<Option<&str>> = None;
-    for rp in pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want)) {
-        let mut body_target: Option<&str> = None;
-        for t in rp.rels.iter().filter(|r| !r.external && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
-            if body_target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
+    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
+        return Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner)));
+    };
+    let mut target: Option<&str> = None;
+    for r in &rp.rels {
+        if r.external || r.role.kind() != Some(kind) {
+            continue;
+        }
+        if let Some(t) = r.target_abs.as_deref() {
+            if target.is_some_and(|first| !first.eq_ignore_ascii_case(t)) {
                 return Resolution::Ambiguous("distinct official targets compete");
             }
-            body_target = Some(t);
-        }
-        if let Some(prev) = selection {
-            let same = match (prev, body_target) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
-            };
-            if !same {
-                return Resolution::Ambiguous("competing relationships spellings select different targets");
-            }
-        } else {
-            selection = Some(body_target);
+            target = Some(t);
         }
     }
-    match selection.flatten() {
+    match target {
         Some(name) => match entry_by_name(pkg, name) {
             Resolution::One(entry) => Resolution::One(entry),
             Resolution::Absent => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
@@ -3284,6 +3277,63 @@ fn owner_rel_part<'a>(pkg: &'a Package, owner: &str, kind: &str) -> Resolution<&
         },
         None => Resolution::discovered(None, !discovery_unavailable(pkg, Some(owner))),
     }
+}
+
+/// Detect when an owner has multiple loaded case spellings of its `.rels` part whose selection
+/// for `kind` disagrees across spellings (or is ambiguous in a later spelling). Scoped to
+/// note/comment reference joins in [`check_owned_ids`] so unrelated supporting-part consumers
+/// keep their existing resolution.
+fn competing_owner_rel_spellings(pkg: &Package, owner: &str, kind: &str) -> Option<&'static str> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*3";
+        scope: "loaded case spellings of one owner's relationships part for note/comment reference joins";
+        loss: "unloaded or unreadable spellings are handled separately by check_owned_ids and supporting_part";
+        fallback: "return an ambiguity reason when spellings disagree so the join is withheld; otherwise delegate to supporting_part";
+        package_loss: "independent";
+    }
+
+    let want = rels_part_name(owner);
+    let mut spellings = pkg.rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want));
+    let first = spellings.next()?;
+    let mut first_target: Option<&str> = None;
+    for t in first.rels.iter().filter(|r| !r.external && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
+        if first_target.is_some_and(|prev| !prev.eq_ignore_ascii_case(t)) {
+            return None;
+        }
+        first_target = Some(t);
+    }
+    for rp in spellings {
+        let mut body_target: Option<&str> = None;
+        for t in rp.rels.iter().filter(|r| !r.external && r.role.kind() == Some(kind)).filter_map(|r| r.target_abs.as_deref()) {
+            if body_target.is_some_and(|prev| !prev.eq_ignore_ascii_case(t)) {
+                return Some("distinct official targets compete");
+            }
+            body_target = Some(t);
+        }
+        let same = match (first_target, body_target) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        if !same {
+            return Some("competing relationships spellings select different targets");
+        }
+    }
+    None
+}
+
+/// Select an owner's supporting part for the note/comment reference joins in [`check_owned_ids`],
+/// withholding the join when loaded case spellings of the owner's `.rels` part disagree on `kind`.
+fn owned_id_supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &str, acc: &mut Acc) -> Resolution<&'a package::Entry> {
+    if let Some(owner_name) = owner
+        && let Some(reason) = competing_owner_rel_spellings(pkg, owner_name, kind)
+    {
+        acc.note(format!("ambiguous {kind} selection for {owner_name}: {reason}; dependent checks were skipped"));
+        acc.set_incomplete();
+        return Resolution::Ambiguous(reason);
+    }
+    supporting_part(pkg, owner, kind, ct, acc)
 }
 
 /// Resolve a role without recording coverage, including the explicit no-owner fallback.
