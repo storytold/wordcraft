@@ -242,7 +242,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         let opened = cx.appeared() && app.print.opened_in != Some(frame);
         if opened {
             app.print.opened_in = Some(frame);
-            app.print.driver_properties = Default::default();
+            app.print.driver_properties.discard_accepted_settings();
         }
         let result = |m: &Option<crate::printing::Feedback>| {
             matches!(
@@ -264,7 +264,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             // Shown here, so the next opening needn't repeat it.
             app.print.said = result(&message).then_some(generation);
         }
-        let ready = !chooses || app.printing.ready();
+        let ready = !chooses || (app.printing.ready() && app.properties_error().is_none());
         // The row takes the page, so the preview beside the settings column fills the room left (production: the
         // preview takes the page's height beside a 380 pt column).
         Row::new().fill().gap(Gap::Section).show(ui, |ui, _| {
@@ -289,7 +289,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
     let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
     let can_print = app.services.print.is_some();
-    if can_print && (!chooses || app.printing.ready()) {
+    if can_print && (!chooses || (app.printing.ready() && app.properties_error().is_none())) {
         let params = app.print.settings.params();
         let _ = app.run("ui.print", params);
     }
@@ -316,7 +316,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
             ) {
                 crate::printing::request_properties(app, ui.ctx());
             }
-            if let Some(error) = app.print.driver_properties.error() {
+            if let Some(error) = app.properties_error() {
                 Text::new(error.to_owned()).tone(Tone::Bad).show(ui);
             }
         }

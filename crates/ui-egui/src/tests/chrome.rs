@@ -598,6 +598,47 @@ fn printer_properties_open_for_the_selected_queue_and_apply_to_one_submission() 
     assert!(fourth.driver_settings.is_none(), "switching back does not recover the former properties");
 }
 
+#[test]
+fn printer_properties_failure_blocks_print_until_the_driver_returns_matching_settings() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue", "Second queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    let attempts = AtomicUsize::new(0);
+    h.state_mut().services.print_properties = Some(Box::new(move |job, _, _| match attempts.fetch_add(1, Ordering::SeqCst) {
+        0 => Err("driver unavailable".into()),
+        1 => Ok(false),
+        2 => Ok(true),
+        attempt => {
+            let mut bytes = vec![0; 156];
+            bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+            let native = craft::print::rgb::DevMode::from_bytes(bytes).unwrap();
+            let queue = if attempt == 3 { "Second queue" } else { "Test queue" };
+            job.driver_settings = Some(craft::print::DriverSettings::new(queue, native));
+            Ok(true)
+        }
+    }));
+    for attempt in 0..5 {
+        crate::printing::request_properties(h.state_mut(), &ctx);
+        h.state_mut().show_print_properties(&ctx);
+        if attempt < 4 {
+            if attempt == 0 {
+                leave_and_reopen_print(&mut h);
+            }
+            let settings = h.state_mut().run("ui.printSettings", json!({})).unwrap();
+            assert_eq!(settings["ready"], false);
+            assert!(h.state_mut().run("ui.printSubmit", json!({})).is_err());
+            crate::print_page::print_requested(h.state_mut(), &ctx);
+            assert_eq!(rec.sent_count(), 0);
+        }
+    }
+    assert_eq!(h.state_mut().run("ui.printSettings", json!({})).unwrap()["ready"], true);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    assert_eq!(rec.sent_count(), 1);
+    assert_eq!(rec.job_options.lock().unwrap()[0].driver_settings.as_ref().unwrap().printer(), "Test queue");
+}
+
 /// A job message that arrives without the app's own `print_feedback` acting on it (a submitted job
 /// would close the Print page); what the window has said is set by the test.
 fn set_print_message(h: &mut egui_kittest::Harness<'_, WordApp>, message: Option<Feedback>) {
