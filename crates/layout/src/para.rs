@@ -617,7 +617,7 @@ mod tests {
         };
         let mut pl = layout_para(&p, &env);
         let mark_style = pl.clusters[0].style;
-        break_lines(&mut pl, &env, mark_style, None);
+        break_lines(&mut pl, &env, mark_style, None, false);
         let c0 = pl.lines[0].c0;
         let c1 = pl.lines[0].c1;
         let last_tab = (c0..c1).rev().find(|k| pl.clusters.get(*k).is_some_and(|c| c.kind == ClKind::Tab)).unwrap();
