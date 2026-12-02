@@ -148,7 +148,15 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author, pending_dropped: Rc::new(Cell::new(0.0)), pushed_dropped: Rc::new(Cell::new(0.0)) }))
+                    Ok(Box::new(WebShell {
+                        app,
+                        sender,
+                        messages,
+                        settings,
+                        author,
+                        pending_dropped: Rc::new(Cell::new(0.0)),
+                        pushed_dropped: Rc::new(Cell::new(0.0)),
+                    }))
                 }),
             )
             .await;
