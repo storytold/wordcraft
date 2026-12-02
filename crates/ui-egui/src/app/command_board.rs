@@ -147,6 +147,12 @@ const LINKED_EDIT: [craft::ui::runtime::commands::EditCommands; 5] = {
     [Cut, Copy, Paste, Undo, Redo]
 };
 
+/// The English parts of a registry `location` (`Home › Font`, split as `i18n::location` does); `None` for no place.
+pub(crate) fn location_path(location: &str) -> Option<Vec<&str>> {
+    let path: Vec<&str> = location.split(" › ").filter(|part| !part.is_empty()).collect();
+    (!path.is_empty()).then_some(path)
+}
+
 impl WordApp {
     /// The app's commands as the keymap knows them: every engine command with its default
     /// chords, then the interface commands. The interface commands come last because a tie in the
@@ -183,6 +189,11 @@ impl WordApp {
             // warned about), so their chords go in as the set's replaced defaults (the `LINKED_EDIT` fold below).
             for spec in registry.all().iter().filter(|spec| seen.insert(spec.id) && !LINKED_EDIT.iter().any(|c| c.id() == spec.id)) {
                 let mut def = CommandDef::new(CommandRef::new(spec.id), tl!(spec.label), Scope::app());
+                // Its ribbon place is its menu path, in English: Customize Keyboard files it under the tab by name,
+                // and the framework translates each segment where it shows it.
+                if let Some(path) = location_path(spec.location) {
+                    def = def.with_path(path.into_iter().map(str::to_owned).collect());
+                }
                 for binding in default_bindings(spec.shortcut) {
                     def = def.with_default(binding);
                 }
@@ -344,6 +355,7 @@ impl WordApp {
                 let mut host = std::mem::take(&mut self.edits);
                 host.before_undo(ctx, self);
                 self.edits = host;
+                self.edits_gesture = None;
             }
             let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
             if from_key && result.is_ok() {
@@ -413,11 +425,13 @@ mod tests {
         app.run_fired(&ctx, &output);
         let after_undo = app.session.undo_depth();
         assert_eq!(after_undo + 1, before, "the gesture left no step, and Undo took the one from before it");
+        assert!(app.edits_gesture.is_none(), "Undo clears running edit gesture state");
 
         let mut end = EditEvents::new();
         end.push(EditEvent::commit(id, Mixed::Same(11.0_f32), 20.0_f32));
         crate::undo_marks::apply_edits(&mut app, end, apply);
         assert_eq!(app.session.undo_depth(), after_undo, "the late Commit of the taken-back gesture adds no step");
+        assert!(app.edits_gesture.is_none());
     }
 
     /// #7310: unimplemented Word feature catalog commands publish a disabled state so ribbon
