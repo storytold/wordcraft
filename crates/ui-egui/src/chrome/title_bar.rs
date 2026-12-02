@@ -12,13 +12,13 @@ use craft::ui::buttons::button::ButtonStyleKey;
 use craft::ui::buttons::icon_button::IconButtonStyleKey;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Switch;
-use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{AfterInk, Bind, BodyCx, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::display::{Divider, Text};
 use craft::ui::list::{UndoList, UndoMark, UndoRows, UndoWords, footer_text, undo_count};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::inspect;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Title, TitleBar};
@@ -108,7 +108,15 @@ fn autosave(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
     let on = app.autosaves() && block.is_none();
     let tip = block.as_ref().map_or_else(|| tl!("AutoSave saves every change to the file (needs a saved document)").to_string(), |b| b.reason());
     // The small switch, as the old title bar drew it.
-    let out = Switch::new(Bind::given(on)).label(tl!("AutoSave").to_string()).size(ControlSize::Sm).tooltip(TooltipSpec::new(tip)).show(ui);
+    // The label is muted while AutoSave is off (#7681); craft keeps the full ink where muted would fall below text contrast.
+    let ink = if on { AfterInk::Normal } else { AfterInk::Muted };
+    let out = with_env(
+        ui,
+        |o| {
+            o.values.set(ink);
+        },
+        |ui| Switch::new(Bind::given(on)).label(tl!("AutoSave").to_string()).size(ControlSize::Sm).tooltip(TooltipSpec::new(tip)).show(ui),
+    );
     if out.response.clicked() {
         match block {
             None => {
@@ -167,11 +175,15 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
     if out.response.clicked() {
         open = !open;
     }
-    // Build the history rows only when the popover is about to show; idle frames skip allocating/localizing them.
-    let labels = if open { undo_list_rows(app) } else { Vec::new() };
-    let mut mark = app.chrome.undo_mark;
+    let was_open = app.chrome.undo;
+    // Through the exit fade the list draws what it had when it closed.
+    let closing = if open { None } else { app.chrome.undo_closing.take() };
+    let mut mark = closing.as_ref().map_or(app.chrome.undo_mark, |(_, m)| *m);
     let mut picked = None;
+    let mut drawn = None;
     Popover::new(tl!("Undo History").to_string(), Bind::bound(&mut open)).opened_by(&out.response).show(ui, |ui, cx| {
+        // Built inside the body, which runs only while the popover shows or fades.
+        let labels = closing.as_ref().map_or_else(|| undo_list_rows(app), |(l, _)| l.clone());
         let rows = UndoRows::new(&labels);
         // A collection owns its scroll: the popover's body scrolls, so the list caps its rows and scrolls the rest.
         let events = UndoList::new(tl!("Undo History").to_string())
@@ -179,6 +191,7 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
             .selection(Bind::bound(&mut mark))
             .show_items(ui, &rows, &mut |key, _| rows.row(*key))
             .events;
+        drawn = Some(labels.clone());
         if let Some(count) = undo_count(&events) {
             picked = Some(count);
             cx.request_close();
@@ -199,6 +212,11 @@ fn undo_arrow(app: &mut WordApp, ui: &mut Ui, enabled: bool) -> egui::Rect {
     });
     app.chrome.undo = open;
     app.chrome.undo_mark = if open { mark } else { UndoMark::default() };
+    app.chrome.undo_closing = match (open, was_open) {
+        (true, _) => None,
+        (false, true) => drawn.map(|l| (l, mark)),
+        (false, false) => closing,
+    };
     if let Some(count) = picked {
         let _ = app.run("edit.undoTo", json!({"count": count}));
         // Picking a row closes the Undo History popover on its foreground layer; return keyboard
