@@ -153,13 +153,16 @@ fn apply_changes(c: &mut CharProps, changes: &[(String, Option<Value>)]) {
 /// ends it.
 pub(crate) fn resync(s: &mut Session) {
     let f = s.sel.focus.clone();
-    let punctuated = s.doc.para_at(&f).and_then(|p| p.text.get(..f.off)).is_none_or(|t| t.chars().any(is_punctuation));
     let document = s.document_id();
-    let collapsed = s.sel.is_collapsed();
-    let pending = s.pending.clone();
-    if let Some(l) = s.lead_in.as_mut().filter(|l| {
-        l.document == document && collapsed && !punctuated && l.at.story == f.story && l.at.path == f.path && pending.as_ref() == Some(&l.lead)
-    }) {
+    let candidate = s.sel.is_collapsed()
+        && s.lead_in
+            .as_ref()
+            .is_some_and(|l| l.document == document && l.at.story == f.story && l.at.path == f.path && s.pending.as_ref() == Some(&l.lead));
+    if !candidate {
+        return;
+    }
+    let punctuated = s.doc.para_at(&f).and_then(|p| p.text.get(..f.off)).is_none_or(|t| t.chars().any(is_punctuation));
+    if let Some(l) = s.lead_in.as_mut().filter(|_| !punctuated) {
         l.at = f;
     }
 }
