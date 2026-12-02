@@ -84,10 +84,12 @@ fn compare_marks_an_empty_paragraphs_mark() {
 }
 
 #[test]
-fn compare_keeps_another_authors_deletion_stamp() {
-    // A paragraph the original already carries as a tracked deletion by another author: Compare
-    // must keep that author's revision on its runs and on its paragraph mark, not re-attribute
-    // the block to its own deletion revision.
+fn compare_accept_resolves_another_authors_preexisting_deletion() {
+    // Replaces #5505's `compare_keeps_another_authors_deletion_stamp` per the #8051 merge
+    // disposition: Compare accept-resolves pre-existing tracked deletions in both inputs before
+    // diffing (#5920), so a paragraph whole-marked as another author's deletion in the original
+    // is already gone when diffed against a revised document that omits it and Reject All cannot
+    // resurrect it.
     let mut doc = Document::from_text("A\nOLD\nB");
     doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
     let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
@@ -96,13 +98,13 @@ fn compare_keeps_another_authors_deletion_stamp() {
     }
     p.mark.del = Some(0);
     let mut s = Session::new(doc);
-    s.run("review.compare", &json!({"text": "A\nB", "author": "Bob"})).unwrap();
-    assert_eq!(s.doc.body.len(), 3);
-    let mid = s.doc.body[1].as_para().unwrap();
-    assert_eq!(mid.plain_text(), "OLD");
-    assert!(mid.runs.iter().all(|r| r.props.del == Some(0)), "the runs' deletion was re-stamped: {:?}", mid.runs);
-    assert_eq!(mid.mark.del, Some(0), "the paragraph mark's deletion was re-stamped");
-    assert_eq!(s.doc.revisions.first().map(|r| (r.kind, r.author.as_str())), Some((RevisionKind::Delete, "Alice")));
+    let r = s.run("review.compare", &json!({"text": "A\nB", "author": "Bob"})).unwrap();
+    assert_eq!(r["changes"], 0);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
 }
 
 #[test]
