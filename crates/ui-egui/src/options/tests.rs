@@ -221,6 +221,20 @@ fn animation_effects_is_an_accessibility_option() {
     assert_eq!(system_help(&h), None, "only said while the system is followed");
 }
 
+/// #2221: a window drawn by the processor stops the animations that follow the system; On still plays.
+#[test]
+fn software_drawing_stops_animations_that_follow_the_system() {
+    use crate::theme::Animations;
+    use craft::behavior::MotionMode;
+    let mut a = app();
+    assert_eq!(a.ui.animations, Animations::System);
+    assert_ne!(a.resolved_root().motion, MotionMode::Off, "a graphics card animates");
+    a.set_software_drawing(true);
+    assert_eq!(a.resolved_root().motion, MotionMode::Off);
+    a.ui.animations = Animations::On;
+    assert_eq!(a.resolved_root().motion, MotionMode::Full, "the person's own choice stands");
+}
+
 /// #838: in a Polish region lengths read `2,54 cm` (the region's unit and decimal comma).
 #[test]
 fn length_fields_follow_the_region() {
@@ -538,6 +552,39 @@ fn folder_settings_have_apply_and_clear() {
         assert_eq!(saved(h.state()), None, "{label} Clear");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #8018: an empty Initials box paints the initials it falls back to.
+#[test]
+fn empty_initials_box_paints_the_default_initials() {
+    fn painted(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        shapes.iter().for_each(|c| walk(&c.shape, out));
+    }
+    let shown = || {
+        let mut a = app();
+        a.session.author = "Zora Quentin".into();
+        a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+        let mut h = crate::test_harness::builder().build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        options_frames(&mut h, 3);
+        let mut texts = Vec::new();
+        painted(&h.output().shapes, &mut texts);
+        texts
+    };
+    assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }
 
 /// File › Options › Advanced › Region offers European Portuguese right after Brazil's, and the tag
