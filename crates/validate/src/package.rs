@@ -331,7 +331,7 @@ pub(crate) struct Package {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "access.missing*2,field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*2";
+        collections: "access.missing*2,field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -528,16 +528,19 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     acc.ran("PKG-NO-MAIN");
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
-    let main_ambiguous = package_rels_collapsed || competing_targets(package_rels, is_office_document_relationship);
-    note_main_ambiguity(package_rels_collapsed, main_ambiguous, acc);
-    let main = package_rels
-        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
-        .and_then(|r| r.target_abs.as_deref())
-        .and_then(|t| canonical(&entries, t));
     let package_rels_present = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let suffix_rels = suffix_rels_set(&zip, limit);
     let root_in_entry_suffix = suffix_rels.as_ref().is_none_or(|names| !names.missing(&"_rels/.rels".to_string()));
+    let root_variants = name_index.get("_rels/.rels").map_or(&[][..], Vec::as_slice);
+    let package_rels_duplicated =
+        package_rels_collapsed || root_has_unexamined_duplicate || (package_rels_present && root_in_entry_suffix) || root_variants.len() > 1;
+    let main_ambiguous = package_rels_duplicated || competing_targets(package_rels, is_office_document_relationship);
+    note_main_ambiguity(package_rels_duplicated, main_ambiguous, root_variants, acc);
+    let main = package_rels
+        .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
+        .and_then(|r| r.target_abs.as_deref())
+        .and_then(|t| canonical(&entries, t));
     let root_selection_truncated =
         unnamed_entry || root_has_unexamined_duplicate || root_in_entry_suffix || package_rels.is_some_and(|rp| rp.truncated);
     let observed_main = main.clone().filter(|_| {
@@ -549,7 +552,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     });
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
     let main_discovery_complete = discovery_complete && !(package_rels_present && main.is_none() && unexamined_reader_dups);
-    let main = main_selection(main, package_rels_collapsed, main_ambiguous, main_discovery_complete);
+    let main = main_selection(main, package_rels_duplicated, main_ambiguous, main_discovery_complete);
     if matches!(main, Resolution::Absent) {
         acc.add("PKG-NO-MAIN", None, no_main_message(package_rels));
     }
@@ -589,16 +592,37 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     })
 }
 
-fn note_main_ambiguity(package_rels_collapsed: bool, main_ambiguous: bool, acc: &mut Acc) {
-    let main_loss = match (package_rels_collapsed, main_ambiguous) {
-        (true, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
+fn note_main_ambiguity(package_rels_duplicated: bool, main_ambiguous: bool, root_variants: &[IndexedPart], acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeSet*1,type.Vec*1";
+        scope: "canonical main-owner ambiguity and duplicate root-relationships reporting";
+        loss: "duplicate or competing _rels/.rels records";
+        fallback: "record owner-unresolved coverage note and mark Incomplete";
+        package_loss: "independent";
+    }
+
+    let main_loss = match (package_rels_duplicated, main_ambiguous) {
+        (true, _) => {
+            let distinct: BTreeSet<&str> = root_variants.iter().map(|v| v.name.as_str()).collect();
+            if distinct.len() > 1 {
+                let names: Vec<&str> = distinct.into_iter().collect();
+                Some(format!(
+                    "the package main is unproven because competing root relationships exist ({}); owner-dependent checks were skipped",
+                    names.join(", ")
+                ))
+            } else {
+                Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined".to_string())
+            }
+        }
         (false, true) => Some(
-            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
+            "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped"
+                .to_string(),
         ),
         (false, false) => None,
     };
     if let Some(note) = main_loss {
-        acc.note(note.to_string());
+        acc.note(note);
         acc.set_incomplete();
     }
 }
