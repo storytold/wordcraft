@@ -1740,7 +1740,8 @@ fn greedy_alignment_handles_large_break_count_without_quadratic_rescan() {
         evals.set(evals.get().saturating_add(1));
         100
     };
-    let (pairs, all_legal) = super::super::compare::test_align_sections_greedy(&orig_body, &out, &out_breaks, rev_count, &score_of);
+    let stats = super::super::compare::test_align_sections_greedy_with_stats(&orig_body, &out, &out_breaks, rev_count, &score_of);
+    let (pairs, all_legal) = (stats.pairs, stats.all_legal);
     assert!(all_legal, "all 10,000+ greedy pairs must satisfy topology constraints");
     assert_eq!(pairs.len(), rev_count);
     // Every live break (after the initial deleted empty break at u=0) maps to its exact carrier u=v+1.
@@ -1749,6 +1750,180 @@ fn greedy_alignment_handles_large_break_count_without_quadratic_rescan() {
         assert_eq!(u, v + 1);
     }
     assert!(evals.get() < rev_count * 2, "greedy alignment must stay linear in break count, not quadratic (saw {} score evaluations)", evals.get());
+    assert!(
+        stats.candidates_examined < rev_count * 2,
+        "greedy alignment must not rescan candidate positions before filtering (examined {} candidates for {rev_count} revised sections)",
+        stats.candidates_examined
+    );
+
+    // #6276 (PR #8096 thread 4754436838): Many deleted breaks spread across distinct gaps keep
+    // `default_max - next_u` large (~2,000), so a distinct-gap rescan that filters before calling
+    // `score_of` would examine ~4,000,000 candidate positions while still calling `score_of` linearly.
+    let distinct_groups = 2_000usize;
+    let mut orig2: Vec<Arc<Block>> = Vec::with_capacity(distinct_groups * 4 + 1);
+    let mut out2: Vec<Arc<Block>> = Vec::with_capacity(distinct_groups * 4 + 1);
+    let mut breaks2: Vec<(usize, usize)> = Vec::with_capacity(distinct_groups * 3);
+    for i in 0..distinct_groups {
+        // Deleted empty break in its own gap (separated from the live empty break by a paragraph).
+        let del_idx = orig2.len();
+        let mut del_brk = Paragraph::new();
+        del_brk.mark.del = Some(0);
+        del_brk.section = Some(Box::new(SectionProps::default()));
+        orig2.push(break_para(SectionProps::default()));
+        out2.push(Arc::new(Block::Para(del_brk)));
+        breaks2.push((del_idx, del_idx));
+
+        let mid = text_para(&format!("Between {i}"));
+        orig2.push(mid.clone());
+        out2.push(mid);
+
+        // Live empty break in the next distinct gap.
+        let live_idx = orig2.len();
+        let live_brk = break_para(SectionProps::default());
+        orig2.push(live_brk.clone());
+        out2.push(live_brk);
+        breaks2.push((live_idx, live_idx));
+
+        // Live nonempty inline break.
+        let mut inline_p = Paragraph::with_text(&format!("Keep {i}"), CharProps::default());
+        inline_p.section = Some(Box::new(SectionProps::default()));
+        let inline_blk = Arc::new(Block::Para(inline_p));
+        let inline_idx = orig2.len();
+        orig2.push(inline_blk.clone());
+        out2.push(inline_blk);
+        breaks2.push((inline_idx, inline_idx));
+    }
+    let tail = text_para("Final");
+    orig2.push(tail.clone());
+    out2.push(tail);
+
+    let rev_count2 = distinct_groups * 2 + 1;
+    let evals2 = std::cell::Cell::new(0usize);
+    let score2 = |_u: usize, _v: usize| -> i64 {
+        evals2.set(evals2.get().saturating_add(1));
+        100
+    };
+    let stats2 = super::super::compare::test_align_sections_greedy_with_stats(&orig2, &out2, &breaks2, rev_count2, &score2);
+    assert!(stats2.all_legal, "distinct-gap deleted-break pairs must all satisfy topology constraints");
+    assert_eq!(stats2.pairs.len(), rev_count2);
+    assert!(evals2.get() < rev_count2 * 2, "distinct-gap score calls must remain linear (saw {})", evals2.get());
+    assert!(
+        stats2.candidates_examined < rev_count2 * 2,
+        "distinct-gap pre-filter candidates examined must remain linear, not quadratic (saw {} for {rev_count2} revised sections)",
+        stats2.candidates_examined
+    );
+}
+
+/// #6276 (PR #8096 thread 4754436820): Single-gap empty-break scoring in `align_sections_greedy`
+/// must stay bounded by a per-gap work budget (avoiding ~100M score calls on 20k original / 10k
+/// revised empty breaks in one gap), degrade cleanly to a legal carrier-preserving mapping on
+/// exhaustion (even after an earlier break jumped past a later carrier), and preserve exact greedy
+/// scoring on small ranges.
+#[test]
+fn greedy_alignment_bounds_single_gap_empty_break_work_and_preserves_small_scoring() {
+    let make_del_empty = || {
+        let mut p = Paragraph::new();
+        p.mark.del = Some(0);
+        p.section = Some(Box::new(SectionProps::default()));
+        Arc::new(Block::Para(p))
+    };
+
+    // Part A: 20,000 original empty breaks / 10,000 revised empty breaks all in gap 0.
+    let orig_empty = 20_000usize;
+    let rev_empty = 10_000usize;
+    let mut orig_a: Vec<Arc<Block>> = Vec::with_capacity(orig_empty + 1);
+    let mut out_a: Vec<Arc<Block>> = Vec::with_capacity(orig_empty + 1);
+    let mut breaks_a: Vec<(usize, usize)> = Vec::with_capacity(orig_empty);
+    for i in 0..orig_empty {
+        orig_a.push(break_para(SectionProps::default()));
+        if i % 2 == 0 {
+            out_a.push(break_para(SectionProps::default()));
+        } else {
+            out_a.push(make_del_empty());
+        }
+        breaks_a.push((i, i));
+    }
+    orig_a.push(text_para("Tail A"));
+    out_a.push(text_para("Tail A"));
+
+    let rev_count_a = rev_empty + 1;
+    let evals_a = std::cell::Cell::new(0usize);
+    let score_a = |_u: usize, _v: usize| -> i64 {
+        evals_a.set(evals_a.get().saturating_add(1));
+        100
+    };
+    let stats_a = super::super::compare::test_align_sections_greedy_with_stats(&orig_a, &out_a, &breaks_a, rev_count_a, &score_a);
+    assert!(stats_a.all_legal, "20k/10k single-gap fallback must emit only legal pairs");
+    assert_eq!(stats_a.pairs.len(), rev_count_a);
+    assert!(stats_a.pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "pairs must stay strictly monotonic");
+    // Every live break maps to its exact carrier (`2 * v`) when budget exhausts on gap entry.
+    for (v, &(u, rv)) in stats_a.pairs.iter().take(rev_empty).enumerate() {
+        assert_eq!(rv, v);
+        assert_eq!(u, v * 2);
+    }
+    assert_eq!(stats_a.pairs[rev_empty], (orig_empty, rev_empty));
+    assert!(evals_a.get() <= 10_000, "20k/10k single-gap scoring must be bounded by per-gap work budget (saw {} evals)", evals_a.get());
+    assert!(
+        stats_a.candidates_examined <= rev_count_a * 2 + 10_000,
+        "20k/10k single-gap candidates examined must stay bounded (saw {})",
+        stats_a.candidates_examined
+    );
+
+    // Part B: 1,000 original / 500 revised empty breaks in gap 0 where early scored breaks jump
+    // past later breaks' carriers before the per-gap budget exhausts mid-gap.
+    let orig_b_n = 1_000usize;
+    let rev_b_n = 500usize;
+    let mut orig_b: Vec<Arc<Block>> = Vec::with_capacity(orig_b_n + 1);
+    let mut out_b: Vec<Arc<Block>> = Vec::with_capacity(orig_b_n + 1);
+    let mut breaks_b: Vec<(usize, usize)> = Vec::with_capacity(orig_b_n);
+    for i in 0..orig_b_n {
+        orig_b.push(break_para(SectionProps::default()));
+        if i < rev_b_n {
+            out_b.push(break_para(SectionProps::default()));
+        } else {
+            out_b.push(make_del_empty());
+        }
+        breaks_b.push((i, i));
+    }
+    orig_b.push(text_para("Tail B"));
+    out_b.push(text_para("Tail B"));
+
+    let evals_b = std::cell::Cell::new(0usize);
+    let score_b = |u: usize, v: usize| -> i64 {
+        evals_b.set(evals_b.get().saturating_add(1));
+        // Tempt `v = 0` to pick `u = 120`, jumping past `carrier_u` for `v = 1..=120`.
+        if v == 0 && u == 120 { 50_000 } else { 10 }
+    };
+    let stats_b = super::super::compare::test_align_sections_greedy_with_stats(&orig_b, &out_b, &breaks_b, rev_b_n + 1, &score_b);
+    assert!(stats_b.all_legal, "mid-gap budget exhaustion after carrier jump must stay strictly legal");
+    assert_eq!(stats_b.pairs.len(), rev_b_n + 1);
+    assert_eq!(stats_b.pairs[0], (120, 0), "early break before budget exhaustion keeps scored match");
+    assert!(stats_b.pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "post-exhaustion pairs must stay strictly monotonic");
+    assert!(evals_b.get() <= 10_000 + orig_b_n, "mid-gap scoring must remain bounded (saw {} evals)", evals_b.get());
+
+    // Part C: Small single-gap range (20 original / 5 revised) keeps full greedy scoring.
+    let orig_c_n = 20usize;
+    let rev_c_n = 5usize;
+    let mut orig_c: Vec<Arc<Block>> = Vec::with_capacity(orig_c_n + 1);
+    let mut out_c: Vec<Arc<Block>> = Vec::with_capacity(orig_c_n + 1);
+    let mut breaks_c: Vec<(usize, usize)> = Vec::with_capacity(orig_c_n);
+    for i in 0..orig_c_n {
+        orig_c.push(break_para(SectionProps::default()));
+        if i < rev_c_n {
+            out_c.push(break_para(SectionProps::default()));
+        } else {
+            out_c.push(make_del_empty());
+        }
+        breaks_c.push((i, i));
+    }
+    orig_c.push(text_para("Tail C"));
+    out_c.push(text_para("Tail C"));
+
+    let preferred = [(3usize, 0usize), (7, 1), (11, 2), (14, 3), (18, 4)];
+    let score_c = |u: usize, v: usize| -> i64 { if preferred.contains(&(u, v)) { 10_000 } else { 10 } };
+    let stats_c = super::super::compare::test_align_sections_greedy_with_stats(&orig_c, &out_c, &breaks_c, rev_c_n + 1, &score_c);
+    assert!(stats_c.all_legal);
+    assert_eq!(stats_c.pairs, vec![(3, 0), (7, 1), (11, 2), (14, 3), (18, 4), (20, 5)]);
 }
 
 /// Builds a paragraph from `(text, props)` run pieces.

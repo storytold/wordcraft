@@ -627,6 +627,11 @@ fn diff_blocks(
 /// greedy in-order matching so hostile inputs cannot allocate unbounded tables.
 const MAX_SECTION_ALIGN_CELLS: usize = 10_000;
 
+/// Maximum candidate score evaluations per surviving-block gap in [`align_sections_greedy`];
+/// once exhausted, remaining breaks in that gap degrade to a legal carrier-preserving mapping
+/// without rescanning or scoring.
+const MAX_GREEDY_GAP_WORK: usize = 10_000;
+
 /// Maximum text-box nesting depth signed inside a header/footer signature so hostile non-cyclic
 /// chains cannot overflow the call stack.
 const MAX_HF_STORY_DEPTH: usize = 32;
@@ -1254,6 +1259,36 @@ pub(super) fn test_section_sig_stats(orig: &Document, rev: &Document, verify_dir
     test_section_sig_stats_with_ws(orig, rev, true, verify_direct)
 }
 
+/// Test-only stats for verifying [`align_sections_greedy`] legality and candidate-scan work.
+#[cfg(test)]
+pub(super) struct GreedyAlignStats {
+    pub pairs: Vec<(usize, usize)>,
+    pub all_legal: bool,
+    pub candidates_examined: usize,
+}
+
+/// Test-only entry point exercising [`OutBreakTopology::build`] + [`align_sections_greedy`] on a
+/// synthetic `out` block slice, returning matched pairs, legality, and the number of candidate
+/// positions examined before filtering.
+#[cfg(test)]
+pub(super) fn test_align_sections_greedy_with_stats(
+    orig_body: &[Arc<Block>],
+    out: &[Arc<Block>],
+    out_breaks: &[(usize, usize)],
+    rev_count: usize,
+    score_of: &impl Fn(usize, usize) -> i64,
+) -> GreedyAlignStats {
+    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+    let empty_parts = BTreeMap::new();
+    let empty_media = BTreeMap::new();
+    let orig_secs = collect_section_info(orig_body, &SectionProps::default(), &empty_parts, HfMediaLookup::orig(&empty_media), &opts, None);
+    let topo = OutBreakTopology::build(&orig_secs, rev_count, out_breaks, out);
+    let mut budget = GreedyBudget::new();
+    let pairs = align_sections_greedy_with_budget(orig_secs.len(), rev_count, &topo, &mut budget, score_of);
+    let all_legal = pairs.iter().all(|&(u, v)| topo.allows(u, v));
+    GreedyAlignStats { pairs, all_legal, candidates_examined: budget.candidates_examined }
+}
+
 /// Test-only entry point exercising [`OutBreakTopology::build`] + [`align_sections_greedy`] on a
 /// synthetic `out` block slice, returning the matched `(orig_sec_idx, rev_sec_idx)` pairs and
 /// whether every emitted pair satisfies [`OutBreakTopology::allows`].
@@ -1265,14 +1300,8 @@ pub(super) fn test_align_sections_greedy(
     rev_count: usize,
     score_of: &impl Fn(usize, usize) -> i64,
 ) -> (Vec<(usize, usize)>, bool) {
-    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
-    let empty_parts = BTreeMap::new();
-    let empty_media = BTreeMap::new();
-    let orig_secs = collect_section_info(orig_body, &SectionProps::default(), &empty_parts, HfMediaLookup::orig(&empty_media), &opts, None);
-    let topo = OutBreakTopology::build(&orig_secs, rev_count, out_breaks, out);
-    let pairs = align_sections_greedy(orig_secs.len(), rev_count, &topo, score_of);
-    let all_legal = pairs.iter().all(|&(u, v)| topo.allows(u, v));
-    (pairs, all_legal)
+    let stats = test_align_sections_greedy_with_stats(orig_body, out, out_breaks, rev_count, score_of);
+    (stats.pairs, stats.all_legal)
 }
 
 /// Returns the index of the section in `secs` containing top-level body block `block_idx`.
@@ -1462,8 +1491,10 @@ impl OutBreakTopology {
             return Vec::new();
         }
         if self.rev_breaks.is_empty() {
-            let start = n.saturating_sub(m);
-            return (0..m).map(|v| (start.saturating_add(v), v)).collect();
+            let count = n.min(m);
+            let orig_start = n.saturating_sub(count);
+            let rev_start = m.saturating_sub(count);
+            return (0..count).map(|k| (orig_start.saturating_add(k), rev_start.saturating_add(k))).collect();
         }
         let mut out = Vec::with_capacity(m);
         for (v, brk) in self.rev_breaks.iter().enumerate() {
@@ -1508,13 +1539,207 @@ fn section_pair_score(o: &SectionInfo, r: &SectionInfo, shared_blocks: usize, ma
     score
 }
 
+/// Per-gap work budget and pre-filter candidate-examination tracking for [`align_sections_greedy`].
+struct GreedyBudget {
+    current_gap: Option<usize>,
+    gap_remaining: usize,
+    unindexed_remaining: usize,
+    #[cfg(test)]
+    candidates_examined: usize,
+}
+
+impl GreedyBudget {
+    fn new() -> Self {
+        Self {
+            current_gap: None,
+            gap_remaining: MAX_GREEDY_GAP_WORK,
+            unindexed_remaining: MAX_GREEDY_GAP_WORK,
+            #[cfg(test)]
+            candidates_examined: 0,
+        }
+    }
+
+    fn note_candidate(&mut self) {
+        #[cfg(test)]
+        {
+            self.candidates_examined = self.candidates_examined.saturating_add(1);
+        }
+    }
+
+    /// Resets the per-gap budget when entering a new surviving-block gap and consumes `window_len`
+    /// candidate evaluations if they fit; otherwise exhausts the gap's budget so remaining breaks
+    /// in the gap degrade to a legal carrier-preserving mapping.
+    fn try_consume_gap(&mut self, gap: usize, window_len: usize) -> bool {
+        if self.current_gap != Some(gap) {
+            self.current_gap = Some(gap);
+            self.gap_remaining = MAX_GREEDY_GAP_WORK;
+        }
+        if window_len <= self.gap_remaining {
+            self.gap_remaining -= window_len;
+            true
+        } else {
+            self.gap_remaining = 0;
+            false
+        }
+    }
+}
+
+/// Aligns one original-carried empty live break `v` within its gap's eligible empty original
+/// breaks, scoring candidates while `budget` allows and degrading to a legal carrier-preserving
+/// mapping (`carrier_u` if still available, else the earliest remaining eligible empty break) once
+/// the per-gap work budget is exhausted.
+fn align_greedy_empty_break(
+    (v, carrier_u, rev_brk): (usize, usize, LiveBreak),
+    (next_u, default_max): (usize, usize),
+    topo: &OutBreakTopology,
+    budget: &mut GreedyBudget,
+    score_of: &impl Fn(usize, usize) -> i64,
+) -> Option<usize> {
+    let eligible = topo.empty_orig_by_gap.get(&rev_brk.pos.gap)?;
+    let max_pos = eligible.len().checked_sub(rev_brk.later_same_gap_empty.saturating_add(1))?;
+    let start_pos = eligible.partition_point(|&u| u < next_u);
+    let limit_pos = eligible.partition_point(|&u| u <= default_max);
+    let end_pos = max_pos.saturating_add(1).min(limit_pos);
+    let window = eligible.get(start_pos..end_pos).unwrap_or_default();
+    let &first_u = window.first()?;
+    if !budget.try_consume_gap(rev_brk.pos.gap, window.len()) {
+        budget.note_candidate();
+        return Some(if window.binary_search(&carrier_u).is_ok() { carrier_u } else { first_u });
+    }
+    let mut best_u = first_u;
+    let mut best_score = i64::MIN;
+    let mut found = false;
+    for &u in window {
+        budget.note_candidate();
+        let sc = score_of(u, v);
+        if !found || sc > best_score {
+            best_score = sc;
+            best_u = u;
+            found = true;
+        }
+    }
+    found.then_some(best_u)
+}
+
+/// Aligns an optional inserted break `v` against deleted original breaks strictly inside its merge
+/// window `(prev_live_out_idx, rev_brk.pos.out_idx)`, bounded by [`MAX_GREEDY_GAP_WORK`].
+fn align_greedy_inserted_break(
+    (v, rev_brk): (usize, LiveBreak),
+    (next_u, default_max): (usize, usize),
+    topo: &OutBreakTopology,
+    budget: &mut GreedyBudget,
+    score_of: &impl Fn(usize, usize) -> i64,
+) -> Option<usize> {
+    let lo = match rev_brk.prev_live_out_idx {
+        Some(prev) => topo.orig_by_out_idx.partition_point(|&(oi, _)| oi <= prev),
+        None => 0,
+    };
+    let hi = topo.orig_by_out_idx.partition_point(|&(oi, _)| oi < rev_brk.pos.out_idx);
+    let window = topo.orig_by_out_idx.get(lo..hi).unwrap_or_default();
+    if window.len() > MAX_GREEDY_GAP_WORK {
+        return None;
+    }
+    let mut best_u = 0usize;
+    let mut best_score = 0i64;
+    let mut found = false;
+    for &(_, u) in window {
+        budget.note_candidate();
+        if u < next_u || u > default_max {
+            continue;
+        }
+        let sc = score_of(u, v);
+        if sc > best_score {
+            best_score = sc;
+            best_u = u;
+            found = true;
+        }
+    }
+    found.then_some(best_u)
+}
+
+/// Aligns the final revised section (`last_section`, `v == m - 1`), bounded by
+/// [`MAX_GREEDY_GAP_WORK`] and degrading to `n - 1` when the candidate window exceeds budget.
+fn align_greedy_final_section(
+    (n, m, v): (usize, usize, usize),
+    (next_u, default_max): (usize, usize),
+    topo: &OutBreakTopology,
+    budget: &mut GreedyBudget,
+    score_of: &impl Fn(usize, usize) -> i64,
+) -> Option<usize> {
+    let last_u = n.saturating_sub(1);
+    let mut best_u = 0usize;
+    let mut best_score = i64::MIN;
+    let mut found = false;
+    if let Some(last_live) = topo.rev_breaks.last()
+        && last_live.carrier_u.is_none()
+    {
+        let lo = topo.orig_by_out_idx.partition_point(|&(oi, _)| oi <= last_live.pos.out_idx);
+        let tail = topo.orig_by_out_idx.get(lo..).unwrap_or_default();
+        if tail.len() > MAX_GREEDY_GAP_WORK {
+            budget.note_candidate();
+            return (last_u >= next_u && last_u <= default_max).then_some(last_u);
+        }
+        for &(_, u) in tail {
+            budget.note_candidate();
+            if u < next_u || u > default_max {
+                continue;
+            }
+            let sc = score_of(u, v);
+            if !found || sc > best_score {
+                best_score = sc;
+                best_u = u;
+                found = true;
+            }
+        }
+        if last_u >= next_u && last_u <= default_max {
+            budget.note_candidate();
+            let sc = score_of(last_u, v);
+            if !found || sc >= best_score {
+                best_u = last_u;
+                found = true;
+            }
+        }
+    } else {
+        let window_len = default_max.saturating_add(1).saturating_sub(next_u);
+        if window_len > MAX_GREEDY_GAP_WORK {
+            budget.note_candidate();
+            return (last_u >= next_u && last_u <= default_max).then_some(last_u);
+        }
+        for u in next_u..=default_max {
+            budget.note_candidate();
+            if !topo.allows(u, v) {
+                continue;
+            }
+            let sc = score_of(u, v);
+            if !found || sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
+                best_score = sc;
+                best_u = u;
+                found = true;
+            }
+        }
+    }
+    found.then_some(best_u)
+}
+
 /// Greedy order-preserving section alignment fallback used when `n * m > MAX_SECTION_ALIGN_CELLS`.
 ///
 /// Uses precomputed exact carriers for nonempty breaks and per-gap eligible empty-break lists
-/// (reserving by eligible carrier count rather than raw index) so each revised break inspects only
-/// its legal candidates. If any required revised section has no legal candidate remaining, falls
-/// back to the live breaks' original carriers rather than emitting an unchecked pair.
+/// (reserving by eligible carrier count rather than raw index) with an explicit per-gap work
+/// budget ([`MAX_GREEDY_GAP_WORK`]). If any gap exhausts its budget, remaining breaks in that gap
+/// degrade to a legal carrier-preserving mapping; if any required revised section has no legal
+/// candidate remaining, falls back to the live breaks' original carriers.
 fn align_sections_greedy(n: usize, m: usize, topo: &OutBreakTopology, score_of: &impl Fn(usize, usize) -> i64) -> Vec<(usize, usize)> {
+    let mut budget = GreedyBudget::new();
+    align_sections_greedy_with_budget(n, m, topo, &mut budget, score_of)
+}
+
+fn align_sections_greedy_with_budget(
+    n: usize,
+    m: usize,
+    topo: &OutBreakTopology,
+    budget: &mut GreedyBudget,
+    score_of: &impl Fn(usize, usize) -> i64,
+) -> Vec<(usize, usize)> {
     let mut required_after = vec![0usize; m];
     let mut req = 0usize;
     for v in (0..m).rev() {
@@ -1531,10 +1756,16 @@ fn align_sections_greedy(n: usize, m: usize, topo: &OutBreakTopology, score_of: 
     for v in 0..m {
         let default_max = n.saturating_sub(1).saturating_sub(required_after.get(v).copied().unwrap_or(0));
         if topo.rev_breaks.is_empty() {
+            let window_len = default_max.saturating_add(1).saturating_sub(next_u);
+            if window_len == 0 || window_len > budget.unindexed_remaining {
+                return topo.fallback_live_mapping(n, m);
+            }
+            budget.unindexed_remaining -= window_len;
             let mut best_u = next_u;
             let mut best_score = i64::MIN;
             let mut found = false;
             for u in next_u..=default_max {
+                budget.note_candidate();
                 let sc = score_of(u, v);
                 if !found || sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
                     best_score = sc;
@@ -1550,113 +1781,30 @@ fn align_sections_greedy(n: usize, m: usize, topo: &OutBreakTopology, score_of: 
             continue;
         }
 
-        if let Some(rev_brk) = topo.rev_breaks.get(v) {
+        if let Some(&rev_brk) = topo.rev_breaks.get(v) {
             if let Some(carrier_u) = rev_brk.carrier_u {
                 if !rev_brk.pos.is_empty {
+                    budget.note_candidate();
                     if carrier_u < next_u || carrier_u > default_max {
                         return topo.fallback_live_mapping(n, m);
                     }
                     out.push((carrier_u, v));
                     next_u = carrier_u.saturating_add(1);
                 } else {
-                    let Some(eligible) = topo.empty_orig_by_gap.get(&rev_brk.pos.gap) else {
+                    let Some(best_u) = align_greedy_empty_break((v, carrier_u, rev_brk), (next_u, default_max), topo, budget, score_of) else {
                         return topo.fallback_live_mapping(n, m);
                     };
-                    let Some(max_pos) = eligible.len().checked_sub(rev_brk.later_same_gap_empty.saturating_add(1)) else {
-                        return topo.fallback_live_mapping(n, m);
-                    };
-                    let start_pos = eligible.partition_point(|&u| u < next_u);
-                    let mut best_u = 0usize;
-                    let mut best_score = i64::MIN;
-                    let mut found = false;
-                    for &u in eligible.get(start_pos..=max_pos).unwrap_or_default() {
-                        if u > default_max {
-                            break;
-                        }
-                        let sc = score_of(u, v);
-                        if !found || sc > best_score {
-                            best_score = sc;
-                            best_u = u;
-                            found = true;
-                        }
-                    }
-                    if !found {
-                        return topo.fallback_live_mapping(n, m);
-                    }
                     out.push((best_u, v));
                     next_u = best_u.saturating_add(1);
                 }
-            } else {
-                // Inserted break: optional, restricted to deleted original breaks strictly inside
-                // `(prev_live_out_idx, rev_brk.pos.out_idx)`.
-                let lo = match rev_brk.prev_live_out_idx {
-                    Some(prev) => topo.orig_by_out_idx.partition_point(|&(oi, _)| oi <= prev),
-                    None => 0,
-                };
-                let hi = topo.orig_by_out_idx.partition_point(|&(oi, _)| oi < rev_brk.pos.out_idx);
-                let mut best_u = 0usize;
-                let mut best_score = 0i64;
-                let mut found = false;
-                for &(_, u) in topo.orig_by_out_idx.get(lo..hi).unwrap_or_default() {
-                    if u < next_u || u > default_max {
-                        continue;
-                    }
-                    let sc = score_of(u, v);
-                    if sc > best_score {
-                        best_score = sc;
-                        best_u = u;
-                        found = true;
-                    }
-                }
-                if found {
-                    out.push((best_u, v));
-                    next_u = best_u.saturating_add(1);
-                }
+            } else if let Some(best_u) = align_greedy_inserted_break((v, rev_brk), (next_u, default_max), topo, budget, score_of) {
+                out.push((best_u, v));
+                next_u = best_u.saturating_add(1);
             }
         } else {
-            // Final revised section (`last_section`).
-            let mut best_u = 0usize;
-            let mut best_score = i64::MIN;
-            let mut found = false;
-            if let Some(last_live) = topo.rev_breaks.last()
-                && last_live.carrier_u.is_none()
-            {
-                let lo = topo.orig_by_out_idx.partition_point(|&(oi, _)| oi <= last_live.pos.out_idx);
-                for &(_, u) in topo.orig_by_out_idx.get(lo..).unwrap_or_default() {
-                    if u < next_u || u > default_max {
-                        continue;
-                    }
-                    let sc = score_of(u, v);
-                    if !found || sc > best_score {
-                        best_score = sc;
-                        best_u = u;
-                        found = true;
-                    }
-                }
-                let last_u = n.saturating_sub(1);
-                if last_u >= next_u && last_u <= default_max {
-                    let sc = score_of(last_u, v);
-                    if !found || sc >= best_score {
-                        best_u = last_u;
-                        found = true;
-                    }
-                }
-            } else {
-                for u in next_u..=default_max {
-                    if !topo.allows(u, v) {
-                        continue;
-                    }
-                    let sc = score_of(u, v);
-                    if !found || sc > best_score || (sc == best_score && u + 1 == n && v + 1 == m) {
-                        best_score = sc;
-                        best_u = u;
-                        found = true;
-                    }
-                }
-            }
-            if !found {
+            let Some(best_u) = align_greedy_final_section((n, m, v), (next_u, default_max), topo, budget, score_of) else {
                 return topo.fallback_live_mapping(n, m);
-            }
+            };
             out.push((best_u, v));
             next_u = best_u.saturating_add(1);
         }
