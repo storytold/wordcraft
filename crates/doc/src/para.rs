@@ -231,7 +231,7 @@ impl Paragraph {
 
     /// Number of objects in `text[..off]`.
     fn objects_before(&self, off: usize) -> usize {
-        self.text.get(..off).map(|t| t.chars().filter(|c| *c == OBJ).count()).unwrap_or(0)
+        self.text.get(..off).map(|t| t.chars().inspect(|_| crate::work::steps(1)).filter(|c| *c == OBJ).count()).unwrap_or(0)
     }
 
     /// The object at byte `off` (which must hold U+FFFC).
@@ -250,13 +250,13 @@ impl Paragraph {
     }
     /// Byte offsets of all objects, in order.
     pub fn object_offsets(&self) -> Vec<usize> {
-        self.text.char_indices().filter(|(_, c)| *c == OBJ).map(|(i, _)| i).collect()
+        self.text.char_indices().inspect(|_| crate::work::steps(1)).filter(|(_, c)| *c == OBJ).map(|(i, _)| i).collect()
     }
     /// (byte offset, object) for every object, in text order, in one pass. Prefer it to
     /// [`Paragraph::object_offsets`] + [`Paragraph::object_at`], which counts the objects before
     /// each offset again, so a loop over a paragraph's objects is quadratic (#3614).
     pub fn objects_with_offsets(&self) -> impl Iterator<Item = (usize, &InlineObject)> + '_ {
-        self.text.char_indices().filter(|(_, c)| *c == OBJ).map(|(i, _)| i).zip(self.objects.iter())
+        self.text.char_indices().inspect(|_| crate::work::steps(1)).filter(|(_, c)| *c == OBJ).map(|(i, _)| i).zip(self.objects.iter())
     }
 
     /// Insert plain text (U+FFFC is dropped) at `off` with `props`. Returns the inserted length.
@@ -338,6 +338,72 @@ impl Paragraph {
             }
         }
         self.runs = out;
+    }
+
+    /// Make the objects match the U+FFFC markers one to one (files lie): drop surplus objects,
+    /// and remove markers past the last object. Runs must already cover the text.
+    ///
+    /// One scan finds the unmatched markers, one pass removes them and the runs and objects are
+    /// fixed up once, so the cost is linear in the paragraph however many markers are unmatched.
+    /// There is no cap on the markers: stopping early would leave markers without objects.
+    pub fn reconcile_objects(&mut self) {
+        let keep = self.objects.len();
+        // Byte offsets of the unmatched markers (every marker after the first `keep`), ascending.
+        let mut seen = 0usize;
+        let mut drop: Vec<usize> = Vec::new();
+        for (i, _) in self.text.match_indices(OBJ) {
+            crate::work::steps(1);
+            if seen >= keep {
+                drop.push(i);
+            }
+            seen += 1;
+        }
+        if self.objects.len() > seen {
+            self.objects.truncate(seen);
+            self.touch();
+        }
+        if drop.is_empty() {
+            return;
+        }
+        let w = OBJ.len_utf8();
+        if self.text.len() == drop.len() * w {
+            // Emptying: the mark keeps the formatting of what was deleted (as `delete` does).
+            let revisions = (self.mark.ins, self.mark.del, self.mark.fmt_change.clone());
+            let mut mark = self.props_of_char(0).clone();
+            (mark.ins, mark.del, mark.fmt_change) = revisions;
+            self.mark = mark;
+        }
+        // Shrink the runs: each removed marker takes `w` bytes off the run that holds it.
+        let mut d = 0usize;
+        let mut start = 0usize;
+        for r in &mut self.runs {
+            crate::work::steps(1);
+            let re = start + r.len;
+            let mut cut = 0usize;
+            while let Some(&off) = drop.get(d) {
+                crate::work::steps(1);
+                if off >= re {
+                    break;
+                }
+                if off >= start {
+                    cut += w;
+                }
+                d += 1;
+            }
+            start = re;
+            r.len -= cut.min(r.len);
+        }
+        let mut out = String::with_capacity(self.text.len() - drop.len() * w);
+        // The pieces between markers; marker `k` sits before piece `k + 1` and stays if matched.
+        for (k, piece) in self.text.split(OBJ).enumerate() {
+            if k > 0 && k <= keep {
+                out.push(OBJ);
+            }
+            out.push_str(piece);
+        }
+        self.text = out;
+        self.normalize();
+        self.touch();
     }
 
     /// Delete `a..b` (bytes). Objects inside are removed.
