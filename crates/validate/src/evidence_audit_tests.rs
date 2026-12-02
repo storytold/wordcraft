@@ -591,6 +591,37 @@ fn check_record_manifest(registry: &EvidenceRegistry, manifest: &BTreeMap<String
     violations
 }
 
+const GIT_OVERRIDE_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_SUPER_PREFIX",
+    "GIT_WORK_TREE",
+];
+
+fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir);
+    for var in GIT_OVERRIDE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 struct CheckoutIndex {
     root: PathBuf,
     tracked_files: HashSet<String>,
@@ -598,8 +629,7 @@ struct CheckoutIndex {
 
 impl CheckoutIndex {
     fn load(crate_root: &Path) -> Result<Self, String> {
-        let top = Command::new("git")
-            .current_dir(crate_root)
+        let top = git_command(crate_root)
             .args(["rev-parse", "--show-toplevel"])
             .output()
             .map_err(|e| format!("git rev-parse --show-toplevel failed: {e}"))?;
@@ -609,8 +639,7 @@ impl CheckoutIndex {
         let top_str = std::str::from_utf8(&top.stdout).map_err(|e| format!("non-UTF-8 git checkout path: {e}"))?.trim_end_matches(['\r', '\n']);
         let root = std::fs::canonicalize(Path::new(top_str)).map_err(|e| format!("failed to canonicalize git checkout root {top_str:?}: {e}"))?;
 
-        let ls =
-            Command::new("git").current_dir(&root).args(["ls-files", "-z", "--stage"]).output().map_err(|e| format!("git ls-files failed: {e}"))?;
+        let ls = git_command(&root).args(["ls-files", "-z", "--stage"]).output().map_err(|e| format!("git ls-files failed: {e}"))?;
         if !ls.status.success() {
             return Err(format!("git ls-files failed ({}): {}", ls.status, String::from_utf8_lossy(&ls.stderr).trim()));
         }
@@ -2298,17 +2327,42 @@ fn mutation_missing_fixture_path_is_rejected() {
     assert!(vs.iter().any(|v| v.invariant == "REG-FIXTURE"), "{vs:?}");
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_temp_dir(label: &str) -> TempDirGuard {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let dir = std::env::temp_dir().join(format!("wordcraft-validate-{label}-{}-{nanos}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDirGuard(dir)
+}
+
+fn run_test_git(repo_root: &Path, args: &[&str]) -> String {
+    let out = git_command(repo_root).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn init_temp_git_repo(repo_root: &Path) {
+    run_test_git(repo_root, &["init"]);
+    let reported_top = run_test_git(repo_root, &["rev-parse", "--show-toplevel"]);
+    let reported_root = std::fs::canonicalize(Path::new(reported_top.trim_end_matches(['\r', '\n']))).unwrap();
+    let expected_root = std::fs::canonicalize(repo_root).unwrap();
+    assert_eq!(reported_root, expected_root, "temporary git repo must resolve to its own root before staging");
+}
+
 #[test]
 fn mutation_anchored_fixture_requires_relative_tracked_checkout_path() {
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let sandbox = TempDirGuard(std::env::temp_dir().join(format!("wordcraft-validate-anchor-test-{}-{nanos}", std::process::id())));
+    let sandbox = unique_temp_dir("anchor-test");
     let repo_root = sandbox.0.join("repo");
     let crate_root = repo_root.join("crates/validate");
     let fixture_dir = crate_root.join("corpus/calibration");
@@ -2322,12 +2376,8 @@ fn mutation_anchored_fixture_requires_relative_tracked_checkout_path() {
     std::fs::write(&untracked, &source_bytes).unwrap();
     std::fs::write(&outside, &source_bytes).unwrap();
 
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git").current_dir(&repo_root).args(args).output().unwrap();
-        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-    };
-    run_git(&["init"]);
-    run_git(&["add", "crates/validate/corpus/calibration/01-not-zip.docx"]);
+    init_temp_git_repo(&repo_root);
+    run_test_git(&repo_root, &["add", "crates/validate/corpus/calibration/01-not-zip.docx"]);
 
     let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
     let prov = [ProvenanceEntry {
@@ -2366,12 +2416,15 @@ fn mutation_anchored_fixture_requires_relative_tracked_checkout_path() {
         std::os::unix::fs::symlink(&tracked, &untracked_link_to_tracked).unwrap();
         std::os::unix::fs::symlink(&tracked, &tracked_link_to_tracked).unwrap();
         std::os::unix::fs::symlink(&fixture_dir, &alias_dir).unwrap();
-        run_git(&[
-            "add",
-            "crates/validate/corpus/calibration/link-untracked.docx",
-            "crates/validate/corpus/calibration/link-outside.docx",
-            "crates/validate/corpus/calibration/tracked-link-to-tracked.docx",
-        ]);
+        run_test_git(
+            &repo_root,
+            &[
+                "add",
+                "crates/validate/corpus/calibration/link-untracked.docx",
+                "crates/validate/corpus/calibration/link-outside.docx",
+                "crates/validate/corpus/calibration/tracked-link-to-tracked.docx",
+            ],
+        );
         bad_paths.push(("tracked-symlink-to-untracked", "corpus/calibration/link-untracked.docx".into()));
         bad_paths.push(("tracked-symlink-to-outside", "corpus/calibration/link-outside.docx".into()));
         bad_paths.push(("untracked-symlink-to-tracked", "corpus/calibration/untracked-link-to-tracked.docx".into()));
@@ -2388,6 +2441,62 @@ fn mutation_anchored_fixture_requires_relative_tracked_checkout_path() {
         let grade_vs = check_grades(&grades, &prov, &reg, &[], &crate_root);
         assert!(grade_vs.iter().any(|v| v.invariant == "I1-INCOMPLETE-ATTESTATION"), "{label}: {grade_vs:?}");
     }
+}
+
+#[test]
+fn mutation_anchored_fixture_ignores_inherited_git_env_overrides() {
+    const CHILD_ENV: &str = "WORDCRAFT_VALIDATE_GIT_ENV_CHILD";
+
+    let cmd = git_command(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let removed: HashSet<&str> = cmd.get_envs().filter_map(|(k, v)| v.is_none().then(|| k.to_str()).flatten()).collect();
+    for required in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
+        assert!(removed.contains(required), "git_command must strip {required}");
+    }
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        for required in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
+            assert!(std::env::var_os(required).is_some(), "child test expects {required} to be poisoned");
+        }
+        let sandbox = unique_temp_dir("git-env-child");
+        let repo_root = sandbox.0.join("repo");
+        let crate_root = repo_root.join("crates/validate");
+        let fixture_dir = crate_root.join("corpus/calibration");
+        std::fs::create_dir_all(&fixture_dir).unwrap();
+
+        let source_bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/calibration/01-not-zip.docx")).unwrap();
+        std::fs::write(fixture_dir.join("01-not-zip.docx"), &source_bytes).unwrap();
+
+        init_temp_git_repo(&repo_root);
+        run_test_git(&repo_root, &["add", "crates/validate/corpus/calibration/01-not-zip.docx"]);
+
+        let base_reg = registry_subset(&["probe-adverse"]);
+        let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+        assert!(vs.is_empty(), "{vs:?}");
+        assert!(verified.verified_anchors.contains("probe-adverse"));
+        return;
+    }
+
+    let sandbox = unique_temp_dir("git-env-parent");
+    let poison_file = sandbox.0.join("not-a-git-dir");
+    std::fs::write(&poison_file, b"poison").unwrap();
+
+    let out = Command::new(std::env::current_exe().unwrap())
+        .env(CHILD_ENV, "1")
+        .env("GIT_DIR", &poison_file)
+        .env("GIT_WORK_TREE", &poison_file)
+        .env("GIT_INDEX_FILE", &poison_file)
+        .env("GIT_COMMON_DIR", &poison_file)
+        .env("GIT_OBJECT_DIRECTORY", &poison_file)
+        .args(["--exact", "evidence_audit_tests::mutation_anchored_fixture_ignores_inherited_git_env_overrides", "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child test failed under poisoned Git env ({}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
