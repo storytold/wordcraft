@@ -82,6 +82,7 @@ impl WordApp {
         self.info_editing = None;
         // Caches keyed by the revision alone: another document's revision can be the same number.
         self.status_counts = crate::window_ui::NOT_COUNTED;
+        self.chrome.status_words = None;
         self.previews.document_changed();
         // The Start screen's placeholder (#1129) goes once a document is open beside it.
         if let Some(placeholder) = self.no_document
@@ -340,7 +341,7 @@ mod tests {
         // The ribbon's stacked label breaks the line after "Switch".
         // A split button's main part runs its command; its arrow part, the inner node of the same name (the label
         // and chevron), opens the menu.
-        let at = h.query_all_by_label("Switch\nWindows").last().expect("the Switch Windows arrow").rect().center();
+        let at = h.query_all_by_label("Switch Windows options").next().expect("the Switch Windows arrow").rect().center();
         // Pressed the way a person does, so the framework opens the menu: the pointer rests a frame over the arrow, and
         // the press and the release are frames of their own (kittest's `click` sends all three in one).
         h.event(egui::Event::PointerMoved(at));
