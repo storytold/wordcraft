@@ -102,6 +102,13 @@ fn compare_accept_resolves_another_authors_preexisting_deletion() {
     assert_eq!(r["changes"], 0);
     assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
     assert_eq!(s.doc.body.len(), 2);
+    let pending = s.run("review.changes", &json!({})).unwrap();
+    assert_eq!(pending, json!([]), "compare result must have zero pending revisions: {pending}");
+    for (i, block) in s.doc.body.iter().enumerate() {
+        let para = block.as_para().unwrap();
+        assert!(para.runs.iter().all(|r| r.props.del.is_none()), "surviving paragraph {i} runs carry a deletion stamp: {:?}", para.runs);
+        assert_eq!(para.mark.del, None, "surviving paragraph {i} mark carries a deletion stamp");
+    }
     s.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
     assert_eq!(s.doc.body.len(), 2);
