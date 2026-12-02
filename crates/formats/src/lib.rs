@@ -105,6 +105,10 @@ pub fn export_with(ext: &str, doc: &Document, opts: &ExportOptions) -> Option<Re
     Some(out.map(|bytes| comments::append(&ext, doc, bytes)))
 }
 
+fn shared_section(page: &wordcraft_doc::SectionProps) -> craft_wordmodel::SectionProps {
+    wordcraft_docx::to_shared_section(page).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod test_log;
 #[cfg(test)]

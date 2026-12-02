@@ -2,13 +2,9 @@
 
 use wordcraft_doc::{Block, Document, SectionProps};
 
-pub use craft_markdown::{Refs, escape, parse, parse_inlines};
+use crate::shared_section;
 
-fn shared_section(page: &SectionProps) -> craft_wordmodel::SectionProps {
-    let mut d = Document::new();
-    d.last_section = page.clone();
-    wordcraft_docx::to_shared_model(&d).map(|s| s.last_section).unwrap_or_default()
-}
+pub use craft_markdown::{Refs, escape, parse, parse_inlines};
 
 pub fn import(text: &str) -> Document {
     wordcraft_docx::from_shared_model(craft_markdown::import(text)).unwrap_or_default()
