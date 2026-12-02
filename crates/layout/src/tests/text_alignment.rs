@@ -299,3 +299,35 @@ fn enclosures_and_ruby_move_with_their_text_under_text_alignment() {
         assert!((gap_auto - gap_top).abs() < 0.01, "the annotation moves with its text (ruby {ruby}): {gap_auto} vs {gap_top}");
     }
 }
+
+/// Text of one size has nothing to align against: the room "at least" spacing adds above it is
+/// not part of the extent the characters align in, so the line looks as it does without
+/// `w:textAlignment` (Word: Arial 10 pt at least 12.5 pt, centred).
+#[test]
+fn one_size_text_stays_on_the_baseline_in_a_line_taller_than_its_text() {
+    let with = |align: Option<TextAlignment>| {
+        let mut d = Document::from_text("Alpha beta");
+        let at = Pos::body(0, 0);
+        d.format_paragraphs(&at, &at, &|p: &mut ParaProps| {
+            p.space_before = Some(0.0);
+            p.space_after = Some(0.0);
+            p.line_spacing = Some(LineSpacing::AtLeast(40.0));
+            p.text_alignment = align;
+        })
+        .unwrap();
+        let l = lay(&d);
+        let (pl, _) = first_para(&l);
+        let line = pl.lines[0].clone();
+        let draws = display::page_display(&d, &l.pages[0], &Default::default());
+        let baselines: Vec<f32> =
+            draws.iter().filter_map(|it| if let display::Draw::Glyphs { glyphs, .. } = it { glyphs.first().map(|g| g.2) } else { None }).collect();
+        (line, baselines)
+    };
+    let (plain, plain_draws) = with(None);
+    assert!(plain.height > plain.text_asc + plain.text_desc + 1.0, "the line has room above its text: {plain:?}");
+    for align in [TextAlignment::Top, TextAlignment::Center, TextAlignment::Bottom] {
+        let (line, draws) = with(Some(align));
+        assert!((line.c0..line.c1).all(|k| line.shift_at(k).abs() < 0.01), "{align:?}: {:?}", line.shifts);
+        assert!(!draws.is_empty() && draws == plain_draws, "{align:?}: glyphs at {draws:?}, without alignment at {plain_draws:?}");
+    }
+}

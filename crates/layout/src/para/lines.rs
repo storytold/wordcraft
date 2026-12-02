@@ -584,8 +584,11 @@ impl<'e> Breaker<'e> {
     /// Each cluster's baseline shift under the paragraph's `w:textAlignment` (ECMA-376 §17.3.1.39),
     /// for the clusters `c0..c1` of a line measured as `v`. A character's box runs from its ascent
     /// above its baseline to its descent below it (a picture's rises its height from the baseline).
-    /// `Top` puts each box's top on the line's top, `Bottom` its bottom on the line's bottom, and
-    /// `Center` its middle on the line's middle. Empty when the characters stay on the baseline.
+    /// The boxes align within the line's text extent (its tallest ascent to its deepest descent),
+    /// not the room line spacing adds: `Top` puts each box's top on the extent's top, `Bottom` its
+    /// bottom on the extent's bottom, and `Center` its middle on the extent's middle, so text of one
+    /// size stays on the baseline. Word, Arial 10 pt at "at least" 12.5 pt with `w:textAlignment`
+    /// centre: the lines sit where they do without it. Empty when the characters stay on the baseline.
     fn text_shifts(&self, pl: &ParaLayout, (c0, c1): (usize, usize), v: &Measure) -> Vec<f32> {
         let align = self.rp.text_alignment;
         if matches!(align, TextAlignment::Auto | TextAlignment::Baseline) {
@@ -609,10 +612,11 @@ impl<'e> Breaker<'e> {
                     let (a, d) = st.line_extent();
                     (a.max(c.obj_h + st.shift), d)
                 };
+                let (top, bottom) = (base - v.text_asc, base + v.text_desc);
                 let at = match align {
-                    TextAlignment::Top => a,
-                    TextAlignment::Bottom => v.height - d,
-                    TextAlignment::Center => (v.height - a - d) / 2.0 + a,
+                    TextAlignment::Top => top + a,
+                    TextAlignment::Bottom => bottom - d,
+                    TextAlignment::Center => (top + bottom + a - d) / 2.0,
                     TextAlignment::Auto | TextAlignment::Baseline => base,
                 };
                 at - base
