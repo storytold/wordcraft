@@ -839,9 +839,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.content_types*3,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
+        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 56 part-role and declaration-form combinations, 47 with an adverse outcome and 9 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships and diagram layout, colors, and quickStyle parts in the internal entity and ATTLIST forms, and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured and remain Warning with ByConstruction evidence under the general unmeasured rule), XHTML altChunk in external identifier form without an internal subset, and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -867,7 +867,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     || rels_owner
                         .as_ref()
                         .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
-                || (form == ExternalOnly
+                || (matches!(form, ExternalOnly(_))
                     && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
                     && alt_chunk_targets
                         .get_or_insert_with(|| relationship_targets(pkg, "aFChunk"))
@@ -883,32 +883,32 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             };
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
-                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => internal_form,
-                (InternalEntity | InternalAttlist, Some(owner)) => {
+                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
+                (_, Some(owner)) if has_unique_rels_owner(pkg, owner) => {
                     let content_type = pkg.content_types.of(owner);
-                    (form == InternalEntity && is_main_document(owner, content_type))
+                    (form != InternalAttlist && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
                         || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || (form == InternalEntity
-                            && matches!(
-                                content_type,
-                                Some(
-                                    package::HEADER_CONTENT_TYPE
-                                        | package::FOOTER_CONTENT_TYPE
-                                        | package::ENDNOTES_CONTENT_TYPE
-                                        | package::COMMENTS_CONTENT_TYPE
-                                )
-                            ))
+                        || matches!(
+                            content_type,
+                            Some(
+                                package::HEADER_CONTENT_TYPE
+                                    | package::FOOTER_CONTENT_TYPE
+                                    | package::ENDNOTES_CONTENT_TYPE
+                                    | package::COMMENTS_CONTENT_TYPE
+                            )
+                        )
+                        || (matches!(form, ExternalOnly(_))
+                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
                 }
-                (ExternalOnly, Some(_)) => false,
+                (_, Some(_)) => false,
                 (_, None) => {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
                         || is_measured_adverse_doctype(form, content_type)
-                        || (form == InternalEntity
-                            && custom_xml_targets
-                                .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                                .contains(entry.name.to_ascii_lowercase().as_str()))
+                        || custom_xml_targets
+                            .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
+                            .contains(entry.name.to_ascii_lowercase().as_str())
                 }
             };
             if is_measured_adverse {
@@ -920,8 +920,47 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
-/// The adverse non-relationships roles in the isolated, closure, and forms probe series.
+/// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
+/// archive entry-identity and duplicate discovery.
+fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
+        scope: "relationships owner part identity; requires complete archive entry-identity and duplicate discovery and an observed entry with no duplicate or case-colliding archive record";
+        loss: "archive entry cap, raw central-directory record cap, or unreadable entry with unrecoverable identity";
+        fallback: "incomplete discovery or absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
+        package_loss: "independent";
+    }
+
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
+        return false;
+    }
+    let owner = owner.trim_start_matches('/');
+    let Resolution::One(_) = canonical_entry(pkg, owner) else {
+        return false;
+    };
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(owner)) {
+        return false;
+    }
+    let mut matched = 0usize;
+    for entry in &pkg.entries {
+        if !entry.is_dir && entry.name.eq_ignore_ascii_case(owner) {
+            matched += 1;
+            if matched > 1 {
+                return false;
+            }
+        }
+    }
+    matched == 1
+}
+
+/// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
 fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
+    use scan::{DoctypeForm, ExternalIdSyntax};
+
+    if form == DoctypeForm::Other {
+        return false;
+    }
     // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
     if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
         return true;
@@ -932,10 +971,8 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::FONT_TABLE_CONTENT_TYPE
             | package::THEME_CONTENT_TYPE
             | package::NUMBERING_CONTENT_TYPE
-            | "application/vnd.ms-word.stylesWithEffects+xml",
-        ) => true,
-        Some(
-            package::HEADER_CONTENT_TYPE
+            | "application/vnd.ms-word.stylesWithEffects+xml"
+            | package::HEADER_CONTENT_TYPE
             | package::FOOTER_CONTENT_TYPE
             | package::FOOTNOTES_CONTENT_TYPE
             | package::ENDNOTES_CONTENT_TYPE
@@ -946,10 +983,13 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::COMMENTS_IDS_CONTENT_TYPE
             | package::PEOPLE_CONTENT_TYPE
             | "application/vnd.openxmlformats-package.core-properties+xml"
-            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
-            | "application/vnd.ms-office.classificationlabels+xml"
-            | "application/vnd.ms-office.webextension+xml",
-        ) => form == scan::DoctypeForm::InternalEntity,
+            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+        ) => true,
+        // Batch 3 (#7735, 2026-11-28): external PUBLIC is tolerated on both Windows and web for
+        // classification labels and web extensions, while external SYSTEM is refused on web.
+        Some("application/vnd.ms-office.classificationlabels+xml" | "application/vnd.ms-office.webextension+xml") => {
+            matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::ExternalOnly(ExternalIdSyntax::System))
+        }
         _ => false,
     }
 }
@@ -8755,6 +8795,109 @@ mod budget_tests {
             "the duplicate must still be reported under a generous budget: {:?}",
             full.findings
         );
+    }
+
+    /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
+    /// Error/Observed evidence for relationships-part XML-DOCTYPE findings, even when one header
+    /// entry is visible in the examined prefix.
+    #[test]
+    fn xml_doctype_incomplete_discovery_rels_owner_grades_warning_by_construction() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let header = format!(r#"<w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let header_rels = br#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        fn doctype_finding(report: &Report) -> &Finding {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/header1.xml.rels"))
+                .unwrap_or_else(|| panic!("expected XML-DOCTYPE on header1.xml.rels: {report:?}"))
+        }
+
+        // Case 1: entry-count cap (`entries_truncated = true`) leaves a sixth entry unexamined
+        // while one header entry and its rels sit inside the examined prefix.
+        let truncated_entries_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct.clone()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/header1.xml", header.clone()),
+            ("word/_rels/header1.xml.rels", header_rels.clone()),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 5, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Incomplete, "entry-capped package should be Incomplete: {capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.contains("only the first 5 were examined")),
+            "expected entry-truncation coverage note: {:?}",
+            capped.coverage_notes
+        );
+        let finding = doctype_finding(&capped);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: the same package under complete discovery grades Error/Observed.
+        let full = validate_bytes_limited(&truncated_entries_zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Fail, "complete discovery control should Fail: {full:?}");
+        let finding = doctype_finding(&full);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
+        // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
+        // pushes raw directory records from 6 to 7.
+        let truncated_dir_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels.clone()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 6, ..Limits::default() });
+        assert!(
+            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_dir.coverage_notes
+        );
+        let finding = doctype_finding(&capped_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: with complete central-directory discovery, the duplicate is unrelated (`word/pad.xml`),
+        // so `word/header1.xml` is uniquely resolved and grades Error/Observed.
+        let full_dir = validate_bytes_limited(&truncated_dir_zip, Limits::default());
+        assert_eq!(full_dir.verdict, Verdict::Fail, "complete directory control should Fail: {full_dir:?}");
+        let finding = doctype_finding(&full_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
+        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
+        let hidden_dup_header_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels),
+                ("word/xeader1.xml", header),
+            ]),
+            b"word/xeader1.xml",
+            b"word/header1.xml",
+        );
+        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 5, ..Limits::default() });
+        assert!(
+            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_hidden.coverage_notes
+        );
+        let finding = doctype_finding(&capped_hidden);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]

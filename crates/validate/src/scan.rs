@@ -863,10 +863,16 @@ pub(crate) fn decoded_prefix(bytes: &[u8]) -> Option<Cow<'_, str>> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalIdSyntax {
+    System,
+    Public,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DoctypeForm {
     InternalEntity,
     InternalAttlist,
-    ExternalOnly,
+    ExternalOnly(ExternalIdSyntax),
     Other,
 }
 
@@ -904,28 +910,28 @@ fn doctype_form(decl: &str) -> DoctypeForm {
     let tail = decl[root_end..].trim_start_matches(xml_space);
     if let Some(subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         internal_subset_form(subset)
-    } else if external_id_only(tail) {
-        DoctypeForm::ExternalOnly
+    } else if let Some(syntax) = external_id_only(tail) {
+        DoctypeForm::ExternalOnly(syntax)
     } else {
         DoctypeForm::Other
     }
 }
 
-fn external_id_only(tail: &str) -> bool {
-    let Some((keyword, literals)) = tail.split_once(xml_space) else { return false };
+fn external_id_only(tail: &str) -> Option<ExternalIdSyntax> {
+    let (keyword, literals) = tail.split_once(xml_space)?;
     let literals = literals.trim_start_matches(xml_space);
-    let system_literal = match keyword {
-        "SYSTEM" => literals,
+    let (syntax, system_literal) = match keyword {
+        "SYSTEM" => (ExternalIdSyntax::System, literals),
         "PUBLIC" => {
-            let Some((_, rest)) = split_quoted_literal(literals) else { return false };
+            let (_, rest) = split_quoted_literal(literals)?;
             if !rest.starts_with(xml_space) {
-                return false;
+                return None;
             }
-            rest.trim_start_matches(xml_space)
+            (ExternalIdSyntax::Public, rest.trim_start_matches(xml_space))
         }
-        _ => return false,
+        _ => return None,
     };
-    split_quoted_literal(system_literal).is_some_and(|(_, rest)| rest.trim_matches(xml_space).is_empty())
+    split_quoted_literal(system_literal).is_some_and(|(_, rest)| rest.trim_matches(xml_space).is_empty()).then_some(syntax)
 }
 
 /// Recognize the measured forms from top-level declarations, skipping comments and PIs.
