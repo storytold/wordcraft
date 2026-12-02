@@ -1,10 +1,13 @@
-use super::*;
+use super::{
+    Align, Block, Border, Borders, CharProps, CmdError, CmdResult, InlineObject, Paragraph, PartKind, Selection, Session, StoryRef, Table, Value,
+    json, p, para_block,
+};
 
 /// The header (or footer) of the caret's section in the slot the caret's page uses (first page,
 /// even page or the default), made when there is none: with Different First Page on, a header
 /// inserted on page 1 is the one page 1 shows (#2826).
 pub(super) fn hf_part(s: &mut Session, header: bool) -> u32 {
-    let block = s.sel.focus.path.0.first().copied().unwrap_or(0) as usize;
+    let block = crate::cmd::page::section_end_of_focus(s);
     let layout = s.layout();
     let page = if s.sel.focus.story == StoryRef::Body { layout.page_of(&s.sel.focus) } else { Some(s.page_hint) };
     let slot = page.and_then(|pg| layout.pages.get(pg)).map(|pg| pg.hf_slot).unwrap_or_default();
@@ -95,15 +98,12 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     let shown = match page {
         Some(page) => shown_hf(s, page, header)?,
         None => {
-            let block = s.sel.focus.path.0.first().copied().unwrap_or(0) as usize;
-            let set = s
-                .doc
-                .sections()
-                .into_iter()
-                .find(|(end, _)| block <= *end)
-                .or_else(|| s.doc.sections().pop())
-                .map(|(_, sp)| if header { sp.headers.default } else { sp.footers.default });
-            set.flatten().filter(|id| s.doc.parts.contains_key(id))
+            // The caret's section's own, else the one it is linked to from a section before it, as
+            // layout shows it (#3639): editing that one keeps the link.
+            let section = crate::cmd::page::hf_section_of_focus(s);
+            let sections = s.doc.sections();
+            let set = sections.iter().take(section + 1).rev().find_map(|(_, sp)| if header { sp.headers.default } else { sp.footers.default });
+            set.filter(|id| s.doc.parts.contains_key(id))
         }
     };
     let Some(id) = shown else {

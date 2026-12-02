@@ -2,7 +2,7 @@ use super::autoformat::{
     EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, typing_options,
 };
 use super::unicode::ins_char;
-use super::*;
+use super::{CmdError, CmdResult, NumRef, Pos, Selection, Session, Value, delete_selection, sel_result, split_para, type_text};
 
 /// Exact sample-text formulas; bounded counts keep typed input from allocating without limit.
 fn sample_text(s: &Session) -> Option<String> {
@@ -58,8 +58,9 @@ fn sample_text(s: &Session) -> Option<String> {
 
 /// `text.newParagraph`: Enter, unless the selection is in a control that takes no paragraph break.
 pub(super) fn new_paragraph(s: &mut Session, _: &Value) -> CmdResult {
-    // Enter in a one-line plain text control (or a check box or list) does nothing, as in Word.
-    if crate::cmd::controls::refuses_paragraph(s) {
+    // Enter in a one-line plain text control (or a check box or list), or on a selected picture or
+    // shape, does nothing, as in Word (#4126).
+    if crate::cmd::controls::refuses_paragraph(s) || crate::cmd::objects::object_selection(s).is_some() {
         return sel_result(s);
     }
     enter(s, true)?;
