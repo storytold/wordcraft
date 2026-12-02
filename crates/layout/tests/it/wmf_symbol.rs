@@ -10,6 +10,42 @@ fn fixed_fonts() {
     assert!(FontDb::init_test_fonts(), "this integration process must initialize the pinned fonts first");
 }
 
+/// A runtime-only fixture derived from the bundled OFL Source Sans 3 font.
+/// Give the known Symbol alias its own raw-code glyph, distinct from its Unicode glyph.
+/// The format-12 cmap layout follows the public OpenType cmap specification.
+fn named_symbol_fixture(raw: u32, unicode: u32) -> Vec<u8> {
+    let mut data = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").to_vec();
+    for (from, to) in [
+        ("Source Sans 3".as_bytes().to_vec(), "Symbol (PCL6)".as_bytes().to_vec()),
+        ("Source Sans 3".encode_utf16().flat_map(u16::to_be_bytes).collect(), "Symbol (PCL6)".encode_utf16().flat_map(u16::to_be_bytes).collect()),
+    ] {
+        assert_eq!(from.len(), to.len());
+        let mut at = 0;
+        while let Some(found) = data[at..].windows(from.len()).position(|part| part == from) {
+            let start = at + found;
+            data[start..start + to.len()].copy_from_slice(&to);
+            at = start + to.len();
+        }
+    }
+    let mut cmap: Vec<u8> = [0u16, 1, 3, 10].into_iter().flat_map(u16::to_be_bytes).collect();
+    cmap.extend(12u32.to_be_bytes());
+    cmap.extend([12u16, 0].into_iter().flat_map(u16::to_be_bytes));
+    cmap.extend([52u32, 0, 3].into_iter().flat_map(u32::to_be_bytes));
+    for (code, glyph) in [(0xE5u32, raw), (0x2211, unicode), (0xF0E5, raw)] {
+        cmap.extend([code, code, glyph].into_iter().flat_map(u32::to_be_bytes));
+    }
+    let tables = u16::from_be_bytes(data[4..6].try_into().unwrap());
+    let record = (0..usize::from(tables)).map(|i| 12 + 16 * i).find(|&i| data[i..i + 4] == *b"cmap").unwrap();
+    while !data.len().is_multiple_of(4) {
+        data.push(0);
+    }
+    let offset = data.len() as u32;
+    data[record + 8..record + 12].copy_from_slice(&offset.to_be_bytes());
+    data[record + 12..record + 16].copy_from_slice(&(cmap.len() as u32).to_be_bytes());
+    data.extend(cmap);
+    data
+}
+
 fn record(function: u16, data: &[u8]) -> Vec<u8> {
     let mut data = data.to_vec();
     if data.len() % 2 != 0 {
@@ -107,6 +143,34 @@ fn symbol_parenthesis_pieces_choose_a_covering_fallback_face() {
     let expected = shape(&face, &t.text, &[], |c| wordcraft_doc::symbol_fonts::symbol_char("Symbol", c).unwrap_or(c));
     assert_eq!(actual, expected);
     assert_eq!(actual.iter().map(|g| g.cluster).collect::<Vec<_>>(), t.text.char_indices().map(|(i, _)| i).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_named_symbol_faces_raw_glyph_survives_an_unmapped_code() {
+    fixed_fonts();
+    let db = FontDb::global();
+    let base = db.face("Source Sans 3", "Regular");
+    let (raw, unicode) = (base.glyph_for('A'), base.glyph_for('∑'));
+    assert_ne!(raw, 0);
+    assert_ne!(unicode, 0);
+    assert_ne!(raw, unicode, "the fixture must distinguish the font's own encoding from Unicode");
+    assert_eq!(db.add_font(named_symbol_fixture(raw, unicode)), 1);
+    let resolved = wordcraft_fonts::word::resolve("Symbol (PCL6)", false, false);
+    assert!(!resolved.substituted);
+    assert_eq!(resolved.face.glyph_for('\u{F0E5}'), raw);
+    assert_eq!(resolved.face.glyph_for('∑'), unicode);
+    assert!(!resolved.face.covers('\u{F080}'));
+    let mut t = text(&wmf("Symbol (PCL6)", 2, &[0xE5, 0x80], &[17, 19]));
+    for stored in ["\u{F0E5}\u{F080}", "\u{00E5}\u{F080}"] {
+        t.text = stored.into();
+        let (face, shaped) = metafile_text_run(&t);
+        assert_eq!(face.id(), resolved.face.id(), "keep the genuine named face");
+        assert_eq!(shaped.iter().map(|g| g.gid).collect::<Vec<_>>(), vec![raw, 0], "keep its own raw glyph, not its different Unicode glyph");
+        assert_eq!(shaped.iter().map(|g| g.cluster).collect::<Vec<_>>(), t.text.char_indices().map(|(i, _)| i).collect::<Vec<_>>());
+        let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
+        let placed = layout_metafile_text(&t, face.upem, face.ascent, face.descent, &glyphs).unwrap();
+        assert_eq!(placed.glyphs.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0.0, 17.0]);
+    }
 }
 
 #[test]

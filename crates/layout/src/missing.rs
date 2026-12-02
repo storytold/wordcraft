@@ -169,10 +169,12 @@ pub fn metafile_text_run(t: &craft_metafile::Text) -> (wordcraft_fonts::FaceRef,
         return (face, wordcraft_fonts::shape(&face, &t.text, &[], own));
     }
     let shown: Vec<char> = t.text.chars().map(unicode).filter(|c| !private(*c)).collect();
-    // A named font's own private glyph cannot move to another face. Unmapped
-    // codes it cannot draw must not prevent fallback for the recognized portion.
-    let owns_private = !resolved.substituted && t.text.chars().any(|c| private(unicode(c)) && resolved.face.covers(c));
-    if !shown.is_empty() && !owns_private {
+    // A named font's own encoded glyph must not be translated or moved to another
+    // face, even when that code also has a public Unicode equivalent. Unmapped
+    // codes without an owned glyph must not prevent fallback for recognized ones.
+    let owns_codes = !resolved.substituted
+        && t.text.chars().any(|c| resolved.face.covers(c) && (private(c) || wordcraft_doc::symbol_fonts::symbol_char(family, c).is_some()));
+    if !shown.is_empty() && !owns_codes {
         if shown.iter().all(|c| face.covers(*c)) {
             return (face, shape_metafile_symbols(face, &t.text, unicode, |c| private(unicode(c))));
         }
