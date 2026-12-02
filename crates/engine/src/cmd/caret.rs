@@ -1,7 +1,7 @@
 //! Caret movement and selection.
 
 use serde_json::Value;
-use wordcraft_doc::{Pos, StoryRef};
+use wordcraft_doc::{Paragraph, Pos, StoryRef};
 use wordcraft_layout::ViewMode;
 
 use super::{parse_pos, sel_result};
@@ -153,11 +153,35 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     sel_result(s)
 }
 
+/// The two ends of a hidden deletion share a caret position. Cross the hidden
+/// span before taking the normal grapheme step, including adjacent deletions.
+fn hidden_deletion_edge(para: &Paragraph, mut off: usize, is_left: bool) -> usize {
+    let deleted = para.deleted_ranges();
+    if is_left {
+        for range in deleted.into_iter().rev() {
+            if range.start < off && off <= range.end {
+                off = range.start;
+            }
+        }
+    } else {
+        for range in deleted {
+            if range.contains(&off) {
+                off = range.end;
+            }
+        }
+    }
+    off
+}
+
 fn left(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off > 0
-    {
-        return Pos { off: para.prev_boundary(p.off), ..p.clone() };
+    if let Some(para) = s.doc.para_at(p) {
+        let mut off = p.off;
+        if off > 0 && !s.view.show_markup {
+            off = hidden_deletion_edge(para, off, true);
+        }
+        if off > 0 {
+            return Pos { off: para.prev_boundary(off), ..p.clone() };
+        }
     }
     match s.doc.prev_para(p.story, &p.path) {
         Some(q) => {
@@ -169,10 +193,14 @@ fn left(s: &mut Session, p: &Pos) -> Pos {
 }
 
 fn right(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off < para.len()
-    {
-        return Pos { off: para.next_boundary(p.off), ..p.clone() };
+    if let Some(para) = s.doc.para_at(p) {
+        let mut off = p.off;
+        if off < para.len() && !s.view.show_markup {
+            off = hidden_deletion_edge(para, off, false);
+        }
+        if off < para.len() {
+            return Pos { off: para.next_boundary(off), ..p.clone() };
+        }
     }
     match s.doc.next_para(p.story, &p.path) {
         Some(q) => Pos { story: p.story, path: q, off: 0 },
