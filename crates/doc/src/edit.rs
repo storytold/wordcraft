@@ -444,7 +444,7 @@ fn restyle_block(b: &mut Block, from: &str, to: &Option<String>, depth: usize) -
 }
 
 /// What an adoption is for: a paste (or insert) of another document, its styles kept or not, or
-/// Compare's adoption of another version of this document ([`Document::adopt_compared`]).
+/// Compare's relinking of another version of this document ([`Document::relink_compared`]).
 #[derive(Clone, Copy, PartialEq)]
 enum Adopt {
     Paste { keep_styles: bool },
@@ -572,6 +572,8 @@ struct Relink<'a> {
     revs: u32,
     styles: &'a BTreeMap<String, String>,
     default_style: Option<&'a str>,
+    /// Note references keep the ids they have (Compare pairs the notes itself).
+    keep_notes: bool,
 }
 
 impl Relink<'_> {
@@ -689,7 +691,7 @@ impl Relink<'_> {
                 }
             }
             InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => children.iter_mut().for_each(|c| self.object(&mut c.obj, depth + 1)),
-            InlineObject::NoteRef { id, .. } => map(self.notes, id),
+            InlineObject::NoteRef { id, .. } if !self.keep_notes => map(self.notes, id),
             InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => map(self.comments, id),
             InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id } => *id = id.saturating_add(self.perms),
             _ => {}
@@ -760,6 +762,20 @@ fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
     });
 }
 
+/// Remaps media references across `blocks` and any text box stories in `parts`.
+fn remap_media_in(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, map: &BTreeMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    for b in blocks {
+        remap_media_block(b, map);
+    }
+    for part in parts.values_mut() {
+        for b in &mut part.blocks {
+            remap_media_block(Arc::make_mut(b), map);
+        }
+    }
+}
 /// Visit `(index, item)` in forward (`!last`) or reverse (`last`) order, returning the first `Some`.
 fn find_in_slice<T>(slice: &[T], last: bool, mut f: impl FnMut(usize, &T) -> Option<Path>) -> Option<Path> {
     if last { slice.iter().enumerate().rev().find_map(|(i, x)| f(i, x)) } else { slice.iter().enumerate().find_map(|(i, x)| f(i, x)) }
@@ -801,7 +817,6 @@ fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> P
     }
     p
 }
-
 impl Document {
     /// Convert notes between footnotes and endnotes: footnotes (`foot`) become endnotes and
     /// endnotes (`end`) footnotes, both at once to swap them. Each note's kind changes, as do its
@@ -1308,17 +1323,22 @@ impl Document {
         self.adopt_in(src, Adopt::Paste { keep_styles }, &mut 0)
     }
 
-    /// Another version of this document, adopted for Compare: its body's blocks, relinked to
-    /// this document exactly as [`Self::adopt`] relinks them (media, lists, notes, comments,
-    /// tracked changes, text boxes and the references inside their stories), so the comparison
-    /// and its result see one document's ids. Two versions share most of their definitions, so
-    /// what both define alike stays one: a style whose id we have keeps it unless the other
-    /// version defines it differently (then it comes along under a new id, as with
-    /// `keep_styles`, if its content uses it), and a list defined alike under the same id is
-    /// the same list. Media with the same bytes is shared ([`Self::add_media`]).
-    pub fn adopt_compared(&mut self, src: Document) -> Vec<Block> {
-        let frag = self.adopt_in(src, Adopt::Compare, &mut 0);
-        self.adopt_fragment(&frag)
+    /// Another version of this document, relinked in place for Compare, whose own adoption
+    /// brings the media, notes and text box stories of its body across: `revised`'s body and
+    /// text box stories come back referring to this document's styles, lists, comments and
+    /// revisions, so the comparison and its result see one document's ids. Two versions share
+    /// most of their definitions, so what both define alike stays one: a style whose id we
+    /// have keeps it unless the other version defines it differently (then it comes along
+    /// under a new id, if its content uses it), and a list defined alike under the same id is
+    /// the same list. Its comments (and their stories) are adopted under new ids, and its
+    /// revisions follow ours, its tracked changes renumbered to match. Media keys and note
+    /// references are left as they are, and so are its note stories (relinked by the caller).
+    pub fn relink_compared(&mut self, revised: &mut Document) {
+        let frag = self.adopt_in(revised.clone(), Adopt::Compare, &mut 0);
+        revised.body = frag.blocks.into_iter().map(Arc::new).collect();
+        for (id, part) in frag.parts {
+            revised.parts.insert(id, part);
+        }
     }
 
     /// [`Self::adopt_with`], its permission range ids from at least `perms` on (and past ours);
@@ -1332,7 +1352,7 @@ impl Document {
             Arc::make_mut(&mut src.styles).upsert(crate::styles::Style { id: "Normal".into(), name: "Normal".into(), ..Default::default() });
         }
         // The styles that come along under a new id: with `keep_styles` every one whose id we
-        // have; for Compare the ones defined differently (see `Self::adopt_compared`).
+        // have; for Compare the ones defined differently (see `Self::relink_compared`).
         let rename: std::collections::HashSet<String> = if keep_styles {
             src.styles.styles.iter().filter(|st| self.styles.get(&st.id).is_some()).map(|st| st.id.clone()).collect()
         } else if compare {
@@ -1363,30 +1383,12 @@ impl Document {
             }
         };
         let mut media = BTreeMap::new();
-        // Compare imports only the media the compared content references (the body and the
-        // note, comment and text-box stories adopted below): unreferenced media in parts the
-        // comparison never looks at (headers, footers) stays out of the result, and an
-        // extensionless key falls back to "bin", as the compare adoption has always done.
-        // Other modes adopt the whole of the source's media, as before.
-        let referenced: BTreeMap<String, Arc<Vec<u8>>> = if compare {
-            let blocks: Vec<Block> = src
-                .body
-                .iter()
-                .map(|b| (**b).clone())
-                .chain(
-                    src.parts
-                        .values()
-                        .filter(|p| matches!(p.kind, PartKind::Footnote | PartKind::Endnote | PartKind::Comment | PartKind::TextBox))
-                        .flat_map(|p| p.blocks.iter().map(|b| (**b).clone())),
-                )
-                .collect();
-            src.media_of_blocks(&blocks)
-        } else {
-            src.media.clone()
-        };
-        for (key, data) in &referenced {
-            let ext = key.rsplit_once('.').map(|(_, e)| e).unwrap_or(if compare { "bin" } else { "png" });
-            media.insert(key.clone(), self.add_media(data.to_vec(), ext));
+        // Compare brings no media: its own adoption imports what the result references.
+        if !compare {
+            for (key, data) in &src.media {
+                let ext = key.rsplit_once('.').map(|(_, e)| e).unwrap_or("png");
+                media.insert(key.clone(), self.add_media(data.to_vec(), ext));
+            }
         }
         let next_abs = self.numbering.abstracts.iter().map(|a| a.id.saturating_add(1)).max().unwrap_or(0);
         let mut abs_map = BTreeMap::new();
@@ -1466,7 +1468,7 @@ impl Document {
         // Notes and comments get stories (and comments ids) of their own here; their text is
         // relinked below, once every new id is known.
         let mut notes = BTreeMap::new();
-        for (id, part) in src.parts.iter().filter(|(_, p)| matches!(p.kind, PartKind::Footnote | PartKind::Endnote)) {
+        for (id, part) in src.parts.iter().filter(|(_, p)| !compare && matches!(p.kind, PartKind::Footnote | PartKind::Endnote)) {
             notes.insert(*id, self.add_part(part.kind, Vec::new()));
         }
         let mut comments = BTreeMap::new();
@@ -1493,6 +1495,7 @@ impl Document {
             revs: u32::try_from(src.revisions.len()).unwrap_or(u32::MAX),
             styles: &renamed,
             default_style: default_style.as_deref(),
+            keep_notes: compare,
         };
         let mut parts = boxes.clone();
         for part in parts.values_mut() {
@@ -1815,13 +1818,41 @@ impl Document {
         Some(id)
     }
 
-    /// The blocks of `frag`, a fragment of another document, with every text box given a new
-    /// story of its own here copied from the fragment's parts (as a paste does), to place them
-    /// in this document; a box the fragment has no story for keeps none.
+    /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
+    /// existing entry under the same key.
+    fn adopt_media(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>) -> BTreeMap<String, String> {
+        let mut media_remap = BTreeMap::new();
+        for (k, v) in media {
+            if let Some(existing) = self.media.get(k) {
+                if existing.as_slice() != v.as_slice() {
+                    let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
+                    let new_key = self.add_media((**v).clone(), ext);
+                    media_remap.insert(k.clone(), new_key);
+                }
+            } else {
+                self.media.insert(k.clone(), v.clone());
+            }
+        }
+        media_remap
+    }
+
+    /// The blocks of `frag`, a fragment of another document, with its media copied (remapping
+    /// conflicting keys) and every text box given a new story of its own here copied from the
+    /// fragment's parts (as a paste does), to place them in this document; a box the fragment
+    /// has no story for keeps none.
     pub fn adopt_fragment(&mut self, frag: &Fragment) -> Vec<Block> {
+        let media_remap = self.adopt_media(&frag.media);
         let mut blocks = frag.blocks.clone();
+        let mut remapped_parts;
+        let parts = if media_remap.is_empty() {
+            &frag.parts
+        } else {
+            remapped_parts = frag.parts.clone();
+            remap_media_in(&mut blocks, &mut remapped_parts, &media_remap);
+            &remapped_parts
+        };
         let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
-        self.adopt_text_boxes(&mut blocks, &frag.parts, 0, &mut budget);
+        self.adopt_text_boxes(&mut blocks, parts, 0, &mut budget);
         if budget.skipped > 0 {
             log::warn!(
                 "{} text boxes are left empty; their stories are past what one copy brings ({MAX_PASTED_BOXES} stories, {MAX_PASTED_BOX_BYTES} bytes)",
@@ -1833,18 +1864,7 @@ impl Document {
 
     /// Insert a fragment at `pos`; returns the position after the pasted content.
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        let mut media_remap = BTreeMap::new();
-        for (k, v) in &frag.media {
-            if let Some(existing) = self.media.get(k) {
-                if existing.as_slice() != v.as_slice() {
-                    let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
-                    let new_key = self.add_media((**v).clone(), ext);
-                    media_remap.insert(k.clone(), new_key);
-                }
-            } else {
-                self.media.insert(k.clone(), v.clone());
-            }
-        }
+        let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
         let mut blocks = Vec::with_capacity(frag.blocks.len());
@@ -1861,16 +1881,7 @@ impl Document {
         let table_para = table_style_para(self, pos);
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
-        if !media_remap.is_empty() {
-            for b in &mut blocks {
-                remap_media_block(b, &media_remap);
-            }
-            for part in parts.values_mut() {
-                for b in &mut part.blocks {
-                    remap_media_block(Arc::make_mut(b), &media_remap);
-                }
-            }
-        }
+        remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
         self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
