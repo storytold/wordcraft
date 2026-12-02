@@ -160,6 +160,9 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 - 2026-11-25: Review › Comments › Delete is a split button whose menu has Delete, Delete All Comments in Document and Delete All Resolved Comments, which deletes each resolved comment with its replies and keeps the open ones (`review.deleteComment {"resolved": true}`, #7818). Readiness estimates unchanged.
 
 - 2026-11-24: Pasting a plain table over selected cells overwrites from the selection's top-left, even when the copy is wider than the selection (#6742).
+
+- 2026-11-21: Ported File transitions and ribbon hover lighting onto the shared craft-libs shell/ribbon after #7101. Dense screen compositions settle instead of caching an incomplete reversal frame. System reduced motion disables the app's travel effects. Readiness unchanged.
+
 - 2026-11-21: Layout: strict column balancing measures a kept paragraph again in each candidate column, so a float in one column does not make the paragraph skip another where it fits (#6821). Readiness estimates unchanged.
 
 - 2026-11-20: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (shared rule 18, #7124); without them it stops with an error naming the two flags, where it used to serve with access to every file the user can reach. `mcp --connect` is refused until the desktop app confines its control channel to the same roots (#3695, #5819). The help, `docs/mcp.md`, the README and `AGENTS.md` pass both roots in every example.
@@ -174,6 +177,7 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 - 2026-11-17: DOCX charts keep each series' fill, line, markers, smooth lines, data labels and number format, and each axis's title, bounds, number format, gridlines, labels and line, through an open and a save; a vertical axis title is drawn turned. Change Chart Type between a pie or doughnut chart and another type gives the value axis the new type's gridlines and axis line unless it was changed. Picture frame shapes open as rectangles, and a gutter set at the top (`w:gutterAtTop`) is kept on save; layout does not move the gutter to the top. Readiness unchanged.
 - 2026-11-16: Layout: a row of hyphens after a gap wraps at any hyphen, as in Word (it fills the line and its rest goes on the next), where the whole row moved to the next line.
 - 2026-11-15: Native, built-in and web Insert/Change Picture choosers offer both TIFF extensions (`.tif`, `.tiff`) alongside other supported pictures; native drops, picked-file inbox dispatch and pasted picture paths recognize the same suffixes (#6704). TIFF decoding remains limited to supported compression.
+- 2026-11-14: File pages fade and lift over 180 ms; entering and leaving File crossfade over 220 ms with a short slide and paint-only outgoing screens. Both respect reduced motion and keep state per window. Ribbon group highlights have a lower, 20%-opacity core with a soft tail in the ribbon padding. Readiness estimates unchanged.
 
 
 - 2026-11-27: Replace with curls a quote typed there when smart quotes are on, as typing does: finding `^034` and replacing with a typed `"` curls stray straight quotes in bulk; `^034` and `^039` stay straight, and a curly quote a typed `'` also finds is left and not counted (#7307).
@@ -965,6 +969,8 @@ MATH glyphs that reference the same construction now share its immutable variant
 - 2026-10-15: Find opens Navigation on Results; editing the query restores Results after manual Headings/Pages navigation. Typed and selected-text searches retain document contents (#2096).
 
 ## Revision history
+
+> 2026-11-15 · File page transitions, animated single-click ribbon folding and softer group highlights. Outgoing transition paint reserves capacity before live capture within the shared 4096-shape cap, preserving dense screens at entry and reversal; readiness unchanged.
 
 > 2026-11-08 · Progress log: `convert --strict` refuses a PDF or PNG that would silently lack a character or a picture (#6005).
 >
