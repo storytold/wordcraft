@@ -616,7 +616,9 @@ fn main() -> eframe::Result {
         Some(_) => wordcraft_ui_egui::os_window::app_id().to_string(),
         None => std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty()).unwrap_or_else(|| wordcraft_ui_egui::os_window::APP_ID.to_string()),
     };
+    let windowless_trial = std::env::var("WORDCRAFT_WINDOWLESS_TRIAL").as_deref() == Ok("1");
     let mut options = eframe::NativeOptions {
+        root_viewport_mode: if windowless_trial { eframe::RootViewportMode::Windowless } else { eframe::RootViewportMode::Windowed },
         viewport: egui::ViewportBuilder::default()
             .with_title(wordcraft_ui_egui::os_window::name_for(wordcraft_ui_egui::os_window::identity()))
             .with_app_id(app_id)
@@ -748,6 +750,7 @@ fn main() -> eframe::Result {
             }
             let spool = Spool::new(host.jobs_shared().clone());
             let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+            app.enable_windowless_trial(windowless_trial);
             // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
             if let Some(state) = &cc.wgpu_render_state {
                 let info = state.adapter.get_info();

@@ -1,6 +1,6 @@
 //! One native window per open document. The app's windows are a [`craft_window::WindowList`]: one
-//! entry is the root OS window (drawn by the app's own shell), every other entry is shown as a
-//! [`DocumentWindow`] in an OS window of its own. Each draws the whole interface (title bar,
+//! entry normally uses the root OS window. Other entries (or all entries in the windowless trial)
+//! use [`DocumentWindow`] in OS windows of their own. Each draws the whole interface (title bar,
 //! ribbon, page, status bar, dialogs) for its own document. [`WordApp`]'s fields hold the drawn
 //! window's state ([`crate::window_ui`]); the other windows keep theirs in their [`Window`].
 //! Between frames the fields hold the active window's (the one focused last), so the control
@@ -103,8 +103,9 @@ pub struct Windows {
     native: bool,
     /// Every window, in opening and focus order.
     list: WindowList<Window>,
-    /// The entry the root OS window shows.
+    /// The entry the root OS window shows in the ordinary windowed mode.
     root: WindowId,
+    windowless_trial: bool,
     /// The window whose state is in [`WordApp`]'s fields.
     shown: WindowId,
     /// View › Window: Side by Side and Synchronous Scrolling (#322).
@@ -119,7 +120,15 @@ impl Windows {
     pub(crate) fn new(doc: u64) -> Windows {
         let mut list = WindowList::new();
         let id = list.open(Window::new(doc, None, None, false));
-        Windows { native: cfg!(not(target_arch = "wasm32")), list, root: id, shown: id, arranged: arrange::State::default(), root_focused: false }
+        Windows {
+            native: cfg!(not(target_arch = "wasm32")),
+            list,
+            root: id,
+            windowless_trial: false,
+            shown: id,
+            arranged: arrange::State::default(),
+            root_focused: false,
+        }
     }
 
     /// Whether documents get native windows of their own.
@@ -151,7 +160,7 @@ impl Windows {
     /// The key of the window drawn now: `main` for the root entry, else one of its own, so two
     /// windows never share a placement or shell key.
     pub(crate) fn window_key(&self) -> WindowKey {
-        if self.shown == self.root { WindowKey::main() } else { WindowKey::new(format!("window-{}", self.shown.get())) }
+        if !self.windowless_trial && self.shown == self.root { WindowKey::main() } else { WindowKey::new(format!("window-{}", self.shown.get())) }
     }
 
     /// The viewports whose OS window is open: the root's and every other window's.
@@ -192,7 +201,7 @@ impl Windows {
     /// The viewport window `id` draws in, while its OS window is open: the root's for the root
     /// entry, else the one the window host names for the window's container.
     fn viewport_of(&self, ctx: &egui::Context, id: WindowId) -> Option<ViewportId> {
-        if id == self.root {
+        if !self.windowless_trial && id == self.root {
             return Some(ViewportId::ROOT);
         }
         WindowHost::of(ctx).viewport_of(window_container_id(id))
@@ -205,6 +214,11 @@ impl Windows {
 }
 
 impl WordApp {
+    /// Match the private native trial's logical root. Call only at startup.
+    pub fn enable_windowless_trial(&mut self, enabled: bool) {
+        self.windows.windowless_trial = enabled && self.windows.native;
+    }
+
     /// How many windows are open.
     pub fn window_count(&self) -> usize {
         if self.windows.native { self.windows.list.len() } else { 1 }
@@ -223,7 +237,7 @@ impl WordApp {
     /// while other windows are open. The root adopts another entry then, and the host keeps the
     /// app running.
     pub fn closes_a_window(&self) -> bool {
-        self.window_count() > 1 && !self.quit_requested
+        !self.windows.windowless_trial && self.window_count() > 1 && !self.quit_requested
     }
 
     /// Quit the app (the app menu's Quit): ask about every document with unsaved work, each in
@@ -361,7 +375,8 @@ impl WordApp {
     /// The root OS window shows an entry that is open: when its own closed, the active one moves
     /// in. Each window's page state is its own, so the page keeps its place.
     fn settle_windows(&mut self) {
-        if !self.windows.list.contains(self.windows.root)
+        if !self.windows.windowless_trial
+            && !self.windows.list.contains(self.windows.root)
             && let Some(next) = self.windows.list.active()
         {
             self.windows.root = next;
@@ -535,21 +550,22 @@ impl WordApp {
             self.after_windows();
             return;
         }
-        let raise_root = self.windows.list.get_mut(self.windows.root).is_some_and(|w| std::mem::take(&mut w.raise));
-        if raise_root {
-            WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Focus);
+        if !self.windows.windowless_trial {
+            let raise_root = self.windows.list.get_mut(self.windows.root).is_some_and(|w| std::mem::take(&mut w.raise));
+            if raise_root {
+                WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Focus);
+            }
+            self.draw_entry(ui, self.windows.root.get());
+            // The root window gaining OS focus makes its entry the active one, as a child's `focus_gained` does.
+            let root_focused = WindowHost::of(&ctx).facts(ViewportId::ROOT).is_some_and(|facts| facts.focused);
+            if root_focused && !std::mem::replace(&mut self.windows.root_focused, root_focused) {
+                self.windows.list.focus(self.windows.root);
+            }
+            self.windows.root_focused = root_focused;
         }
-        self.draw_entry(ui, self.windows.root.get());
-        let root = self.windows.root;
-        // The root window gaining OS focus makes its entry the active one, as a child's `focus_gained` does.
-        let root_focused = WindowHost::of(&ctx).facts(ViewportId::ROOT).is_some_and(|facts| facts.focused);
-        if root_focused && !std::mem::replace(&mut self.windows.root_focused, root_focused) {
-            self.windows.list.focus(root);
-        }
-        self.windows.root_focused = root_focused;
         let menu = self.window_menu();
         let step = StyleCx::with_root(&ctx, |cx| cx.tokens.size.window.cascade);
-        let ids: Vec<WindowId> = self.windows.list.ids().filter(|&id| id != root).collect();
+        let ids: Vec<WindowId> = self.windows.list.ids().filter(|&id| self.windows.windowless_trial || id != self.windows.root).collect();
         let mut closes = Vec::new();
         for id in ids {
             let Some(w) = self.windows.list.get_mut(id) else { continue };
@@ -571,7 +587,7 @@ impl WordApp {
                 closes.push(id);
             }
         }
-        self.window_events(&closes);
+        self.window_events(&closes, &ctx);
         self.after_windows();
     }
 
@@ -621,12 +637,19 @@ impl WordApp {
     /// The close requests of the windows' close buttons from this frame: File › Close in that
     /// window, which asks about unsaved changes first. The last window's close quits, which the
     /// host asks about ([`WordApp::close_requested`]).
-    fn window_events(&mut self, closes: &[WindowId]) {
+    fn window_events(&mut self, closes: &[WindowId], ctx: &egui::Context) {
         for &id in closes {
-            if self.quit_requested || self.windows.list.len() <= 1 || !self.windows.list.contains(id) {
+            if self.quit_requested || !self.windows.list.contains(id) {
                 continue;
             }
-            self.close_window(id.get());
+            if self.windows.list.len() > 1 {
+                self.close_window(id.get());
+            } else if self.windows.windowless_trial && self.closing.is_none() && self.enter_window(id.get()) {
+                // No native root close will follow. Quit through the existing guard, then let
+                // the host's next logic pass send Close to the logical root.
+                self.quit();
+                ctx.request_repaint();
+            }
         }
     }
 
