@@ -6152,9 +6152,34 @@ fn dml_coordinate_arc_radii_inside_alternate_content() {
             </a:path></a:pathLst></a:custGeom>"#
         )
     };
-    for (radius, alternate) in [("12.5", true), ("407.666666666667", false)] {
-        let report = geometry_report(&custom(radius), alternate);
-        assert_eq!(report.verdict, Verdict::Fail, "{radius}: {:?}", report.findings);
+    let strict_arc = |radius: &str| {
+        format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <sa:arcTo xmlns:sa="http://purl.oclc.org/ooxml/drawingml/main" wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        )
+    };
+    let strict_geom = |radius: &str| {
+        format!(
+            r#"<sa:custGeom xmlns:sa="http://purl.oclc.org/ooxml/drawingml/main"><sa:pathLst><sa:path w="100" h="100"><sa:moveTo><sa:pt x="0" y="0"/></sa:moveTo>
+            <sa:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </sa:path></sa:pathLst></sa:custGeom>"#
+        )
+    };
+    // Every measured-refused form (Word for Mac 16.114.4, 2026-12-02) must Fail at Error / Observed:
+    // plain decimal fraction, minus-sign-prefixed fraction, space-padded fraction, zero fraction,
+    // and Strict-namespace arcTo (purl.oclc.org) in a Transitional package.
+    for (label, geometry, alternate) in [
+        ("plain inside AlternateContent", custom("12.5"), true),
+        ("plain decimal fraction", custom("407.666666666667"), false),
+        ("sign-prefixed fraction", custom("-407.666666666667"), true),
+        ("space-padded fraction", custom(" 407.666666666667 "), true),
+        ("zero fraction", custom("407.0"), true),
+        ("strict-namespace arcTo in transitional custGeom", strict_arc("407.666666666667"), true),
+        ("strict-namespace custGeom and arcTo in transitional package", strict_geom("407.666666666667"), false),
+    ] {
+        let report = geometry_report(&geometry, alternate);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
         for attr in ["wR", "hR"] {
             assert!(
                 report.findings.iter().any(|finding| {
@@ -6164,14 +6189,16 @@ fn dml_coordinate_arc_radii_inside_alternate_content() {
                         && finding.evidence == Evidence::Observed
                         && finding.message.contains(attr)
                 }),
-                "{radius}/{attr}: {:?}",
+                "{label}/{attr}: {:?}",
                 report.findings
             );
         }
     }
+    // Measured opening form (integer) and valid DrawingML alternatives must Pass cleanly.
     for (geometry, alternate) in [
-        (custom("13"), true),
-        (custom("13"), false),
+        (custom("407"), true),
+        (custom("407"), false),
+        (strict_arc("407"), true),
         (custom("1.5pt"), false),
         (r#"<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>"#.into(), true),
     ] {
@@ -6219,7 +6246,45 @@ fn dml_coordinate_checks_sibling_geometry_attributes() {
 
 #[test]
 fn dml_coordinate_unmeasured_arc_radii_lexical_classes_warn_without_observed_failure() {
-    for raw in ["", "+", "-", ".", "+.", ".5", "12.", "1e2", "1.5e2", "1E-2", "99999999999999999999", "99999999999999999999.5"] {
+    for raw in [
+        // Unmeasured sign (+): only leading `-` was measured.
+        "+407.666666666667",
+        "+407.0",
+        // Unmeasured whitespace padding characters: only ASCII space `' '` was measured.
+        "\t407.666666666667\t",
+        "\n407.666666666667",
+        "407.666666666667\r",
+        // Entity / character-reference-encoded spellings (raw XML source is not a plain decimal).
+        "&#52;07.666666666667",
+        "&#x34;07.666666666667",
+        "407&#46;666666666667",
+        "&#45;407.666666666667",
+        "&#32;407.666666666667&#32;",
+        "&#9;407.666666666667&#9;",
+        // Empty, whitespace-only, lone signs, leading/trailing/lone dots.
+        "",
+        " ",
+        "   ",
+        "\t",
+        "+",
+        "-",
+        ".",
+        "+.",
+        "-.",
+        ".5",
+        "-.5",
+        "12.",
+        "-12.",
+        // Exponent forms.
+        "1e2",
+        "1.5e2",
+        "1E-2",
+        "407.0e0",
+        // Out-of-i64-range integers and whole parts.
+        "99999999999999999999",
+        "99999999999999999999.5",
+        "-99999999999999999999.5",
+    ] {
         let geometry = format!(
             r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
             <a:arcTo wR="{raw}" hR="{raw}" stAng="0" swAng="cd4"/>
@@ -6236,5 +6301,26 @@ fn dml_coordinate_unmeasured_arc_radii_lexical_classes_warn_without_observed_fai
             };
             assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{raw:?}/{attr}: {finding:?}");
         }
+    }
+    // Non-ASCII whitespace padding (both literal and character-reference) and non-DrawingML
+    // arcTo namespaces must never Fail.
+    for geometry in [
+        r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+        <a:arcTo wR="&#xA0;407.666666666667&#xA0;" hR="&#xA0;407.666666666667&#xA0;" stAng="0" swAng="cd4"/>
+        </a:path></a:pathLst></a:custGeom>"#,
+        "<a:custGeom><a:pathLst><a:path w=\"100\" h=\"100\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo>\
+        <a:arcTo wR=\"\u{00A0}407.666666666667\u{00A0}\" hR=\"\u{00A0}407.666666666667\u{00A0}\" stAng=\"0\" swAng=\"cd4\"/>\
+        </a:path></a:pathLst></a:custGeom>",
+        r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+        <x:arcTo xmlns:x="urn:example:other" wR="407.666666666667" hR="407.666666666667" stAng="0" swAng="cd4"/>
+        </a:path></a:pathLst></a:custGeom>"#,
+    ] {
+        let report = geometry_report(geometry, true);
+        assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "DML-COORDINATE" && (f.severity == Severity::Error || f.evidence == Evidence::Observed)),
+            "{:?}",
+            report.findings
+        );
     }
 }

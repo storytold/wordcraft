@@ -437,12 +437,21 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// `DML-COORDINATE`: an invalid numeric literal in an integer-typed DrawingML
 /// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
 /// `ST_AdjCoordinate`, `ST_AdjAngle`).
-/// Observed (#8231): Word on Windows and Mac refused a document whose
-/// `a:arcTo` elements carried decimal `wR`/`hR` values, and opened the
-/// full document clean after rounding only those values to integers.
-/// Only decimal literals in `a:arcTo` `wR`/`hR` emit `Error` / `Observed`;
-/// unmeasured sibling attributes and other invalid numeric lexical classes
-/// emit `Warning` / `MsDocumented` via [`Acc::add_graded`].
+/// Observed (#8231): Word for Windows (census) and Word for Mac 16.114.4
+/// (2026-12-02, fresh instances) on probes derived from `d60c276dc845`
+/// refused decimal-fraction `wR`/`hR` values on `a:arcTo` across all five
+/// refusal forms — plain (`407.666666666667`), minus-sign-prefixed
+/// (`-407.666666666667`), ASCII-space-padded (`" 407.666666666667 "`),
+/// zero-fraction (`407.0`), and Strict-namespace `arcTo`
+/// (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package —
+/// while opening the integer twin (`407`) cleanly.
+/// Only raw XML attribute values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` (with an
+/// `i64`-representable whole part) in `a:arcTo` `wR`/`hR` (Transitional or
+/// Strict DrawingML namespace) emit `Error` / `Observed`; unmeasured sibling
+/// attributes and unmeasured invalid lexical classes (`+`-prefixed fractions,
+/// non-space padding, entity/character-reference encodings, exponent forms,
+/// leading/trailing dots, empty/whitespace-only, out-of-`i64`-range) emit
+/// `Warning` / `MsDocumented` via [`Acc::add_graded`].
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2

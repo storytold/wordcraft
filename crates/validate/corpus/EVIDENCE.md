@@ -321,12 +321,31 @@ carried decimal `wR`/`hR` values was refused by Word for Windows (census) and
 fell into the open-failure class on Word for Mac. Rounding only those eight
 values to integers caused the full original document to open cleanly.
 
-`DML-COORDINATE` is graded `Error` with `Observed` evidence only for fixed-point
-decimal literals (`[+-]?[0-9]+\.[0-9]+` with an `i64`-representable whole part)
-in `wR`/`hR` on `a:arcTo`, matching the desktop measurement. Unmeasured
-schema-typed sibling attributes (`ST_AdjCoordinate`, `ST_AdjAngle`,
-`ST_PositiveCoordinate`) and other unmeasured invalid numeric lexical classes
-(empty values, lone signs, lone dots, leading/trailing dots, scientific
-notation, out-of-`i64`-range integers, and non-integer path dimensions) are
-graded `Warning` with `MsDocumented` evidence and do not fail a package. Guide
-names and unit-qualified coordinate measures are preserved.
+Follow-up probes derived from `d60c276dc845` (whose only decimals are the eight
+`a:arcTo` radii) were measured in fresh instances of **Word for Mac 16.114.4
+(2026-12-02)** (modal open-error alert / 0 documents opened on refusal):
+
+| Form | Example | Word for Mac 16.114.4 |
+|---|---|---|
+| Plain decimal fraction | `407.666666666667` | REFUSES (original finding) |
+| Integer | `407` | OPENS |
+| Sign-prefixed fraction | `-407.666666666667` | REFUSES |
+| Space-padded fraction | `" 407.666666666667 "` | REFUSES |
+| Zero fraction | `407.0` | REFUSES |
+| Strict-namespace `arcTo` (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package | — | REFUSES |
+
+`DML-COORDINATE` is graded `Error` with `Observed` evidence only for raw
+(undecoded, unnormalized) XML attribute values matching
+`[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable signed whole part in
+`wR`/`hR` on `a:arcTo` in either the Transitional
+(`http://schemas.openxmlformats.org/drawingml/2006/main`) or Strict
+(`http://purl.oclc.org/ooxml/drawingml/main`) DrawingML namespace, matching the
+six measured forms above. Unmeasured schema-typed sibling attributes
+(`ST_AdjCoordinate`, `ST_AdjAngle`, `ST_PositiveCoordinate`) and all unmeasured
+invalid numeric lexical classes (`+`-prefixed fractions, non-space whitespace
+padding such as `\t`/`\r`/`\n`, character-reference or entity-encoded
+spellings, empty or whitespace-only values, lone signs, lone dots,
+leading/trailing dots, scientific/exponent notation, out-of-`i64`-range
+integers or whole parts, and non-integer path dimensions) are graded `Warning`
+with `MsDocumented` evidence and do not fail a package. Integers, guide names,
+and unit-qualified coordinate measures are preserved.

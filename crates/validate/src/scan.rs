@@ -1970,19 +1970,42 @@ enum CoordKind {
 enum CoordLiteral {
     /// Valid integer, or (for adjustable attributes) a non-numeric guide name or universal measure.
     Valid,
-    /// Fixed-point decimal literal (`[+-]?[0-9]+\.[0-9]+` with an `i64`-representable whole part),
-    /// matching the measured decimal form in #8231.
-    Decimal,
-    /// Any other invalid numeric literal (empty, lone sign, lone dot, leading/trailing dot,
-    /// scientific notation, integer outside `i64` range, or non-integer on an integer-only type).
+    /// Measured-refused decimal-fraction spelling (#8231, Word for Mac 16.114.4, 2026-12-02):
+    /// raw XML attribute source matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable
+    /// whole part.
+    MeasuredDecimalFraction,
+    /// Any other invalid numeric literal (unmeasured signs such as `+`, non-space whitespace
+    /// padding, entity/character-reference-encoded spellings, empty/whitespace-only, lone sign,
+    /// lone dot, leading/trailing dot, scientific notation, integer or whole part outside `i64`
+    /// range, or non-integer on an integer-only type).
     OtherInvalid,
 }
 
-/// Whether `value` is a fixed-point decimal literal with digits on both sides of `.`
-/// and an `i64`-representable whole part (`[+-]?[0-9]+\.[0-9]+`).
-fn is_decimal_literal(value: &str) -> bool {
-    let Some((signed_whole, frac)) = value.split_once('.') else { return false };
-    let whole = signed_whole.strip_prefix(['+', '-']).unwrap_or(signed_whole);
+/// Return `(raw_source, normalized)` for an unprefixed attribute by exact name.
+///
+/// `raw_source` is the undecoded UTF-8 attribute slice from the XML source (preserving character
+/// references and literal `\t`/`\r`/`\n` before XML 1.0 attribute-value normalization), while
+/// `normalized` is the XML 1.0 normalized value.
+fn dml_attr_values<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, String)> {
+    let attr = attrs.iter().find(|a| a.key.as_ref() == name)?;
+    let normalized = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned();
+    let raw_source = std::str::from_utf8(attr.value.as_ref()).ok()?;
+    Some((raw_source, normalized))
+}
+
+/// Whether `raw_source` (undecoded, unnormalized XML attribute value) belongs to the
+/// measured-refused decimal-fraction lexical set (#8231, Word for Mac 16.114.4, 2026-12-02):
+/// optional surrounding ASCII spaces (`' '`), optional leading `-`, one or more ASCII digits,
+/// `.`, one or more ASCII digits, with an `i64`-representable signed whole part.
+///
+/// Unmeasured spellings — `+`-prefixed fractions, non-space whitespace (`\t`, `\r`, `\n`,
+/// non-ASCII spaces), character-reference or entity encodings, exponent forms, leading/trailing
+/// dot forms, empty/whitespace-only values, and out-of-`i64`-range whole parts — return `false`
+/// and never take the `Error` / `Observed` path.
+fn is_measured_decimal_fraction(raw_source: &str) -> bool {
+    let trimmed = raw_source.trim_matches(' ');
+    let Some((signed_whole, frac)) = trimmed.split_once('.') else { return false };
+    let whole = signed_whole.strip_prefix('-').unwrap_or(signed_whole);
     !whole.is_empty()
         && !frac.is_empty()
         && whole.chars().all(|c| c.is_ascii_digit())
@@ -1990,15 +2013,16 @@ fn is_decimal_literal(value: &str) -> bool {
         && signed_whole.parse::<i64>().is_ok()
 }
 
-/// Classify unqualified numeric literals. Other tokens in adjustable attributes may be
-/// guide names (including `3cd4`), or a unit-qualified `ST_UniversalMeasure` for coordinates.
-fn classify_dml_coord(raw: &str, kind: CoordKind) -> CoordLiteral {
-    let value = raw.trim_matches([' ', '\t', '\r', '\n']);
+/// Classify unqualified numeric literals using both the raw XML attribute source and its
+/// XML 1.0 normalized value. Other tokens in adjustable attributes may be guide names
+/// (including `3cd4`), or a unit-qualified `ST_UniversalMeasure` for coordinates.
+fn classify_dml_coord(raw_source: &str, normalized: &str, kind: CoordKind) -> CoordLiteral {
+    let value = normalized.trim_matches([' ', '\t', '\r', '\n']);
     if value.parse::<i64>().is_ok() {
         return CoordLiteral::Valid;
     }
-    if is_decimal_literal(value) {
-        return CoordLiteral::Decimal;
+    if is_measured_decimal_fraction(raw_source) {
+        return CoordLiteral::MeasuredDecimalFraction;
     }
     let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
     let numeric =
@@ -2019,15 +2043,16 @@ fn in_custom_geometry(state: &State, id: &ElemId) -> bool {
     (id.a() && id.local == "custGeom") || state.frames.last().is_some_and(|frame| frame.in_custom_geometry)
 }
 
-/// Observed-Error custom geometry attributes (#8231): only decimal literals in
-/// `wR`/`hR` on `a:arcTo` have desktop consumer refusal measurements.
+/// Observed-Error custom geometry attributes (#8231): only measured decimal-fraction spellings in
+/// `wR`/`hR` on `a:arcTo` (Transitional or Strict DrawingML namespace) have desktop consumer
+/// refusal measurements (Word for Mac 16.114.4, 2026-12-02).
 fn is_observed_decimal_attr(local: &str, attr: &str) -> bool {
     local == "arcTo" && matches!(attr, "wR" | "hR")
 }
 
 /// Schema-typed custom geometry attributes of CT_Path2D, CT_Path2DArcTo, CT_AdjPoint2D,
 /// CT_GeomRect, CT_XYAdjustHandle, CT_PolarAdjustHandle and CT_ConnectionSite in the model.
-/// Entries outside [`is_observed_decimal_attr`] (and non-decimal invalid literals on any entry)
+/// Entries outside [`is_observed_decimal_attr`] (and unmeasured invalid literals on any entry)
 /// are unmeasured and graded Warning / MsDocumented.
 fn dml_coord_spec(local: &str, is_path: bool) -> &'static [(&'static str, CoordKind)] {
     use CoordKind::{Adjustable, Integer};
@@ -2050,7 +2075,7 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         collections: "field.frames*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "decimal literals in a:arcTo wR/hR receive Error with Observed evidence; other invalid schema-typed custom geometry attributes and lexical classes receive Warning with MsDocumented evidence; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence; other invalid schema-typed custom geometry attributes and unmeasured lexical classes receive Warning with MsDocumented evidence; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2062,23 +2087,23 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
     let is_path = id.local == "path"
         && state.frames.iter().rev().find(|frame| !frame.alt && frame.alt_branch_prev.is_none()).is_some_and(|frame| frame.is_path_lst);
     for &(attr_name, kind) in dml_coord_spec(&id.local, is_path) {
-        let Some(raw) = attr_plain(attrs, attr_name.as_bytes()) else { continue };
-        match classify_dml_coord(&raw, kind) {
+        let Some((raw_source, normalized)) = dml_attr_values(attrs, attr_name.as_bytes()) else { continue };
+        match classify_dml_coord(raw_source, &normalized, kind) {
             CoordLiteral::Valid => {}
-            CoordLiteral::Decimal if is_observed_decimal_attr(&id.local, attr_name) => {
+            CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => {
                 acc.add(
                     DML_COORDINATE.id,
                     Some(part.to_string()),
-                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw:?} in {part}", id.local),
+                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
                 );
             }
-            CoordLiteral::Decimal | CoordLiteral::OtherInvalid => {
+            CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => {
                 acc.add_graded(
                     DML_COORDINATE.id,
                     crate::Severity::Warning,
                     crate::Evidence::MsDocumented,
                     Some(part.to_string()),
-                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw:?} in {part}", id.local),
+                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
                 );
             }
         }
