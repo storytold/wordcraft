@@ -653,11 +653,28 @@ fn checkout_index_for(crate_root: &Path) -> CheckoutRef<'static> {
 }
 
 fn is_relative_fixture_path(path: &str) -> bool {
-    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || path.contains('\\') {
+        return false;
+    }
+    if path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
         return false;
     }
     let p = Path::new(path);
-    p.is_relative() && !p.components().any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+    p.is_relative() && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn git_rel_path(rel: &Path, fixture_path: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| format!("fixture_path {fixture_path:?} contains non-UTF-8 path segment"))?;
+                parts.push(s);
+            }
+            _ => return Err(format!("fixture_path {fixture_path:?} produced unexpected repo-relative path {}", rel.display())),
+        }
+    }
+    Ok(parts.join("/"))
 }
 
 fn resolve_tracked_fixture(crate_root: &Path, path: &str, checkout: Result<&CheckoutIndex, &str>) -> Result<PathBuf, String> {
@@ -665,7 +682,19 @@ fn resolve_tracked_fixture(crate_root: &Path, path: &str, checkout: Result<&Chec
         return Err(format!("fixture_path {path:?} must be a relative path within the checkout"));
     }
     let checkout = checkout.map_err(|err| format!("cannot verify tracked fixture {path:?}: {err}"))?;
-    let full = crate_root.join(path);
+    let canon_crate_root =
+        std::fs::canonicalize(crate_root).map_err(|e| format!("failed to canonicalize crate root {}: {e}", crate_root.display()))?;
+    let crate_rel = canon_crate_root
+        .strip_prefix(&checkout.root)
+        .map_err(|_| format!("crate root {} is outside the repository checkout ({})", canon_crate_root.display(), checkout.root.display()))?;
+    let declared_git_path = git_rel_path(&crate_rel.join(path), path)?;
+    if !checkout.tracked_files.contains(&declared_git_path) {
+        return Err(format!(
+            "fixture_path {path:?} declares untracked or non-regular path {declared_git_path:?}; anchored fixtures must be tracked regular files in Git"
+        ));
+    }
+
+    let full = canon_crate_root.join(path);
     let resolved = std::fs::canonicalize(&full).map_err(|_| format!("fixture_path {path:?} does not exist at {}", full.display()))?;
     if !resolved.is_file() {
         return Err(format!("fixture_path {path:?} resolved to non-file {}", resolved.display()));
@@ -673,19 +702,11 @@ fn resolve_tracked_fixture(crate_root: &Path, path: &str, checkout: Result<&Chec
     let repo_rel = resolved
         .strip_prefix(&checkout.root)
         .map_err(|_| format!("fixture_path {path:?} resolves outside the repository checkout ({})", resolved.display()))?;
-    let mut parts = Vec::new();
-    for comp in repo_rel.components() {
-        match comp {
-            Component::Normal(seg) => {
-                let s = seg.to_str().ok_or_else(|| format!("fixture_path {path:?} resolved to non-UTF-8 path"))?;
-                parts.push(s);
-            }
-            _ => return Err(format!("fixture_path {path:?} resolved to unexpected path {}", repo_rel.display())),
-        }
-    }
-    let git_path = parts.join("/");
-    if !checkout.tracked_files.contains(&git_path) {
-        return Err(format!("fixture_path {path:?} resolves to untracked path {git_path:?}; anchored fixtures must be tracked in Git"));
+    let resolved_git_path = git_rel_path(repo_rel, path)?;
+    if resolved_git_path != declared_git_path {
+        return Err(format!(
+            "fixture_path {path:?} resolves to {resolved_git_path:?} instead of declared path {declared_git_path:?}; anchored fixtures must not use aliases or symlinks"
+        ));
     }
     Ok(resolved)
 }
@@ -2322,21 +2343,40 @@ fn mutation_anchored_fixture_requires_relative_tracked_checkout_path() {
     assert!(verified.verified_anchors.contains("probe-adverse"));
     assert!(check_grades(&grades, &prov, &base_reg, &[], &crate_root).is_empty());
 
+    let hardlink_to_tracked = fixture_dir.join("untracked-hardlink.docx");
+    std::fs::hard_link(&tracked, &hardlink_to_tracked).unwrap();
+
     let mut bad_paths: Vec<(&str, String)> = vec![
         ("absolute-tracked", tracked.to_string_lossy().into_owned()),
         ("untracked-in-checkout", "corpus/calibration/untracked.docx".into()),
         ("parent-escape-outside-checkout", "../../../outside.docx".into()),
+        ("dotdot-alias-to-tracked", "corpus/calibration/../calibration/01-not-zip.docx".into()),
+        ("untracked-hardlink-to-tracked", "corpus/calibration/untracked-hardlink.docx".into()),
     ];
 
     #[cfg(unix)]
     {
         let link_untracked = fixture_dir.join("link-untracked.docx");
         let link_outside = fixture_dir.join("link-outside.docx");
+        let untracked_link_to_tracked = fixture_dir.join("untracked-link-to-tracked.docx");
+        let tracked_link_to_tracked = fixture_dir.join("tracked-link-to-tracked.docx");
+        let alias_dir = crate_root.join("corpus/alias-dir");
         std::os::unix::fs::symlink(&untracked, &link_untracked).unwrap();
         std::os::unix::fs::symlink(&outside, &link_outside).unwrap();
-        run_git(&["add", "crates/validate/corpus/calibration/link-untracked.docx", "crates/validate/corpus/calibration/link-outside.docx"]);
+        std::os::unix::fs::symlink(&tracked, &untracked_link_to_tracked).unwrap();
+        std::os::unix::fs::symlink(&tracked, &tracked_link_to_tracked).unwrap();
+        std::os::unix::fs::symlink(&fixture_dir, &alias_dir).unwrap();
+        run_git(&[
+            "add",
+            "crates/validate/corpus/calibration/link-untracked.docx",
+            "crates/validate/corpus/calibration/link-outside.docx",
+            "crates/validate/corpus/calibration/tracked-link-to-tracked.docx",
+        ]);
         bad_paths.push(("tracked-symlink-to-untracked", "corpus/calibration/link-untracked.docx".into()));
         bad_paths.push(("tracked-symlink-to-outside", "corpus/calibration/link-outside.docx".into()));
+        bad_paths.push(("untracked-symlink-to-tracked", "corpus/calibration/untracked-link-to-tracked.docx".into()));
+        bad_paths.push(("tracked-symlink-to-tracked", "corpus/calibration/tracked-link-to-tracked.docx".into()));
+        bad_paths.push(("untracked-dir-symlink-to-tracked", "corpus/alias-dir/01-not-zip.docx".into()));
     }
 
     for (label, path) in bad_paths {
