@@ -97,7 +97,7 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `document.inspect` | `text?`, `doc?` | blocks (text, style, runs, lists, tables), parts, sections, selection, pages |
 | `ui.inspect` | — | UI state, view, window size, page rects on screen, caret, the selected comment balloon (`balloon`), perf; `dialogs`: the open dialogs (`id`, `parent`, `key`, `fields`), the top one last; `windows`: the other windows as the drawn window sees them (`available`, `current`, `others`, `sideBySide`, `syncScroll`); `document`: the active document's id; `documents`: the open documents (`id`, `title`, `path`, `dirty`, `active`) |
 | `ui.click` | `x`, `y`, `button?` (`left`, `right`, `middle`), `count?`, `hold?`, modifiers; or the `id` or `label` of a `ui.accessTree` node | real pointer input at window coordinates; `hold: true` keeps the button down until `ui.release` |
-| `ui.clickText` | `page` (0-based), `x`, `y` (points from the page's top-left), `count?` | click inside a page |
+| `ui.clickText` | `page` (0-based), `x`, `y` (points from the page's top-left), `count?` | click inside a page; replies at once with `screen`, the window point it clicks (`[x, y]`), before the click is processed |
 | `ui.move` | `x`, `y`, modifiers | pointer move; with a button held (`ui.click` with `hold`), a drag you can screenshot halfway |
 | `ui.release` | `button?` or `key?`, `x?`, `y?` | lets go of what `hold` keeps down (with neither `button` nor `key`, everything, modifiers too). A drag is `ui.click` with `"hold": true`, then `ui.move`, then `ui.release` |
 | `ui.wheel` | `x`, `y`, `dy`, `dx?`, `unit?` (`points`, the default, or `lines`), modifiers | mouse-wheel or trackpad scroll at window coordinates (`dy` < 0 scrolls down) |
@@ -197,10 +197,15 @@ Positions are `{"story": "body" | {"part": n}, "path": [block, row, cell, block,
 owns keyboard focus. Shortcuts, dialogs and document protection still apply. These methods do
 not activate the native window.
 
-An input method replies (`"result": null`) once the app has processed the input, so the next
-request sees its effect. Inspect the resulting document or widget state before continuing with
-an operation that depends on it: input that went to another widget changed nothing in the
-document, and sending it again won't either.
+`ui.click`, `ui.move`, `ui.release`, `ui.wheel`, `ui.key`, `ui.type`, `ui.ime`, `ui.capsLock`,
+`ui.drop` and `ui.focus` reply (`"result": null`) once the app has processed the input, so the
+next request sees its effect. `ui.clickText` replies at once with the window point it clicks
+(`"screen": [x, y]`), before the click is processed. Input sent after it is queued behind the
+click, but other requests, such as `ui.inspect` or `engine.execute`, can run before the click
+lands. `ui.click` with `"coordinates": "document"` and the same `page`, `x` and `y` clicks the
+same point and replies once the click is processed. Inspect the resulting document or widget
+state before continuing with an operation that depends on it: input that went to another widget
+changed nothing in the document, and sending it again won't either.
 
 ### Closing the document
 
