@@ -7202,6 +7202,40 @@ fn line_spacing_does_not_scale_pictures() {
 }
 
 #[test]
+fn a_picture_is_as_high_as_its_whole_twips_and_fits_by_them_at_the_page_bottom() {
+    // Word drops the EMUs past a whole twip: a picture 1 EMU short of a twip taller than the room
+    // left is 400pt high and stays, one 1.2tw taller is 400.05pt and moves on (Word for Mac and
+    // Windows: a 209.552pt picture is drawn 209.55pt high).
+    use wordcraft_doc::props::LineSpacing;
+    let room = 400.0;
+    let doc = |pic: f32| {
+        let mut d = Document::from_text("Text");
+        let s = d.last_section.clone();
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(s.page_h - s.margin_bottom - s.margin_top - 20.0 - room);
+        let mut q = wordcraft_doc::Paragraph::with_text("", Default::default());
+        q.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+        q.props.space_before = Some(0.0);
+        q.insert_object(0, picture(100.0, pic, Default::default()), &Default::default()).unwrap();
+        d.body.push(wordcraft_doc::para_block(q));
+        d
+    };
+    let first_line = |l: &DocLayout| {
+        l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, l0, .. } if para.lines[*l0].text_asc >= room - 1.0 => Some(para.lines[*l0].text_asc),
+            _ => None,
+        })
+    };
+    // 1 EMU short of a whole twip still drops the twip.
+    let l = lay(&doc(room + 0.05 - 1.0 / 12_700.0));
+    let Some(asc) = first_line(&l) else { panic!("a picture 1 EMU under 400.05pt should stay on page 1 ({} pages)", l.pages.len()) };
+    assert!((asc - room).abs() < 0.001, "the picture is {asc}pt high, want {room}");
+    assert!(first_line(&lay(&doc(room + 0.06))).is_none(), "a picture of 400.05pt should move on");
+}
+
+#[test]
 fn multiple_line_spacing_adds_its_leading_below_the_text() {
     crate::test_fonts();
     use wordcraft_doc::props::LineSpacing;
