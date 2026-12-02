@@ -96,6 +96,8 @@ impl PrintSettings {
 pub struct PrintPage {
     /// What gets printed.
     pub settings: PrintSettings,
+    /// Settings accepted in the selected queue's driver for this print draft.
+    pub(crate) driver_properties: crate::printing::DriverProperties,
     /// The generation (`WordApp::print_gen`) of the job result this window has already said, in
     /// its status bar or on this page: a result of the same text from a later job is another one.
     pub(crate) said: Option<u64>,
@@ -122,7 +124,15 @@ impl PrintPage {
 
 impl Default for PrintPage {
     fn default() -> Self {
-        PrintPage { settings: PrintSettings::default(), said: None, hidden: None, opened_in: None, view: PrintPage::fit_view(), layout: None }
+        PrintPage {
+            settings: PrintSettings::default(),
+            driver_properties: Default::default(),
+            said: None,
+            hidden: None,
+            opened_in: None,
+            view: PrintPage::fit_view(),
+            layout: None,
+        }
     }
 }
 
@@ -232,6 +242,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         let opened = cx.appeared() && app.print.opened_in != Some(frame);
         if opened {
             app.print.opened_in = Some(frame);
+            app.print.driver_properties = Default::default();
         }
         let result = |m: &Option<crate::printing::Feedback>| {
             matches!(
@@ -296,6 +307,18 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     if chooses {
         if let Some(discover) = app.services.print.as_ref().map(|spool| spool.discoverer()) {
             app.printing.run(ui, &discover);
+        }
+        if app.services.print_properties.is_some() {
+            let queue = crate::printing::printer_name(&app.printing.settings);
+            app.print.driver_properties.select_queue(queue);
+            if clicked(
+                &Button::new(tl!("Printer Properties…")).enabled(app.printing.ready() && !queue.is_empty()).id_salt("printer-properties").show(ui),
+            ) {
+                crate::printing::request_properties(app, ui.ctx());
+            }
+            if let Some(error) = app.print.driver_properties.error() {
+                Text::new(error.to_owned()).tone(Tone::Bad).show(ui);
+            }
         }
         if let Some(message) = app.printing.message.as_ref().filter(|_| !hide_message) {
             Text::new(crate::printing::feedback(message, |label| crate::i18n::t(label).to_owned())).show(ui);
