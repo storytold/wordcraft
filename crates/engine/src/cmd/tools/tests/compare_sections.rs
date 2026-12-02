@@ -1507,14 +1507,19 @@ fn inserted_break_preserves_surviving_break_position_constraints() {
     rev_lead.body = vec![Arc::new(Block::Para(p_lead)), text_para("A"), break_para(rl_s0), text_para("B"), text_para("C")];
     rev_lead.last_section.headers.default = Some(rl_h3);
 
-    let (_, reopened_b) = compare_and_roundtrip(&tmp, "ins-case-b", base.clone(), &rev_lead);
-    assert_no_dangling_or_orphaned_hf(&reopened_b, "ins-b-rt");
+    let (compared_b, reopened_b) = compare_and_roundtrip(&tmp, "ins-case-b", base.clone(), &rev_lead);
+    for (label, doc) in [("ins-b-mem", &compared_b), ("ins-b-rt", &reopened_b)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let lead_hdr = doc.body[0].as_para().unwrap().section.as_ref().and_then(|s| s.headers.default).expect("inserted lead section adopts header");
+        assert_part_wholly_inserted(doc, lead_hdr, "Inserted Lead Header", label);
+    }
     let acc_b = resolve_and_roundtrip(&tmp, "ins-case-b", reopened_b.clone(), true);
     assert_no_dangling_or_orphaned_hf(&acc_b, "ins-b-acc");
     assert_eq!(acc_b.sections().len(), 3);
     assert_eq!(acc_b.plain_text(StoryRef::Body), rev_lead.plain_text(StoryRef::Body));
     assert!(acc_b.body[0].as_para().unwrap().section.is_some(), "Accept All keeps inserted lead break");
     assert!(acc_b.body[2].as_para().unwrap().is_empty() && acc_b.body[2].as_para().unwrap().section.is_some());
+    assert_part_live(&acc_b, acc_b.sections()[0].1.headers.default.unwrap(), "Inserted Lead Header", "ins-b-acc-lead");
     assert_part_live(&acc_b, acc_b.sections()[1].1.headers.default.unwrap(), "Header Zero", "ins-b-acc-h0");
     assert_part_live(&acc_b, acc_b.last_section.headers.default.unwrap(), "Header Three", "ins-b-acc-h3");
 
@@ -2148,4 +2153,177 @@ fn header_textbox_picture_identity_adopts_changes_reuses_equal_and_guards_cycles
     let cyc_stats = super::super::compare::test_section_sig_stats(&cyc1, &cyc2, true);
     assert!(cyc_stats.direct_eq_matches_interned);
     assert_eq!(cyc_stats.orig_eff_sigs[0][0], cyc_stats.rev_eff_sigs[0][0], "isomorphic text-box cycles must sign equal across distinct IDs");
+}
+
+/// #6276 (PR #8096 thread 4754436786): An unmatched inserted leading section (with no preceding
+/// original break to align against) must adopt its explicit header and footer as tracked
+/// insertions so Accept All retains them and Reject All removes them cleanly.
+#[test]
+fn unmatched_inserted_leading_section_adopts_header_and_footer_roundtrips_accept_and_reject() {
+    let tmp = TempTestDir::new("wc-cmp-6276-unmatched-lead");
+
+    let mut base = Document::new();
+    let h0 = add_hf(&mut base, false, "Orig Sec 0 Header");
+    let h1 = add_hf(&mut base, false, "Orig Sec 1 Header");
+    let h2 = add_hf(&mut base, false, "Orig Sec 2 Header");
+    let h3 = add_hf(&mut base, false, "Orig Final Header");
+    base.body = vec![
+        text_para("Keep A1"),
+        text_para("Keep A2"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h0), ..Default::default() }, ..Default::default() }),
+        text_para("Drop B"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h1), ..Default::default() }, ..Default::default() }),
+        text_para("Drop C"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h2), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    base.last_section.headers.default = Some(h3);
+
+    let mut rev = Document::new();
+    let rl_h = add_hf(&mut rev, false, "Leading Inserted Header");
+    let rl_f = add_hf(&mut rev, true, "Leading Inserted Footer");
+    let rh0 = add_hf(&mut rev, false, "Orig Sec 0 Header");
+    let rh3 = add_hf(&mut rev, false, "Orig Final Header");
+    rev.body = vec![
+        text_para("New Lead"),
+        break_para(SectionProps {
+            headers: HeaderSet { default: Some(rl_h), ..Default::default() },
+            footers: HeaderSet { default: Some(rl_f), ..Default::default() },
+            ..Default::default()
+        }),
+        text_para("Keep A1"),
+        text_para("Keep A2"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh0), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev.last_section.headers.default = Some(rh3);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "unmatched-lead", base.clone(), &rev);
+    for (label, doc) in [("lead-mem", &compared), ("lead-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let lead_brk =
+            doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.section.is_some() && p.mark.ins.is_some()).expect("inserted lead break");
+        assert!(lead_brk.mark.del.is_none(), "{label}: inserted lead break must not carry del mark");
+        let sec = lead_brk.section.as_ref().unwrap();
+        assert_part_wholly_inserted(doc, sec.headers.default.expect("lead adopts header"), "Leading Inserted Header", label);
+        assert_part_wholly_inserted(doc, sec.footers.default.expect("lead adopts footer"), "Leading Inserted Footer", label);
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "unmatched-lead", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&accepted, "lead-acc");
+    assert_eq!(accepted.sections().len(), 3);
+    assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+    assert_part_live(&accepted, accepted.sections()[0].1.headers.default.unwrap(), "Leading Inserted Header", "lead-acc-h");
+    assert_part_live(&accepted, accepted.sections()[0].1.footers.default.unwrap(), "Leading Inserted Footer", "lead-acc-f");
+    assert_part_live(&accepted, accepted.sections()[1].1.headers.default.unwrap(), "Orig Sec 0 Header", "lead-acc-h0");
+    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "Orig Final Header", "lead-acc-h3");
+
+    let rejected = resolve_and_roundtrip(&tmp, "unmatched-lead", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rejected, "lead-rej");
+    assert_eq!(rejected.sections().len(), 4);
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert!(!stored_hf_ids(&rejected).iter().any(|&id| live_part_text(&rejected, id).contains("Leading Inserted")));
+    assert_part_live(&rejected, rejected.sections()[0].1.headers.default.unwrap(), "Orig Sec 0 Header", "lead-rej-h0");
+    assert_part_live(&rejected, rejected.sections()[1].1.headers.default.unwrap(), "Orig Sec 1 Header", "lead-rej-h1");
+    assert_part_live(&rejected, rejected.sections()[2].1.headers.default.unwrap(), "Orig Sec 2 Header", "lead-rej-h2");
+    assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "Orig Final Header", "lead-rej-h3");
+}
+
+/// #6276 (PR #8096 thread 4754436797): When a deleted original break matches an inserted revised
+/// break and gains an explicit header/footer, the adopted part must attach to the surviving
+/// inserted break paragraph — never to the deleted original break — so Accept All keeps it and
+/// Reject All strips it cleanly without mutating the original break.
+#[test]
+fn gained_header_on_deleted_break_matched_to_inserted_break_attaches_to_surviving_break() {
+    let tmp = TempTestDir::new("wc-cmp-6276-survivor-attach");
+
+    // Original: Cover (H_cov) | Alpha + inline break (inherits H_cov, own=None) | Beta, Gamma (H_end).
+    let mut base = Document::new();
+    let h_cov = add_hf(&mut base, false, "Deleted Cover Header");
+    let h_end = add_hf(&mut base, false, "Final Section Header");
+    let mut p_alpha = Paragraph::with_text("Alpha", CharProps::default());
+    p_alpha.section = Some(Box::new(SectionProps::default())); // inherits H_cov
+    base.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_cov), ..Default::default() }, ..Default::default() }),
+        Arc::new(Block::Para(p_alpha)),
+        text_para("Beta"),
+        text_para("Gamma"),
+    ];
+    base.last_section.headers.default = Some(h_end);
+
+    // Revised: deletes Cover, moves inline break from Alpha to Beta, and gives Beta's section a
+    // distinct explicit header and footer.
+    let mut rev = Document::new();
+    let rh_new = add_hf(&mut rev, false, "Moved Section Explicit Header");
+    let rf_new = add_hf(&mut rev, true, "Moved Section Explicit Footer");
+    let rh_end = add_hf(&mut rev, false, "Final Section Header");
+    let mut p_beta = Paragraph::with_text("Beta", CharProps::default());
+    p_beta.section = Some(Box::new(SectionProps {
+        headers: HeaderSet { default: Some(rh_new), ..Default::default() },
+        footers: HeaderSet { default: Some(rf_new), ..Default::default() },
+        ..Default::default()
+    }));
+    rev.body = vec![text_para("Alpha"), Arc::new(Block::Para(p_beta)), text_para("Gamma")];
+    rev.last_section.headers.default = Some(rh_end);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "survivor-attach", base.clone(), &rev);
+    for (label, doc) in [("surv-mem", &compared), ("surv-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        // Alpha's deleted break must NOT receive the gained header/footer.
+        let alpha_del = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.plain_text().contains("Alpha") && p.section.is_some())
+            .expect("Alpha retains its deleted original break");
+        assert!(alpha_del.mark.del.is_some(), "{label}: Alpha break is marked deleted");
+        let alpha_sec = alpha_del.section.as_ref().unwrap();
+        assert_eq!(alpha_sec.headers.default, None, "{label}: gained header must never attach to deleted break");
+        assert_eq!(alpha_sec.footers.default, None, "{label}: gained footer must never attach to deleted break");
+
+        // Surviving inserted break (no del mark, carries ins mark) holds the adopted header/footer.
+        let ins_brk = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.section.is_some() && p.mark.del.is_none() && p.mark.ins.is_some())
+            .expect("surviving inserted break exists");
+        let ins_sec = ins_brk.section.as_ref().unwrap();
+        assert_part_wholly_inserted(
+            doc,
+            ins_sec.headers.default.expect("inserted break carries gained header"),
+            "Moved Section Explicit Header",
+            label,
+        );
+        assert_part_wholly_inserted(
+            doc,
+            ins_sec.footers.default.expect("inserted break carries gained footer"),
+            "Moved Section Explicit Footer",
+            label,
+        );
+
+        // Cover header is marked wholly deleted.
+        let cov_hdr = doc.sections()[0].1.headers.default.expect("Cover keeps deleted header");
+        assert_part_wholly_deleted(doc, cov_hdr, label);
+    }
+
+    let accepted = resolve_and_roundtrip(&tmp, "survivor-attach", reopened.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&accepted, "surv-acc");
+    assert_eq!(accepted.sections().len(), 2);
+    assert_eq!(accepted.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+    assert!(accepted.body[1].as_para().unwrap().section.is_some(), "Accept All places break on Beta");
+    assert_part_live(&accepted, accepted.sections()[0].1.headers.default.unwrap(), "Moved Section Explicit Header", "surv-acc-h");
+    assert_part_live(&accepted, accepted.sections()[0].1.footers.default.unwrap(), "Moved Section Explicit Footer", "surv-acc-f");
+    assert_part_live(&accepted, accepted.last_section.headers.default.unwrap(), "Final Section Header", "surv-acc-end");
+
+    let rejected = resolve_and_roundtrip(&tmp, "survivor-attach", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rejected, "surv-rej");
+    assert_eq!(rejected.sections().len(), 3);
+    assert_eq!(rejected.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+    assert!(!stored_hf_ids(&rejected).iter().any(|&id| live_part_text(&rejected, id).contains("Moved Section Explicit")));
+    assert_part_live(&rejected, rejected.sections()[0].1.headers.default.unwrap(), "Deleted Cover Header", "surv-rej-cov");
+    assert_eq!(rejected.sections()[1].1.headers.default, None, "Reject All restores Alpha's inherited state");
+    assert_eq!(rejected.sections()[1].1.footers.default, None, "Reject All restores Alpha's empty footer");
+    assert_part_live(&rejected, rejected.last_section.headers.default.unwrap(), "Final Section Header", "surv-rej-end");
 }

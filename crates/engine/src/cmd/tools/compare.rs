@@ -1871,21 +1871,63 @@ fn section_slot_mut(sec: &mut SectionProps, slot: usize) -> Option<&mut Option<u
     }
 }
 
+/// A revised header/footer slot to adopt as a tracked insertion onto the surviving carrier of
+/// revised section `rev_v`.
+struct GainedSlot {
+    /// Matched original section index (`None` for an unmatched inserted revised section).
+    orig_u: Option<usize>,
+    /// Revised section index (`0..rev_secs.len()`).
+    rev_v: usize,
+    /// Header/footer slot index (`0..6`).
+    slot: usize,
+    /// Part ID in `revised.parts`.
+    rev_part_id: u32,
+}
+
+/// Returns the immutable value of header/footer slot `0..6` of `sec`.
+fn section_slot(sec: &SectionProps, slot: usize) -> Option<u32> {
+    match slot {
+        0 => sec.headers.default,
+        1 => sec.headers.first,
+        2 => sec.headers.even,
+        3 => sec.footers.default,
+        4 => sec.footers.first,
+        5 => sec.footers.even,
+        _ => None,
+    }
+}
+
+/// Returns `out` indices of all live (non-deleted) section-break paragraphs in document order.
+fn live_break_out_indices(out: &[Arc<Block>]) -> Vec<usize> {
+    out.iter()
+        .enumerate()
+        .filter_map(|(idx, b)| match &**b {
+            Block::Para(p) if p.section.is_some() && p.mark.del.is_none() => Some(idx),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Marks header/footer story parts owned exclusively by deleted sections as tracked deletions,
 /// keeping any part owned or still inherited by a surviving section untouched. Returns
-/// `(orig_sec_u, slot, rev_part_id)` entries for surviving sections that gained a newly explicit
-/// header/footer slot in `revised` not satisfied by inheriting a kept deleted-owner part.
+/// [`GainedSlot`] entries for surviving revised sections — both matched sections gaining a newly
+/// explicit slot not satisfied by inheriting a kept deleted-owner part, and unmatched inserted
+/// sections carrying explicit header/footer parts in `revised`.
 fn mark_deleted_section_parts(
     doc: &mut Document,
     (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
-    surviving: &[(usize, usize)],
-    is_surviving: &[bool],
+    (surviving, is_surviving): (&[(usize, usize)], &[bool]),
+    (orig_breaks, live_breaks): (&[Option<BreakPos>], &[usize]),
     del: u32,
     plain_revised: bool,
-) -> Vec<(usize, usize, u32)> {
+) -> Vec<GainedSlot> {
     let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
-    let mut gained_slots: Vec<(usize, usize, u32)> = Vec::new();
+    let mut gained_slots: Vec<GainedSlot> = Vec::new();
+    let mut matched_rev = vec![false; rev_secs.len()];
     for &(u, v) in surviving {
+        if let Some(flag) = matched_rev.get_mut(v) {
+            *flag = true;
+        }
         let (Some(o), Some(r)) = (orig_secs.get(u), rev_secs.get(v)) else { continue };
         let own = o.own_slots();
         let rev_own = r.own_slots();
@@ -1897,16 +1939,25 @@ fn mark_deleted_section_parts(
             let inherited_from_deleted_owner = if let Some((owner_u, id)) = o.eff_slots.get(slot).copied().flatten() {
                 // Linked to an earlier section: keep if the defining section survived; otherwise
                 // keep the deleted owner's part only when this section is the first surviving
-                // section after `owner_u`, explicitly owns that slot in `revised` (not still
-                // inheriting from an earlier surviving owner), and matches in content and
-                // formatting (e.g. deleted section 1 whose header surviving section 2 now owns).
+                // section after `owner_u`, no intervening live break (including an unmatched
+                // inserted break) sits between `owner_u` and `v`, this section explicitly owns
+                // that slot in `revised`, and it matches in content and formatting.
                 let owner_survived = is_surviving.get(owner_u).copied().unwrap_or(false);
                 let first_survivor_after_owner = !is_surviving.get(owner_u.saturating_add(1)..u).is_some_and(|slice| slice.iter().any(|&s| s));
+                let owner_merges_into_v = if live_breaks.len().saturating_add(1) != rev_secs.len() {
+                    true
+                } else if let Some(owner_brk) = orig_breaks.get(owner_u).copied().flatten() {
+                    let after_prev = v == 0 || live_breaks.get(v - 1).is_some_and(|&prev| owner_brk.out_idx > prev);
+                    let before_cur = live_breaks.get(v).is_none_or(|&cur| owner_brk.out_idx < cur);
+                    after_prev && before_cur
+                } else {
+                    false
+                };
                 let rev_explicit = rev_own.get(slot).copied().flatten().is_some();
                 if owner_survived {
                     surviving_parts.insert(id);
                     false
-                } else if first_survivor_after_owner && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot) {
+                } else if first_survivor_after_owner && owner_merges_into_v && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot) {
                     surviving_parts.insert(id);
                     true
                 } else {
@@ -1919,7 +1970,20 @@ fn mark_deleted_section_parts(
                 && !inherited_from_deleted_owner
                 && let Some(rev_part_id) = rev_own.get(slot).copied().flatten()
             {
-                gained_slots.push((u, slot, rev_part_id));
+                gained_slots.push(GainedSlot { orig_u: Some(u), rev_v: v, slot, rev_part_id });
+            }
+        }
+    }
+
+    if !plain_revised {
+        for (v, r) in rev_secs.iter().enumerate() {
+            if matched_rev.get(v).copied().unwrap_or(false) {
+                continue;
+            }
+            for (slot, rev_part_id) in r.own_slots().into_iter().enumerate() {
+                if let Some(rev_part_id) = rev_part_id {
+                    gained_slots.push(GainedSlot { orig_u: None, rev_v: v, slot, rev_part_id });
+                }
             }
         }
     }
@@ -1944,17 +2008,45 @@ fn mark_deleted_section_parts(
     gained_slots
 }
 
-/// Adopts revised header/footer parts for surviving sections that transitioned from inherited
-/// (`None`) in `original` to explicit (`Some`) in `revised`, marking the adopted parts as wholly
-/// inserted so Accept All retains the revised explicit story and Reject All strips it back to
-/// inherited (`None`).
+/// Resolves the surviving carrier in `out` (or `doc.last_section`) for a gained slot, ensuring a
+/// gained part is never attached to a paragraph carrying a deletion mark and never overwrites an
+/// already-populated slot.
+fn resolve_gained_target(
+    doc: &Document,
+    out: &[Arc<Block>],
+    (orig_secs, rev_count): (&[SectionInfo], usize),
+    (live_break_out_indices, old_break_to_out): (&[usize], &BTreeMap<usize, usize>),
+    g: &GainedSlot,
+) -> Option<Option<usize>> {
+    if g.rev_v.saturating_add(1) == rev_count {
+        return section_slot(&doc.last_section, g.slot).is_none().then_some(None);
+    }
+    let out_idx = if live_break_out_indices.len().saturating_add(1) == rev_count {
+        live_break_out_indices.get(g.rev_v).copied()?
+    } else {
+        let old_idx = g.orig_u.and_then(|u| orig_secs.get(u)?.break_block)?;
+        old_break_to_out.get(&old_idx).copied()?
+    };
+    let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { return None };
+    let sec = p.section.as_deref()?;
+    if p.mark.del.is_some() || section_slot(sec, g.slot).is_some() {
+        return None;
+    }
+    Some(Some(out_idx))
+}
+
+/// Adopts revised header/footer parts for surviving sections — both matched sections transitioning
+/// from inherited (`None`) in `original` to explicit (`Some`) in `revised` and unmatched inserted
+/// sections — attaching each adopted wholly-inserted part to that revised section's surviving
+/// carrier (never to a paragraph with a deletion mark) so Accept All retains the revised explicit
+/// story and Reject All strips it cleanly.
 fn adopt_gained_section_parts(
     doc: &mut Document,
     revised: &Document,
     (raw_media, media_map): (&mut BTreeMap<String, Arc<Vec<u8>>>, &mut BTreeMap<String, String>),
-    (orig_secs, out_breaks): (&[SectionInfo], &[(usize, usize)]),
+    (orig_secs, rev_count, live_breaks, out_breaks): (&[SectionInfo], usize, &[usize], &[(usize, usize)]),
     out: &mut [Arc<Block>],
-    gained_slots: &[(usize, usize, u32)],
+    gained_slots: &[GainedSlot],
     ctx: &mut DiffCtx<'_>,
 ) {
     if gained_slots.is_empty() {
@@ -1962,27 +2054,22 @@ fn adopt_gained_section_parts(
     }
     let old_break_to_out: BTreeMap<usize, usize> = out_breaks.iter().map(|&(out_idx, old_idx)| (old_idx, out_idx)).collect();
     let mut adopted_parts: BTreeMap<u32, u32> = BTreeMap::new();
-    for &(u, slot, rev_part_id) in gained_slots {
-        let Some(orig_sec) = orig_secs.get(u) else { continue };
-        let target_out_idx = match orig_sec.break_block {
-            Some(old_idx) => match old_break_to_out.get(&old_idx).copied() {
-                Some(out_idx) if matches!(out.get(out_idx).map(|b| &**b), Some(Block::Para(p)) if p.section.is_some()) => Some(out_idx),
-                _ => continue,
-            },
-            None => None,
+    for g in gained_slots {
+        let Some(target_out_idx) = resolve_gained_target(doc, out, (orig_secs, rev_count), (live_breaks, &old_break_to_out), g) else {
+            continue;
         };
-        let new_id = if let Some(&id) = adopted_parts.get(&rev_part_id) {
+        let new_id = if let Some(&id) = adopted_parts.get(&g.rev_part_id) {
             id
         } else {
-            let Some(rev_part) = revised.parts.get(&rev_part_id) else { continue };
-            let kind = if slot < 3 { wordcraft_doc::PartKind::Header } else { wordcraft_doc::PartKind::Footer };
+            let Some(rev_part) = revised.parts.get(&g.rev_part_id) else { continue };
+            let kind = if g.slot < 3 { wordcraft_doc::PartKind::Header } else { wordcraft_doc::PartKind::Footer };
             let mut adopted = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_part.blocks);
             if adopted.is_empty() {
                 adopted.push(para_block(Paragraph::new()));
             }
             let marked: Vec<Arc<Block>> = adopted.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
             let id = doc.add_part(kind, marked);
-            adopted_parts.insert(rev_part_id, id);
+            adopted_parts.insert(g.rev_part_id, id);
             id
         };
         match target_out_idx {
@@ -1990,7 +2077,7 @@ fn adopt_gained_section_parts(
                 if let Some(blk) = out.get_mut(out_idx)
                     && let Block::Para(p) = Arc::make_mut(blk)
                     && let Some(sec) = p.section.as_deref_mut()
-                    && let Some(slot_ref) = section_slot_mut(sec, slot)
+                    && let Some(slot_ref) = section_slot_mut(sec, g.slot)
                 {
                     *slot_ref = Some(new_id);
                     p.touch();
@@ -1998,7 +2085,7 @@ fn adopt_gained_section_parts(
                 }
             }
             None => {
-                if let Some(slot_ref) = section_slot_mut(&mut doc.last_section, slot) {
+                if let Some(slot_ref) = section_slot_mut(&mut doc.last_section, g.slot) {
                     *slot_ref = Some(new_id);
                     ctx.changes = ctx.changes.saturating_add(1);
                 }
@@ -2057,8 +2144,16 @@ fn reconcile_deleted_sections(
     }
 
     reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo), out, ctx);
-    let gained_slots = mark_deleted_section_parts(doc, (&orig_secs, &rev_secs), &surviving, &is_surviving, ctx.del, ctx.plain_revised);
-    adopt_gained_section_parts(doc, revised, media, (&orig_secs, &trace.out_breaks), out, &gained_slots, ctx);
+    let live_breaks = live_break_out_indices(out);
+    let gained_slots = mark_deleted_section_parts(
+        doc,
+        (&orig_secs, &rev_secs),
+        (&surviving, &is_surviving),
+        (&topo.orig_breaks, &live_breaks),
+        ctx.del,
+        ctx.plain_revised,
+    );
+    adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
 
     // When the original final section itself was deleted, `doc.last_section` will become the
     // surviving final section after Accept All removes the preceding break(s). Track any
