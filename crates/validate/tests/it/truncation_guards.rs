@@ -1879,3 +1879,67 @@ fn cr8303_item4_owner_rel_part_withholds_spelling_dependent_join_and_preserves_a
         );
     }
 }
+
+/// PR #8303 item 7: when all unique entries fit inside the body limit and settings is readable Off,
+/// an unrelated raw duplicate beyond the central-directory scan must not manufacture
+/// `DiscoveryIncomplete` or a spurious compatibility coverage note, whereas a raw duplicate of
+/// `word/settings.xml` itself still triggers `DiscoveryIncomplete`.
+#[test]
+fn cr8303_item7_unrelated_raw_duplicate_preserves_established_off_settings() {
+    let ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/settings.xml", common::CT_SETTINGS), ("/word/header1.xml", common::CT_HEADER)],
+    );
+    let mut bm = String::with_capacity(16_381 * 64);
+    bm.push_str(&format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p>"#));
+    for i in 0..16_381 {
+        bm.push_str(&format!(r#"<w:bookmarkStart w:id="{i}" w:name="b{i}"/><w:bookmarkEnd w:id="{i}"/>"#));
+    }
+    bm.push_str("</w:p></w:hdr>");
+    let bm_hdr = bm.into_bytes();
+    let settings_off = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let settings_on = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:uiCompat97to2003/></w:settings>"#).into_bytes();
+    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{R_NS}/settings" Target="settings.xml"/>"#));
+
+    let base_with_20000_unique = || {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels.clone()),
+            ("word/settings.xml".to_string(), settings_off.clone()),
+            ("word/header1.xml".to_string(), bm_hdr.clone()),
+        ];
+        let fillers = ENTRY_LIMIT - entries.len();
+        push_bin_fillers(&mut entries, fillers);
+        entries
+    };
+
+    // Unrelated padding duplicate at raw record 20,001 (unique count stays 20,000).
+    let mut unrelated = base_with_20000_unique();
+    unrelated.push(("pad/x00000.bin".to_string(), Vec::new()));
+    let unrelated_bytes = common::replace_all(&stored_zip(&unrelated), b"pad/x00000.bin", b"pad/f00000.bin");
+    let r_unrelated = validate_bytes(&unrelated_bytes);
+    assert_eq!(r_unrelated.verdict, Verdict::Incomplete, "{r_unrelated:?}");
+    assert!(!r_unrelated.findings.iter().any(|f| f.rule == "BOOKMARK-COUNT"), "{:?}", r_unrelated.findings);
+    assert!(
+        !r_unrelated.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+        "unrelated raw duplicate must not emit compat coverage note: {:?}",
+        r_unrelated.coverage_notes
+    );
+
+    // Control: exact settings duplicate at raw record 20,001 (unique count stays 20,000).
+    // With On first and Off last, the zip reader retains Off while the competing On record sits in
+    // the raw duplicate, so settings_discovery_incomplete must yield DiscoveryIncomplete.
+    let mut settings_dup = base_with_20000_unique();
+    settings_dup[4].1 = settings_on;
+    settings_dup.push(("word/settingx.xml".to_string(), settings_off));
+    let settings_dup_bytes = common::replace_all(&stored_zip(&settings_dup), b"word/settingx.xml", b"word/settings.xml");
+    let r_settings_dup = validate_bytes(&settings_dup_bytes);
+    assert_eq!(r_settings_dup.verdict, Verdict::Incomplete, "{r_settings_dup:?}");
+    assert!(
+        r_settings_dup.coverage_notes.iter().any(|n| n.contains("compatibility limits")),
+        "settings raw duplicate must trigger DiscoveryIncomplete compat note: {:?}",
+        r_settings_dup.coverage_notes
+    );
+}
