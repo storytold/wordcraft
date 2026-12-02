@@ -294,6 +294,7 @@ mod tests {
         s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
         s.run("edit.paste", &json!({})).unwrap();
         let k = kinds(&mut s);
-        assert!(k.iter().all(|(k, m)| k.starts_with("move") && m == "move1"), "{k:?}");
+        assert!(k.iter().any(|(k, m)| k == "moveTo" && m == "move1"), "{k:?}");
+        assert!(k.iter().any(|(k, m)| k == "moveFrom" && m == "move1"), "{k:?}");
     }
 }
