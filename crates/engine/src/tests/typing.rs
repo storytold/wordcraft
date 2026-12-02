@@ -1656,6 +1656,36 @@ fn text_formatted_like_a_numbered_heading_stays_as_typed() {
 }
 
 #[test]
+fn a_numbered_heading_that_looks_the_same_does_not_block_an_unnumbered_one() {
+    // Heading 1 looks like Heading 2 but numbers its paragraphs, so only Heading 2 is eligible.
+    let mut s = typed_like_heading("Results", 2);
+    let two = s.doc.styles.get("Heading2").cloned().unwrap_or_default();
+    if let Some(one) = std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        (one.chr, one.para.space_before, one.para.space_after) = (two.chr, two.para.space_before, two.para.space_after);
+        one.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+    }
+    typ(&mut s, "\n");
+    assert_eq!(styled(&s).first().and_then(|(_, st)| st.clone()).as_deref(), Some("Heading2"), "{:?}", styled(&s));
+}
+
+#[test]
+fn a_numbered_heading_is_a_candidate_when_the_paragraph_turns_numbering_off() {
+    // The paragraph's own setting turns numbering off, so Heading 1 does not number it.
+    let mut s = typed_like_heading("Results", 1);
+    if let Some(one) = std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        one.para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+    }
+    if let Ok(p) = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)) {
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+    }
+    typ(&mut s, "\n");
+    assert_eq!(styled(&s).first().and_then(|(_, st)| st.clone()).as_deref(), Some("Heading1"), "{:?}", styled(&s));
+    let p = s.doc.para_at(&Pos::body(0, 0)).cloned().unwrap_or_default();
+    assert_eq!(p.props.numbering.map(|n| n.num), Some(0), "the paragraph keeps numbering off");
+    assert!(s.doc.styles.resolve_para(&p.props).numbering.is_none_or(|n| n.num == 0));
+}
+
+#[test]
 fn a_tracked_heading_autoformat_can_be_rejected() {
     // Enter in the empty paragraph turns a zero-tab line into Heading 1.
     let mut s = with_heading_styles("Title\n");

@@ -485,6 +485,13 @@ pub(super) fn defined_style(s: &Session, at: &Pos) -> Option<wordcraft_doc::Para
             continue;
         }
         let props = wordcraft_doc::props::ParaProps { style: Some(id.clone()), ..Default::default() };
+        // A heading style that would number this paragraph is not a candidate, so it does not
+        // make a match with an unnumbered heading ambiguous. The paragraph's own numbering
+        // setting stays in place, as it does when the style is applied.
+        let numbered = wordcraft_doc::props::ParaProps { numbering: para.props.numbering, ..props.clone() };
+        if styles.resolve_para(&numbered).numbering.is_some_and(|n| n.num != 0) {
+            continue;
+        }
         if char_look(s, Some(&id), &Default::default()) == look && laid_out(s, &props, &heading_mark(s, &id, para)) == before {
             if found.is_some() {
                 return None;
