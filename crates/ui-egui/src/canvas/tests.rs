@@ -36,6 +36,23 @@ fn the_page_shows_the_table_the_grid_previews() {
     assert_eq!(cells(&shown_layout(&mut app)), 0, "no request: the document's own page");
 }
 
+#[test]
+fn cached_page_bodies_reuses_buffer_for_same_layout_and_rebuilds_on_change() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+    let layout_a = app.session.layout();
+    let first = app.canvas.cached_page_bodies(&layout_a);
+    let second = app.canvas.cached_page_bodies(&layout_a);
+    assert!(std::rc::Rc::ptr_eq(&first, &second), "same DocLayout reuses cached bodies Rc");
+    assert_eq!(first.len(), layout_a.pages.len());
+
+    app.run("insert.header", json!({"text": "Header marker."})).unwrap();
+    let layout_b = app.session.layout();
+    assert!(!Arc::ptr_eq(&layout_a, &layout_b));
+    let third = app.canvas.cached_page_bodies(&layout_b);
+    assert!(!std::rc::Rc::ptr_eq(&first, &third), "new DocLayout rebuilds cached bodies");
+    assert_eq!(third.len(), layout_b.pages.len());
+}
+
 /// #3931 review: the preview's pages are drawn from the copy they were laid out from. The
 /// table moves "Kites" down a block, so the document's own block there is not its paragraph.
 #[test]
