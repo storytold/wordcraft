@@ -1044,6 +1044,22 @@ fn text_formats_keep_footnotes() {
     assert!(out(&d, "rtf").contains(r"{\footnote\ftnalt\pard\plain {\super\chftn} End text.\par}"));
 }
 
+/// A copied fragment's document has the body blocks but not the note parts: its HTML has no mark
+/// and no empty note list.
+#[test]
+fn html_fragment_leaves_out_notes_without_a_part() {
+    let mut d = Document::from_text("Main sentence.");
+    let note = d.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(Paragraph::with_text("Note text.", CharProps::default()))]);
+    let obj = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: note, custom: String::new() };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 14), obj, &Default::default()).unwrap();
+    assert!(crate::html::export_fragment(&d).contains("Note text."));
+    let mut copy = Document::new();
+    copy.body = d.body.clone();
+    let html = crate::html::export_fragment(&copy);
+    assert!(html.contains("Main sentence.") && !html.contains("<hr>") && !html.contains("fn1") && !html.contains("<sup>"), "{html}");
+    assert_eq!(crate::txt::export(&copy), b"Main sentence.");
+}
+
 /// A document "Main sentence." with a footnote whose text has a hidden and a tracked-deleted run.
 fn footnote_with_hidden_and_deleted_runs() -> Document {
     let mut d = Document::from_text("Main sentence.");

@@ -254,7 +254,9 @@ fn flow_paras_in(doc: &Document, p: &Paragraph, tracked: bool) -> Vec<Para> {
                     }
                     out.inlines.push(Inline::Anchor(name.clone()));
                 }
-                Some(InlineObject::NoteRef { kind, id, custom }) => {
+                // A reference whose note part isn't in the document (a copied fragment carries
+                // only the body blocks) has no text to show: it leaves no mark and no note.
+                Some(InlineObject::NoteRef { kind, id, custom }) if doc.story(StoryRef::Part(*id)).is_some() => {
                     if !buf.is_empty() {
                         out.push_text(&std::mem::take(&mut buf), &f);
                     }
