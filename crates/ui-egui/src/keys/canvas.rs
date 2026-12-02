@@ -115,38 +115,17 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
 /// How long the browser paste event paired with Mod+Shift+V is waited for (#5616).
 const PASTE_WAIT: f64 = 1.0;
 
-fn is_modifier_key(key: Key) -> bool {
-    matches!(
-        key,
-        Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight
-    )
-}
-
-/// Ends the wait for the browser paste event paired with Mod+Shift+V when a key press, pointer
-/// press, focus change, or `PASTE_WAIT` passes without one (#5616).
+/// Ends the wait for the browser paste event paired with Mod+Shift+V on a pointer press,
+/// focus change, or after `PASTE_WAIT` without one (#5616). Key and typing order against a
+/// queued paste is handled in `page_input` (after `craft` extracts `Event::Paste` into
+/// `EditorInput::Edit(EditCommand::Paste)`) and non-paste key commands clear it in `run_fired`.
 pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
-    if mod_shift_v_pressed_this_frame(ctx) {
-        app.canvas.mod_shift_v_armed = true;
-    } else if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if !is_modifier_key(*key)))) {
-        app.canvas.mod_shift_v_armed = false;
-    }
     if !app.canvas.ignore_next_paste {
         app.canvas.paste_wait_since = None;
         return;
     }
     let (now, clear) = ctx.input(|i| {
-        let mut clear = false;
-        for e in &i.events {
-            if matches!(e, egui::Event::Paste(_)) {
-                break;
-            }
-            if matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::WindowFocused(_))
-                || matches!(e, egui::Event::Key { key, pressed: true, .. } if !is_modifier_key(*key))
-            {
-                clear = true;
-                break;
-            }
-        }
+        let clear = i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::WindowFocused(_)));
         (i.time, clear)
     });
     if clear || app.canvas.paste_wait_since.is_some_and(|t| now - t > PASTE_WAIT) {
@@ -156,9 +135,10 @@ pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
 }
 
 fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+    let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
     let chord_pressed = ctx.input(|i| {
         i.events.iter().any(|ev| {
-            matches!(ev, egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt)
+            matches!(ev, egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt && (!mac || !modifiers.ctrl))
         })
     });
     if !chord_pressed {

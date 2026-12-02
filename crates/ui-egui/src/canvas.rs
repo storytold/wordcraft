@@ -273,9 +273,6 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
-    /// True when the Mod+Shift+V key press was seen, so `paste_format_command` knows which
-    /// shortcut triggered `edit.pasteFormat` even after a quick tap releases modifiers.
-    pub(crate) mod_shift_v_armed: bool,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -492,7 +489,6 @@ impl Default for CanvasState {
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
-            mod_shift_v_armed: false,
         }
     }
 }
