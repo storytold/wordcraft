@@ -167,6 +167,10 @@ pub struct Prefs {
     /// How far a touchpad swipe the system reports in points (Wayland, macOS) scrolls (#6146).
     #[serde(default, alias = "touchpadScrollSpeed")]
     pub touchpad_scroll_speed: ScrollSpeed,
+    /// File › Options › Agents: the port agents connect on, the folders they may open from and save
+    /// to, and what `wordcraft-cli mcp` does while the app is closed ([`crate::agents`]). Saved as
+    /// the `integrations` section, which `wordcraft-cli mcp` reads too. Agents can't change it.
+    pub integrations: craft::automation::agents::AgentSettings,
 }
 
 impl Default for Prefs {
@@ -228,6 +232,7 @@ impl Default for Prefs {
             font_download_notice: true,
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
+            integrations: craft::automation::agents::AgentSettings::default(),
         }
     }
 }

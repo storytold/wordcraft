@@ -12,7 +12,7 @@ workspace = true
 # The craft libraries through their one facade (`craft::ui`, `craft::i18n`, `craft::window`, `craft::update`, ...),
 # at the workspace's one craft-libs pin.
 craft = { workspace = true, features = [
-    "ui", "automation", "codepage", "keymap", "platform", "quit", "settings",
+    "ui", "automation", "automation-agents", "codepage", "keymap", "platform", "quit", "settings",
     "color", "color-ui", "control", "draw", "font-manager", "gpu", "menu", "pages", "print", "review", "table", "text",
     "text-find", "web-api", "web-host", "window",
 ] }
