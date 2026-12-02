@@ -2089,8 +2089,10 @@ fn a_none_format_label_shows_its_text_and_tabs_to_the_indent() {
 
 #[test]
 fn a_list_number_is_never_kerned() {
+    // The test fonts have kerning pairs: with a fallback face without them both widths would match.
+    crate::test_fonts();
     // Word draws "11)" at the width of its unkerned digits even with Kerning for fonts on (measured
-    // in Word for Windows, Times New Roman 12 pt: 16 pt where the kerned "11)" of the text is
+    // in Word for Mac, Times New Roman 12 pt: 16 pt where the kerned "11)" of the text is
     // 15.55 pt), so the number passes a hanging indent the kerned one would fit in.
     let width = |kern: f32| {
         let mut d = Document::from_text("text");

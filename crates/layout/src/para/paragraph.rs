@@ -543,7 +543,7 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     let (text, lvl) = cx.env.label.as_ref().filter(|_| !break_only && !cx.env.joined)?;
     let mut rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
     // Word never kerns a list number, whatever the kerning of the paragraph mark or the level
-    // (measured in Word for Windows: "11)" in Times New Roman with kerning on is 16 pt wide, not
+    // (measured in Word for Mac: "11)" in Times New Roman with kerning on is 16 pt wide, not
     // the 15.55 pt of the kerned "11", so it passes a 312-twip hanging indent and the text goes on
     // to the next tab stop).
     Arc::make_mut(&mut rc).kern = 0.0;
