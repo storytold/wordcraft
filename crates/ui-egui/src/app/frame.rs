@@ -76,6 +76,9 @@ impl WordApp {
     /// shell's regions; a window another command swapped in mid-draw returns none.
     pub(super) fn paint_window(&mut self, ui: &mut egui::Ui) -> ShellRegions {
         crate::announce::expose(self, ui.ctx());
+        if self.chrome.ribbon_context_menu {
+            self.chrome.ribbon_context_menu_tick = self.chrome.ribbon_context_menu_tick.wrapping_add(1);
+        }
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
@@ -148,17 +151,21 @@ impl WordApp {
                 });
                 r
             }
-            None if ribbon_visible => match &self.chrome.last_ribbon {
-                Some(r) => craft::menu::RibbonOutput {
-                    shown: r.shown.clone(),
-                    picked: None,
-                    tab_ids: r.tab_ids.clone(),
-                    controls: r.controls.clone(),
-                    tabs: r.tabs,
-                },
-                None => ribbon::no_ribbon(),
-            },
+            None if ribbon_visible => {
+                self.chrome.ribbon_context_menu = false;
+                match &self.chrome.last_ribbon {
+                    Some(r) => craft::menu::RibbonOutput {
+                        shown: r.shown.clone(),
+                        picked: None,
+                        tab_ids: r.tab_ids.clone(),
+                        controls: r.controls.clone(),
+                        tabs: r.tabs,
+                    },
+                    None => ribbon::no_ribbon(),
+                }
+            }
             None => {
+                self.chrome.ribbon_context_menu = false;
                 self.chrome.last_ribbon = None;
                 ribbon::no_ribbon()
             }
