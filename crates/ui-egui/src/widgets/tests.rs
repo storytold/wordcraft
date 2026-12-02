@@ -232,6 +232,7 @@ fn drawn_buttons_fade_in_on_hover_and_darken_while_pressed() {
 /// on subsequent typing.
 #[test]
 fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
+    const RECENT: &str = "Source Serif 4";
     let env = FontEnv { os: Os::None, ..Default::default() };
     let catalog = Arc::new(Catalog::new(env).with_font_service(false));
     catalog.set_app_dirs(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]);
@@ -239,7 +240,7 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
 
     let mut settings = FontPickerSettings::default();
-    settings.recent = vec!["Source Serif 4".to_string()];
+    settings.recent = vec![RECENT.to_string()];
     let mut family = String::new();
 
     let mut h = crate::test_harness::builder().with_size(vec2(400.0, 900.0)).build_ui(move |ui| {
@@ -263,16 +264,16 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
         h.step();
     };
 
-    let frames: [(Vec<egui::Event>, &[&str], &[&str]); 7] = [
+    let frames: [(Vec<egui::Event>, &[&str], &[&str], bool); 7] = [
         // Typing an unmatched query clears the list; one Backspace restores recents + all fonts on that frame.
-        (vec![egui::Event::Text("x".into())], &[], &["Source Serif 4", "Inter", "JetBrains Mono"]),
-        (erase(), &["Source Serif 4", "Inter", "JetBrains Mono"], &[]),
+        (vec![egui::Event::Text("x".into())], &[], &[RECENT, "Inter", "JetBrains Mono"], false),
+        (erase(), &[RECENT, "Inter", "JetBrains Mono"], &[], true),
         // Typing narrows immediately on the keystroke frame and excludes non-matching families.
-        (vec![egui::Event::Text("jet".into())], &["JetBrains Mono"], &["Inter", "Source Serif 4"]),
-        (erase(), &["JetBrains Mono"], &["Inter"]),
-        (erase(), &["JetBrains Mono"], &["Inter"]),
-        (erase(), &["Source Serif 4", "Inter", "JetBrains Mono"], &[]),
-        (vec![egui::Event::Text("int".into())], &["Inter"], &["JetBrains Mono"]),
+        (vec![egui::Event::Text("jet".into())], &["JetBrains Mono"], &["Inter", RECENT], false),
+        (erase(), &["JetBrains Mono"], &["Inter"], false),
+        (erase(), &["JetBrains Mono"], &["Inter"], false),
+        (erase(), &[RECENT, "Inter", "JetBrains Mono"], &[], true),
+        (vec![egui::Event::Text("int".into())], &["Inter"], &["JetBrains Mono"], false),
     ];
 
     fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -287,7 +288,7 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
         }
     }
 
-    for (n, (events, expected, excluded)) in frames.into_iter().enumerate() {
+    for (n, (events, expected, excluded, restores_recents)) in frames.into_iter().enumerate() {
         send(&mut h, events);
         let mut texts = Vec::new();
         for clipped in &h.output().shapes {
@@ -298,6 +299,17 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
         }
         for label in excluded {
             assert!(texts.iter().all(|t| t != label), "keystroke {n}: expected {label:?} to be filtered out on the frame, got texts: {texts:?}");
+        }
+        if restores_recents {
+            let recent_y = h.get_by_label("Recently Used Fonts").rect().min.y;
+            let all_y = h.get_by_label("All Fonts").rect().min.y;
+            assert!(
+                h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| {
+                    let y = row.rect().min.y;
+                    recent_y < y && y < all_y
+                }),
+                "keystroke {n}: expected {RECENT:?} between Recently Used Fonts and All Fonts on the clearing frame"
+            );
         }
     }
 }
