@@ -5309,6 +5309,7 @@ fn compare_revised_header_with_tracked_deletion_clears_stray_del_ids() {
         author: "Other".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let live_para = Paragraph::with_text("Live header text", CharProps::default());
     let mut del_para = Paragraph::with_text("Deleted text in revised header", CharProps::default());
@@ -5364,6 +5365,7 @@ fn compare_revised_header_preserves_joined_deleted_paragraph_separator() {
         author: "Other".into(),
         date: "2026-01-01T00:00:00Z".into(),
         move_name: None,
+        date_utc: None,
     });
     let mut first = Paragraph::with_text("First ", CharProps::default());
     first.mark.del = Some(0);
