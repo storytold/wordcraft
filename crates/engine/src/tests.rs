@@ -9721,6 +9721,8 @@ fn insert_icon_places_a_picture_of_the_requested_size_that_saves_and_recolours()
 #[test]
 fn markup_pdf_takes_the_track_changes_option_colours() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Governed by Kansas law."));
+    // A fixed creation date, so /CreationDate, /ModDate and the trailer /ID stay stable across second boundaries.
+    s.doc.core.created = "2024-01-01T00:00:00Z".into();
     s.run("review.trackChanges", &json!({"value": true})).unwrap();
     s.run("select.text", &json!({"text": "Kansas"})).unwrap();
     s.run("text.insert", &json!({"text": "Missouri"})).unwrap();
