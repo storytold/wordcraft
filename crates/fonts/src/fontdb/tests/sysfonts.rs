@@ -967,6 +967,30 @@ fn a_check_box_keeps_one_face_when_a_symbol_face_loads_during_its_search() {
 }
 
 #[test]
+fn a_bold_run_of_check_boxes_keeps_one_face_when_a_symbol_face_loads_during_its_style_lookup() {
+    // A bold run of boxes chose DejaVu Sans, the first listed face loaded with all three, and
+    // looked up its bold face while another thread loaded Apple Symbols, listed earlier. The run's
+    // answer was remembered for the face count after that load, so the run kept DejaVu Sans while
+    // each box alone took Apple Symbols.
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    let primary = db.face("Inter", "Regular");
+    db.add_document_fonts(vec![(with_every_ballot_box("DejaVu Sans"), "DejaVu Sans".to_string())]);
+    let apple = with_every_ballot_box("Apple Symbols");
+    *db.run_style_hook.lock().unwrap() = Some(Box::new(move |db| {
+        // A font load adds faces and leaves the generation as it is.
+        db.add_fonts(vec![(apple, None)]);
+    }));
+    let run = ['☐', '☑', '☒'];
+    assert!(db.fallback_for_run(&run, primary.id(), true, false).is_some());
+    assert!(db.run_style_hook.lock().unwrap().is_none(), "Apple Symbols loaded during the run's style lookup");
+    let boxes: Vec<String> = run.iter().map(|c| db.fallback_styled(*c, primary.id(), true, false).expect("a face has it").family.clone()).collect();
+    assert_eq!(boxes, ["Apple Symbols"; 3], "the first listed face with all three, for every state");
+    let again = db.fallback_for_run(&run, primary.id(), true, false).expect("a face has them");
+    assert_eq!(again.family, "Apple Symbols", "the run takes the face each box takes");
+}
+
+#[test]
 fn catalog_postscript_names() {
     let dir = font_dir("postscript");
     for path in [dir.join("Sysfont-Regular.ttf"), dir.join("Sub/Sysfont-Bold.TTF")] {

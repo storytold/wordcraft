@@ -280,10 +280,14 @@ impl FontDb {
             (true, false) => "Bold",
             _ => "Italic",
         };
-        let before_style = self.read_faces().len();
+        // The count stays the one `base` was chosen from. `base` is loaded, so the style lookup
+        // only picks among the family's loaded faces and loads nothing: a later count could only
+        // take in a face another thread loaded meanwhile, and cache this answer for faces it never
+        // saw (#7863).
         let styled = self.face(&base.family, style);
-        if before_style == checked {
-            checked = self.read_faces().len();
+        #[cfg(test)]
+        if let Some(hook) = self.run_style_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            hook(self);
         }
         let face = if styled.family.eq_ignore_ascii_case(&base.family) && styled_covers(&styled, &base, chars) && styled.id != exclude {
             styled
