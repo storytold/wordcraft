@@ -280,11 +280,13 @@ impl Session {
             findings: _,
             ribbon: _,
             editing_lang: _,
+            math_left: _,
             math_latex: _,
             math_normal_text: _,
             last_highlight: _,
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
+            format_state: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
