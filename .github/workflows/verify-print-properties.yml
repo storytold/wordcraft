@@ -1,0 +1,36 @@
+name: Verify WordCraft printer Properties
+on:
+  push:
+    branches: [verify/wordcraft-windows-properties-4859]
+permissions:
+  contents: read
+jobs:
+  properties:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      - name: Apply the staged native window owner accessor to the locked library revision
+        shell: python
+        run: |
+          import base64, json, pathlib, subprocess
+          graph = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", "x86_64-pc-windows-msvc"]))
+          package, = (p for p in graph["packages"] if p["name"] == "craft-ui-contract")
+          crate = pathlib.Path(package["manifest_path"]).parent
+          framework = pathlib.Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=crate, text=True).strip())
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=framework, text=True).strip()
+          assert head == "d73e274a01408ef433a291a667e6014937d72165", head
+          patch = base64.b64decode(pathlib.Path(".github/qa/native-viewport-owner.patch.b64").read_bytes())
+          subprocess.run(["git", "apply", "--check"], cwd=framework, input=patch, check=True)
+          subprocess.run(["git", "apply"], cwd=framework, input=patch, check=True)
+      - name: Check both Properties regressions on Windows
+        run: cargo test --locked -p wordcraft-ui-egui --lib printer_properties_ -- --nocapture
+      - name: Compile the real Windows driver dialog and its native window owner
+        run: cargo check --locked -p wordcraft
