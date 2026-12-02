@@ -9498,6 +9498,18 @@ fn a_line_breaks_after_a_space_before_closing_punctuation() {
 }
 
 #[test]
+fn a_line_breaks_after_a_space_before_closing_punctuation_but_not_before_a_word_joiner() {
+    // A word joiner (U+2060, U+FEFF) or a zero-width space (U+200B) after a space never starts a
+    // line (UAX #14 LB11, LB7), so no line may start with one.
+    for joiner in ['\u{2060}', '\u{FEFF}', '\u{200B}'] {
+        let text: String = (1..80).map(|i| format!("{} {joiner}{} ", "w".repeat(i % 9 + 1), "v".repeat(i % 7 + 1))).collect();
+        let lines = body_lines(&lay(&Document::from_text(&text)), &text);
+        assert!(lines.len() > 5, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with(joiner)), "a line starts with U+{:04X}: {lines:?}", joiner as u32);
+    }
+}
+
+#[test]
 fn a_line_breaks_after_the_space_of_an_opening_bracket() {
     // UAX #14 (LB14) keeps "( " with the word after it; Word breaks after the space.
     let text: String = (1..60).map(|i| format!("{} ( word ", "w".repeat(i % 9 + 1))).collect();
