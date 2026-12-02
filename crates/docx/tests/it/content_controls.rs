@@ -943,10 +943,10 @@ fn inline_mc_block_branch_preserves_breaks_and_formatting_while_cell_lifts_block
     let d_choice = read(&package(&link_choice)).unwrap();
     assert_eq!(d_choice.plain_text(StoryRef::Body), "A\nB");
     let para = d_choice.body[0].as_para().expect("hyperlink paragraph");
-    let props_a = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "A").map(|(_, p)| p).expect("run A");
-    let props_b = para.run_ranges().find(|(r, _)| &para.text[r.clone()] == "B").map(|(_, p)| p).expect("run B");
-    assert_eq!(props_a.bold, Some(true), "first paragraph bold formatting must survive");
-    assert_ne!(props_b.bold, Some(true), "second paragraph must remain plain");
+    let off_a = para.text.find('A').expect("char A");
+    let off_b = para.text.find('B').expect("char B");
+    assert_eq!(para.props_of_char(off_a).bold, Some(true), "first paragraph bold formatting must survive");
+    assert_ne!(para.props_of_char(off_b).bold, Some(true), "second paragraph must remain plain");
 
     // Fallback-selected block branch inside a hyperlink also preserves breaks and formatting.
     let link_fallback = format!(
@@ -955,10 +955,10 @@ fn inline_mc_block_branch_preserves_breaks_and_formatting_while_cell_lifts_block
     let d_fallback = read(&package(&link_fallback)).unwrap();
     assert_eq!(d_fallback.plain_text(StoryRef::Body), "X\nY");
     let p_fb = d_fallback.body[0].as_para().expect("fallback hyperlink paragraph");
-    let props_x = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "X").map(|(_, p)| p).expect("run X");
-    let props_y = p_fb.run_ranges().find(|(r, _)| &p_fb.text[r.clone()] == "Y").map(|(_, p)| p).expect("run Y");
-    assert_eq!(props_x.italic, Some(true));
-    assert_ne!(props_y.italic, Some(true));
+    let off_x = p_fb.text.find('X').expect("char X");
+    let off_y = p_fb.text.find('Y').expect("char Y");
+    assert_eq!(p_fb.props_of_char(off_x).italic, Some(true));
+    assert_ne!(p_fb.props_of_char(off_y).italic, Some(true));
 
     // In a table cell (block container), the same AlternateContent lifts to separate paragraphs.
     let cell_body = format!(
