@@ -430,6 +430,18 @@ impl<'a> Flow<'a> {
         if !(rp.keep_lines || (rp.keep_next && pb.y + own <= pb.bottom + 0.01)) {
             return before;
         }
+        // Its own footnotes go on its page too, below a separator if they are the page's first,
+        // and its space after then stays clear of them (as in `fit_lines`).
+        let notes = para_notes(ctx.doc, self.p, &self.pl);
+        let mut new_notes: Vec<NoteBox> = Vec::new();
+        for l in &self.pl.lines {
+            let line_notes = notes_on_line(ctx, pb, l, &notes, &new_notes);
+            new_notes.extend(line_notes);
+        }
+        let sep_h = if pb.notes.is_empty() && !new_notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 };
+        let height = height + sep_h + new_notes.iter().map(|n| n.h).sum::<f32>();
+        let has_notes = !pb.notes.is_empty() || !new_notes.is_empty();
+        let after_kept = if has_notes && !break_mark { space_after_kept(ctx, self.block, rp, self.label.is_some()) } else { 0.0 };
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
@@ -439,7 +451,7 @@ impl<'a> Flow<'a> {
             + if rp.keep_next && !closes_page {
                 gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
             } else {
-                0.0
+                after_kept
             };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout

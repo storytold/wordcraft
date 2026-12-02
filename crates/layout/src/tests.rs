@@ -18250,3 +18250,38 @@ fn many_list_definitions_keep_the_list_numbering_in_order() {
     assert_eq!(labels.first().copied(), Some("1."));
     assert_eq!(labels.last().copied(), Some("512."));
 }
+
+/// A kept heading's own footnote takes room on its page too: keep with next counts it, so the
+/// heading doesn't stay behind with its note while the paragraph after it no longer fits there
+/// and goes over alone.
+#[test]
+fn keep_with_next_counts_the_kept_paragraphs_footnotes() {
+    crate::test_fonts();
+    // Pages of the heading, the next paragraph and the heading's note (if any).
+    let pages = |fillers: usize, with_note: bool| -> (usize, usize, Option<usize>) {
+        let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), widow_control: Some(false), ..Default::default() };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        let mut d = Document::new();
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), &plain)).collect();
+        d.body.push(para("HEADING", &ParaProps { keep_next: Some(true), ..plain.clone() }));
+        d.body.push(para("Body text after the heading.", &plain));
+        let note = with_note.then(|| footnote(&mut d, &Pos::body(fillers, 7), &"A note long enough to wrap over several lines. ".repeat(6)));
+        let l = lay(&d);
+        let note_page = note.and_then(|id| note_pieces(&l, id).first().map(|p| p.0));
+        (l.caret(&Pos::body(fillers, 0)).unwrap().page, l.caret(&Pos::body(fillers + 1, 0)).unwrap().page, note_page)
+    };
+    let fit = (20..100).find(|n| pages(*n, false).0 == 1).expect("a filler count that moves the heading") - 1;
+    let mut stayed = false;
+    for n in fit - 8..=fit {
+        assert_eq!(pages(n, false), (0, 0, None), "without the note both start on the first page: {n}");
+        let (heading, body, note) = pages(n, true);
+        assert_eq!(heading, body, "the heading keeps with the next paragraph: {n}");
+        assert_eq!(note, Some(heading), "the note is on the heading's page: {n}");
+        stayed |= heading == 0;
+    }
+    assert!(stayed, "with room for the note the heading stays on the first page");
+}
