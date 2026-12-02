@@ -10,7 +10,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -674,29 +673,6 @@ impl CheckoutIndex {
     }
 }
 
-enum CheckoutRef<'a> {
-    Borrowed(&'a Result<CheckoutIndex, String>),
-    Owned(Result<CheckoutIndex, String>),
-}
-
-impl CheckoutRef<'_> {
-    fn as_result(&self) -> Result<&CheckoutIndex, &str> {
-        match self {
-            Self::Borrowed(r) => r.as_ref().map_err(String::as_str),
-            Self::Owned(r) => r.as_ref().map_err(String::as_str),
-        }
-    }
-}
-
-fn checkout_index_for(crate_root: &Path) -> CheckoutRef<'static> {
-    if crate_root == Path::new(env!("CARGO_MANIFEST_DIR")) {
-        static LIVE: OnceLock<Result<CheckoutIndex, String>> = OnceLock::new();
-        CheckoutRef::Borrowed(LIVE.get_or_init(|| CheckoutIndex::load(crate_root)))
-    } else {
-        CheckoutRef::Owned(CheckoutIndex::load(crate_root))
-    }
-}
-
 fn is_relative_fixture_path(path: &str) -> bool {
     if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || path.contains('\\') {
         return false;
@@ -797,9 +773,10 @@ pub(crate) fn check_registry(
         push_violation(&mut violations, "<registry>", "records", "REG-EMPTY", "evidence.json registry must contain at least one record".to_string());
     }
 
-    let checkout_ref = registry.records.iter().any(|r| r.fixture_path.is_some()).then(|| checkout_index_for(crate_root));
-    let checkout = match &checkout_ref {
-        Some(index) => index.as_result(),
+    let checkout_index = registry.records.iter().any(|r| r.fixture_path.is_some()).then(|| CheckoutIndex::load(crate_root));
+    let checkout = match &checkout_index {
+        Some(Ok(index)) => Ok(index),
+        Some(Err(err)) => Err(err.as_str()),
         None => Err("checkout index not loaded"),
     };
     let ctx = RecordCheckCtx { known_shapes, crate_root, checkout };
@@ -2724,6 +2701,83 @@ fn mutation_anchored_fixture_ignores_git_replace_refs() {
     let (vs, verified) = check_registry(&base_reg, None, &crate_root);
     assert!(vs.is_empty(), "valid HEAD must be immune to hostile replace refs: {vs:?}");
     assert!(verified.verified_anchors.contains("probe-adverse"));
+}
+
+#[test]
+fn mutation_check_registry_loads_fresh_checkout_index_per_call() {
+    const CHILD_ENV: &str = "WORDCRAFT_VALIDATE_FRESH_INDEX_CHILD";
+    const CHILD_DONE_MARKER: &str = "WORDCRAFT_VALIDATE_FRESH_INDEX_CHILD_VERIFIED";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let live_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base_reg = registry_subset(&["probe-adverse"]);
+        for call in 0..2 {
+            let (vs, verified) = check_registry(&base_reg, None, live_root);
+            assert!(vs.is_empty(), "live call {call} failed: {vs:?}");
+            assert!(verified.verified_anchors.contains("probe-adverse"));
+        }
+        println!("{CHILD_DONE_MARKER}");
+        return;
+    }
+
+    // 1. Temp repo: advancing HEAD in the same process is observed immediately by subsequent
+    //    check_registry calls (bad -> good -> bad), without stale index caching.
+    let sandbox = unique_temp_dir("fresh-index-test");
+    let repo_root = sandbox.0.join("repo");
+    let crate_root = repo_root.join("crates/validate");
+    let fixture_dir = crate_root.join("corpus/calibration");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+
+    let live_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let good_bytes = std::fs::read(live_root.join("corpus/calibration/01-not-zip.docx")).unwrap();
+    let fixture = fixture_dir.join("01-not-zip.docx");
+    let git_path = "crates/validate/corpus/calibration/01-not-zip.docx";
+    let base_reg = registry_subset(&["probe-adverse"]);
+
+    init_temp_git_repo(&repo_root);
+    std::fs::write(&fixture, b"v1-bad-bytes").unwrap();
+    run_test_git(&repo_root, &["add", git_path]);
+    commit_test_git(&repo_root, "commit v1 bad fixture");
+
+    let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+    assert!(vs.iter().any(|v| v.invariant == "REG-SHA256-MISMATCH"), "v1 must fail: {vs:?}");
+    assert!(!verified.verified_anchors.contains("probe-adverse"));
+
+    std::fs::write(&fixture, &good_bytes).unwrap();
+    run_test_git(&repo_root, &["add", git_path]);
+    commit_test_git(&repo_root, "commit v2 good fixture");
+
+    let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+    assert!(vs.is_empty(), "v2 must see updated HEAD without stale index: {vs:?}");
+    assert!(verified.verified_anchors.contains("probe-adverse"));
+
+    std::fs::write(&fixture, b"v3-bad-bytes").unwrap();
+    run_test_git(&repo_root, &["add", git_path]);
+    commit_test_git(&repo_root, "commit v3 bad fixture");
+
+    let (vs, verified) = check_registry(&base_reg, None, &crate_root);
+    assert!(vs.iter().any(|v| v.invariant == "REG-SHA256-MISMATCH"), "v3 must see reverted HEAD: {vs:?}");
+    assert!(!verified.verified_anchors.contains("probe-adverse"));
+
+    // 2. Live crate root: two check_registry calls in one process must each run `git ls-tree`
+    //    (proving no process-wide OnceLock caches the first HEAD tree for CARGO_MANIFEST_DIR).
+    let trace_path = sandbox.0.join("git-trace.log");
+    let out = Command::new(std::env::current_exe().unwrap())
+        .env(CHILD_ENV, "1")
+        .env("GIT_TRACE", &trace_path)
+        .args(["--exact", "evidence_audit_tests::mutation_check_registry_loads_fresh_checkout_index_per_call", "--nocapture"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.lines().any(|line| line.trim_end_matches('\r') == CHILD_DONE_MARKER),
+        "live fresh-index child failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trace = std::fs::read_to_string(&trace_path).unwrap();
+    let ls_tree_calls = trace.lines().filter(|line| line.contains("ls-tree")).count();
+    assert_eq!(ls_tree_calls, 2, "two live check_registry calls must each load a fresh HEAD tree:\n{trace}");
 }
 
 #[test]
