@@ -2116,10 +2116,12 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
 /// Returns `(complete, edges_complete, inventory_complete)`: general traversal completeness,
-/// whether internal relationship edge discovery is complete (an unevaluated DTD with no entity
-/// references can add an internal edge only via defaults on an unrecognized container/declaration
-/// or a declaration omitting `Id`/`Type`/`Target`), and whether the traversal can certify an OPC
-/// inventory. Other checks can still diagnose the declarations obtained from a source with loss.
+/// whether internal relationship edge discovery is complete (keeping all structural, root,
+/// depth, and discarded-declaration guards, and opening the frontier on any unevaluated DTD
+/// over a body with a depth-1 `Relationship` unless bounded parsing proves the DTD is solely
+/// literal `<!ATTLIST Relationship TargetMode CDATA "External">` / `'External'` declarations),
+/// and whether the traversal can certify an OPC inventory. Other checks can still diagnose
+/// the declarations obtained from a source with loss.
 fn parse_opc_children(
     text: &str,
     container: &[u8],
@@ -2152,6 +2154,9 @@ fn parse_opc_children(
     let mut structural_loss = false;
     let mut doctype_loss = false;
     let mut dtd_edge_risk = false;
+    let mut saw_depth1_relationship = false;
+    let mut doctypes = 0usize;
+    let mut only_cdata_targetmode_external_defaults = true;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
@@ -2185,6 +2190,9 @@ fn parse_opc_children(
                     valid_root = recognized && local.as_ref() == container;
                 } else if valid_root && recognized {
                     if depth == 1 {
+                        if container == b"Relationships" && local.as_ref() == b"Relationship" {
+                            saw_depth1_relationship = true;
+                        }
                         let ok = visit(&e);
                         inventory_complete &= ok;
                         dtd_edge_risk |= !ok;
@@ -2193,6 +2201,9 @@ fn parse_opc_children(
                         inventory_complete = false;
                     }
                 } else if depth == 1 && container == b"Relationships" && local.as_ref() == b"Relationship" {
+                    if valid_root {
+                        saw_depth1_relationship = true;
+                    }
                     dtd_edge_risk = true;
                 }
                 depth += usize::from(opens);
@@ -2222,11 +2233,17 @@ fn parse_opc_children(
             // that this walk does not traverse.
             Event::DocType(e) => {
                 inventory_complete = false;
+                doctypes += 1;
                 doctype_loss |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                only_cdata_targetmode_external_defaults &=
+                    doctypes == 1 && roots == 0 && depth == 0 && crate::scan::doctype_is_only_cdata_targetmode_external_defaults(e.as_ref(), 4096);
             }
             Event::Eof => {
                 let complete = depth == 0 && !structural_loss && !doctype_loss;
-                let edges_complete = depth == 0 && !structural_loss && !(doctype_loss && (dtd_edge_risk || roots != 1 || !valid_root));
+                let edges_complete = depth == 0
+                    && !structural_loss
+                    && !(doctype_loss
+                        && (dtd_edge_risk || roots != 1 || !valid_root || (saw_depth1_relationship && !only_cdata_targetmode_external_defaults)));
                 return (complete, edges_complete, depth == 0 && roots == 1 && valid_root && inventory_complete);
             }
         }

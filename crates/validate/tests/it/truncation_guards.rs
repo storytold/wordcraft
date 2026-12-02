@@ -2289,3 +2289,129 @@ fn cr8303_r2_item2_incomplete_reached_rels_opens_doctype_frontier_while_empty_of
     );
     assert!(r_attlist.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE")), "{:?}", r_attlist.coverage_notes);
 }
+
+/// PR #8303 fix round 5 (Astra THIRD-PREDICATE disposition):
+/// - Fixture 122 shape (`<!ATTLIST Relationship TargetMode CDATA "External">` / `'External'` with
+///   XML whitespace) keeps the exemption and preserves `Warning / ByConstruction`.
+/// - Padded NMTOKEN `Target` on a reached non-empty `<Relationships>` withholds `XML-DOCTYPE` on
+///   `word/item.xml`, while the explicit unpadded control keeps `Error / Observed`.
+/// - The valid empty `<Relationships/>` container control with an unevaluated ATTLIST has no
+///   depth-1 `Relationship` destination to lose and preserves `Warning / ByConstruction`.
+/// - Non-`"External"` defaults, `#FIXED`, external DTD identifiers, additional declaration kinds,
+///   and exhausted classification budgets get no exemption and withhold `XML-DOCTYPE`.
+#[test]
+fn cr8303_r2_item2_third_predicate_nmtoken_exemption_and_controls() {
+    let ct = common::content_types_xml(&[], &[("/word/item.xml", "application/xml")]);
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let hyperlink_rel = format!(r#"<Relationship Id="rLink" Type="{R_NS}/hyperlink" Target="other.docx"/>"#);
+    let rels_with_dtd = |dtd: &str, body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{dtd}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#
+        )
+        .into_bytes()
+    };
+    let run_pkg = |doc_rels: Vec<u8>| {
+        validate_bytes(&stored_zip(&[
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/item.xml".to_string(), item.clone()),
+        ]))
+    };
+
+    // 1. Fixture 122 shape (double-quoted and single-quoted + XML whitespace): Warning/ByConstruction preserved.
+    for (label, dtd) in [
+        ("fixture122-double-quote", r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#),
+        ("fixture122-single-quote-ws", "<!DOCTYPE Relationships\n[\t<!ATTLIST\r\nRelationship\tTargetMode  CDATA\n'External' >\n]>"),
+    ] {
+        let report = run_pkg(rels_with_dtd(dtd, &hyperlink_rel));
+        let rels_finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/document.xml.rels"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on rels part: {report:?}"));
+        assert_eq!((rels_finding.severity, rels_finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{label}: {rels_finding:?}");
+        let item_finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-DOCTYPE on word/item.xml: {report:?}"));
+        assert_eq!((item_finding.severity, item_finding.evidence), (Severity::Warning, Evidence::ByConstruction), "{label}: {item_finding:?}");
+    }
+
+    // 2. Deciding regression: padded NMTOKEN Target withholds XML-DOCTYPE on word/item.xml;
+    //    unpadded explicit Target keeps Error/Observed.
+    let nmtoken_dtd = r#"<!DOCTYPE Relationships [<!ATTLIST Relationship Target NMTOKEN #IMPLIED>]>"#;
+    let padded_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="  item.xml  "/>"#);
+    let unpadded_rel = format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="item.xml"/>"#);
+
+    let r_padded = run_pkg(rels_with_dtd(nmtoken_dtd, &padded_rel));
+    assert!(
+        !r_padded.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml")),
+        "padded NMTOKEN target must withhold XML-DOCTYPE on word/item.xml: {:?}",
+        r_padded.findings
+    );
+    assert!(r_padded.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains("word/item.xml")), "{:?}", r_padded.coverage_notes);
+
+    let r_unpadded = run_pkg(rels_with_dtd(nmtoken_dtd, &unpadded_rel));
+    let f_unpadded = r_unpadded
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml"))
+        .unwrap_or_else(|| panic!("unpadded NMTOKEN control must keep Error/Observed: {r_unpadded:?}"));
+    assert_eq!((f_unpadded.severity, f_unpadded.evidence), (Severity::Error, Evidence::Observed), "{f_unpadded:?}");
+
+    // 3. Empty-container control: valid empty <Relationships/> with unevaluated ATTLIST has no
+    //    depth-1 Relationship destination to lose -> keeps Warning/ByConstruction.
+    let r_empty_attlist = run_pkg(rels_with_dtd(r#"<!DOCTYPE Relationships [<!ATTLIST Relationships probe CDATA "x">]>"#, ""));
+    let f_empty_attlist = r_empty_attlist
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml"))
+        .unwrap_or_else(|| panic!("empty-container control must keep Warning/ByConstruction: {r_empty_attlist:?}"));
+    assert_eq!((f_empty_attlist.severity, f_empty_attlist.evidence), (Severity::Warning, Evidence::ByConstruction), "{f_empty_attlist:?}");
+
+    // 4. Non-exemption cases on a non-empty reached rels body: non-"External" default, #FIXED,
+    //    external DTD identifier, additional declaration kinds, and exhausted classification budget.
+    let ext_rel = format!(r#"<Relationship Id="rExt" Type="{R_NS}/hyperlink" Target="https://example.invalid/" TargetMode="External"/>"#);
+    let over_budget_dtd = format!("<!DOCTYPE Relationships [{}]>", r#"<!ATTLIST Relationship TargetMode CDATA "External">"#.repeat(4097));
+    let non_exempt_cases: Vec<(&str, String)> = vec![
+        ("non-external-default", r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "Internal">]>"#.into()),
+        ("fixed-default", r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA #FIXED "External">]>"#.into()),
+        ("external-system-dtd", r#"<!DOCTYPE Relationships SYSTEM "external.dtd">"#.into()),
+        (
+            "external-public-plus-subset",
+            r#"<!DOCTYPE Relationships PUBLIC "-//W//D//EN" "external.dtd" [<!ATTLIST Relationship TargetMode CDATA "External">]>"#.into(),
+        ),
+        (
+            "extra-element-decl",
+            r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ELEMENT Relationships ANY>]>"#.into(),
+        ),
+        ("extra-entity-decl", r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ENTITY unused "x">]>"#.into()),
+        (
+            "extra-attlist-decl",
+            r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship probe CDATA #IMPLIED>]>"#.into(),
+        ),
+        (
+            "extra-attdef-same-attlist",
+            r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External" Target NMTOKEN #IMPLIED>]>"#.into(),
+        ),
+        ("exhausted-classification-budget", over_budget_dtd),
+    ];
+
+    for (label, dtd) in non_exempt_cases {
+        let report = run_pkg(rels_with_dtd(&dtd, &ext_rel));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: expected Incomplete: {report:?}");
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/item.xml")),
+            "{label}: non-exempt DTD must withhold XML-DOCTYPE on word/item.xml: {:?}",
+            report.findings
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("XML-DOCTYPE") && n.contains("word/item.xml")),
+            "{label}: {:?}",
+            report.coverage_notes
+        );
+    }
+}

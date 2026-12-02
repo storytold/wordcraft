@@ -3611,6 +3611,66 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
     (declared, decl_texts)
 }
 
+/// Whether a DOCTYPE payload is strictly an internal subset consisting solely of literal
+/// `<!ATTLIST Relationship TargetMode CDATA "External">` (or `'External'`) declarations
+/// within the bounded classification budget `cap`. Any other declaration, external identifier,
+/// non-ordinary or non-`"External"` default, unclassified input, or exhausted budget returns `false`.
+pub(crate) fn doctype_is_only_cdata_targetmode_external_defaults(raw: &[u8], cap: usize) -> bool {
+    let Ok(decl) = std::str::from_utf8(raw) else { return false };
+    let decl = decl.trim_matches(xml_space);
+    let Some(root_end) = decl.find(|ch| xml_space(ch) || ch == '[') else { return false };
+    let root_name = &decl[..root_end];
+    if !craft_xml::is_name(root_name) {
+        return false;
+    }
+    let tail = decl[root_end..].trim_start_matches(xml_space);
+    let Some(mut subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+
+    let mut attdefs = 0usize;
+    loop {
+        subset = subset.trim_start_matches(xml_space);
+        if subset.is_empty() {
+            return attdefs > 0;
+        }
+        let Some(rest) = subset.strip_prefix("<!ATTLIST") else { return false };
+        let Some(rest) = strip_xml_space(rest) else { return false };
+        let Some(rest) = rest.strip_prefix("Relationship") else { return false };
+        let mut cur = rest;
+        let mut decl_attdefs = 0usize;
+        loop {
+            let after_ws = cur.trim_start_matches(xml_space);
+            if let Some(after_gt) = after_ws.strip_prefix('>') {
+                if decl_attdefs == 0 {
+                    return false;
+                }
+                subset = after_gt;
+                break;
+            }
+            if after_ws.len() == cur.len() || attdefs >= cap {
+                return false;
+            }
+            let Some(after_attr) = after_ws.strip_prefix("TargetMode") else { return false };
+            let Some(after_attr) = strip_xml_space(after_attr) else { return false };
+            let Some(after_type) = after_attr.strip_prefix("CDATA") else { return false };
+            let Some(after_type) = strip_xml_space(after_type) else { return false };
+            let Some((value, after_val)) = split_quoted_literal(after_type) else { return false };
+            if value != "External" {
+                return false;
+            }
+            attdefs += 1;
+            decl_attdefs += 1;
+            cur = after_val;
+        }
+    }
+}
+
+fn strip_xml_space(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start_matches(xml_space);
+    (trimmed.len() < s.len()).then_some(trimmed)
+}
+
 /// Expand the internal general entities a part references in element CONTENT, so a part whose declarations are
 /// spelled through an entity (`<!ENTITY item '<Relationship .../>'>` ... `&item;`) is read as expat delivers it.
 /// `None` (the part is left as it is) when anything lies outside what this models: an external or parameter
@@ -4975,5 +5035,53 @@ mod tests {
         let found = next_named_entity_ref(&text, 0);
         assert_eq!(found, Some(("target", text.len())));
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "scanning took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn doctype_targetmode_external_exemption_parser_bounds_and_rejections() {
+        for accepted in [
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            "Relationships\n[\t<!ATTLIST\r\nRelationship\tTargetMode  CDATA\n'External' >\n]",
+            r#"Relationships[<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship TargetMode CDATA 'External'>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External" TargetMode CDATA 'External'>]"#,
+        ] {
+            assert!(doctype_is_only_cdata_targetmode_external_defaults(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
+
+        for rejected in [
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "Internal">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "external">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA " External ">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "Ext&#x65;rnal">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA #FIXED "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA #IMPLIED>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode NMTOKEN "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship Target NMTOKEN #IMPLIED>]"#,
+            r#"Relationships [<!ATTLIST Relationships TargetMode CDATA "External">]"#,
+            r#"Relationships SYSTEM "ext.dtd""#,
+            r#"Relationships SYSTEM "ext.dtd" [<!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships PUBLIC "-//W//D//EN" "ext.dtd" [<!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ELEMENT Relationships ANY>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ENTITY unused "x">]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External" Target NMTOKEN #IMPLIED>]"#,
+            r#"Relationships [<!-- comment --><!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [<?pi data?><!ATTLIST Relationship TargetMode CDATA "External">]"#,
+            r#"Relationships [%pe;]"#,
+            r#"Relationships []"#,
+            r#"Relationships [<!ATTLIST Relationship>]"#,
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA"External">]"#,
+            "Relationships [\x0c<!ATTLIST Relationship TargetMode CDATA \"External\">]",
+            r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External">] trailing ]"#,
+        ] {
+            assert!(!doctype_is_only_cdata_targetmode_external_defaults(rejected.as_bytes(), 16), "expected rejected: {rejected}");
+        }
+        assert!(!doctype_is_only_cdata_targetmode_external_defaults(&[0xFF, 0xFE], 16));
+
+        // Classification budget: 2 definitions fit within cap=2, 3 exhaust it.
+        let two = r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship TargetMode CDATA 'External'>]"#;
+        let three = r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship TargetMode CDATA 'External'><!ATTLIST Relationship TargetMode CDATA "External">]"#;
+        assert!(doctype_is_only_cdata_targetmode_external_defaults(two.as_bytes(), 2));
+        assert!(!doctype_is_only_cdata_targetmode_external_defaults(three.as_bytes(), 2));
+        assert!(!doctype_is_only_cdata_targetmode_external_defaults(two.as_bytes(), 0));
     }
 }
