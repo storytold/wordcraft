@@ -120,6 +120,11 @@ pub struct Live {
     shared: Shared,
     config_dir: PathBuf,
     default_folder: Option<PathBuf>,
+    /// What `agent_folders` needs to tell where the next call will work before any call ran.
+    when_closed: Option<WhenAppClosed>,
+    read_root: Option<PathBuf>,
+    write_root: Option<PathBuf>,
+    allowed: fn() -> bool,
 }
 
 /// A headless session confined to `folders`: never one without folders (rule 18).
@@ -145,12 +150,12 @@ impl Live {
         let make_headless = move |folders: &HeadlessFolders| headless(folders, author.as_deref());
         let mut shared = agents::LiveConfig::new(APP_NAME, config_dir.clone(), consent, connect, make_headless);
         shared.when_closed = when_closed;
-        shared.read_roots = read_root.into_iter().collect();
-        shared.write_root = write_root;
+        shared.read_roots = read_root.clone().into_iter().collect();
+        shared.write_root = write_root.clone();
         shared.launch = launch;
         shared.launch_timeout = launch_timeout;
         shared.default_folder = default_folder.clone();
-        Self { shared: agents::Live::new(shared), config_dir, default_folder }
+        Self { shared: agents::Live::new(shared), config_dir, default_folder, when_closed, read_root, write_root, allowed }
     }
 }
 
@@ -176,14 +181,36 @@ impl Backend for Live {
         }
     }
 
-    /// A headless session's own folders; otherwise the window's: its saved agent folders, the
-    /// default agent folder for an empty one, as the app's agent link opens them.
+    /// A headless session's own folders; the window's when calls go to it: its saved agent folders,
+    /// the default agent folder for an empty one, as the app's agent link opens them. Before the
+    /// first call, the folders the next call will work in, found as `Live` would without starting
+    /// anything: the window's while one accepts agents or the app would be opened or asked for,
+    /// otherwise those of the headless session it would make (the folders given to `mcp` win).
     fn agent_folders(&mut self) -> Result<Value, String> {
-        if let Some(Route::Headless(session)) = self.shared.current() {
-            return session.lock().unwrap_or_else(PoisonError::into_inner).agent_folders();
+        let answer = |folders: &craft::control::agents::AgentFolders| Ok(craft::control::agents::folders_answer(folders));
+        match self.shared.current() {
+            Some(Route::Headless(session)) => return session.lock().unwrap_or_else(PoisonError::into_inner).agent_folders(),
+            Some(Route::Window(_)) => return answer(&read_agent_settings(&self.config_dir).folders_with(self.default_folder.as_deref())),
+            None => {}
         }
-        let folders = read_agent_settings(&self.config_dir).folders_with(self.default_folder.as_deref());
-        Ok(craft::control::agents::folders_answer(&folders))
+        let settings = read_agent_settings(&self.config_dir);
+        let window = matches!(agents::find_window(&self.config_dir, APP_NAME), Ok(Some(_)));
+        let allowed = (self.allowed)() && settings.allow_agent_control;
+        let headless = !window && (!allowed || self.when_closed.unwrap_or(settings.when_app_closed) == WhenAppClosed::Headless);
+        if !headless {
+            return answer(&settings.folders_with(self.default_folder.as_deref()));
+        }
+        let (read, write) = (self.read_root.clone(), self.write_root.clone());
+        if !allowed {
+            let mut folders = craft::control::agents::AgentFolders::default();
+            (folders.read, folders.write) = (read, write);
+            return answer(&folders);
+        }
+        // Only looked up (and the default made) when the command leaves a direction open, as `Live` does.
+        let mut folders = if read.is_some() && write.is_some() { Default::default() } else { settings.folders_with(self.default_folder.as_deref()) };
+        folders.read = read.or(folders.read);
+        folders.write = write.or(folders.write);
+        answer(&folders)
     }
 }
 

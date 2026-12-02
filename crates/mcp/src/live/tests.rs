@@ -186,3 +186,21 @@ fn the_agent_settings_come_from_the_apps_config_file() {
     assert_eq!(folders["read_folder"], json!("/in"));
     assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("WordCraft")), "{folders}");
 }
+
+/// Before the first call, `agent_folders` names the folders the next call will work in: with the
+/// app closed and "work without a window", the folders given to `mcp` win over the agent folder.
+#[test]
+fn agent_folders_before_the_first_call_follow_the_given_roots() {
+    let dir = Folder::new("folders-first");
+    let work = dir.sub("work");
+    let mut cfg = config(&dir, || true);
+    cfg.when_closed = Some(WhenAppClosed::Headless);
+    cfg.read_root = Some(work.clone());
+    cfg.write_root = Some(work.clone());
+    let mut live = Live::new(cfg);
+    let before = live.agent_folders().unwrap();
+    live.call("document.inspect", json!({})).unwrap();
+    let after = live.agent_folders().unwrap();
+    assert!(before["write_folder"].as_str().is_some_and(|f| f.ends_with("work")), "{before}");
+    assert!(after["write_folder"].as_str().is_some_and(|f| f.ends_with("work")), "{after}");
+}

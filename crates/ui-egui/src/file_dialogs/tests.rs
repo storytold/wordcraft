@@ -993,3 +993,30 @@ fn entries_expose_names_selection_and_picking() {
     let answer = h.state_mut().dialog_host.take::<FileChooser>();
     assert_eq!(answer, Some(DialogResult::Ok(Answer::Paths(vec![PathBuf::from("/d/chapter.docx")]))));
 }
+
+/// A Save As opened inside an agent's folders (its request, or a frame playing its input) keeps
+/// them for its answer, which arrives on a later frame with nothing in force: a path outside them
+/// is refused, one inside is saved.
+#[test]
+fn a_dialog_an_agent_opened_keeps_its_folders_for_the_answer() {
+    use wordcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = scratch("agent-dialog");
+    let inside = dir.join("agents");
+    std::fs::create_dir_all(&inside).unwrap();
+    let roots = AutomationRoots::new(Some(&inside), Some(&inside)).unwrap();
+    let (mut a, files) = async_app();
+    a.run("text.insert", json!({"text": UNSAVED})).unwrap();
+    let outside = dir.join("outside.docx");
+    confine(roots.as_ref(), || a.save_as_dialog());
+    assert!(a.file_dialog_open(), "Save As asks for a file");
+    answer(&files, Some(&outside.to_string_lossy()));
+    let refused = a.poll_file_dialog().unwrap();
+    assert_eq!(refused.unwrap()["saved"], false, "refused outside the agent's folder");
+    assert!(!outside.exists());
+
+    let kept = inside.join("kept.docx");
+    confine(roots.as_ref(), || a.save_as_dialog());
+    answer(&files, Some(&kept.to_string_lossy()));
+    assert!(a.poll_file_dialog().unwrap().is_ok());
+    assert!(kept.is_file(), "saved inside it");
+}
