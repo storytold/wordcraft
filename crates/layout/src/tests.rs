@@ -18157,6 +18157,26 @@ fn before_word_2013_layout_a_kept_caption_goes_with_the_header_row_only() {
     assert!(one_line && header_alone, "one line of the first row: {one_line}, the header row alone: {header_alone}");
 }
 
+/// Before Word 2013 layout a cell's text drops widow/orphan control whatever the table's style:
+/// a table with no style at all (no `w:tblStyle`) is still a table.
+#[test]
+fn before_word_2013_layout_cells_of_a_table_without_a_style_drop_widow_control() {
+    for (mode, styled) in
+        [(wordcraft_doc::LEGACY_COMPAT_MODE, true), (wordcraft_doc::LEGACY_COMPAT_MODE, false), (wordcraft_doc::COMPAT_MODE_CURRENT, false)]
+    {
+        let mut d = Document::from_text("before");
+        d.settings.compat_mode = mode;
+        let mut t = Table::new(1, 1, 468.0);
+        if !styled {
+            t.props.style = None;
+        }
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell", Default::default()))];
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let widow = cell_para(&lay(&d), 0, 0).rp.widow_control;
+        assert_eq!(widow, mode == wordcraft_doc::COMPAT_MODE_CURRENT, "compatibility mode {mode}, table style {styled}");
+    }
+}
+
 /// A header paragraph beside a Square float on its last lines only: those lines are shorter than
 /// the first. A click on the first line past the short last line's end is still on the header's
 /// text, so a Behind Text picture under it is not grabbed there (#5601 review).
