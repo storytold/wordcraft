@@ -1285,6 +1285,9 @@ fn resolve_compat(on: bool, unreadable: bool, discovery_incomplete: bool) -> Com
 struct XmlScan {
     graph: PartGraph,
     parts: std::collections::BTreeMap<PartId, PartFacts>,
+    /// Per-entry contentPart consumption keyed by `Package::entries` index so case-variant
+    /// owners never overwrite one another's consumption observations.
+    entry_consumption: HashMap<usize, Observed<HashSet<RelId>>>,
     compat: Compat,
 }
 
@@ -1473,7 +1476,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*3,field.content_parts*3,field.entries*1,field.ink_content_parts*3,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*4,type.HashSet*4,type.Observed*2,type.Vec*13";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1496,6 +1499,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         acc.set_incomplete();
     }
     let mut parts = std::collections::BTreeMap::new();
+    let mut entry_consumption: HashMap<usize, Observed<HashSet<RelId>>> = HashMap::new();
     let mut fact_budget = [0usize; 14];
 
     let mut refs: Vec<(String, Vec<RefFact>)> = Vec::new();
@@ -1515,7 +1519,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut pooled_refs = 0usize;
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for (entry_index, e) in pkg.entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
         }
@@ -1583,6 +1587,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             PartId::new(&e.name),
             PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
         );
+        let mut entry_consumption_incomplete = scanned.content_part_capped;
+        let mut entry_ids: HashSet<RelId> = scanned.content_parts.iter().cloned().collect();
         if scanned.content_part_capped {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
@@ -1591,10 +1597,13 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             && append_content_parts(&mut content_parts, &mut content_part_total, &e.name, scanned.content_parts, acc.limits.facts)
         {
             content_part_capped_any = true;
+            entry_consumption_incomplete = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
         retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
         let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
+        entry_ids.extend(scanned.content_part_exemptions.iter().cloned());
+        entry_ids.extend(scanned.ink_content_parts.iter().cloned());
         let mut exemptions_capped = append_content_parts(
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
@@ -1611,6 +1620,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         );
         if scanned.content_part_exemptions_capped || (scanned.ink_content_part_capped && ink_targets) || exemptions_capped {
             // Lost references cannot establish non-consumption; native caps matter only where InkML targets exist.
+            entry_consumption_incomplete = true;
             content_part_incomplete_owners.insert(e.name.clone());
             acc.note(format!(
                 "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing was not checked",
@@ -1622,8 +1632,16 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             // An element of unresolved namespace named `contentPart` may be the consumer that exempts a customXml
             // part, so it too cannot establish non-consumption. A scan stopped by events/depth cannot establish non-consumption, even when no
             // contentPart id was reached. Fact caps also conservatively invalidate this source.
+            entry_consumption_incomplete = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
+        entry_consumption.insert(
+            entry_index,
+            Observed::with_status(
+                entry_ids,
+                if entry_consumption_incomplete { Completeness::Incomplete("source consumption incomplete") } else { Completeness::Complete },
+            ),
+        );
         if !scanned.refs.is_empty() && !refs_pooled_capped {
             if pooled_refs.saturating_add(scanned.refs.len()) > acc.limits.facts {
                 refs_pooled_capped = true;
@@ -1662,7 +1680,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     }
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
-    XmlScan { graph, parts, compat }
+    XmlScan { graph, parts, entry_consumption, compat }
 }
 
 /// Attach each relationship fact collection's loss to its contributing source.
@@ -2542,43 +2560,113 @@ fn rels_owner_name(rels_name: &str) -> Option<String> {
     Some(if dir.is_empty() { owner_file.to_string() } else { format!("{dir}/{owner_file}") })
 }
 
-/// Per-part consumption evidence; no caller reconstructs completeness with a parallel ledger.
-fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<HashSet<RelId>> {
+/// Set-evaluated consumption evidence across all case-variant owners of one relationships part.
+enum OwnerSetConsumption {
+    /// No complete owner in the set established non-consumption, or a case-variant owner straddles
+    /// the entry limit; withhold `CT-MISMATCH` and mark `Incomplete`.
+    Incomplete,
+    /// First field is the intersection of consumed IDs across every complete owner in the set.
+    /// Second field is `true` when another owner in the set was incomplete.
+    Evaluated(CompleteSet<RelId>, bool),
+}
+
+/// Evaluate consumption for one indexed case-variant owner from the canonical package name index.
+fn variant_consumption(pkg: &Package, xml: &XmlScan, variant: &package::IndexedPart) -> Observed<HashSet<RelId>> {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*1,access.is_complete*1,access.prefix*1,access.project*1,field.collapsed_names*1,field.content*1,field.content_types*1,field.exemptions*2,field.parts*1,lookup.entry_by_name*1,type.HashSet*3,type.Observed*3";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        collections: "access.invalidate*1,field.collapsed_names*1,field.content_types*1,field.entry_consumption*1,type.HashSet*3,type.Observed*3";
+        scope: "consumption observation for one stored case-variant owner spelling";
+        loss: "owner past entry budget, unreadable/unscanned XML, unexamined duplicate record, or budget-capped scan";
+        fallback: "return Incomplete for this variant so set evaluation cannot manufacture a false exemption or false mismatch";
         package_loss: "independent";
     }
 
-    let Some(owner) = rels_owner_name(&rp.name) else { return Observed::complete(HashSet::new()) };
-    if let Some(part) = xml.parts.get(&PartId::new(&owner)) {
-        let mut observed = part.content.project(|ids| ids.iter().chain(part.exemptions.prefix()).cloned().collect());
-        if !part.exemptions.is_complete()
-            || pkg.has_unexamined_scanned_duplicate(&part.name)
-            || (pkg.directory_truncated && pkg.collapsed_names.contains(&part.name))
-        {
+    let Some(entry_index) = variant.entry_index else {
+        return Observed::with_status(HashSet::new(), Completeness::Incomplete("case-variant owner lies past the entry limit"));
+    };
+    if let Some(observed) = xml.entry_consumption.get(&entry_index) {
+        let mut observed = observed.clone();
+        if pkg.has_unexamined_scanned_duplicate(&variant.name) || (pkg.directory_truncated && pkg.collapsed_names.contains(&variant.name)) {
             observed.invalidate("contentPart exemptions incomplete");
         }
         return observed;
     }
-    let unknown = match entry_by_name(pkg, &owner) {
-        Resolution::One(_) => match package::xml_part_classified(pkg, &owner) {
-            Resolution::One(is_xml) => is_xml || pkg.content_types.of(&owner).is_none(),
-            Resolution::Absent => false,
-            Resolution::Unknown(_) => true,
-            Resolution::Ambiguous(_) => true,
-        },
-        Resolution::Absent => package::is_xml_part(pkg, &owner),
-        Resolution::Unknown(_) => true,
-        Resolution::Ambiguous(_) => true,
+    let unknown = match package::xml_part_classified(pkg, &variant.name) {
+        Resolution::One(is_xml) => is_xml || pkg.content_types.of(&variant.name).is_none(),
+        Resolution::Absent => false,
+        Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
     };
     Observed::with_status(
         HashSet::new(),
         if unknown { Completeness::Incomplete("XML consumption source unavailable") } else { Completeness::Complete },
     )
+}
+
+/// Per-owner-set consumption evidence from the canonical case-insensitive package index;
+/// evaluates the entire set of case-variant owners rather than the first or last hit in ZIP order.
+fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> OwnerSetConsumption {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*4,access.missing*2,field.content_types*1,field.rels*1,lookup.entry_by_name*1,type.HashSet*4,type.Observed*3";
+        scope: "all case-variant owners for one relationships part from the canonical package name index";
+        loss: "missing or straddling case-variant owner, unreadable/capped XML scan, or unexamined duplicate";
+        fallback: "withhold on straddling collision or when no complete owner proves non-consumption";
+        package_loss: "independent";
+    }
+
+    let Some(owner) = rels_owner_name(&rp.name) else {
+        return match Observed::complete(HashSet::new()).into_complete_set() {
+            Some(consumed) => OwnerSetConsumption::Evaluated(consumed, false),
+            None => OwnerSetConsumption::Incomplete,
+        };
+    };
+    let variants = pkg.indexed_parts(&owner);
+    if variants.is_empty() {
+        let unknown = match entry_by_name(pkg, &owner) {
+            Resolution::One(_) => match package::xml_part_classified(pkg, &owner) {
+                Resolution::One(is_xml) => is_xml || pkg.content_types.of(&owner).is_none(),
+                Resolution::Absent => false,
+                Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+            },
+            Resolution::Absent => package::is_xml_part(pkg, &owner),
+            Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
+        };
+        return if unknown {
+            OwnerSetConsumption::Incomplete
+        } else {
+            match Observed::complete(HashSet::new()).into_complete_set() {
+                Some(consumed) => OwnerSetConsumption::Evaluated(consumed, false),
+                None => OwnerSetConsumption::Incomplete,
+            }
+        };
+    }
+    if variants.iter().any(|v| v.entry_index.is_none()) {
+        return OwnerSetConsumption::Incomplete;
+    }
+    let mut intersection: Option<HashSet<RelId>> = None;
+    let mut has_incomplete = false;
+    for variant in variants {
+        let obs = variant_consumption(pkg, xml, variant);
+        let Some(complete_set) = obs.into_complete_set() else {
+            has_incomplete = true;
+            continue;
+        };
+        let ids: HashSet<RelId> = match &mut intersection {
+            None => {
+                // Collect every consumed ID from this complete variant via positive lookup.
+                rp.rels.iter().filter(|r| !complete_set.missing(&r.id)).map(|r| r.id.clone()).collect()
+            }
+            Some(prev) => {
+                prev.retain(|id| !complete_set.missing(id));
+                continue;
+            }
+        };
+        intersection = Some(ids);
+    }
+    match intersection.and_then(|ids| Observed::complete(ids).into_complete_set()) {
+        Some(consumed) => OwnerSetConsumption::Evaluated(consumed, has_incomplete),
+        None => OwnerSetConsumption::Incomplete,
+    }
 }
 
 /// Verify that fixed-type relationships in the package match their prescribed part content types.
@@ -2601,7 +2689,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
 fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-MISMATCH";
-        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*2,lookup.canonical_entry*1,type.HashSet*2,type.Observed*1";
+        collections: "access.missing*1,field.content_types*2,field.rels*2,lookup.canonical_entry*1,type.HashSet*2,type.Observed*1";
         scope: "per owning XML part consumption; first-bound contentPart relationship only; skipped text/xml and native InkML exemptions separate";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "suppress customXml pairing when consumption unavailable; keep other relationships and independent contentPart presence/type findings";
@@ -2624,7 +2712,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     for rp in &pkg.rels {
         let is_non_main_owner = non_main_owner_rels.contains(&rp.name.to_ascii_lowercase());
         let rp_key = rp.name.to_ascii_lowercase();
-        let consumed = content_consumption(pkg, xml, rp).into_complete_set();
+        let consumption = content_consumption(pkg, xml, rp);
         let bindings = package::relationship_bindings(rp);
         for r in &rp.rels {
             let first_with_id = bindings.is_first(r);
@@ -2635,24 +2723,38 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 continue;
             }
             if kind == "customXml" {
-                if consumed.is_none() {
-                    // Explain only an actual skipped pairing; unrelated malformed parts have no
-                    // consumption check to lose and must retain their existing coverage behavior.
-                    if skipped_consumption.insert(rp_key.clone()) {
-                        let source = rels_owner_name(&rp.name).unwrap_or_else(|| rp.name.clone());
-                        acc.note(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
-                        acc.set_incomplete();
+                match &consumption {
+                    OwnerSetConsumption::Incomplete => {
+                        // Explain only an actual skipped pairing; unrelated malformed parts have no
+                        // consumption check to lose and must retain their existing coverage behavior.
+                        if skipped_consumption.insert(rp_key.clone()) {
+                            let source = rels_owner_name(&rp.name).unwrap_or_else(|| rp.name.clone());
+                            acc.note(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
+                            acc.set_incomplete();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if first_with_id && consumed.as_ref().is_some_and(|ids| !ids.missing(&r.id)) {
-                    continue;
+                    OwnerSetConsumption::Evaluated(consumed, has_incomplete) if first_with_id && !consumed.missing(&r.id) => {
+                        if *has_incomplete && skipped_consumption.insert(rp_key.clone()) {
+                            let source = rels_owner_name(&rp.name).unwrap_or_else(|| rp.name.clone());
+                            acc.note(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
+                            acc.set_incomplete();
+                        }
+                        continue;
+                    }
+                    OwnerSetConsumption::Evaluated(_, _) => {}
                 }
             }
-            let Some(ct) = pkg.content_types.of(target) else { continue };
-            if ct == want {
-                continue;
-            }
+            let Some(effective_ct) = pkg.content_types.of(target) else { continue };
+            let ct = if effective_ct == want {
+                let Some(conflict) = pkg.content_types.conflicting_override_types(target).and_then(|types| types.iter().find(|t| t.as_str() != want))
+                else {
+                    continue;
+                };
+                conflict.as_str()
+            } else {
+                effective_ct
+            };
             // The finding belongs to the mistyped part itself. The glossaryDocument,
             // commentsExtended, commentsIds and people pairings carry the 2026-11-06 observations
             // (the three extension rows on one combined A/B observation: see the rule's doc

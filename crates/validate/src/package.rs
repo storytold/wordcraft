@@ -73,6 +73,8 @@ pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxml
 /// One zip entry, held once for every check.
 pub(crate) struct Entry {
     pub name: String,
+    /// Zero-based reader entry offset (`0..zip.len()`).
+    pub offset: usize,
     /// `None` when the part is a directory, too large, or could not be decompressed.
     pub bytes: Option<Vec<u8>>,
     pub is_dir: bool,
@@ -87,11 +89,23 @@ pub(crate) struct Entry {
     pub content_unavailable: bool,
 }
 
+/// One stored spelling of a package part in the canonical case-insensitive name index.
+pub(crate) struct IndexedPart {
+    /// Stored entry name (leading `/` stripped).
+    pub name: String,
+    /// Zero-based reader entry offset (`0..zip.len()`).
+    pub offset: usize,
+    /// Index into [`Package::entries`], or `None` when the entry lies past `limits.entries`.
+    pub entry_index: Option<usize>,
+}
+
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
     overrides: HashMap<String, String>,
+    /// All distinct content types declared for each canonical Override part name.
+    override_types: HashMap<String, BTreeSet<String>>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
     defaults: HashMap<String, String>,
@@ -123,6 +137,21 @@ impl ContentTypes {
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
         self.defaults.get(ext).map(String::as_str)
+    }
+
+    /// Distinct Override content types declared for `part` when conflicting Override types exist.
+    pub(crate) fn conflicting_override_types(&self, part: &str) -> Option<&BTreeSet<String>> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.override_types*1,type.BTreeSet*1";
+            scope: "conflicting Override content types declared for one canonical part name";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "presence-only lookup of conflicting Override types; never establishes absence";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        self.override_types.get(&part).filter(|types| types.len() > 1)
     }
 
     /// Part names whose Override declares `content_type` (case-insensitive).
@@ -249,6 +278,9 @@ pub(crate) struct RelsPart {
 /// Everything loaded from a package once.
 pub(crate) struct Package {
     pub entries: Vec<Entry>,
+    /// Canonical case-insensitive index from lowercased part name to every stored case-variant
+    /// (in reader offset order), including boundary-straddling variants past `limits.entries`.
+    pub name_index: HashMap<String, Vec<IndexedPart>>,
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
     pub content_types: ContentTypes,
@@ -341,11 +373,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 match name {
                     // A directory entry: never register it as a part (the readable path skips
                     // directories too, and the unreadable path must not invent one).
-                    Some(n) if n.ends_with('/') => entries.push(blank_entry(n, true)),
+                    Some(n) if n.ends_with('/') => entries.push(blank_entry(n, i, true)),
                     // Register the part as present-but-unchecked. Its content is marked unavailable,
                     // which is what makes every cross-part check that would conclude absence from it
                     // skip; the marker, not the mere registration, is the mechanism.
-                    Some(n) => entries.push(blank_entry(n, false)),
+                    Some(n) => entries.push(blank_entry(n, i, false)),
                     // `name_for_index` and `by_index` index the same table and the loop is bounded
                     // by `zip.len()`, so this should be unreachable. If it happens, an entry of
                     // unknown identity exists: it could be any part, so no absence conclusion is
@@ -360,20 +392,20 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         };
         let name = f.name().trim_start_matches('/').to_string();
         if f.is_dir() {
-            entries.push(blank_entry(name, true));
+            entries.push(blank_entry(name, i, true));
             continue;
         }
         let size = f.size();
         if size > limits.part_bytes {
             acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
             acc.set_incomplete();
-            entries.push(blank_entry(name, false));
+            entries.push(blank_entry(name, i, false));
             continue;
         }
         if total.saturating_add(size) > limits.total_bytes {
             acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
             acc.set_incomplete();
-            entries.push(blank_entry(name, false));
+            entries.push(blank_entry(name, i, false));
             continue;
         }
         let remaining_total = limits.total_bytes.saturating_sub(total);
@@ -384,17 +416,17 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, i, false));
             }
             Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
                 total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, i, false));
             }
             Ok(_) => {
                 total = total.saturating_add(buf.len() as u64);
-                entries.push(text_entry(name, buf));
+                entries.push(text_entry(name, i, buf));
             }
             Err(_) => {
                 // Count partially decompressed bytes from corrupt streams against the package
@@ -404,7 +436,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 // depended on it could not run. (This subsumes the old main-part special case.)
                 acc.note(format!("part {name} could not be decompressed and was not checked"));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, i, false));
             }
         }
     }
@@ -426,6 +458,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_unknown_unreadable();
     }
     check_case_collisions(cd.as_ref(), &entries, acc);
+    let name_index = build_name_index(&entries, &zip, limit, acc);
     let directory_truncated = cd.as_ref().is_some_and(|dir| dir.truncated);
     if directory_truncated {
         // The reader can load both spellings even when the raw directory prefix
@@ -532,6 +565,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let reachable_truncated = unnamed_entry || walk_truncated;
     Some(Package {
         entries,
+        name_index,
         collapsed_names,
         content_types,
         content_types_present,
@@ -596,6 +630,21 @@ fn load_glossary(
 }
 
 impl Package {
+    /// All stored case-variants recorded for `name` (case-insensitive, leading `/` stripped).
+    pub(crate) fn indexed_parts(&self, name: &str) -> &[IndexedPart] {
+        observation_contract! {
+            rules: "-";
+            collections: "field.name_index*1,type.Vec*1";
+            scope: "all stored case-variant spellings and offsets for one canonical part name";
+            loss: "entries beyond the body limit carry entry_index = None";
+            fallback: "callers evaluate the complete set and treat any entry_index = None as incomplete";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/').to_ascii_lowercase();
+        self.name_index.get(&key).map_or(&[], Vec::as_slice)
+    }
+
     /// Whether an unexamined record can contribute a competing body for this part.
     pub(crate) fn has_unexamined_duplicate(&self, name: &str) -> bool {
         observation_contract! {
@@ -758,13 +807,13 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
 
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
 /// unavailable (a directory has no content to be unavailable).
-fn blank_entry(name: String, is_dir: bool) -> Entry {
-    Entry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
+fn blank_entry(name: String, offset: usize, is_dir: bool) -> Entry {
+    Entry { name, offset, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
 }
 
 /// A file entry whose bytes are held: text parts are decoded once, strictly. A decode failure means
 /// the content is present but unreadable, so its text is unavailable to any consumer.
-fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
+fn text_entry(name: String, offset: usize, bytes: Vec<u8>) -> Entry {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -783,7 +832,7 @@ fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
         (None, None)
     };
     let content_unavailable = decode_error.is_some();
-    Entry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
+    Entry { name, offset, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).
@@ -1521,6 +1570,68 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
     }
 }
 
+/// Build one canonical case-insensitive name index across all loaded entries plus any suffix
+/// entries that collide with a loaded part, own a loaded `.rels` part, or are `.rels` parts.
+/// Any case-variant collision straddling `limit` is reported as `Incomplete` naming the collided
+/// spellings so it can never produce a clean Pass.
+fn build_name_index(entries: &[Entry], zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize, acc: &mut Acc) -> HashMap<String, Vec<IndexedPart>> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*1,access.missing*1,type.BTreeSet*1,type.HashMap*3,type.HashSet*2,type.Observed*1,type.Vec*5";
+        scope: "canonical case-insensitive index of stored entry spellings and offsets across the prefix and boundary-straddling suffix";
+        loss: "entries beyond the entry body limit have entry_index = None";
+        fallback: "boundary-straddling case collisions record an Incomplete coverage note naming the collided spellings";
+        package_loss: "independent";
+    }
+
+    let mut index: HashMap<String, Vec<IndexedPart>> = HashMap::new();
+    let mut rels_owner_set: HashSet<String> = HashSet::new();
+    for (entry_index, e) in entries.iter().enumerate() {
+        if e.is_dir {
+            continue;
+        }
+        let key = e.name.to_ascii_lowercase();
+        if let Some(owner) = crate::rels_owner_name(&e.name) {
+            rels_owner_set.insert(owner);
+        }
+        index.entry(key).or_default().push(IndexedPart { name: e.name.clone(), offset: e.offset, entry_index: Some(entry_index) });
+    }
+    let rels_owners = Observed::complete(rels_owner_set).into_complete_set();
+    if zip.len() > limit {
+        for offset in limit..zip.len() {
+            let Some(raw) = zip.name_for_index(offset) else { continue };
+            let trimmed = raw.trim_start_matches('/');
+            if trimmed.ends_with(['/', '\\']) {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            let part = IndexedPart { name: trimmed.to_string(), offset, entry_index: None };
+            if let Some(variants) = index.get_mut(&key) {
+                variants.push(part);
+            } else if rels_owners.as_ref().is_none_or(|owners| !owners.missing(&key)) || key.ends_with(".rels") {
+                index.insert(key, vec![part]);
+            }
+        }
+    }
+    let mut straddling: Vec<Vec<String>> = Vec::new();
+    for variants in index.values() {
+        let has_prefix = variants.iter().any(|v| v.offset < limit);
+        let has_suffix = variants.iter().any(|v| v.offset >= limit);
+        if has_prefix && has_suffix {
+            let names: BTreeSet<&str> = variants.iter().map(|v| v.name.as_str()).collect();
+            if names.len() > 1 {
+                straddling.push(names.into_iter().map(str::to_string).collect());
+            }
+        }
+    }
+    straddling.sort();
+    for names in straddling {
+        acc.note(format!("case-colliding part names straddle the entry limit: {}; dependent checks were skipped", names.join(", ")));
+        acc.set_incomplete();
+    }
+    index
+}
+
 /// Parse all `.rels` relationship parts within the package entries up to configured resource limits.
 fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
     observation_contract! {
@@ -2193,7 +2304,7 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
 fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
+        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_types*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2209,6 +2320,9 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
+    if l == b"Override" {
+        ct.override_types.entry(key.clone()).or_default().insert(value.clone());
+    }
     let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);

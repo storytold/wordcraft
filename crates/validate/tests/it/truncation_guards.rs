@@ -1482,3 +1482,121 @@ fn h4_doctype_on_owners_own_rels_boundary_matrix() {
         }
     }
 }
+
+fn m6_build_case_package(lowercase_first: bool, dup_upper: bool, total: usize, consume_id: bool) -> Vec<u8> {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/customXml/item.xml", "text/xml")]);
+    let rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item.xml"/>"#));
+    let owner_body = if consume_id {
+        format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p><w:contentPart r:id="rC"/></w:p></w:hdr>"#).into_bytes()
+    } else {
+        b"<root/>".to_vec()
+    };
+    let mut entries = vec![
+        ("[Content_Types].xml".into(), ct),
+        ("_rels/.rels".into(), common::package_rels_xml()),
+        ("word/document.xml".into(), common::document_xml("<w:p/>")),
+        ("word/_rels/case.xml.rels".into(), rels),
+        ("customXml/item.xml".into(), b"<root/>".to_vec()),
+    ];
+    if lowercase_first {
+        entries.push(("word/case.xml".into(), owner_body.clone()));
+        entries.push(("word/CASE.xml".into(), owner_body.clone()));
+    } else {
+        entries.push(("word/CASE.xml".into(), owner_body.clone()));
+        entries.push(("word/case.xml".into(), owner_body.clone()));
+    }
+    let fillers = total - entries.len() - usize::from(dup_upper);
+    push_bin_fillers(&mut entries, fillers);
+    if dup_upper {
+        entries.push(("word/CASE.xmx".into(), owner_body));
+    }
+    let bytes = stored_zip(&entries);
+    if dup_upper { common::replace_all(&bytes, b"word/CASE.xmx", b"word/CASE.xml") } else { bytes }
+}
+
+/// Round-3 M6 matrix: 2 (lowercase-first / uppercase-first) x 2 (single / duplicated uppercase)
+/// x N in {19,999; 20,000; 20,001} = 12 cells all reporting CT-MISMATCH, plus the no-mismatch
+/// control (zero false positives).
+#[test]
+fn m6_case_distinct_owner_set_matrix_and_no_mismatch_control() {
+    for lowercase_first in [true, false] {
+        for dup_upper in [false, true] {
+            for total in [ENTRY_LIMIT - 1, ENTRY_LIMIT, ENTRY_LIMIT + 1] {
+                let report = validate_bytes(&m6_build_case_package(lowercase_first, dup_upper, total, false));
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+                    "lowercase_first={lowercase_first}, dup_upper={dup_upper}, total={total}: expected CT-MISMATCH: {report:?}"
+                );
+
+                let control = validate_bytes(&m6_build_case_package(lowercase_first, dup_upper, total, true));
+                assert!(
+                    !control.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+                    "control lowercase_first={lowercase_first}, dup_upper={dup_upper}, total={total}: false positive CT-MISMATCH: {control:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Round-3 M6: a case collision straddling the 20,000 entry boundary yields Incomplete naming
+/// the collided names (never Pass), and two case-variant owners declaring different types emit
+/// a finding independent of declaration order.
+#[test]
+fn m6_straddling_collision_and_conflicting_case_variant_types() {
+    // Straddling collision: word/case.xml in prefix (consuming rC), word/CASE.xml at entry 20,001.
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/customXml/item.xml", "text/xml")]);
+    let rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item.xml"/>"#));
+    let consumer = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p><w:contentPart r:id="rC"/></w:p></w:hdr>"#).into_bytes();
+    let mut entries = vec![
+        ("[Content_Types].xml".into(), ct),
+        ("_rels/.rels".into(), common::package_rels_xml()),
+        ("word/document.xml".into(), common::document_xml("<w:p/>")),
+        ("word/_rels/case.xml.rels".into(), rels),
+        ("customXml/item.xml".into(), b"<root/>".to_vec()),
+        ("word/case.xml".into(), consumer.clone()),
+    ];
+    let fillers = ENTRY_LIMIT - entries.len();
+    push_bin_fillers(&mut entries, fillers);
+    entries.push(("word/CASE.xml".into(), consumer));
+    let report = validate_bytes(&stored_zip(&entries));
+    assert_eq!(report.verdict, Verdict::Incomplete, "straddling collision must yield Incomplete, never Pass: {report:?}");
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("word/CASE.xml") && n.contains("word/case.xml")),
+        "expected coverage note naming both collided spellings: {:?}",
+        report.coverage_notes
+    );
+
+    // Conflicting declared content types on two case-variant owners/targets emit findings in both orders.
+    for reversed in [false, true] {
+        let overrides: &[(&str, &str)] = if reversed {
+            &[
+                ("/word/CASE.xml", common::CT_FOOTER),
+                ("/word/case.xml", common::CT_HEADER),
+                ("/customXml/ITEM.xml", "text/xml"),
+                ("/customXml/item.xml", "application/xml"),
+            ]
+        } else {
+            &[
+                ("/word/case.xml", common::CT_HEADER),
+                ("/word/CASE.xml", common::CT_FOOTER),
+                ("/customXml/item.xml", "application/xml"),
+                ("/customXml/ITEM.xml", "text/xml"),
+            ]
+        };
+        let conflict_ct = common::content_types_xml(&[], overrides);
+        let conflict_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="../customXml/item.xml"/>"#));
+        let conflict_entries = vec![
+            ("[Content_Types].xml".into(), conflict_ct),
+            ("_rels/.rels".into(), common::package_rels_xml()),
+            ("word/document.xml".into(), common::document_xml("<w:p/>")),
+            ("word/_rels/case.xml.rels".into(), conflict_rels),
+            ("customXml/item.xml".into(), b"<root/>".to_vec()),
+            ("word/case.xml".into(), b"<root/>".to_vec()),
+            ("word/CASE.xml".into(), b"<root/>".to_vec()),
+        ];
+        let r = validate_bytes(&stored_zip(&conflict_entries));
+        assert_eq!(r.verdict, Verdict::Fail, "reversed={reversed}: {r:?}");
+        assert!(r.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"), "reversed={reversed}: {:?}", r.findings);
+        assert!(r.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "reversed={reversed}: {:?}", r.findings);
+    }
+}

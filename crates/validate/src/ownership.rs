@@ -99,7 +99,7 @@ impl PartGraph {
     fn with_budget(pkg: &Package, mut remaining: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.rels*2,type.BTreeMap*3,type.BTreeSet*2";
+            collections: "field.entries*1,field.rels*2,type.BTreeMap*4,type.BTreeSet*2,type.Vec*1";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
             loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -109,7 +109,10 @@ impl PartGraph {
         let owners = owner_scopes(pkg);
         let complete = crate::ownership_discovery_complete(pkg);
         let names: BTreeMap<_, _> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| (PartId::new(&e.name), e.name.as_str())).collect();
-        let relationships: BTreeMap<_, _> = pkg.rels.iter().map(|rp| (PartId::new(&rp.name), rp)).collect();
+        let mut relationships: BTreeMap<PartId, Vec<&package::RelsPart>> = BTreeMap::new();
+        for rp in &pkg.rels {
+            relationships.entry(PartId::new(&rp.name)).or_default().push(rp);
+        }
         let mut memberships: BTreeMap<_, _> =
             names.keys().cloned().map(|id| (id, if complete { Membership::Unowned } else { Membership::Unknown })).collect();
         if owners == [OwnerContext::Fallback] {
@@ -150,17 +153,19 @@ impl PartGraph {
                     state => *state = Membership::Owned(vec![OwnerId(index)]),
                 }
                 let rel_name = package::rels_part_name(part);
-                if let Some(rp) = relationships.get(&PartId::new(&rel_name)) {
-                    for rel in &rp.rels {
-                        let Some(next) = remaining.checked_sub(1) else {
-                            budget_exhausted = true;
-                            break 'owners;
-                        };
-                        remaining = next;
-                        if let Some(target) = &rel.target_abs
-                            && let Some(&name) = names.get(&PartId::new(target))
-                        {
-                            queue.push(name);
+                if let Some(rps) = relationships.get(&PartId::new(&rel_name)) {
+                    for rp in rps {
+                        for rel in &rp.rels {
+                            let Some(next) = remaining.checked_sub(1) else {
+                                budget_exhausted = true;
+                                break 'owners;
+                            };
+                            remaining = next;
+                            if let Some(target) = &rel.target_abs
+                                && let Some(&name) = names.get(&PartId::new(target))
+                            {
+                                queue.push(name);
+                            }
                         }
                     }
                 }
