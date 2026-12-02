@@ -15,6 +15,7 @@ mod grid;
 mod header_legacy_float;
 mod joined;
 mod keep_next_section;
+mod keep_spacing;
 mod ligature;
 pub(crate) mod linear;
 mod missing_glyphs;
@@ -12926,6 +12927,48 @@ fn keep_with_next_carries_the_heading_when_a_three_line_paragraph_moves_whole() 
     assert_eq!(pages(fit, true), [1, 1, 1, 1], "the heading follows the paragraph: {fit}");
     // One line more of room holds all three below the heading.
     assert_eq!(pages(fit - 1, true), [0, 0, 0, 0]);
+}
+
+/// A page break that ends the first line of the paragraph after a kept heading leaves only that
+/// line to fit below the heading: placement skips widow control at a forced break, so the
+/// lookahead must not ask for the three lines widow control would otherwise keep together.
+#[test]
+fn keep_with_next_needs_only_the_lines_before_a_page_break() {
+    crate::test_fonts();
+    // Pages of the heading and of the next paragraph's first and second lines.
+    let pages = |fillers: usize, page_break: bool| -> [usize; 3] {
+        let mut d = Document::new();
+        let plain = ParaProps {
+            space_before: Some(0.0),
+            space_after: Some(0.0),
+            line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+            widow_control: Some(true),
+            ..Default::default()
+        };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), &plain)).collect();
+        let kept = ParaProps { keep_next: Some(true), keep_lines: Some(true), ..plain.clone() };
+        d.body.push(para("HEADING", &kept));
+        let next = if page_break { "BbBc\nBd" } else { "Bb\nBc" };
+        d.body.push(para(next, &ParaProps { widow_control: Some(page_break), ..plain.clone() }));
+        if page_break {
+            d.insert_text(&Pos::body(fillers + 1, 2), "\u{000C}", &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        [
+            l.caret(&Pos::body(fillers, 0)).unwrap().page,
+            l.caret(&Pos::body(fillers + 1, 0)).unwrap().page,
+            l.caret(&Pos::body(fillers + 1, 4)).unwrap().page,
+        ]
+    };
+    // The page edge that leaves room for exactly one line below the heading.
+    let fit = (20..100).find(|n| pages(*n, false) == [0, 0, 1]).expect("a filler count that leaves room for one line after the heading");
+    // The heading stays with the line before the break; the rest follows the break.
+    assert_eq!(pages(fit, true), [0, 0, 1], "the heading stays above the line ending in a page break: {fit}");
 }
 
 /// The chain case of #966: a kept heading before a kept paragraph before a long one all move
