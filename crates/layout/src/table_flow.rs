@@ -76,7 +76,7 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
 pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
     // A look ahead: list and equation numbers in the cells don't count yet.
     let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-    let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+    let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, table::TURNED_MAX);
     (ctx.counters, ctx.eq_count) = (counters, eq_count);
     let headers = t.rows.iter().take_while(|r| r.props.header).count();
     let head: f32 = tl.rows.iter().take(headers).map(|r| r.height).sum();
@@ -198,7 +198,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         ctx.fields.page = pb.number;
     }
     let width = pb.col_w();
-    let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+    let mut tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1, (pb.bottom - pb.y).max(0.0));
     if let Some(f) = t.props.float.filter(|_| !pb.web) {
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
         // so the edge sits a cell margin further out.
