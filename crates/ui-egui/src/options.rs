@@ -347,7 +347,9 @@ impl PreferencesModel for OptionsModel<'_> {
                             tl!("Tell me when a document's missing fonts can be downloaded"),
                             app.ui.font_download_notice,
                         ),
-                        custom("general.defaultApp", tl!("Make WordCraft the default for Word documents…")).visible(can_default),
+                        RowSpec::new("general.defaultApp", "", RowKind::CustomRows)
+                            .keywords(tl!("Make WordCraft the default for Word documents…"))
+                            .visible(can_default),
                     ],
                 ),
                 GroupSpec::new(
