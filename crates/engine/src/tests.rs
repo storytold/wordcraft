@@ -15344,6 +15344,32 @@ fn page_down_extends_a_selection_that_ends_in_collapsed_outline_text() {
     assert!(s.layout().caret(&s.sel.focus).is_some(), "to a place the outline shows");
 }
 
+#[test]
+fn page_down_and_up_reach_the_ends_on_first_and_last_page() {
+    let mut s = s();
+    for i in 0..80 {
+        if i > 0 {
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        run(&mut s, "text.insert", json!({"text": format!("Paragraph {i}")}));
+    }
+    let pages = s.layout().pages.len();
+    assert!(pages >= 2, "expected a multi-page document, got {pages}");
+    run(&mut s, "caret.docStart", json!({}));
+    let start = s.sel.focus.clone();
+    // Advance page by page until the last page, then one more PageDown must reach the end.
+    for _ in 0..pages {
+        run(&mut s, "caret.pageDown", json!({}));
+    }
+    let end = s.doc.end_of(wordcraft_doc::StoryRef::Body);
+    assert_eq!(s.sel.focus, end, "PageDown on the last page reaches the end of the document");
+    // Step back page by page until page 0, then one more PageUp must reach the start.
+    for _ in 0..pages {
+        run(&mut s, "caret.pageUp", json!({}));
+    }
+    assert_eq!(s.sel.focus, start, "PageUp on the first page reaches the start of the document");
+}
+
 /// #5428: an inserted or pasted picture fits where it goes, as in Word: a table cell's width
 /// (a nested cell's too), a column's, not the whole page's text width.
 #[cfg(not(target_arch = "wasm32"))]
