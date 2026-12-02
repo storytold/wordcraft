@@ -2370,7 +2370,9 @@ fn unique_temp_dir(label: &str) -> TempDirGuard {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!("wordcraft-validate-{label}-{}-{nanos}-{seq}", std::process::id()));
+    let raw_dir = std::env::temp_dir().join(format!("wordcraft-validate-{label}-{}-{nanos}-{seq}", std::process::id()));
+    let dir = std::path::absolute(&raw_dir).unwrap();
+    assert!(dir.is_absolute(), "sandbox temp dir must be absolute: {}", dir.display());
     std::fs::create_dir_all(&dir).unwrap();
     TempDirGuard(dir)
 }
@@ -2898,6 +2900,51 @@ fn mutation_temp_git_repo_ignores_developer_hooks() {
         .output()
         .unwrap();
     verify_child_test_output(&out, CHILD_DONE_MARKER).unwrap_or_else(|err| panic!("hook-immunity {err}"));
+}
+
+#[test]
+fn mutation_sandbox_temp_dir_is_absolute_under_relative_tmpdir() {
+    const CHILD_ENV: &str = "WORDCRAFT_VALIDATE_REL_TMPDIR_CHILD";
+    const CHILD_DONE_MARKER: &str = "WORDCRAFT_VALIDATE_REL_TMPDIR_CHILD_VERIFIED";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        #[cfg(unix)]
+        assert!(std::env::temp_dir().is_relative(), "sanity: relative TMPDIR should yield a relative temp_dir");
+
+        let sandbox = unique_temp_dir("rel-tmpdir-child");
+        assert!(sandbox.0.is_absolute(), "unique_temp_dir must absolutize relative TMPDIR: {}", sandbox.0.display());
+        let expected_parent = std::fs::canonicalize("rel-tmp").unwrap();
+        let actual_sandbox = std::fs::canonicalize(&sandbox.0).unwrap();
+        assert!(
+            actual_sandbox.starts_with(&expected_parent),
+            "sandbox {} must live inside relative temp root {}",
+            actual_sandbox.display(),
+            expected_parent.display()
+        );
+
+        // Exercise both Git-env-sensitive regressions under the relative TMPDIR so GIT_TRACE and
+        // GIT_CONFIG_GLOBAL receive absolute paths end-to-end.
+        mutation_check_registry_loads_fresh_checkout_index_per_call();
+        mutation_temp_git_repo_ignores_developer_hooks();
+
+        println!("{CHILD_DONE_MARKER}");
+        return;
+    }
+
+    let outer = unique_temp_dir("rel-tmpdir-parent");
+    let rel_tmp = outer.0.join("rel-tmp");
+    std::fs::create_dir_all(&rel_tmp).unwrap();
+
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.current_dir(&outer.0).env(CHILD_ENV, "1").env("TMPDIR", "rel-tmp").args([
+        "--exact",
+        "evidence_audit_tests::mutation_sandbox_temp_dir_is_absolute_under_relative_tmpdir",
+        "--nocapture",
+    ]);
+    #[cfg(windows)]
+    cmd.env("TMP", "rel-tmp").env("TEMP", "rel-tmp");
+    let out = cmd.output().unwrap();
+    verify_child_test_output(&out, CHILD_DONE_MARKER).unwrap_or_else(|err| panic!("relative-TMPDIR {err}"));
 }
 
 #[test]
