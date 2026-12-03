@@ -256,16 +256,23 @@ fn comment_harness() -> (H, u32) {
     (window(a), id)
 }
 
-/// Click comment `id`'s balloon (from no selected balloon): the card is selected and its own
-/// edit has the keyboard in its field.
+/// Click comment `id`'s balloon (from no selected balloon): the card is selected with no edit open (as in Word), then
+/// its message is opened for editing as the card's Edit does, and takes the keyboard in its field.
 fn click_balloon(h: &mut H, id: u32) {
-    h.state_mut().canvas.comments.selected = craft::behavior::Selection::default();
-    steps(h, 2);
-    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
-    click_at(h, card.left_top() + vec2(30.0, 8.0));
-    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
-    // The selected card opens its own edit, a framework text field, which takes the keyboard by a click in it
-    // (none opens where comments can't change).
+    select_balloon_card(h, id);
+    open_edit(h, id);
+}
+
+/// Opens message 0 of comment `id` for editing as the card's Edit does, unless a draft is already open (a refused one
+/// is kept), and clicks into its field. Nothing opens where comments can't change.
+fn open_edit(h: &mut H, id: u32) {
+    if crate::app::command_board::command_enabled(h.state(), "review.editComment") {
+        if h.state().canvas.comments.editing.is_none() {
+            let text = comment_text(h.state(), id);
+            h.state_mut().canvas.comments.edit(craft::review::ThreadId(u64::from(id)), 0, text);
+        }
+        steps(h, 2);
+    }
     use egui::accesskit::Role;
     let field = h
         .query_by_role_and_label(Role::MultilineTextInput, "Edit")
@@ -275,6 +282,15 @@ fn click_balloon(h: &mut H, id: u32) {
         click_at(h, at);
         assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the card stays selected");
     }
+}
+
+/// Clicks comment `id`'s card (from no selected balloon): it is selected with no edit open, so Reply shows.
+fn select_balloon_card(h: &mut H, id: u32) {
+    h.state_mut().canvas.comments.selected = craft::behavior::Selection::default();
+    steps(h, 2);
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    click_at(h, card.left_top() + vec2(30.0, 8.0));
+    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
 }
 
 /// Types `text` into the field that has the keyboard.
@@ -382,7 +398,7 @@ fn a_refused_comment_edit_keeps_the_draft() {
 #[test]
 fn replying_to_a_comment_from_its_balloon_posts_the_reply() {
     let (mut h, id) = comment_harness();
-    click_balloon(&mut h, id);
+    select_balloon_card(&mut h, id);
     h.get_by_label("Reply").click();
     steps(&mut h, 3);
     type_in(&mut h, "A reply");
