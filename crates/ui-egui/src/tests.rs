@@ -397,8 +397,7 @@ fn hyperlink_shortcut_focuses_address_and_preserves_document() {
     let mut a = app();
     a.run("text.insert", json!({"text": "Keep this text"})).unwrap();
     a.run("select.text", json!({"text": "Keep this text"})).unwrap();
-    let mut h = harness(a);
-    h.run_steps(2);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(600.0, 400.0)).build_eframe(|_| a);
 
     for (event, expected) in [
         (egui::Event::Paste("https://example.com".into()), "https://example.com"),
@@ -407,7 +406,7 @@ fn hyperlink_shortcut_focuses_address_and_preserves_document() {
         press(&mut h, egui::Key::K, egui::Modifiers::COMMAND);
         assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("link")), "Link dialog open");
         h.event(event);
-        h.run_steps(2);
+        h.step();
         let address = h.get_by_label("Address:").value().unwrap_or_default();
         assert_eq!(address, expected, "input replaces the initial address");
         let display = h.get_by_label("Text to display:").value().unwrap_or_default();
@@ -1539,7 +1538,11 @@ fn prompt_message(a: &WordApp) -> Option<String> {
 fn prompt(a: &WordApp) -> Option<&'static str> {
     // The close operation is the app's, the question is the drawn window's: a prompt asked in the window of a document
     // that another window replaced is no longer the question this window asks.
-    if a.closing.as_ref().and_then(|c| c.prompt).is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).is_some()) {
+    if a.closing
+        .as_ref()
+        .and_then(|c| c.prompt)
+        .is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).is_some())
+    {
         return Some("saveChanges");
     }
     let (key, _) = open_dialog(a)?;

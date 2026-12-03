@@ -1,7 +1,7 @@
 use craft::host::{PickId, Picked};
 use craft::platform::open::{DroppedFile, Intake};
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
-use craft::ui::dialog::{DialogId, DialogResult, UnsavedChangesDialog};
+use craft::ui::dialog::{DialogId, DialogResult, HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use craft::ui::shell::embed::CloseDecision;
 
 use super::{AutoSaveBlock, PromptSave, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
@@ -151,7 +151,7 @@ impl WordApp {
             dialog = dialog.reason(reason);
         }
         // PLAN: assumed `WordApp::dialog_host: DialogHost`, the shown window's
-        let id = self.dialog_host.open(dialog);
+        let id = self.dialog_host.open(HostedUnsavedChangesDialog::new(dialog));
         if let Some(closing) = self.closing.as_mut() {
             closing.prompt = Some(id);
             closing.window = self.windows.shown();
@@ -246,7 +246,7 @@ impl WordApp {
         let ctx = self.ctx.clone().unwrap_or_default();
         if let Some(host) = self.window_dialog_host_mut(window) {
             host.cancel_by_id(&ctx, id);
-            let _ = host.take_by_id::<UnsavedChangesDialog>(id);
+            let _ = host.take_by_id::<HostedUnsavedChangesDialog>(id);
         }
     }
 
@@ -262,7 +262,7 @@ impl WordApp {
     /// from `logic`.
     pub(crate) fn pump_close_prompt(&mut self) {
         let Some((window, id)) = self.closing.as_ref().and_then(|c| c.prompt.map(|id| (c.window, id))) else { return };
-        let Some(result) = self.window_dialog_host_mut(window).and_then(|host| host.take_by_id::<UnsavedChangesDialog>(id)) else { return };
+        let Some(result) = self.window_dialog_host_mut(window).and_then(|host| host.take_by_id::<HostedUnsavedChangesDialog>(id)) else { return };
         if let Some(ctx) = self.ctx.as_ref() {
             crate::dialogs::chrome::forget_nudge(ctx, id);
         }

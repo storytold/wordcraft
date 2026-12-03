@@ -70,6 +70,8 @@ pub(super) fn snap_chars(b: &mut Builder, text: &str, grid: &Grid) {
             g.dx += shift;
         }
         c.adv = adv;
+        // The snapped advance no longer includes the shaped kerning adjustment.
+        c.kern = 0.0;
     }
 }
 

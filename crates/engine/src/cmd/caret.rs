@@ -3,7 +3,7 @@
 use serde_json::Value;
 use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::OBJ;
-use wordcraft_doc::{InlineObject, Pos, StoryRef};
+use wordcraft_doc::{InlineObject, Paragraph, Pos, StoryRef};
 use wordcraft_layout::ViewMode;
 
 use super::{parse_pos, sel_result};
@@ -110,7 +110,8 @@ fn bidi_para(s: &Session) -> bool {
 
 /// Left/Right: with a selection and no Shift, collapse to its edge.
 fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
-    if !extend(v) && !s.sel.is_collapsed() {
+    let ext = extend(v);
+    if !ext && !s.sel.is_collapsed() {
         let (a, b) = s.sel.ordered();
         // The left edge of a selection in right-to-left text is its logical end.
         let to_start = is_left != rtl_para(s);
@@ -121,26 +122,32 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     if bidi_para(s) {
         return visual_lr(s, v, is_left);
     }
-    if !extend(v)
+    let from = s.sel.focus.clone();
+    // Equation entry and the grapheme step start at the same visible edge.
+    let edge = logical_edge(s, &from, is_left);
+    if !ext
         && !s.math_left
-        && let Some(r) = into_equation(s, is_left)
+        && let Some(r) = into_equation(s, &from, edge, is_left)
     {
         return r;
     }
-    mv(s, v, if is_left { left } else { right })
+    s.goal_x = None;
+    let to = step_from_edge(s, &from, edge, is_left);
+    apply(s, to, ext);
+    sel_result(s)
 }
 
 /// Left/Right onto an equation opens it, at its end from the right and at its start from the
 /// left, as in Word (#4138). Leaving it puts the caret on the far side, so the same arrow then
 /// moves on instead of going back in. A caret.left/right that itself left an equation (sent
 /// while editing one) moves on too.
-fn into_equation(s: &mut Session, is_left: bool) -> Option<CmdResult> {
-    let f = s.sel.focus.clone();
-    let off = if is_left { f.off.checked_sub(OBJ.len_utf8())? } else { f.off };
-    if !matches!(s.doc.para_at(&f)?.object_at(off), Some(InlineObject::Equation { .. })) {
+fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool) -> Option<CmdResult> {
+    let off = if is_left { edge.checked_sub(OBJ.len_utf8())? } else { edge };
+    let para = s.doc.para_at(from)?;
+    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (!s.view.show_markup && para.props_of_char(off).del.is_some()) {
         return None;
     }
-    s.sel = Selection::caret(Pos { off, ..f });
+    s.sel = Selection::caret(Pos { off, ..from.clone() });
     s.goal_x = None;
     s.pending = None;
     Some(super::equation::edit_at(s, (!is_left).then(MathPos::default)))
@@ -159,62 +166,86 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
             if is_left != rtl {
-                match s.doc.para_at(&from) {
-                    Some(para) if start > 0 => at(para.prev_boundary(start)),
-                    _ => left(s, &at(0)),
-                }
+                logical_step(s, &at(start), true)
             } else if !last_line {
                 at(stop)
             } else {
                 let len = s.doc.para_at(&from).map_or(stop, |p| p.len());
-                right(s, &at(len))
+                logical_step(s, &at(len), false)
             }
         }
-        None if is_left => left(s, &from),
-        None => right(s, &from),
+        None => logical_step(s, &from, is_left),
     };
     apply(s, to, ext);
     sel_result(s)
 }
 
-fn left(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off > 0
-    {
-        return Pos { off: para.prev_boundary(p.off), ..p.clone() };
+/// The two ends of a hidden deletion share a caret position. Cross the hidden
+/// span before taking the normal grapheme step, including adjacent deletions.
+fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool) -> usize {
+    // At a run boundary, inspect the byte on the side the caret is moving toward.
+    let Some(byte) = off.checked_sub(usize::from(is_left)).filter(|&byte| byte < para.len()) else { return off };
+    // Runs store lengths, so find the containing run from the nearer end of the paragraph.
+    let found = if byte < para.len() / 2 {
+        para.run_ranges().enumerate().find_map(|(i, (range, _))| range.contains(&byte).then_some((i, range)))
+    } else {
+        let mut end = para.len();
+        para.runs.iter().enumerate().rev().find_map(|(i, run)| {
+            let range = end - run.len..end;
+            end = range.start;
+            range.contains(&byte).then_some((i, range))
+        })
+    };
+    let Some((i, range)) = found else { return off };
+    if para.runs[i].props.del.is_none() {
+        return off;
     }
-    match s.doc.prev_para(p.story, &p.path) {
-        Some(q) => {
-            let off = s.doc.para(p.story, &q).map(|x| x.len()).unwrap_or(0);
-            Pos { story: p.story, path: q, off }
-        }
-        None => p.clone(),
+    if is_left {
+        range.start - para.runs[..i].iter().rev().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
+    } else {
+        range.end + para.runs[i + 1..].iter().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
     }
 }
 
-fn right(s: &mut Session, p: &Pos) -> Pos {
-    if let Some(para) = s.doc.para_at(p)
-        && p.off < para.len()
+fn logical_edge(s: &Session, from: &Pos, is_left: bool) -> usize {
+    if !s.view.show_markup
+        && let Some(para) = s.doc.para_at(from)
     {
-        return Pos { off: para.next_boundary(p.off), ..p.clone() };
+        return hidden_deletion_edge(para, from.off, is_left);
     }
-    match s.doc.next_para(p.story, &p.path) {
-        Some(q) => Pos { story: p.story, path: q, off: 0 },
-        None => p.clone(),
+    from.off
+}
+
+fn logical_step(s: &Session, from: &Pos, is_left: bool) -> Pos {
+    step_from_edge(s, from, logical_edge(s, from, is_left), is_left)
+}
+
+fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
+    if let Some(para) = s.doc.para_at(from) {
+        if is_left && edge > 0 {
+            return Pos { off: para.prev_boundary(edge), ..from.clone() };
+        }
+        if !is_left && edge < para.len() {
+            return Pos { off: para.next_boundary(edge), ..from.clone() };
+        }
     }
+    let neighbor = if is_left { s.doc.prev_para(from.story, &from.path) } else { s.doc.next_para(from.story, &from.path) };
+    let Some(path) = neighbor else { return from.clone() };
+    let off = if is_left { s.doc.para(from.story, &path).map_or(0, Paragraph::len) } else { 0 };
+    Pos { story: from.story, path, off }
 }
 
 fn word_left(s: &mut Session, p: &Pos) -> Pos {
     match s.doc.para_at(p) {
         Some(para) if p.off > 0 => Pos { off: para.word_start(p.off), ..p.clone() },
-        _ => left(s, p),
+        _ => logical_step(s, p, true),
     }
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
     match s.doc.para_at(p) {
         Some(para) if p.off < para.len() => Pos { off: para.word_end(p.off), ..p.clone() },
-        _ => right(s, p),
+        _ => logical_step(s, p, false),
     }
 }
 
