@@ -278,4 +278,23 @@ mod tests {
         assert_eq!(texts(&s), ["First one.", "Second one.", "Third one."]);
         assert!(kinds(&mut s).is_empty());
     }
+
+    /// A command that fails between a tracked cut and its paste changed nothing, so the move
+    /// the cut recorded is still there: the paste is a move, as it was before the command.
+    #[test]
+    fn a_failed_command_between_a_tracked_cut_and_its_paste_leaves_the_move() {
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": "First one.\nSecond one.\nThird one."})).unwrap();
+        s.run("file.setAuthor", &json!({"name": "Ana"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 2, "off": 0}})).unwrap();
+        s.run("edit.cut", &json!({})).unwrap();
+        // A command that fails: there is no such character style.
+        assert!(s.run("format.charStyle", &json!({"style": "NoSuchStyle"})).is_err());
+        s.run("caret.set", &json!({"pos": {"block": 0, "off": 0}})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        let k = kinds(&mut s);
+        assert!(k.iter().any(|(k, m)| k == "moveTo" && m == "move1"), "{k:?}");
+        assert!(k.iter().any(|(k, m)| k == "moveFrom" && m == "move1"), "{k:?}");
+    }
 }
