@@ -124,6 +124,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_walk_does_not_follow_directory_links() {
+        use super::{Counts, walk};
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let dir = std::env::temp_dir().join(format!("wordcraft-xtask-stats-{}-{nanos}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
