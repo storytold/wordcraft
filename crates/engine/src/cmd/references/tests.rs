@@ -556,6 +556,26 @@ fn createdate_without_a_readable_creation_date() {
     assert_eq!(fields(&s)[0].1, crate::cmd::insert::format_date("yyyy-MM"));
 }
 
+/// Inserting CREATEDATE into an opened file that has no creation date (plain text, Markdown, or a
+/// DOCX without `dcterms:created`) shows today's date rather than an empty result, while an
+/// existing field with a cached result keeps it.
+#[test]
+fn createdate_inserted_into_opened_file_without_creation_date() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Notes"));
+    s.path = Some(std::env::temp_dir().join("notes.txt"));
+    s.doc.core.created.clear();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let expected = crate::cmd::insert::format_date("yyyy-MM");
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone()]);
+    // An unreadable creation date behaves the same way: cached results stay, empty ones fill in.
+    s.doc.core.created = "sometime in May".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone(), expected]);
+}
+
 #[test]
 fn toc_tabs_ignore_nonentries() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Before\nContents\nOld\t9\nAfter"));
