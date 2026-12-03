@@ -266,7 +266,9 @@ fn main() {
     }
     let mem_after_typing = memory_mb();
 
-    // Edit/Undo burst: 40 discrete paragraph insertions followed by 40 undos.
+    // Edit/Undo burst: 40 discrete short-text insertions (" {k}") at the current caret (the first
+    // table cell when the document has a table, otherwise the target paragraph), each in its own
+    // undo group, followed by 40 undos.
     let mut edit_burst = Vec::new();
     let mut undo_burst = Vec::new();
     for k in 0..40 {
