@@ -185,7 +185,9 @@ impl<'e> Breaker<'e> {
         // Keep a paragraph-wide estimate for layout probes; each row starts with its current
         // content's estimate and `close_line` rechecks a taller measured line.
         let mark_natural = pl.styles.get(mark_style as usize).map(|st| st.ascent + st.descent).unwrap_or(14.0);
-        let natural = if matches!(rp.line_spacing, LineSpacing::Multiple(_)) {
+        // On a line grid a multiple-spaced line's height follows its tallest run (#4859); without
+        // one the estimate stays at the paragraph mark's, which `Joint::fit` sizes its boundary by.
+        let natural = if matches!(rp.line_spacing, LineSpacing::Multiple(_)) && grid.is_some() {
             pl.styles
                 .iter()
                 .map(|st| {
