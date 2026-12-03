@@ -5589,3 +5589,119 @@ fn compare_gate_relocated_carrier_paragraph_properties() {
         assert_admitted_props("lo_rev differs while both break carriers match reverse", &rev, &orig);
     }
 }
+
+/// CodeRabbit thread 4783882435: stationary section breaks (and trailing `last_section`) whose
+/// header/footer assignments or contents differ cannot be represented losslessly by `fmt_change`
+/// (`resolve_section` preserves `headers`/`footers` across both Accept and Reject). They must fall
+/// back to base output and report `"sections"` in `notHonoured` (so removed headers on stationary
+/// `Op::Same` breaks are reflected after Accept All rather than being overwritten by
+/// `merge_section`), while stationary breaks with identical headers/footers remain admitted and
+/// exact at both endpoints.
+#[test]
+fn compare_stationary_section_header_footer_changes_fall_back_and_flag_sections() {
+    use section_compare_harness::{Item::*, assert_endpoints, build_doc, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let assert_fallback = |label: &str, orig: &Document, rev: &Document| -> (Value, Document, Document, Document) {
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(orig, rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, orig_rt.last_section.margin_left, "{label}: last_section stays untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change like base");
+        (res, marked, orig_rt, rev_rt)
+    };
+
+    // 1. Stationary break, removed header, unchanged page setup: A^54@H · Z /72 -> A^54 · Z /72.
+    //    Accept All must reflect the removed header (headers.default == None) both in-memory and
+    //    after DOCX round-trip.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let (_, marked, _, _) = assert_fallback("stationary removed header (same setup)", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let sec = acc.doc.body[0].as_para().unwrap().section.as_deref().expect("stationary break present");
+            assert_eq!(sec.headers.default, None, "stationary removed header ({mode}): Accept All reflects removed header");
+        }
+    }
+
+    // 2. Stationary break, removed header, changed page setup: A^54@H · Z /72 -> A^90 · Z /108.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None));
+        let (_, marked, _, _) = assert_fallback("stationary removed header (changed setup)", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let sec = acc.doc.body[0].as_para().unwrap().section.as_deref().expect("stationary break present");
+            assert_eq!(sec.headers.default, None, "stationary removed header changed setup ({mode}): Accept All reflects removed header");
+            assert_eq!(sec.margin_left, 90.0, "stationary removed header changed setup ({mode}): Accept All keeps revised margin");
+        }
+    }
+
+    // 3. Stationary break, removed footer: A^54@Ftr · Z /72 -> A^54 · Z /72.
+    {
+        let mut orig = Document::new();
+        let fid = orig.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text("Ftr", CharProps::default()))]);
+        let mut a_orig = Paragraph::with_text("A", CharProps::default());
+        a_orig.section =
+            Some(Box::new(SectionProps { margin_left: 54.0, footers: HeaderSet { default: Some(fid), ..Default::default() }, ..Default::default() }));
+        orig.body = vec![para_block(a_orig), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+
+        let rev = build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let (_, marked, _, _) = assert_fallback("stationary removed footer", &orig, &rev);
+        for (mode, base) in [("in-memory", marked.clone()), ("docx-roundtrip", roundtrip_docx(&marked))] {
+            let mut acc = Session::new(base);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let sec = acc.doc.body[0].as_para().unwrap().section.as_deref().expect("stationary break present");
+            assert_eq!(sec.footers.default, None, "stationary removed footer ({mode}): Accept All reflects removed footer");
+        }
+    }
+
+    // 4. Stationary break: added header, edited header content, and tail-header removal.
+    {
+        let orig_no_hdr = build_doc(&[Para("A", Some((54.0, None))), Para("Z", None)], (72.0, None));
+        let rev_add_hdr = build_doc(&[Para("A", Some((90.0, Some("New")))), Para("Z", None)], (108.0, None));
+        assert_fallback("stationary added header", &orig_no_hdr, &rev_add_hdr);
+
+        let orig_old_hdr = build_doc(&[Para("A", Some((54.0, Some("Old")))), Para("Z", None)], (72.0, None));
+        assert_fallback("stationary edited header content", &orig_old_hdr, &rev_add_hdr);
+
+        let orig_tail_hdr = build_doc(&[Para("A", Some((54.0, Some("Same")))), Para("Z", None)], (72.0, Some("Tail")));
+        let rev_no_tail = build_doc(&[Para("A", Some((90.0, Some("Same")))), Para("Z", None)], (108.0, None));
+        assert_fallback("stationary intermediate same with tail header removed", &orig_tail_hdr, &rev_no_tail);
+    }
+
+    // 5. Single-section document (`last_section` only): removed header falls back and flags `"sections"`.
+    {
+        let orig = build_doc(&[Para("Z", None)], (72.0, Some("Tail")));
+        let rev = build_doc(&[Para("Z", None)], (108.0, None));
+        assert_fallback("single-section last_section removed header", &orig, &rev);
+    }
+
+    // Control 1: stationary break with identical headers and changed page setup stays admitted
+    // (no `"sections"` in `notHonoured`) with exact Accept All and Reject All endpoints.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("Keep")))), Para("Z", None)], (72.0, Some("Tail")));
+        let rev = build_doc(&[Para("A", Some((90.0, Some("Keep")))), Para("Z", None)], (108.0, Some("Tail")));
+        let (res, marked, orig_rt, rev_rt) = run_compare_docs(&orig, &rev, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "stationary identical headers must not flag `sections` (got {nh:?})");
+        assert_endpoints("stationary identical headers changed setup", &marked, &rev_rt, &orig_rt);
+    }
+
+    // Control 2: `formatting: false` with removed header on stationary break leaves original
+    // section untouched, reports zero changes, and does not flag `"sections"`.
+    {
+        let orig = build_doc(&[Para("A", Some((54.0, Some("H")))), Para("Z", None)], (72.0, None));
+        let rev = build_doc(&[Para("A", Some((90.0, None))), Para("Z", None)], (108.0, None));
+        let (res, marked, orig_rt, _) = run_compare_docs(&orig, &rev, json!({"formatting": false}));
+        assert_eq!(res["changes"], 0, "formatting:false must report zero changes");
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "formatting:false must not flag `sections` (got {nh:?})");
+        assert_endpoints("stationary formatting:false", &marked, &orig_rt, &orig_rt);
+    }
+}
