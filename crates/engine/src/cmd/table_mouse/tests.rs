@@ -701,3 +701,73 @@ fn a_click_below_a_floating_table_goes_to_the_text_not_its_cells() {
     s.run("caret.docEnd", &json!({})).unwrap();
     assert_eq!(s.sel.focus.path, after, "Ctrl+End");
 }
+
+/// A 4 x 3 table whose first two columns are merged down over rows 0 and 1, so that row 1 holds the
+/// two covered cells (0 and 1) and then its one visible cell (2). Each visible cell has its place
+/// as text.
+fn two_merged_columns() -> Session {
+    let mut s = table_session(4, 3);
+    let at = table_path(&s);
+    {
+        let t = s.doc.table_mut(StoryRef::Body, &at).unwrap();
+        t.merge(0, 1, 0, 0);
+        t.merge(0, 1, 1, 1);
+    }
+    let t = first_table(&s);
+    for (r, row) in t.rows.iter().enumerate() {
+        for (c, cell) in row.cells.iter().enumerate() {
+            if cell.props.vmerge != wordcraft_doc::props::VMerge::Continue {
+                s.sel = Selection::caret(cell_pos(&s, r, c));
+                s.run("text.insert", &json!({"text": format!("R{r}-{c}")})).unwrap();
+            }
+        }
+    }
+    s
+}
+
+/// The (row, cell) the caret is in after `command` from the start of cell (row, cell).
+fn cell_after(s: &mut Session, (row, cell): (usize, usize), command: &str) -> (u32, u32) {
+    s.sel = Selection::caret(cell_pos(s, row, cell));
+    s.run(command, &json!({})).unwrap();
+    let path = &s.sel.focus.path.0;
+    (path[1], path[2])
+}
+
+#[test]
+fn down_from_a_merged_cell_leaves_the_merge() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (0, 0), "caret.down"), (2, 0));
+    assert_eq!(cell_after(&mut s, (0, 1), "caret.down"), (2, 1));
+}
+
+#[test]
+fn up_from_the_cell_below_a_merge_goes_into_it() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (2, 0), "caret.up"), (0, 0));
+    assert_eq!(cell_after(&mut s, (2, 1), "caret.up"), (0, 1));
+}
+
+#[test]
+fn left_from_the_cell_beside_a_merge_stops_in_the_merged_cell() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (1, 2), "caret.left"), (0, 1), "not in the covered cell between them");
+}
+
+#[test]
+fn paragraph_moves_pass_over_the_cells_a_merge_covers() {
+    let mut s = two_merged_columns();
+    assert_eq!(cell_after(&mut s, (1, 2), "caret.paraUp"), (0, 1));
+    assert_eq!(cell_after(&mut s, (0, 1), "caret.paraDown"), (0, 2));
+    // From the last visible cell of the first row, the next is the one beside the merge below it.
+    assert_eq!(cell_after(&mut s, (0, 2), "caret.paraDown"), (1, 2));
+}
+
+#[test]
+fn right_from_the_end_of_a_merged_cell_goes_to_the_next_visible_cell() {
+    let mut s = two_merged_columns();
+    let end = Pos { off: "R0-1".len(), ..cell_pos(&s, 0, 1) };
+    s.sel = Selection::caret(end);
+    s.run("caret.right", &json!({})).unwrap();
+    let path = &s.sel.focus.path.0;
+    assert_eq!((path[1], path[2]), (0, 2));
+}
