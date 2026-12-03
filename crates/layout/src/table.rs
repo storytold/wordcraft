@@ -248,6 +248,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
                 // Measurement uses a fixed environment (like show_hidden/proofing above).
                 numeral: crate::NumeralMode::default(),
                 exclusions: &[],
+                space_before: 0.0,
                 eq_number: 0,
                 read_line_spacing: None,
                 grid: crate::para::Grid::default(),
@@ -589,7 +590,8 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         indent - first_cell_left_margin_in(t, margins_def)
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
-    let room = (avail - start_offset.max(0.0)).max(1.0);
+    // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
+    let room = (avail - start_offset.max(0.0)).max(acc.min(avail) / 2.0).max(1.0);
     if ctx.opts.view == ViewMode::Read && acc > room && !matches!(t.props.align, Some(Align::Center | Align::Right)) {
         let k = room / acc;
         colx.iter_mut().for_each(|c| *c *= k);
@@ -615,6 +617,51 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
 }
 
 pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize) -> TableLayout {
+    layout_table_rows(ctx, story, t, path, avail, depth, None)
+}
+
+/// Row `ri` of the body table laid out again for where it lands on a page, `room` points above the
+/// bottom of the page body: a merged cell starting in it that runs on past the page end is
+/// aligned (and its turned text laid out) within that room, as its text is drawn with this row.
+/// The row's height is the one [`layout_table`] gave it.
+pub fn layout_table_row_in(ctx: &mut Ctx, t: &Table, path: &[u32], avail: f32, ri: usize, room: f32) -> Option<RowLayout> {
+    // A look ahead: list and equation numbers in the cells don't count again.
+    let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+    let mut tl = layout_table_rows(ctx, StoryRef::Body, t, path, avail, 1, Some((ri, room)));
+    (ctx.counters, ctx.eq_count) = (counters, eq_count);
+    tl.rows.pop()
+}
+
+/// How many rows after row `ri` the merged cells starting in it run on (0 without any).
+pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
+    let Some(row) = t.rows.get(ri) else { return 0 };
+    let mut gx = row.first_grid();
+    let mut most = 0;
+    for c in &row.cells {
+        let g = gx;
+        gx += c.span();
+        if c.props.vmerge != VMerge::Restart {
+            continue;
+        }
+        let mut k = ri + 1;
+        while t.rows.get(k).is_some_and(|r| {
+            let mut gx = r.first_grid();
+            r.cells.iter().any(|x| {
+                let at = gx;
+                gx += x.span();
+                at == g && x.props.vmerge == VMerge::Continue
+            })
+        }) {
+            k += 1;
+        }
+        most = most.max(k - ri - 1);
+    }
+    most
+}
+
+/// [`layout_table`], or with `only` = (row, room) just that row, its merged cells aligned within
+/// `room` (see [`layout_table_row_in`]).
+fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, only: Option<(usize, f32)>) -> TableLayout {
     let style = table_style(ctx, t);
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
@@ -648,11 +695,13 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             let span = cell.span();
             let x0 = colx.get(g).copied().unwrap_or(acc);
             let x1 = colx.get((g + span).min(ncols)).copied().unwrap_or(acc);
-            // Right to left: grid columns run from the right edge, and the start (left) margin
-            // is on the cell's right.
+            // Right to left: grid columns run from the right edge. The margins stay on the sides
+            // they name: Word for Windows keeps a cell's `w:left` (or `w:start`) margin on its
+            // left in a right-to-left table, the cell's and the table's alike, though it draws the
+            // cell's `w:left` border on its right.
             let (x0, x1) = if rtl { ((acc - x1).max(0.0), (acc - x0).max(0.0)) } else { (x0, x1) };
             let m = cell.props.resolved_margins(margins_def);
-            let margins = if rtl { [row_top, m[3], row_bottom, m[1]] } else { [row_top, m[1], row_bottom, m[3]] };
+            let margins = [row_top, m[1], row_bottom, m[3]];
             let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
             let region = region_of(t, style.as_ref(), ri, g, span, ncols);
             // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
@@ -794,7 +843,7 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
         rows.push(cells);
     }
     grow_vertical_merges(&rows, &mut heights);
-    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total })
+    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only })
 }
 
 fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
@@ -829,13 +878,15 @@ struct TableRows<'a> {
     edges: Vec<f32>,
     x: f32,
     total: f32,
+    /// Only this row (and the room under its top for its merged cells), when set.
+    only: Option<(usize, f32)>,
 }
 
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
 fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
-    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total } = input;
+    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only } = input;
     // Grid columns holding a vertical-merge continuation, per row.
     let cont: Vec<Vec<usize>> = t
         .rows
@@ -855,6 +906,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
     for (ri, cells) in rows.into_iter().enumerate() {
+        if only.is_some_and(|(row, _)| row != ri) {
+            continue;
+        }
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
@@ -895,10 +949,16 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     _ => None,
                 })
                 .fold(c.h, f32::max);
+            // A merged cell's text is drawn with its restart row, even when the merge runs on
+            // over later pages: only the room left on the page it starts on can align it.
+            let align_span = match only {
+                Some((_, room)) if c.vmerge == VMerge::Restart => span_h.min(room.max(0.0)),
+                _ => span_h,
+            };
             let mut dy = match c.valign {
                 VAlign::Top => 0.0,
-                VAlign::Center => ((span_h - align_h) / 2.0).max(0.0),
-                VAlign::Bottom => (span_h - align_h).max(0.0),
+                VAlign::Center => ((align_span - align_h) / 2.0).max(0.0),
+                VAlign::Bottom => (align_span - align_h).max(0.0),
             };
             let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
             let mut cell_items = c.items;
@@ -906,7 +966,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 dy = 0.0;
                 let m = c.margins;
                 // The lines run the cell's whole height (laid out again if the row grew).
-                let len = (span_h - (c.h - tn.len)).clamp(4.0, TURNED_LIMIT);
+                let len = (align_span - (c.h - tn.len)).clamp(4.0, TURNED_LIMIT);
                 let mut across = tn.across;
                 if (len - tn.len).abs() > 0.01
                     && let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(tn.ci))

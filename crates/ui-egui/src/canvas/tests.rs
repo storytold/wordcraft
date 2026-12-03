@@ -17,6 +17,47 @@ fn rest_for_tip(h: &mut H) {
 mod markup;
 mod overlays;
 
+/// A double-click in the body while editing a header closes the header and ends the gesture.
+#[test]
+fn double_clicking_body_while_editing_header_clears_drag_state() {
+    use egui::{Event, PointerButton};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    app.run("insert.header", json!({"text": "Header text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let caret = h.state_mut().session.layout().caret(&Pos::body(0, 0)).expect("body text caret");
+    let at = page_to_screen(h.state_mut(), caret.page, caret.x as f32, caret.top + caret.height * 0.5).expect("body text is on screen");
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.event(Event::PointerMoved(at));
+    for click in 0..2 {
+        h.event(button(true));
+        h.app_frame();
+        if click == 1 {
+            assert!(h.state().canvas.dragging, "the second press starts the gesture");
+            assert!(h.state().canvas.unit_drag.is_none(), "the header switch disables word dragging");
+        }
+        h.event(button(false));
+        h.app_frame();
+        if click == 0 {
+            h.app_frame();
+        }
+    }
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "the double-click closes the header");
+    assert!(!h.state().canvas.dragging, "the press/release gesture has ended");
+    assert!(h.state().canvas.column_drag.is_none(), "column drag state has ended");
+    assert!(h.state().canvas.unit_drag.is_none(), "unit drag state has ended");
+}
+
 /// #3931: while Insert › Table's grid asks for a preview the page is laid out with that
 /// table; the document, its revision and undo history stay as they were, and without a
 /// request the page is the document's own again.
@@ -34,6 +75,23 @@ fn the_page_shows_the_table_the_grid_previews() {
     app.canvas.table_preview = Some((2, 3));
     assert!(std::sync::Arc::ptr_eq(&again, &shown_layout(&mut app)), "a still pointer reuses the preview");
     assert_eq!(cells(&shown_layout(&mut app)), 0, "no request: the document's own page");
+}
+
+#[test]
+fn cached_page_bodies_reuses_buffer_for_same_layout_and_rebuilds_on_change() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+    let layout_a = app.session.layout();
+    let first = app.canvas.cached_page_bodies(&layout_a);
+    let second = app.canvas.cached_page_bodies(&layout_a);
+    assert!(std::rc::Rc::ptr_eq(&first, &second), "same DocLayout reuses cached bodies Rc");
+    assert_eq!(first.len(), layout_a.pages.len());
+
+    app.run("insert.header", json!({"text": "Header marker."})).unwrap();
+    let layout_b = app.session.layout();
+    assert!(!Arc::ptr_eq(&layout_a, &layout_b));
+    let third = app.canvas.cached_page_bodies(&layout_b);
+    assert!(!std::rc::Rc::ptr_eq(&first, &third), "new DocLayout rebuilds cached bodies");
+    assert_eq!(third.len(), layout_b.pages.len());
 }
 
 /// #3931 review: the preview's pages are drawn from the copy they were laid out from. The
@@ -2604,6 +2662,28 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     h.event(egui::Event::WindowFocused(true));
     h.app_frame();
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
+}
+
+#[test]
+fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
+    let layout = app.session.layout();
+    let first = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc1 = first.doc();
+    app.canvas.page_keys = first.into_keys();
+
+    let second = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc2 = second.doc();
+    app.canvas.page_keys = second.into_keys();
+    assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
+
+    app.run("text.insert", json!({"text": " world"})).unwrap();
+    let layout2 = app.session.layout();
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None);
+    let doc3 = third.doc();
+    app.canvas.page_keys = third.into_keys();
+    assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
+    assert_eq!(doc3.plain_text(wordcraft_doc::StoryRef::Body), " worldhello");
 }
 
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small

@@ -276,17 +276,17 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             Block::Para(p) => {
                 // A paragraph after one whose mark is hidden goes on from that one's last line
                 // (Word, #3986; see `Joint`); one that shows nothing passes the place on.
-                let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table);
+                let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
-                let mut pl = ctx.para_labelled(p, width, table, &[], label.clone());
+                let mut pl = ctx.para_labelled(p, width, table, &[], 0.0, label.clone());
                 // A text frame (a footer's page number in a frame, say) is placed apart, like a
                 // floating object, and the text after it wraps around it; it takes no room in
                 // the flow.
                 if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
                     let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
-                    let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], label) } else { pl };
+                    let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], 0.0, label) } else { pl };
                     let h = match fr.h {
                         Some(h) if fr.h_exact => h,
                         Some(h) => h.max(pf.height),
@@ -318,7 +318,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // body path. Keep text and wrap exclusions relative to the text's actual top.
                 // A paragraph going on from a shared line has its origin at that line's top.
                 let para_top = taken.as_ref().map_or(y, |t| t.joint.top);
-                y += if i == 0 { before } else { before.max(0.0) };
+                let applied = if i == 0 { before } else { before.max(0.0) };
+                y += applied;
                 TakenUp::start(taken.as_ref(), &mut y, &mut excl);
                 // Floating objects anchored here: place them, then wrap the text around them.
                 // One left out of the layout (hidden, or deleted in the final text) takes no room.
@@ -364,7 +365,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 let rel = rel_exclusions(&excl, 0.0, y);
                 if !rel.is_empty() {
-                    pl = ctx.para_labelled(p, width, table, &rel, label);
+                    pl = ctx.para_labelled(p, width, table, &rel, applied, label);
                 }
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.
@@ -477,7 +478,7 @@ fn natural_width(pl: &ParaLayout) -> f32 {
 }
 
 /// A text frame's placement as a floating object's (`w:framePr` → anchors, alignment, wrap).
-fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
+pub(crate) fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
     let anchor = |a: &str, text: Anchor| match a {
         "page" => Anchor::Page,
         "margin" => Anchor::Margin,
@@ -777,13 +778,14 @@ impl Joint {
         (i, p): (usize, &Paragraph),
         (width, frames): (f32, bool),
         table: Option<&para::CellText>,
+        cell_frame: impl Fn(&wordcraft_doc::props::TextFrame) -> bool,
     ) -> (bool, bool, Option<TakenUp>) {
         let chr = table.map(|t| &t.chr);
         let mark_hidden = ctx.mark_hidden(p, chr);
         let shows_nothing = mark_hidden && ctx.text_hidden(p, chr);
         let came = joint.take().filter(|j| j.next == i);
         *joint = came.filter(|_| shows_nothing).map(|j| Joint { next: i + 1, ..j });
-        let taken = came.filter(|_| !shows_nothing).and_then(|j| j.take_up(ctx, p, (width, frames), table));
+        let taken = came.filter(|_| !shows_nothing).and_then(|j| j.take_up(ctx, p, (width, frames), table, cell_frame));
         (mark_hidden, shows_nothing, taken)
     }
 
@@ -799,7 +801,7 @@ impl Joint {
     /// taller than the text going on from it), with the room for its bottom border (Word).
     pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> (f32, Vec<WrapArea>) {
         let eq = ctx.eq_count;
-        let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], None));
+        let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], 0.0, None));
         let (gap, height) = probe.lines.first().map_or((0.0, self.height), |l| ((self.baseline - (l.baseline - l.top)).max(0.0), l.height));
         let rect = Rect::new(self.left, self.top, (self.end - self.left).max(0.0), (gap + height - 0.01).max(0.01));
         let mut areas = vec![(rect, false, None, WrapText::Right, false)];
@@ -827,9 +829,16 @@ impl Joint {
     /// Paragraph `p` of a box `width` wide going on from here, unless a page break comes before
     /// it, it runs right to left or it is a text frame (`frames`: placed apart, sharing no line):
     /// without its space before, as [`Joint::fit`] lays it out.
-    fn take_up(self, ctx: &mut Ctx, p: &Paragraph, (width, frames): (f32, bool), table: Option<&para::CellText>) -> Option<TakenUp> {
+    fn take_up(
+        self,
+        ctx: &mut Ctx,
+        p: &Paragraph,
+        (width, frames): (f32, bool),
+        table: Option<&para::CellText>,
+        cell_frame: impl Fn(&wordcraft_doc::props::TextFrame) -> bool,
+    ) -> Option<TakenUp> {
         let own = ctx.doc.styles.resolve_para_in(&p.props, table.map(|t| &t.para));
-        if own.page_break_before || own.bidi || (frames && own.frame.is_some()) {
+        if own.page_break_before || own.bidi || own.frame.as_ref().is_some_and(|fr| frames && cell_frame(fr)) {
             return None;
         }
         let mut para = p.clone();
