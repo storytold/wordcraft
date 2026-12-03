@@ -2444,6 +2444,36 @@ fn note_separators_and_continuation_notice_round_trip() {
     check(&wordcraft_docx::read(&out).unwrap());
 }
 
+/// A picture frame shape in a footnote or endnote separator opens as the same shape kind as it does
+/// in the body, instead of failing the whole document. (The test name dates from when the body
+/// opened this shape as a rectangle.)
+#[test]
+fn a_frame_shape_in_a_note_separator_reads_as_a_rectangle() {
+    let frame = r#"<w:r><w:drawing><wp:inline><wp:extent cx="508000" cy="381000"/><wp:docPr id="1" name="F"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:prstGeom prst="frame"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
+    let notes = |root: &str, item: &str| {
+        format!(r#"<w:{root} {W_NS}><w:{item} w:type="separator" w:id="-1"><w:p>{frame}<w:r><w:separator/></w:r></w:p></w:{item}></w:{root}>"#)
+    };
+    let footnotes = notes("footnotes", "footnote");
+    let endnotes = notes("endnotes", "endnote");
+    let bytes = docx(
+        &format!("<w:p>{frame}</w:p>"),
+        &[("rId1", "footnotes", "footnotes.xml"), ("rId2", "endnotes", "endnotes.xml")],
+        &[("word/footnotes.xml", &footnotes), ("word/endnotes.xml", &endnotes)],
+    );
+    let d = wordcraft_docx::read(&bytes).unwrap();
+    let shapes = |p: &Paragraph| -> Vec<(ShapeKind, f32)> {
+        p.objects.iter().filter_map(|o| if let InlineObject::Shape { kind, w, .. } = o { Some((*kind, *w)) } else { None }).collect()
+    };
+    let in_body = shapes(d.body[0].as_para().unwrap());
+    assert_eq!(in_body.len(), 1, "{in_body:?}");
+    assert_eq!(in_body[0].1, 40.0);
+    assert_eq!(in_body[0].0, ShapeKind::Frame);
+    for separators in [&d.footnote_separators, &d.endnote_separators] {
+        let sep = separators.separator.as_ref().unwrap()[0].as_para().unwrap();
+        assert_eq!(shapes(sep), in_body);
+    }
+}
+
 /// Issue #534: East Asian number formats are read, labelled and written back as they were; a
 /// value the format doesn't define is decimal, and a level without `w:ind` has no indent.
 #[test]
@@ -4780,4 +4810,21 @@ fn vml_horizontal_rules_are_read_and_kept() {
     .concat();
     let d = read_body(&body);
     assert_eq!(rules(&d).iter().map(|r| r.0).collect::<Vec<_>>(), [None, None]);
+}
+
+#[test]
+fn hide_spelling_and_grammar_errors_survive_a_save() {
+    let settings_xml = |d: &Document| {
+        let bytes = wordcraft_docx::write(d).unwrap();
+        let mut z = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+        String::from_utf8(z.read("word/settings.xml", 16 << 20).unwrap().unwrap()).unwrap()
+    };
+    let d = with_settings(Some("<w:hideSpellingErrors/><w:hideGrammaticalErrors/>"));
+    let saved = settings_xml(&d);
+    assert!(saved.contains("<w:hideSpellingErrors") && saved.contains("<w:hideGrammaticalErrors"), "{saved}");
+    let again = wordcraft_docx::read(&wordcraft_docx::write(&d).unwrap()).unwrap();
+    let saved = settings_xml(&again);
+    assert!(saved.contains("<w:hideSpellingErrors") && saved.contains("<w:hideGrammaticalErrors"), "second save: {saved}");
+    let plain = settings_xml(&with_settings(Some("")));
+    assert!(!plain.contains("hideSpellingErrors") && !plain.contains("hideGrammaticalErrors"), "not invented: {plain}");
 }
