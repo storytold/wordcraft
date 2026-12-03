@@ -294,6 +294,15 @@ fn custom_dictionary_words_persist_through_their_file() {
 }
 
 #[test]
+fn confined_sessions_test_is_native_only() {
+    let source = include_str!("tests.rs");
+    assert!(source.contains(
+        "#[cfg(not(target_arch = \"wasm32\"))]\n#[test]\nfn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_their_roots()"
+    ));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_their_roots() {
     let _guard = crate::custom_dict::DICT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // #3737 (findings 34 and WC-35): the custom dictionary file and the folder settings are
