@@ -346,7 +346,9 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
         source.passthrough.remove(&key);
     }
 
-    let old_revs = shared_para_revs(&source);
+    // Paragraph revs are listed only when the kept markup has twin wrappers, which are keyed by them.
+    let twins = source.kept.get().is_some_and(|x| !x.twin_wraps.is_empty());
+    let old_revs = if twins { shared_para_revs(&source) } else { Vec::new() };
     let craft_wordmodel::Document {
         body,
         last_section,
@@ -392,7 +394,7 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.glossary = glossary.into_iter().map(|g| glossary_value_from_shared(g, &mut graphics)).collect::<Result<_, _>>()?;
     document.missing_pictures = missing_pictures_from_shared(missing_pictures)?;
     document.fit_state = fit_state;
-    document.kept = kept_from_shared(&kept, &rev_map(old_revs, wc_para_revs(&document)));
+    document.kept = kept_from_shared(&kept, &rev_map(old_revs, if twins { wc_para_revs(&document) } else { Vec::new() }));
     Ok(document)
 }
 
@@ -567,7 +569,14 @@ pub fn to_shared_model(source: &wordcraft_doc::Document) -> Result<craft_wordmod
     document.passthrough = source.passthrough.clone();
     document.glossary = source.glossary.iter().map(glossary_value_to_shared).collect::<Result<_, _>>()?;
     document.missing_pictures = missing_pictures_to_shared(&source.missing_pictures)?;
-    document.kept = kept_to_shared(&source.kept, &rev_map(wc_para_revs(source), shared_para_revs(&document)));
+    document.kept = kept_to_shared(
+        &source.kept,
+        &if source.kept.get().is_some_and(|x| !x.twin_wraps.is_empty()) {
+            rev_map(wc_para_revs(source), shared_para_revs(&document))
+        } else {
+            HashMap::new()
+        },
+    );
 
     // Handle fit_state preservation through custom XML passthrough
     if let Some(fit) = &source.fit_state {
