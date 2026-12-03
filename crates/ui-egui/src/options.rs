@@ -796,12 +796,21 @@ impl OptionsModel<'_> {
         ];
         presets.extend(InterfaceSize::PRESETS.iter().map(|&p| Entry::new(NumberPick::Number(f64::from(p)), format!("{p}%"))));
 
-        let out = NumberField::named(tl!("Interface size:"), Bind::given(current))
-            .range(f64::from(InterfaceSize::MIN)..=f64::from(InterfaceSize::MAX))
-            .step(1.0)
-            .unit_kind(UnitKind::Percent)
-            .presets(&presets)
-            .show(ui);
+        let out = craft::ui::runtime::env::with_env(
+            ui,
+            |o| {
+                o.values.set(craft::ui::text::NumberLook::Inline);
+                o.values.set(craft::ui::text::NumberPrecision::Measured);
+            },
+            |ui| {
+                NumberField::named(tl!("Interface size:"), Bind::given(current))
+                    .range(f64::from(InterfaceSize::MIN)..=f64::from(InterfaceSize::MAX))
+                    .step(1.0)
+                    .unit_kind(UnitKind::Percent)
+                    .presets(&presets)
+                    .show(ui)
+            },
+        );
 
         let committed = out.edit.events.committed().copied();
         if let Some(next) = committed {
