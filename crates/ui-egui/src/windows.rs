@@ -655,6 +655,8 @@ impl WordApp {
                             w.mount = NativeMount::Rejected;
                             rejected.push(id);
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.cancel_windowless_save_as_for_mount_failure(&ctx, id.get());
                         continue;
                     }
                 }
