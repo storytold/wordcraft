@@ -825,6 +825,7 @@ impl WordApp {
                 let discover = self.services.print.as_ref().map(craft::print::spool::Spool::discoverer);
                 let result = printing::settings(&mut self.printing, p, discover.as_ref()).map(|mut status| {
                     self.print.driver_properties.select_queue(printing::printer_name(&self.printing.settings));
+                    printing::update_papers(self, p.get("refresh").and_then(Value::as_bool) == Some(true), None);
                     if let Some(error) = self.properties_error() {
                         status["ready"] = json!(false);
                         status["detail"] = json!(error);
