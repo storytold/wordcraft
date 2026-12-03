@@ -1028,14 +1028,13 @@ struct CheckState<'a> {
     verified: &'a RegistryVerification,
 }
 
-/// Pure, parameterized evidence-grading checker over grades, provenance, registry, and debt.
-pub(crate) fn check_grades(
+fn check_grades_with_verification(
     grades: &[GradeEntry],
     provenance: &[ProvenanceEntry],
     registry: &EvidenceRegistry,
     legacy_debt: &[LegacyDebtEntry],
     crate_root: &Path,
-) -> Vec<Violation> {
+) -> (Vec<Violation>, RegistryVerification) {
     let known_shapes: HashSet<String> = grades.iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
     let (reg_violations, verified) = check_registry(registry, Some(&known_shapes), crate_root);
     let mut state = CheckState {
@@ -1057,7 +1056,18 @@ pub(crate) fn check_grades(
 
     check_probe_uniqueness(&state.probe_claims, &state.records_by_id, &verified, &mut state.violations);
     check_stale_debt(legacy_debt, &grade_map, &state.debt_used, &mut state.violations);
-    state.violations
+    (state.violations, verified)
+}
+
+/// Pure, parameterized evidence-grading checker over grades, provenance, registry, and debt.
+pub(crate) fn check_grades(
+    grades: &[GradeEntry],
+    provenance: &[ProvenanceEntry],
+    registry: &EvidenceRegistry,
+    legacy_debt: &[LegacyDebtEntry],
+    crate_root: &Path,
+) -> Vec<Violation> {
+    check_grades_with_verification(grades, provenance, registry, legacy_debt, crate_root).0
 }
 
 fn index_bijection<'a>(
@@ -1701,21 +1711,6 @@ fn find_matching_brace(s: &str, open: usize) -> usize {
 fn blank_range(s: &mut String, start: usize, end: usize) {
     let replacement: String = s[start..end].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect();
     s.replace_range(start..end, &replacement);
-}
-
-#[test]
-fn evidence_json_registry_is_well_formed() {
-    let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let known_shapes: HashSet<String> = collect_live_grades().iter().map(|g| shape_key(&g.rule, &g.variant)).collect();
-    let (mut violations, verified) = check_registry(&registry, Some(&known_shapes), root);
-    let manifest = serde_json::from_str(RECORD_MANIFEST).expect("valid evidence record SHA-256 manifest");
-    violations.extend(check_record_manifest(&registry, &manifest));
-    let summary = summarize_registry(&registry);
-    println!("{summary}");
-    assert!(violations.is_empty(), "evidence.json registry violations:\n{}", format_violations(&violations));
-    assert_eq!(summary.total, summary.anchored + summary.attested_external);
-    assert_eq!(verified.computed_shas.len(), summary.anchored, "every anchored record must hash its on-disk fixture");
 }
 
 #[test]
@@ -4742,7 +4737,7 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     let grades = collect_live_grades();
     let registry: EvidenceRegistry = serde_json::from_str(EVIDENCE_JSON).expect("valid corpus/evidence.json");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut violations = check_grades(&grades, PROVENANCE, &registry, LEGACY_DEBT, root);
+    let (mut violations, verified) = check_grades_with_verification(&grades, PROVENANCE, &registry, LEGACY_DEBT, root);
     let manifest = serde_json::from_str(RECORD_MANIFEST).expect("valid evidence record SHA-256 manifest");
     violations.extend(check_record_manifest(&registry, &manifest));
     let reg_summary = summarize_registry(&registry);
@@ -4751,6 +4746,8 @@ fn live_tree_evidence_grades_satisfy_all_invariants() {
     println!("{debt_report}");
     assert!(violations.is_empty(), "live-tree evidence-grading violations ({}):\n{}", violations.len(), format_violations(&violations));
     assert_eq!(PROVENANCE.len(), grades.len());
+    assert_eq!(reg_summary.total, reg_summary.anchored + reg_summary.attested_external);
+    assert_eq!(verified.computed_shas.len(), reg_summary.anchored, "every anchored record must hash its on-disk fixture");
 }
 
 #[test]
