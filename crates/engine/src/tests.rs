@@ -1162,6 +1162,27 @@ fn toggle_on_a_column_block_follows_first_character() {
     assert_eq!(toggled(1, false), vec![true, true, true]);
 }
 
+/// A collapsed caret inside a partly formatted word (including when column mode just started with
+/// an empty block) turns the format on unless the whole word already has it (#8658).
+#[test]
+fn toggle_at_collapsed_caret_in_partly_formatted_word_turns_on() {
+    let toggled = |column_mode: bool| -> String {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Abc"}));
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+        if column_mode {
+            run(&mut s, "select.column", json!({}));
+        }
+        run(&mut s, "format.bold", json!({}));
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        (0..3).map(|i| if p.props_of_char(i).bold == Some(true) { 'B' } else { '.' }).collect()
+    };
+    assert_eq!(toggled(false), "BBB");
+    assert_eq!(toggled(true), "BBB");
+}
+
 #[test]
 fn bold_at_a_caret_takes_a_word_with_a_typographic_apostrophe() {
     // Word bolds `don’t` and `dogs’` whole: `’` is part of the word like `'` (#6517).
