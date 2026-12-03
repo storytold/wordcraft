@@ -930,6 +930,17 @@ fn block_lines_move_past_blocks_whose_words_are_not_in_the_source() {
     let (_, lines) = crate::markdown::import_on_with_lines(&md, &Default::default()).unwrap();
     assert_eq!(lines.len(), 5_000);
     assert!(lines.iter().enumerate().all(|(i, &l)| l == 2 * i), "{:?}", &lines[..8]);
+    // An HTML comment at the left margin is not the line of such a block.
+    let md = "<!-- c -->\n&amp;one\n\n<!--\nc\n-->\n&amp;two\n";
+    let (doc, lines) = crate::markdown::import_on_with_lines(md, &Default::default()).unwrap();
+    assert_eq!(doc.body.len(), 2);
+    assert_eq!(lines, [1, 6]);
+    // A comment indented by up to three spaces outside a list is a comment too, so a fence inside
+    // it opens no code block and the code block after it holds no comment.
+    let md = " <!--\n```\n-->\n```\n<!--x\n```\n\n&amp;one\n";
+    let (doc, lines) = crate::markdown::import_on_with_lines(md, &Default::default()).unwrap();
+    assert_eq!(doc.body.len(), 2);
+    assert_eq!(lines, [4, 7]);
 }
 
 /// Blank code lines start on their own blank lines, so the blocks after a code block with two

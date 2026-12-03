@@ -35,7 +35,7 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
     let mut budget = text.len().saturating_mul(SEARCH_BUDGET).saturating_add(SEARCH_BUDGET_MIN);
     // A word a search read to the end without finding, by the line that search started on.
     let mut absent: HashMap<&str, usize> = HashMap::new();
-    // The first line from which no line has text outside a code fence.
+    // The first line from which no line has text outside a code fence and an HTML comment.
     let mut no_text_from = usize::MAX;
     let (code_blank, comment) = code_blanks(&src_lines);
     // Built on the first lookup of a blank code line.
@@ -83,9 +83,10 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
             cursor = (at + 1).min(src_lines.len());
         } else if cursor < no_text_from {
             // A block whose first word is not in the source as written (an entity, an escape)
-            // starts at the next line with text that is not a code fence, and the next search
-            // starts after it.
-            match src_lines[cursor..].iter().position(|l| !l.trim().is_empty() && !is_fence(l)) {
+            // starts at the next line with text that is neither a code fence nor part of an HTML
+            // comment, and the next search starts after it.
+            let comment_from = comment.get(cursor..).unwrap_or_default();
+            match src_lines[cursor..].iter().zip(comment_from).position(|(l, &in_comment)| !in_comment && !l.trim().is_empty() && !is_fence(l)) {
                 Some(rel) => {
                     found = cursor + rel;
                     cursor = found + 1;
@@ -170,6 +171,23 @@ fn is_fence(line: &str) -> bool {
     fence_run(line).is_some()
 }
 
+/// Whether a line starts a list item: a bullet (`-`, `+`, `*`) or one to nine digits and `.` or `)`,
+/// then a space or the end of the line.
+fn starts_list_item(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    let len = if t.starts_with(['-', '+', '*']) {
+        1
+    } else {
+        let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) || !t.get(digits..).unwrap_or("").starts_with(['.', ')']) {
+            return false;
+        }
+        digits + 1
+    };
+    let rest = t.get(len..).unwrap_or("");
+    rest.is_empty() || rest.starts_with([' ', '\t'])
+}
+
 /// Whether `craft-markdown` reads a line with text as indented code: four columns or more of
 /// leading spaces and tabs, with tab stops of 4.
 fn is_indented_code(line: &str) -> bool {
@@ -195,9 +213,12 @@ fn code_blanks(src_lines: &[&str]) -> (Vec<bool>, Vec<bool>) {
     let mut open: Option<(char, usize)> = None;
     let mut after_indented = false;
     // Inside an HTML comment, which runs to the first line that contains `-->`. Only a comment that
-    // starts at the left margin counts: an indented one may belong to a list item, where it ends
-    // with the item.
+    // starts outside a list counts, indented by at most three spaces: one in a list item ends with
+    // the item.
     let mut in_comment = false;
+    // Whether the lines are in a list: from a list item's line to the next line with text at the
+    // left margin that does not start an item.
+    let mut in_list = false;
     let forward: Vec<(bool, bool, bool)> = src_lines
         .iter()
         .map(|l| {
@@ -206,7 +227,14 @@ fn code_blanks(src_lines: &[&str]) -> (Vec<bool>, Vec<bool>) {
                 in_comment = !l.contains("-->");
                 return (false, false, true);
             }
-            if open.is_none() && l.starts_with("<!--") {
+            if open.is_none() && !blank && !is_indented_code(l) {
+                if starts_list_item(l) {
+                    in_list = true;
+                } else if !l.starts_with([' ', '\t']) {
+                    in_list = false;
+                }
+            }
+            if open.is_none() && !in_list && !is_indented_code(l) && l.trim_start_matches(' ').starts_with("<!--") {
                 in_comment = !l.contains("-->");
                 after_indented = false;
                 return (false, false, true);
