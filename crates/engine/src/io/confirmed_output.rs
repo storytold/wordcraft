@@ -306,7 +306,7 @@ mod native {
             let target = root.path("copy");
             fs::write(&target, b"old").unwrap();
             fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
-            super::super::write(&target, b"new").unwrap();
+            publish(&target, b"new").unwrap();
             assert_eq!(fs::read(&target).unwrap(), b"new");
             assert_eq!(fs::metadata(target).unwrap().permissions().mode() & 0o777, 0o640);
         }
