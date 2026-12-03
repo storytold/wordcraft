@@ -76,6 +76,6 @@ mod tests {
     fn quit_runs_the_command_that_asks_about_documents() {
         let layout = layout(&|s| s.to_owned());
         let quit = layout.bar.items().into_iter().find(|item| item.role == Some(ItemRole::Quit)).unwrap();
-        assert_eq!(quit.command.as_ref().map(|c| c.id.as_str()), Some("ui.quit"));
+        assert_eq!(quit.command.id, "ui.quit");
     }
 }
