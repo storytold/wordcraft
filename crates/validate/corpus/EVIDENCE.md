@@ -577,6 +577,17 @@ conditions hold:
      being a measured refusal cause in isolation, and the package verdict
      coincides with Word's refusal either way). Encountered after selection is
      established, an Unresolved `Choice` is definitively unselected.
+   - **Direct-child entity reference with unexamined replacement markup**: a
+     named entity reference directly inside an open `mc:AlternateContent` block
+     whose replacement markup was not examined (either an internal entity with
+     unexpanded markup/references or an entity under an unresolvable DOCTYPE
+     subset) could hold an `mc:Choice` or `mc:Fallback` branch. Encountered
+     while no selection is established, it poisons only that immediately
+     enclosing `mc:AlternateContent` block forward in the same way as an
+     Unresolved `Choice` (never reaching back to an earlier definitively
+     selected Supported `Choice`, and never affecting blocks for which the
+     entity is not a direct child; entities whose replacement was fully
+     examined and entities elsewhere in the part do not affect selection).
    - **Unsupported `Choice`**: reserved for capabilities a Word measurement
      proves Word rejects without confounding MCE rejection; currently
      unpopulated (no capability is populated by inference).
@@ -590,10 +601,11 @@ conditions hold:
      - **Leading-Fallback verdict boundary**: because of this deferral rule, a
        leading `mc:Fallback`'s measured fractional geometry reaches `Error`
        **only** when its `mc:AlternateContent` block closes containing
-       **exactly one resolved `mc:Fallback` and no `Choice` (and no unresolved
-       branch, and no second resolved `Fallback`)** — and, when nested inside
-       another pending leading `mc:Fallback`, only when every enclosing pending
-       block also closes satisfying that same condition (on close, an
+       **exactly one resolved `mc:Fallback`, no `Choice`, no unresolved branch,
+       no second resolved `mc:Fallback`, and no direct-child entity reference
+       with unexamined replacement markup** — and, when nested inside another
+       pending leading `mc:Fallback`, only when every enclosing pending block
+       also closes satisfying that same condition (on close, an
        otherwise-selected inner block hands its deferred findings to the
        nearest pending outer block, which determines the final grade). `Error`
        requires selection proven at block close, which has three deliberate
@@ -607,12 +619,14 @@ conditions hold:
           a non-Strict part with no definitively unselected enclosing branch
           (`Warning` / `Observed` in a Strict part or definitively unselected
           enclosing branch) and never emit `Error`.
-       2. **A block with a second resolved `mc:Fallback`** (or an unresolved
-          branch following the leading `Fallback`) → the first `mc:Fallback` is
+       2. **A block with a second resolved `mc:Fallback`**, an unresolved
+          branch, or a direct-child entity reference with unexamined replacement
+          markup following the leading `Fallback` → the first `mc:Fallback` is
           not established as selected → `Warning` (`Warning` / `MsDocumented`
           in a non-Strict part with no definitively unselected enclosing branch;
           `Warning` / `Observed` in a Strict part or definitively unselected
-          enclosing branch) and never `Error`.
+          enclosing branch) and never `Error` (with package verdict
+          `Incomplete` from the unexamined entity when no `Error` is emitted).
        3. **An unclosed `mc:AlternateContent` block, or a scan budget stop
           before the block closes** → selection is unproven → no `Error` from
           the deferred findings (they flush as `Warning` / `MsDocumented` in a
@@ -642,10 +656,12 @@ package. **Warning grade precedence** for measured fractional radii:
    profiles alone** (where selection is established or content is bare) report
    `Warning` with `Observed` evidence.
 2. **Unresolved `AlternateContent` selection** (including an Unresolved
-   `Choice` before selection, any later branch in that block even when a later
-   `Choice` names a supported capability, a `Fallback` after `Choice`s when no
-   selection is established, a leading `Fallback` followed by any `Choice`, a
-   second resolved `Fallback`, or an unresolved branch, an unclosed or
+   `Choice` or direct-child entity reference with unexamined replacement markup
+   before selection, any later branch in that block even when a later `Choice`
+   names a supported capability, a `Fallback` after `Choice`s when no selection
+   is established, a leading `Fallback` followed by any `Choice`, a second
+   resolved `Fallback`, an unresolved branch, or a direct-child entity
+   reference with unexamined replacement markup, an unclosed or
    scan-budget-stopped leading-`Fallback` block, or an entity-obscured
    `AlternateContent` / `xmlns` / `Requires`) is the only measured-radii case
    that reports `Warning` with `MsDocumented` evidence — and only in a

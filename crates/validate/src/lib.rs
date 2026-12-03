@@ -459,28 +459,33 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// foreign-namespace `Choice`). Accordingly, direct child branches of an
 /// `mc:AlternateContent` are evaluated locally in document order (a later
 /// branch's capability is not its selection state):
-/// - An Unresolved `Choice` before selection leaves uncertainty persisting
-///   forward through later branches (even when a later `Choice` names a
-///   supported capability) and never reaches back to an earlier definitively
-///   selected Supported `Choice` (in `s1`, the first `Choice`'s `Error` rests
-///   on its own definitively selected branch state being a measured refusal
-///   cause in isolation, and the package verdict coincides with Word's refusal
-///   either way); after selection is established, an Unresolved `Choice` is
-///   definitively unselected.
+/// - An Unresolved `Choice` (or a direct-child named entity reference whose
+///   replacement markup was not examined) before selection leaves uncertainty
+///   persisting forward through later branches (even when a later `Choice`
+///   names a supported capability) and never reaches back to an earlier
+///   definitively selected Supported `Choice` (in `s1`, the first `Choice`'s
+///   `Error` rests on its own definitively selected branch state being a
+///   measured refusal cause in isolation, and the package verdict coincides
+///   with Word's refusal either way); after selection is established, an
+///   Unresolved `Choice` is definitively unselected and a direct-child
+///   unexamined entity does not unset selection.
 /// - An `mc:Fallback` before any `Choice` (and before any earlier `Fallback`)
 ///   when no selection is established and no uncertainty is pending has no
 ///   selection established and selection is not yet determinable at that
 ///   position. Because `Error` requires selection proven at block close, its
 ///   geometry reaches `Error` only when the `mc:AlternateContent` block closes
-///   containing exactly one resolved `mc:Fallback` and no `Choice` (and no
-///   unresolved branch and no second resolved `Fallback`), and — when nested
-///   inside another pending leading `Fallback` — only once every pending outer
-///   block also closes satisfying that same condition. By deliberate design of
-///   the deferral rule (not as incidents), this has three consequences:
+///   containing exactly one resolved `mc:Fallback`, no `Choice`, no unresolved
+///   branch, no second resolved `Fallback`, and no direct-child entity
+///   reference with unexamined replacement markup, and — when nested inside
+///   another pending leading `Fallback` — only once every pending outer block
+///   also closes satisfying that same condition. By deliberate design of the
+///   deferral rule (not as incidents), this has three consequences:
 ///   (1) a leading `Fallback` followed by any `Choice` → `Warning` (selection
 ///   unestablished; measured `s2`/`s2b` + `s2-int`);
-///   (2) a block with a second resolved `Fallback` (or an unresolved branch) →
-///   the first `Fallback` is not established as selected → `Warning`;
+///   (2) a block with a second resolved `Fallback`, an unresolved branch, or a
+///   direct-child entity reference with unexamined replacement markup → the
+///   first `Fallback` is not established as selected → `Warning` (and
+///   `Incomplete` from the unexamined entity when no `Error` is emitted);
 ///   (3) an unclosed block, or a scan budget stop before the block closes →
 ///   selection unproven → no `Error` from the deferred findings (the verdict
 ///   may be `Incomplete` from the stop itself).
@@ -496,8 +501,9 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// a non-Strict URI), definitively selected branch at every enclosing level
 /// (bare drawing, first Supported `mc:Choice` before any uncertainty or leading
 /// `Fallback`, or a leading `mc:Fallback` in a closed block containing exactly
-/// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, and no second
-/// resolved `Fallback`, with `Requires` prefixes validated as XML 1.0 `NCName`s
+/// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, no second
+/// resolved `Fallback`, and no direct-child entity reference with unexamined
+/// replacement markup, with `Requires` prefixes validated as XML 1.0 `NCName`s
 /// and evaluated against a closed exact-URI allowlist of Word MCE capabilities
 /// including `w` and `wps`), and measured fractional geometry (raw XML
 /// attribute values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an
@@ -510,11 +516,13 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// pending uncertainty), and unresolved part profiles alone (selection
 /// established or bare content) report `Warning` / `Observed`; `Warning` /
 /// `MsDocumented` is reserved for unresolved `AlternateContent` selection
-/// (including an Unresolved `Choice` before selection, any later branch in that
+/// (including an Unresolved `Choice` or direct-child entity reference with
+/// unexamined replacement markup before selection, any later branch in that
 /// block even when a later `Choice` names a supported capability, an
 /// `mc:Fallback` after `Choice`s when no selection is established, a leading
-/// `Fallback` followed by any `Choice`, a second resolved `Fallback`, or an
-/// unresolved branch, or an unclosed or scan-budget-stopped leading-`Fallback`
+/// `Fallback` followed by any `Choice`, a second resolved `Fallback`, an
+/// unresolved branch, or a direct-child entity reference with unexamined
+/// replacement markup, or an unclosed or scan-budget-stopped leading-`Fallback`
 /// block) in a non-Strict part with no definitively unselected enclosing branch
 /// (Strict parts and definitively unselected enclosing branches always take
 /// precedence and report `Warning` / `Observed`).
