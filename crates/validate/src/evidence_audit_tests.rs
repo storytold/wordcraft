@@ -1376,7 +1376,7 @@ fn check_measured_basis<'a>(
         );
     }
 
-    if grade.severity == Severity::Error && grade.evidence == Evidence::Observed && !any_anchored_attestation {
+    if matches!(grade.severity, Severity::Error | Severity::Corrupt) && grade.evidence == Evidence::Observed && !any_anchored_attestation {
         push_violation(
             &mut state.violations,
             prov.rule,
@@ -2088,34 +2088,42 @@ fn mutation_observed_error_pointing_at_wrong_shape_is_rejected() {
 }
 
 #[test]
-fn observed_error_requires_a_verified_anchor_and_complete_attestation() {
-    let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity: Severity::Error, evidence: Evidence::Observed }];
+fn observed_error_and_corrupt_require_a_verified_anchor_and_complete_attestation() {
     let prov = [ProvenanceEntry {
         rule: "PKG-NOT-ZIP",
         variant: "default",
         basis: Basis::Measured { probes: &["probe-adverse"], isolation: Isolation::OneFactor, spec: None },
     }];
     let registry = registry_subset(&["probe-adverse"]);
-    let valid = run_synthetic(&grades, &prov, &registry, &[]);
-    assert!(valid.is_empty(), "{valid:?}");
-
-    let assert_incomplete = |registry: &EvidenceRegistry| {
-        let violations = run_synthetic(&grades, &prov, registry, &[]);
-        assert!(
-            violations.iter().any(|v| v.rule == "PKG-NOT-ZIP" && v.variant == "default" && v.invariant == "I1-INCOMPLETE-ATTESTATION"),
-            "{violations:?}"
-        );
-    };
-
     let mut external = registry.clone();
     external.records[0].status = RecordStatus::AttestedExternal;
     external.records[0].fixture_path = None;
-    assert_incomplete(&external);
-    for key in ["run_id", "harness_version", "fixture_sha256"] {
-        let mut record = serde_json::to_value(&registry.records[0]).unwrap();
-        record.as_object_mut().unwrap().remove(key).expect("complete record field");
-        let incomplete = EvidenceRegistry { schema_version: registry.schema_version, records: vec![serde_json::from_value(record).unwrap()] };
-        assert_incomplete(&incomplete);
+    let missing_field_registries: Vec<_> = ["run_id", "harness_version", "fixture_sha256"]
+        .into_iter()
+        .map(|key| {
+            let mut record = serde_json::to_value(&registry.records[0]).unwrap();
+            record.as_object_mut().unwrap().remove(key).expect("complete record field");
+            (key, EvidenceRegistry { schema_version: registry.schema_version, records: vec![serde_json::from_value(record).unwrap()] })
+        })
+        .collect();
+
+    for severity in [Severity::Error, Severity::Corrupt] {
+        let grades = [GradeEntry { rule: "PKG-NOT-ZIP".into(), variant: "default".into(), severity, evidence: Evidence::Observed }];
+        let valid = run_synthetic(&grades, &prov, &registry, &[]);
+        assert!(valid.is_empty(), "{severity:?}: {valid:?}");
+
+        let assert_incomplete = |label: &str, registry: &EvidenceRegistry| {
+            let violations = run_synthetic(&grades, &prov, registry, &[]);
+            assert!(
+                violations.iter().any(|v| v.rule == "PKG-NOT-ZIP" && v.variant == "default" && v.invariant == "I1-INCOMPLETE-ATTESTATION"),
+                "{severity:?} ({label}): {violations:?}"
+            );
+        };
+
+        assert_incomplete("attested-external", &external);
+        for (key, incomplete) in &missing_field_registries {
+            assert_incomplete(key, incomplete);
+        }
     }
 }
 
