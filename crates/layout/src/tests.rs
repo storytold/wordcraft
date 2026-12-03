@@ -18673,6 +18673,81 @@ fn a_body_text_frame_respects_its_anchors() {
     assert!(at.top > 180.0, "margin-anchored frame should remain in body flow: {}", at.top);
 }
 
+/// Body text after a page-anchored text frame wraps around the frame as its wrap mode says:
+/// below it for `notBeside`, beside it for `around`.
+#[test]
+fn body_text_wraps_around_a_page_anchored_text_frame() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let caret_after = |wrap: &str, h: f32| {
+        let mut d = Document::new();
+        let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+        framed.props.frame = Some(TextFrame {
+            w: Some(150.0),
+            h: Some(h),
+            h_exact: true,
+            x: 72.0,
+            y: 72.0,
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            wrap: wrap.into(),
+            ..Default::default()
+        });
+        d.insert_block(StoryRef::Body, &Path::top(0), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+        d.insert_block(
+            StoryRef::Body,
+            &Path::top(1),
+            (*wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Body line", Default::default()))).clone(),
+        )
+        .unwrap();
+        let l = lay(&d);
+        l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap()
+    };
+    let below = caret_after("notBeside", 100.0);
+    assert!(below.top >= 172.0 - 0.5, "text after a notBeside frame starts below it: {}", below.top);
+    let beside = caret_after("around", 100.0);
+    assert!(beside.x >= 222.0 - 0.5, "text after an around frame starts beside it: {}", beside.x);
+    assert!(beside.top < 172.0, "text after an around frame stays beside it: {}", beside.top);
+    // A frame down to the page's bottom edge leaves no room on its page: the text goes on to the
+    // next page.
+    let next = caret_after("notBeside", 720.0);
+    assert_eq!(next.page, 1, "text after a frame that fills the page starts on the next page: {next:?}");
+    assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
+}
+
+/// A page-anchored text frame outside the column still blocks a paragraph whose negative indent
+/// takes its text over the frame: the text goes on to the next page. A right-to-left paragraph's
+/// leading indent is on the right.
+#[test]
+fn a_frame_beside_the_column_blocks_text_with_a_negative_indent() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let page_of_body = |frame_x: f32, rtl: bool| {
+        let mut d = Document::new();
+        let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+        framed.props.frame = Some(TextFrame {
+            w: Some(50.0),
+            h: Some(720.0),
+            h_exact: true,
+            x: frame_x,
+            y: 72.0,
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            wrap: "notBeside".into(),
+            ..Default::default()
+        });
+        d.insert_block(StoryRef::Body, &Path::top(0), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+        let mut body = wordcraft_doc::Paragraph::with_text("Body line", Default::default());
+        body.props.indent_left = Some(-72.0);
+        body.props.bidi = Some(rtl);
+        d.insert_block(StoryRef::Body, &Path::top(1), (*wordcraft_doc::para_block(body)).clone()).unwrap();
+        let l = lay(&d);
+        l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap().page
+    };
+    assert_eq!(page_of_body(0.0, false), 1, "text reaching left over the frame starts on the next page");
+    assert_eq!(page_of_body(562.0, true), 1, "right-to-left text reaching right over the frame starts on the next page");
+}
+
 #[test]
 fn env_hash_memoizes_styles_and_invalidates_on_change() {
     let mut d = Document::new();
