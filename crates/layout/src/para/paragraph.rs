@@ -63,6 +63,7 @@ impl Slot {
             obj_d,
             dot: false,
             warichu: false,
+            kern: 0.0,
         }
     }
 }

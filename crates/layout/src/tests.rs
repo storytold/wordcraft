@@ -18,6 +18,7 @@ mod header_legacy_float;
 mod joined;
 mod keep_next_section;
 mod ligature;
+mod line_end_kern;
 pub(crate) mod linear;
 mod missing_glyphs;
 mod nbsp;
@@ -1003,7 +1004,7 @@ fn a_megabyte_long_word_lays_out_quickly() {
 
 /// A cluster with the given advance and kind, for the tests that measure a word by hand.
 fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluster {
-    para::Cluster { start: 0, end: 1, adv, kind, style: 0, g0: 0, g1: 1, break_after, obj_h: 0.0, obj_d: 0.0, dot: false, warichu: false }
+    para::Cluster { start: 0, end: 1, adv, kind, style: 0, g0: 0, g1: 1, break_after, obj_h: 0.0, obj_d: 0.0, dot: false, warichu: false, kern: 0.0 }
 }
 
 /// A word that a negative advance makes narrower still fits beside a float: the width of a word
@@ -10124,6 +10125,7 @@ fn a_line_breaks_after_the_space_of_an_opening_bracket() {
     assert!(lines.iter().any(|l| l.trim_end().ends_with('(')), "no line ends with the bracket: {lines:?}");
 }
 
+/// The lines of the body's first paragraph, as text.
 /// The text of every laid-out line.
 fn body_lines(l: &DocLayout, text: &str) -> Vec<String> {
     l.pages
@@ -19642,6 +19644,44 @@ fn body_text_wraps_around_a_page_anchored_text_frame() {
     let next = caret_after("notBeside", 720.0);
     assert_eq!(next.page, 1, "text after a frame that fills the page starts on the next page: {next:?}");
     assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
+}
+
+/// A page-anchored text frame is not content above the paragraph after it: a paragraph with a
+/// page break before stays on the frame's page, and the frame's wrap area moves it below or
+/// beside the frame.
+#[test]
+fn a_page_break_before_after_a_page_anchored_frame_keeps_one_page() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let caret_after = |wrap: &str| {
+        let mut d = Document::new();
+        let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+        framed.props.frame = Some(TextFrame {
+            w: Some(150.0),
+            h: Some(100.0),
+            h_exact: true,
+            x: 72.0,
+            y: 72.0,
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            wrap: wrap.into(),
+            ..Default::default()
+        });
+        d.insert_block(StoryRef::Body, &Path::top(0), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+        let mut body = wordcraft_doc::Paragraph::with_text("Body line", Default::default());
+        body.props.page_break_before = Some(true);
+        d.insert_block(StoryRef::Body, &Path::top(1), (*wordcraft_doc::para_block(body)).clone()).unwrap();
+        let l = lay(&d);
+        (l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap(), l.pages.len())
+    };
+    let (below, pages) = caret_after("notBeside");
+    assert_eq!(below.page, 0, "a page break before after a frame stays on the frame's page");
+    assert_eq!(pages, 1, "the frame's page is the only page: {pages}");
+    assert!(below.top >= 172.0 - 0.5, "the text is below the frame: {}", below.top);
+    let (beside, pages) = caret_after("around");
+    assert_eq!(beside.page, 0, "a page break before after a frame stays on the frame's page");
+    assert_eq!(pages, 1, "the frame's page is the only page: {pages}");
+    assert!(beside.x >= 222.0 - 0.5, "the text is beside the frame: {}", beside.x);
 }
 
 /// A page-anchored text frame outside the column still blocks a paragraph whose negative indent

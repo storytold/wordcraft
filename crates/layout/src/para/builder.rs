@@ -506,12 +506,15 @@ impl<'a> Builder<'a> {
                 let ge = bounds.get(bi + 1).copied().unwrap_or(shape_text.len());
                 let g0 = self.glyphs.len() as u32;
                 let mut adv = 0.0f32;
+                // What kerning added to the last glyph's advance: its pair with the next glyph.
+                let mut kern = 0.0f32;
                 while let Some(g) = shaped.get(gi) {
                     if g.cluster >= ge {
                         break;
                     }
                     self.glyphs.push(Glyph { gid: g.gid, dx: adv + g.x_offset as f32 * k * hscale, dy: g.y_offset as f32 * k });
                     adv += g.x_advance as f32 * k * hscale;
+                    kern = if rc.kerned() && !key.rtl { pair_with_next(g, st.face.advance(g.gid)) * k * hscale } else { 0.0 };
                     gi += 1;
                 }
                 let g1 = self.glyphs.len() as u32;
@@ -540,6 +543,7 @@ impl<'a> Builder<'a> {
                     obj_d: 0.0,
                     dot: s == "." || s == ",",
                     warichu: false,
+                    kern: if kind == ClKind::Text && g1 == g0 + 1 { kern } else { 0.0 },
                 });
             }
             if matches!(dir, Dir::Para) {
@@ -613,6 +617,7 @@ impl<'a> Builder<'a> {
                 obj_d: 0.0,
                 dot: false,
                 warichu: false,
+                kern: 0.0,
             });
             return;
         };
@@ -659,6 +664,7 @@ impl<'a> Builder<'a> {
             obj_d: 0.0,
             dot: false,
             warichu: false,
+            kern: 0.0,
         });
     }
 
@@ -814,6 +820,7 @@ impl<'a> Builder<'a> {
             obj_d: full_desc,
             dot: false,
             warichu: true,
+            kern: 0.0,
         });
         true
     }
@@ -878,9 +885,19 @@ impl<'a> Builder<'a> {
             obj_d: 0.0,
             dot: false,
             warichu: false,
+            kern: 0.0,
         });
         Some(k)
     }
+}
+
+/// What kerning added to a glyph's advance (in font units) for its pair with the next glyph. An
+/// old-style `kern` table's pair is split between its two glyphs, the second's half in its advance
+/// and its offset alike: that half is the pair with the glyph before, which stays on the line.
+fn pair_with_next(g: &wordcraft_fonts::ShapedGlyph, plain_advance: f64) -> f32 {
+    let added = g.x_advance as f32 - plain_advance as f32;
+    let before = if added != 0.0 { g.x_offset as f32 } else { 0.0 };
+    added - before
 }
 
 /// Times New Roman or one of its metric twins.
