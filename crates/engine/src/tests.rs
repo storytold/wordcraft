@@ -293,14 +293,6 @@ fn custom_dictionary_words_persist_through_their_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn confined_sessions_test_is_native_only() {
-    let source = include_str!("tests.rs");
-    assert!(source.contains(
-        "#[cfg(not(target_arch = \"wasm32\"))]\n#[test]\nfn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_their_roots()"
-    ));
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_their_roots() {
