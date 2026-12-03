@@ -3871,6 +3871,48 @@ fn a_text_box_skips_the_min_height_probe_for_turned_text() {
     assert!(b.h > 80.0, "and so it runs on past the minimum height: {b:?}");
 }
 
+/// A single word longer than an at-least row's minimum height (0.3 cm / ~8.5 pt) runs past
+/// the row along its length instead of growing the row, as long as the wrapped pieces fit across
+/// the column.
+#[test]
+fn a_word_longer_than_min_height_does_not_grow_an_at_least_row() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let min_h = 8.5;
+    for turn in [TextDirection::Up, TextDirection::Down] {
+        let mut d = Document::from_text("After");
+        let mut t = Table::new(1, 1, 160.0);
+        t.props.style = None;
+        t.rows[0].props.height = Some(min_h);
+        t.rows[0].props.height_rule = HeightRule::AtLeast;
+        t.rows[0].cells[0].props.text_direction = turn;
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("WWWW", Default::default()))];
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let (rect, clip) = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Cell { rect, clip, cell: 0, .. } => Some((*rect, *clip)),
+                _ => None,
+            })
+            .unwrap();
+        assert!((rect.h - min_h).abs() < 0.01, "{turn:?}: cell grew past min height {min_h}: {rect:?}");
+        assert!(!clip, "{turn:?}: an at-least row does not clip overflowing text");
+        let extent = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Lines { para, l0, l1, path, .. } if path.0 == [0, 0, 0, 0] => {
+                    Some(para.lines.get(*l0..*l1).unwrap_or(&[]).iter().filter_map(|line| line.xs.last().copied()).fold(0.0f32, f32::max))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(extent > min_h, "{turn:?}: word should run past the min height {min_h}, got {extent}");
+    }
+}
+
 #[test]
 fn turned_text_wraps_to_merged_rows_height() {
     use wordcraft_doc::props::{HeightRule, VMerge};
