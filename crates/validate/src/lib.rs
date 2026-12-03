@@ -434,6 +434,48 @@ pub(crate) const PROTECTION_PASSWORD: RuleSpec =
 /// Batch b6 (Word for the web, 2026-11-07): corruption banner, view-only
 /// — observed.
 pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
+/// `DML-COORDINATE`: an invalid numeric literal in an integer-typed DrawingML
+/// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
+/// `ST_AdjCoordinate`, `ST_AdjAngle`).
+/// Observed (#8231): Word for Windows (census) and Word for Mac 16.114.4
+/// (2026-12-02, fresh instances) on probes derived from `d60c276dc845`
+/// refused decimal-fraction `wR`/`hR` values on `a:arcTo` across all five
+/// refusal forms — plain (`407.666666666667`), minus-sign-prefixed
+/// (`-407.666666666667`), ASCII-space-padded (`" 407.666666666667 "`),
+/// zero-fraction (`407.0`), and Strict-namespace `arcTo`
+/// (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package —
+/// while opening the integer twin (`407`) cleanly.
+/// Follow-up context probes (Word for Mac 16.114.4) narrowed refusal further:
+/// Word refuses fractional radii in the selected `mc:Choice` (first Supported
+/// Choice, including a Choice with no `Requires` attribute — probe `r1`) or
+/// outside any `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while
+/// opening fractional radii in an unselected second `mc:Choice`, in
+/// `mc:Fallback` when a Supported Choice precedes it, or in a Strict part
+/// (`http://purl.oclc.org/ooxml/...` root namespace). The foreign-namespace
+/// `mc:Fallback` probe is confounded (Word refuses that file for its MCE
+/// construction rather than measurably for the geometry), so `mc:Fallback` is
+/// treated as selected only when `mc:AlternateContent` contains no `Choice` at
+/// all.
+/// Error requires ALL of: Transitional part profile (root namespace resolved to
+/// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
+/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback`, with `Requires`
+/// evaluated against a closed exact-URI allowlist of Word MCE capabilities
+/// including `w` and `wps`) + measured fractional geometry (raw XML attribute
+/// values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole
+/// part in `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
+/// Every other invalid geometry finding is graded Warning via
+/// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
+/// Strict parts and definitively unselected enclosing `mc:AlternateContent`
+/// branches report `Warning` / `Observed`; unresolved part profiles and
+/// unresolved `AlternateContent` selections (including any `Choice` with an
+/// unlisted, undeclared, empty, or entity-obscured `Requires`, or a `Fallback`
+/// behind any `Choice`) report `Warning` / `MsDocumented` only in a non-Strict
+/// part with no definitively unselected enclosing branch. Unmeasured sibling
+/// attributes and unmeasured invalid lexical classes (`+`-prefixed fractions,
+/// non-space padding, entity/character-reference encodings, exponent forms,
+/// leading/trailing dots, empty/whitespace-only, out-of-schema-range integers,
+/// or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
+pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
 /// note (a): "Word will fail to load the document if the content part's
@@ -522,6 +564,7 @@ pub(crate) const RULES: &[RuleSpec] = &[
     NOTE_PR_DANGLING,
     PROTECTION_PASSWORD,
     HEADERSOURCE_PRESENT,
+    DML_COORDINATE,
     CONTENTPART_TYPE,
     REL_DUP_ID,
     REL_DANGLING,
@@ -569,6 +612,9 @@ pub(crate) struct Acc {
     findings: Vec<Finding>,
     coverage: Vec<String>,
     checks: Vec<&'static str>,
+    dml_coordinate_checked: bool,
+    /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
+    dml_coordinate_errors: usize,
     incomplete: bool,
     limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
@@ -595,6 +641,40 @@ impl Acc {
         }
 
         self.checks.push(rule);
+    }
+
+    /// Record that a custom geometry scope was reached, once per package.
+    fn ran_dml_coordinate(&mut self) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "report applicability for custom geometry";
+            loss: "custom geometry may be absent from the scanned XML prefix";
+            fallback: "record the rule once when the scanner reaches custom geometry";
+            package_loss: "independent";
+        }
+        if !self.dml_coordinate_checked {
+            self.ran(DML_COORDINATE.id);
+            self.dml_coordinate_checked = true;
+        }
+    }
+
+    /// Count a measured `DML-COORDINATE` Error across the whole document and emit it via
+    /// [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
+    /// append duplicate truncation coverage notes.
+    pub(crate) fn add_dml_coordinate_error(&mut self, part: String, message: String) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "document-wide measured DML-COORDINATE error count and capped emission";
+            loss: "per-rule finding cap";
+            fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
+            package_loss: "independent";
+        }
+        self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
+        if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
+            self.add(DML_COORDINATE.id, Some(part), message);
+        }
     }
 
     /// Record that the archive holds an entry whose identity could not be recovered. Absence
@@ -1467,8 +1547,8 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
-        rules: "HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
+        rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1510,6 +1590,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut pooled_refs = 0usize;
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
+    let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
@@ -1541,6 +1622,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let Some(text) = &e.decoded else { continue };
         let mut scanned = scan::scan_part(&e.name, text, role, acc);
+
+        append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
         if append_note_items(&mut note_listings, &mut special_notes, &e.name, scanned.note_listings, scanned.special_notes, acc.limits.facts) {
@@ -1634,6 +1717,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             acc.add("XML-INVALID-CHAR", Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
+    flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
         acc.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", acc.limits.facts));
@@ -1664,6 +1748,47 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
     XmlScan { graph, parts, compat }
+}
+
+type DeferredDmlWarning = (String, scan::DmlWarnEvidence, String);
+
+/// Buffer deferred `DML-COORDINATE` Warnings across XML parts up to one past the finding cap
+/// so Warnings can be emitted after all parts have been scanned without crowding out Errors.
+fn append_dml_coordinate_warnings(out: &mut Vec<DeferredDmlWarning>, part: &str, part_warnings: Vec<(scan::DmlWarnEvidence, String)>, cap: usize) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "bounded deferred DML-COORDINATE warnings across XML parts";
+        loss: "per-rule finding cap";
+        fallback: "retain up to one warning past the cap to exercise truncation after measured errors";
+        package_loss: "independent";
+    }
+
+    let budget = cap.saturating_add(1).saturating_sub(out.len());
+    out.extend(part_warnings.into_iter().take(budget).map(|(evidence, message)| (part.to_string(), evidence, message)));
+}
+
+/// Emit deferred `DML-COORDINATE` Warnings after all XML parts have been scanned, keeping at
+/// most one overflow Warning when measured Errors have not already exceeded the cap.
+fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "type.Observed*1,type.Vec*1";
+        scope: "deferred DML-COORDINATE warnings emitted after all XML parts";
+        loss: "per-rule finding cap";
+        fallback: "emit measured errors ahead of warnings and trigger truncation at most once";
+        package_loss: "independent";
+    }
+
+    let errors_seen = acc.dml_coordinate_errors;
+    let remaining = if errors_seen > acc.limits.findings_per_rule { 0 } else { (acc.limits.findings_per_rule - errors_seen).saturating_add(1) };
+    for (part, evidence, message) in deferred.into_iter().take(remaining) {
+        let evidence = match evidence {
+            scan::DmlWarnEvidence::ObservedContext => Evidence::Observed,
+            scan::DmlWarnEvidence::Unmeasured => Evidence::MsDocumented,
+        };
+        acc.add_graded(DML_COORDINATE.id, Severity::Warning, evidence, Some(part), message);
+    }
 }
 
 /// Attach each relationship fact collection's loss to its contributing source.
@@ -6972,6 +7097,219 @@ mod budget_tests {
         assert_eq!(mixed.verdict, Verdict::Fail);
         assert!(mixed.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.severity == Severity::Error));
         assert!(mixed.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.severity == Severity::Warning));
+    }
+
+    #[test]
+    fn dml_coordinate_budget_keeps_errors_ahead_of_warnings_across_orderings_and_parts() {
+        let wrap_doc = |arcs: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><a:custGeom><a:pathLst><a:path w="100" h="100">{arcs}</a:path></a:pathLst></a:custGeom></w:r></w:p></w:body></w:document>"#
+            )
+            .into_bytes()
+        };
+        let wrap_hdr = |arcs: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:p><w:r><a:custGeom><a:pathLst><a:path w="100" h="100">{arcs}</a:path></a:pathLst></a:custGeom></w:r></w:p></w:hdr>"#
+            )
+            .into_bytes()
+        };
+        let zip_doc = |arcs: &str| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", wrap_doc(arcs)),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let warn_arc = r#"<a:arcTo wR="+12.5" hR="+12.5" stAng="0" swAng="cd4"/>"#;
+        let err_arc = r#"<a:arcTo wR="12.5" hR="12.5" stAng="0" swAng="cd4"/>"#;
+        let limits = Limits { findings_per_rule: 4, ..Limits::default() };
+
+        // Warnings-first, Errors-first, and interleaved orderings all keep both measured Errors
+        // ahead of Warnings and bound total DML-COORDINATE findings to the cap.
+        for (label, arcs) in [
+            ("warnings then error", format!("{warn_arc}{warn_arc}{warn_arc}{err_arc}")),
+            ("error then warnings", format!("{err_arc}{warn_arc}{warn_arc}{warn_arc}")),
+            ("interleaved", format!("{warn_arc}{err_arc}{warn_arc}{warn_arc}")),
+        ] {
+            let report = validate_bytes_limited(&zip_doc(&arcs), limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+            assert_eq!(dml.len(), 4, "{label}: {dml:?}");
+            assert_eq!(dml.iter().filter(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed).count(), 2, "{label}: {dml:?}");
+            assert_eq!(dml.iter().filter(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented).count(), 2, "{label}: {dml:?}");
+            assert_eq!(
+                report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+                1,
+                "{label}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Cross-part: Warnings in word/document.xml exceed the cap before a measured Error in word/header1.xml.
+        let cross_part = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&format!("{warn_arc}{warn_arc}{warn_arc}"))),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/header1.xml", wrap_hdr(err_arc)),
+        ]);
+        let cross_report = validate_bytes_limited(&cross_part, limits);
+        assert_eq!(cross_report.verdict, Verdict::Fail, "{cross_report:?}");
+        let cross_dml: Vec<_> = cross_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(cross_dml.len(), 4, "{cross_dml:?}");
+        assert_eq!(
+            cross_dml
+                .iter()
+                .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
+                .count(),
+            2,
+            "{cross_dml:?}"
+        );
+        assert_eq!(cross_report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(), 1);
+
+        // Warnings-only overflow still yields Incomplete with bounded Warnings and one truncation note.
+        let warn_only = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{warn_arc}{warn_arc}")), limits);
+        assert_eq!(warn_only.verdict, Verdict::Incomplete, "{warn_only:?}");
+        let warn_dml: Vec<_> = warn_only.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(warn_dml.len(), 4, "{warn_dml:?}");
+        assert!(warn_dml.iter().all(|f| f.severity == Severity::Warning));
+        assert_eq!(warn_only.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(), 1);
+
+        // Errors-only overflow with extra Warnings retains only Errors up to the cap and emits
+        // exactly one truncation coverage note.
+        let err_overflow = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{err_arc}{warn_arc}{err_arc}{err_arc}")), limits);
+        assert_eq!(err_overflow.verdict, Verdict::Fail, "{err_overflow:?}");
+        let err_dml: Vec<_> = err_overflow.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(err_dml.len(), 4, "{err_dml:?}");
+        assert!(err_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed));
+        assert_eq!(
+            err_overflow.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+            1,
+            "single-part overflow errors must not duplicate truncation notes: {:?}",
+            err_overflow.coverage_notes
+        );
+
+        // Cross-part error overflow: cap 4, six measured Errors across two parts (2+4, 4+2, and
+        // 6+2 with extra Warnings) must retain four Errors, emit exactly one DML-COORDINATE
+        // truncation coverage note, and Fail.
+        for (label, doc_arcs, hdr_arcs) in [
+            ("2+4 errors across two parts", err_arc.to_string(), format!("{err_arc}{err_arc}")),
+            ("4+2 errors across two parts", format!("{err_arc}{err_arc}"), err_arc.to_string()),
+            ("6+2 errors plus warnings across two parts", format!("{warn_arc}{err_arc}{err_arc}{err_arc}"), format!("{err_arc}{warn_arc}")),
+        ] {
+            let two_part = tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", wrap_doc(&doc_arcs)),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/header1.xml", wrap_hdr(&hdr_arcs)),
+            ]);
+            let report = validate_bytes_limited(&two_part, limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+            assert_eq!(dml.len(), 4, "{label}: {dml:?}");
+            assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{label}: {dml:?}");
+            assert_eq!(
+                report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+                1,
+                "{label}: duplicate truncation notes: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Exact cap (2 Warnings + 2 Errors == 4) records all 4 with no truncation note.
+        let exact = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{err_arc}")), limits);
+        assert_eq!(exact.verdict, Verdict::Fail, "{exact:?}");
+        let exact_dml: Vec<_> = exact.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(exact_dml.len(), 4, "{exact_dml:?}");
+        assert!(exact.coverage_notes.is_empty(), "{:?}", exact.coverage_notes);
+    }
+
+    #[test]
+    fn dml_coordinate_deferred_unselected_branch_warnings_preserve_observed_evidence_and_error_priority() {
+        let wrap_doc = |body: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:p><w:r>{body}</w:r></w:p></w:body></w:document>"#
+            )
+            .into_bytes()
+        };
+        let wrap_hdr = |body: &str| {
+            format!(
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:p><w:r>{body}</w:r></w:p></w:hdr>"#
+            )
+            .into_bytes()
+        };
+        let geom = |arcs: &str| format!(r#"<a:custGeom><a:pathLst><a:path w="100" h="100">{arcs}</a:path></a:pathLst></a:custGeom>"#);
+        let frac_arc = r#"<a:arcTo wR="12.5" hR="12.5" stAng="0" swAng="cd4"/>"#;
+        let plus_arc = r#"<a:arcTo wR="+12.5" hR="+12.5" stAng="0" swAng="cd4"/>"#;
+        let ok_arc = r#"<a:arcTo wR="12" hR="12" stAng="0" swAng="cd4"/>"#;
+        let limits = Limits { findings_per_rule: 4, ..Limits::default() };
+
+        // Unselected-branch Warnings (Fallback after satisfiable Choice) exceed cap in document.xml,
+        // while a selected-branch Error sits later in header1.xml. Measured Errors must survive
+        // ahead of unselected-branch Warnings, and retained unselected-branch Warnings must keep
+        // Evidence::Observed while emitting a single truncation note.
+        let unselected_six = format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+            geom(ok_arc),
+            geom(&format!("{frac_arc}{frac_arc}{frac_arc}"))
+        );
+        let selected_two =
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#, geom(frac_arc));
+        let cross_part = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&unselected_six)),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/header1.xml", wrap_hdr(&selected_two)),
+        ]);
+        let report = validate_bytes_limited(&cross_part, limits);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 4, "{dml:?}");
+        assert_eq!(
+            dml.iter()
+                .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
+                .count(),
+            2,
+            "{dml:?}"
+        );
+        assert_eq!(
+            dml.iter()
+                .filter(|f| f.part.as_deref() == Some("word/document.xml") && f.severity == Severity::Warning && f.evidence == Evidence::Observed)
+                .count(),
+            2,
+            "{dml:?}"
+        );
+        assert_eq!(report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(), 1, "{:?}", report.coverage_notes);
+
+        // Mixed deferred Warning evidences in one part preserve each finding's own evidence class
+        // (Observed for unselected-branch measured fraction, MsDocumented for unmeasured "+12.5").
+        let mixed_warns = format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent>"#,
+            geom(ok_arc),
+            geom(&format!("{frac_arc}{plus_arc}"))
+        );
+        let mixed_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&mixed_warns)),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mixed = validate_bytes_limited(&mixed_zip, limits);
+        assert_eq!(mixed.verdict, Verdict::Pass, "{mixed:?}");
+        let mixed_dml: Vec<_> = mixed.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(mixed_dml.len(), 4, "{mixed_dml:?}");
+        for (raw, want_evidence) in [("\"12.5\"", Evidence::Observed), ("\"+12.5\"", Evidence::MsDocumented)] {
+            for attr in ["wR", "hR"] {
+                let finding = mixed_dml
+                    .iter()
+                    .find(|f| f.message.contains(attr) && f.message.contains(raw))
+                    .unwrap_or_else(|| panic!("missing {attr}/{raw}: {mixed_dml:?}"));
+                assert_eq!((finding.severity, finding.evidence), (Severity::Warning, want_evidence), "{attr}/{raw}: {finding:?}");
+            }
+        }
     }
 
     #[test]
