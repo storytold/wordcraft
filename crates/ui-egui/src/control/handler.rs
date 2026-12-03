@@ -248,7 +248,20 @@ fn library_method(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
         return Some(Reply::from_result(r));
     }
     let host = WindowHost::of(ctx);
-    let viewport = app.active_viewport();
+    let viewport = match app.control_viewport() {
+        Ok(viewport) => viewport,
+        // Caps Lock is runtime-wide. Leave non-input methods to the rest of the dispatcher.
+        Err(_) if req.method == "ui.capsLock" => egui::ViewportId::ROOT,
+        Err(e)
+            if matches!(
+                req.method.as_str(),
+                "ui.click" | "ui.focus" | "ui.drop" | "ui.move" | "ui.drag" | "ui.wheel" | "ui.key" | "ui.release" | "ui.type" | "ui.ime"
+            ) =>
+        {
+            return Some(err(e));
+        }
+        Err(_) => return None,
+    };
     let canvas = &app.canvas;
     let map = |page: usize, p: egui::Pos2| page_point_on_screen(canvas, page, p);
     match input_method(&req.method, &req.params, &host, viewport, &map)? {
@@ -260,6 +273,10 @@ fn library_method(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
 /// `ui.clickText {page, x, y, ..}`: a click at a point of a page, as the library's `ui.click`
 /// would deliver it at the screen point the page point is shown at.
 fn click_text(app: &mut WordApp, ctx: &egui::Context, p: &Value) -> Reply {
+    let viewport = match app.control_viewport() {
+        Ok(viewport) => viewport,
+        Err(e) => return err(e),
+    };
     let page = p.get("page").and_then(Value::as_u64).map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
     let num = |k: &str| p.get(k).and_then(Value::as_f64).map(|v| v as f32);
     let (Some(x), Some(y)) = (num("x"), num("y")) else { return err("missing x/y") };
@@ -270,7 +287,7 @@ fn click_text(app: &mut WordApp, ctx: &egui::Context, p: &Value) -> Reply {
     click.insert("x".into(), json!(pos.x));
     click.insert("y".into(), json!(pos.y));
     click.insert("coordinates".into(), json!("screen"));
-    match input_method("ui.click", &Value::Object(click), &WindowHost::of(ctx), app.active_viewport(), &|_: usize, _: egui::Pos2| None) {
+    match input_method("ui.click", &Value::Object(click), &WindowHost::of(ctx), viewport, &|_: usize, _: egui::Pos2| None) {
         Some(Ok(())) => ok(json!({"screen": [pos.x, pos.y]})),
         Some(Err(e)) => err(e),
         None => err("ui.click is not available"),
@@ -286,7 +303,11 @@ fn resize(app: &mut WordApp, ctx: &egui::Context, p: &Value) -> Reply {
     let Some(size) = crate::window_geometry::requested_size(egui::vec2(w, h), max_side) else {
         return err("width and height must be positive numbers no larger than 3.4e38");
     };
-    WindowHost::of(ctx).act(app.active_viewport(), WindowAction::SetInnerSize(size));
+    let viewport = match app.control_viewport() {
+        Ok(viewport) => viewport,
+        Err(e) => return err(e),
+    };
+    WindowHost::of(ctx).act(viewport, WindowAction::SetInnerSize(size));
     ok(json!({"width": size.x, "height": size.y}))
 }
 
@@ -377,10 +398,10 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
         "ui.parity" => ok(wordcraft_engine::catalog::parity(&app.session.registry)),
         "ui.clickText" => click_text(app, ctx, p),
         "ui.screenshot" => match craft::automation::screenshot::ScreenshotParams::from_params(p) {
-            Ok(params) => {
-                let token = app.next_capture_token();
-                Reply::screenshot(token, params, app.active_viewport())
-            }
+            Ok(params) => match app.control_viewport() {
+                Ok(viewport) => Reply::screenshot(app.next_capture_token(), params, viewport),
+                Err(e) => err(e),
+            },
             Err(e) => err(e),
         },
         "ui.render" => {
@@ -401,12 +422,19 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
         }
         "ui.resize" => resize(app, ctx, p),
         "ui.focus" => {
-            WindowHost::of(ctx).act(app.active_viewport(), WindowAction::Focus);
+            let viewport = match app.control_viewport() {
+                Ok(viewport) => viewport,
+                Err(e) => return err(e),
+            };
+            WindowHost::of(ctx).act(viewport, WindowAction::Focus);
             app.canvas.focus_page(ctx);
             ok(json!({}))
         }
         // Close the active window through the same guard as its OS close button.
-        "ui.closeWindow" => ok(json!({"requested": WindowHost::of(ctx).act(app.active_viewport(), WindowAction::Close)})),
+        "ui.closeWindow" => match app.control_viewport() {
+            Ok(viewport) => ok(json!({"requested": WindowHost::of(ctx).act(viewport, WindowAction::Close)})),
+            Err(e) => err(e),
+        },
         "ui.clipboard" => clipboard(ctx, p),
         "ui.replayAt" => {
             let Some(at) = p.get("at").and_then(Value::as_f64) else { return err("missing `at`") };

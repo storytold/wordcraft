@@ -224,13 +224,23 @@ impl WordApp {
         if self.windows.native { self.windows.list.len() } else { 1 }
     }
 
-    /// The egui viewport of the active window, the one focused last: control input,
-    /// `ui.screenshot` and `ui.resize` are its. The root viewport when the windows don't have
-    /// viewports of their own (the web app, embedded viewports) or the window has none yet.
+    /// The egui viewport of the active window, the one focused last. Returns ROOT when there is
+    /// no viewport yet, or in a host without separate windows. Use `control_viewport` for effects.
     pub fn active_viewport(&self) -> ViewportId {
         let Some(ctx) = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows()) else { return ViewportId::ROOT };
         let id = self.windows.list.active().unwrap_or(self.windows.shown);
         self.windows.viewport_of(ctx, id).unwrap_or(ViewportId::ROOT)
+    }
+
+    /// A target for control input and native effects. In the trial, an unregistered child cannot
+    /// fall back to logical ROOT: sending Close there means Quit, and other effects are discarded.
+    pub(crate) fn control_viewport(&self) -> Result<ViewportId, &'static str> {
+        let viewport = self.active_viewport();
+        if self.windows.windowless_trial && viewport == ViewportId::ROOT {
+            Err("the active document window is not ready; retry once it opens")
+        } else {
+            Ok(viewport)
+        }
     }
 
     /// Whether a close request for the root viewport closes only the window drawn there: true

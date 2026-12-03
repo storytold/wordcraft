@@ -288,6 +288,52 @@ fn replacing_a_guarded_document_does_not_leave_a_permanent_close_hold() {
 }
 
 #[test]
+fn control_waits_for_the_windowless_target_and_never_closes_root() {
+    let mut rig = Rig::new();
+    let mut a = app("Untouched draft");
+    a.enable_windowless_trial(true);
+    let survivor = a.session.document_id();
+    rig.frames(&mut a, 2);
+    let survivor_viewport = a.control_viewport().unwrap();
+    assert_ne!(survivor_viewport, ViewportId::ROOT);
+
+    // A second automation request can arrive before this new active window gets its first draw.
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "New draft"})).unwrap();
+    let target = a.session.document_id();
+    assert_ne!(target, survivor);
+    for (method, params) in [
+        ("ui.closeWindow", json!({})),
+        ("ui.resize", json!({"width": 400, "height": 300})),
+        ("ui.focus", json!({"label": "Find"})),
+        ("ui.screenshot", json!({})),
+        ("ui.type", json!({"text": "must not be queued"})),
+    ] {
+        let (req, _) = ControlRequest::new(method, params);
+        let Reply::Done(result) = crate::control::handle(&mut a, &rig.ctx(), &req) else { panic!("{method} was queued") };
+        assert_eq!(result["ok"], false, "{method}: {result}");
+        assert!(result["error"].as_str().unwrap_or_default().contains("retry once it opens"), "{method}: {result}");
+    }
+    rig.frames(&mut a, 2);
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    assert!(!a.quit_requested && a.closing.is_none());
+    assert_eq!(text(&a), "New draft");
+    let target_viewport = a.control_viewport().unwrap();
+    assert_ne!(target_viewport, ViewportId::ROOT);
+    assert_ne!(target_viewport, survivor_viewport);
+
+    let (req, _) = ControlRequest::new("ui.closeWindow", json!({}));
+    let Reply::Done(result) = crate::control::handle(&mut a, &rig.ctx(), &req) else { panic!("close did not answer") };
+    assert_eq!(result["result"]["requested"], true);
+    rig.frame(&mut a);
+    assert!(rig.sent(target_viewport, &ViewportCommand::Close));
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    rig.frames(&mut a, 2);
+    assert_eq!(a.closing.as_ref().and_then(|c| c.guard.current()), Some(&target));
+    assert!(a.session.is_open(survivor) && a.session.document_dirty(survivor) && !a.quit_requested);
+}
+
+#[test]
 fn a_queued_request_wakes_the_window_that_must_handle_it() {
     let mut rig = Rig::new();
     let mut a = app("Root");
