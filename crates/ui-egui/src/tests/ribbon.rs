@@ -185,7 +185,7 @@ fn typing_after_a_table_grid_pick_goes_into_the_new_table() {
         } else {
             h.get_by_role_and_label(Role::Button, "Table").click();
             h.run_steps(3);
-            h.get_by_role_and_label(Role::GridCell, "2 × 2").click();
+            h.get_by_role_and_label(Role::GridCell, "2x2 Table").click();
             h.run_steps(3);
         }
         assert!(h.state().session.sel.focus.path.cell().is_some(), "{how}: the caret is in the new table");
