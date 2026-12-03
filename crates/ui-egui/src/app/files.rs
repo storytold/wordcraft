@@ -229,7 +229,7 @@ impl WordApp {
     }
 
     /// End the operation without running anything; its owning window's prompt closes with it.
-    fn cancel_closing(&mut self) {
+    pub(crate) fn cancel_closing(&mut self) {
         if let Some(closing) = self.closing.take()
             && let Some(id) = closing.prompt
         {
