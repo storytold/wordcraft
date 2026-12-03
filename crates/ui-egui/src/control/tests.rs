@@ -368,7 +368,7 @@ fn a_script_opens_the_dialog_a_launcher_command_asks_for() {
 
 /// Every method the Methods table of `docs/control-protocol.md` lists is one the control channel answers: none falls
 /// through to the commands as an unknown id. The input methods moved to the framework's names in #7101, and the table
-/// kept `ui.press`, `ui.drag` and `ui.text`.
+/// kept `ui.press` and `ui.text` (while `ui.drag` moved to `{from, to}`).
 #[test]
 fn every_method_the_protocol_doc_lists_is_answered() {
     let doc = include_str!("../../../../docs/control-protocol.md");
@@ -383,10 +383,13 @@ fn every_method_the_protocol_doc_lists_is_answered() {
         .map(|name| name.trim_matches('`'))
         .collect();
     assert!(methods.contains(&"engine.execute"), "the Methods table: {methods:?}");
+    assert!(methods.contains(&"ui.drag"), "the Methods table: {methods:?}");
     let ctx = installed();
     for method in methods {
         let r = call(&mut app(), &ctx, method, json!({}));
         let unknown = wordcraft_engine::CmdError::Unknown(method.to_string()).to_string();
         assert_ne!(r["error"].as_str(), Some(unknown.as_str()), "the doc lists `{method}`, which the control channel doesn't answer");
     }
+    let (req, _rx) = ControlRequest::new("ui.drag", json!({"from": {"x": 10.0, "y": 10.0}, "to": {"x": 20.0, "y": 20.0}}));
+    assert!(matches!(control::handle(&mut app(), &ctx, &req), Reply::AfterInput));
 }
