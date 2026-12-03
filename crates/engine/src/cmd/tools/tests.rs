@@ -105,31 +105,49 @@ fn compare_keeps_another_authors_deletion_stamp() {
 }
 
 #[test]
-fn compare_pins_the_terminal_inserted_paragraph_limitation() {
-    // Characterizes the limitation documented on `mark_block` (compare.rs): resolving a revision
-    // needs a following paragraph, so a paragraph inserted at the very end is rejected but leaves
-    // one empty paragraph behind. Flip this test when the follow-up fix lands.
+fn compare_terminal_inserted_paragraph_resolves_fully() {
+    // A paragraph inserted at the very end is removed whole when rejected, leaving no empty
+    // paragraph behind.
     let mut s = Session::new(Document::from_text("A\nB"));
     s.run("review.compare", &json!({"text": "A\nB\nC"})).unwrap();
     assert_eq!(s.doc.body.len(), 3);
     s.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\n", "the rejected terminal paragraph still leaves a line");
-    assert_eq!(s.doc.body.len(), 3);
-    assert_eq!(empty_paras(&s), 1, "the rejected terminal paragraph is left as one empty paragraph");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "rejecting a terminal inserted paragraph left an empty paragraph behind");
 }
 
 #[test]
-fn compare_pins_the_terminal_deleted_paragraph_limitation() {
-    // The mirror of `compare_pins_the_terminal_inserted_paragraph_limitation`: a paragraph deleted
-    // from the very end is accepted but still leaves one empty paragraph. Characterizes the
-    // limitation documented on `mark_block` (compare.rs); flip when the follow-up fix lands.
+fn compare_terminal_deleted_paragraph_resolves_fully() {
+    // The mirror of `compare_terminal_inserted_paragraph_resolves_fully`: a paragraph deleted
+    // from the very end is removed whole when accepted, leaving no empty paragraph behind.
     let mut s = Session::new(Document::from_text("A\nB\nC"));
     s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
     assert_eq!(s.doc.body.len(), 3);
     s.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\n", "the accepted terminal deletion still leaves a line");
-    assert_eq!(s.doc.body.len(), 3);
-    assert_eq!(empty_paras(&s), 1, "the accepted terminal deletion is left as one empty paragraph");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "accepting a terminal deleted paragraph left an empty paragraph behind");
+}
+
+#[test]
+fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
+    // An empty paragraph between two tables is not the container's last block: removing it
+    // would make the tables adjacent, and they would join into one on reopen. Reject All only
+    // clears its mark.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let table = || std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0)));
+    let mut between = Paragraph::default();
+    between.mark.ins = Some(0);
+    doc.body = vec![table(), para_block(between), table(), para_block(Paragraph::with_text("end", Default::default()))];
+    let mut s = Session::new(doc);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let kinds: Vec<bool> = s.doc.body.iter().map(|b| matches!(**b, Block::Table(_))).collect();
+    assert_eq!(kinds, [true, false, true, false]);
+    let kept = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    assert!(kept.is_empty() && kept.mark.ins.is_none(), "{kept:?}");
 }
 
 #[test]
@@ -199,6 +217,51 @@ fn compare_pins_accepting_a_deleted_section_keeps_the_next_paragraphs_style() {
     let body = s.doc.body[1].as_para().unwrap();
     assert_eq!(body.plain_text(), "B");
     assert_eq!(body.props.style.as_deref(), Some("Heading1"), "the following paragraph keeps its own properties (fixed on main by #5734)");
+}
+
+#[test]
+fn compare_marks_the_last_paragraphs_mark() {
+    // Inserted last paragraph: rejecting removes it whole.
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nB\nNEW"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    assert!(s.doc.body[2].as_para().unwrap().mark.ins.is_some());
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0);
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nB\nNEW"})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nNEW");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0);
+
+    // Deleted last paragraph: accepting removes it whole.
+    let mut s = Session::new(Document::from_text("A\nB\nOLD"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    assert!(s.doc.body[2].as_para().unwrap().mark.del.is_some());
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0);
+    let mut s = Session::new(Document::from_text("A\nB\nOLD"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nOLD");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0);
+}
+
+#[test]
+fn compare_keeps_the_only_paragraphs_mark() {
+    let mut s = Session::new(Document::from_text(""));
+    s.doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, s.author.clone(), ""));
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.ins = Some(0);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 1);
+    assert!(s.doc.body[0].as_para().unwrap().mark.ins.is_none());
 }
 
 #[test]
