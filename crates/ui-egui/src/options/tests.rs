@@ -202,8 +202,8 @@ fn save_privacy_checkboxes_set_the_privacy_options() {
     assert_eq!(a.session.prefs.region.as_deref(), Some("pl-PL"));
 }
 
-/// File › Options › Accessibility › Animation effects: the help line follows the runtime's resolved
-/// motion while System is chosen, and an explicit choice overrides it.
+/// File › Options › Accessibility › Animation effects: the help line reports the system setting
+/// while System is chosen and hardware is drawing.
 #[test]
 fn animation_effects_is_an_accessibility_option() {
     use crate::theme::Animations;
@@ -219,6 +219,48 @@ fn animation_effects_is_an_accessibility_option() {
     assert_eq!(h.state().ui.animations, Animations::On);
     options_frames(&mut h, 3);
     assert_eq!(system_help(&h), None, "only said while the system is followed");
+}
+
+/// #8364: Software drawing provides a separate reason when the system allows animations.
+#[test]
+fn animation_help_distinguishes_software_drawing_from_the_system_setting() {
+    use egui_kittest::kittest::Queryable;
+
+    const SOFTWARE_HELP: &str = "Animation effects are turned off because the window is drawn using software rendering.";
+    const GENERAL_HELP: &str = "Smooth scrolling and zooming, and menus and buttons that fade in. Off shows every change at once.";
+    let mut a = app();
+    a.set_software_drawing(true);
+    let mut h = options_harness(a, system_reducing_motion(false));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_some());
+    assert_eq!(system_help(&h), None);
+
+    for choice in ["on", "off"] {
+        h.state_mut().run("ui.animations", json!({"value": choice})).unwrap();
+        options_frames(&mut h, 3);
+        assert!(h.query_by_label_contains(GENERAL_HELP).is_some(), "{choice}: general help");
+        assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none(), "{choice}: no software restriction help");
+        assert_eq!(system_help(&h), None, "{choice}: no system setting help");
+    }
+
+    let mut a = app();
+    a.set_software_drawing(true);
+    let h = options_harness(a, system_reducing_motion(true));
+    assert_eq!(system_help(&h).as_deref(), Some("Your system has animation effects turned off."));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none());
+}
+
+/// #2221: a window drawn by the processor stops the animations that follow the system; On still plays.
+#[test]
+fn software_drawing_stops_animations_that_follow_the_system() {
+    use crate::theme::Animations;
+    use craft::behavior::MotionMode;
+    let mut a = app();
+    assert_eq!(a.ui.animations, Animations::System);
+    assert_ne!(a.resolved_root().motion, MotionMode::Off, "a graphics card animates");
+    a.set_software_drawing(true);
+    assert_eq!(a.resolved_root().motion, MotionMode::Off);
+    a.ui.animations = Animations::On;
+    assert_eq!(a.resolved_root().motion, MotionMode::Full, "the person's own choice stands");
 }
 
 /// #838: in a Polish region lengths read `2,54 cm` (the region's unit and decimal comma).
@@ -538,4 +580,37 @@ fn folder_settings_have_apply_and_clear() {
         assert_eq!(saved(h.state()), None, "{label} Clear");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #8018: an empty Initials box paints the initials it falls back to.
+#[test]
+fn empty_initials_box_paints_the_default_initials() {
+    fn painted(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        shapes.iter().for_each(|c| walk(&c.shape, out));
+    }
+    let shown = || {
+        let mut a = app();
+        a.session.author = "Zora Quentin".into();
+        a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+        let mut h = crate::test_harness::builder().build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        options_frames(&mut h, 3);
+        let mut texts = Vec::new();
+        painted(&h.output().shapes, &mut texts);
+        texts
+    };
+    assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }
