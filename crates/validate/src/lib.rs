@@ -447,21 +447,27 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// while opening the integer twin (`407`) cleanly.
 /// Follow-up context probes (Word for Mac 16.114.4) narrowed refusal further:
 /// Word refuses fractional radii in the selected `mc:Choice` (first satisfiable
-/// Choice) or selected `mc:Fallback` (when no Choice is satisfiable), while
-/// opening fractional radii in an unselected second `mc:Choice`, in
-/// `mc:Fallback` when a satisfiable Choice precedes it, or in a Strict part
+/// Choice, including a Choice with no `Requires` attribute — probe `r1`), in
+/// the selected `mc:Fallback` (when no Choice is satisfiable), or outside any
+/// `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while opening
+/// fractional radii in an unselected second `mc:Choice`, in `mc:Fallback` when
+/// a satisfiable Choice precedes it, or in a Strict part
 /// (`http://purl.oclc.org/ooxml/...` root namespace).
 /// Only raw XML attribute values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` (with an
 /// `i64`-representable whole part) in `a:arcTo` `wR`/`hR` (Transitional or
 /// Strict DrawingML namespace) emit `Error` / `Observed`, and only in
-/// Transitional parts outside `mc:AlternateContent` or inside the selected
-/// branch of every enclosing `mc:AlternateContent`. Those same measured
-/// fractional radii emit `Warning` / `Observed` in Strict parts or unselected
-/// `mc:AlternateContent` branches; unmeasured sibling attributes and unmeasured
-/// invalid lexical classes (`+`-prefixed fractions, non-space padding,
-/// entity/character-reference encodings, exponent forms, leading/trailing dots,
-/// empty/whitespace-only, out-of-schema-range integers, or out-of-`i64`-range
-/// whole parts) emit `Warning` / `MsDocumented` via [`Acc::add_graded`].
+/// Transitional parts outside `mc:AlternateContent` or inside the established
+/// selected branch of every enclosing `mc:AlternateContent` (with `Requires`
+/// evaluated against an explicit allowlist of shipped Word MCE capability URIs).
+/// Those same measured fractional radii emit `Warning` / `Observed` in Strict
+/// parts or definitively unselected `mc:AlternateContent` branches, and
+/// `Warning` / `MsDocumented` when enclosing `AlternateContent` selection is
+/// unresolved (for example, an entity-obscured `xmlns` or `Requires` value);
+/// unmeasured sibling attributes and unmeasured invalid lexical classes
+/// (`+`-prefixed fractions, non-space padding, entity/character-reference
+/// encodings, exponent forms, leading/trailing dots, empty/whitespace-only,
+/// out-of-schema-range integers, or out-of-`i64`-range whole parts) emit
+/// `Warning` / `MsDocumented` via [`Acc::add_graded`].
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2

@@ -6822,3 +6822,107 @@ fn dml_coordinate_signature_8_corpus_shape_fails_and_integer_twin_passes() {
     assert_eq!(passing.verdict, Verdict::Pass, "{:?}", passing.findings);
     assert!(passing.findings.is_empty(), "{:?}", passing.findings);
 }
+
+#[test]
+fn dml_coordinate_unresolved_alternate_content_withholds_error() {
+    let shape = |radius: &str| {
+        format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        )
+    };
+    let ok = shape("407");
+    let bad = shape("407.666666666667");
+
+    // In a DOCTYPE-tolerated part (word/diagrams/layout1.xml), entity-obscured AlternateContent
+    // selection must withhold DML-COORDINATE Error (Warning / MsDocumented only, no Error, never Fail).
+    let run_diagram = |body: &str| {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dgm:layoutDef [
+  <!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <!ENTITY wpsns "http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <!ENTITY req "wps">
+]>
+<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+               xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  {body}
+</dgm:layoutDef>"#
+        );
+        let mut doc = Doc::minimal();
+        doc.set("word/diagrams/layout1.xml", xml);
+        validate(&doc)
+    };
+
+    for (label, body) in [
+        (
+            "unresolved AlternateContent with bad Choice",
+            format!(
+                r#"<mc:AlternateContent xmlns:mc="&mcns;"><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unresolved AlternateContent with bad Fallback",
+            format!(
+                r#"<mc:AlternateContent xmlns:mc="&mcns;"><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        ("unresolved AlternateContent with direct bad geometry", format!(r#"<mc:AlternateContent xmlns:mc="&mcns;">{bad}</mc:AlternateContent>"#)),
+        (
+            "unresolved AlternateContent with literal-mc Choice child",
+            format!(
+                r#"<mc:AlternateContent xmlns:mc="&mcns;"><mc:Choice xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unresolved outer AlternateContent wrapping resolved selected inner AlternateContent",
+            format!(
+                r#"<mc:AlternateContent xmlns:mc="&mcns;"><mc:Choice Requires="wps"><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Choice></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "resolved AlternateContent with unresolved Choice before Fallback",
+            format!(
+                r#"<mc:AlternateContent><q:Choice xmlns:q="&mcns;" Requires="wps">{ok}</q:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "resolved AlternateContent with entity-obscured Requires prefix before Fallback",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice xmlns:ewps="&wpsns;" Requires="ewps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "resolved AlternateContent with entity-obscured Requires value before Fallback",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="&req;">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+    ] {
+        let report = run_diagram(&body);
+        assert_ne!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
+        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        for attr in ["arcTo attribute wR", "arcTo attribute hR"] {
+            let matching: Vec<_> = dml.iter().filter(|f| f.message.contains(attr)).collect();
+            assert_eq!(matching.len(), 1, "{label}/{attr}: {dml:?}");
+            assert_eq!(
+                (matching[0].severity, matching[0].evidence),
+                (Severity::Warning, Evidence::MsDocumented),
+                "{label}/{attr}: {:?}",
+                matching[0]
+            );
+        }
+    }
+
+    // Established selection in the same DOCTYPE-tolerated part still emits Error / Observed and Fails.
+    let established = run_diagram(&format!(
+        r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+    ));
+    assert_eq!(established.verdict, Verdict::Fail, "{:?}", established.findings);
+    let est_dml: Vec<_> = established.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(est_dml.len(), 2, "{est_dml:?}");
+    assert!(est_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{est_dml:?}");
+}
