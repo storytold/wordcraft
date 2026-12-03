@@ -57,10 +57,7 @@ fn compare_marks_a_whole_paragraph_and_its_mark() {
 
 #[test]
 fn resolving_a_middle_paragraph_keeps_the_caret_with_its_text() {
-    for (original, revised, command) in [
-        ("A\nB\nC", "A\nNEW\nB\nC", "review.rejectAll"),
-        ("A\nOLD\nB\nC", "A\nB\nC", "review.acceptAll"),
-    ] {
+    for (original, revised, command) in [("A\nB\nC", "A\nNEW\nB\nC", "review.rejectAll"), ("A\nOLD\nB\nC", "A\nB\nC", "review.acceptAll")] {
         let mut s = Session::new(Document::from_text(original));
         s.run("review.compare", &json!({"text": revised})).unwrap();
         s.sel = Selection::caret(Pos::body(2, 1));
