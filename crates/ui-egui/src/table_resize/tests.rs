@@ -435,9 +435,7 @@ fn canvas_column_drag_keeps_ruler_feedback_on_caret_row_grid_lines() {
         if merged {
             for c in 0..2 {
                 let b = cell(&mut h, 0, c);
-                h.state_mut()
-                    .run("caret.set", json!({"page": 0, "x": b.x + b.w / 2.0, "y": b.y + b.h / 2.0, "extend": c != 0}))
-                    .unwrap();
+                h.state_mut().run("caret.set", json!({"page": 0, "x": b.x + b.w / 2.0, "y": b.y + b.h / 2.0, "extend": c != 0})).unwrap();
             }
             h.state_mut().run("table.merge", json!({})).unwrap();
         }
