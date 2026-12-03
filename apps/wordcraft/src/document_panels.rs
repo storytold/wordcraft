@@ -10,7 +10,7 @@ use craft::ui::dialog::DialogHost;
 use eframe::{ViewportHooks, ViewportWindowKey};
 use egui::{Context, RawInput, ViewportId};
 use winit::window::Window;
-use wordcraft_ui_egui::file_dialogs::{OwnerPanels, ParentLease};
+use wordcraft_ui_egui::file_dialogs::{NativeWindowLookup, OwnerPanels, ParentLease};
 
 use crate::drop_intake::ChildDrops;
 
@@ -47,17 +47,15 @@ impl ViewportHooks for DocumentHooks {
     }
 }
 
-impl OwnerPanels for DocumentWindows {
-    fn finds_native_windows(&self) -> bool {
-        true
-    }
-
-    fn native_window(&self, viewport: ViewportId) -> Option<NonZeroU64> {
+impl NativeWindowLookup for DocumentWindows {
+    fn incarnation(&self, viewport: ViewportId) -> Option<NonZeroU64> {
         let attached = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (key, weak) = attached.get(&viewport)?;
         (weak.strong_count() > 0).then(|| key.incarnation())
     }
+}
 
+impl OwnerPanels for DocumentWindows {
     fn pump_parented(
         &mut self,
         viewport: ViewportId,

@@ -766,7 +766,11 @@ fn main() -> eframe::Result {
         }
         let spool = Spool::new(host.jobs_shared().clone());
         let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
-        app.enable_windowless_trial(mode == eframe::RootViewportMode::Windowless);
+        let windowless = mode == eframe::RootViewportMode::Windowless;
+        app.enable_windowless_trial(windowless);
+        if windowless {
+            app.set_native_window_lookup(Some(Arc::new(document_windows.clone())));
+        }
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {
             let info = state.adapter.get_info();
