@@ -6733,21 +6733,14 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
         ("word/header1.xml", "arcTo attribute wR", Evidence::Observed),
         ("word/header1.xml", "arcTo attribute hR", Evidence::Observed),
     ] {
-        let Some(finding) = strict_dml.iter().find(|f| f.part.as_deref() == Some(part) && f.message.contains(attr)) else {
-            panic!("missing {part}/{attr}: {strict_dml:?}");
-        };
-        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, want_evidence), "{part}/{attr}: {finding:?}");
+        let matching: Vec<_> = strict_dml.iter().filter(|f| f.part.as_deref() == Some(part) && f.message.contains(attr)).collect();
+        assert_eq!(matching.len(), 1, "expected exactly one finding for {part}/{attr}: {strict_dml:?}");
+        assert_eq!((matching[0].severity, matching[0].evidence), (Severity::Warning, want_evidence), "{part}/{attr}: {:?}", matching[0]);
     }
 
-    // Full Strict package (conformance="strict" + Strict officeDocument relationship) never Fails.
-    let mut strict_pkg = Doc::minimal();
-    strict_pkg.set(
-        "_rels/.rels",
-        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
-    );
-    strict_pkg.set(
-        "word/document.xml",
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    // Full Strict package (conformance="strict" + Strict officeDocument relationship): hits the
+    // EntryPointProfile::Strict gate (Verdict::Incomplete, document checks skipped, no Error).
+    let strict_doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"
             xmlns:a="http://purl.oclc.org/ooxml/drawingml/main"
             conformance="strict">
@@ -6757,11 +6750,48 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
       <a:arcTo wR="407.666666666667" hR="407.666666666667" stAng="0" swAng="cd4"/>
     </a:path></a:pathLst></a:custGeom>
   </w:r></w:p></w:body>
-</w:document>"#,
+</w:document>"#;
+    let mut strict_pkg = Doc::minimal();
+    strict_pkg.set(
+        "_rels/.rels",
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
     );
+    strict_pkg.set("word/document.xml", strict_doc_xml);
     let strict_pkg_report = validate(&strict_pkg);
-    assert_ne!(strict_pkg_report.verdict, Verdict::Fail, "{strict_pkg_report:?}");
+    assert_eq!(strict_pkg_report.verdict, Verdict::Incomplete, "{strict_pkg_report:?}");
     assert!(!strict_pkg_report.findings.iter().any(|f| f.severity == Severity::Error), "{:?}", strict_pkg_report.findings);
+    assert!(strict_pkg_report.findings.is_empty(), "EntryPointProfile::Strict gate skips document checks: {:?}", strict_pkg_report.findings);
+    assert!(
+        strict_pkg_report.coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+        "{:?}",
+        strict_pkg_report.coverage_notes
+    );
+
+    // When a Strict w:document part IS reached by the XML scanner (e.g. alongside a Transitional
+    // main entry point), word/document.xml must report exactly one DML-COORDINATE finding for wR
+    // and one for hR, each Warning / Observed, with no Error.
+    let mut strict_doc_scanned = Doc::minimal();
+    strict_doc_scanned.set(
+        "[Content_Types].xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/main.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+    );
+    strict_doc_scanned.set(
+        "_rels/.rels",
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/main.xml"/></Relationships>"#,
+    );
+    strict_doc_scanned.set("word/main.xml", document_xml("<w:p/>"));
+    strict_doc_scanned.set("word/document.xml", strict_doc_xml);
+    let strict_scanned_report = validate(&strict_doc_scanned);
+    assert_eq!(strict_scanned_report.verdict, Verdict::Pass, "{strict_scanned_report:?}");
+    assert!(!strict_scanned_report.findings.iter().any(|f| f.severity == Severity::Error), "{:?}", strict_scanned_report.findings);
+    let strict_doc_dml: Vec<_> =
+        strict_scanned_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
+    assert_eq!(strict_doc_dml.len(), 2, "Strict word/document.xml must report wR and hR: {strict_doc_dml:?}");
+    for attr in ["arcTo attribute wR", "arcTo attribute hR"] {
+        let matching: Vec<_> = strict_doc_dml.iter().filter(|f| f.message.contains(attr)).collect();
+        assert_eq!(matching.len(), 1, "expected exactly one DML-COORDINATE finding for {attr}: {strict_doc_dml:?}");
+        assert_eq!((matching[0].severity, matching[0].evidence), (Severity::Warning, Evidence::Observed), "{attr}: {:?}", matching[0]);
+    }
 }
 
 #[test]
