@@ -802,6 +802,25 @@ fn quitting_asks_about_each_document_in_its_window() {
     assert!(a.quit_requested);
 }
 
+/// The app menu's Quit (`ui.quit`) asks about unsaved documents like the Dock's Quit, instead of
+/// closing one window (#8709).
+#[test]
+fn quit_command_asks_about_each_unsaved_document() {
+    let mut rig = Rig::new();
+    let mut a = app("One");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Two"})).unwrap();
+    rig.frames(&mut a, 2);
+    a.run("ui.quit", json!({})).unwrap();
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"), "the other document asks too");
+    assert!(!a.quit_requested);
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(a.quit_requested);
+}
+
 fn window_labels(a: &WordApp) -> Vec<String> {
     let mut l: Vec<String> = a.switch_windows_entries().into_iter().map(|(_, label, _)| label).collect();
     l.sort();
