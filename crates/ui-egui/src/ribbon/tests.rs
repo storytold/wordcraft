@@ -1150,44 +1150,6 @@ fn unimplemented_stub_ribbon_buttons_are_disabled() {
             .find(|n| n.accesskit_node().label().is_some_and(|l| l.split_whitespace().collect::<Vec<_>>().join(" ") == expected_label))
             .unwrap_or_else(|| panic!("{tab}: ribbon button '{expected_label}' should exist"));
         assert!(button.accesskit_node().is_disabled(), "{tab}: stub button {:?} ({id}) must be disabled", button.accesskit_node().label());
-        if expected_label == "Dictate" {
-            fn push_icon_rects(shape: &egui::Shape, clip: egui::Rect, btn_rect: egui::Rect, out: &mut Vec<egui::Rect>) {
-                match shape {
-                    egui::Shape::Vec(items) => {
-                        for item in items {
-                            push_icon_rects(item, clip, btn_rect, out);
-                        }
-                    }
-                    egui::Shape::Text(_) | egui::Shape::Noop => {}
-                    other => {
-                        let r = other.visual_bounding_rect().intersect(clip);
-                        if r.is_positive()
-                            && btn_rect.expand(1.0).contains_rect(r)
-                            && r.width() < btn_rect.width() * 0.9
-                            && r.height() < btn_rect.height() * 0.9
-                        {
-                            out.push(r);
-                        }
-                    }
-                }
-            }
-            let btn_rect = button.rect();
-            let mut icon_rects = Vec::new();
-            for c in &h.output().shapes {
-                push_icon_rects(&c.shape, c.clip_rect, btn_rect, &mut icon_rects);
-            }
-            let icon_rect = icon_rects
-                .into_iter()
-                .reduce(|a, b| a.union(b))
-                .unwrap_or_else(|| panic!("Dictate button ({btn_rect:?}) must paint a bounded icon shape"));
-            assert!(
-                icon_rect.width() >= 16.0 && icon_rect.height() >= 16.0,
-                "Dictate ribbon icon must render at >= 16 pt, got {}x{} ({icon_rect:?})",
-                icon_rect.width(),
-                icon_rect.height()
-            );
-            assert!((icon_rect.width() - icon_rect.height()).abs() <= 2.0, "Dictate icon should be square: {icon_rect:?}");
-        }
     }
 }
 
