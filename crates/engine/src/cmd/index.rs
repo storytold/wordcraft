@@ -99,7 +99,7 @@ fn mark_entry(s: &mut Session, v: &Value) -> CmdResult {
         let Some(end) = para.text.match_indices(&text).map(|(a, m)| (a, a + m.len())).find(|(a, b)| whole(*a, *b)).map(|(_, b)| b) else {
             continue;
         };
-        s.doc.insert_object(&Pos { story: StoryRef::Body, path, off: end }, field(), &hidden)?;
+        s.doc.insert_object(&Pos::new(StoryRef::Body, path, end), field(), &hidden)?;
         marked += 1;
     }
     s.clamp_selection();
@@ -248,7 +248,7 @@ fn collect(s: &mut Session, lang: Option<&str>) -> BTreeMap<Vec<SortKey>, Node> 
             if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
                 let f = FieldCode::parse(instr);
                 if f.name == "XE" {
-                    marks.push((f, Pos { story: StoryRef::Body, path: path.clone(), off }));
+                    marks.push((f, Pos::new(StoryRef::Body, path.clone(), off)));
                 }
             }
         }
@@ -261,7 +261,7 @@ fn collect(s: &mut Session, lang: Option<&str>) -> BTreeMap<Vec<SortKey>, Node> 
         s.doc.para_paths(StoryRef::Body).into_iter().find_map(|path| {
             let p = s.doc.para(StoryRef::Body, &path)?;
             let off = p.object_offsets().into_iter().find(|o| matches!(p.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))?;
-            Some(Pos { story: StoryRef::Body, path, off })
+            Some(Pos::new(StoryRef::Body, path, off))
         })
     };
     let starts = s.doc.bookmarks();
@@ -569,11 +569,11 @@ End.",
             let at = if in_box {
                 s.run("insert.textBox", &json!({"text": "Box"})).unwrap();
                 let id = s.doc.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(id, _)| *id).unwrap();
-                Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 }
+                Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0, affinity: None }
             } else {
                 s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
                 let cell = s.doc.para_paths(StoryRef::Body).into_iter().find(|path| path.depth() > 0).unwrap();
-                Pos { story: StoryRef::Body, path: cell, off: 0 }
+                Pos { story: StoryRef::Body, path: cell, off: 0, affinity: None }
             };
             // A range field, as a Word file holds its index.
             let p = s.doc.para_mut(at.story, &at.path).unwrap();

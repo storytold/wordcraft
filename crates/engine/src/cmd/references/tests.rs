@@ -617,7 +617,7 @@ fn caption_for_an_object_in_a_cell_stays_in_the_cell() {
 fn the_caret_after_a_toc_sits_past_the_headings_bookmark() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns\nBody text."));
     s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
-    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0, affinity: None });
     s.run("references.toc", &json!({"levels": 2})).unwrap();
     let heading = s.doc.para_at(&s.sel.focus).cloned().unwrap();
     assert_eq!(heading.plain_text(), "Kilns");
@@ -795,7 +795,18 @@ fn output_shows_fresh_seq_styleref_and_ref_results() {
             .iter()
             .flat_map(|pg| &pg.items)
             .flat_map(|it| match it {
-                wordcraft_layout::Placed::Lines { para, .. } => para.shown.iter().map(|s| s.1.clone()).collect(),
+                wordcraft_layout::Placed::Lines { para, .. } => {
+                    let mut by_obj: Vec<(usize, String)> = Vec::new();
+                    for (k, s, _) in &para.shown {
+                        let start = para.clusters.get(*k).map(|c| c.start).unwrap_or(*k);
+                        if let Some(last) = by_obj.last_mut().filter(|(st, _)| *st == start) {
+                            last.1.push_str(s);
+                        } else {
+                            by_obj.push((start, s.clone()));
+                        }
+                    }
+                    by_obj.into_iter().map(|(_, s)| s).collect()
+                }
                 _ => vec![],
             })
             .collect()
@@ -941,7 +952,7 @@ fn output_counts_locked_seq_fields_and_not_deleted_ones() {
     para.touch();
     // The second Del field is a tracked deletion.
     let off = s.doc.para(StoryRef::Body, &top).unwrap().object_offsets()[1];
-    let at = |off| Pos { story: StoryRef::Body, path: top.clone(), off };
+    let at = |off| Pos::new(StoryRef::Body, top.clone(), off);
     s.doc.format_range(&at(off), &at(off + '\u{FFFC}'.len_utf8()), &|c| c.del = Some(1)).unwrap();
     let out = output_fields(&s.doc).expect("the stale results change");
     let shown: Vec<String> = out
@@ -981,7 +992,18 @@ fn output_shows_words_error_for_a_reference_to_a_missing_bookmark() {
             .items
             .iter()
             .flat_map(|it| match it {
-                wordcraft_layout::Placed::Lines { para, .. } => para.shown.iter().map(|s| s.1.clone()).collect(),
+                wordcraft_layout::Placed::Lines { para, .. } => {
+                    let mut by_obj: Vec<(usize, String)> = Vec::new();
+                    for (k, s, _) in &para.shown {
+                        let start = para.clusters.get(*k).map(|c| c.start).unwrap_or(*k);
+                        if let Some(last) = by_obj.last_mut().filter(|(st, _)| *st == start) {
+                            last.1.push_str(s);
+                        } else {
+                            by_obj.push((start, s.clone()));
+                        }
+                    }
+                    by_obj.into_iter().map(|(_, s)| s).collect()
+                }
                 _ => vec![],
             })
             .collect()
@@ -1088,7 +1110,7 @@ fn stale_last_paragraph(s: &mut Session, stale: &str) -> wordcraft_doc::Path {
 #[test]
 fn output_keeps_a_reference_to_a_bookmark_over_paragraphs_as_stored() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha one\nBeta two\nShort mark\nRefs "));
-    let at = |block: usize, off: usize| wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(block), off };
+    let at = |block: usize, off: usize| wordcraft_doc::Pos::body(block, off);
     s.sel = crate::Selection { anchor: at(0, 6), focus: at(1, 4) };
     s.run("insert.bookmark", &json!({"name": "Span"})).unwrap();
     s.run("select.text", &json!({"text": "Short mark"})).unwrap();
@@ -1110,7 +1132,7 @@ fn a_style_reference_reads_the_headings_new_sequence_number() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Chapter \nBody\nRefs "));
     s.run("select.text", &json!({"text": "Chapter "})).unwrap();
     s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
-    s.sel = crate::Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 8 });
+    s.sel = crate::Selection::caret(wordcraft_doc::Pos::body(0, 8));
     s.run("insert.field", &json!({"instr": "SEQ Chapter \\* ARABIC", "result": "x"})).unwrap();
     s.run("caret.docEnd", &json!({})).unwrap();
     s.run("insert.field", &json!({"instr": "STYLEREF \"Heading 1\"", "result": "x"})).unwrap();
