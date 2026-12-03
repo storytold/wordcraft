@@ -1539,7 +1539,11 @@ fn prompt_message(a: &WordApp) -> Option<String> {
 fn prompt(a: &WordApp) -> Option<&'static str> {
     // The close operation is the app's, the question is the drawn window's: a prompt asked in the window of a document
     // that another window replaced is no longer the question this window asks.
-    if a.closing.as_ref().and_then(|c| c.prompt).is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).is_some()) {
+    if a.closing
+        .as_ref()
+        .and_then(|c| c.prompt)
+        .is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).is_some())
+    {
         return Some("saveChanges");
     }
     let (key, _) = open_dialog(a)?;

@@ -112,3 +112,49 @@ fn a_letter_ending_a_line_keeps_its_pair_with_the_letter_before() {
     let got = body_lines(&lay(&doc(468.0 - six - 0.004)), text);
     assert_eq!(got.first().map(String::as_str), Some("AVAVAV"), "{got:?}");
 }
+
+/// A ligature's kerning pair with the letter after it belongs on the ligature's last cluster, not
+/// on its head (#8618): a forced character wrap inside the ligature must not subtract the pair
+/// after the whole ligature, and a line ending after the ligature drops that pair.
+#[test]
+fn a_ligatures_kerning_pair_sits_on_its_last_cluster() {
+    crate::test_fonts();
+    let text = "flYflYflYflY";
+    let doc = |indent_right: f32| {
+        let mut d = Document::from_text(text);
+        let st = Arc::make_mut(&mut d.styles);
+        st.default_chr.font = Some("Source Serif 4".into());
+        st.default_chr.size = Some(14.0);
+        st.default_chr.kern = Some(1.0);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.indent_right = Some(indent_right)).unwrap();
+        d
+    };
+    let l = lay(&doc(0.0));
+    let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.clone()) } else { None }).unwrap();
+    assert!(para.clusters[0].g1 > para.clusters[0].g0 && para.clusters[1].g1 == para.clusters[1].g0, "fixture forms an \"fl\" ligature");
+    assert_eq!(para.clusters[0].kern, 0.0, "the ligature's head cluster carries no kerning pair");
+    assert!(para.clusters[1].kern < -0.3, "the ligature's last cluster carries its pair with \"Y\": {}", para.clusters[1].kern);
+    assert_eq!(para.clusters[3].kern, 0.0);
+    let paired: f32 = para.clusters[..5].iter().map(|c| c.adv).sum();
+    let alone = paired - para.clusters[4].kern;
+    assert!(alone - paired > 0.3, "Source Serif 4 kerns \"fl\" + \"Y\": {paired} vs {alone}");
+    // Between paired and alone: "flYfl" fits only with its pair with "Y", so "fl" wraps whole.
+    let got = body_lines(&lay(&doc(468.0 - (paired + alone) / 2.0)), text);
+    assert_eq!(got.first().map(String::as_str), Some("flY"), "{got:?}");
+    // Wide enough for "flYfl" without the pair after it.
+    let got = body_lines(&lay(&doc(468.0 - alone - 0.004)), text);
+    assert_eq!(got.first().map(String::as_str), Some("flYfl"), "{got:?}");
+
+    // A three-letter ligature ("ffi") also puts its pair with "V" only on its last cluster.
+    let mut d3 = Document::from_text("ffiV");
+    let st3 = Arc::make_mut(&mut d3.styles);
+    st3.default_chr.font = Some("Source Serif 4".into());
+    st3.default_chr.size = Some(14.0);
+    st3.default_chr.kern = Some(1.0);
+    let l3 = lay(&d3);
+    let p3 = l3.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.clone()) } else { None }).unwrap();
+    assert!(p3.clusters[0].g1 > p3.clusters[0].g0 && p3.clusters[1].g1 == p3.clusters[1].g0 && p3.clusters[2].g1 == p3.clusters[2].g0);
+    assert_eq!(p3.clusters[0].kern, 0.0);
+    assert_eq!(p3.clusters[1].kern, 0.0);
+    assert!(p3.clusters[2].kern < -0.2, "last cluster of \"ffi\" carries pair with \"V\": {}", p3.clusters[2].kern);
+}
