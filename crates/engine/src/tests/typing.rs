@@ -1654,6 +1654,38 @@ fn a_link_keeps_a_selection_it_cannot_retype() {
 }
 
 #[test]
+fn a_column_selection_in_one_paragraph_is_not_one_line() {
+    // A column (block) selection over the wrapped lines of one paragraph: both its ends are in
+    // that paragraph, but it holds a piece of each line, so Word shows <<Selection in Document>>
+    // for it and the text to display can't retype it (#8581).
+    let mut s = typed("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau");
+    let (first, second) = {
+        let l = s.layout();
+        let len = s.doc.para_at(&Pos::body(0, 0)).unwrap().text.len();
+        let mut top = None;
+        let mut first = None;
+        let mut second = None;
+        for off in 0..=len {
+            let Some(c) = l.caret_on(&Pos::body(0, off), 0) else { continue };
+            if top.is_some_and(|t| t != c.top) && second.is_none() {
+                second = Some(off + 10);
+                break;
+            }
+            if top.is_none() {
+                top = Some(c.top);
+                first = Some(off);
+            }
+        }
+        (first.expect("the paragraph is laid out"), second.expect("the paragraph wraps"))
+    };
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, first), "focus": Pos::body(0, second)}));
+    let segs = s.column_segments().expect("the block is one paragraph's lines").to_vec();
+    assert_eq!(segs.len(), 2, "the block holds a piece of each of the paragraph's two lines");
+    assert!(segs.iter().all(|(a, b)| a.path == segs[0].0.path && b.path == segs[0].0.path), "both pieces are in one paragraph");
+    assert!(!crate::cmd::insert::selection_is_one_line(&s), "a column selection is not one line of text");
+}
+
+#[test]
 fn typing_then_selecting_then_typing_are_two_undo_steps() {
     // #419: a selection that moves the insertion point ends the typing group, like a caret move.
     let mut s = typed("alpha");
@@ -2360,6 +2392,102 @@ fn shift_right_at_the_end_of_a_cell_selects_the_cell_first() {
     let pos = Pos { story: StoryRef::Body, path: wordcraft_doc::Path(empty), off: 0 };
     run(&mut s, "caret.set", json!({"pos": pos}));
     assert_eq!(shift_right(&mut s), Some(((1, 1), (0, 0))));
+}
+
+/// Left or Right as the canvas sends it: while an equation is edited the arrows move inside it
+/// (`equation.move`, as ui-egui's `equation_key` does); otherwise they run the command bound to the
+/// key, with Shift extending the selection.
+fn arrow(s: &mut Session, key: &str) {
+    if s.math.is_some() {
+        run(s, "equation.move", json!({"dir": if key == "Left" { "left" } else { "right" }}));
+        return;
+    }
+    let (key, extend) = key.strip_prefix("Shift+").map_or((key, false), |k| (k, true));
+    let id = s.registry.by_shortcut(key).map(|c| c.id).unwrap_or_else(|| panic!("nothing bound to {key}"));
+    run(s, id, if extend { json!({"extend": true}) } else { json!({}) });
+}
+
+/// The equation being edited and the caret in it.
+fn editing(s: &Session) -> Option<(Pos, wordcraft_doc::math_edit::MathPos)> {
+    s.math.as_ref().map(|m| (m.at.clone(), m.pos.clone()))
+}
+
+/// Presses `key` until the caret is out of the equation (at most 10 times).
+fn arrow_out(s: &mut Session, key: &str) {
+    for _ in 0..10 {
+        if s.math.is_none() {
+            return;
+        }
+        arrow(s, key);
+    }
+    panic!("{key} didn't leave the equation");
+}
+
+/// "a", an equation `x+y`, "b"; or with `n` equations side by side.
+fn equations_between_a_and_b(n: usize) -> Session {
+    let mut s = typed("ab");
+    for _ in 0..n {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+        run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+    }
+    s
+}
+
+#[test]
+fn left_and_right_keys_step_into_and_out_of_an_equation() {
+    use wordcraft_doc::math_edit::{MathPos, units};
+    let e = wordcraft_doc::para::OBJ.len_utf8();
+    let end = MathPos::new(Vec::new(), units(&wordcraft_doc::math::parse_linear("x+y")));
+    let mut s = equations_between_a_and_b(1);
+    // Right from "a|" opens the equation at its start; leaving it past its end puts the caret
+    // after it, so the next Right goes on over "b".
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    arrow(&mut s, "Right");
+    assert_eq!(editing(&s), Some((Pos::body(0, 1), MathPos::default())));
+    arrow_out(&mut s, "Right");
+    assert_eq!(s.sel.focus, Pos::body(0, 1 + e));
+    arrow(&mut s, "Right");
+    assert_eq!((editing(&s), s.sel.focus.clone()), (None, Pos::body(0, 2 + e)));
+    // Left over "b", then into the equation at its end; out past its start, then on over "a".
+    arrow(&mut s, "Left");
+    assert_eq!((editing(&s), s.sel.focus.clone()), (None, Pos::body(0, 1 + e)));
+    arrow(&mut s, "Left");
+    assert_eq!(editing(&s), Some((Pos::body(0, 1), end)));
+    arrow_out(&mut s, "Left");
+    assert_eq!(s.sel.focus, Pos::body(0, 1));
+    arrow(&mut s, "Left");
+    assert_eq!((editing(&s), s.sel.focus.clone()), (None, Pos::body(0, 0)));
+    // Shift+Right selects over the equation as one character, as before.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    arrow(&mut s, "Shift+Right");
+    assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1 + e)));
+    // With text selected, Left and Right only collapse the selection, even when its moving end is
+    // next to the equation.
+    arrow(&mut s, "Left");
+    assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1)));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    arrow(&mut s, "Shift+Right");
+    arrow(&mut s, "Right");
+    assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1)));
+}
+
+#[test]
+fn right_out_of_an_equation_steps_into_the_one_beside_it() {
+    let e = wordcraft_doc::para::OBJ.len_utf8();
+    let mut s = equations_between_a_and_b(2);
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 1)}));
+    arrow(&mut s, "Right");
+    assert_eq!(editing(&s).map(|(at, _)| at), Some(Pos::body(0, 1)), "into the first one");
+    arrow_out(&mut s, "Right");
+    assert_eq!(s.sel.focus, Pos::body(0, 1 + e), "between the two equations");
+    arrow(&mut s, "Right");
+    assert_eq!(editing(&s), Some((Pos::body(0, 1 + e), wordcraft_doc::math_edit::MathPos::default())), "into the second one");
+    arrow_out(&mut s, "Right");
+    arrow(&mut s, "Left");
+    assert_eq!(editing(&s).map(|(at, _)| at), Some(Pos::body(0, 1 + e)), "Left goes back into the second one");
+    arrow_out(&mut s, "Left");
+    arrow(&mut s, "Left");
+    assert_eq!(editing(&s).map(|(at, _)| at), Some(Pos::body(0, 1)), "then into the first");
 }
 
 #[test]
@@ -3320,13 +3448,22 @@ fn autocorrect_capitalisation_follows_turkic_case_mapping() {
     run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
     typ(&mut s, "İNgilizce ");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "İngilizce ", "no combining dot in any language");
+    // #3503: two initial capitals and caps-lock with a stray İ in English.
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    typ(&mut s, "Wİrd ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Wird ", "two initial capitals lowercases İ to i in English");
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    typ(&mut s, "wİRD ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Wird ", "caps-lock slip fixes wİRD to Wird in English");
 }
 
 /// #3479: Format > Change Case follows the same Turkic case mapping as AutoCorrect, using
 /// each run's own language; other languages keep the Unicode default.
 #[test]
 fn change_case_follows_turkic_case_mapping() {
-    for tag in ["tr-TR", "az-AZ"] {
+    for tag in ["tr-TR", "az-AZ", "crh"] {
         for (mode, input, want) in [
             ("upper", "istanbul", "İSTANBUL"),
             ("lower", "IŞIK", "ışık"),
@@ -3537,6 +3674,77 @@ fn typing_over_backward_selection_keeps_its_font() {
         assert_eq!(p.props_of_char(6).font.as_deref(), Some("Courier New"), "anchor={anchor} focus={focus}");
         assert_eq!(p.props_of_char(0).font, None, "anchor={anchor} focus={focus}");
     }
+}
+
+/// `One`, a picture (floating with Square wrapping when `floating`), `Two`; the picture selected,
+/// right to left when floating.
+fn picture_between_paragraphs(floating: bool) -> Session {
+    let mut s = s();
+    typ(&mut s, "One\n");
+    run(&mut s, "insert.picture", json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png()), "width": 50}));
+    typ(&mut s, "\nTwo");
+    let pic = Pos::body(1, 0);
+    let end = Pos { off: pic.off + wordcraft_doc::para::OBJ.len_utf8(), ..pic.clone() };
+    run(&mut s, "select.range", json!({"anchor": pic, "focus": end}));
+    if floating {
+        run(&mut s, "arrange.wrap", json!({"wrap": "square"}));
+        s.sel = crate::Selection { anchor: s.sel.focus.clone(), focus: s.sel.anchor.clone() };
+    }
+    assert!(crate::cmd::objects::object_selection(&s).is_some_and(|(_, o)| o.is_floating() == floating));
+    s
+}
+
+#[test]
+fn enter_on_a_selected_picture_does_nothing() {
+    // Word for Mac: with a picture selected, inline or floating, Enter (any number of times)
+    // leaves it alone (#4126).
+    for floating in [false, true] {
+        let mut s = picture_between_paragraphs(floating);
+        let (doc, sel) = (s.doc.clone(), s.sel.clone());
+        typ(&mut s, "\n\n\n");
+        assert_eq!(s.doc, doc, "the picture and the paragraphs stay as they were (floating: {floating})");
+        assert_eq!(s.sel, sel, "the picture stays selected (floating: {floating})");
+    }
+}
+
+#[test]
+fn a_break_on_a_selected_picture_goes_in_front_of_it() {
+    // Word for Mac: Shift+Enter or a page break on a selected picture puts the break in front of
+    // it (an inline picture moves down a line or to the next page; a floating one's anchor does)
+    // and keeps it selected (#4126). A column break is treated the same way.
+    use wordcraft_doc::para::{COLUMN_BREAK, OBJ, PAGE_BREAK};
+    for (id, c) in [("text.lineBreak", '\n'), ("text.pageBreak", PAGE_BREAK), ("text.columnBreak", COLUMN_BREAK)] {
+        for floating in [false, true] {
+            let mut s = picture_between_paragraphs(floating);
+            let (doc, sel) = (s.doc.clone(), s.sel.clone());
+            let (at, before) = crate::cmd::objects::object_selection(&s).map(|(p, o)| (p, o.clone())).unwrap();
+            run(&mut s, id, json!({}));
+            run(&mut s, id, json!({}));
+            let text: Vec<_> = paras(&s).into_iter().map(|p| p.0).collect();
+            assert_eq!(text, ["One".to_string(), format!("{c}{c}{OBJ}"), "Two".to_string()], "{id}, floating: {floating}");
+            let (pos, o) = crate::cmd::objects::object_selection(&s).expect("the picture stays selected");
+            assert_eq!((pos.off, o), (at.off + 2 * c.len_utf8(), &before), "{id}, floating: {floating}");
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((&s.doc, &s.sel), (&doc, &sel), "{id}, floating: {floating}");
+        }
+    }
+}
+
+#[test]
+fn a_break_on_a_picture_in_a_picture_control_keeps_the_picture_selected() {
+    // The break goes in front of the control, and the picture (not the control's start) stays
+    // selected (#4126).
+    let mut s = picture_between_paragraphs(false);
+    run(&mut s, "developer.picture", json!({}));
+    let obj = wordcraft_doc::para::OBJ.len_utf8();
+    let pic = Pos::body(1, obj);
+    run(&mut s, "select.range", json!({"anchor": pic, "focus": Pos { off: obj * 2, ..pic.clone() }}));
+    let before = crate::cmd::objects::object_selection(&s).map(|(_, o)| o.clone()).expect("the picture is selected");
+    run(&mut s, "text.lineBreak", json!({}));
+    assert!(paras(&s)[1].0.starts_with('\n'), "{:?}", paras(&s)[1].0);
+    let (_, o) = crate::cmd::objects::object_selection(&s).expect("the picture stays selected");
+    assert_eq!(o, &before);
 }
 
 #[test]

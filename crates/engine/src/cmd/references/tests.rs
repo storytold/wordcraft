@@ -506,6 +506,76 @@ fn update_fields_all_covers_every_story() {
     s.run("references.updateFields", &json!({"all": "yes"})).unwrap();
 }
 
+/// CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11), not today's date.
+#[test]
+fn createdate_keeps_the_creation_date_on_update() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.doc.core.created = "2019-05-05T12:00:00Z".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    s.run("insert.field", &json!({"instr": "CREATEDATE"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    // 12:00 UTC is 5 May from UTC-12 to UTC+11:59, the next day east of that.
+    let unix = 1_557_057_600;
+    let (_, _, day, _, _) = crate::cmd::local_civil(unix, crate::cmd::local_offset_secs(unix));
+    assert_eq!(results, ["2019-05".to_string(), format!("5/{day}/2019")]);
+    assert!(day == 5 || day == 6, "{day}");
+    // W3CDTF may leave out the seconds; that is the same instant.
+    for minutes in ["2019-05-05T12:00Z", "2019-05-05T14:00+02:00", "2019-05-05T07:00-05:00"] {
+        // From another date first, so an unread stamp, which keeps the result, shows.
+        s.doc.core.created = "2001-02-03".into();
+        s.run("references.updateFields", &json!({})).unwrap();
+        assert_eq!(fields(&s)[1].1, "2/3/2001");
+        s.doc.core.created = minutes.into();
+        s.run("references.updateFields", &json!({})).unwrap();
+        let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+        assert_eq!(results, ["2019-05".to_string(), format!("5/{day}/2019")], "{minutes}");
+    }
+    // A date without a time is that calendar day in every time zone.
+    s.doc.core.created = "2019-06-07".into();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-06", "6/7/2019"]);
+}
+
+/// A creation date that can't be read leaves the field's result as it was; a document that has
+/// never been saved is created now (saving stamps that time as its creation date).
+#[test]
+fn createdate_without_a_readable_creation_date() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.doc.core.created = "sometime in May".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    assert_eq!(fields(&s)[0].1, "2019-05");
+    // A file opened without a creation date keeps the result too.
+    s.doc.core.created.clear();
+    s.path = Some(std::env::temp_dir().join("opened.docx"));
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s)[0].1, "2019-05");
+    s.path = None;
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s)[0].1, crate::cmd::insert::format_date("yyyy-MM"));
+}
+
+/// Inserting CREATEDATE into an opened file that has no creation date (plain text, Markdown, or a
+/// DOCX without `dcterms:created`) shows today's date rather than an empty result, while an
+/// existing field with a cached result keeps it.
+#[test]
+fn createdate_inserted_into_opened_file_without_creation_date() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Notes"));
+    s.path = Some(std::env::temp_dir().join("notes.txt"));
+    s.doc.core.created.clear();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let expected = crate::cmd::insert::format_date("yyyy-MM");
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone()]);
+    // An unreadable creation date behaves the same way: cached results stay, empty ones fill in.
+    s.doc.core.created = "sometime in May".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone(), expected]);
+}
+
 #[test]
 fn toc_tabs_ignore_nonentries() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Before\nContents\nOld\t9\nAfter"));
@@ -558,6 +628,73 @@ fn caption_for_an_object_in_a_cell_stays_in_the_cell() {
     s.run("references.caption", &json!({})).unwrap();
     let texts: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect();
     assert_eq!(texts.get(1).map(String::as_str), Some("Figure 1"), "{texts:?}");
+}
+
+/// A TOC inserted before a heading leaves the caret at the heading's first character, past the
+/// `_Toc` bookmark its entry links to: Delete then deletes that character, and the entry still
+/// finds its heading (Delete at offset zero took the bookmark).
+#[test]
+fn the_caret_after_a_toc_sits_past_the_headings_bookmark() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns\nBody text."));
+    s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(0), off: 0 });
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    let heading = s.doc.para_at(&s.sel.focus).cloned().unwrap();
+    assert_eq!(heading.plain_text(), "Kilns");
+    let marks = |p: &Paragraph| p.objects.iter().filter(|o| matches!(o, InlineObject::BookmarkStart { .. })).count();
+    assert_eq!(marks(&heading), 1, "the heading has its bookmark");
+    s.run("text.delete", &json!({})).unwrap();
+    let heading = s.doc.para_at(&s.sel.focus).cloned().unwrap();
+    assert_eq!(heading.plain_text(), "ilns", "Delete took the first character");
+    assert_eq!(marks(&heading), 1, "the bookmark stays");
+}
+
+/// Inserting a table of contents (Word itself warns when there's no heading yet, but still
+/// creates an empty one) must leave the caret in a fresh paragraph just after it, like Word
+/// does — not inside the table's own title, where typing the rest of the document (and later
+/// updating the table) would splice stray text into unrelated paragraphs and blank the title.
+#[test]
+fn a_toc_inserted_before_any_headings_exist_leaves_the_caret_after_it() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    assert_eq!(s.sel.focus.path, Path::top(1), "the caret must land right after the table, not inside it");
+    s.run("text.insert", &json!({"text": "\r"})).unwrap();
+    s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+    s.run("text.insert", &json!({"text": "Kilns\r"})).unwrap();
+    s.run("para.style", &json!({"style": "Normal"})).unwrap();
+    s.run("text.insert", &json!({"text": "Body text."})).unwrap();
+    s.run("references.updateToc", &json!({})).unwrap();
+    assert_eq!(
+        s.doc.plain_text(StoryRef::Body).matches("Contents").count(),
+        1,
+        "the title stays where it was, it doesn't vanish and reappear elsewhere"
+    );
+    assert!(s.doc.plain_text(StoryRef::Body).contains("Body text."), "typed body content survives untouched");
+    let heading = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.props.style.as_deref() == Some("Heading1"));
+    assert_eq!(heading.map(|p| p.plain_text()), Some("Kilns".to_string()));
+}
+
+/// A settings-based replacement of a table whose last entry is directly followed by a table
+/// (nothing paragraph-shaped in between) must still land the caret in a real paragraph: the
+/// block "after" the table isn't always a paragraph just because it exists.
+#[test]
+fn a_toc_replaced_right_before_a_table_still_lands_the_caret_in_a_paragraph() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    let (_, end) = toc_range(&s).unwrap();
+    while s.doc.body.get(end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())) {
+        s.doc.remove_block(StoryRef::Body, &Path::top(end + 1)).unwrap();
+    }
+    assert!(matches!(&*s.doc.body[end + 1], Block::Table(_)), "test setup: a table must directly follow the table's entries");
+    // Replacing the table's settings must still land the caret in a fresh paragraph right
+    // after the table, not snap back into the table's own entries (a bogus position pointing
+    // at the table gets silently corrected by `clamp_selection` to the nearest *preceding*
+    // paragraph, so a weaker "is this some paragraph" check wouldn't catch the regression).
+    s.run("references.toc", &json!({"levels": 3})).unwrap();
+    let (_, new_end) = toc_range(&s).unwrap();
+    assert_eq!(s.sel.focus.path, Path::top(new_end + 1), "the caret must land right after the table, not snap back into the table");
+    assert!(matches!(&*s.doc.body[new_end + 1], Block::Para(_)));
 }
 
 /// A fresh scratch directory for the file-name tests below.

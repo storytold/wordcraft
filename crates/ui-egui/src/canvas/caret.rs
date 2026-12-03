@@ -8,7 +8,7 @@ use craft::behavior::{Input, Metrics};
 use craft::pages::ui::{PageBody, PlacedPage};
 use craft::ui::canvas::ToolPass;
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, NoValue, Outcome, PaintUi, Props as _, Role, Show as _};
-use craft::ui::fonts::{FaceBytes, MAX_INTERFACE_FACE_BYTES};
+use craft::ui::fonts::FaceBytes;
 use craft::ui::primitives::{FaceRun, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
@@ -146,6 +146,9 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     let ctx = ui.ctx().clone();
     let focused = app.canvas.focused(&ctx);
     crate::dialogs_smart_art::end_typing_run(app, focused);
+    // The page keeps the keyboard focus while another window is active, but the caret shows and blinks only in the
+    // active window: a window in the background asks for no frames to blink it (#7674).
+    let active = focused && ctx.input(|input| input.focused);
     let doc = app.session.layout();
     let Some(pl) = place(app, &doc, body.pages) else { return };
 
@@ -184,7 +187,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     };
     let ink = |app: &mut WordApp| caret_color_at(app, &doc, pl.page, pl.probe.0, pl.probe.1, zoom_key, dim_body);
 
-    let shown = pl.collapsed && focused;
+    let shown = pl.collapsed && active;
     let mut bars: Vec<(Bar, Color32)> = Vec::new();
     let mut composition = None;
     if focused && !pl.in_equation && !app.canvas.ime_preedit.is_empty() {
@@ -211,7 +214,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
             ctx.request_repaint();
         } else if shown && blink_fading(since_ms / 1000.0, app.canvas.glide.secs()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else if focused {
+        } else if active {
             ctx.request_repaint_after(std::time::Duration::from_millis(530 - (since_ms as u64 % 530)));
         }
     }
@@ -293,14 +296,10 @@ pub(crate) fn face_key(face: wordcraft_fonts::FaceRef) -> String {
     format!("wordcraft-face:{}", face.id())
 }
 
-/// The bytes, index and variation setting of `face`, read the first time it is drawn. A file larger than the framework
-/// draws over the interface fonts is not copied: the composition stays in the interface font (a document's CJK
-/// fallback can be 19 MB).
+/// The bytes, index and variation setting of `face`, read the first time it is drawn. The framework's document-face
+/// registry keeps the faces within its byte budget.
 fn face_bytes(face: wordcraft_fonts::FaceRef) -> Option<FaceBytes> {
     let data = face.data();
-    if data.len() > MAX_INTERFACE_FACE_BYTES {
-        return None;
-    }
     Some(FaceBytes::new(std::sync::Arc::from(data), face.index()).coords(face.coords.iter().copied()))
 }
 

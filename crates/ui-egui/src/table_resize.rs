@@ -81,18 +81,64 @@ impl ResizeDrag {
     /// Where grid line `line` (the table's left edge is 0) stands on the page while a ruler drag of a column border is
     /// in progress, with the keys `mods` held; `None` when no such drag runs. The ruler's markers follow it: the
     /// framework ruler draws each marker where the app says its border is.
-    pub(crate) fn ruler_line_x(&self, mods: Mods, line: usize) -> Option<f32> {
-        if !self.ruler || !matches!(self.target.edge, Edge::Column(_)) {
+    pub(crate) fn ruler_line_x(&self, mods: Mods, row: Option<usize>, line: usize) -> Option<f32> {
+        if !matches!(self.target.edge, Edge::Column(_)) {
             return None;
         }
         let plan = self.plan(mods);
-        Some(self.target.planned_x(&plan, plan.cells.first().map(|(r, _)| *r), line))
+        let row = row.or_else(|| plan.cells.first().map(|(r, _)| *r));
+        Some(self.target.planned_x(&plan, row, line))
     }
 
     /// Whether the pointer has moved from where it went down.
     fn moved(&self) -> bool {
         (self.to.0 - self.from.0).abs() >= 0.5 || (self.to.1 - self.from.1).abs() >= 0.5
     }
+}
+
+pub(crate) fn caret_drag(app: &WordApp, page: usize) -> Option<&ResizeDrag> {
+    let caret = app.session.sel.focus.path.cell().map(|(tp, _, _)| tp);
+    app.canvas
+        .table_resize
+        .as_ref()
+        .filter(|d| d.page == page && d.target.story == app.session.sel.focus.story && caret.as_ref() == Some(&d.target.table))
+}
+
+/// Whether the rulers show the caret's table's column widths: Alt is held while one of its
+/// column borders (or its left edge) is dragged on `page`, as in Word.
+pub(crate) fn measuring(app: &WordApp, ctx: &egui::Context, page: usize) -> bool {
+    ctx.input(|i| i.modifiers.alt) && caret_drag(app, page).is_some_and(|d| matches!(d.target.edge, Edge::Column(_)))
+}
+
+/// The column widths of the caret table row during an Alt drag.
+pub(crate) fn widths(app: &WordApp, ctx: &egui::Context, layout: &DocLayout, page: usize) -> Vec<(f32, f32)> {
+    if !measuring(app, ctx, page) {
+        return Vec::new();
+    }
+    let story = app.session.sel.focus.story;
+    let caret = app.session.sel.focus.path.cell().map(|(tp, r, _)| (tp, r));
+    let Some((tp, r)) = caret else { return Vec::new() };
+    let mut row: Vec<wordcraft_geom::Rect> = layout.pages.get(page).map_or(Vec::new(), |p| {
+        p.items
+            .iter()
+            .filter_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, table, row, story: cell_story, .. } if *cell_story == story && *table == tp && *row == r => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    row.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let Some(first) = row.first() else { return Vec::new() };
+    let borders_page: Vec<f32> = std::iter::once(first.x).chain(row.iter().map(|b| b.right())).collect();
+    let mods = mods_now(ctx);
+    let borders: Vec<f32> = borders_page
+        .iter()
+        .enumerate()
+        .map(|(line, &x)| caret_drag(app, page).and_then(|d| d.ruler_line_x(mods, Some(r), line)).unwrap_or(x))
+        .collect();
+    borders.windows(2).map(|w| ((w[0] + w[1]) / 2.0, w[1] - w[0])).collect()
 }
 
 /// Page y of the bottom of `tg`'s row `row` with `plan` applied (rows above it that change move
@@ -231,7 +277,7 @@ impl<'a> TableBorders<'a> {
 
     /// A press went down at `origin` on `target`, the border of part `index` on `page`: the drag starts there.
     fn press(&mut self, cx: &mut Cx<'_, Self>, origin: Pos2, page: usize, index: u64, mut target: ResizeTarget) {
-        let Some(placed) = self.pages.iter().find(|placed| placed.page == page).copied() else { return };
+        let Some(placed) = self.pages.iter().find(|placed| placed.page == page).cloned() else { return };
         let from = page_point(&placed, origin);
         target.limit_to_selection(&self.app.session, from.1);
         self.app.canvas.table_resize = Some(ResizeDrag { page, from, to: from, target, ruler: false });
