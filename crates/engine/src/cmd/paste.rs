@@ -190,7 +190,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(r);
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
-        "html" => adopt(s, import_html(&src)),
+        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
     insert(s, frag)?;
@@ -207,8 +207,8 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// (#1270): it pastes as a Normal paragraph indented by the page's `blockquote` margins, else half
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
-fn import_html(html: &str) -> Document {
-    let mut doc = wordcraft_formats::html::import(html_fragment(html));
+fn import_html(html: &str) -> Result<Document, String> {
+    let mut doc = wordcraft_formats::html::import(html_fragment(html))?;
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -220,7 +220,7 @@ fn import_html(html: &str) -> Document {
             }
         });
     }
-    doc
+    Ok(doc)
 }
 
 /// The left and right margins (points) the payload's `<style>` sheets give `blockquote` — LibreOffice
@@ -297,7 +297,7 @@ fn has_content(d: &Document) -> bool {
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
 pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").map(import_html);
+    let doc = fits("html").and_then(|html| import_html(html).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -381,14 +381,9 @@ fn destination_formatting(s: &Session) -> (wordcraft_doc::CharProps, wordcraft_d
 }
 
 fn merge_into(frag: &mut Fragment, base: &wordcraft_doc::CharProps, para: &wordcraft_doc::ParaProps, styles: &wordcraft_doc::styles::StyleSheet) {
-    // Emphasis a paragraph style gives (a heading's bold) is emphasis too.
-    let style_flag = |id: Option<&str>, get: fn(&wordcraft_doc::CharProps) -> Option<bool>| {
-        id.map(|id| styles.chain(id)).and_then(|chain| chain.iter().rev().find_map(|st| get(&st.chr))).unwrap_or(false)
-    };
     for b in &mut frag.blocks {
         each_para(b, 0, &mut |p| {
             let source = std::mem::replace(&mut p.props, para.clone());
-            let (style_bold, style_italic) = (style_flag(source.style.as_deref(), |c| c.bold), style_flag(source.style.as_deref(), |c| c.italic));
             // A list stays a list, at its levels: bullets, numbers and their indents are structure.
             if source.numbering.is_some() {
                 p.props.numbering = source.numbering;
@@ -397,21 +392,22 @@ fn merge_into(frag: &mut Fragment, base: &wordcraft_doc::CharProps, para: &wordc
             }
             for run in &mut p.runs {
                 let src = std::mem::replace(&mut run.props, base.clone());
-                // Emphasis in either script is kept for both, as the Bold and Italic buttons set
-                // it: text pasted into a run marked `w:cs` (Thai from a WPS or Word file) is drawn
-                // with the complex-script bold and italic.
-                if src.bold == Some(true) || src.bold_cs == Some(true) || (src.bold.is_none() && style_bold) {
+                let e = emphasis_of(styles, &src);
+                // Emphasis the source shows in either script is kept for both, as the Bold and
+                // Italic buttons set it: text pasted into a run marked `w:cs` (Thai from a WPS or
+                // Word file) is drawn with the complex-script bold and italic.
+                if shown(e.bold, e.bold_cs, &e) {
                     run.props.bold = Some(true);
                     run.props.bold_cs = Some(true);
                 }
-                if src.italic == Some(true) || src.italic_cs == Some(true) || (src.italic.is_none() && style_italic) {
+                if shown(e.italic, e.italic_cs, &e) {
                     run.props.italic = Some(true);
                     run.props.italic_cs = Some(true);
                 }
-                if src.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
-                    run.props.underline = src.underline;
+                if e.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None) {
+                    run.props.underline = e.underline;
                 }
-                if src.strike == Some(true) {
+                if e.strike == Some(true) {
                     run.props.strike = Some(true);
                 }
                 run.props.link = src.link;
@@ -672,6 +668,34 @@ pub fn change_paste(s: &mut Session, v: &Value) -> CmdResult {
         now.dest = lp.dest;
     }
     sel_result(s)
+}
+
+/// The formatting a pasted run's emphasis is judged by: its own, over its character style
+/// chain's. Word keeps the bold, italic, underline and strikethrough a character style gives the
+/// source, as direct formatting, but not a paragraph style's (measured in Word for Windows), so
+/// the paragraph style isn't consulted.
+fn emphasis_of(styles: &wordcraft_doc::styles::StyleSheet, src: &wordcraft_doc::CharProps) -> wordcraft_doc::CharProps {
+    use wordcraft_doc::styles::StyleKind;
+    let mut e = wordcraft_doc::CharProps::default();
+    if let Some(id) = src.style.as_deref() {
+        for st in styles.chain(id) {
+            if st.kind == StyleKind::Character || st.kind == StyleKind::Paragraph {
+                e.overlay(&st.chr);
+            }
+        }
+    }
+    e.overlay(&wordcraft_doc::CharProps { style: None, ..src.clone() });
+    e
+}
+
+/// Whether a run with these Latin and complex-script values of a toggle (bold or italic) shows
+/// it anywhere, as the resolved formatting draws it: a run marked `w:cs` or `w:rtl` draws all
+/// its text with the complex-script value, which borrows the Latin one unless the run is marked
+/// `w:cs`; other runs draw their Latin text with the Latin value.
+fn shown(latin: Option<bool>, complex: Option<bool>, run: &wordcraft_doc::CharProps) -> bool {
+    let complex_shown = complex.or(latin.filter(|_| run.cs != Some(true))) == Some(true);
+    let all_complex = run.cs == Some(true) || run.rtl == Some(true);
+    complex_shown || (!all_complex && latin == Some(true))
 }
 
 /// Paste `frag` at the selection. A copied table pasted with the caret in a table cell goes the way
