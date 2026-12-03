@@ -9734,6 +9734,77 @@ fn change_case_keeps_each_runs_formatting_when_lengths_change() {
     assert_eq!(text(&s), "Q");
 }
 
+/// #3479: Change Case follows language-aware mapping for Turkish, Azerbaijani, and Crimean Tatar (i↔İ, ı↔I).
+#[test]
+fn change_case_follows_turkic_language_mapping() {
+    // 1. Turkish (tr-TR): all 5 modes
+    // Capitalize Each Word (title)
+    let mut s = s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul ışık", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul Işık");
+
+    // UPPERCASE
+    run(&mut s, "format.changeCase", json!({"mode": "upper"}));
+    assert_eq!(text(&s), "İSTANBUL IŞIK");
+
+    // lowercase
+    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
+    assert_eq!(text(&s), "istanbul ışık");
+
+    // sentence case
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul. ışık.", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "sentence"}));
+    assert_eq!(text(&s), "İstanbul. Işık.");
+
+    // toggle case
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "İstanbul Işık", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "toggle"}));
+    assert_eq!(text(&s), "iSTANBUL ıŞIK");
+
+    // 2. Azerbaijani (az-AZ)
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "az-AZ", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul");
+
+    // 3. Crimean Tatar (crh)
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "crh", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul");
+
+    // 4. English control (en-US): unchanged Unicode default
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "Istanbul");
+
+    // 5. Mixed-language selection: Turkish run followed by English run
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+    run(&mut s, "text.insert", json!({"text": "istanbul ", "raw": true}));
+    run(&mut s, "review.language", json!({"lang": "en-US"}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul Istanbul");
+}
+
 #[test]
 fn change_case_sentence_ignores_decimal_points() {
     // #3485: Sentence case should not capitalize after decimal points.
@@ -15342,6 +15413,32 @@ fn page_down_extends_a_selection_that_ends_in_collapsed_outline_text() {
     assert_eq!(s.sel.anchor, anchor, "the anchor stays");
     assert!(s.sel.focus.path.0[0] > 6, "Page Down extends the selection a page on: {:?}", s.sel.focus);
     assert!(s.layout().caret(&s.sel.focus).is_some(), "to a place the outline shows");
+}
+
+#[test]
+fn page_down_and_up_reach_the_ends_on_first_and_last_page() {
+    let mut s = s();
+    for i in 0..80 {
+        if i > 0 {
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        run(&mut s, "text.insert", json!({"text": format!("Paragraph {i}")}));
+    }
+    let pages = s.layout().pages.len();
+    assert!(pages >= 2, "expected a multi-page document, got {pages}");
+    run(&mut s, "caret.docStart", json!({}));
+    let start = s.sel.focus.clone();
+    // Advance page by page until the last page, then one more PageDown must reach the end.
+    for _ in 0..pages {
+        run(&mut s, "caret.pageDown", json!({}));
+    }
+    let end = s.doc.end_of(wordcraft_doc::StoryRef::Body);
+    assert_eq!(s.sel.focus, end, "PageDown on the last page reaches the end of the document");
+    // Step back page by page until page 0, then one more PageUp must reach the start.
+    for _ in 0..pages {
+        run(&mut s, "caret.pageUp", json!({}));
+    }
+    assert_eq!(s.sel.focus, start, "PageUp on the first page reaches the start of the document");
 }
 
 /// #5428: an inserted or pasted picture fits where it goes, as in Word: a table cell's width

@@ -259,6 +259,9 @@ pub struct CanvasState {
     /// selection, and the document's own layout, which a view change replaces), so a still pointer
     /// doesn't lay the document out every frame. Set only while the page shows the preview.
     table_preview_layout: Option<(TablePreviewKey, wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>)>,
+    /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
+    /// unchanged frames instead of cloning the full `Document` every pass.
+    doc_snapshot: Option<((u64, u64), Arc<wordcraft_doc::Document>)>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -470,6 +473,7 @@ impl Default for CanvasState {
             list_preview: None,
             preview_scroll: None,
             table_preview_layout: None,
+            doc_snapshot: None,
         }
     }
 }
@@ -841,6 +845,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         body_rect: Rect,
         body_view: Option<V>,
         ran: bool,
+        body_ran: bool,
         fix: ScrollFix,
         // The caret the follow wants whose page the pass did not place: its page, the page's height and the caret.
         unplaced: Option<(usize, f32, C)>,
@@ -853,6 +858,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         body_rect: full,
         body_view: None,
         ran: false,
+        body_ran: false,
         fix: ScrollFix::default(),
         unplaced: None,
     };
@@ -905,6 +911,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
                 gridlines::show(st.app, ui, layout, body);
                 if let Some(pass) = body.pass {
+                    st.body_ran = true;
                     caret::paint_caret(st.app, ui, pass, body, Env::of(ui).motion.mode);
                     // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
                     let fresh = st.app.session.layout();
@@ -944,7 +951,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 }
             },
         );
-    let PagePass { app, tool_response, strip_click, caret_after, body_rect, body_view, ran, mut fix, unplaced } = page_pass;
+    let PagePass { app, tool_response, strip_click, caret_after, body_rect, body_view, ran, body_ran, mut fix, unplaced } = page_pass;
     let caret = caret_after.or(caret);
     app.canvas.page_keys = source.into_keys();
     let side = out.spacing.side as f32;
@@ -986,7 +993,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     if ran && app.canvas.shown.rect != body_rect {
         fix = ScrollFix::default();
         ui.ctx().request_repaint();
-    } else if ran && fix.go_to.is_none() {
+    } else if body_ran && !ui.ctx().will_discard() && fix.go_to.is_none() {
         app.canvas.scroll_to_caret = false;
     }
 
@@ -1063,13 +1070,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     {
         app.canvas.mini_dismissed = None;
     }
-    if ui.ctx().will_discard() {
-        return;
-    }
-    balloons::balloons(app, ui, &out, layout);
-    rulers::page_rulers(app, ui, &out, layout);
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
-    // frame's options strip, then the tool host's own request by how it was asked for.
+    // frame's options strip, then the tool host's own request by how it was asked for. Preserve any ask across a
+    // discarded pass so pointer right-clicks and strip clicks are not lost when the frame re-runs.
     let ask = app.canvas.context_request.take().or_else(|| strip_click.map(ContextAsk::AtPointer));
     let ask = ask.or_else(|| {
         let request = tool_response.as_ref()?.context?;
@@ -1078,6 +1081,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             _ => ContextAsk::AtPointer(request.at),
         })
     });
+    if ui.ctx().will_discard() {
+        app.canvas.context_request = ask;
+        return;
+    }
+    balloons::balloons(app, ui, &out, layout);
+    rulers::page_rulers(app, ui, &out, layout);
     context_menu::show(app, ui, &out.canvas.response, ask);
 }
 

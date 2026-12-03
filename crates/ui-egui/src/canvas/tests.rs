@@ -17,6 +17,47 @@ fn rest_for_tip(h: &mut H) {
 mod markup;
 mod overlays;
 
+/// A double-click in the body while editing a header closes the header and ends the gesture.
+#[test]
+fn double_clicking_body_while_editing_header_clears_drag_state() {
+    use egui::{Event, PointerButton};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    app.run("insert.header", json!({"text": "Header text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let caret = h.state_mut().session.layout().caret(&Pos::body(0, 0)).expect("body text caret");
+    let at = page_to_screen(h.state_mut(), caret.page, caret.x as f32, caret.top + caret.height * 0.5).expect("body text is on screen");
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.event(Event::PointerMoved(at));
+    for click in 0..2 {
+        h.event(button(true));
+        h.app_frame();
+        if click == 1 {
+            assert!(h.state().canvas.dragging, "the second press starts the gesture");
+            assert!(h.state().canvas.unit_drag.is_none(), "the header switch disables word dragging");
+        }
+        h.event(button(false));
+        h.app_frame();
+        if click == 0 {
+            h.app_frame();
+        }
+    }
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "the double-click closes the header");
+    assert!(!h.state().canvas.dragging, "the press/release gesture has ended");
+    assert!(h.state().canvas.column_drag.is_none(), "column drag state has ended");
+    assert!(h.state().canvas.unit_drag.is_none(), "unit drag state has ended");
+}
+
 /// #3931: while Insert › Table's grid asks for a preview the page is laid out with that
 /// table; the document, its revision and undo history stay as they were, and without a
 /// request the page is the document's own again.
@@ -2656,6 +2697,47 @@ fn typing_on_canvas_updates_layout_within_a_single_step() {
     let rendered_after = h.state().canvas.page_keys.layout.clone().expect("post-edit frame rendered page layout");
     assert!(!std::sync::Arc::ptr_eq(&rendered_before, &rendered_after), "completed frame rendered the updated layout");
     assert_eq!(rendered_len(&rendered_after), "Initial".len() + 1, "completed frame rendered the typed character without calling session.layout()");
+}
+
+/// #8116: a pointer right-click on the page canvas survives a frame discard (such as Web layout's
+/// side-gutter discard) and still opens the context menu on the repeat pass.
+#[test]
+fn right_click_survives_a_discarded_pass() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world")), Default::default());
+    app.run("view.webLayout", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 768.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| app);
+    h.run_steps(3);
+    let at = h.state().canvas.shown.pages.first().expect("page shown").rect.center();
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
+    h.run_steps(1);
+    // Force Web layout's `page_side` check to request a discard on the release pass.
+    h.state_mut().canvas.page_side = Some(999.0);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
+    h.run_steps(1);
+    assert!(h.state().canvas.context_menu_open, "right-click must still open the context menu after a discarded pass");
+}
+
+#[test]
+fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
+    let layout = app.session.layout();
+    let first = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc1 = first.doc();
+    app.canvas.page_keys = first.into_keys();
+
+    let second = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc2 = second.doc();
+    app.canvas.page_keys = second.into_keys();
+    assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
+
+    app.run("text.insert", json!({"text": " world"})).unwrap();
+    let layout2 = app.session.layout();
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None);
+    let doc3 = third.doc();
+    app.canvas.page_keys = third.into_keys();
+    assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
+    assert_eq!(doc3.plain_text(wordcraft_doc::StoryRef::Body), " worldhello");
 }
 
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small
