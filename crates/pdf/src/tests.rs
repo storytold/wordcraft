@@ -337,8 +337,8 @@ fn hostile_documents_export() {
 fn tracked_deletions_are_left_out_without_markup() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None });
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     let mut p = Paragraph::with_text("Keep ", CharProps::default());
     let n = p.len();
     p.insert_text(n, "DELETEDTEXT ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
@@ -360,8 +360,8 @@ fn markup_takes_the_track_changes_option_colours() {
     use wordcraft_doc::props::Rgb;
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None });
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     let mut p = Paragraph::with_text("Keep ", CharProps::default());
     let n = p.len();
     p.insert_text(n, "Kansas ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
@@ -411,8 +411,8 @@ fn markup_takes_the_track_changes_option_colours() {
 fn hidden_deletions_stay_out_of_markup_pdf() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None });
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     let mut p = Paragraph::with_text("Keep ", CharProps::default());
     let n = p.len();
     p.insert_text(n, "Kansas ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
@@ -440,7 +440,7 @@ fn hidden_deletions_stay_out_of_markup_pdf() {
 fn deleted_heading_text_stays_out_of_bookmarks_and_tags() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None });
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     let del = CharProps { del: Some(0), ..Default::default() };
     // "Intro SECRET Part" with "SECRET " deleted, then a heading deleted as a whole.
     let mut h = Paragraph::with_text("Intro ", CharProps::default()).styled("Heading1");
@@ -1350,6 +1350,104 @@ fn decorative_pictures_are_artifacts_not_figures() {
     }
 }
 
+/// #5534 review: a floating picture or text box in front of the text is drawn after the shaded
+/// paragraph below its anchor, so the shading doesn't cover it, but a tagged PDF still reads it
+/// (the picture's Figure, the box's paragraph) right after its anchor paragraph, not after the
+/// rest of the page.
+#[test]
+fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    // The marked content in a structure element: its ids number the content in drawing order.
+    fn marked(o: Object<'_>, out: &mut Vec<i64>) {
+        match o {
+            Object::Number(n) => out.push(n.as_i64()),
+            Object::Array(a) => a.iter::<Object>().for_each(|o| marked(o, out)),
+            Object::Dict(d) => match (d.get::<Object>(b"MCID"), d.get::<Object>(b"K")) {
+                (Some(id), _) | (None, Some(id)) => marked(id, out),
+                (None, None) => {}
+            },
+            _ => {}
+        }
+    }
+    let shaded = |text: &str| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        p.props.shading = Some(wordcraft_doc::Rgb(0xEE, 0xEE, 0xEE));
+        p
+    };
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 100.0, y: 4.0, ..Default::default() };
+    for (name, text_box, expected) in [("picture", false, ["P", "Div", "P"]), ("text box", true, ["P", "P", "P"])] {
+        let mut d = Document::new();
+        let object = if text_box {
+            let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Inside the box", CharProps::default()))]);
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 120.0,
+                h: 60.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: float.clone(),
+                story: Some(story),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            }
+        } else {
+            let media = d.add_media(red_right_half_emf(), "emf");
+            InlineObject::Image {
+                media,
+                w: 70.0,
+                h: 70.0,
+                alt: "A red square".into(),
+                float: float.clone(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            }
+        };
+        let mut first = shaded("Anchor");
+        first.insert_object(0, object, &CharProps::default()).unwrap();
+        d.body = vec![para_block(first), para_block(shaded("After"))];
+        let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+        let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+        let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+        let mut tops: Vec<Dict> = match root.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        };
+        // A document element holding them all is looked through.
+        while let [only] = tops.as_slice()
+            && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+        {
+            tops = match only.get::<Object>(b"K") {
+                Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+                Some(Object::Dict(d)) => vec![d],
+                _ => Vec::new(),
+            };
+        }
+        let read: Vec<(String, Vec<i64>)> = tops
+            .iter()
+            .map(|e| {
+                let mut ids = Vec::new();
+                if let Some(k) = e.get::<Object>(b"K") {
+                    marked(k, &mut ids);
+                }
+                (e.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default(), ids)
+            })
+            .collect();
+        let names: Vec<&str> = read.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(names, expected, "{name}: three elements: {read:?}");
+        // The second element read is the object's: it is drawn after the third, the paragraph below.
+        let (object, after) = (&read[1].1, &read[2].1);
+        assert!(
+            !object.is_empty() && !after.is_empty() && object.iter().min() > after.iter().max(),
+            "{name}: read after its anchor paragraph, drawn after the paragraph below it: {read:?}"
+        );
+    }
+}
+
 /// A row of exact height cuts its cell's lines (one clip around them): text and a picture in
 /// it are tagged as they are in a row that fits, the text as the paragraph's, the picture as a
 /// Figure with its alt text.
@@ -1845,6 +1943,8 @@ fn bookmark_destination_is_the_page_of_its_start() {
         vectors: HashMap::new(),
         tags: Vec::new(),
         tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(&d),
+        at: (0, 0),
         links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
@@ -3299,6 +3399,192 @@ fn baseline_is_the_most_shared_y() {
     assert_eq!(baseline(&[(1, 0.0, -0.0), (2, 3.0, 0.0)]), Some(0.0));
 }
 
+/// #3614: tagging separately placed pictures must not count every preceding object again.
+#[test]
+fn figure_tag_lookups_do_not_rescan_long_paragraphs() {
+    use wordcraft_doc::para::{AltText, Float, OBJ, Run};
+    use wordcraft_geom::{Rect, Spin};
+    let fixture = |n: usize| {
+        let mut d = Document::new();
+        let media = d.add_media(png(), "png");
+        let mut p = Paragraph::new();
+        // Invisible markers dominate the paragraph, not drawing or PDF compression work.
+        p.text = OBJ.to_string().repeat(16 * n);
+        p.objects = (0..16 * n).map(|_| InlineObject::BookmarkEnd { name: "absent".into() }).collect();
+        let mut items = Vec::new();
+        for i in 0..n {
+            let off = p.len();
+            p.text.push(OBJ);
+            p.objects.push(InlineObject::Image {
+                media: media.clone(),
+                w: 1.0,
+                h: 1.0,
+                alt: format!("Figure {i}"),
+                float: Float { alt: AltText { decorative: i % 2 == 0, ..Default::default() }, ..Default::default() },
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            });
+            items.push(Placed::Image {
+                rect: Rect::new(72.0, 72.0, 1.0, 1.0),
+                media: media.clone(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                story: StoryRef::Body,
+                path: DocPath::top(0),
+                off,
+                spin: Spin::default(),
+            });
+        }
+        p.runs = vec![Run { len: p.len(), props: CharProps::default() }];
+        // Reuse a real empty page to isolate PDF export from pagination cost.
+        let mut lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        lay.pages[0].items = items;
+        d.body = vec![para_block(p)];
+        (d, lay)
+    };
+    let ((small, small_lay), (big, big_lay)) = (fixture(1_000), fixture(8_000));
+    let opts = PdfOptions { compress: false, tagged: true, ..Default::default() };
+    let (t1, t8, ratio) = cost_ratio(
+        8,
+        || {
+            std::hint::black_box(export_layout(&small, &small_lay, &opts).unwrap());
+        },
+        || {
+            std::hint::black_box(export_layout(&big, &big_lay, &opts).unwrap());
+        },
+    );
+    eprintln!("figure tagging n {t1:.4}s, 8n {t8:.4}s, ratio {ratio:.2}");
+    assert!(ratio < 24.0, "8x the figures cost {ratio:.2}x CPU ({t1:.4}s -> {t8:.4}s)");
+    let raw = String::from_utf8_lossy(&export_layout(&small, &small_lay, &opts).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Alt(").count(), 500);
+    assert!(raw.contains("/Alt(Figure 1)"));
+    assert!(!raw.contains("/Alt(Figure 0)"));
+}
+
+/// The lookup key includes the story and table path; selected/repeated pages retain each alt.
+#[test]
+fn figure_tags_keep_story_paths_and_reordered_pages() {
+    use wordcraft_doc::graphic::{Graphic, GraphicKind};
+    use wordcraft_doc::para::{AltText, Float};
+    use wordcraft_doc::{Part, PartKind};
+    use wordcraft_geom::{Rect, Spin};
+    let mut d = Document::new();
+    let media = d.add_media(png(), "png");
+    let image = |alt: &str, decorative: bool| InlineObject::Image {
+        media: media.clone(),
+        w: 5.0,
+        h: 5.0,
+        alt: alt.into(),
+        float: Float { alt: AltText { decorative, ..Default::default() }, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let para = |object| {
+        let mut p = Paragraph::with_text("é", CharProps::default());
+        p.insert_object(2, object, &Default::default()).unwrap();
+        p
+    };
+    let mut lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let mut body = para(image("Body picture", false));
+    body.insert_object(body.len(), image("Decorative", true), &Default::default()).unwrap();
+    let graphic = Arc::new(Graphic { kind: GraphicKind::Diagram, ..Default::default() });
+    let mut table = Table::new(1, 1, 200.0);
+    table.rows[0].cells[0].blocks = vec![para_block(para(InlineObject::Graphic {
+        w: 5.0,
+        h: 5.0,
+        alt: "Cell diagram".into(),
+        float: Default::default(),
+        graphic: graphic.clone(),
+    }))];
+    d.body = vec![para_block(body), Arc::new(Block::Table(table))];
+    d.parts.insert(7, Part { kind: PartKind::Endnote, blocks: vec![para_block(para(image("Part picture", false)))], ..Default::default() });
+    let placed = |story, path, off| Placed::Image {
+        rect: Rect::new(72.0, 72.0, 5.0, 5.0),
+        media: media.clone(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        story,
+        path,
+        off,
+        spin: Spin::default(),
+    };
+    lay.pages[0].items = vec![
+        placed(StoryRef::Body, DocPath::top(0), 5),
+        Placed::Graphic {
+            rect: Rect::new(80.0, 72.0, 5.0, 5.0),
+            graphic,
+            story: StoryRef::Body,
+            path: DocPath(vec![1, 0, 0, 0]),
+            off: 2,
+            spin: Spin::default(),
+        },
+        placed(StoryRef::Body, DocPath::top(0), 2),
+    ];
+    let mut second = lay.pages[0].clone();
+    second.items = vec![placed(StoryRef::Part(7), DocPath::top(0), 2), placed(StoryRef::Body, DocPath::top(0), 2)];
+    lay.pages.push(second);
+    use hayro_syntax::content::ops::TypedInstruction;
+    use hayro_syntax::object::{Array, Dict, Name, String as PdfString};
+    // Read serialized structure elements rather than inferring their role from an alt string.
+    fn described<'a>(dict: Dict<'a>, out: &mut Vec<Dict<'a>>) {
+        if dict.get::<PdfString<'_>>(b"Alt").is_some() {
+            out.push(dict.clone());
+        }
+        if let Some(kids) = dict.get::<Array<'_>>(b"K") {
+            for child in kids.iter::<Dict<'_>>() {
+                described(child, out);
+            }
+        }
+    }
+    for tagged in [true, false] {
+        let bytes = export_layout(&d, &lay, &PdfOptions { tagged, compress: false, pages: Some(vec![1, 0, 1]), ..Default::default() }).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 3);
+        assert_eq!(raw.matches("/Alt(Body picture)").count(), if tagged { 3 } else { 0 });
+        assert_eq!(raw.matches("/Alt(Part picture)").count(), if tagged { 2 } else { 0 });
+        assert_eq!(raw.matches("/Alt(Cell diagram)").count(), usize::from(tagged));
+        assert!(!raw.contains("/Alt(Decorative)"));
+        let pdf = hayro_syntax::Pdf::new(bytes.clone()).unwrap();
+        let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+        let tree = catalog.get::<Dict<'_>>(b"StructTreeRoot");
+        assert_eq!(tree.is_some(), tagged);
+        let mut figures = Vec::new();
+        if let Some(tree) = tree {
+            described(tree, &mut figures);
+        }
+        let expected = [["Part picture", "Body picture"], ["Cell diagram", "Body picture"], ["Part picture", "Body picture"]];
+        for (i, page) in pdf.pages().iter().enumerate() {
+            let alts: Vec<_> = figures
+                .iter()
+                .filter(|f| f.get::<Dict<'_>>(b"Pg").as_ref() == Some(page.raw()))
+                .map(|f| {
+                    assert_eq!(f.get::<Name<'_>>(b"S").as_deref(), Some(b"Figure".as_slice()), "described image/graphic role");
+                    pdf_text_string(f.get::<PdfString<'_>>(b"Alt").unwrap().as_bytes())
+                })
+                .collect();
+            assert_eq!(alts, if tagged { expected[i].to_vec() } else { Vec::new() }, "output page {i} alt sequence");
+            let mut marked = Vec::new();
+            let mut pictures = Vec::new();
+            let mut ops = page.typed_operations();
+            while let Some(op) = ops.next() {
+                match op {
+                    TypedInstruction::BeginMarkedContent(bmc) => marked.push(bmc.0.as_ref() == b"Artifact"),
+                    TypedInstruction::BeginMarkedContentWithProperties(bdc) => marked.push(bdc.0.as_ref() == b"Artifact"),
+                    TypedInstruction::EndMarkedContent(_) => {
+                        marked.pop();
+                    }
+                    TypedInstruction::XObject(_) => pictures.push(marked.contains(&true)),
+                    _ => {}
+                }
+            }
+            // Only output page 1 has the cached decorative picture, painted before the body figure.
+            assert_eq!(pictures, vec![tagged && i == 1, false], "cached picture Artifact roles on output page {i}");
+        }
+    }
+}
+
 /// The exported PDF shows a body page reference's page and Word's error for a missing bookmark,
 /// as Word's export does, where the document stores "9" for both.
 #[test]
@@ -3422,4 +3708,83 @@ fn chart_and_equation_text_keep_their_pdf_bytes() {
     let expected: std::collections::BTreeSet<String> =
         ["B", "o", "d", "y", " ", "t", "e", "x", "R", "v", "n", "u", "2", "0", "4", "+", "1", equation_x].into_iter().map(String::from).collect();
     assert_eq!(shown, expected, "math face: {}", math_face.family);
+}
+
+#[test]
+fn tables_are_tagged_with_table_tr_th_and_td() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Head"), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text("Cell10"), Cell::with_text("Cell11")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert!(raw.contains("/S/Table") || raw.contains("/S /Table"), "missing /S /Table in:\n{raw}");
+    assert!(raw.contains("/S/TR") || raw.contains("/S /TR"), "missing /S /TR in:\n{raw}");
+    assert!(raw.contains("/S/TH") || raw.contains("/S /TH"), "missing /S /TH in:\n{raw}");
+    assert!(raw.contains("/S/TD") || raw.contains("/S /TD"), "missing /S /TD in:\n{raw}");
+    assert!(raw.contains("/Scope/Column") || raw.contains("/Scope /Column"), "missing /Scope /Column on TH");
+}
+
+/// Only the run of header rows at the top of the table are headers, as layout counts them: a
+/// header-flagged row further down is a body row, so its cells are TD and not TH.
+#[test]
+fn a_header_row_below_the_top_of_the_table_is_tagged_td() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Head"), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text("Cell10"), Cell::with_text("Cell11")], ..Default::default() };
+    let later_header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Mid"), Cell::with_text("Mid2")],
+        ..Default::default()
+    };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body, later_header], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TH"), 2, "only the top header row's cells are TH");
+    assert_eq!(count("TD"), 4, "the body row and the later header row are TD");
+}
+
+/// A blank cell still gets its TD or TH, so a filled cell after it keeps its column.
+#[test]
+fn blank_table_cells_keep_their_td_and_th() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text(""), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text(""), Cell::with_text("Cell11")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TH"), 2, "both header cells, including the blank one");
+    assert_eq!(count("TD"), 2, "both body cells, including the blank one");
+}
+
+/// A row whose cells are all blank is still a row: its TR and its cells are in the tree.
+#[test]
+fn an_all_blank_row_keeps_its_cells() {
+    use wordcraft_doc::{Cell, Row, Table};
+    let mut d = Document::from_text("A table.");
+    let blank = Row { cells: vec![Cell::with_text(""), Cell::with_text("")], ..Default::default() };
+    let filled = Row { cells: vec![Cell::with_text("A"), Cell::with_text("B")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![blank, filled], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TR"), 2, "both rows, including the all-blank one");
+    assert_eq!(count("TD"), 4, "every body cell");
 }

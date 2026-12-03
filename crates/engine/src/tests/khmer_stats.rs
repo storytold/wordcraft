@@ -48,10 +48,7 @@ fn khmer_word_counts_ignore_width_formatting_and_justification() {
 
 #[test]
 fn khmer_word_counts_reach_fields_and_saved_docx_metadata() {
-    use std::{
-        io::{Cursor, Read},
-        sync::Arc,
-    };
+    use std::sync::Arc;
     use wordcraft_doc::{Block, CharProps, InlineObject, Paragraph, PartKind, StoryRef};
     let n = if wordcraft_proof::khmer::data_available() { 4 } else { 1 };
     let mut doc = Document::from_text(PHRASE);
@@ -71,9 +68,8 @@ fn khmer_word_counts_reach_fields_and_saved_docx_metadata() {
     let obj = &s.doc.para(StoryRef::Part(id), &path).unwrap().objects[0];
     assert!(matches!(obj, InlineObject::Field { result, .. } if result == &n.to_string()));
     let bytes = wordcraft_docx::write(&s.doc).unwrap();
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    let mut xml = String::new();
-    zip.by_name("docProps/app.xml").unwrap().read_to_string(&mut xml).unwrap();
+    let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let xml = String::from_utf8(zip.read("docProps/app.xml", 16 << 20).unwrap().unwrap()).unwrap();
     assert!(xml.contains(&format!("<Words>{n}</Words>")), "{xml}");
 }
 

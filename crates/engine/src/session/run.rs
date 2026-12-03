@@ -29,6 +29,8 @@ struct ElsewhereContext {
     default_language_before: Option<String>,
     pending_application_change_before: bool,
     wrap_before: Option<WrapSnapshot>,
+    /// The tracked move the command would have dropped, put back when it fails.
+    move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
 struct WrapSnapshot {
@@ -73,12 +75,17 @@ impl Session {
     }
 
     fn leave_math_for_command(&mut self, id: &str) {
+        self.math_left = false;
         if self.math.is_some()
-            && (id.starts_with("text.") || id.starts_with("caret.") || id.starts_with("select.") || id.starts_with("edit.paste"))
+            && (id.starts_with("text.")
+                || id.starts_with("caret.")
+                || id.starts_with("select.")
+                || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
             && let Some(m) = self.math.take()
         {
             let off = m.at.off + wordcraft_doc::para::OBJ.len_utf8();
             self.sel = Selection::caret(Pos { off, ..m.at });
+            self.math_left = true;
         }
     }
 
@@ -258,7 +265,9 @@ impl Session {
         } else if spec.id.starts_with("caret.") {
             self.typing_open = false;
         }
-        // Only the paste right after a tracked cut makes it a move.
+        // Only the paste right after a tracked cut makes it a move. A command that fails
+        // changed nothing, so the move it would have dropped is put back (below).
+        let move_before = self.pending_move.clone();
         if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
         {
             self.pending_move = None;
@@ -284,7 +293,16 @@ impl Session {
         };
         if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
             return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, wrap_before },
+                ElsewhereContext {
+                    home,
+                    mark,
+                    before_doc,
+                    blocks_before,
+                    default_language_before,
+                    pending_application_change_before,
+                    wrap_before,
+                    move_before,
+                },
                 result,
             );
         }
@@ -350,6 +368,9 @@ impl Session {
                         self.join_anchor = false;
                     }
                 }
+                // The command failed, so the tracked move it would have dropped is still there:
+                // the paste after it is a move, as it was before the command.
+                self.pending_move = move_before;
                 if let Some(dirty) = dirty_before {
                     self.dirty = dirty;
                 }
@@ -535,8 +556,16 @@ impl Session {
     /// as it was (opening a document is no edit to undo there). Failed: the documents the command opened close again and the first document is
     /// active and as it was.
     fn finish_elsewhere(&mut self, context: ElsewhereContext, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
-        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, wrap_before } =
-            context;
+        let ElsewhereContext {
+            home,
+            mark,
+            before_doc,
+            blocks_before,
+            default_language_before,
+            pending_application_change_before,
+            wrap_before,
+            move_before,
+        } = context;
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
         match &result {
@@ -568,6 +597,9 @@ impl Session {
                         self.undo_evicted = ev;
                         self.column = c;
                     }
+                    // The command failed, so the tracked move it would have dropped is still
+                    // there: the paste after it is a move, as it was before the command.
+                    self.pending_move = move_before;
                 }
                 if let Some(b) = blocks_before {
                     self.building_blocks = b;

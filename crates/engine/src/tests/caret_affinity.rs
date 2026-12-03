@@ -5,7 +5,7 @@ use super::{dictionaries_turn, run};
 // affinity. Keep these geometry assertions in one dictionary generation.
 use crate::Session;
 use serde_json::json;
-use wordcraft_doc::Pos;
+use wordcraft_doc::{Pos, StoryRef};
 
 /// A Khmer paragraph long enough to wrap, and the first place a line wraps into the next with no
 /// space between (the offset after the line's last syllable, the next line's first).
@@ -370,7 +370,7 @@ fn ending_typing_refreshes_proofing_without_losing_dictionary_wrap_affinity() {
 }
 
 #[test]
-fn clamped_print_page_movement_preserves_both_selection_and_affinity() {
+fn print_page_movement_from_a_dictionary_wrap_reaches_story_boundaries() {
     let _dictionaries = dictionaries_turn();
     if !wordcraft_proof::khmer::data_available() {
         return;
@@ -379,14 +379,17 @@ fn clamped_print_page_movement_preserves_both_selection_and_affinity() {
     let layout = s.layout();
     assert_eq!(layout.pages.len(), 1);
     let end = layout.caret_at_line_end(&Pos::body(0, wrap), 0).unwrap();
-    for command in ["caret.pageUp", "caret.pageDown"] {
+    // Printed-page navigation reaches the story's ends even from the end-side of a dictionary wrap.
+    for (command, target) in [("caret.pageUp", s.doc.start_of(StoryRef::Body)), ("caret.pageDown", s.doc.end_of(StoryRef::Body))] {
         for extend in [false, true] {
             run(&mut s, "caret.set", json!({"pos": Pos::body(0, wrap), "page": end.page, "y": end.top + end.height / 2.0}));
-            let before = s.sel.clone();
+            let anchor = s.sel.anchor.clone();
             run(&mut s, command, json!({"extend": extend}));
+            assert_eq!(s.sel.focus, target, "{command}, extend={extend}");
+            assert_eq!(s.sel.anchor, if extend { anchor } else { target.clone() });
+            assert_eq!(s.line_end, None, "a real move clears the former wrap side");
             let current = s.layout();
-            assert_eq!(s.sel, before);
-            assert_eq!(s.caret_geometry(&current, &s.sel.focus), Some(end), "{command}, extend={extend}");
+            assert_eq!(s.caret_geometry(&current, &target), current.caret_on(&target, 0));
         }
     }
 }
