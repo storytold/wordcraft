@@ -305,6 +305,11 @@ fn header_split(mut all: Vec<Vec<String>>, headers: bool) -> Result<(Vec<String>
         (1..=width).map(|i| format!("Column {i}")).collect()
     };
     all.truncate(MAX_RECORDS);
+    // Every record is padded to the fields, so a wide header over many short records costs
+    // its records times its fields, even when the file holds few values (a spreadsheet).
+    if all.len().saturating_mul(fields.len()) > MAX_CELLS {
+        return Err(CmdError::Failed(format!("the recipient list can't have more than {MAX_CELLS} cells (its records times its fields)")));
+    }
     for r in &mut all {
         r.resize(fields.len(), String::new());
     }
