@@ -3465,11 +3465,11 @@ fn autocorrect_capitalisation_follows_turkic_case_mapping() {
 fn change_case_follows_turkic_case_mapping() {
     for tag in ["tr-TR", "az-AZ", "crh"] {
         for (mode, input, want) in [
-            ("upper", "istanbul", "İSTANBUL"),
-            ("lower", "IŞIK", "ışık"),
-            ("title", "istanbul güzel", "İstanbul Güzel"),
-            ("sentence", "istanbul. izmir", "İstanbul. İzmir"),
-            ("toggle", "iI", "İı"),
+            ("upper", "istanbul ışık", "İSTANBUL IŞIK"),
+            ("lower", "İSTANBUL IŞIK", "istanbul ışık"),
+            ("title", "istanbul ışık", "İstanbul Işık"),
+            ("sentence", "istanbul. izmir. ışık.", "İstanbul. İzmir. Işık."),
+            ("toggle", "iIİı", "İıiI"),
         ] {
             let mut s = s();
             run(&mut s, "review.language", json!({"lang": tag, "default": true}));
@@ -3486,17 +3486,20 @@ fn change_case_follows_turkic_case_mapping() {
     run(&mut s, "format.changeCase", json!({"mode": "title"}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Istanbul", "en-US");
     // Mixed runs: each run's own language decides.
-    let mut s = self::s();
-    run(&mut s, "text.insert", json!({"text": "IŞIK IŞIK", "raw": true}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 5), "extend": true}));
-    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 11), "extend": true}));
-    run(&mut s, "review.language", json!({"lang": "en-US"}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "ışık işik", "mixed runs");
+    for (mode, first, second, want) in [
+        ("lower", "IŞIK ", "IŞIK", "ışık işik"),
+        ("title", "istanbul ", "istanbul", "İstanbul Istanbul"),
+        ("upper", "istanbul ", "istanbul", "İSTANBUL ISTANBUL"),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+        run(&mut s, "text.insert", json!({"text": first, "raw": true}));
+        run(&mut s, "review.language", json!({"lang": "en-US"}));
+        run(&mut s, "text.insert", json!({"text": second, "raw": true}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "format.changeCase", json!({"mode": mode}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want, "mixed runs {mode}");
+    }
 }
 
 // Spelling as you type (#1552): the word being typed gets no red squiggle until the caret leaves
