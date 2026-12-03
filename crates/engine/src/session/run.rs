@@ -27,16 +27,23 @@ struct ElsewhereContext {
     blocks_before: Option<std::collections::BTreeMap<String, Fragment>>,
     default_language_before: Option<String>,
     pending_application_change_before: bool,
+    /// The tracked move the command would have dropped, put back when it fails.
+    move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
+        self.math_left = false;
         if self.math.is_some()
-            && (id.starts_with("text.") || id.starts_with("caret.") || id.starts_with("select.") || id.starts_with("edit.paste"))
+            && (id.starts_with("text.")
+                || id.starts_with("caret.")
+                || id.starts_with("select.")
+                || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
             && let Some(m) = self.math.take()
         {
             let off = m.at.off + wordcraft_doc::para::OBJ.len_utf8();
             self.sel = Selection::caret(Pos { off, ..m.at });
+            self.math_left = true;
         }
     }
 
@@ -70,7 +77,22 @@ impl Session {
         {
             crate::cmd::md_source::before_command(self, id, mutates)?;
         }
-        self.run_command(id, params)
+        // Formatting Backspace carried over is for typing where the character was deleted: a
+        // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
+        self.drop_stale_carried();
+        let carried_before = self.pending_at.clone().map(|at| (self.pending.clone(), at));
+        // The formatting waiting at the caret is not part of the document snapshot a failed
+        // command is rolled back to: put it back here, so a refused edit (a Backspace into a
+        // locked content control) leaves it as it was.
+        let document_before = self.document_id;
+        let waiting_before = (self.pending.clone(), self.pending_at.clone());
+        let result = self.run_command(id, params);
+        if result.is_ok() {
+            self.settle_carried(carried_before);
+        } else if self.document_id == document_before {
+            (self.pending, self.pending_at) = waiting_before;
+        }
+        result
     }
 
     /// Dispatches `id` through the command registry with transactional rollback on failure,
@@ -196,7 +218,9 @@ impl Session {
         } else if spec.id.starts_with("caret.") {
             self.typing_open = false;
         }
-        // Only the paste right after a tracked cut makes it a move.
+        // Only the paste right after a tracked cut makes it a move. A command that fails
+        // changed nothing, so the move it would have dropped is put back (below).
+        let move_before = self.pending_move.clone();
         if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
         {
             self.pending_move = None;
@@ -222,7 +246,7 @@ impl Session {
         };
         if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
             return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before },
+                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
                 result,
             );
         }
@@ -287,6 +311,9 @@ impl Session {
                         self.join_anchor = false;
                     }
                 }
+                // The command failed, so the tracked move it would have dropped is still there:
+                // the paste after it is a move, as it was before the command.
+                self.pending_move = move_before;
                 if let Some(dirty) = dirty_before {
                     self.dirty = dirty;
                 }
@@ -300,6 +327,19 @@ impl Session {
             }
         }
         result
+    }
+
+    /// After a command, formatting Backspace carried over stays only where typing would use it
+    /// (#6518). One the command left alone is dropped if the caret is elsewhere now (a paste,
+    /// Find, Go To); one it changed (Bold, a hyperlink's end) is for the caret it left.
+    fn settle_carried(&mut self, before: Option<(Option<CharProps>, Pos)>) {
+        if let Some((pending, at)) = before
+            && self.pending_at.as_ref() == Some(&at)
+            && self.pending != pending
+        {
+            self.pending_at = Some(self.sel.focus.clone());
+        }
+        self.drop_stale_carried();
     }
 
     fn finish_success(&mut self, context: SuccessContext<'_>) {
@@ -415,7 +455,22 @@ impl Session {
         crate::cmd::outline::after_command(self, sel_before, self.rev != rev_before);
         // Extra selected objects last until something else is edited or selected; formatting
         // them keeps them selected, as in Word.
-        if !matches!(id, "select.addObject" | "arrange.ungroup" | "shape.fill" | "shape.effects") && (spec.mutates || self.sel != *sel_before) {
+        let keeps_multi_select = matches!(id, "select.addObject" | "arrange.ungroup")
+            || (self.sel == *sel_before
+                && matches!(
+                    id,
+                    "shape.fill"
+                        | "shape.effects"
+                        | "shape.outline"
+                        | "shape.size"
+                        | "shape.rotation"
+                        | "picture.size"
+                        | "arrange.rotate"
+                        | "arrange.rotation"
+                        | "shape.alignText"
+                        | "shape.textDirection"
+                ));
+        if !keeps_multi_select && (spec.mutates || self.sel != *sel_before) {
             self.also_selected.clear();
         }
         // A canvas member stays picked while its canvas does and nothing else is selected.
@@ -437,7 +492,8 @@ impl Session {
     /// as it was (opening a document is no edit to undo there). Failed: the documents the command opened close again and the first document is
     /// active and as it was.
     fn finish_elsewhere(&mut self, context: ElsewhereContext, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
-        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before } = context;
+        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before } =
+            context;
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
         match &result {
@@ -469,6 +525,9 @@ impl Session {
                         self.undo_evicted = ev;
                         self.column = c;
                     }
+                    // The command failed, so the tracked move it would have dropped is still
+                    // there: the paste after it is a move, as it was before the command.
+                    self.pending_move = move_before;
                 }
                 if let Some(b) = blocks_before {
                     self.building_blocks = b;
