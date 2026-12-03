@@ -379,13 +379,13 @@ fn native_print_scales_to_the_chosen_paper() {
 fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
     let fake = Fake::accepting();
     let mut app = app_over(&fake);
-    app.services.print_papers = Some(|queue| {
-        let (size, media) = match queue {
-            "Queue" => ((421.0, 639.0), Some("custom_vendor_421x639".into())),
-            "Another queue" => ((425.0, 650.0), None),
-            _ => return Vec::new(),
-        };
-        vec![PrintPaper { name: "Special form".into(), size, media }]
+    app.services.print_papers = Some(|queue| match queue {
+        "Queue" => vec![
+            PrintPaper { name: "Plain stock".into(), size: (421.0, 639.0), media: Some("plain_vendor_421x639".into()) },
+            PrintPaper { name: "Borderless stock".into(), size: (421.0, 639.0), media: Some("borderless_vendor_421x639".into()) },
+        ],
+        "Another queue" => vec![PrintPaper { name: "Special form".into(), size: (425.0, 650.0), media: None }],
+        _ => Vec::new(),
     });
     app.run("text.insert", json!({"text": "The document keeps its own paper"})).unwrap();
     let paper = (app.session.doc.last_section.page_w, app.session.doc.last_section.page_h);
@@ -405,7 +405,17 @@ fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
     app.run("ui.printPage", json!({"paper": first})).unwrap();
     app.run("ui.printSubmit", json!({"paper": first})).unwrap();
     assert!(String::from_utf8_lossy(&fake.last_pdf()).contains("/MediaBox[0 0 421 639]"));
-    assert!(fake.last_options().contains(&("media".into(), "custom_vendor_421x639".into())));
+    assert!(fake.last_options().contains(&("media".into(), "plain_vendor_421x639".into())));
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    let catalog = page_of(&mut app);
+    assert_eq!(catalog["printerPapers"][1]["name"], "Borderless stock");
+    let borderless = catalog["printerPapers"][1]["id"].as_str().unwrap();
+    assert_ne!(borderless, first);
+    app.run("ui.printSubmit", json!({"paper": borderless})).unwrap();
+    assert!(String::from_utf8_lossy(&fake.last_pdf()).contains("/MediaBox[0 0 421 639]"));
+    assert!(fake.last_options().contains(&("media".into(), "borderless_vendor_421x639".into())));
     app.printing.poll(&egui::Context::default());
     app.poll_printing(&egui::Context::default());
 
@@ -415,7 +425,7 @@ fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
     let second = wait_for_form(&mut app);
     assert_ne!(first, second);
     assert!(app.run("ui.printSubmit", json!({"paper": first})).is_err());
-    assert_eq!(fake.jobs(), 1, "a form from the previous queue cannot submit");
+    assert_eq!(fake.jobs(), 2, "a form from the previous queue cannot submit");
     app.run("ui.printSubmit", json!({"paper": second})).unwrap();
     let sent = fake.sent.lock().unwrap();
     let (bytes, job) = sent.last().unwrap();
