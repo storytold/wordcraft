@@ -875,6 +875,70 @@ fn a_roman_page_number_in_the_footer_stays_roman_with_the_page_count_in_the_body
 }
 
 #[test]
+fn a_multiple_spaced_lines_leading_may_run_past_a_footer_above_the_margin() {
+    // A footer reaching above the bottom margin: Word lets the leading of the page's last
+    // 1.5-spaced line run past its top as into the margin, only the text has to fit, whatever the
+    // footer holds. Word for Mac and Windows, a 1.5-spaced 12pt line pushed down by half a point:
+    // it stays while its text ends above the footer (up to 0.4pt above), with a one-line
+    // page-number footer above the margin by 6.6pt and by 28pt, with a four-line footer, and with
+    // an empty exact-height 120pt paragraph. Also when the footer is the first page's own (a title
+    // page footer, the other pages' footer short): the first page's footer counts there.
+    use wordcraft_doc::props::LineSpacing;
+    // (footer lines, their text, the title page's own footer, footer distance from the page bottom)
+    let cases: [(usize, &str, bool, Option<f32>); 4] =
+        [(1, "", false, None), (1, "", true, None), (1, "7", false, Some(72.0)), (4, "Footer line", false, None)];
+    for (lines, text, first, from_bottom) in cases {
+        let mut past_footer = 0;
+        for shift in (0..28).step_by(2) {
+            let mut d = Document::from_text(&"Several words wrap onto many lines of a long paragraph. ".repeat(60));
+            if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(0).map(Arc::make_mut) {
+                p.props.line_spacing = Some(LineSpacing::Multiple(1.5));
+                p.props.space_before = Some(shift as f32);
+                p.props.widow_control = Some(false);
+            }
+            let foot_paras = (0..lines)
+                .map(|_| {
+                    let mut f = Paragraph::with_text(text, Default::default());
+                    if text.is_empty() {
+                        f.props.line_spacing = Some(LineSpacing::Exactly(120.0));
+                    }
+                    para_block(f)
+                })
+                .collect();
+            let id = d.add_part(PartKind::Footer, foot_paras);
+            if let Some(f) = from_bottom {
+                d.last_section.footer = f;
+            }
+            if first {
+                d.last_section.title_page = true;
+                d.last_section.footers.first = Some(id);
+            } else {
+                d.last_section.footers.default = Some(id);
+            }
+            let l = lay(&d);
+            let foot = l.pages[0].body.bottom();
+            let what = format!("footer of {lines} x {text:?}, shift {shift}");
+            assert!(foot < d.last_section.page_h - d.last_section.margin_bottom - 1.0, "{what}: the footer reaches above the margin: {foot}");
+            let Some(Placed::Lines { y, para, l0, l1, .. }) =
+                l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { story: StoryRef::Body, .. }))
+            else {
+                panic!("{what}: no body lines on page 1")
+            };
+            let (first, last, next) = (&para.lines[*l0], &para.lines[*l1 - 1], &para.lines[*l1]);
+            let top = y + last.top - first.top;
+            let text_end = top + (last.baseline - last.top) + last.text_desc;
+            assert!(text_end <= foot + 0.01, "{what}: the last line's text ends at {text_end}, below the footer at {foot}");
+            let next_text_end = top + last.height + (next.baseline - next.top) + next.text_desc;
+            assert!(next_text_end > foot + 0.01, "{what}: the next line's text would end at {next_text_end}, above the footer at {foot}");
+            if top + last.height > foot + 0.01 {
+                past_footer += 1;
+            }
+        }
+        assert!(past_footer > 0, "footer of {lines} x {text:?}: some shift should leave the last line's leading past the footer");
+    }
+}
+
+#[test]
 fn a_page_ends_when_a_multiple_spaced_lines_text_no_longer_fits() {
     // Multiple spacing puts its extra leading below the text, and Word lets that leading of a
     // page's last line run into the bottom margin: a multiple-spaced line stays on the page while

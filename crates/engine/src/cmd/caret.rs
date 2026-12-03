@@ -1,7 +1,9 @@
 //! Caret movement and selection.
 
 use serde_json::Value;
-use wordcraft_doc::{Paragraph, Pos, StoryRef};
+use wordcraft_doc::math_edit::MathPos;
+use wordcraft_doc::para::OBJ;
+use wordcraft_doc::{InlineObject, Paragraph, Pos, StoryRef};
 use wordcraft_layout::ViewMode;
 
 use super::{parse_pos, sel_result};
@@ -119,7 +121,30 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     if bidi_para(s) {
         return visual_lr(s, v, is_left);
     }
+    if !extend(v)
+        && !s.math_left
+        && let Some(r) = into_equation(s, is_left)
+    {
+        return r;
+    }
     mv(s, v, if is_left { left } else { right })
+}
+
+/// Left/Right onto an equation opens it, at its end from the right and at its start from the
+/// left, as in Word (#4138). Leaving it puts the caret on the far side, so the same arrow then
+/// moves on instead of going back in. A caret.left/right that itself left an equation (sent
+/// while editing one) moves on too.
+fn into_equation(s: &mut Session, is_left: bool) -> Option<CmdResult> {
+    let f = s.sel.focus.clone();
+    let off = if is_left { f.off.checked_sub(OBJ.len_utf8())? } else { f.off };
+    let para = s.doc.para_at(&f)?;
+    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (!s.view.show_markup && para.props_of_char(off).del.is_some()) {
+        return None;
+    }
+    s.sel = Selection::caret(Pos { off, ..f });
+    s.goal_x = None;
+    s.pending = None;
+    Some(super::equation::edit_at(s, (!is_left).then(MathPos::default)))
 }
 
 /// Left/Right in bidirectional text: one caret position to the left or right on the screen.
@@ -152,22 +177,29 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
 
 /// The two ends of a hidden deletion share a caret position. Cross the hidden
 /// span before taking the normal grapheme step, including adjacent deletions.
-fn hidden_deletion_edge(para: &Paragraph, mut off: usize, is_left: bool) -> usize {
-    let deleted = para.deleted_ranges();
-    if is_left {
-        for range in deleted.into_iter().rev() {
-            if range.start < off && off <= range.end {
-                off = range.start;
-            }
-        }
+fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool) -> usize {
+    // At a run boundary, inspect the byte on the side the caret is moving toward.
+    let Some(byte) = off.checked_sub(usize::from(is_left)).filter(|&byte| byte < para.len()) else { return off };
+    // Runs store lengths, so find the containing run from the nearer end of the paragraph.
+    let found = if byte < para.len() / 2 {
+        para.run_ranges().enumerate().find_map(|(i, (range, _))| range.contains(&byte).then_some((i, range)))
     } else {
-        for range in deleted {
-            if range.contains(&off) {
-                off = range.end;
-            }
-        }
+        let mut end = para.len();
+        para.runs.iter().enumerate().rev().find_map(|(i, run)| {
+            let range = end - run.len..end;
+            end = range.start;
+            range.contains(&byte).then_some((i, range))
+        })
+    };
+    let Some((i, range)) = found else { return off };
+    if para.runs[i].props.del.is_none() {
+        return off;
     }
-    off
+    if is_left {
+        range.start - para.runs[..i].iter().rev().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
+    } else {
+        range.end + para.runs[i + 1..].iter().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
+    }
 }
 
 fn left(s: &mut Session, p: &Pos) -> Pos {
@@ -301,7 +333,11 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     }
     let Some(c) = l.caret_on(&from, s.page_hint) else { return sel_result(s) };
     let np = if dir < 0 { c.page.saturating_sub(1) } else { (c.page + 1).min(l.pages.len().saturating_sub(1)) };
-    let to = l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from);
+    let to = if np == c.page {
+        if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
+    } else {
+        l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
+    };
     s.page_hint = np;
     apply(s, to, ext);
     sel_result(s)
