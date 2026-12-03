@@ -6502,3 +6502,300 @@ fn dml_coordinate_integer_schema_bounds_warn_without_failing() {
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{attr}/{raw}: {finding:?}");
     }
 }
+
+#[test]
+fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
+    let shape = |radius: &str| {
+        format!(
+            r#"<w:drawing><wp:inline><wp:extent cx="100" cy="100"/><wp:docPr id="1" name="Shape"/>
+            <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+            <wps:wsp><wps:spPr><a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom></wps:spPr><wps:bodyPr/></wps:wsp>
+            </a:graphicData></a:graphic></wp:inline></w:drawing>"#
+        )
+    };
+    let ok = shape("407");
+    let bad = shape("407.666666666667");
+    let run_mc = |body: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            document_xml(&format!(
+                r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                        xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                        xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"
+                        xmlns:sw="http://purl.oclc.org/ooxml/wordprocessingml/main"
+                        xmlns:foreign="urn:example:foreign"
+                        xmlns:spoof1="http://schemas.openxmlformats.org.evil.example/ns"
+                        xmlns:spoof2="http://schemas.microsoft.com/office-fake/ns"
+                        xmlns:spoof3="http://purl.oclc.org/ooxml-fake/ns"><w:r>{body}</w:r></w:p>"#
+            )),
+        );
+        validate(&doc)
+    };
+
+    // Contexts where Word OPENS (unselected branch): Warning / Observed only, no Error, Verdict::Pass.
+    for (label, body) in [
+        (
+            "fallback-only-bad with satisfiable Choice",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "fallback-only-bad with empty satisfiable Choice",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "fallback-only-bad with no-Requires Choice",
+            format!(r#"<mc:AlternateContent><mc:Choice>{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "fallback-only-bad with Strict-URI Choice Requires",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "fallback-only-bad with prefix declared on Choice itself",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice xmlns:localwps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="localwps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "second Choice bad after satisfiable first Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unselected foreign Choice bad while Fallback valid",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "nested: selected outer Choice, unselected inner Fallback",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Choice Requires="w14">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "nested: unselected outer Fallback, selected inner Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "nested: unselected second outer Choice, selected inner Fallback",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14"><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice></mc:AlternateContent>"#
+            ),
+        ),
+    ] {
+        let report = run_mc(&body);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        for attr in ["wR", "hR"] {
+            let Some(finding) = dml.iter().find(|f| f.message.contains(attr)) else {
+                panic!("{label}: missing {attr}: {dml:?}");
+            };
+            assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::Observed), "{label}/{attr}: {finding:?}");
+        }
+    }
+
+    // Contexts where Word REFUSES (selected branch): Error / Observed, Verdict::Fail.
+    for (label, body) in [
+        (
+            "selected first Choice bad",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "selected Choice with no Requires bad",
+            format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "selected Choice with multi-prefix known Requires bad",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "second Choice selected after foreign first Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "Fallback bad with only foreign-namespace Choice",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "Fallback bad with mixed known+foreign Requires Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "Fallback bad with spoofed OOXML-like namespace URIs",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="spoof1">{ok}</mc:Choice><mc:Choice Requires="spoof2">{ok}</mc:Choice><mc:Choice Requires="spoof3">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "Fallback bad with undeclared Requires prefix",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="undeclared">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "nested: selected outer Choice and selected inner Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "nested: selected outer Fallback and selected inner Fallback",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+    ] {
+        let report = run_mc(&body);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        for attr in ["wR", "hR"] {
+            let Some(finding) = dml.iter().find(|f| f.message.contains(attr)) else {
+                panic!("{label}: missing {attr}: {dml:?}");
+            };
+            assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{label}/{attr}: {finding:?}");
+        }
+    }
+
+    // Strict parts (root element namespace under http://purl.oclc.org/ooxml/...) emit
+    // Warning / Observed for measured fractional radii (never Error), while unmeasured sibling
+    // attributes in the same Strict part still emit Warning / MsDocumented.
+    let strict_chart = r#"<?xml version="1.0" encoding="UTF-8"?>
+<c:chartSpace xmlns:c="http://purl.oclc.org/ooxml/drawingml/chart"
+              xmlns:a="http://purl.oclc.org/ooxml/drawingml/main"
+              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+              xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <mc:AlternateContent>
+    <mc:Choice Requires="wps">
+      <a:custGeom><a:pathLst><a:path w="100" h="100">
+        <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+        <a:arcTo wR="407.666666666667" hR="407.666666666667" stAng="8.5" swAng="cd4"/>
+      </a:path></a:pathLst></a:custGeom>
+    </mc:Choice>
+    <mc:Fallback/>
+  </mc:AlternateContent>
+</c:chartSpace>"#;
+    let strict_hdr = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:hdr xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <w:p><w:r>
+    <a:custGeom><a:pathLst><a:path w="100" h="100">
+      <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+      <a:arcTo wR="407.666666666667" hR="407.666666666667" stAng="0" swAng="cd4"/>
+    </a:path></a:pathLst></a:custGeom>
+  </w:r></w:p>
+</w:hdr>"#;
+    let mut strict_parts_doc = Doc::minimal();
+    strict_parts_doc.set("word/charts/chart1.xml", strict_chart);
+    strict_parts_doc.set("word/header1.xml", strict_hdr);
+    let strict_parts_report = validate(&strict_parts_doc);
+    assert_eq!(strict_parts_report.verdict, Verdict::Pass, "{:?}", strict_parts_report.findings);
+    let strict_dml: Vec<_> = strict_parts_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(strict_dml.len(), 5, "{strict_dml:?}");
+    assert!(strict_dml.iter().all(|f| f.severity == Severity::Warning), "Strict parts must never Error: {strict_dml:?}");
+    for (part, attr, want_evidence) in [
+        ("word/charts/chart1.xml", "arcTo attribute wR", Evidence::Observed),
+        ("word/charts/chart1.xml", "arcTo attribute hR", Evidence::Observed),
+        ("word/charts/chart1.xml", "arcTo attribute stAng", Evidence::MsDocumented),
+        ("word/header1.xml", "arcTo attribute wR", Evidence::Observed),
+        ("word/header1.xml", "arcTo attribute hR", Evidence::Observed),
+    ] {
+        let Some(finding) = strict_dml.iter().find(|f| f.part.as_deref() == Some(part) && f.message.contains(attr)) else {
+            panic!("missing {part}/{attr}: {strict_dml:?}");
+        };
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, want_evidence), "{part}/{attr}: {finding:?}");
+    }
+
+    // Full Strict package (conformance="strict" + Strict officeDocument relationship) never Fails.
+    let mut strict_pkg = Doc::minimal();
+    strict_pkg.set(
+        "_rels/.rels",
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+    );
+    strict_pkg.set(
+        "word/document.xml",
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"
+            xmlns:a="http://purl.oclc.org/ooxml/drawingml/main"
+            conformance="strict">
+  <w:body><w:p><w:r>
+    <a:custGeom><a:pathLst><a:path w="100" h="100">
+      <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+      <a:arcTo wR="407.666666666667" hR="407.666666666667" stAng="0" swAng="cd4"/>
+    </a:path></a:pathLst></a:custGeom>
+  </w:r></w:p></w:body>
+</w:document>"#,
+    );
+    let strict_pkg_report = validate(&strict_pkg);
+    assert_ne!(strict_pkg_report.verdict, Verdict::Fail, "{strict_pkg_report:?}");
+    assert!(!strict_pkg_report.findings.iter().any(|f| f.severity == Severity::Error), "{:?}", strict_pkg_report.findings);
+}
+
+#[test]
+fn dml_coordinate_signature_8_corpus_shape_fails_and_integer_twin_passes() {
+    // Regression fixture matching the corpus signature-8 shape (d60c276dc845):
+    // a wps custom-geometry shape inside mc:AlternateContent / selected mc:Choice Requires="wps"
+    // with four a:arcTo elements carrying fractional wR/hR radii and a VML mc:Fallback.
+    let build = |radius: &str| {
+        let mut doc = Doc::minimal();
+        doc.set(
+            "word/document.xml",
+            document_xml(&format!(
+                r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                        xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                        xmlns:v="urn:schemas-microsoft-com:vml">
+                  <w:r>
+                    <mc:AlternateContent>
+                      <mc:Choice Requires="wps">
+                        <w:drawing><wp:inline><wp:extent cx="100000" cy="100000"/><wp:docPr id="1" name="RoundedBox"/>
+                          <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+                            <wps:wsp><wps:spPr>
+                              <a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/>
+                                <a:pathLst><a:path w="21600" h="21600">
+                                  <a:moveTo><a:pt x="408" y="0"/></a:moveTo>
+                                  <a:lnTo><a:pt x="21192" y="0"/></a:lnTo>
+                                  <a:arcTo wR="{radius}" hR="{radius}" stAng="16200000" swAng="5400000"/>
+                                  <a:lnTo><a:pt x="21600" y="21192"/></a:lnTo>
+                                  <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="5400000"/>
+                                  <a:lnTo><a:pt x="408" y="21600"/></a:lnTo>
+                                  <a:arcTo wR="{radius}" hR="{radius}" stAng="5400000" swAng="5400000"/>
+                                  <a:lnTo><a:pt x="0" y="408"/></a:lnTo>
+                                  <a:arcTo wR="{radius}" hR="{radius}" stAng="10800000" swAng="5400000"/>
+                                  <a:close/>
+                                </a:path></a:pathLst>
+                              </a:custGeom>
+                            </wps:spPr><wps:bodyPr/></wps:wsp>
+                          </a:graphicData></a:graphic>
+                        </wp:inline></w:drawing>
+                      </mc:Choice>
+                      <mc:Fallback>
+                        <w:pict><v:roundrect style="width:10pt;height:10pt"/></w:pict>
+                      </mc:Fallback>
+                    </mc:AlternateContent>
+                  </w:r>
+                </w:p>"#
+            )),
+        );
+        validate(&doc)
+    };
+
+    let failing = build("407.666666666667");
+    assert_eq!(failing.verdict, Verdict::Fail, "{:?}", failing.findings);
+    let dml: Vec<_> = failing.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(dml.len(), 8, "four arcTo elements x (wR, hR) = 8 findings: {dml:?}");
+    assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{dml:?}");
+
+    let passing = build("407");
+    assert_eq!(passing.verdict, Verdict::Pass, "{:?}", passing.findings);
+    assert!(passing.findings.is_empty(), "{:?}", passing.findings);
+}

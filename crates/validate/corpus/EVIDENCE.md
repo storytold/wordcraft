@@ -334,13 +334,33 @@ Follow-up probes derived from `d60c276dc845` (whose only decimals are the eight
 | Zero fraction | `407.0` | REFUSES |
 | Strict-namespace `arcTo` (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package | — | REFUSES |
 
+Context probes derived from `d60c276dc845` (one variable per probe; controls: original refuses, integer opens) were measured in **Word for Mac 16.114.4**:
+
+| Context | Fractional radii in `custGeom` |
+|---|---|
+| Selected `mc:Choice` (first satisfiable; corpus document context) | REFUSES |
+| Second, unselected `mc:Choice` | OPENS |
+| `mc:Fallback` while a satisfiable `mc:Choice` precedes it | OPENS |
+| `mc:Fallback` as selected branch (no satisfiable `mc:Choice`) | REFUSES |
+| Strict package (`http://purl.oclc.org/ooxml/...` namespaces, `conformance="strict"`) | OPENS |
+| Outside any `mc:AlternateContent` (Transitional) | Selected-branch parser path (Error) |
+
 `DML-COORDINATE` is graded `Error` with `Observed` evidence only for raw
 (undecoded, unnormalized) XML attribute values matching
 `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable signed whole part in
 `wR`/`hR` on `a:arcTo` in either the Transitional
 (`http://schemas.openxmlformats.org/drawingml/2006/main`) or Strict
-(`http://purl.oclc.org/ooxml/drawingml/main`) DrawingML namespace, matching the
-six measured forms above. Unmeasured schema-typed sibling attributes
+(`http://purl.oclc.org/ooxml/drawingml/main`) DrawingML namespace, and only in
+Transitional parts (root element namespace not under
+`http://purl.oclc.org/ooxml/`) when outside `mc:AlternateContent` or inside the
+selected branch of every enclosing `mc:AlternateContent` (the first `mc:Choice`
+whose `Requires` prefixes all resolve to known OOXML namespaces —
+`http://schemas.openxmlformats.org/`, `http://schemas.microsoft.com/office/`,
+or `http://purl.oclc.org/ooxml/` — or with no `Requires`; otherwise
+`mc:Fallback`). The same measured fractional radii in Strict parts or
+unselected `mc:AlternateContent` branches emit `Warning` with `Observed`
+evidence (the toleration is Word-measured) and do not fail a package. Unmeasured
+schema-typed sibling attributes
 (`ST_AdjCoordinate`, `ST_AdjAngle`, `ST_PositiveCoordinate`) and all unmeasured
 invalid numeric lexical classes (`+`-prefixed fractions, non-space whitespace
 padding such as `\t`/`\r`/`\n`, character-reference or entity-encoded

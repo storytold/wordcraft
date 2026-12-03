@@ -386,6 +386,15 @@ impl StoryFacts {
     }
 }
 
+/// Evidence basis for a deferred `DML-COORDINATE` Warning.
+#[derive(Clone, Copy)]
+pub(crate) enum DmlWarnEvidence {
+    /// Word-measured toleration (Strict part or unselected `mc:AlternateContent` branch).
+    ObservedContext,
+    /// Unmeasured attribute, lexical class, entity encoding, or out-of-schema-range integer.
+    Unmeasured,
+}
+
 /// The result of scanning one XML or `.rels` part.
 pub(crate) struct PartScan {
     pub malformed: Option<String>,
@@ -426,9 +435,10 @@ pub(crate) struct PartScan {
     pub fact_capped: bool,
     /// The per-part reference budget dropped at least one `r:id`/`r:embed`/`r:link`.
     pub refs_capped: bool,
-    /// Deferred `DML-COORDINATE` warning messages collected during this part scan, bounded so
-    /// Warnings can be flushed after all XML parts without crowding out measured Errors.
-    pub dml_coordinate_warnings: Vec<String>,
+    /// Deferred `DML-COORDINATE` warning `(evidence, message)` pairs collected during this part
+    /// scan, bounded so Warnings can be flushed after all XML parts without crowding out measured
+    /// Errors.
+    pub dml_coordinate_warnings: Vec<(DmlWarnEvidence, String)>,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -702,9 +712,9 @@ struct Frame {
     /// This frame is an `mc:AlternateContent` element.
     alt: bool,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
-    /// enclosing block's current branch: the branch value to restore
-    /// when this frame closes.
-    alt_branch_prev: Option<u32>,
+    /// enclosing block's current branch: the `(branch, in_selected_branch)`
+    /// pair to restore when this frame closes.
+    alt_branch_prev: Option<(u32, bool)>,
     /// The element was opened inside a skipped `mc:AlternateContent` subtree, so its closing event
     /// must not touch the frame counters or report structural findings.
     suppressed: bool,
@@ -779,6 +789,8 @@ struct State {
     alt_depth: usize,
     /// One coverage note per part that contains `mc:AlternateContent`.
     alt_noted: bool,
+    /// Whether this part's root element namespace is a Strict OOXML URI (`http://purl.oclc.org/ooxml/...`).
+    strict_part: bool,
     /// The per-category fact budget, copied from [`crate::Limits`].
     fact_cap: usize,
     /// A fact budget was exhausted; no further facts are collected.
@@ -1122,7 +1134,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                if state.frames.is_empty() {
+                let is_root = state.frames.is_empty();
+                if is_root {
                     if root_count >= 1 {
                         out.malformed = Some("more than one document element".to_string());
                         break;
@@ -1136,6 +1149,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
+                record_root_profile(&mut state, is_root, &id);
                 let Some(attrs) = open_attributes(&e, &mut out) else {
                     push_unknown_prefix(&mut out, &state.declared, &own_declarations(&e), id.unknown.as_deref());
                     break;
@@ -1146,7 +1160,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.declared.push(decls);
                 note_unresolved_element(&mut state, &mut id, &[]);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
-                let branch_prev = assign_alt_branch(&mut state, &id);
+                let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver());
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
@@ -1178,7 +1192,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.frames.push(frame);
             }
             Ok(Event::Empty(e)) => {
-                if state.frames.is_empty() {
+                let is_root = state.frames.is_empty();
+                if is_root {
                     if root_count >= 1 {
                         out.malformed = Some("more than one document element".to_string());
                         break;
@@ -1186,6 +1201,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     root_count += 1;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
+                record_root_profile(&mut state, is_root, &id);
                 let Some(attrs) = open_attributes(&e, &mut out) else {
                     push_unknown_prefix(&mut out, &state.declared, &own_declarations(&e), id.unknown.as_deref());
                     break;
@@ -1195,7 +1211,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let decls = declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
-                let branch_prev = assign_alt_branch(&mut state, &id);
+                let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver());
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
@@ -1460,11 +1476,12 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 
     // An `AlternateContent` of unresolved namespace may be the markup-compatibility one: it is treated as that,
     // so its branches are skipped exactly as the literal spelling's are (nothing in them is established).
-    let is_alt = id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unresolved);
+    let is_mc = id.ns == Some(NS_MC.as_bytes());
+    let is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
-        state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0 });
+        state.alt_stack.push(AltCtx { seq: state.alt_seq, branch: 0, is_mc, selected_seen: false, in_selected_branch: false });
         if !state.alt_noted {
             acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
             state.alt_noted = true;
@@ -2106,17 +2123,74 @@ fn dml_coord_spec(local: &str, is_path: bool) -> &'static [(&'static str, CoordK
     }
 }
 
+/// Record whether this part's root element belongs to the Strict OOXML namespace family.
+fn record_root_profile(state: &mut State, is_root: bool, id: &ElemId) {
+    if is_root {
+        state.strict_part = id.ns.is_some_and(is_strict_ooxml_ns);
+    }
+}
+
+/// Whether a namespace URI belongs to the Strict OOXML family (`http://purl.oclc.org/ooxml/...`).
+fn is_strict_ooxml_ns(ns: &[u8]) -> bool {
+    ns.starts_with(b"http://purl.oclc.org/ooxml/")
+}
+
+/// Whether a namespace URI belongs to the known OOXML family evaluated for `mc:Choice/@Requires`:
+/// Transitional (`http://schemas.openxmlformats.org/...`), Microsoft Office extensions
+/// (`http://schemas.microsoft.com/office/...`), or Strict (`http://purl.oclc.org/ooxml/...`).
+fn is_known_ooxml_ns(ns: &[u8]) -> bool {
+    ns.starts_with(b"http://schemas.openxmlformats.org/") || ns.starts_with(b"http://schemas.microsoft.com/office/") || is_strict_ooxml_ns(ns)
+}
+
+/// Whether a single prefix token from `mc:Choice/@Requires` resolves in scope to a known OOXML URI.
+fn prefix_resolves_to_known_ooxml(prefix: &str, res: &NamespaceResolver) -> bool {
+    if prefix.is_empty() || prefix.as_bytes().contains(&b':') {
+        return false;
+    }
+    let qname = format!("{prefix}:_");
+    matches!(res.resolve_attribute(QName(qname.as_bytes())).0, ResolveResult::Bound(Namespace(ns)) if is_known_ooxml_ns(ns))
+}
+
+/// Whether an `mc:Choice` element is satisfiable: it has no `Requires` attribute, or every
+/// whitespace-delimited prefix in `Requires` resolves to a namespace URI in the known OOXML family.
+fn choice_requires_satisfied(attrs: &[Attribute], res: &NamespaceResolver) -> bool {
+    let Some(attr) = attrs.iter().find(|a| a.key.as_ref() == b"Requires") else {
+        return true;
+    };
+    let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+        return false;
+    };
+    value.split([' ', '\t', '\r', '\n']).filter(|prefix| !prefix.is_empty()).all(|prefix| prefix_resolves_to_known_ooxml(prefix, res))
+}
+
+/// Whether the current XML event sits outside every `mc:AlternateContent` or inside the selected
+/// branch of every enclosing `mc:AlternateContent`.
+fn dml_branch_selected(state: &State) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "enclosing mc:AlternateContent branch selection for the current XML event";
+        loss: "XML event/depth budget";
+        fallback: "evaluate enclosing AlternateContent frames already scanned";
+        package_loss: "independent";
+    }
+    state.alt_stack.iter().all(|ctx| !ctx.is_mc || ctx.in_selected_branch)
+}
+
 /// Report invalid custom geometry literals from the XML events in every branch.
-/// Measured Errors are emitted immediately; Warnings are buffered in `out` (bounded to one
-/// entry past the per-rule finding cap) and flushed after all XML parts have been scanned so
-/// Warnings cannot crowd out measured Errors at the cap.
+/// Measured Errors (in Transitional parts, outside `mc:AlternateContent` or inside the selected
+/// branch of every enclosing `mc:AlternateContent`) are emitted immediately; Warnings (both
+/// Word-measured tolerations in Strict parts / unselected MCE branches and unmeasured invalid
+/// literals) are buffered in `out` (bounded to one entry past the per-rule finding cap) and
+/// flushed after all XML parts have been scanned so Warnings cannot crowd out measured Errors at
+/// the cap.
 fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
         collections: "field.dml_coordinate_warnings*2,field.frames*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence and are emitted ahead of Warnings; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence in Transitional parts when outside AlternateContent or inside the selected branch of every enclosing AlternateContent, and Warning with Observed evidence in Strict parts or unselected AlternateContent branches; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2129,22 +2203,27 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         && state.frames.iter().rev().find(|frame| !frame.alt && frame.alt_branch_prev.is_none()).is_some_and(|frame| frame.is_path_lst);
     for &(attr_name, kind) in dml_coord_spec(&id.local, is_path) {
         let Some((raw_source, normalized)) = dml_attr_values(attrs, attr_name.as_bytes()) else { continue };
-        match classify_dml_coord(raw_source, normalized.as_deref(), kind) {
-            CoordLiteral::Valid => {}
+        let warning_evidence = match classify_dml_coord(raw_source, normalized.as_deref(), kind) {
+            CoordLiteral::Valid => continue,
             CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => {
-                acc.add_dml_coordinate_error(
-                    part.to_string(),
-                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
-                );
-            }
-            CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => {
-                // Save one extra Warning past the cap to exercise the accumulator's truncation path
-                // while emitting measured Errors first across all XML parts.
-                if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
-                    out.dml_coordinate_warnings
-                        .push(format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local));
+                if !state.strict_part && dml_branch_selected(state) {
+                    acc.add_dml_coordinate_error(
+                        part.to_string(),
+                        format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
+                    );
+                    continue;
                 }
+                DmlWarnEvidence::ObservedContext
             }
+            CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => DmlWarnEvidence::Unmeasured,
+        };
+        // Save one extra Warning past the cap to exercise the accumulator's truncation path
+        // while emitting measured Errors first across all XML parts.
+        if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+            out.dml_coordinate_warnings.push((
+                warning_evidence,
+                format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
+            ));
         }
     }
 }
@@ -2275,6 +2354,13 @@ struct AltCtx {
     /// no branch element, otherwise the instance number assigned to
     /// the enclosing `mc:Choice` / `mc:Fallback` element.
     branch: u32,
+    /// Whether the opening element resolved to the actual Markup Compatibility namespace (`NS_MC`).
+    is_mc: bool,
+    /// Whether this `mc:AlternateContent` block has already seen its selected branch (the first
+    /// satisfiable `mc:Choice`, or `mc:Fallback` when no `mc:Choice` was satisfiable).
+    selected_seen: bool,
+    /// Whether the scanner is currently inside this block's selected branch.
+    in_selected_branch: bool,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2358,7 +2444,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
 /// are different alternatives — and returns the block's previous
 /// branch value, which the caller restores when the branch element
 /// closes (its frame carries it; an empty element restores at once).
-fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
+fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver) -> Option<(u32, bool)> {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1,field.frames*1";
@@ -2378,15 +2464,26 @@ fn assign_alt_branch(state: &mut State, id: &ElemId) -> Option<u32> {
         return None;
     }
     let ctx = state.alt_stack.last_mut()?;
-    let prev = ctx.branch;
+    let prev = (ctx.branch, ctx.in_selected_branch);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
+    if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
+        let selected = match id.local.as_str() {
+            "Choice" => !ctx.selected_seen && choice_requires_satisfied(attrs, res),
+            "Fallback" => !ctx.selected_seen,
+            _ => false,
+        };
+        if selected {
+            ctx.selected_seen = true;
+        }
+        ctx.in_selected_branch = selected;
+    }
     Some(prev)
 }
 
 /// Restore the innermost block's branch value saved by
 /// `assign_alt_branch` when its branch element closes.
-fn restore_branch(state: &mut State, prev: Option<u32>) {
+fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1";
@@ -2396,10 +2493,11 @@ fn restore_branch(state: &mut State, prev: Option<u32>) {
         package_loss: "independent";
     }
 
-    if let Some(prev) = prev
+    if let Some((prev_branch, prev_selected)) = prev
         && let Some(ctx) = state.alt_stack.last_mut()
     {
-        ctx.branch = prev;
+        ctx.branch = prev_branch;
+        ctx.in_selected_branch = prev_selected;
     }
 }
 
