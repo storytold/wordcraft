@@ -582,13 +582,14 @@ conditions hold:
 Every other invalid geometry finding is graded `Warning` and does not fail a
 package. **Warning grade precedence** for measured fractional radii:
 
-1. **Strict parts and definitively unselected enclosing `mc:AlternateContent`
+1. **Strict parts, definitively unselected enclosing `mc:AlternateContent`
    branches** (for example, a second `mc:Choice` or `mc:Fallback` after a
-   Supported `mc:Choice`) report `Warning` with `Observed` evidence (Word
-   toleration is measured).
-2. **Unresolved part profiles and unresolved `AlternateContent` selections**
-   report `Warning` with `MsDocumented` evidence only in a non-Strict part with
-   no definitively unselected enclosing branch.
+   Supported `mc:Choice`), **and unresolved part profiles alone** (where
+   selection is established or content is bare) report `Warning` with
+   `Observed` evidence.
+2. **Unresolved `AlternateContent` selection** is the only measured-radii case
+   that reports `Warning` with `MsDocumented` evidence (and only in a
+   non-Strict part with no definitively unselected enclosing branch).
 
 Unmeasured schema-typed sibling attributes
 (`ST_AdjCoordinate`, `ST_AdjAngle`, `ST_PositiveCoordinate`) and all unmeasured

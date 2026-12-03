@@ -7679,11 +7679,10 @@ fn dml_coordinate_profile_branch_decision_table() {
 
             let (want_sev, want_ev) = match (profile_kind, branch_kind) {
                 (ProfileKind::Transitional, BranchKind::SupportedSelected | BranchKind::Bare) => (Severity::Error, Evidence::Observed),
-                (ProfileKind::Strict, _) | (_, BranchKind::Unselected) => (Severity::Warning, Evidence::Observed),
-                (ProfileKind::Transitional, BranchKind::Unresolved)
-                | (ProfileKind::Unresolved, BranchKind::SupportedSelected | BranchKind::Bare | BranchKind::Unresolved) => {
-                    (Severity::Warning, Evidence::MsDocumented)
-                }
+                (ProfileKind::Strict, _)
+                | (_, BranchKind::Unselected)
+                | (ProfileKind::Unresolved, BranchKind::SupportedSelected | BranchKind::Bare) => (Severity::Warning, Evidence::Observed),
+                (ProfileKind::Transitional | ProfileKind::Unresolved, BranchKind::Unresolved) => (Severity::Warning, Evidence::MsDocumented),
             };
 
             if want_sev == Severity::Error {

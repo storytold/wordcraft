@@ -2345,10 +2345,11 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
 /// after all XML parts have been scanned so Warnings cannot crowd out measured Errors at the cap.
 ///
 /// Warning grade precedence for measured fractional geometry:
-/// 1. Strict part profile OR definitively unselected enclosing `mc:AlternateContent` branch
+/// 1. Strict part profile, definitively unselected enclosing `mc:AlternateContent` branch, OR
+///    unresolved part profile alone (selection established or bare content)
 ///    -> `Warning` / `Observed` (`DmlWarnEvidence::ObservedContext`).
-/// 2. Unresolved part profile OR unresolved `AlternateContent` selection (only in a non-Strict
-///    part with no definitively unselected enclosing branch)
+/// 2. Unresolved `AlternateContent` selection (only in a non-Strict part with no definitively
+///    unselected enclosing branch)
 ///    -> `Warning` / `MsDocumented` (`DmlWarnEvidence::Unmeasured`).
 fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
@@ -2356,7 +2357,7 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         collections: "field.dml_coordinate_warnings*2,field.frames*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected in document order (bare drawing, first Supported Choice before any uncertainty, or Fallback before any Choice; an Unresolved Choice before selection makes selection uncertain forward-only and after selection is unselected); Warning grade precedence: Strict parts and definitively unselected enclosing AlternateContent branches report Warning with Observed evidence, while unresolved part profiles and unresolved AlternateContent selections report Warning with MsDocumented evidence only in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected in document order (bare drawing, first Supported Choice before any uncertainty, or Fallback before any Choice; an Unresolved Choice before selection makes selection uncertain forward-only and after selection is unselected); Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches, and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection (in a non-Strict part with no definitively unselected enclosing branch); other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2380,9 +2381,10 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
                         );
                         continue;
                     }
-                    (PartProfile::Strict, _) | (_, DmlBranchSelection::Unselected) => DmlWarnEvidence::ObservedContext,
-                    (PartProfile::Transitional, DmlBranchSelection::Unresolved)
-                    | (PartProfile::Unresolved, DmlBranchSelection::Selected | DmlBranchSelection::Unresolved) => DmlWarnEvidence::Unmeasured,
+                    (PartProfile::Strict, _) | (_, DmlBranchSelection::Unselected) | (PartProfile::Unresolved, DmlBranchSelection::Selected) => {
+                        DmlWarnEvidence::ObservedContext
+                    }
+                    (PartProfile::Transitional | PartProfile::Unresolved, DmlBranchSelection::Unresolved) => DmlWarnEvidence::Unmeasured,
                 }
             }
             CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => DmlWarnEvidence::Unmeasured,

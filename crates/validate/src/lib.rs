@@ -472,13 +472,13 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// Strict DrawingML namespace).
 /// Every other invalid geometry finding is graded Warning via
 /// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
-/// Strict parts and definitively unselected enclosing `mc:AlternateContent`
-/// branches report `Warning` / `Observed`; unresolved part profiles and
-/// unresolved `AlternateContent` selections (including an Unresolved `Choice`
-/// before selection, any branch following it, or an `mc:Fallback` after only
-/// non-selected `Choice`s) report `Warning` / `MsDocumented` only in a
-/// non-Strict part with no definitively unselected enclosing branch. Unmeasured
-/// sibling attributes and unmeasured invalid lexical classes (`+`-prefixed
+/// Strict parts, definitively unselected enclosing `mc:AlternateContent`
+/// branches, and unresolved part profiles alone (selection established or bare
+/// content) report `Warning` / `Observed`; `Warning` / `MsDocumented` is
+/// reserved for unresolved `AlternateContent` selection (including an
+/// Unresolved `Choice` before selection, any branch following it, or an
+/// `mc:Fallback` after only non-selected `Choice`s) in a non-Strict part with
+/// no definitively unselected enclosing branch. Unmeasured sibling attributes and unmeasured invalid lexical classes (`+`-prefixed
 /// fractions, non-space padding, entity/character-reference encodings, exponent
 /// forms, leading/trailing dots, empty/whitespace-only, out-of-schema-range
 /// integers, or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
