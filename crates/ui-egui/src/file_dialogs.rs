@@ -362,7 +362,10 @@ impl WordApp {
                 {
                     let loses_password = self.session.password.is_some() && !wordcraft_engine::io::can_encrypt(path);
                     let format = std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
-                    if loses_password || matches!(format.as_str(), "odt" | "ott" | "fodt" | "rtf" | "html" | "htm" | "xhtml" | "md" | "markdown" | "tex" | "latex" | "ltx" | "txt" | "text" | "pdf" | "png") {
+                    if loses_password
+                        || matches!(format.as_str(),
+                            "odt" | "ott" | "fodt" | "rtf" | "html" | "htm" | "xhtml" | "md" | "markdown" | "tex" | "latex" | "ltx" | "txt" | "text" | "pdf" | "png")
+                    {
                         let output = wordcraft_engine::io::confirmed_output::capture_output(std::path::Path::new(path));
                         return match output {
                             Ok(output) => {
@@ -407,10 +410,10 @@ impl WordApp {
                     self.fail_save_as(error);
                 }
                 Ok(json!({"saved": saved}))
+            }
+            // PLAN(shell-w8): sh.A7 continue_after_save
+            AfterSave::Closing => self.continue_after_save(result, saved),
         }
-        // PLAN(shell-w8): sh.A7 continue_after_save
-        AfterSave::Closing => self.continue_after_save(result, saved),
-    }
     }
 
     /// Ask where to save, then save there (File › Save As).
