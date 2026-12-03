@@ -219,8 +219,10 @@ pub(crate) fn wrap_area(r: Rect, float: &Float, outline: Option<&[(f32, f32)]>) 
     Some((Rect::new(r.x - side, r.y - top, r.w + side * 2.0, r.h + top + bottom), float.wrap == Wrap::TopAndBottom, None, float.wrap_text, false))
 }
 
-/// Wrap areas relative to a paragraph whose column starts at `x0` and whose top is `y0`.
-pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32) -> Vec<para::Exclusion> {
+/// Wrap areas relative to a paragraph whose column starts at `x0` and whose top is `y0`, with
+/// `space_before` the space before it that the flow laid out above it.
+pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: f32) -> Vec<para::Exclusion> {
+    let before = if space_before > 0.0 { space_before } else { 0.0 };
     excl.iter()
         .map(|(r, tb, c, side, table)| para::Exclusion {
             top: r.y - y0,
@@ -232,7 +234,11 @@ pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32) -> Vec<para::E
             side: *side,
             table: *table,
         })
-        .filter(|e| e.bottom > 0.0)
+        // Top-and-Bottom areas ending within the paragraph's applied space before can still take
+        // room, with that space laid out again below them (#7143). Any ending at or above it
+        // (like side-wrapping areas above the first line) cannot reach the paragraph and is
+        // dropped so paragraphs below keep empty exclusions and hit the cache (#8613).
+        .filter(|e| e.bottom > 0.0 || (e.top_bottom && e.bottom > -before))
         .collect()
 }
 
@@ -525,8 +531,8 @@ fn anchor_floats_but(
             }
         }
     }
-    let rel = rel_exclusions(&body_wraps(ctx, pb), col_x, y0);
-    let pl = ctx.para_labelled(p, width, None, &rel, label.clone());
+    let rel = rel_exclusions(&body_wraps(ctx, pb), col_x, y0, before);
+    let pl = ctx.para_labelled(p, width, None, &rel, before, label.clone());
     (rects, pl, rel)
 }
 
@@ -861,7 +867,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
 /// touch its lines and are left out.
 pub(crate) fn continued_exclusions(rel: &[para::Exclusion], excl: &[WrapArea], x0: f32, y: f32, t: f32, width: f32) -> Vec<para::Exclusion> {
     let before = rel.iter().filter(|e| e.top < t).map(|e| para::Exclusion { bottom: e.bottom.min(t), ..e.clone() });
-    let here = rel_exclusions(excl, x0, y - t)
+    let here = rel_exclusions(excl, x0, y - t, 0.0)
         .into_iter()
         .filter(|e| e.bottom > t && e.right > -width && e.left < 2.0 * width)
         .map(|e| if e.top < t && e.contour.is_none() { para::Exclusion { top: t, ..e } } else { e });

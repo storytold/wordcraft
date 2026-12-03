@@ -1,5 +1,10 @@
 use super::{Arc, CmdError, CmdResult, Document, Pos, Selection, Session, StoryRef, Value, delete_selection, json, p, sel_result};
+use crate::cmd::insert::MAX_TABLE_ROWS;
+use crate::cmd::mailings::{CsvLimits, MAX_TEXT_BYTES};
 use wordcraft_doc::CharProps;
+use wordcraft_doc::table::MAX_COLS;
+
+const TABLE_LIMITS: CsvLimits = CsvLimits { fields: MAX_COLS, cells: MAX_TABLE_ROWS * MAX_COLS, text: MAX_TEXT_BYTES };
 
 /// Options › Language › Set as default: only the saved default proofing language (what future
 /// blank documents are written in), as Word's Set as Preferred. A setting, like `file.options`: the
@@ -280,46 +285,73 @@ pub(super) fn select_similar(s: &mut Session, _: &Value) -> CmdResult {
     Ok(json!({"runs": count}))
 }
 
-/// Tools › Customize Keyboard: read and change the custom keyboard shortcuts ([`crate::KeyMap`]).
-/// Without params it opens the dialog; with any, it only does what they ask (no dialog).
+/// Tools › Customize Keyboard: read and change the custom keyboard shortcuts (the session's
+/// [`craft_keymap::Overrides`] over the registry's keys). Without params it opens the dialog; with
+/// any, it only does what they ask (no dialog).
 pub(super) fn customize_keyboard(s: &mut Session, v: &Value) -> CmdResult {
     let reg = s.registry.clone();
-    let pair = |x: &Value| -> Result<(String, String), CmdError> { Ok((p::req_str(x, "command")?.to_string(), p::req_str(x, "key")?.to_string())) };
+    let mut keymap = crate::keymap::registry_keymap(&reg, s.keymap());
     let mut out = serde_json::Map::new();
+    let asked = keyboard_changes(&mut keymap, &reg, v, &mut out);
+    // Each part is a request of its own: what the parts before a failing one changed stays.
+    *s.keymap_mut() = keymap.overrides().clone();
+    let asked = asked?;
+    out.insert("custom".into(), serde_json::to_value(s.keymap()).unwrap_or(Value::Null));
+    if !asked {
+        s.push_ui_request(json!({"open": "customizeKeyboard"}));
+    }
+    Ok(Value::Object(out))
+}
+
+/// The parts of a `tools.customizeKeyboard` call, applied to `keymap` in order, with their results
+/// in `out`. Returns whether any part was asked for.
+fn keyboard_changes(
+    keymap: &mut craft_keymap::Keymap,
+    reg: &crate::Registry,
+    v: &Value,
+    out: &mut serde_json::Map<String, Value>,
+) -> Result<bool, CmdError> {
+    use craft_keymap::{AssignError, Binding, Chord, CommandRef, Policy, Scope};
+    let not_a_key = |key: &str| CmdError::Params(format!("`{key}` isn't a key (e.g. Mod+Shift+K, Alt+F7, F2)"));
+    let pair = |x: &Value| -> Result<(CommandRef, Binding), CmdError> {
+        let key = p::req_str(x, "key")?;
+        let binding = Binding::parse(key).map_err(|_| not_a_key(key))?;
+        Ok((CommandRef::new(p::req_str(x, "command")?), binding))
+    };
     let mut asked = false;
     if p::bool(v, "reset") == Some(true) {
         asked = true;
-        s.keymap.reset();
+        keymap.reset_all();
     }
     if let Some(a) = v.get("assign") {
         asked = true;
-        let (id, key) = pair(a)?;
-        let previous = s.keymap.assign(&reg, &id, &key).map_err(CmdError::Params)?;
-        out.insert("replaced".into(), json!(previous));
+        let (command, binding) = pair(a)?;
+        let assigned = keymap.assign(&command, binding, Policy::Steal).map_err(|e| match e {
+            AssignError::UnknownCommand => CmdError::Params(format!("unknown command `{}`", command.id)),
+            e => CmdError::Params(e.to_string()),
+        })?;
+        out.insert("replaced".into(), json!(assigned.taken_from.first().map(|h| h.command.id.as_str())));
     }
     if let Some(r) = v.get("remove") {
         asked = true;
-        let (id, key) = pair(r)?;
-        out.insert("removed".into(), json!(s.keymap.remove(&reg, &id, &key).map_err(CmdError::Params)?));
+        let (command, binding) = pair(r)?;
+        out.insert("removed".into(), json!(keymap.remove(&command, &binding)));
     }
     if let Some(id) = p::str(v, "command") {
         asked = true;
         if reg.get(id).is_none() {
             return Err(CmdError::Params(format!("unknown command `{id}`")));
         }
-        out.insert("keys".into(), json!(s.keymap.keys_for(&reg, id)));
+        let keys: Vec<String> = keymap.bindings(&CommandRef::new(id)).iter().map(|b| b.text(&Scope::app())).collect();
+        out.insert("keys".into(), json!(keys));
     }
     if let Some(key) = p::str(v, "key") {
         asked = true;
-        let key = crate::keymap::normalize(key).ok_or_else(|| CmdError::Params(format!("`{key}` isn't a key (e.g. Mod+Shift+K, Alt+F7, F2)")))?;
-        out.insert("assignedTo".into(), json!(s.keymap.resolve(&reg, &key).map(|c| c.id)));
-        out.insert("key".into(), json!(key));
+        let chord = Chord::parse(key).map_err(|_| not_a_key(key))?;
+        out.insert("assignedTo".into(), json!(keymap.holder(&chord).map(|c| c.id)));
+        out.insert("key".into(), json!(chord.portable()));
     }
-    out.insert("custom".into(), serde_json::to_value(&s.keymap).unwrap_or(Value::Null));
-    if !asked {
-        s.push_ui_request(json!({"open": "customizeKeyboard"}));
-    }
-    Ok(Value::Object(out))
+    Ok(asked)
 }
 
 /// `tools.search`: the commands whose label, location or id hold every word of `query`, or,
@@ -431,7 +463,14 @@ pub(super) fn customize_ribbon(s: &mut Session, v: &Value) -> CmdResult {
 pub(super) fn spreadsheet_rows(v: &Value) -> Result<Vec<Vec<String>>, CmdError> {
     // The CSV fallback is for an absent `values`; an explicit null is a malformed argument.
     let Some(values) = v.get("values") else {
-        return Ok(crate::cmd::mailings::parse_csv(p::str(v, "csv").unwrap_or("A,B,C\n1,2,3\n4,5,6")));
+        let rows = crate::cmd::mailings::parse_csv(p::str(v, "csv").unwrap_or("A,B,C\n1,2,3\n4,5,6"), &TABLE_LIMITS)
+            .map_err(|e| CmdError::Failed(format!("{e}; a table holds at most {MAX_TABLE_ROWS} rows of {MAX_COLS} columns")))?;
+        // A table holds so many rows: a longer list would lose its records quietly, because
+        // the table the command inserts is shorter than the list.
+        if rows.len() > MAX_TABLE_ROWS {
+            return Err(CmdError::Failed(format!("a table holds at most {MAX_TABLE_ROWS} rows")));
+        }
+        return Ok(rows);
     };
     let list = values.as_array().ok_or_else(|| CmdError::Params("`values` must be an array of rows".into()))?;
     if list.is_empty() || list.len() > 1000 {
@@ -458,7 +497,7 @@ pub(super) fn spreadsheet_rows(v: &Value) -> Result<Vec<Vec<String>>, CmdError> 
                 Value::Number(x) => x.to_string(),
                 Value::Bool(x) => x.to_string(),
                 Value::Null => String::new(),
-                _ => return Err(CmdError::Params(format!("`values` row {} holds a cell that is not text, a number or a boolean", r + 1))),
+                _ => return Err(CmdError::Params(format!("`values` row {} holds a cell that is not text, a number, a boolean or null", r + 1))),
             });
         }
         rows.push(out);
