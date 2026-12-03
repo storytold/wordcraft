@@ -39,7 +39,7 @@ fn has_text_sel(s: &Session) -> Option<&'static str> {
     if s.sel.is_collapsed() { Some("nothing is selected") } else { None }
 }
 
-/// Something to cut: text, or whole table cells (an empty cell's selection has no length, #1744).
+/// Something to cut: text, an object, or whole table cells (an empty cell's selection has no length, #1744).
 fn has_sel(s: &Session) -> Option<&'static str> {
     if s.sel.is_collapsed() && s.cell_range().is_none() { Some("nothing is selected") } else { None }
 }
@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .key("Mod+Y / Mod+Shift+Z")
         .pure(),
         CommandSpec::new("edit.cut", "Cut", "Home › Clipboard", cut).key("Mod+X").when(has_sel),
-        CommandSpec::new("edit.copy", "Copy", "Home › Clipboard", copy).key("Mod+C / Mod+Insert").pure(),
+        CommandSpec::new("edit.copy", "Copy", "Home › Clipboard", copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.
         CommandSpec::new("edit.spike", "Spike", "Editing", spike).key("Mod+F3").when(has_text_sel),
@@ -89,6 +89,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("edit.paste", "Paste", "Home › Clipboard", paste)
             .key("Mod+V / Shift+Insert")
             .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool}"#),
+        CommandSpec::new("edit.pasteNestedTable", "Paste as Nested Table", "Home › Clipboard › Paste", paste_nested)
+            .params(r#"{"text"?: string, "html"?: string, "rtf"?: string, "privateClipboard"?: bool} (a copied table with the caret in a table cell nests in that cell; Paste instead inserts its rows or overwrites the cells from the caret's)"#),
         CommandSpec::new("edit.pasteText", "Paste: Keep Text Only", "Home › Clipboard › Paste", paste_text)
             .params(r#"{"text"?: string}"#)
             .key("Mod+Shift+Alt+V"),
@@ -159,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"tab"?: "find|replace|goto" (default replace)}"#)
         .pure(),
         CommandSpec::new("edit.replaceAll", "Replace All", "Home › Editing › Replace", replace_all)
-            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find}"#),
+            .params(r#"{"text": string, "with": string (^p ^t ^& ^c …; \\1 with wildcards; with regex also $1 ${n} ${name} $0 $$ \\1 \\n (paragraph mark) \\t), …options of edit.find} (with AutoFormat's smart quotes on, a " or ' typed in `with` goes in curly by the character before it, as typing does, except with regex or special: false (taken as written); ^034 and ^039 stay straight; a match that already reads so, curled the same kind, is left and not counted)"#),
         CommandSpec::new("edit.goto", "Go To", "Home › Editing › Find", goto)
             .key("Mod+Alt+G / F5")
             .params(r#"{"page"?: n, "pageBy"?: int (pages forward, negative back, from the caret's page), "bookmark"?: string (selects its text), "paragraph"?: n}; none opens Find and Replace on its Go To tab"#)
@@ -185,6 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// Copy the selected text, object, or table cells to the clipboard.
 fn copy(s: &mut Session, _: &Value) -> CmdResult {
     let whole = super::table::selected_table(s);
     copy_with(s, whole.as_ref())
@@ -205,28 +208,28 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         None if a == b => return Ok(json!({"text": ""})),
         None => s.doc.copy_range(&a, &b),
     };
-    s.clipboard_text = f.clipboard_text();
-    s.clip_history.push(&f, &s.clipboard_text);
-    s.clipboard = Some(f);
-    Ok(copy_result(s))
+    let text = f.clipboard_text();
+    let r = copy_result(s, &f, &text)?;
+    s.clip_history.push(&f, &text);
+    Ok(r)
 }
 
 /// What Copy and Cut return: the clipboard's text, and the copy as HTML (equations as MathML,
 /// #816) and as RTF for the host to put on the system clipboard too, so other programs keep the
 /// formatting; and for a copy of one equation alone, its MathML (#1297).
-pub(crate) fn copy_result(s: &mut Session) -> Value {
-    (s.clipboard_html, s.clipboard_rtf) = match &s.clipboard {
-        Some(f) => {
-            let mut d = f.to_document();
-            if d.media.is_empty() {
-                d.media = s.doc.media.clone();
-            }
-            (wordcraft_formats::html::export_fragment(&d), wordcraft_formats::rtf::export(&d))
-        }
-        None => (String::new(), String::new()),
-    };
-    let mut r = json!({"text": s.clipboard_text});
-    for (k, v) in [("html", &s.clipboard_html), ("rtf", &s.clipboard_rtf)] {
+///
+/// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
+/// is refused, and the clipboard keeps what it held.
+pub(crate) fn copy_result(s: &mut Session, f: &Fragment, text: &str) -> CmdResult {
+    let mut d = f.to_document();
+    d.styles = s.doc.styles.clone();
+    if d.media.is_empty() {
+        d.media = s.doc.media.clone();
+    }
+    let html = wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
+    let rtf = wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
+    let mut r = json!({"text": text});
+    for (k, v) in [("html", &html), ("rtf", &rtf)] {
         if !v.is_empty() {
             r[k] = json!(v);
         }
@@ -235,12 +238,19 @@ pub(crate) fn copy_result(s: &mut Session) -> Value {
     // ("MathML" on Windows, `public.mathml.presentation` on macOS; #1297). Word looks for them
     // before anything else when it pastes; a copy with text around the equation doesn't offer
     // them, so pasting it keeps the text.
-    if let Some((linear, display)) = s.clipboard.as_ref().and_then(|f| f.sole_equation()) {
+    if let Some((linear, display)) = f.sole_equation() {
         r["mathml"] = json!(wordcraft_formats::mathml::linear_to_mathml(linear, display));
     }
-    r
+    // The copy is on the clipboard now: its text, its fragment and its HTML and RTF flavours,
+    // all at once.
+    s.clipboard_text = text.to_string();
+    s.clipboard = Some(f.clone());
+    s.clipboard_html = html;
+    s.clipboard_rtf = rtf;
+    Ok(r)
 }
 
+/// Cut the selection, selected object, or whole table cells to the clipboard and remove it from the document.
 fn cut(s: &mut Session, _: &Value) -> CmdResult {
     let whole = super::table::selected_table(s);
     let r = copy_with(s, whole.as_ref())?;
@@ -301,8 +311,25 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// else another program's HTML or RTF (#687). The system clipboard's text has none, so it pastes
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
-    match super::paste::paste_content(s, v)? {
+    let pasted = super::paste::paste_content(s, v)?;
+    if let super::paste::Pasted::Fragment(frag) = &pasted
+        && super::paste_cells::paste_over_selection(s, frag)?
+    {
+        return sel_result(s);
+    }
+    super::column::delete_cell_segments(s)?;
+    match pasted {
         super::paste::Pasted::Fragment(frag) => super::paste::insert(s, frag)?,
+        super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
+    }
+    sel_result(s)
+}
+
+/// Paste as Nested Table: like Paste, but a copied table goes inside the cell the caret is in
+/// instead of laying its rows or cells over the table (#6739).
+fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
+    match super::paste::paste_content(s, v)? {
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_as_is(s, frag)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -444,11 +471,17 @@ fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
-    let mut r = sel_result(s)?;
+    let multiple = all.len() > 1;
     for f in all {
-        r = paste_clip(s, f)?;
+        if multiple {
+            // Insert each item at the end of the last one. Cell paste can overwrite a
+            // previous item or insert rows ahead of it.
+            super::paste::insert_as_is(s, f)?;
+        } else {
+            return paste_clip(s, f);
+        }
     }
-    Ok(r)
+    sel_result(s)
 }
 
 fn paste_text(s: &mut Session, v: &Value) -> CmdResult {
@@ -468,6 +501,9 @@ pub(crate) struct Found {
     pub a: Pos,
     pub b: Pos,
     pub rep: Option<String>,
+    /// With smart quotes on, the match already is its replacement with the quotes curled the
+    /// same kind (a curly apostrophe a typed `'` found): Replace leaves it and doesn't count it.
+    pub keep: bool,
 }
 
 /// A stretch of searched text: `len` bytes from `hay` are paragraph `para`'s bytes from `raw`.
@@ -507,6 +543,13 @@ fn find_opts(f: &crate::session::FindState) -> find_pattern::Opts {
 /// wildcard groups). A pattern that can match a paragraph mark (`^p`) reads runs of sibling
 /// paragraphs as one text with a mark between them; otherwise each paragraph is read alone.
 pub(crate) fn search_full(s: &Session, story: StoryRef, with_rep: bool) -> Result<Vec<Found>, CmdError> {
+    search_matches(s, story, with_rep, false)
+}
+
+/// [`search_full`]. With `chain` (Replace All, which replaces every match), a quote typed in
+/// Replace with curls by the previous match's replacement when the two touch; without it, by the
+/// text as it is, since Replace changes only the selected match (#7307).
+fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> Result<Vec<Found>, CmdError> {
     use regex_automata::{Input, meta, util::syntax};
     let f = &s.find;
     if f.query.is_empty() {
@@ -523,6 +566,9 @@ pub(crate) fn search_full(s: &Session, story: StoryRef, with_rep: bool) -> Resul
         let index = |name: &str| re.group_info().to_index(regex_automata::PatternID::ZERO, name);
         find_pattern::resolve_names(find_pattern::parse_replace(&f.replace, &opts), &index)
     });
+    // "Straight quotes with smart quotes" curls a quote typed in Replace with (#7307).
+    let ac = &s.prefs.autocorrect;
+    let smart = ac.enabled && ac.smart_quotes && pieces.as_deref().is_some_and(find_pattern::has_typed_quote);
     let paths = s.doc.para_paths(story);
     // Paragraphs read as one text: consecutive siblings when the pattern spans paragraphs.
     let mut chunks: Vec<std::ops::Range<usize>> = Vec::new();
@@ -585,6 +631,8 @@ pub(crate) fn search_full(s: &Session, story: StoryRef, with_rep: bool) -> Resul
         };
         cuts.push(hay.len());
         let mut from = 0;
+        // Where the last match ends and the character that stands there once it is replaced.
+        let mut last: Option<(usize, Option<char>)> = None;
         for cut in cuts {
             if cut <= from {
                 continue;
@@ -608,11 +656,24 @@ pub(crate) fn search_full(s: &Session, story: StoryRef, with_rep: bool) -> Resul
                     continue;
                 }
                 let (Some(a), Some(b)) = (pos_of(m.start(), false), pos_of(m.end(), true)) else { continue };
+                let found = hay.get(m.range()).unwrap_or("");
+                // A quote curls by the character in front of the match as it will read: with
+                // `chain`, the previous match's replacement when the two touch. A section mark
+                // starts a paragraph.
+                let before = match last {
+                    Some((end, c)) if chain && end == m.start() => c,
+                    _ => hay.get(..m.start()).and_then(|t| t.chars().next_back()),
+                }
+                .filter(|c| *c != find_pattern::SECT_MARK);
+                let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
                 let rep = pieces.as_ref().map(|pc| {
                     let group = |n: usize| caps.get_group(n).and_then(|g| hay.get(g.range())).map(str::to_string);
-                    find_pattern::expand(pc, hay.get(m.range()).unwrap_or(""), &group, &s.clipboard_text)
+                    find_pattern::expand(pc, found, &group, &s.clipboard_text, quotes)
                 });
-                out.push(Found { a, b, rep });
+                let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
+                let stays = if keep { found } else { rep.as_deref().unwrap_or(found) };
+                last = Some((m.end(), stays.chars().next_back().or(before)));
+                out.push(Found { a, b, rep, keep });
                 if out.len() >= 100_000 {
                     return Ok(out);
                 }
@@ -751,7 +812,8 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     // Replace the current match if selected, then move to the next. The result says which
     // happened (#6877): a first call that only selects a match reads as `replaced: 0`.
     let mut replaced = 0;
-    if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b) {
+    // A match already curled as the replacement would curl it is left as it is (#7307).
+    if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
         super::paste_text(s, &f.rep.unwrap_or_default())?;
         replaced = 1;
     }
@@ -771,10 +833,11 @@ fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
     need_query(s, v)?;
     read_opts(s, v);
     let story = s.sel.focus.story;
-    let results = search_full(s, story, true)?;
+    // Matches already curled as the replacement would curl them are left and not counted (#7307).
+    let results: Vec<Found> = search_matches(s, story, true, true)?.into_iter().filter(|f| !f.keep).collect();
     let n = results.len();
     super::controls::check_deletions(s, story, results.iter().map(|f| (&f.a, &f.b)))?;
-    for Found { a, b, rep } in results.into_iter().rev() {
+    for Found { a, b, rep, .. } in results.into_iter().rev() {
         let with = rep.unwrap_or_default();
         if s.doc.settings.track_changes {
             // Same path as a single replace, so the change is a reviewable revision.
@@ -926,5 +989,33 @@ mod shortcut_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn copy_format_web_alias_respects_user_removal_and_reassignment() {
+        use craft_keymap::{Binding, Chord, CommandRef, Overrides, Policy};
+
+        let mut commands = super::super::registry().all().to_vec();
+        commands.iter_mut().find(|c| c.id == "edit.copyFormat").unwrap().shortcut = copy_format_shortcut(true);
+        let registry = Registry::new(commands);
+
+        let mut keymap = crate::keymap::registry_keymap(&registry, &Overrides::default());
+        let copy_cmd = CommandRef::new("edit.copyFormat");
+        let bold_cmd = CommandRef::new("format.bold");
+        let chord = Chord::parse("Mod+Alt+Shift+C").unwrap();
+        let binding = Binding::parse("Mod+Alt+Shift+C").unwrap();
+
+        assert!(keymap.bindings(&copy_cmd).iter().any(|b| b.trigger.chord == chord));
+        assert!(keymap.remove(&copy_cmd, &binding));
+        assert_eq!(keymap.holder(&chord), None);
+
+        keymap.assign(&bold_cmd, binding, Policy::Steal).unwrap();
+        assert_eq!(keymap.holder(&chord).as_ref().map(|c| c.id.as_str()), Some("format.bold"));
+        assert_eq!(keymap.holder(&Chord::parse("Mod+Shift+C").unwrap()).as_ref().map(|c| c.id.as_str()), Some("edit.copyFormat"));
+
+        let overrides = keymap.overrides().clone();
+        let restored = crate::keymap::registry_keymap(&registry, &overrides);
+        assert_eq!(restored.holder(&chord).as_ref().map(|c| c.id.as_str()), Some("format.bold"));
+        assert_eq!(restored.holder(&Chord::parse("Mod+Shift+C").unwrap()).as_ref().map(|c| c.id.as_str()), Some("edit.copyFormat"));
     }
 }
