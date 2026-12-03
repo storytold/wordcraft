@@ -703,6 +703,20 @@ fn accept_and_reject_can_move_to_the_next_change() {
     }
 }
 
+#[test]
+fn review_shortcut_commands_resolve_and_select_the_next_change_without_parameters() {
+    for (command, accept) in [("review.acceptAndNext", true), ("review.rejectAndNext", false)] {
+        let mut s = three_changes();
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run(command, &serde_json::Value::Null).unwrap();
+        let remaining = change_spans(&mut s);
+        assert_eq!(remaining.iter().map(|change| change.0.as_str()).collect::<Vec<_>>(), ["delete", "insert"], "{command}");
+        let (_, start, end) = remaining[0];
+        assert_eq!(selected(&s), (start as usize, end as usize), "{command}: the deletion is selected next");
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).starts_with("new "), accept, "{command}");
+    }
+}
+
 /// With the caret on no change, Accept and Move to Next selects the next change without
 /// resolving it, as Accept and Next Change do.
 #[test]
