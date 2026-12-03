@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::control::handle;
 use wordcraft_ui_egui::printing::{Feedback, Printer};
-use wordcraft_ui_egui::{Services, WordApp};
+use wordcraft_ui_egui::{PrintPaper, Services, WordApp};
 
 /// What the status bar says, as `ui.inspect` reports it; empty once the message has expired.
 fn status_text(app: &mut WordApp) -> String {
@@ -373,6 +373,66 @@ fn native_print_scales_to_the_chosen_paper() {
     assert!(app.run("ui.printSubmit", json!({"paper": "Quarto"})).is_err());
     assert_eq!(fake.jobs(), before);
     assert_eq!((app.session.doc.last_section.page_w, app.session.doc.last_section.page_h), page, "the document is unchanged");
+}
+
+#[test]
+fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    app.services.print_papers = Some(|queue| match queue {
+        "Queue" => vec![
+            PrintPaper { name: "Plain stock".into(), size: (421.0, 639.0), media: Some("plain_vendor_421x639".into()) },
+            PrintPaper { name: "Borderless stock".into(), size: (421.0, 639.0), media: Some("borderless_vendor_421x639".into()) },
+        ],
+        "Another queue" => vec![PrintPaper { name: "Special form".into(), size: (425.0, 650.0), media: None }],
+        _ => Vec::new(),
+    });
+    app.run("text.insert", json!({"text": "The document keeps its own paper"})).unwrap();
+    let paper = (app.session.doc.last_section.page_w, app.session.doc.last_section.page_h);
+    choose_queue(&mut app, json!({}));
+    let wait_for_form = |app: &mut WordApp| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let result = page_of(app);
+            if let Some(id) = result["printerPapers"][0]["id"].as_str() {
+                return id.to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "the mock queue returned a form");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let first = wait_for_form(&mut app);
+    app.run("ui.printPage", json!({"paper": first})).unwrap();
+    app.run("ui.printSubmit", json!({"paper": first})).unwrap();
+    assert!(String::from_utf8_lossy(&fake.last_pdf()).contains("/MediaBox[0 0 421 639]"));
+    assert!(fake.last_options().contains(&("media".into(), "plain_vendor_421x639".into())));
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    let catalog = page_of(&mut app);
+    assert_eq!(catalog["printerPapers"][1]["name"], "Borderless stock");
+    let borderless = catalog["printerPapers"][1]["id"].as_str().unwrap();
+    assert_ne!(borderless, first);
+    app.run("ui.printSubmit", json!({"paper": borderless})).unwrap();
+    assert!(String::from_utf8_lossy(&fake.last_pdf()).contains("/MediaBox[0 0 421 639]"));
+    assert!(fake.last_options().contains(&("media".into(), "borderless_vendor_421x639".into())));
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    app.printing.printers.push(Printer::new("Another queue"));
+    app.run("ui.printSettings", json!({"printer": "Another queue"})).unwrap();
+    assert_eq!(page_of(&mut app)["paper"], "none");
+    let second = wait_for_form(&mut app);
+    assert_ne!(first, second);
+    assert!(app.run("ui.printSubmit", json!({"paper": first})).is_err());
+    assert_eq!(fake.jobs(), 2, "a form from the previous queue cannot submit");
+    app.run("ui.printSubmit", json!({"paper": second})).unwrap();
+    let sent = fake.sent.lock().unwrap();
+    let (bytes, job) = sent.last().unwrap();
+    assert!(String::from_utf8_lossy(bytes).contains("/MediaBox[0 0 425 650]"));
+    assert!(matches!(job.scaling, print::Scaling::Exact));
+    assert!(job.options.iter().all(|(name, _)| name != "media"), "geometry selects the Windows form");
+    assert_eq!((app.session.doc.last_section.page_w, app.session.doc.last_section.page_h), paper);
 }
 
 /// Native copies stay in the spooler; booklet pairing and padding happen once in its PDF.

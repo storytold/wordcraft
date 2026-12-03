@@ -4,6 +4,11 @@ use serde_json::{Value, json};
 
 use crate::print_page::{NO_SCALING, ORIENTATIONS, PAGES_PER_SHEET, PARITIES, PrintPage, RANGES};
 
+mod papers;
+#[cfg(any(windows, unix))]
+pub use papers::native_print_papers;
+pub(crate) use papers::{QueuePapers, update as update_papers};
+
 /// Metadata for the app-owned commands. Inspecting it never discovers printers or submits.
 pub fn commands(app: &crate::WordApp) -> Vec<Value> {
     let enabled = match &app.services.print {
@@ -11,13 +16,13 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
         Some(_) => true,
         None => false,
     };
-    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Letter|Legal|A4|… (Layout › Size names: Scale to paper size, every page scaled onto that paper and centred; the document is unchanged). Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
+    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Layout › Size name|form ID from ui.printPage. Scales the output and keeps the document’s size. Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
     vec![
         json!({"id":"ui.printSettings", "label":"Print settings", "location":"File › Print", "shortcut":null,
             "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; refresh?: bool. Empty params inspect printer/copies/duplex/grayscale, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printPage", "label":"Print page settings", "location":"File › Print", "shortcut":null,
-            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect. Updates are atomic. Never prints or opens a dialog.",
+            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printSubmit", "label":"Submit print job", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
         json!({"id":"ui.print", "label":"Print (alias of ui.printSubmit)", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
@@ -102,13 +107,14 @@ fn one_of<'a>(object: &'a serde_json::Map<String, Value>, key: &str, ids: impl I
 
 // PLAN(shell-w6): ui.printPage arm in app/commands.rs beside ui.printSettings: `"ui.printPage" => printing::print_page(self, &params)`.
 /// `ui.printPage`: read the Print page's settings, or validate an explicit update before changing any.
-/// Never prints, opens a dialog or starts discovery.
+/// Never prints or opens a dialog. Paper discovery runs on a separate worker.
 pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Value, String> {
     let object = params.as_object().ok_or("print page settings must be an object")?;
     const KEYS: [&str; 8] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
     if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
         return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, preview or zoom".into());
     }
+    update_papers(app, false, None);
     let mut next = app.print.settings.clone();
     let mut view = app.print.view.clone();
     if let Some(range) = one_of(object, "range", RANGES.iter().map(|(id, _)| *id))? {
@@ -128,9 +134,12 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
         }
     }
     if let Some(value) = object.get("paper") {
+        let queue = printer_name(&app.printing.settings);
         match value.as_str() {
-            Some(paper) if paper == NO_SCALING || wordcraft_geom::paper_by_name(paper).is_some() => next.paper = paper.to_owned(),
-            _ => return Err("paper must be none or a Layout › Size name".into()),
+            Some(paper) if paper == NO_SCALING || wordcraft_geom::paper_by_name(paper).is_some() || app.print.papers.form(queue, paper).is_some() => {
+                next.paper = paper.to_owned();
+            }
+            _ => return Err("paper must be none, a Layout › Size name or a form from the selected printer".into()),
         }
     }
     if let Some(value) = object.get("pages") {
@@ -158,6 +167,7 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
     Ok(json!({
         "range": settings.range, "pages": settings.pages, "parity": settings.parity, "orientation": settings.orientation,
         "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview,
+        "printerPapers": app.print.papers.forms.iter().map(|(id, form)| json!({"id": id, "name": form.name, "size": form.size})).collect::<Vec<_>>(),
         "zoom": if app.print.view.fit { Value::Null } else { json!(app.print.view.transform.scale) },
     }))
 }
@@ -379,8 +389,12 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
     if app.printing.busy() {
         return Err("A print job is already being submitted.".into());
     }
+    update_papers(app, false, None);
     let mut pdf_params = params.clone();
     let mut settings = app.printing.settings.clone();
+    let queue_form = app.print.papers.resolve(&mut pdf_params, printer_name(&settings))?;
+    let exact = queue_form.is_some_and(|form| form.media.is_none());
+    let queue_media = queue_form.and_then(|form| form.media.clone());
     let collate =
         params.get("collate").map(|value| value.as_bool().ok_or("collate must be a boolean")).transpose()?.unwrap_or(app.print.settings.collate);
     if chooses {
@@ -417,7 +431,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         let is_landscape = if mode != wordcraft_engine::print::Imposition::Single {
             let markup = wordcraft_engine::cmd::file::export_options(&app.session, &pdf_params).markup;
             let lay = app.session.export_layout_with(markup);
-            wordcraft_engine::print::sheets(params, &lay, app.session.current_pages(&lay))
+            wordcraft_engine::print::sheets(&pdf_params, &lay, app.session.current_pages(&lay))
                 .map_err(|e| e.to_string())?
                 .first()
                 .is_some_and(|s| s.width > s.height)
@@ -430,8 +444,9 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
             lay.pages.first().is_some_and(|p| p.w > p.h)
         };
         // Scale to paper size: ask the printer for that paper too, so it takes it from the right tray.
-        if let Some(media) = wordcraft_engine::print::paper(params).ok().flatten().and_then(|(name, _, _)| pwg_media(name)) {
-            print_options.push(("media".into(), media.into()));
+        let standard_media = || wordcraft_engine::print::paper(params).ok().flatten().and_then(|(name, _, _)| pwg_media(name)).map(str::to_owned);
+        if let Some(media) = queue_media.or_else(standard_media) {
+            print_options.push(("media".into(), media));
         }
         if is_landscape {
             print_options.push(("orientation-requested".into(), "4".into()));
@@ -440,6 +455,9 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
             print_options.push(("orientation-requested".into(), "3".into()));
         }
         let mut job = job_of(&settings, collate, print_options);
+        if exact {
+            job.scaling = craft::print::Scaling::Exact;
+        }
         let properties = std::mem::take(&mut app.print.driver_properties);
         if app.ui.backstage && app.ui.backstage_page == "print" {
             job.driver_settings = properties.take_for(app.session.document_id(), job.printer.as_deref());
