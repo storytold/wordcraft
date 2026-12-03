@@ -448,7 +448,7 @@ mod tests {
         crate::test_harness::frames(&mut h, 4);
         h.state_mut().run("ui.backstage", json!({"page": "home"})).unwrap();
         crate::test_harness::frames(&mut h, 4);
-        let at = h.get_by_label("Studio handbook (sample)").rect().center();
+        let at = h.get_by_label("Studio handbook").rect().center();
         let button =
             |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         h.input_mut().events.extend([egui::Event::PointerMoved(at), button(true)]);
