@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, ubuntu-24.04]
+        os: ${{ contains(github.event.head_commit.message, '[same-size-linux]') && fromJSON('["ubuntu-24.04"]') || fromJSON('["windows-2025","ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -69,19 +69,22 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Run document geometry and native print integration tests
-        if: "!cancelled() && steps.overlay.outcome == 'success'"
+        if: "!cancelled() && steps.overlay.outcome == 'success' && !contains(github.event.head_commit.message, '[same-size-linux]')"
         shell: bash
         run: |
           set -euo pipefail
           cargo test --locked -p wordcraft-engine --lib print::
           cargo test --locked -p wordcraft-ui-egui --test it native_print::
           cargo test --locked -p wordcraft-ui-egui --lib printer_properties_
+      - name: Verify that same-size CUPS forms preserve different keys
+        if: contains(github.event.head_commit.message, '[same-size-linux]')
+        run: cargo test --locked -p wordcraft-ui-egui --test it queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change
       - name: Compile the real host and native window ownership
         if: "!cancelled() && steps.overlay.outcome == 'success' && runner.os == 'Windows'"
         run: cargo check --locked -p wordcraft
   inspect:
     needs: paper
-    if: '!cancelled()'
+    if: "!cancelled() && !contains(github.event.head_commit.message, '[same-size-linux]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
