@@ -208,10 +208,17 @@ pub(crate) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> b
     if ids.is_empty() {
         return false;
     }
+    let id_set: std::collections::HashSet<u32> = ids.iter().copied().collect();
+    let has_any = |sec: &wordcraft_doc::section::SectionProps| -> bool {
+        [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even]
+            .into_iter()
+            .flatten()
+            .any(|id| id_set.contains(&id))
+    };
     let clear = |set: &mut wordcraft_doc::section::HeaderSet| -> bool {
         let mut changed = false;
         for slot in [&mut set.default, &mut set.first, &mut set.even] {
-            if slot.is_some_and(|id| ids.contains(&id)) {
+            if slot.is_some_and(|id| id_set.contains(&id)) {
                 *slot = None;
                 changed = true;
             }
@@ -221,18 +228,19 @@ pub(crate) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> b
     clear(&mut doc.last_section.headers);
     clear(&mut doc.last_section.footers);
     for path in doc.para_paths(StoryRef::Body) {
-        if doc.para(StoryRef::Body, &path).is_some_and(|p| p.section.is_some())
+        if doc.para(StoryRef::Body, &path).and_then(|p| p.section.as_deref()).is_some_and(has_any)
             && let Ok(p) = doc.para_mut(StoryRef::Body, &path)
             && let Some(sec) = p.section.as_mut()
         {
-            let changed = clear(&mut sec.headers) | clear(&mut sec.footers);
-            if changed {
+            let headers_changed = clear(&mut sec.headers);
+            let footers_changed = clear(&mut sec.footers);
+            if headers_changed || footers_changed {
                 p.touch();
             }
         }
     }
     let mut any = false;
-    for id in ids {
+    for id in &id_set {
         any |= doc.parts.remove(id).is_some();
     }
     any
@@ -387,4 +395,68 @@ pub(crate) fn removed_final_hf_slots(doc: &wordcraft_doc::Document) -> Option<((
         }
     }
     Some(((rec.author, rec.date), slots))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, Document, Paragraph, PartKind, para_block};
+
+    /// #6276 CR4 finding 5: `strip_headers` uses O(1) membership lookup over a large reference
+    /// set (10k header/footer parts), clears both header and footer slots on each matching section
+    /// paragraph, and leaves unrelated section paragraphs untouched.
+    #[test]
+    fn strip_headers_clears_both_header_and_footer_sets_at_10k_refs_without_touching_unrelated() {
+        let mut doc = Document::new();
+        doc.body.clear();
+
+        let keep_hdr = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Keep H", Default::default()))]);
+        let keep_ftr = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text("Keep F", Default::default()))]);
+        let mut keep_para = Paragraph::new();
+        keep_para.section = Some(Box::new(SectionProps {
+            headers: HeaderSet { default: Some(keep_hdr), ..Default::default() },
+            footers: HeaderSet { default: Some(keep_ftr), ..Default::default() },
+            ..SectionProps::default()
+        }));
+        let keep_arc = Arc::new(Block::Para(keep_para));
+        doc.body.push(Arc::clone(&keep_arc));
+
+        const SECTIONS: usize = 5_000;
+        let mut to_strip = Vec::with_capacity(SECTIONS * 2 + 2);
+        for _ in 0..SECTIONS {
+            let hid = doc.add_part(PartKind::Header, vec![para_block(Paragraph::new())]);
+            let fid = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::new())]);
+            to_strip.push(hid);
+            to_strip.push(fid);
+            let mut p = Paragraph::new();
+            p.section = Some(Box::new(SectionProps {
+                headers: HeaderSet { default: Some(hid), ..Default::default() },
+                footers: HeaderSet { default: Some(fid), ..Default::default() },
+                ..SectionProps::default()
+            }));
+            doc.body.push(Arc::new(Block::Para(p)));
+        }
+        let last_h = doc.add_part(PartKind::Header, vec![para_block(Paragraph::new())]);
+        let last_f = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::new())]);
+        to_strip.push(last_h);
+        to_strip.push(last_f);
+        doc.last_section.headers.default = Some(last_h);
+        doc.last_section.footers.default = Some(last_f);
+
+        assert!(strip_headers(&mut doc, &to_strip));
+        assert!(Arc::ptr_eq(&doc.body[0], &keep_arc), "unrelated section paragraph is not cloned or touched");
+        assert_eq!(doc.body[0].as_para().unwrap().section.as_ref().unwrap().headers.default, Some(keep_hdr));
+        assert_eq!(doc.body[0].as_para().unwrap().section.as_ref().unwrap().footers.default, Some(keep_ftr));
+        for blk in &doc.body[1..] {
+            let sec = blk.as_para().unwrap().section.as_ref().unwrap();
+            assert_eq!(sec.headers, HeaderSet::default(), "all stripped headers cleared");
+            assert_eq!(sec.footers, HeaderSet::default(), "all stripped footers cleared");
+        }
+        assert_eq!(doc.last_section.headers, HeaderSet::default());
+        assert_eq!(doc.last_section.footers, HeaderSet::default());
+        assert_eq!(doc.parts.len(), 2, "only kept header and footer remain");
+        assert!(doc.parts.contains_key(&keep_hdr) && doc.parts.contains_key(&keep_ftr));
+    }
 }
