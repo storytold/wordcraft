@@ -2142,7 +2142,8 @@ fn is_strict_ooxml_ns(ns: &[u8]) -> bool {
     ns.starts_with(b"http://purl.oclc.org/ooxml/")
 }
 
-/// Full namespace URIs known to be supported by Word as `mc:Choice/@Requires` capabilities.
+/// Whether `ns` is an exact full namespace URI known to be supported by Word as an
+/// `mc:Choice/@Requires` capability.
 ///
 /// The measured anchor is `http://schemas.microsoft.com/office/word/2010/wordprocessingShape`
 /// (`wps`, corpus document `d60c276dc845` and Word for Mac 16.114.4 context probes).
@@ -2153,36 +2154,34 @@ fn is_strict_ooxml_ns(ns: &[u8]) -> bool {
 ///
 /// Match by exact URI equality only — never prefix or namespace-family matching.
 /// Additions require a Word measurement or a Word-produced document showing the `Requires` value.
-const WORD_MCE_CAPABILITIES: &[&[u8]] = &[
-    // Word 2010 shapes (wps — measured anchor).
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
-    // Word 2010 shape groups, drawing canvas, ink, and drawing extensions (wpg, wpc, wpi, wp14).
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingInk",
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
-    // Word 2010 and 2012 WordprocessingML extensions (w14, w15).
-    b"http://schemas.microsoft.com/office/word/2010/wordml",
-    b"http://schemas.microsoft.com/office/word/2012/wordml",
-    // Office 2010 and 2012 DrawingML extensions (a14, pic14, dgm14, cdr14, a15, c15, cs).
-    b"http://schemas.microsoft.com/office/drawing/2010/main",
-    b"http://schemas.microsoft.com/office/drawing/2010/picture",
-    b"http://schemas.microsoft.com/office/drawing/2010/diagram",
-    b"http://schemas.microsoft.com/office/drawing/2010/chartDrawing",
-    b"http://schemas.microsoft.com/office/drawing/2012/main",
-    b"http://schemas.microsoft.com/office/drawing/2012/chart",
-    b"http://schemas.microsoft.com/office/drawing/2012/chartStyle",
-];
-
-/// Whether `ns` is an exact URI in [`WORD_MCE_CAPABILITIES`].
 fn is_word_mce_capability(ns: &[u8]) -> bool {
-    WORD_MCE_CAPABILITIES.iter().any(|&uri| uri == ns)
+    matches!(
+        ns,
+        // Word 2010 shapes (wps — measured anchor).
+        b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            // Word 2010 shape groups, drawing canvas, ink, and drawing extensions (wpg, wpc, wpi, wp14).
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingInk"
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
+            // Word 2010 and 2012 WordprocessingML extensions (w14, w15).
+            | b"http://schemas.microsoft.com/office/word/2010/wordml"
+            | b"http://schemas.microsoft.com/office/word/2012/wordml"
+            // Office 2010 and 2012 DrawingML extensions (a14, pic14, dgm14, cdr14, a15, c15, cs).
+            | b"http://schemas.microsoft.com/office/drawing/2010/main"
+            | b"http://schemas.microsoft.com/office/drawing/2010/picture"
+            | b"http://schemas.microsoft.com/office/drawing/2010/diagram"
+            | b"http://schemas.microsoft.com/office/drawing/2010/chartDrawing"
+            | b"http://schemas.microsoft.com/office/drawing/2012/main"
+            | b"http://schemas.microsoft.com/office/drawing/2012/chart"
+            | b"http://schemas.microsoft.com/office/drawing/2012/chartStyle"
+    )
 }
 
 /// Evaluation outcome of an `mc:Choice/@Requires` attribute.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChoiceRequires {
-    /// Every required prefix resolved to an exact URI in [`WORD_MCE_CAPABILITIES`] (or `Requires`
+    /// Every required prefix resolved to an exact URI in [`is_word_mce_capability`] (or `Requires`
     /// was absent).
     Satisfied,
     /// At least one required prefix resolved to an unlisted URI, was undeclared, or was malformed.
@@ -2192,7 +2191,7 @@ enum ChoiceRequires {
     Unresolved,
 }
 
-/// Evaluate a single prefix token from `mc:Choice/@Requires` against [`WORD_MCE_CAPABILITIES`].
+/// Evaluate a single prefix token from `mc:Choice/@Requires` against [`is_word_mce_capability`].
 fn prefix_requires_state(prefix: &str, res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceRequires {
     observation_contract! {
         rules: "-";
@@ -2218,7 +2217,7 @@ fn prefix_requires_state(prefix: &str, res: &NamespaceResolver, declared: &[Vec<
 /// Evaluate an `mc:Choice` element's `Requires` attribute:
 /// - Missing `Requires` is [`ChoiceRequires::Satisfied`] (measured in Word for Mac probe `r1`:
 ///   fractional radii inside an `mc:Choice` with no `Requires` attribute are refused).
-/// - If every whitespace-delimited prefix resolves to an exact URI in [`WORD_MCE_CAPABILITIES`],
+/// - If every whitespace-delimited prefix resolves to an exact URI in [`is_word_mce_capability`],
 ///   returns [`ChoiceRequires::Satisfied`]; any unlisted URI (including a family-shaped one)
 ///   returns [`ChoiceRequires::Unsatisfied`].
 /// - If `Requires` itself or any non-unsatisfied prefix binding cannot be resolved because of an
