@@ -18,6 +18,9 @@ pub(crate) struct ChromeOpen {
     pub(crate) undo: bool,
     /// The actions marked in the open Undo drop-down; back to none whenever the drop-down is closed.
     pub(crate) undo_mark: craft::ui::list::UndoMark,
+    /// The rows and mark the Undo drop-down had when it closed, drawn through its exit fade: a pick has already
+    /// undone those steps, so the live history would empty the list as it fades (#8141).
+    pub(crate) undo_closing: Option<(Vec<String>, craft::ui::list::UndoMark)>,
     /// The command search.
     pub(crate) search: bool,
     /// How the title bar's controls at the end fit the room the leading controls leave them.
@@ -34,6 +37,9 @@ pub(crate) struct ChromeOpen {
     pub(crate) ribbon_context_menu: bool,
     /// Per-frame counter bumped in `paint_window` while [`ChromeOpen::ribbon_context_menu`] is true.
     pub(crate) ribbon_context_menu_tick: u64,
+    /// Per-frame counter bumped in `paint_window` while keyboard focus sits outside the document canvas,
+    /// keeping `MemoView` mounted with the same `Id` while preventing stale focus/tooltip replay.
+    pub(crate) focus_tick: u64,
 }
 
 /// The steps a bar's group of controls takes in a narrow window, from the fullest to the most compact.
@@ -295,7 +301,7 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `title_bar` slot (`None` while popups/keytips are active so they run live).
     pub(crate) fn title_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
-        if self.chrome.undo || self.chrome.search || self.keytips_active {
+        if self.chrome.undo || self.chrome.undo_closing.is_some() || self.chrome.search || self.keytips_active {
             return None;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -319,6 +325,7 @@ impl WordApp {
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
     }
@@ -334,6 +341,7 @@ impl WordApp {
         self.windows.shown().hash(&mut h);
         self.ui.language.hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
     }
@@ -514,6 +522,7 @@ impl WordApp {
         self.canvas.table_tool.hash(&mut h);
         self.canvas.link_from.is_some().hash(&mut h);
         self.command_states.revision().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
         if self.chrome.ribbon_context_menu {
             (true, self.chrome.ribbon_context_menu_tick).hash(&mut h);
         }
@@ -554,6 +563,7 @@ impl WordApp {
         self.chrome.status_fit.step().hash(&mut h);
         self.font_generation.hash(&mut h);
         wordcraft_engine::proof::dictionary_generation().hash(&mut h);
+        self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
     }

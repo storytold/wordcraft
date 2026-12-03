@@ -513,19 +513,42 @@ fn title_bar_controls_never_overlap_in_a_narrow_window() {
     }
 }
 
+/// Flattens nested `Shape::Vec` and replayed `Shape::PaintChunk` groups into `out`.
+fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
+    fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, out)),
+            other => out.push(other),
+        }
+    }
+    for clipped in shapes {
+        walk(&clipped.shape, out);
+    }
+}
+
 /// The texts the last frame painted on the row of `anchor` (its vertical middle inside theirs), each with the part of
 /// it its clip lets show.
 fn painted_on_row_of(h: &egui_kittest::Harness<'static, WordApp>, anchor: egui::Rect) -> Vec<(String, egui::Rect)> {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, y: f32, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, clip, y, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, clip.intersect(c.clip_rect), y, out)),
+            egui::Shape::Text(t) => {
+                let r = shape.visual_bounding_rect().intersect(clip);
+                if r.is_positive() && r.min.y <= y && y <= r.max.y {
+                    out.push((t.galley.text().to_string(), r));
+                }
+            }
+            _ => {}
+        }
+    }
     let y = anchor.center().y;
-    h.output()
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Text(t) => Some((t.galley.text().to_string(), c.shape.visual_bounding_rect().intersect(c.clip_rect))),
-            _ => None,
-        })
-        .filter(|(_, r)| r.is_positive() && r.min.y <= y && y <= r.max.y)
-        .collect()
+    let mut out = Vec::new();
+    for c in &h.output().shapes {
+        walk(&c.shape, c.clip_rect, y, &mut out);
+    }
+    out
 }
 
 /// #5886: the status bar's texts stop before its controls on the right; in a narrow window the ones that don't fit
@@ -699,6 +722,7 @@ fn switch_track_and_knob(shapes: &[egui::epaint::ClippedShape], switch_rect: egu
     fn filled_rects(shape: &egui::Shape, inside: egui::Rect, out: &mut Vec<egui::Rect>) {
         match shape {
             egui::Shape::Vec(children) => children.iter().for_each(|c| filled_rects(c, inside, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| filled_rects(&c.shape, inside, out)),
             egui::Shape::Rect(r) if r.blur_width == 0.0 && r.fill != egui::Color32::TRANSPARENT && inside.contains_rect(r.rect) => {
                 out.push(r.rect);
             }
@@ -793,22 +817,6 @@ fn ribbon_and_chrome_buttons_have_responsive_hover_lighting_and_contrast() {
         egui::Color32::from(craft::theme::Srgba::from(rgba))
     }
 
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
-    }
-
     fn find_button_fill(shapes: &[egui::epaint::ClippedShape], rect: egui::Rect) -> Option<(egui::Color32, egui::CornerRadius)> {
         let mut flattened = Vec::new();
         collect_shapes(shapes, &mut flattened);
@@ -884,22 +892,6 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
 
     fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
         egui::Color32::from(craft::theme::Srgba::from(rgba))
-    }
-
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
     }
 
     for theme in ["light", "dark"] {
@@ -998,22 +990,6 @@ fn discord_icons_distinguish_title_bar_pill_and_ribbon_accent() {
 
     fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
         egui::Color32::from(craft::theme::Srgba::from(rgba))
-    }
-
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
     }
 
     for theme in ["light", "dark"] {
@@ -1129,22 +1105,6 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
 
     // 2. Zoom slider thumb proportions:
     // Slider thumb is rendered as a round knob sized at glyph_md (14 pt) for ControlSize::Md.
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
-    }
-
     let mut shapes = Vec::new();
     collect_shapes(&h.output().shapes, &mut shapes);
 
@@ -1218,6 +1178,9 @@ fn slot_versions_stay_stable_while_idle_or_scrolling_and_invalidate_on_changes()
     assert_eq!(app.title_bar_slot_version(), None);
     assert_eq!(app.screen_bar_slot_version(), None);
     app.chrome.search = false;
+    app.chrome.undo_closing = Some((vec!["Typing".into()], Default::default()));
+    assert_eq!(app.title_bar_slot_version(), None);
+    app.chrome.undo_closing = None;
     app.keytips_active = true;
     assert_eq!(app.ribbon_slot_version(), None);
     assert_eq!(app.title_bar_slot_version(), None);

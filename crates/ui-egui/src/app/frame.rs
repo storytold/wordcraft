@@ -79,6 +79,14 @@ impl WordApp {
         if self.chrome.ribbon_context_menu {
             self.chrome.ribbon_context_menu_tick = self.chrome.ribbon_context_menu_tick.wrapping_add(1);
         }
+        // Keep chrome slots mounted in MemoView (preserving egui::Id) while forcing live runs
+        // when focus sits outside the canvas or an AccessKit action arrives so Tab traversal,
+        // programmatic focus requests, and keyboard-focus tooltips work without stale replay.
+        let chrome_focus_live = (!self.canvas.focused(ui.ctx()) && ui.ctx().memory(|m| m.focused()).is_some())
+            || ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(_))));
+        if chrome_focus_live {
+            self.chrome.focus_tick = self.chrome.focus_tick.wrapping_add(1);
+        }
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
@@ -111,7 +119,14 @@ impl WordApp {
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
             .status(true, WordApp::status_bar_slot_version, chrome::status_bar::show)
             .body(|ui, _cx, app: &mut WordApp| {
-                if !app.has_document() || stale(app) {
+                if stale(app) {
+                    return;
+                }
+                if !app.has_document() {
+                    // The page area offers Blank document, Browse… and Home, so the empty window
+                    // is not a dead end (#3126). The page itself stays empty until one is made or
+                    // opened, as #1129 has it.
+                    crate::canvas::empty_state(app, ui);
                     return;
                 }
                 panes::show(app, ui, |ui, _cx, app| {
