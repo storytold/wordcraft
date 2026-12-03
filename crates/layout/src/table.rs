@@ -617,7 +617,13 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
 }
 
 pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize) -> TableLayout {
-    layout_table_rows(ctx, story, t, path, avail, depth, None)
+    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::All)
+}
+
+/// Lay out only the first `count` rows of `t`, keeping column widths, borders, and vertical-merge
+/// boundaries true to the whole table (for look-ahead checks like `table_start_need`).
+pub(crate) fn layout_table_prefix(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, count: usize) -> TableLayout {
+    layout_table_rows(ctx, story, t, path, avail, depth, RowScope::Prefix(count))
 }
 
 /// Row `ri` of the body table laid out again for where it lands on a page, `room` points above the
@@ -627,9 +633,25 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
 pub fn layout_table_row_in(ctx: &mut Ctx, t: &Table, path: &[u32], avail: f32, ri: usize, room: f32) -> Option<RowLayout> {
     // A look ahead: list and equation numbers in the cells don't count again.
     let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-    let mut tl = layout_table_rows(ctx, StoryRef::Body, t, path, avail, 1, Some((ri, room)));
+    let mut tl = layout_table_rows(ctx, StoryRef::Body, t, path, avail, 1, RowScope::Only(ri, room));
     (ctx.counters, ctx.eq_count) = (counters, eq_count);
     tl.rows.pop()
+}
+
+#[derive(Clone, Copy)]
+enum RowScope {
+    All,
+    Prefix(usize),
+    Only(usize, f32),
+}
+
+fn row_continues_vmerge(row: &Row, g: usize) -> bool {
+    let mut gx = row.first_grid();
+    row.cells.iter().any(|x| {
+        let at = gx;
+        gx += x.span();
+        at == g && x.props.vmerge == VMerge::Continue
+    })
 }
 
 /// How many rows after row `ri` the merged cells starting in it run on (0 without any).
@@ -644,14 +666,7 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
             continue;
         }
         let mut k = ri + 1;
-        while t.rows.get(k).is_some_and(|r| {
-            let mut gx = r.first_grid();
-            r.cells.iter().any(|x| {
-                let at = gx;
-                gx += x.span();
-                at == g && x.props.vmerge == VMerge::Continue
-            })
-        }) {
+        while t.rows.get(k).is_some_and(|r| row_continues_vmerge(r, g)) {
             k += 1;
         }
         most = most.max(k - ri - 1);
@@ -659,22 +674,27 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
     most
 }
 
-/// [`layout_table`], or with `only` = (row, room) just that row, its merged cells aligned within
-/// `room` (see [`layout_table_row_in`]).
-fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, only: Option<(usize, f32)>) -> TableLayout {
+/// [`layout_table`], or with `RowScope::Prefix(n)` only the first `n` rows, or with
+/// `RowScope::Only(row, room)` just that row, its merged cells aligned within `room` (see
+/// [`layout_table_row_in`]).
+fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, scope: RowScope) -> TableLayout {
     let style = table_style(ctx, t);
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
     let mut looks: Vec<(Region, RegionLook)> = Vec::new();
     let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, t, avail, depth, style.as_ref());
     let nrows = t.rows.len();
+    let layout_count = match scope {
+        RowScope::Prefix(n) => n.min(nrows),
+        RowScope::All | RowScope::Only(..) => nrows,
+    };
     // First pass: lay out every cell's content.
 
-    let mut rows: Vec<Vec<CellBox>> = Vec::with_capacity(nrows);
-    let mut heights: Vec<f32> = Vec::with_capacity(nrows);
-    let mut bottoms: Vec<f32> = Vec::with_capacity(nrows);
-    let mut edges: Vec<f32> = Vec::with_capacity(nrows);
-    for (ri, row) in t.rows.iter().enumerate() {
+    let mut rows: Vec<Vec<CellBox>> = Vec::with_capacity(layout_count);
+    let mut heights: Vec<f32> = Vec::with_capacity(layout_count);
+    let mut bottoms: Vec<f32> = Vec::with_capacity(layout_count);
+    let mut edges: Vec<f32> = Vec::with_capacity(layout_count);
+    for (ri, row) in t.rows.iter().take(layout_count).enumerate() {
         let mut g = row.first_grid();
         let mut cells = Vec::with_capacity(row.cells.len());
         let mut rh = 0.0f32;
@@ -842,11 +862,15 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         heights.push(if collapsed && !cells.is_empty() { rh.max(0.0) } else { rh.max(4.0) });
         rows.push(cells);
     }
-    grow_vertical_merges(&rows, &mut heights);
+    let only = match scope {
+        RowScope::Only(row, room) => Some((row, room)),
+        RowScope::All | RowScope::Prefix(..) => None,
+    };
+    grow_vertical_merges(t, &rows, &mut heights);
     finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only })
 }
 
-fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
+fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
     // Vertically merged cells: grow the last row of the merge if the content is taller.
     for ri in 0..rows.len() {
         let restarts: Vec<(usize, f32, usize)> =
@@ -855,6 +879,11 @@ fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
             let mut end = ri;
             while rows.get(end + 1).is_some_and(|r| r.iter().any(|c| c.g == g && c.vmerge == VMerge::Continue)) {
                 end += 1;
+            }
+            // When laying out only a prefix of the table, a merge that continues past it ends in
+            // a later row, not on the prefix's last row.
+            if end + 1 == rows.len() && t.rows.get(end + 1).is_some_and(|r| row_continues_vmerge(r, g)) {
+                continue;
             }
             let have: f32 = heights.get(ri..=end).map(|s| s.iter().sum()).unwrap_or(0.0);
             if h > have
@@ -891,6 +920,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     let cont: Vec<Vec<usize>> = t
         .rows
         .iter()
+        .take((rows.len() + 1).min(t.rows.len()))
         .map(|r| {
             let mut gx = r.first_grid();
             r.cells
