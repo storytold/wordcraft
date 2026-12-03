@@ -337,11 +337,42 @@ impl WordApp {
 
     /// Where window `key`, owning a pick for `document`, stands (windowless trial).
     pub(crate) fn pick_owner_surface(&self, ctx: &egui::Context, key: u64, document: u64) -> OwnerSurface {
-        let Some(w) = self.windows.get(key).filter(|w| w.doc == document && self.session.is_open(document)) else { return OwnerSurface::Gone };
+        if !self.window_shows(key, document) {
+            return OwnerSurface::Gone;
+        }
+        let Some(w) = self.windows.get(key) else { return OwnerSurface::Gone };
         match w.mount {
             NativeMount::Rejected => OwnerSurface::Gone,
             NativeMount::Pending => OwnerSurface::Pending,
             NativeMount::Attached => OwnerSurface::Attached { viewport: self.windows.viewport(ctx, key), attempt: w.mount_attempt },
+        }
+    }
+
+    /// Whether window `key` shows open document `document` now. The drawn window's entry is updated
+    /// only when another window is drawn, so its document is read from the drawn state.
+    pub(crate) fn window_shows(&self, key: u64, document: u64) -> bool {
+        let shown = if key == self.windows.shown() { Some(self.shown_document) } else { self.windows.get(key).map(|w| w.doc) };
+        shown == Some(document) && self.session.is_open(document)
+    }
+
+    /// Clear the per-window state a pick of window `key` left pending (Change Picture's target, a
+    /// recipient list being chosen), in its parked state when another window is drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_window_pick_state(&mut self, key: u64, picture: bool, recipients: bool) {
+        if key == self.windows.shown() {
+            if picture {
+                self.change_picture_target = None;
+            }
+            if recipients {
+                self.recipient_list_pending = false;
+            }
+        } else if let Some(ui) = self.windows.get_mut(key).and_then(|w| w.ui.as_mut()) {
+            if picture {
+                ui.change_picture_target = None;
+            }
+            if recipients {
+                ui.recipient_list_pending = false;
+            }
         }
     }
 
@@ -883,6 +914,11 @@ impl WordApp {
     /// asks about unsaved changes first.
     pub(crate) fn close_window(&mut self, key: u64) {
         if self.raise_closing().is_some() {
+            return;
+        }
+        // Its own system file dialog may still use this window: close it once that has ended.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.defer_close_for_native_panel(key) {
             return;
         }
         if !self.enter_window(key) {

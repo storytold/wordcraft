@@ -183,6 +183,8 @@ impl WordApp {
                 windowless_save_folders: _,
             #[cfg(not(target_arch = "wasm32"))]
                 owned_picks: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                native_windows: _,
             recovery_seen: _,
             no_document: _,
             windows: _,

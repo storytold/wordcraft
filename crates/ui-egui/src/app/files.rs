@@ -509,10 +509,9 @@ impl WordApp {
             return false;
         }
         // A system file dialog may still use its window's handles until it answers: the loop keeps
-        // running (and closes what it can) until it has, then the quit goes on.
+        // running (and closes what it can), and the quit goes on by itself once they have ended.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.native_file_panels_open() {
-            self.status(tl!("Close the open file dialog before quitting."));
+        if self.defer_quit_for_native_panels() {
             return false;
         }
         if self.quit_requested {
@@ -547,6 +546,16 @@ impl WordApp {
     pub(super) fn close_document(&mut self, params: &Value) -> Result<Value, String> {
         if let Some(result) = self.raise_closing() {
             return Ok(result);
+        }
+        // This window's own system file dialog may still use it: close (or go on quitting) once
+        // that has ended.
+        #[cfg(not(target_arch = "wasm32"))]
+        if params.get("quit").and_then(Value::as_bool) == Some(true) {
+            if self.defer_quit_for_native_panels() {
+                return Ok(json!({"closed": false, "deferred": true}));
+            }
+        } else if self.defer_close_for_native_panel(self.windows.shown()) {
+            return Ok(json!({"closed": false, "deferred": true}));
         }
         if self.closes_only_its_window("file.close", params) && self.close_window_only()? {
             return Ok(json!({"closed": true, "window": true}));

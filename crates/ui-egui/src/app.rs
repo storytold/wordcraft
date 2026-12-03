@@ -138,6 +138,8 @@ impl WordApp {
             windowless_save_folders: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             owned_picks: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            native_windows: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
             recovery_seen: false,

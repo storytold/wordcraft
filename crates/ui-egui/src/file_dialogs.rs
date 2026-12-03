@@ -117,29 +117,27 @@ pub(crate) struct PendingDialog {
 const MISSING_PASSES: u32 = 5;
 #[cfg(not(target_arch = "wasm32"))]
 const MISSING_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+/// Most system file dialogs that may use a window's handles at once: launched and not answered,
+/// plus cancelled ones not yet settled. A native pick beyond it waits, holding nothing.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NATIVE_OPERATIONS: usize = 2;
 
-/// The desktop's part of an owner-bound pick in the windowless trial: it finds the native window
-/// of a document's viewport and pumps that pick's private panels on it. The window is borrowed only
-/// for the call; nothing here keeps a window or a raw handle.
-///
-/// What each answer means to the router:
-/// - **unsupported** (`finds_native_windows` is false): this desktop cannot name document windows at
-///   all. Every pick uses the in-app chooser at once and the status line says why.
-/// - **missing** (`native_window` is `None` for an attached owner before launch): the window is not
-///   published yet or is already gone. The pick waits [`MISSING_PASSES`] scheduled passes, then uses
-///   the in-app chooser on the owner's host and says why. It never launches unparented.
-/// - **dead** (after launch, `native_window` no longer gives the launched incarnation): the ticket
-///   is forgotten and cancelled, and its owner learns it changed. Its [`ParentLease`] is kept until
-///   the panel has answered.
+/// The desktop's read-only view of its native windows: the incarnation of the live native window a
+/// document viewport has now, `None` while it has none (not attached yet, or gone). A window
+/// recreated under the same viewport has a new incarnation. Injected with
+/// [`WordApp::set_native_window_lookup`]; without one, picks use the in-app chooser and say why.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait NativeWindowLookup {
+    fn incarnation(&self, viewport: egui::ViewportId) -> Option<std::num::NonZeroU64>;
+}
+
+/// The desktop's panel pumps for owned picks. The window is borrowed or leased only through these
+/// calls; nothing here keeps a window or a raw handle.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait OwnerPanels {
-    /// Whether this desktop can look up a document viewport's native window.
-    fn finds_native_windows(&self) -> bool;
-    /// The incarnation of `viewport`'s live native window, `None` while the desktop holds none.
-    fn native_window(&self, viewport: egui::ViewportId) -> Option<std::num::NonZeroU64>;
     /// Pump `panels` with exactly that window (`viewport` at `incarnation`) as the parent, and
-    /// return what keeps that window alive while a panel may still use its handles. `None`,
-    /// without pumping, when that window is no longer live.
+    /// return what keeps that window alive while the launched panel may still use its handles.
+    /// `None`, without pumping, when that window is no longer live.
     fn pump_parented(
         &mut self,
         viewport: egui::ViewportId,
@@ -148,7 +146,7 @@ pub trait OwnerPanels {
         host: &mut DialogHost,
     ) -> Option<ParentLease>;
     /// Pump `panels` without a parent. The router calls it only when nothing can show natively:
-    /// the pick asked for the in-app chooser, or its one native panel already showed (later
+    /// the pick asked for the in-app chooser, or its one native panel already launched (later
     /// pumps collect its answer, and clean up a forgotten one).
     fn pump_unparented(&mut self, panels: &mut FilePanels, host: &mut DialogHost);
 }
@@ -156,8 +154,8 @@ pub trait OwnerPanels {
 /// What the desktop hands back for a native panel it launched on a window: it keeps that window
 /// alive (on the desktop, a strong reference to it) because the platform's dialog backend may use
 /// the parent's handles after the launching call returns, until the panel answers. The router
-/// holds it with the ticket and drops it only once the panel has answered, or, for a cancelled
-/// ticket, once the forgotten panel has settled. Opaque here: no window or handle is read.
+/// holds it with the ticket and drops it, on the loop's thread, only once the panel has answered,
+/// or, for a cancelled ticket, once the forgotten panel has settled. Opaque here.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ParentLease {
     _keep: Box<dyn std::any::Any + Send>,
@@ -171,19 +169,12 @@ impl ParentLease {
     }
 }
 
-/// A desktop without the window lookup: every pick uses the in-app chooser ([`OwnerPanels`]'s
-/// "unsupported"). An intermediate stage and a test adapter, not the release wiring.
+/// A desktop that only pumps without a parent: an intermediate stage and a test adapter.
 #[cfg(not(target_arch = "wasm32"))]
 struct NoWindowLookup<F>(F);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<F: FnMut(&mut FilePanels, &mut DialogHost)> OwnerPanels for NoWindowLookup<F> {
-    fn finds_native_windows(&self) -> bool {
-        false
-    }
-    fn native_window(&self, _: egui::ViewportId) -> Option<std::num::NonZeroU64> {
-        None
-    }
     fn pump_parented(&mut self, _: egui::ViewportId, _: std::num::NonZeroU64, _: &mut FilePanels, _: &mut DialogHost) -> Option<ParentLease> {
         None
     }
@@ -192,19 +183,32 @@ impl<F: FnMut(&mut FilePanels, &mut DialogHost)> OwnerPanels for NoWindowLookup<
     }
 }
 
-/// The windowless trial's picks, each bound to the window that asked, and the cleanup of one
-/// cancelled native panel. App-wide: focusing another window never moves a pick.
+/// The windowless trial's picks, each bound to the window that asked, cancelled native panels
+/// still settling, and the close or quit that waits for them. App-wide: focusing another window
+/// never moves a pick.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct OwnedPicks {
     /// At most one per window.
     jobs: Vec<OwnedPick>,
     /// Forgotten native panels, each pumped until it settles and kept with its parent's lease till
-    /// then. They never block another pick; each is a panel still on screen.
+    /// then. Bounded with the live ones by [`MAX_NATIVE_OPERATIONS`].
     retired: Vec<Retired>,
+    /// Closes and a quit asked for while a system dialog still used a window, replayed once it ended.
+    deferred: Vec<ExitIntent>,
 }
 
-/// A cancelled ticket whose native panel showed: forgotten, so its answer is dropped.
+/// A close or quit waiting for system dialogs to end.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExitIntent {
+    /// Quit (the app menu, the OS, the last window's close): waits for every system dialog.
+    Quit,
+    /// Close window `key` (its close button, File › Close in it): waits for that window's own.
+    Close(u64),
+}
+
+/// A cancelled ticket whose native panel launched: forgotten, so its answer is dropped.
 #[cfg(not(target_arch = "wasm32"))]
 struct Retired {
     files: FileService,
@@ -220,13 +224,19 @@ struct OwnedPick {
     after: AfterPick,
     /// Held until the route is settled; the private service gets it right before its first pump.
     request: PickRequest,
-    /// The in-app chooser answers it: asked for, preferred, or no native window could be found.
+    /// The in-app chooser answers it: asked for, preferred, no lookup, or no native window found.
     in_app: bool,
+    /// The exact native window the pick belongs to: taken at the gesture from an attached owner,
+    /// or at its first attachment from an owner that was still mounting. Never taken again.
+    pin: Option<NativeOwner>,
+    /// The owner was still mounting at the gesture, so its first attachment may be pinned.
+    bind_on_attach: bool,
     /// Scheduled passes counted without a live native window, and the pass counted last.
     missing: u32,
     missing_pass: Option<u64>,
     ticket: Option<Ticket>,
-    /// Taken by a pump that had just checked the owner; settled by [`WordApp::poll_file_dialog`].
+    /// Taken by a pump that had just checked the owner; settled by [`WordApp::poll_file_dialog`]
+    /// after checking it again.
     answer: Option<Picked>,
 }
 
@@ -237,9 +247,9 @@ struct Ticket {
     id: PickId,
     files: FileService,
     panels: FilePanels,
-    /// The exact native window its panel launched on; `None` for the in-app chooser.
-    native: Option<NativeOwner>,
-    /// Keeps that window alive until the panel answers.
+    /// Whether its panel launches on `pin` (else the in-app chooser answers it).
+    native: bool,
+    /// Keeps the pinned window alive until the panel answers.
     lease: Option<ParentLease>,
     /// Whether the panels have been pumped: an unpumped ticket never reached a panel.
     pumped: bool,
@@ -264,7 +274,7 @@ struct NativeOwner {
 enum PickEnd {
     /// Its window or document closed, or the window's surface was rejected.
     Gone,
-    /// The native window its panel launched on is no longer the owner's.
+    /// The native window it was pinned to is no longer the owner's.
     Changed,
     /// Another prompt took the Replace confirmation's place.
     Replaced,
@@ -304,6 +314,12 @@ impl WordApp {
         self
     }
 
+    /// The desktop's view of its native windows, for the windowless trial's system file dialogs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_native_window_lookup(&mut self, lookup: Option<std::sync::Arc<dyn NativeWindowLookup + Send + Sync>>) {
+        self.native_windows = lookup;
+    }
+
     /// Ask the file service for a file and do `after` with the answer. Called in the pass of the
     /// user's gesture, since the browser's picker needs its activation. Ignored while another
     /// dialog is open.
@@ -313,48 +329,89 @@ impl WordApp {
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
-        let fallback = req.fallback || self.fallback_chooser;
         // The windowless trial binds every pick to the window that asked and the document it
         // shows (the Start screen's placeholder included); see `pump_owned_picks`.
         #[cfg(not(target_arch = "wasm32"))]
         if self.windows.windowless_trial() {
-            self.owned_picks.jobs.push(OwnedPick {
-                window: self.windows.shown(),
-                document: self.shown_document,
-                after,
-                request: req,
-                in_app: fallback,
-                missing: 0,
-                missing_pass: None,
-                ticket: None,
-                answer: None,
-            });
-            if let Some(ctx) = &self.ctx {
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
-            return Asked::Pending;
+            return self.push_owned_pick(self.windows.shown(), self.shown_document, req, after);
         }
+        let fallback = req.fallback || self.fallback_chooser;
         let id = self.host.files().pick(req.fallback(fallback));
         self.file_dialog = Some(PendingDialog { id, after });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
 
-    /// [`WordApp::pump_owned_picks`] on a desktop without the window lookup: every pick uses the
-    /// in-app chooser, pumped by `pump` with no parent. An intermediate stage until the desktop
-    /// passes its [`OwnerPanels`].
+    /// Admit a pick owned by window `window` showing `document`: the one admission point. An owner
+    /// already attached is pinned to its live native window now, at the gesture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn push_owned_pick(&mut self, window: u64, document: u64, request: PickRequest, after: AfterPick) -> Asked {
+        if self.owned_picks.jobs.iter().any(|job| job.window == window) {
+            self.status(tl!("A file dialog is already open."));
+            return Asked::Busy;
+        }
+        let mut in_app = request.fallback || self.fallback_chooser;
+        if !in_app && self.native_windows.is_none() {
+            in_app = true;
+            self.status(tl!("System file dialogs can't open over separate document windows here, so WordCraft's file chooser is used."));
+        }
+        let (mut pin, mut bind_on_attach) = (None, false);
+        if !in_app {
+            // Before the first frame no window has attached: the owner is still mounting.
+            match self.ctx.clone().map(|ctx| self.pick_owner_surface(&ctx, window, document)) {
+                None | Some(crate::windows::OwnerSurface::Pending) => bind_on_attach = true,
+                Some(crate::windows::OwnerSurface::Attached { viewport, attempt }) => pin = self.live_native_owner(viewport, attempt),
+                Some(crate::windows::OwnerSurface::Gone) => {}
+            }
+        }
+        self.owned_picks.jobs.push(OwnedPick {
+            window,
+            document,
+            after,
+            request,
+            in_app,
+            pin,
+            bind_on_attach,
+            missing: 0,
+            missing_pass: None,
+            ticket: None,
+            answer: None,
+        });
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        Asked::Pending
+    }
+
+    /// The live native window of an attached owner at `viewport`, from the desktop's lookup.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn live_native_owner(&self, viewport: Option<egui::ViewportId>, attempt: u64) -> Option<NativeOwner> {
+        let viewport = viewport?;
+        let incarnation = self.native_windows.as_ref()?.incarnation(viewport)?;
+        Some(NativeOwner { viewport, attempt, incarnation })
+    }
+
+    /// Whether `pin` is still exactly the owner's live native window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pin_is_live(&self, window: u64, pin: NativeOwner) -> bool {
+        self.attached_attempt(window) == Some(pin.attempt)
+            && self.native_windows.as_ref().and_then(|l| l.incarnation(pin.viewport)) == Some(pin.incarnation)
+    }
+
+    /// [`WordApp::pump_owned_picks`] for a desktop whose pump has no parent to give: picks it
+    /// cannot launch natively wait and then use the in-app chooser. An intermediate stage until the
+    /// desktop passes its [`OwnerPanels`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn pump_windowless_save_as(&mut self, ctx: &egui::Context, pump: impl FnMut(&mut FilePanels, &mut DialogHost)) {
         self.pump_owned_picks(ctx, &mut NoWindowLookup(pump));
     }
 
-    /// Pump every owned pick on its own window's host, from the root pass. A native panel launches
-    /// only with the owner's exact live native window as its parent; its answer is taken only right
-    /// after that window is checked again.
+    /// Pump every owned pick on its own window's host, from the root pass: launch, collect, cancel,
+    /// clean up, then replay a close or quit that waited for system dialogs.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn pump_owned_picks(&mut self, ctx: &egui::Context, desk: &mut impl OwnerPanels) {
-        // Forgotten after its one panel showed: nothing is queued, so this only closes a portal
-        // Save and drops the late answer. A settled one releases its lease.
+        // Forgotten after their one panel launched: nothing is queued, so this only closes a
+        // portal Save and drops the late answer. A settled one releases its lease.
         self.owned_picks.retired.retain_mut(|retired| {
             desk.pump_unparented(&mut retired.panels, &mut DialogHost::new());
             retired.files.pending_pick().is_some()
@@ -368,6 +425,11 @@ impl WordApp {
         }
         kept.append(&mut self.owned_picks.jobs);
         self.owned_picks.jobs = kept;
+        if !self.owned_picks.retired.is_empty() {
+            // A portal Save's close arrives as an answer; look again soon even if nothing wakes.
+            ctx.request_repaint_after(MISSING_RETRY);
+        }
+        self.replay_deferred_exits();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -376,100 +438,185 @@ impl WordApp {
         if surface == crate::windows::OwnerSurface::Gone {
             return Err(PickEnd::Gone);
         }
-        // Every pump checks a launched panel's window again, also while its answer waits for
-        // `poll_file_dialog`: an answer for a window that changed is dropped, not settled.
-        if let Some(native) = job.ticket.as_ref().and_then(|t| t.native) {
-            let same = surface == crate::windows::OwnerSurface::Attached { viewport: Some(native.viewport), attempt: native.attempt };
-            if !same || desk.native_window(native.viewport) != Some(native.incarnation) {
-                return Err(PickEnd::Changed);
-            }
+        // A pinned pick checks its exact window at every pump, launched or not, also while its
+        // answer waits: a pick never moves to a recreated window.
+        if let Some(pin) = job.pin
+            && !self.pin_is_live(job.window, pin)
+        {
+            return Err(PickEnd::Changed);
         }
         if job.answer.is_some() {
             return Ok(());
         }
         if job.ticket.is_none() && !job.in_app {
-            if !desk.finds_native_windows() {
-                job.in_app = true;
-                self.status(tl!("System file dialogs can't open over separate document windows here, so WordCraft's file chooser is used."));
-            } else {
-                let crate::windows::OwnerSurface::Attached { viewport, attempt } = surface else {
-                    // Not mounted yet: its mount pass attaches or rejects it; check again soon.
-                    ctx.request_repaint_after(MISSING_RETRY);
-                    return Ok(());
-                };
-                if let Some((viewport, incarnation)) = viewport.and_then(|v| Some((v, desk.native_window(v)?))) {
-                    let (files, panels) = self.private_file_service();
-                    let id = files.pick(job.request.clone());
-                    let native = Some(NativeOwner { viewport, attempt, incarnation });
-                    job.ticket = Some(Ticket { id, files, panels, native, lease: None, pumped: false, chooser: None, replace: None });
-                    self.pump_ticket(ctx, job, desk)?;
-                    if job.ticket.is_some() {
+            if job.pin.is_none() && job.bind_on_attach {
+                match surface {
+                    crate::windows::OwnerSurface::Attached { viewport, attempt } => {
+                        job.pin = self.live_native_owner(viewport, attempt);
+                        job.bind_on_attach = false;
+                    }
+                    _ => {
+                        // Still mounting: its mount pass attaches or rejects it; look again soon.
+                        ctx.request_repaint_after(MISSING_RETRY);
                         return Ok(());
                     }
                 }
-                let pass = ctx.cumulative_pass_nr();
-                if job.missing_pass != Some(pass) {
-                    job.missing_pass = Some(pass);
-                    job.missing += 1;
+            }
+            match job.pin {
+                Some(pin) => {
+                    if self.native_operations() >= MAX_NATIVE_OPERATIONS {
+                        // Earlier system dialogs still use their windows: wait, holding nothing.
+                        ctx.request_repaint_after(MISSING_RETRY);
+                        return Ok(());
+                    }
+                    let (files, panels) = self.private_file_service();
+                    let id = files.pick(job.request.clone());
+                    job.ticket = Some(Ticket { id, files, panels, native: true, lease: None, pumped: false, chooser: None, replace: None });
+                    let Some(host) = self.window_dialog_host_mut(job.window) else { return Err(PickEnd::Gone) };
+                    let Some(ticket) = job.ticket.as_mut() else { return Ok(()) };
+                    match desk.pump_parented(pin.viewport, pin.incarnation, &mut ticket.panels, host) {
+                        Some(lease) => ticket.lease = Some(lease),
+                        // The pinned window went between the lookup and the pump. The request
+                        // never reached a panel: drop it unpumped, and the pick with it.
+                        None => {
+                            job.ticket = None;
+                            return Err(PickEnd::Changed);
+                        }
+                    }
+                    ticket.pumped = true;
+                    return self.observe_ticket(ctx, job);
                 }
-                if job.missing < MISSING_PASSES {
-                    ctx.request_repaint_after(MISSING_RETRY);
-                    return Ok(());
+                None => {
+                    let pass = ctx.cumulative_pass_nr();
+                    if job.missing_pass != Some(pass) {
+                        job.missing_pass = Some(pass);
+                        job.missing += 1;
+                    }
+                    if job.missing < MISSING_PASSES {
+                        ctx.request_repaint_after(MISSING_RETRY);
+                        return Ok(());
+                    }
+                    job.in_app = true;
+                    self.status(tl!("The system file dialog couldn't attach to this window, so WordCraft's file chooser is used."));
                 }
-                job.in_app = true;
-                self.status(tl!("The system file dialog couldn't attach to this window, so WordCraft's file chooser is used."));
             }
         }
         if job.ticket.is_none() {
             let (files, panels) = self.private_file_service();
             let id = files.pick(job.request.clone().fallback(true));
-            job.ticket = Some(Ticket { id, files, panels, native: None, lease: None, pumped: false, chooser: None, replace: None });
+            job.ticket = Some(Ticket { id, files, panels, native: false, lease: None, pumped: false, chooser: None, replace: None });
         }
-        self.pump_ticket(ctx, job, desk)
-    }
-
-    /// One pump of `job`'s panels on its owner's host. An unpumped native ticket whose window is
-    /// gone is dropped unpumped, so its request never reaches a panel.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn pump_ticket(&mut self, ctx: &egui::Context, job: &mut OwnedPick, desk: &mut impl OwnerPanels) -> Result<(), PickEnd> {
         let Some(host) = self.window_dialog_host_mut(job.window) else { return Err(PickEnd::Gone) };
         let Some(ticket) = job.ticket.as_mut() else { return Ok(()) };
         if ticket.replace.is_some_and(|(id, serial)| host.open_serial(id).is_some_and(|open| open != serial)) {
             return Err(PickEnd::Replaced);
         }
-        let had_chooser = host.is_open::<FileChooser>();
-        let question = ticket.panels.open_questions().next();
-        match ticket.native {
-            // The launch: the only pump that gives the panel a parent.
-            Some(native) if !ticket.pumped => match desk.pump_parented(native.viewport, native.incarnation, &mut ticket.panels, host) {
-                Some(lease) => ticket.lease = Some(lease),
-                None => {
-                    // The request never reached a panel: drop it unpumped.
-                    job.ticket = None;
-                    return Ok(());
-                }
-            },
-            // The in-app chooser, or a launched panel (checked live by the caller) whose queue is empty.
-            _ => desk.pump_unparented(&mut ticket.panels, host),
-        }
+        // The in-app chooser, or a launched panel (its pin checked above) whose queue is empty.
+        desk.pump_unparented(&mut ticket.panels, host);
         ticket.pumped = true;
-        if !had_chooser && let Some(chooser) = host.get::<FileChooser>() {
+        self.observe_ticket(ctx, job)
+    }
+
+    /// After a pump of `job`'s panels on its owner's host: note the chooser and Replace prompt it
+    /// opened there, and take its answer (releasing the lease: the panel is done with the parent).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn observe_ticket(&mut self, ctx: &egui::Context, job: &mut OwnedPick) -> Result<(), PickEnd> {
+        let Some(host) = self.window_dialog_host_mut(job.window) else { return Err(PickEnd::Gone) };
+        let Some(ticket) = job.ticket.as_mut() else { return Ok(()) };
+        if ticket.chooser.is_none()
+            && let Some(chooser) = host.get::<FileChooser>()
+        {
             let id = chooser.id();
             ticket.chooser = host.open_serial(id).map(|serial| (id, serial));
             // The root pump can run after the owner was drawn; show the chooser next frame.
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         let now = ticket.panels.open_questions().next();
-        if question != now {
+        let known = ticket.replace.map(|(id, _)| id);
+        if now != known {
             ticket.replace = now.and_then(|id| host.open_serial_by_id::<StandardPrompt>(id).map(|serial| (id, serial)));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         job.answer = ticket.files.take_answer(ticket.id);
         if job.answer.is_some() {
-            // The panel has answered: its backend is done with the parent.
             ticket.lease = None;
         }
         Ok(())
+    }
+
+    /// System file dialogs that may still use a window's handles: launched and unanswered, plus
+    /// cancelled ones not settled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_operations(&self) -> usize {
+        self.owned_picks.retired.len() + self.owned_picks.jobs.iter().filter(|job| job.ticket.as_ref().is_some_and(|t| t.lease.is_some())).count()
+    }
+
+    /// Whether any system file dialog launched by an owned pick may still use its parent window's
+    /// handles. Their parent leases must outlive that, so quit waits while this is true.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native_file_panels_open(&self) -> bool {
+        self.native_operations() > 0
+    }
+
+    /// Whether window `key`'s own pick has a system dialog that may still use it, or an answer not
+    /// yet settled in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn window_native_pick_unsettled(&self, key: u64) -> bool {
+        self.owned_picks.jobs.iter().any(|job| job.window == key && (job.answer.is_some() || job.ticket.as_ref().is_some_and(|t| t.lease.is_some())))
+    }
+
+    /// Quit while system dialogs still use their windows: remember it (once) and say so; it goes on
+    /// by itself once they have ended. A pick that never launched does not hold it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn defer_quit_for_native_panels(&mut self) -> bool {
+        if !self.native_file_panels_open() {
+            return false;
+        }
+        if !self.owned_picks.deferred.contains(&ExitIntent::Quit) {
+            self.owned_picks.deferred.push(ExitIntent::Quit);
+        }
+        self.status(tl!("WordCraft will quit once the open file dialog is closed."));
+        true
+    }
+
+    /// Closing window `key` while its own system dialog still uses it: remember it (once) and say
+    /// so; other windows close as usual.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn defer_close_for_native_panel(&mut self, key: u64) -> bool {
+        if !self.window_native_pick_unsettled(key) {
+            return false;
+        }
+        if !self.owned_picks.deferred.contains(&ExitIntent::Close(key)) {
+            self.owned_picks.deferred.push(ExitIntent::Close(key));
+        }
+        self.status(tl!("This window will close once its file dialog is closed."));
+        true
+    }
+
+    /// Replay a deferred close or quit whose dialogs have ended, through the usual guards. One that
+    /// would meet a close prompt already asking waits for it, so no prompt is replaced.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replay_deferred_exits(&mut self) {
+        if self.owned_picks.deferred.is_empty() || self.closing.is_some() {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.owned_picks.deferred);
+        let mut waiting = Vec::new();
+        for intent in deferred {
+            match intent {
+                ExitIntent::Quit
+                    if !self.native_file_panels_open() && !self.owned_picks.jobs.iter().any(|job| job.answer.is_some()) && self.closing.is_none() =>
+                {
+                    self.quit();
+                }
+                ExitIntent::Close(key) if !self.window_native_pick_unsettled(key) && self.closing.is_none() => {
+                    self.close_window(key);
+                }
+                intent => waiting.push(intent),
+            }
+        }
+        waiting.append(&mut self.owned_picks.deferred);
+        self.owned_picks.deferred = waiting;
     }
 
     /// A private file service seeded with the trial's remembered folders.
@@ -495,14 +642,6 @@ impl WordApp {
         }
         let (files, panels) = FileService::new(wake);
         (files.with_last_folders(self.windowless_save_folders.clone()), panels)
-    }
-
-    /// Whether a system file dialog launched by an owned pick may still use its parent window's
-    /// handles: one has not answered, or a cancelled one has not settled. Their parent leases
-    /// must outlive that, so the desktop holds quit and exit while this is true.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn native_file_panels_open(&self) -> bool {
-        !self.owned_picks.retired.is_empty() || self.owned_picks.jobs.iter().any(|job| job.ticket.as_ref().is_some_and(|t| t.lease.is_some()))
     }
 
     /// A failed native attachment parks the logical window but makes its picks unusable.
@@ -540,6 +679,8 @@ impl WordApp {
             }
             self.retire_ticket(ticket);
         }
+        // What the pick left pending in its window, if that window is still there: nothing else's.
+        self.clear_window_pick_state(job.window, matches!(job.after, AfterPick::Picture), matches!(job.after, AfterPick::Recipients));
         if matches!(job.after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
             && self.closing.as_ref().is_some_and(|c| c.window == job.window && c.document == job.document)
         {
@@ -552,23 +693,25 @@ impl WordApp {
         });
     }
 
-    /// Drop a ticket. A native panel that showed is forgotten and kept for cleanup pumps; an
-    /// in-app chooser or an unpumped ticket has no system panel to close.
+    /// Drop a ticket. A native panel that launched and has not answered is forgotten and kept,
+    /// with its lease, for cleanup pumps; the next pass is scheduled, since forgetting wakes
+    /// nothing. An in-app chooser or an unpumped ticket has no system panel to close.
     #[cfg(not(target_arch = "wasm32"))]
     fn retire_ticket(&mut self, ticket: Ticket) {
-        if ticket.pumped && ticket.native.is_some() && ticket.files.pending_pick().is_some() {
+        if ticket.pumped && ticket.native && ticket.files.pending_pick().is_some() {
             ticket.files.forget(ticket.id);
             self.owned_picks.retired.push(Retired { files: ticket.files, panels: ticket.panels, _lease: ticket.lease });
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
         }
     }
 
     /// Whether `job`'s answer may be settled now: its owner still shows its document and, for a
-    /// native panel, is still the surface the panel launched on.
+    /// pinned pick, the desktop still has exactly the native window it was pinned to.
     #[cfg(not(target_arch = "wasm32"))]
     fn owned_answer_current(&self, job: &OwnedPick) -> bool {
-        self.session.is_open(job.document)
-            && self.window_has_document(job.window, job.document)
-            && job.ticket.as_ref().and_then(|t| t.native).is_none_or(|native| self.attached_attempt(job.window) == Some(native.attempt))
+        self.window_shows(job.window, job.document) && job.pin.is_none_or(|pin| self.pin_is_live(job.window, pin))
     }
 
     /// Settle an owned pick's answer in its own window, then draw the window that was drawn.
@@ -592,7 +735,8 @@ impl WordApp {
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
-        // Leave an obsolete pick for the pump to remove from its original host.
+        // Checked again here, at its last use; an obsolete pick is left for the pump to remove
+        // from its original host.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(at) = self.owned_picks.jobs.iter().position(|job| job.answer.is_some() && self.owned_answer_current(job)) {
             let mut job = self.owned_picks.jobs.remove(at);

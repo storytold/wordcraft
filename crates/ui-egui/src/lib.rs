@@ -522,6 +522,9 @@ pub struct WordApp {
     /// so focusing another window never moves it ([`file_dialogs`]).
     #[cfg(not(target_arch = "wasm32"))]
     owned_picks: file_dialogs::OwnedPicks,
+    /// The desktop's read-only view of document viewports' native windows; `None` where it has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    native_windows: Option<std::sync::Arc<dyn file_dialogs::NativeWindowLookup + Send + Sync>>,
     /// Whether the in-app file chooser is forced in place of the system one.
     pub(crate) fallback_chooser: bool,
     /// File › Info: the property field being typed in and the document revision after its last
