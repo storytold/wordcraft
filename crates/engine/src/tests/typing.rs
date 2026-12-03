@@ -4,7 +4,7 @@
 
 use serde_json::json;
 use std::sync::Arc;
-use wordcraft_doc::props::{BorderStyle, VertAlign};
+use wordcraft_doc::props::{BorderStyle, LinkHistory, VertAlign};
 use wordcraft_doc::{Pos, StoryRef};
 
 use crate::Session;
@@ -739,6 +739,28 @@ fn web_addresses_become_links() {
     typ(&mut s, "more");
     let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
     assert_eq!(p.props_of_char(p.text.find("more").unwrap()).link, None);
+}
+
+#[test]
+fn an_autolink_typed_inside_a_history_off_link_does_not_inherit_its_history() {
+    let mut s = typed("go:  end");
+    // The whole line is a link whose history is off, as read from a .docx.
+    let end = s.doc.plain_text(StoryRef::Body).len();
+    s.doc
+        .format_range(&Pos::body(0, 0), &Pos::body(0, end), &|c| {
+            c.link = Some("https://a.example/".into());
+            c.link_history = Some(LinkHistory::Off);
+        })
+        .unwrap();
+    // Caret inside the link, after its space: text typed here inherits the link's props.
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    typ(&mut s, "https://example.org ");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let at = p.text.find("https://example.org").unwrap();
+    assert_eq!(p.props_of_char(at).link.as_deref(), Some("https://example.org"));
+    assert_eq!(p.props_of_char(at).link_history, None, "a link made in the app saves with history on");
+    // The enclosing link keeps its own history setting.
+    assert_eq!(p.props_of_char(0).link_history, Some(LinkHistory::Off));
 }
 
 #[test]
@@ -1568,6 +1590,52 @@ fn a_link_on_a_selection_shows_the_text_to_display() {
     run(&mut s, "select.text", json!({"text": "now"}));
     run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "two\nlines"}));
     assert_eq!(texts(&s), ["go see oven! now"]);
+}
+
+/// A session holding `text` whose `linked` part is a link opened from a file with its history
+/// setting off (`w:history="0"`).
+fn with_history_off_link(text: &str, linked: &str) -> Session {
+    use wordcraft_doc::props::LinkHistory;
+    let mut s = typed(text);
+    let from = text.find(linked).unwrap();
+    s.doc
+        .format_range(&Pos::body(0, from), &Pos::body(0, from + linked.len()), &|c| {
+            c.link = Some("https://example.net/".into());
+            c.link_history = Some(LinkHistory::Off);
+        })
+        .unwrap();
+    s
+}
+
+#[test]
+fn links_made_here_save_with_history_on() {
+    // A link made in WordCraft saves with `w:history="1"` (`link_history` None), as in Word, even
+    // when it is made inside a link that a file had with history off.
+    let at = |s: &Session, t: &str| {
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        p.props_of_char(p.text.find(t).unwrap()).clone()
+    };
+    // A web address typed inside the link becomes a link of its own.
+    let mut s = with_history_off_link("read the old page now", "the old page");
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 9}}));
+    typ(&mut s, "www.example.org ");
+    assert_eq!(at(&s, "www.example.org").link.as_deref(), Some("http://www.example.org"));
+    assert_eq!(at(&s, "www.example.org").link_history, None);
+    // Ctrl+K on a selection inside the link.
+    let mut s = with_history_off_link("read the old page now", "the old page");
+    run(&mut s, "select.text", json!({"text": "old"}));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/"}));
+    assert_eq!((at(&s, "old").link.as_deref(), at(&s, "old").link_history), (Some("https://example.org/"), None));
+    // Ctrl+K with a new Text to display, inside the link.
+    let mut s = with_history_off_link("read the old page now", "the old page");
+    run(&mut s, "select.text", json!({"text": "old"}));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "new"}));
+    assert_eq!((at(&s, "new").link.as_deref(), at(&s, "new").link_history), (Some("https://example.org/"), None));
+    // Ctrl+K at a caret inside the link.
+    let mut s = with_history_off_link("read the old page now", "the old page");
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 9}}));
+    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "fresh "}));
+    assert_eq!((at(&s, "fresh").link.as_deref(), at(&s, "fresh").link_history), (Some("https://example.org/"), None));
 }
 
 #[test]

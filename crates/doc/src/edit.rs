@@ -1090,6 +1090,7 @@ impl Document {
                 if para.mark.link.take().is_some() {
                     para.mark.style = style.filter(|s| s != "Hyperlink");
                 }
+                para.mark.link_history = None;
             }
         }
         Ok(())
