@@ -92,20 +92,24 @@ impl App {
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         // Validate native incarnations before WordApp logic can settle an available answer.
+        // A final Quit from a previous pass takes priority over launching any new pick.
+        if self.app.quit_requested {
+            self.app.quiesce_native_file_panels();
+        }
         self.app.pump_owned_picks(ctx, &mut self.document_windows);
         self.app.logic(ctx);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
-        self.pump_file_panels(ctx, frame);
-        // Once the document guards have settled Quit, no final UI pass may open another picker.
-        // Keep the event loop and display alive for handles already in use.
+        // Once the document guards have settled Quit, not even this pass's last pump can open
+        // another picker. Keep the event loop and display alive for handles already in use.
         if self.app.quit_requested {
             self.app.quiesce_native_file_panels();
-            if !self.app.printing.busy() && !self.app.native_file_panels_open() {
-                WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
-            }
+        }
+        self.pump_file_panels(ctx, frame);
+        if self.app.quit_requested && !self.app.printing.busy() && !self.app.native_file_panels_open() {
+            WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
         }
         // A platform close can be accepted without setting quit_requested (e.g. no unsaved work).
         // Shut off new launches only when that final close is accepted, not before a Save prompt.
