@@ -1095,11 +1095,13 @@ fn hiding_white_space_stacks_page_bands_and_keeps_hit_testing() {
 /// Kittest's `MissingGlyphPolicy::Panic` is right: a missing glyph is a bug. But the interface
 /// fonts need not carry Japanese (craft-fonts is optional, and a CI Linux runner has no
 /// Japanese system font), and these IME tests compose Japanese through the interface font
-/// chain. Draw a stand-in for exactly those characters; every other missing glyph still panics.
+/// chain. Draw a stand-in for exactly those characters, and the voiced and semi-voiced sound marks
+/// typed apart from them; every other missing glyph still panics.
 fn kana_test_glyphs(ctx: &egui::Context) {
     ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("wordcraft::canvas::tests::kana", |req| {
-        let kana =
-            *req.family == egui::FontFamily::Proportional && !req.cluster.is_empty() && req.cluster.chars().all(|c| matches!(c, 'に' | 'ほ' | 'ん'));
+        let kana = *req.family == egui::FontFamily::Proportional
+            && !req.cluster.is_empty()
+            && req.cluster.chars().all(|c| matches!(c, 'に' | 'ほ' | 'ん' | '\u{3099}' | '\u{309A}'));
         kana.then(|| egui::RasterizedGlyph {
             bitmap: egui::GlyphBitmap {
                 image: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
@@ -1303,7 +1305,8 @@ fn the_composition_after_a_footnote_number_is_body_text() {
 
 /// A composition's Chinese, Japanese and Korean characters are drawn in the text's East Asian font (`w:eastAsia`), as
 /// committed text is, also where the font has them; its other characters in the font (#4140). The composition is drawn
-/// a run a piece, each in the family of its face.
+/// a run a piece, each in the family of its face. A voiced or semi-voiced sound mark typed apart from its kana is drawn
+/// with it.
 #[test]
 fn the_composition_draws_east_asian_text_in_the_east_asian_font() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
@@ -1324,6 +1327,10 @@ fn the_composition_draws_east_asian_text_in_the_east_asian_font() {
     assert_eq!(family("\u{306B}\u{307B}\u{3093} "), Some(face_family(east_asian)), "a space stays with the kana before it");
     assert_eq!(family("b"), Some(face_family(typing.face)));
     assert!(drawn_composition(&h, text).is_none(), "drawn a piece at a time");
+    let marked = "\u{307B}\u{3099}\u{307B}\u{309A}";
+    compose(&mut h, marked);
+    let drawn = drawn_composition(&h, marked).and_then(|t| composition_font(&t)).map(|f| f.family);
+    assert_eq!(drawn, Some(face_family(east_asian)), "ぼ and ぽ as kana and sound mark, drawn with the kana");
 }
 
 /// A Japanese, Chinese or Korean composition in Latin text is drawn in the text's face, whose

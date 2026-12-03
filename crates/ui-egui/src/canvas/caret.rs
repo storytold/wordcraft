@@ -302,9 +302,11 @@ pub(crate) fn face_key(face: wordcraft_fonts::FaceRef) -> String {
 
 /// `text` in pieces by script, as committed text takes its faces: whether each piece is Chinese, Japanese or Korean
 /// (`wordcraft_layout::para::takes_east_asian_font`). Spaces, joiners and combining or variation marks stay with the
-/// piece before them.
+/// piece before them, and so do the kana voiced and semi-voiced sound marks, which aren't East Asian on their own.
 fn script_pieces(text: &str) -> Vec<(&str, bool)> {
-    let continues = |c: char| c.is_whitespace() || matches!(u32::from(c), 0x0300..=0x036F | 0x200C..=0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF);
+    let continues = |c: char| {
+        c.is_whitespace() || matches!(u32::from(c), 0x0300..=0x036F | 0x200C..=0x200D | 0x3099..=0x309A | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
+    };
     let mut pieces = Vec::new();
     let (mut start, mut cur) = (0, None);
     for (i, c) in text.char_indices() {
