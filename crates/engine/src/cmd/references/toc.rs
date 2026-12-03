@@ -313,10 +313,13 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
     let props = s.doc.para_at(&r.start).map(|p| p.props_of_char(r.start.off).clone()).unwrap_or_default();
     // Text after the field's end in its paragraph (a page break and the next heading) keeps that
     // paragraph's style, not the first entry's, or the update would take it for an entry. When
-    // the end is in an entry, the text gets the default style for the same reason.
-    let end_para = s.doc.para_at(&r.end).map(|p| p.props.clone()).map(|pp| {
-        let is_entry = pp.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading");
-        if is_entry { wordcraft_doc::ParaProps::default() } else { pp }
+    // the end is in an entry, the text gets the default style for the same reason and keeps the
+    // paragraph's other properties.
+    let end_para = s.doc.para_at(&r.end).map(|p| p.props.clone()).map(|mut pp| {
+        if pp.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
+            pp.style = None;
+        }
+        pp
     });
     let mut at = s.doc.delete_range(&r.start, &end)?;
     // A range that filled its own paragraphs right under a TOC heading (as Word and other writers
