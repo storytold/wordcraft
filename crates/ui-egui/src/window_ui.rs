@@ -181,6 +181,8 @@ impl WordApp {
             saves_in_flight: _,
             #[cfg(not(target_arch = "wasm32"))]
                 windowless_save_folders: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                owned_picks: _,
             recovery_seen: _,
             no_document: _,
             windows: _,

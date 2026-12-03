@@ -1179,8 +1179,7 @@ fn windowless_save_as_does_not_cancel_a_later_replace_prompt_with_the_same_id() 
     pump_trial_save(&mut app, &ctx);
     choose_trial_save_path(&mut app, &ctx, first, &destination.with_extension(""));
     pump_trial_save(&mut app, &ctx);
-    let pending = app.file_dialog.as_ref().unwrap();
-    let ticket = pending.id.0;
+    let ticket = app.owned_picks.jobs[0].ticket.as_ref().unwrap().id.0;
     let host = app.window_dialog_host_mut(first).unwrap();
     let first_prompt = host.get::<StandardPrompt>().unwrap().id();
     let first_serial = host.open_serial(first_prompt).unwrap();
@@ -1206,14 +1205,359 @@ fn windowless_save_as_cancels_when_its_own_surface_is_rejected() {
     begin_trial_save(&mut app, first, peer);
     pump_trial_save(&mut app, &ctx);
     app.cancel_windowless_save_as_for_mount_failure(&ctx, peer);
-    assert!(app.file_dialog.is_some(), "a rejected peer is not the picker's owner");
+    assert_eq!(app.owned_picks.jobs.len(), 1, "a rejected peer is not the picker's owner");
     assert!(app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>());
 
     app.cancel_windowless_save_as_for_mount_failure(&ctx, first);
-    assert!(app.file_dialog.is_none() && app.closing.is_none());
+    assert!(app.owned_picks.jobs.is_empty() && app.closing.is_none());
     assert!(!app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>());
     assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
     assert_eq!(app.session.document_id(), peer_doc);
     assert!(files.requests().is_empty());
     assert!(!app.quit_requested);
+}
+
+/// The desktop's window lookup and panel pump, for routing tests. Its panels are scripted
+/// (`SCRIPTED_PANELS`), so a test never shows a system dialog: this checks routing and ownership,
+/// not that a native panel looks or parents right.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Desk {
+    live: std::collections::HashMap<egui::ViewportId, std::num::NonZeroU64>,
+    parented: Vec<(egui::ViewportId, std::num::NonZeroU64)>,
+    unparented: usize,
+    /// Each viewport's stand-in for its window; a lease holds a clone.
+    windows: std::collections::HashMap<egui::ViewportId, Arc<()>>,
+    /// Panels stay open: pumps neither show nor answer (a system dialog the user still has open).
+    hold: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Desk {
+    fn leases(&self, viewport: egui::ViewportId) -> usize {
+        self.windows.get(&viewport).map_or(0, |w| Arc::strong_count(w) - 1)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnerPanels for Desk {
+    fn finds_native_windows(&self) -> bool {
+        true
+    }
+    fn native_window(&self, viewport: egui::ViewportId) -> Option<std::num::NonZeroU64> {
+        self.live.get(&viewport).copied()
+    }
+    fn pump_parented(
+        &mut self,
+        viewport: egui::ViewportId,
+        incarnation: std::num::NonZeroU64,
+        panels: &mut FilePanels,
+        host: &mut DialogHost,
+    ) -> Option<ParentLease> {
+        if self.live.get(&viewport) != Some(&incarnation) {
+            return None;
+        }
+        assert!(SCRIPTED_PANELS.with(|s| s.borrow().is_some()), "a routing test never shows a real system dialog");
+        self.parented.push((viewport, incarnation));
+        if !self.hold {
+            panels.pump_with::<eframe::Frame>(host, None);
+        }
+        Some(ParentLease::new(self.windows.entry(viewport).or_default().clone()))
+    }
+    fn pump_unparented(&mut self, panels: &mut FilePanels, host: &mut DialogHost) {
+        self.unparented += 1;
+        if !self.hold {
+            panels.pump_with::<eframe::Frame>(host, None);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn nz(n: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(n).unwrap()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn script_panels(answers: Vec<craft::dialogs::Answer>) {
+    script_each_panel(vec![answers]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn script_each_panel(lists: Vec<Vec<craft::dialogs::Answer>>) {
+    SCRIPTED_PANELS.with(|s| *s.borrow_mut() = Some(lists.into()));
+}
+
+/// Two drafts whose windows are attached at their own viewports, both with live native windows.
+#[cfg(not(target_arch = "wasm32"))]
+fn attached_drafts() -> (WordApp, Arc<ScriptedFiles>, u64, u64, u64, u64, Desk, egui::ViewportId) {
+    let (mut app, files, first, first_doc, peer, peer_doc) = two_windowless_drafts();
+    let (a, b) = (egui::ViewportId::from_hash_of("first"), egui::ViewportId::from_hash_of("peer"));
+    app.attach_window_for_test(first, a);
+    app.attach_window_for_test(peer, b);
+    let mut desk = Desk::default();
+    desk.live.insert(a, nz(1));
+    desk.live.insert(b, nz(2));
+    (app, files, first, first_doc, peer, peer_doc, desk, a)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn next_pass(ctx: &egui::Context) {
+    let _ = ctx.run_ui(Default::default(), |_| {});
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_opens_the_system_dialog_on_its_own_window_after_peer_focus() {
+    let (mut app, files, first, first_doc, peer, peer_doc, mut desk, a) = attached_drafts();
+    let dir = scratch("windowless-native-save-as");
+    let destination = dir.join("draft.docx");
+    script_panels(vec![craft::dialogs::Answer::Saved { path: destination.clone(), filter: None }]);
+    let ctx = egui::Context::default();
+
+    begin_trial_save(&mut app, first, peer);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented, vec![(a, nz(1))], "only the initiating window's live native window parents the dialog");
+    assert_eq!(desk.unparented, 0);
+    assert!(!app.dialog_host_mut().is_open::<FileChooser>() && !app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>());
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["done"], true);
+    let saved = saved_text(&destination);
+    assert!(saved.contains("First unsaved draft") && !saved.contains("Peer unsaved draft"));
+    assert!(!app.session.is_open(first_doc) && !app.quit_requested);
+    assert_eq!(app.session.document_id(), peer_doc);
+    assert!(app.session.dirty && app.session.path.is_none());
+    assert!(files.requests().is_empty(), "the shared file service never received the request");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_waits_for_an_unmounted_owner_without_falling_back() {
+    let (mut app, _, first, _, peer, _) = two_windowless_drafts();
+    let (a, b) = (egui::ViewportId::from_hash_of("first"), egui::ViewportId::from_hash_of("peer"));
+    app.attach_window_for_test(peer, b);
+    let mut desk = Desk::default();
+    desk.live.insert(a, nz(1));
+    desk.live.insert(b, nz(2));
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    let ctx = egui::Context::default();
+
+    begin_trial_save(&mut app, first, peer);
+    for _ in 0..2 * super::MISSING_PASSES {
+        app.pump_owned_picks(&ctx, &mut desk);
+        next_pass(&ctx);
+    }
+    assert!(desk.parented.is_empty() && desk.unparented == 0, "nothing shows before the owner's surface exists");
+    assert!(!app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>(), "a first pass without a surface is not a failure");
+    assert_eq!(app.owned_picks.jobs.len(), 1);
+
+    app.attach_window_for_test(first, a);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented, vec![(a, nz(1))]);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["done"], false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_uses_the_owner_chooser_after_its_native_window_stays_missing() {
+    let (mut app, files, first, first_doc, peer, peer_doc, mut desk, a) = attached_drafts();
+    desk.live.remove(&a);
+    let ctx = egui::Context::default();
+
+    begin_trial_save(&mut app, first, peer);
+    for _ in 1..super::MISSING_PASSES {
+        // Two pumps a frame, as the desktop runs them: only scheduled passes count.
+        app.pump_owned_picks(&ctx, &mut desk);
+        app.pump_owned_picks(&ctx, &mut desk);
+        next_pass(&ctx);
+    }
+    assert!(!app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>(), "a missing window is retried before falling back");
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(desk.parented.is_empty(), "no other window stands in for the missing one");
+    assert!(desk.unparented > 0);
+    assert!(app.window_dialog_host_mut(first).unwrap().cancel::<FileChooser>(&ctx), "the chooser opens on the initiating window");
+    assert!(!app.dialog_host_mut().is_open::<FileChooser>());
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["done"], false);
+    assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    assert!(files.requests().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_keeps_the_built_in_chooser_preference() {
+    let (mut app, _, first, _, peer, _, mut desk, _) = attached_drafts();
+    app.fallback_chooser = true;
+    let ctx = egui::Context::default();
+    begin_trial_save(&mut app, first, peer);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(desk.parented.is_empty(), "the preference bypasses the system dialog");
+    assert!(app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_falls_back_on_its_own_window_when_the_system_dialog_cannot_show() {
+    let (mut app, _, first, first_doc, peer, peer_doc, mut desk, a) = attached_drafts();
+    script_panels(vec![craft::dialogs::Answer::Unavailable("no file chooser portal".into())]);
+    let ctx = egui::Context::default();
+    begin_trial_save(&mut app, first, peer);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented, vec![(a, nz(1))]);
+    assert!(!app.dialog_host_mut().is_open::<FileChooser>());
+    assert!(app.window_dialog_host_mut(first).unwrap().cancel::<FileChooser>(&ctx), "the shared fallback opens on the owner");
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["done"], false);
+    assert!(app.closing.is_none() && app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_drops_an_answer_after_its_native_window_is_replaced() {
+    let (mut app, _, first, first_doc, peer, peer_doc, mut desk, a) = attached_drafts();
+    let dir = scratch("windowless-native-replaced");
+    let destination = dir.join("stale.docx");
+    script_panels(vec![craft::dialogs::Answer::Saved { path: destination.clone(), filter: None }]);
+    let ctx = egui::Context::default();
+    begin_trial_save(&mut app, first, peer);
+    app.pump_owned_picks(&ctx, &mut desk);
+    // The answer is in, then the OS window is recreated under the same viewport.
+    desk.live.insert(a, nz(3));
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.poll_file_dialog().is_none() && app.owned_picks.jobs.is_empty());
+    assert!(!destination.exists() && app.closing.is_none() && !app.quit_requested);
+    assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    assert!(app.owned_picks.retired.is_some(), "the shown panel's ticket is forgotten and kept for cleanup");
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.owned_picks.retired.is_none(), "a settled cleanup ticket is released");
+
+    begin_trial_save(&mut app, first, peer);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented.last(), Some(&(a, nz(3))), "a new pick uses the new window");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_drops_an_answer_after_its_surface_remounts() {
+    let (mut app, _, first, first_doc, peer, peer_doc, mut desk, _) = attached_drafts();
+    let dir = scratch("windowless-native-remount");
+    let destination = dir.join("stale.docx");
+    script_panels(vec![craft::dialogs::Answer::Saved { path: destination.clone(), filter: None }]);
+    let ctx = egui::Context::default();
+    begin_trial_save(&mut app, first, peer);
+    app.pump_owned_picks(&ctx, &mut desk);
+    app.remount_window_for_test(first);
+    assert!(app.poll_file_dialog().is_none(), "an answer for the earlier surface is not settled");
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.owned_picks.jobs.is_empty() && !destination.exists());
+    assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_picks_belong_to_their_windows_and_end_only_with_them() {
+    let (mut app, files, first, first_doc, peer, _) = two_windowless_drafts();
+    let mut desk = Desk::default();
+    let ctx = egui::Context::default();
+    begin_trial_save(&mut app, first, peer);
+    app.open_dialog();
+    assert_eq!(app.owned_picks.jobs.len(), 2, "the peer window has its own pick");
+    app.open_dialog();
+    assert_eq!(app.owned_picks.jobs.len(), 2, "one pick per window");
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(desk.parented.is_empty(), "unmounted owners wait");
+
+    app.session.close_document(first_doc).unwrap();
+    app.prune_windows();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(app.owned_picks.jobs.len(), 1);
+    assert_eq!(app.owned_picks.jobs[0].window, peer, "closing one window cancels only its pick");
+    assert!(app.file_dialog_open());
+    assert!(files.requests().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_export_opens_the_system_dialog_on_its_own_window() {
+    let (mut app, files, first, first_doc, peer, peer_doc, mut desk, a) = attached_drafts();
+    let dir = scratch("windowless-native-export");
+    let destination = dir.join("first.html");
+    script_panels(vec![craft::dialogs::Answer::Saved { path: destination.clone(), filter: None }]);
+    let ctx = egui::Context::default();
+    assert!(app.enter_window(first));
+    app.export_dialog("html");
+    app.show_window(peer);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented, vec![(a, nz(1))]);
+    app.poll_file_dialog().unwrap().unwrap();
+    let exported = std::fs::read_to_string(&destination).unwrap();
+    assert!(exported.contains("First unsaved draft") && !exported.contains("Peer unsaved draft"));
+    assert_eq!(app.session.document_id(), peer_doc);
+    assert!(app.session.document_dirty(first_doc), "an export is a copy");
+    assert!(files.requests().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn closing_a_document_while_its_system_save_dialog_is_open_keeps_that_parent_until_the_dialog_ends() {
+    let (mut app, _, first, first_doc, peer, peer_doc, mut desk, a) = attached_drafts();
+    let b = egui::ViewportId::from_hash_of("peer");
+    let dir = scratch("windowless-native-close-while-open");
+    let destination = dir.join("late.docx");
+    // The first window's Save dialog will answer late; the peer's Open is cancelled.
+    script_each_panel(vec![vec![craft::dialogs::Answer::Saved { path: destination.clone(), filter: None }], vec![craft::dialogs::Answer::Cancelled]]);
+    let ctx = egui::Context::default();
+    // Held: a launched panel stays on screen (the double does not pump it) until released.
+    desk.hold = true;
+    begin_trial_save(&mut app, first, peer);
+    app.open_dialog();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented.len(), 2, "each window's pick launched on its own window");
+    assert_eq!((desk.leases(a), desk.leases(b)), (1, 1));
+
+    // The document closes (an agent, say) while its Save dialog is still on screen.
+    app.session.close_document(first_doc).unwrap();
+    app.prune_windows();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(app.owned_picks.jobs.len(), 1);
+    assert_eq!(app.owned_picks.jobs[0].window, peer, "only the closed window's pick ends");
+    assert_eq!(desk.leases(a), 1, "forgetting the ticket is not the end of the dialog: its parent stays leased");
+    assert_eq!(desk.leases(b), 1, "the peer's lease is untouched");
+
+    // The user answers the orphaned dialog; its late answer is dropped and only then is the parent released.
+    desk.hold = false;
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.owned_picks.retired.is_empty());
+    assert_eq!(desk.leases(a), 0);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}), "the peer's own pick settles in its window");
+    assert!(!destination.exists(), "the closed document's late answer saves nothing");
+    assert!(app.session.is_open(peer_doc) && !app.quit_requested);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quitting_waits_for_an_open_system_save_dialog_without_using_up_the_unsaved_prompt() {
+    let (mut app, _, _, first_doc, _, peer_doc, mut desk, _) = attached_drafts();
+    let b = egui::ViewportId::from_hash_of("peer");
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    let ctx = egui::Context::default();
+    desk.hold = true;
+    app.save_as_dialog();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.leases(b), 1);
+
+    assert!(!app.close_requested(), "quit waits while the dialog may use its window");
+    assert!(!app.quit_requested && app.closing.is_none(), "no unsaved-changes prompt was started or answered");
+    assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    assert_eq!(desk.leases(b), 1);
+
+    desk.hold = false;
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["saved"], false);
+    assert_eq!(desk.leases(b), 0, "the lease ends with the dialog's answer");
+    assert!(!app.close_requested());
+    assert!(app.closing.is_some(), "once the dialog has answered, quitting asks about the drafts as usual");
 }

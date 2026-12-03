@@ -79,6 +79,17 @@ enum NativeMount {
     Rejected,
 }
 
+/// Where an owned file pick's window stands ([`crate::file_dialogs`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OwnerSurface {
+    /// The window closed, shows another document, its document closed, or its surface was rejected.
+    Gone,
+    /// Live, its native surface not attached yet.
+    Pending,
+    /// Attached: the viewport its host names for it (if any) and the mount attempt that attached.
+    Attached { viewport: Option<ViewportId>, attempt: u64 },
+}
+
 /// An open window.
 pub(crate) struct Window {
     /// The document it shows.
@@ -99,12 +110,26 @@ pub(crate) struct Window {
     mount: NativeMount,
     /// A retry uses a fresh declaration: eframe blocks a rejected id until it has seen a full pass without it.
     mount_attempt: u64,
+    /// Tests: the viewport an attached window reports without a window host.
+    #[cfg(test)]
+    test_viewport: Option<ViewportId>,
 }
 
 impl Window {
     /// A window on `doc`; `place` cascades its OS window from the others when it first shows.
     fn new(doc: u64, ui: Option<Box<WindowUi>>, view: Option<WindowView>, place: bool) -> Window {
-        Window { doc, ui, requests: Vec::new(), view, raise: false, place, mount: NativeMount::Pending, mount_attempt: 0 }
+        Window {
+            doc,
+            ui,
+            requests: Vec::new(),
+            view,
+            raise: false,
+            place,
+            mount: NativeMount::Pending,
+            mount_attempt: 0,
+            #[cfg(test)]
+            test_viewport: None,
+        }
     }
 
     fn container_id(&self, id: WindowId) -> egui::Id {
@@ -238,6 +263,10 @@ impl Windows {
         if self.windowless_trial && window.mount != NativeMount::Attached {
             return None;
         }
+        #[cfg(test)]
+        if let Some(viewport) = window.test_viewport {
+            return Some(viewport);
+        }
         WindowHost::of(ctx).viewport_of(window.container_id(id))
     }
 
@@ -304,6 +333,39 @@ impl WordApp {
     /// A close prompt belongs to a window as well as a document: another view is not its owner.
     pub(crate) fn window_has_document(&self, key: u64, document: u64) -> bool {
         self.windows.get(key).is_some_and(|w| w.doc == document)
+    }
+
+    /// Where window `key`, owning a pick for `document`, stands (windowless trial).
+    pub(crate) fn pick_owner_surface(&self, ctx: &egui::Context, key: u64, document: u64) -> OwnerSurface {
+        let Some(w) = self.windows.get(key).filter(|w| w.doc == document && self.session.is_open(document)) else { return OwnerSurface::Gone };
+        match w.mount {
+            NativeMount::Rejected => OwnerSurface::Gone,
+            NativeMount::Pending => OwnerSurface::Pending,
+            NativeMount::Attached => OwnerSurface::Attached { viewport: self.windows.viewport(ctx, key), attempt: w.mount_attempt },
+        }
+    }
+
+    /// The mount attempt window `key` is attached with, if it is attached.
+    pub(crate) fn attached_attempt(&self, key: u64) -> Option<u64> {
+        self.windows.get(key).filter(|w| w.mount == NativeMount::Attached).map(|w| w.mount_attempt)
+    }
+
+    /// Tests: window `key`'s surface attached, its host naming `viewport` for it.
+    #[cfg(test)]
+    pub(crate) fn attach_window_for_test(&mut self, key: u64, viewport: ViewportId) {
+        if let Some(w) = self.windows.get_mut(key) {
+            w.mount = NativeMount::Attached;
+            w.test_viewport = Some(viewport);
+        }
+    }
+
+    /// Tests: window `key`'s surface rejected and mounted again, as a retry after a failed attach does.
+    #[cfg(test)]
+    pub(crate) fn remount_window_for_test(&mut self, key: u64) {
+        if let Some(w) = self.windows.get_mut(key) {
+            w.mount = NativeMount::Rejected;
+        }
+        self.focus_window(key);
     }
 
     pub(crate) fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {

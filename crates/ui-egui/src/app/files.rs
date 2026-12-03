@@ -508,6 +508,13 @@ impl WordApp {
             self.status(tl!("Wait for the print job to finish submitting before closing."));
             return false;
         }
+        // A system file dialog may still use its window's handles until it answers: the loop keeps
+        // running (and closes what it can) until it has, then the quit goes on.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.native_file_panels_open() {
+            self.status(tl!("Close the open file dialog before quitting."));
+            return false;
+        }
         if self.quit_requested {
             return true;
         }

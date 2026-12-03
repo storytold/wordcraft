@@ -9,6 +9,16 @@
 //! When no system dialog can open (a Linux desktop with neither a file chooser portal nor
 //! zenity, #576) the service opens the framework's fallback chooser itself; the app only asks
 //! for it by name with [`PickRequest::fallback`].
+//!
+//! The windowless trial binds each pick to the window that asked and the document it showed
+//! ([`WordApp::pump_owned_picks`]). Each pick gets a private file service, so its panel never joins
+//! another window's queue. The system dialog launches only with that window's own live native
+//! window as its parent (the same panels: AppKit's Save sheet with its Format menu, rfd, or the
+//! desktop portal, which on native Wayland is still asked without a parent as before). Its
+//! answer settles in that window. The in-app chooser is used when asked for (`ui.fileBrowser`,
+//! `WORDCRAFT_FILE_DIALOG=builtin`), when the system dialog answers that it can't show, or when
+//! the desktop can't find the window's native window. A pick whose window closes, is rejected
+//! or changes is cancelled, and nothing else.
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft::dialogs::{
@@ -99,22 +109,173 @@ pub(crate) enum AfterSave {
 pub(crate) struct PendingDialog {
     id: PickId,
     after: AfterPick,
-    #[cfg(not(target_arch = "wasm32"))]
-    windowless: Option<Box<DocumentSaveChooser>>,
 }
 
-/// One private file service for a windowless Save As. Dropping it drops the ticket and its
-/// panel state, without sending this request through another window's native panel queue.
+/// How many distinct passes an attached owner may have no live native window before its pick
+/// falls back to the in-app chooser, and how often those passes are scheduled.
 #[cfg(not(target_arch = "wasm32"))]
-struct DocumentSaveChooser {
-    window: u64,
-    document: u64,
+const MISSING_PASSES: u32 = 5;
+#[cfg(not(target_arch = "wasm32"))]
+const MISSING_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The desktop's part of an owner-bound pick in the windowless trial: it finds the native window
+/// of a document's viewport and pumps that pick's private panels on it. The window is borrowed only
+/// for the call; nothing here keeps a window or a raw handle.
+///
+/// What each answer means to the router:
+/// - **unsupported** (`finds_native_windows` is false): this desktop cannot name document windows at
+///   all. Every pick uses the in-app chooser at once and the status line says why.
+/// - **missing** (`native_window` is `None` for an attached owner before launch): the window is not
+///   published yet or is already gone. The pick waits [`MISSING_PASSES`] scheduled passes, then uses
+///   the in-app chooser on the owner's host and says why. It never launches unparented.
+/// - **dead** (after launch, `native_window` no longer gives the launched incarnation): the ticket
+///   is forgotten and cancelled, and its owner learns it changed. Its [`ParentLease`] is kept until
+///   the panel has answered.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait OwnerPanels {
+    /// Whether this desktop can look up a document viewport's native window.
+    fn finds_native_windows(&self) -> bool;
+    /// The incarnation of `viewport`'s live native window, `None` while the desktop holds none.
+    fn native_window(&self, viewport: egui::ViewportId) -> Option<std::num::NonZeroU64>;
+    /// Pump `panels` with exactly that window (`viewport` at `incarnation`) as the parent, and
+    /// return what keeps that window alive while a panel may still use its handles. `None`,
+    /// without pumping, when that window is no longer live.
+    fn pump_parented(
+        &mut self,
+        viewport: egui::ViewportId,
+        incarnation: std::num::NonZeroU64,
+        panels: &mut FilePanels,
+        host: &mut DialogHost,
+    ) -> Option<ParentLease>;
+    /// Pump `panels` without a parent. The router calls it only when nothing can show natively:
+    /// the pick asked for the in-app chooser, or its one native panel already showed (later
+    /// pumps collect its answer, and clean up a forgotten one).
+    fn pump_unparented(&mut self, panels: &mut FilePanels, host: &mut DialogHost);
+}
+
+/// What the desktop hands back for a native panel it launched on a window: it keeps that window
+/// alive (on the desktop, a strong reference to it) because the platform's dialog backend may use
+/// the parent's handles after the launching call returns, until the panel answers. The router
+/// holds it with the ticket and drops it only once the panel has answered, or, for a cancelled
+/// ticket, once the forgotten panel has settled. Opaque here: no window or handle is read.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ParentLease {
+    _keep: Box<dyn std::any::Any + Send>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ParentLease {
+    /// A lease over `keep`, dropped with the lease.
+    pub fn new(keep: impl std::any::Any + Send) -> Self {
+        Self { _keep: Box::new(keep) }
+    }
+}
+
+/// A desktop without the window lookup: every pick uses the in-app chooser ([`OwnerPanels`]'s
+/// "unsupported"). An intermediate stage and a test adapter, not the release wiring.
+#[cfg(not(target_arch = "wasm32"))]
+struct NoWindowLookup<F>(F);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<F: FnMut(&mut FilePanels, &mut DialogHost)> OwnerPanels for NoWindowLookup<F> {
+    fn finds_native_windows(&self) -> bool {
+        false
+    }
+    fn native_window(&self, _: egui::ViewportId) -> Option<std::num::NonZeroU64> {
+        None
+    }
+    fn pump_parented(&mut self, _: egui::ViewportId, _: std::num::NonZeroU64, _: &mut FilePanels, _: &mut DialogHost) -> Option<ParentLease> {
+        None
+    }
+    fn pump_unparented(&mut self, panels: &mut FilePanels, host: &mut DialogHost) {
+        (self.0)(panels, host);
+    }
+}
+
+/// The windowless trial's picks, each bound to the window that asked, and the cleanup of one
+/// cancelled native panel. App-wide: focusing another window never moves a pick.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct OwnedPicks {
+    /// At most one per window.
+    jobs: Vec<OwnedPick>,
+    /// Forgotten native panels, each pumped until it settles and kept with its parent's lease till
+    /// then. They never block another pick; each is a panel still on screen.
+    retired: Vec<Retired>,
+}
+
+/// A cancelled ticket whose native panel showed: forgotten, so its answer is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct Retired {
     files: FileService,
     panels: FilePanels,
+    _lease: Option<ParentLease>,
+}
+
+/// A pick and its owner: the window that asked and the document it showed then.
+#[cfg(not(target_arch = "wasm32"))]
+struct OwnedPick {
+    window: u64,
+    document: u64,
+    after: AfterPick,
+    /// Held until the route is settled; the private service gets it right before its first pump.
+    request: PickRequest,
+    /// The in-app chooser answers it: asked for, preferred, or no native window could be found.
+    in_app: bool,
+    /// Scheduled passes counted without a live native window, and the pass counted last.
+    missing: u32,
+    missing_pass: Option<u64>,
+    ticket: Option<Ticket>,
+    /// Taken by a pump that had just checked the owner; settled by [`WordApp::poll_file_dialog`].
+    answer: Option<Picked>,
+}
+
+/// One private file service for one pick, so its panel never joins another window's queue and
+/// its answer cannot be taken by another pick (each service counts its tickets anew).
+#[cfg(not(target_arch = "wasm32"))]
+struct Ticket {
+    id: PickId,
+    files: FileService,
+    panels: FilePanels,
+    /// The exact native window its panel launched on; `None` for the in-app chooser.
+    native: Option<NativeOwner>,
+    /// Keeps that window alive until the panel answers.
+    lease: Option<ParentLease>,
+    /// Whether the panels have been pumped: an unpumped ticket never reached a panel.
+    pumped: bool,
     /// One chooser instance on the owner host; do not cancel a later one with the same ID.
     chooser: Option<(craft::ui::dialog::DialogId, u64)>,
     /// Replace IDs can recur because each private file service starts its ticket count anew.
     replace: Option<(craft::ui::dialog::DialogId, u64)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct NativeOwner {
+    viewport: egui::ViewportId,
+    /// The owner's mount attempt: a remount is another surface.
+    attempt: u64,
+    incarnation: std::num::NonZeroU64,
+}
+
+/// Why an owned pick ended without its answer.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PickEnd {
+    /// Its window or document closed, or the window's surface was rejected.
+    Gone,
+    /// The native window its panel launched on is no longer the owner's.
+    Changed,
+    /// Another prompt took the Replace confirmation's place.
+    Replaced,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the answers each new private file service's panels give instead of native panels, one
+    /// list per service in order; the last list serves every later one.
+    pub(crate) static SCRIPTED_PANELS: std::cell::RefCell<Option<std::collections::VecDeque<Vec<craft::dialogs::Answer>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// How asking for a file went.
@@ -128,8 +289,12 @@ pub(crate) enum Asked {
 }
 
 impl WordApp {
-    /// Whether a file dialog is open (its answer hasn't arrived yet).
+    /// Whether a file dialog is open for the drawn window (its answer hasn't arrived yet).
     pub fn file_dialog_open(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.owned_picks.jobs.iter().any(|job| job.window == self.windows.shown()) {
+            return true;
+        }
         self.file_dialog.is_some()
     }
 
@@ -148,162 +313,298 @@ impl WordApp {
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
+        let fallback = req.fallback || self.fallback_chooser;
+        // The windowless trial binds every pick to the window that asked and the document it
+        // shows (the Start screen's placeholder included); see `pump_owned_picks`.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.windows.windowless_trial()
-            && let AfterPick::SaveAs { document, .. } = &after
-        {
-            let ctx = self.ctx.clone();
-            let wake = Wake::new(move || {
-                if let Some(ctx) = &ctx {
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
-            });
-            let (files, panels) = FileService::new(wake);
-            let files = files.with_last_folders(self.windowless_save_folders.clone());
-            let id = files.pick(req.fallback(true));
-            let windowless = Some(Box::new(DocumentSaveChooser {
+        if self.windows.windowless_trial() {
+            self.owned_picks.jobs.push(OwnedPick {
                 window: self.windows.shown(),
-                document: *document,
-                files,
-                panels,
-                chooser: None,
-                replace: None,
-            }));
-            self.file_dialog = Some(PendingDialog { id, after, windowless });
+                document: self.shown_document,
+                after,
+                request: req,
+                in_app: fallback,
+                missing: 0,
+                missing_pass: None,
+                ticket: None,
+                answer: None,
+            });
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             return Asked::Pending;
         }
-        let fallback = req.fallback || self.fallback_chooser;
         let id = self.host.files().pick(req.fallback(fallback));
-        self.file_dialog = Some(PendingDialog {
-            id,
-            after,
-            #[cfg(not(target_arch = "wasm32"))]
-            windowless: None,
-        });
+        self.file_dialog = Some(PendingDialog { id, after });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
 
-    /// Pump the trial Save As on the initiating document's host, not the currently shown one.
-    /// The desktop passes a pump with no native parent; the request explicitly opts into the chooser.
+    /// [`WordApp::pump_owned_picks`] on a desktop without the window lookup: every pick uses the
+    /// in-app chooser, pumped by `pump` with no parent. An intermediate stage until the desktop
+    /// passes its [`OwnerPanels`].
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn pump_windowless_save_as(&mut self, ctx: &egui::Context, pump: impl FnOnce(&mut FilePanels, &mut DialogHost)) {
-        let Some(mut pending) = self.file_dialog.take() else { return };
-        let Some(job) = pending.windowless.as_mut() else {
-            self.file_dialog = Some(pending);
-            return;
-        };
-        let host = if self.save_chooser_owner_exists(job) { self.window_dialog_host_mut(job.window) } else { None };
-        let replaced =
-            host.as_ref().is_some_and(|host| job.replace.is_some_and(|(id, serial)| host.open_serial(id).is_some_and(|open| open != serial)));
-        if let Some(host) = host.filter(|_| !replaced) {
-            let had_chooser = host.is_open::<FileChooser>();
-            let question = job.panels.open_questions().next();
-            pump(&mut job.panels, host);
-            if !had_chooser && let Some(chooser) = host.get::<FileChooser>() {
-                let id = chooser.id();
-                job.chooser = host.open_serial(id).map(|serial| (id, serial));
-                // The root pump can run after the owner was drawn; show the chooser next frame.
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
-            let now = job.panels.open_questions().next();
-            if question != now {
-                job.replace = now.and_then(|id| host.open_serial_by_id::<StandardPrompt>(id).map(|serial| (id, serial)));
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
-            self.file_dialog = Some(pending);
-            return;
-        }
-        self.cancel_document_save_chooser(ctx, pending, replaced);
+    pub fn pump_windowless_save_as(&mut self, ctx: &egui::Context, pump: impl FnMut(&mut FilePanels, &mut DialogHost)) {
+        self.pump_owned_picks(ctx, &mut NoWindowLookup(pump));
     }
 
-    /// A failed native attachment parks the logical window but makes its chooser unusable.
-    /// Cancel only that ticket, before another viewport can settle it or the user retries the window.
+    /// Pump every owned pick on its own window's host, from the root pass. A native panel launches
+    /// only with the owner's exact live native window as its parent; its answer is taken only right
+    /// after that window is checked again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pump_owned_picks(&mut self, ctx: &egui::Context, desk: &mut impl OwnerPanels) {
+        // Forgotten after its one panel showed: nothing is queued, so this only closes a portal
+        // Save and drops the late answer. A settled one releases its lease.
+        self.owned_picks.retired.retain_mut(|retired| {
+            desk.pump_unparented(&mut retired.panels, &mut DialogHost::new());
+            retired.files.pending_pick().is_some()
+        });
+        let mut kept = Vec::new();
+        for mut job in std::mem::take(&mut self.owned_picks.jobs) {
+            match self.advance_owned_pick(ctx, &mut job, desk) {
+                Ok(()) => kept.push(job),
+                Err(end) => self.cancel_owned_pick(ctx, job, end),
+            }
+        }
+        kept.append(&mut self.owned_picks.jobs);
+        self.owned_picks.jobs = kept;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn advance_owned_pick(&mut self, ctx: &egui::Context, job: &mut OwnedPick, desk: &mut impl OwnerPanels) -> Result<(), PickEnd> {
+        let surface = self.pick_owner_surface(ctx, job.window, job.document);
+        if surface == crate::windows::OwnerSurface::Gone {
+            return Err(PickEnd::Gone);
+        }
+        // Every pump checks a launched panel's window again, also while its answer waits for
+        // `poll_file_dialog`: an answer for a window that changed is dropped, not settled.
+        if let Some(native) = job.ticket.as_ref().and_then(|t| t.native) {
+            let same = surface == crate::windows::OwnerSurface::Attached { viewport: Some(native.viewport), attempt: native.attempt };
+            if !same || desk.native_window(native.viewport) != Some(native.incarnation) {
+                return Err(PickEnd::Changed);
+            }
+        }
+        if job.answer.is_some() {
+            return Ok(());
+        }
+        if job.ticket.is_none() && !job.in_app {
+            if !desk.finds_native_windows() {
+                job.in_app = true;
+                self.status(tl!("System file dialogs can't open over separate document windows here, so WordCraft's file chooser is used."));
+            } else {
+                let crate::windows::OwnerSurface::Attached { viewport, attempt } = surface else {
+                    // Not mounted yet: its mount pass attaches or rejects it; check again soon.
+                    ctx.request_repaint_after(MISSING_RETRY);
+                    return Ok(());
+                };
+                if let Some((viewport, incarnation)) = viewport.and_then(|v| Some((v, desk.native_window(v)?))) {
+                    let (files, panels) = self.private_file_service();
+                    let id = files.pick(job.request.clone());
+                    let native = Some(NativeOwner { viewport, attempt, incarnation });
+                    job.ticket = Some(Ticket { id, files, panels, native, lease: None, pumped: false, chooser: None, replace: None });
+                    self.pump_ticket(ctx, job, desk)?;
+                    if job.ticket.is_some() {
+                        return Ok(());
+                    }
+                }
+                let pass = ctx.cumulative_pass_nr();
+                if job.missing_pass != Some(pass) {
+                    job.missing_pass = Some(pass);
+                    job.missing += 1;
+                }
+                if job.missing < MISSING_PASSES {
+                    ctx.request_repaint_after(MISSING_RETRY);
+                    return Ok(());
+                }
+                job.in_app = true;
+                self.status(tl!("The system file dialog couldn't attach to this window, so WordCraft's file chooser is used."));
+            }
+        }
+        if job.ticket.is_none() {
+            let (files, panels) = self.private_file_service();
+            let id = files.pick(job.request.clone().fallback(true));
+            job.ticket = Some(Ticket { id, files, panels, native: None, lease: None, pumped: false, chooser: None, replace: None });
+        }
+        self.pump_ticket(ctx, job, desk)
+    }
+
+    /// One pump of `job`'s panels on its owner's host. An unpumped native ticket whose window is
+    /// gone is dropped unpumped, so its request never reaches a panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pump_ticket(&mut self, ctx: &egui::Context, job: &mut OwnedPick, desk: &mut impl OwnerPanels) -> Result<(), PickEnd> {
+        let Some(host) = self.window_dialog_host_mut(job.window) else { return Err(PickEnd::Gone) };
+        let Some(ticket) = job.ticket.as_mut() else { return Ok(()) };
+        if ticket.replace.is_some_and(|(id, serial)| host.open_serial(id).is_some_and(|open| open != serial)) {
+            return Err(PickEnd::Replaced);
+        }
+        let had_chooser = host.is_open::<FileChooser>();
+        let question = ticket.panels.open_questions().next();
+        match ticket.native {
+            // The launch: the only pump that gives the panel a parent.
+            Some(native) if !ticket.pumped => match desk.pump_parented(native.viewport, native.incarnation, &mut ticket.panels, host) {
+                Some(lease) => ticket.lease = Some(lease),
+                None => {
+                    // The request never reached a panel: drop it unpumped.
+                    job.ticket = None;
+                    return Ok(());
+                }
+            },
+            // The in-app chooser, or a launched panel (checked live by the caller) whose queue is empty.
+            _ => desk.pump_unparented(&mut ticket.panels, host),
+        }
+        ticket.pumped = true;
+        if !had_chooser && let Some(chooser) = host.get::<FileChooser>() {
+            let id = chooser.id();
+            ticket.chooser = host.open_serial(id).map(|serial| (id, serial));
+            // The root pump can run after the owner was drawn; show the chooser next frame.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        let now = ticket.panels.open_questions().next();
+        if question != now {
+            ticket.replace = now.and_then(|id| host.open_serial_by_id::<StandardPrompt>(id).map(|serial| (id, serial)));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        job.answer = ticket.files.take_answer(ticket.id);
+        if job.answer.is_some() {
+            // The panel has answered: its backend is done with the parent.
+            ticket.lease = None;
+        }
+        Ok(())
+    }
+
+    /// A private file service seeded with the trial's remembered folders.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn private_file_service(&self) -> (FileService, FilePanels) {
+        let ctx = self.ctx.clone();
+        let wake = Wake::new(move || {
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+        #[cfg(test)]
+        {
+            let scripted = SCRIPTED_PANELS.with(|s| {
+                let mut lists = s.borrow_mut();
+                let lists = lists.as_mut()?;
+                if lists.len() > 1 { lists.pop_front() } else { lists.front().cloned() }
+            });
+            if let Some(answers) = scripted {
+                let (files, panels) = FileService::scripted(wake, answers);
+                return (files.with_last_folders(self.windowless_save_folders.clone()), panels);
+            }
+        }
+        let (files, panels) = FileService::new(wake);
+        (files.with_last_folders(self.windowless_save_folders.clone()), panels)
+    }
+
+    /// Whether a system file dialog launched by an owned pick may still use its parent window's
+    /// handles: one has not answered, or a cancelled one has not settled. Their parent leases
+    /// must outlive that, so the desktop holds quit and exit while this is true.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn native_file_panels_open(&self) -> bool {
+        !self.owned_picks.retired.is_empty() || self.owned_picks.jobs.iter().any(|job| job.ticket.as_ref().is_some_and(|t| t.lease.is_some()))
+    }
+
+    /// A failed native attachment parks the logical window but makes its picks unusable.
+    /// Cancel only that window's, before another viewport can settle them or the user retries it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn cancel_windowless_save_as_for_mount_failure(&mut self, ctx: &egui::Context, window: u64) {
-        if self.file_dialog.as_ref().and_then(|pending| pending.windowless.as_ref()).is_some_and(|job| job.window == window)
-            && let Some(pending) = self.file_dialog.take()
-        {
-            self.cancel_document_save_chooser(ctx, pending, false);
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.owned_picks.jobs).into_iter().partition(|job| job.window == window);
+        self.owned_picks.jobs = kept;
+        for job in gone {
+            self.cancel_owned_pick(ctx, job, PickEnd::Gone);
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn cancel_document_save_chooser(&mut self, ctx: &egui::Context, pending: PendingDialog, replaced: bool) {
-        let Some(job) = pending.windowless else { return };
-        // If the logical window survived a rejection or document replacement, remove only dialogs
-        // this job opened there. A closed window already lost its host. The private ticket dies either way.
-        if let Some(host) = self.window_dialog_host_mut(job.window) {
-            if let Some((id, serial)) = job.chooser
-                && host.open_serial(id) == Some(serial)
-            {
-                host.cancel_by_id(ctx, id);
-                let _ = host.take_by_id::<FileChooser>(id);
+    fn cancel_owned_pick(&mut self, ctx: &egui::Context, job: OwnedPick, end: PickEnd) {
+        if let Some(ticket) = job.ticket {
+            // If the logical window survived a rejection or document replacement, remove only dialogs
+            // this pick opened there. A closed window already lost its host.
+            if let Some(host) = self.window_dialog_host_mut(job.window) {
+                if let Some((id, serial)) = ticket.chooser
+                    && host.open_serial(id) == Some(serial)
+                {
+                    host.cancel_by_id(ctx, id);
+                    let _ = host.take_by_id::<FileChooser>(id);
+                }
+                if let Some((id, serial)) = ticket.replace
+                    && host.open_serial(id) == Some(serial)
+                    && host.open_dialogs().iter().filter(|dialog| dialog.id == id).count() == 1
+                {
+                    host.cancel_by_id(ctx, id);
+                }
+                if let Some((_, serial)) = ticket.replace {
+                    let _ = host.take_by_open_serial::<StandardPrompt>(serial);
+                }
             }
-            if let Some((id, serial)) = job.replace
-                && host.open_serial(id) == Some(serial)
-                && host.open_dialogs().iter().filter(|dialog| dialog.id == id).count() == 1
-            {
-                host.cancel_by_id(ctx, id);
-            }
-            if let Some((_, serial)) = job.replace {
-                let _ = host.take_by_open_serial::<StandardPrompt>(serial);
-            }
+            self.retire_ticket(ticket);
         }
-        if matches!(pending.after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
+        if matches!(job.after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
             && self.closing.as_ref().is_some_and(|c| c.window == job.window && c.document == job.document)
         {
             self.cancel_closing();
         }
-        self.status(if replaced {
-            tl!("The Replace confirmation changed. Try saving again.")
-        } else {
-            tl!("The document window for this Save As is no longer available.")
+        self.status(match end {
+            PickEnd::Replaced => tl!("The Replace confirmation changed. Try saving again."),
+            PickEnd::Changed => tl!("The document window for this file dialog changed. Try again."),
+            PickEnd::Gone => tl!("The document window for this Save As is no longer available."),
         });
     }
 
+    /// Drop a ticket. A native panel that showed is forgotten and kept for cleanup pumps; an
+    /// in-app chooser or an unpumped ticket has no system panel to close.
     #[cfg(not(target_arch = "wasm32"))]
-    fn save_chooser_owner_exists(&self, job: &DocumentSaveChooser) -> bool {
-        self.session.is_open(job.document) && self.window_has_document(job.window, job.document)
+    fn retire_ticket(&mut self, ticket: Ticket) {
+        if ticket.pumped && ticket.native.is_some() && ticket.files.pending_pick().is_some() {
+            ticket.files.forget(ticket.id);
+            self.owned_picks.retired.push(Retired { files: ticket.files, panels: ticket.panels, _lease: ticket.lease });
+        }
+    }
+
+    /// Whether `job`'s answer may be settled now: its owner still shows its document and, for a
+    /// native panel, is still the surface the panel launched on.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn owned_answer_current(&self, job: &OwnedPick) -> bool {
+        self.session.is_open(job.document)
+            && self.window_has_document(job.window, job.document)
+            && job.ticket.as_ref().and_then(|t| t.native).is_none_or(|native| self.attached_attempt(job.window) == Some(native.attempt))
+    }
+
+    /// Settle an owned pick's answer in its own window, then draw the window that was drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settle_owned_pick(&mut self, job: OwnedPick, picked: Picked) -> Result<Value, String> {
+        let previous = self.windows.shown();
+        if !self.enter_window(job.window) || self.session.switch_document(job.document).is_err() {
+            if matches!(job.after, AfterPick::SaveAs { after: AfterSave::Closing, .. }) {
+                self.cancel_closing();
+            }
+            return Err(tl!("The document window for this Save As is no longer available.").into());
+        }
+        if let Some(ticket) = &job.ticket {
+            self.windowless_save_folders = ticket.files.last_folders();
+        }
+        let result = self.finish_file_answer(job.after, picked);
+        self.enter_window(previous);
+        result
     }
 
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
-        let pending = self.file_dialog.as_ref()?;
+        // Leave an obsolete pick for the pump to remove from its original host.
         #[cfg(not(target_arch = "wasm32"))]
-        let picked = if let Some(job) = &pending.windowless {
-            // Leave an obsolete job for the panel pump to remove from its original host.
-            if !self.save_chooser_owner_exists(job) {
-                return None;
+        if let Some(at) = self.owned_picks.jobs.iter().position(|job| job.answer.is_some() && self.owned_answer_current(job)) {
+            let mut job = self.owned_picks.jobs.remove(at);
+            if let Some(picked) = job.answer.take() {
+                return Some(self.settle_owned_pick(job, picked));
             }
-            job.files.take_answer(pending.id)?
-        } else {
-            self.host.files().take_answer(pending.id)?
-        };
-        #[cfg(target_arch = "wasm32")]
+            self.owned_picks.jobs.push(job);
+        }
+        let pending = self.file_dialog.as_ref()?;
         let picked = self.host.files().take_answer(pending.id)?;
         let d = self.file_dialog.take()?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let restore = if let Some(job) = d.windowless {
-            let previous = self.windows.shown();
-            if !self.enter_window(job.window) || self.session.switch_document(job.document).is_err() {
-                if matches!(d.after, AfterPick::SaveAs { after: AfterSave::Closing, .. }) {
-                    self.cancel_closing();
-                }
-                return Some(Err(tl!("The document window for this Save As is no longer available.").into()));
-            }
-            self.windowless_save_folders = job.files.last_folders();
-            Some(previous)
-        } else {
-            None
-        };
-        let result = self.finish_file_answer(d.after, picked);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(window) = restore {
-            self.enter_window(window);
-        }
-        Some(result)
+        Some(self.finish_file_answer(d.after, picked))
     }
 
     /// Settle the selected answer in the window it belongs to.
@@ -346,10 +647,21 @@ impl WordApp {
     /// returns the format of the export it was for, if any. `ui.fileBrowser` reuses it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
-        // This picker already is in-app and owned by its initiating document. Do not steal it
-        // from another window or replace its in-progress close via the browser recovery command.
-        if self.file_dialog.as_ref()?.windowless.is_some() {
-            return None;
+        let shown = self.windows.shown();
+        if let Some(at) = self.owned_picks.jobs.iter().position(|job| job.window == shown) {
+            // An in-app chooser already shows (asked for, or the native panel's fallback): do not
+            // replace it or an in-progress close with the browser recovery command.
+            let job = &self.owned_picks.jobs[at];
+            if job.in_app || job.answer.is_some() || job.ticket.as_ref().is_some_and(|t| t.chooser.is_some()) {
+                return None;
+            }
+            let job = self.owned_picks.jobs.remove(at);
+            if let Some(ticket) = job.ticket {
+                self.retire_ticket(ticket);
+            }
+            let export = if let AfterPick::Export { ext } = &job.after { Some(ext.clone()) } else { None };
+            let _ = self.finish_pick(job.after, None);
+            return export;
         }
         let d = self.file_dialog.take()?;
         self.host.files().forget(d.id);

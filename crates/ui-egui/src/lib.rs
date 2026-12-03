@@ -518,6 +518,10 @@ pub struct WordApp {
     /// Remember the folder for each purpose served by the isolated windowless chooser.
     #[cfg(not(target_arch = "wasm32"))]
     windowless_save_folders: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Windowless trial: the file picks bound to the window that asked, and the cleanup of a cancelled one. App-wide,
+    /// so focusing another window never moves it ([`file_dialogs`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    owned_picks: file_dialogs::OwnedPicks,
     /// Whether the in-app file chooser is forced in place of the system one.
     pub(crate) fallback_chooser: bool,
     /// File › Info: the property field being typed in and the document revision after its last
