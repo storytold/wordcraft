@@ -19018,6 +19018,38 @@ fn a_caption_kept_with_a_table_counts_its_space_after() {
     }
 }
 
+/// A floating table takes no room in the text flow, so it doesn't start below the space after of
+/// a paragraph kept with it: that space doesn't move the paragraph to the next page (#8394). The
+/// bottom margin shrinks a point at a time, so the caption lands at every offset from the foot.
+#[test]
+fn a_caption_kept_with_a_floating_table_ignores_its_space_after() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    let caption_page = |extra: f32, after: f32| {
+        let fill = 22;
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        d.last_section.margin_bottom -= extra;
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(after);
+        })
+        .unwrap();
+        let mut t = Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Floating", Default::default()))];
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        lay(&d)
+            .pages
+            .iter()
+            .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
+            .unwrap()
+    };
+    for extra in 0..60 {
+        let extra = extra as f32;
+        assert_eq!(caption_page(extra, 40.0), caption_page(extra, 0.0), "bottom margin -{extra}: 40 pt after moved the caption");
+    }
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.
