@@ -28,6 +28,8 @@ use wordcraft_layout::{DocLayout, Page, Placed};
 
 use crate::WordApp;
 
+mod empty;
+pub(crate) use empty::empty_state;
 mod balloons;
 mod caret;
 mod column_ruler;
@@ -141,6 +143,8 @@ pub struct CanvasState {
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
     pub(crate) page_keys: PageKeys,
+    /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
+    pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
     /// page's draw list every frame (`cursor::caret_color_at`).
     pub(crate) caret_bg: Option<(u64, Color32)>,
@@ -255,11 +259,27 @@ pub struct CanvasState {
     /// selection, and the document's own layout, which a view change replaces), so a still pointer
     /// doesn't lay the document out every frame. Set only while the page shows the preview.
     table_preview_layout: Option<(TablePreviewKey, wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>)>,
+    /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
+    /// unchanged frames instead of cloning the full `Document` every pass.
+    doc_snapshot: Option<((u64, u64), Arc<wordcraft_doc::Document>)>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
 
 impl CanvasState {
+    /// Returns cached `(body.y, body.bottom)` pairs for `layout`, rebuilding only when the layout changes.
+    pub(crate) fn cached_page_bodies(&mut self, layout: &Arc<DocLayout>) -> std::rc::Rc<Vec<(f64, f64)>> {
+        if let Some((weak, bodies)) = &self.page_bodies
+            && weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, layout))
+        {
+            return std::rc::Rc::clone(bodies);
+        }
+        let bodies: std::rc::Rc<Vec<(f64, f64)>> =
+            std::rc::Rc::new(layout.pages.iter().map(|p| (f64::from(p.body.y), f64::from(p.body.bottom()))).collect());
+        self.page_bodies = Some((Arc::downgrade(layout), std::rc::Rc::clone(&bodies)));
+        bodies
+    }
+
     /// Another document is shown in the window: everything about the page that was shown (drags,
     /// menus, the input method's composition, a scroll in progress…) starts afresh. What belongs
     /// to the window or the user stays: the colours last applied, the ruler's tab kind and the
@@ -403,6 +423,7 @@ impl Default for CanvasState {
             frame_held: false,
             turning: None,
             page_keys: PageKeys::default(),
+            page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
             scroll_to_caret: true,
@@ -452,6 +473,7 @@ impl Default for CanvasState {
             list_preview: None,
             preview_scroll: None,
             table_preview_layout: None,
+            doc_snapshot: None,
         }
     }
 }
@@ -716,8 +738,17 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     let mut state = std::mem::take(&mut app.canvas.reading);
     let source = source::WordPages::new(app, layout, false, None);
     let out = ReadingView::new(tl!("Document"), &source, &mut state, paper).zoom(zoom).show_at(ui, columns);
+    // The page-turn row sits at the bottom right, as in v0.19.1 (the far end, so the bottom left in a right-to-left UI),
+    // the page view's side margin in from the edge.
+    let margin = Env::of(ui).tokens.space.inset.page_side;
+    let footer = footer.shrink2(egui::vec2(margin, 0.0));
+    let far = if crate::i18n::current().rtl() {
+        egui::Layout::left_to_right(egui::Align::Center)
+    } else {
+        egui::Layout::right_to_left(egui::Align::Center)
+    };
     let nav = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
+        .scope_builder(egui::UiBuilder::new().max_rect(footer).layout(far), |ui| {
             ReadingNav::new(&mut state, layout.pages.len()).position(true).action(tl!("Edit Document")).show(ui)
         })
         .inner;
@@ -787,7 +818,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let hidden = crate::objects::dragged_off_page(app.canvas.object_gesture.as_ref());
     let selected = selection_page_rects(app, layout);
     let areas = mark_areas(app, layout, &selected);
-    let bodies: Vec<(f64, f64)> = layout.pages.iter().map(|p| (f64::from(p.body.y), f64::from(p.body.bottom()))).collect();
+    let bodies = app.canvas.cached_page_bodies(layout);
     let show_rulers = app.session.view.ruler
         && app.session.view.mode == wordcraft_layout::ViewMode::Print
         && crate::chrome::Screen::of(&app.session.view) == crate::chrome::Screen::Normal;

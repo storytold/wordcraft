@@ -213,16 +213,15 @@ fn legacy_header_reach(text_bottom: f32, reach: &[(f32, f32)]) -> f32 {
     reach.iter().filter(|(top, _)| *top < text_bottom).map(|(_, bottom)| *bottom).fold(0.0, f32::max)
 }
 
+/// Whether `story` is a header part.
+fn is_header_part(ctx: &Ctx, story: StoryRef) -> bool {
+    matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|part| part.kind == wordcraft_doc::PartKind::Header))
+}
+
 /// Word treats the page/page frames in the reported header as ordinary paragraphs (#2361),
 /// while footer, note and cell frames keep their floating behavior.
 fn is_header_page_frame(ctx: &Ctx, story: StoryRef, in_cell: bool, pl: &ParaLayout) -> bool {
-    matches!(
-        story,
-        StoryRef::Part(id)
-            if ctx.doc.parts.get(&id).is_some_and(|part| part.kind == wordcraft_doc::PartKind::Header)
-                && !in_cell
-                && pl.rp.frame.as_ref().is_some_and(|fr| fr.h_anchor == "page" && fr.v_anchor == "page")
-    )
+    !in_cell && is_header_part(ctx, story) && pl.rp.frame.as_ref().is_some_and(|fr| fr.h_anchor == "page" && fr.v_anchor == "page")
 }
 
 /// Offset-positioned floats stay inside the outer cell edges. Cell text margins and wrap
@@ -290,6 +289,11 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Word has no frames in a text box: a framed paragraph there (its style's frame, usually)
     // runs with the box's text (#2357).
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
+    // Nor in a table cell for a frame placed on the page: Word keeps its text in the cell. A
+    // header's cells keep the frame's placement, though: only its own paragraphs are the
+    // exception (#2361).
+    let in_header = is_header_part(ctx, story);
+    let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || in_header || fr.v_anchor == "text";
     // The bottom of the last paragraph's lines.
     let mut prev_end = 0.0f32;
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
@@ -313,7 +317,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // the flow. Word treats the page/page frames in the reported header as ordinary
                 // paragraphs (#2361), while footer, note and cell frames keep their floating
                 // behavior. Text boxes retain the no-frame rule (#2357).
-                if let Some(fr) = pl.rp.frame.clone().filter(|_| frames && !is_header_page_frame(ctx, story, in_cell, &pl)) {
+                if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr) && !is_header_page_frame(ctx, story, in_cell, &pl)) {
                     let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
                     let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], label) } else { pl };
                     let h = match fr.h {
