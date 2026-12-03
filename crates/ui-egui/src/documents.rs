@@ -47,6 +47,7 @@ impl WordApp {
     /// With native windows ([`crate::windows`]) the window that shows the document comes to the
     /// front instead, or a new one opens for it.
     pub(crate) fn sync_document(&mut self) {
+        self.reconcile_closing();
         let id = self.session.document_id();
         if self.windows.native() {
             self.prune_windows();
@@ -60,14 +61,9 @@ impl WordApp {
         let left = std::mem::replace(&mut self.shown_document, id);
         let seen = self.carry_document_state(left, id);
         self.window_shows(id);
+        self.reconcile_closing();
 
         self.canvas.show_other_document(seen);
-        // A Save Changes prompt asked about the document that left: it goes, and its answer with it. The
-        // operation stays (a quit closing documents one by one moves on), and an answer that arrives anyway
-        // is refused as being about a replaced document (`apply_close_answer`).
-        if let Some(id) = self.closing.as_mut().and_then(|c| c.prompt.take()) {
-            self.close_prompt(id);
-        }
         if let Some(ctx) = self.ctx.clone() {
             crate::dialogs::host::close_all(self, &ctx);
         }
@@ -341,7 +337,7 @@ mod tests {
         // The ribbon's stacked label breaks the line after "Switch".
         // A split button's main part runs its command; its arrow part, the inner node of the same name (the label
         // and chevron), opens the menu.
-        let at = h.query_all_by_label("Switch\nWindows").last().expect("the Switch Windows arrow").rect().center();
+        let at = h.query_all_by_label("Switch Windows options").next().expect("the Switch Windows arrow").rect().center();
         // Pressed the way a person does, so the framework opens the menu: the pointer rests a frame over the arrow, and
         // the press and the release are frames of their own (kittest's `click` sends all three in one).
         h.event(egui::Event::PointerMoved(at));
