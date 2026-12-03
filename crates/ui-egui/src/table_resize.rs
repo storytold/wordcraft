@@ -123,17 +123,24 @@ pub(crate) fn ruler_row(app: &WordApp, layout: &DocLayout, page: usize) -> Optio
     let focus = &app.session.sel.focus;
     let (path, row, _) = focus.path.cell()?;
     let table = app.session.doc.table(focus.story, &path)?;
-    let cells = &table.rows.get(row)?.cells;
+    let page = layout.pages.get(page)?;
+    let model_row = table.rows.get(row)?;
+    // Index by model cell so a page can draw only part of the row or draw cells out of order.
+    let mut grid_spans = Vec::with_capacity(model_row.cells.len());
+    let mut start = model_row.first_grid();
+    for cell in &model_row.cells {
+        let end = start.saturating_add(cell.span());
+        grid_spans.push((start, end));
+        start = end;
+    }
     let rtl_columns = table.props.bidi_visual.then(|| table.cols());
     let mut drawn = Vec::new();
-    for item in &layout.pages.get(page)?.items {
+    for item in &page.items {
         let wordcraft_layout::Placed::Cell { rect, table: drawn_table, row: r, cell, story, .. } = item else { continue };
         if *story != focus.story || *drawn_table != path || *r != row {
             continue;
         }
-        let Some(model_cell) = cells.get(*cell) else { continue };
-        let start = table.grid_col(row, *cell);
-        let end = start.saturating_add(model_cell.span());
+        let Some(&(start, end)) = grid_spans.get(*cell) else { continue };
         let (left, right) = rtl_columns.map_or((start, end), |n| (n.saturating_sub(end), n.saturating_sub(start)));
         drawn.push((*rect, left, right));
     }
