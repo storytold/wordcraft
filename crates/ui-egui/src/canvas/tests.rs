@@ -2379,6 +2379,9 @@ fn a_page_picture_never_outgrows_the_largest_texture() {
             let side = plan.pixels.map_or((longest * plan.scale).ceil() as u32, |(w, h)| w.max(h));
             assert!(side <= MAX_TEXTURE, "{over} at {y}: {side}");
             assert!(side + 2 >= MAX_TEXTURE, "not reduced either: {over} at {y}: {side}");
+            if over < -0.5 {
+                assert!(plan.pixels.is_some(), "a page below the limit keeps its own pixels: {over} at {y}");
+            }
         }
     }
 }
