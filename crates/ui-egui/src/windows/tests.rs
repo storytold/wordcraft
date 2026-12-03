@@ -38,6 +38,13 @@ impl Rig {
         Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
     }
 
+    /// A rig whose root is a windowless logical root: every document window is a child.
+    fn windowless() -> Rig {
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
+            .windowless_root();
+        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+    }
+
     fn ctx(&self) -> egui::Context {
         self.kit.ctx.clone()
     }
@@ -350,7 +357,7 @@ fn parked_prompt_answer(answer: craft::quit::CloseAnswer, name: &str, saved_text
     rig.frame(&mut a);
     assert!(a.enter_window(first), "the recorded prompt owner remains open");
     let id = a.closing.as_ref().unwrap().prompt.unwrap();
-    a.dialog_host.get_mut_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).unwrap().set_answer(answer);
+    a.dialog_host.get_mut_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).unwrap().set_answer(answer);
     assert!(a.dialog_host.confirm_by_id(&rig.ctx(), id));
     a.show_window(second);
     rig.frames(&mut a, 3);
@@ -1248,4 +1255,48 @@ fn quit_with_three_modified_documents_asks_three_times_and_cancel_keeps_two() {
     a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
     a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
     assert!(a.quit_requested);
+}
+
+/// Spec rule 1 with the windowless root: the first window is a child like the rest, nothing draws in the root, and
+/// closing the first of two windows closes that window's document and leaves the other as it was.
+#[test]
+fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_requested_one() {
+    let mut rig = Rig::windowless();
+    let mut a = app("First");
+    let first_doc = a.session.document_id();
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Second"})).unwrap();
+    let second_doc = a.session.document_id();
+    rig.frames(&mut a, 3);
+    let viewports = a.windows.viewports(&rig.ctx());
+    assert_eq!(viewports.len(), 2);
+    assert!(!viewports.contains(&ViewportId::ROOT), "the root is no document window");
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    let first_vp = viewports[0];
+    rig.close(first_vp);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&first_doc), "the window closed is the one asked about");
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert!(!a.session.is_open(first_doc) && a.session.is_open(second_doc));
+    assert_eq!(text(&a), "Second");
+    assert_eq!(a.window_count(), 1);
+}
+
+/// `ui.closeWindow` says so when nothing was asked: a Save prompt is already up (spec rule 4).
+#[test]
+fn ui_closewindow_reports_not_requested_while_a_prompt_is_up() {
+    let mut rig = Rig::new();
+    let mut a = app("One");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Two"})).unwrap();
+    rig.frames(&mut a, 2);
+    let first = a.windows.root_key();
+    a.close_window(first);
+    rig.frame(&mut a);
+    assert!(a.closing.is_some());
+    let r = ctl(&mut a, &rig, "ui.closeWindow", json!({}));
+    assert_eq!(r["result"]["requested"], false, "{r}");
 }

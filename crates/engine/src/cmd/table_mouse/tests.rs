@@ -136,6 +136,30 @@ fn a_selected_column_is_edited_cell_by_cell() {
     assert_eq!(s.cell_range().map(|r| r.cols), Some((1, 1)), "undo brings the column selection back");
 }
 
+/// Toggling a format on a selected table column follows the first character in document order (#8589).
+#[test]
+fn toggle_on_a_selected_table_column_follows_first_character() {
+    let toggled = |bold_row: usize| -> Vec<bool> {
+        let mut s = table_session(3, 3);
+        fill(&mut s);
+        let p = cell_pos(&s, bold_row, 1);
+        s.sel = Selection { anchor: p.clone(), focus: Pos { off: 4, ..p } };
+        s.run("format.bold", &json!({"value": true})).unwrap();
+        // Start from the bottom row so the caret is not on row 0.
+        s.sel = Selection::caret(cell_pos(&s, 2, 1));
+        s.run("table.selectColumn", &json!({})).unwrap();
+        s.run("format.bold", &json!({})).unwrap();
+        for r in 0..3 {
+            assert!(!bold(&s, r, 0) && !bold(&s, r, 2), "row {r}'s other cells stay plain");
+        }
+        (0..3).map(|r| bold(&s, r, 1)).collect()
+    };
+    // First row bold, later rows plain: Bold turns off across the column.
+    assert_eq!(toggled(0), vec![false, false, false]);
+    // First row plain, middle row bold: Bold turns on across the column.
+    assert_eq!(toggled(1), vec![true, true, true]);
+}
+
 /// Numbering a column numbers its cells as one list, like Word.
 #[test]
 fn numbering_a_column_makes_one_list() {

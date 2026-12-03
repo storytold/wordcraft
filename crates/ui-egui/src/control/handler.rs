@@ -5,7 +5,7 @@ use craft::automation::control::{ControlRequest, Reply};
 use craft::automation::dialogs;
 use craft::automation::synthetic::input_method;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
-use craft::ui::runtime::windows::{WindowAction, WindowHost};
+use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
 use serde_json::{Value, json};
 
 use super::screenshots::render_png;
@@ -430,6 +430,14 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
                     None => return err("`window` is not an open window: use a key from ui.inspect windows (`current`, `others[].id`)"),
                 },
             };
+            // Spec rule 4: a close while a Save prompt is up only raises that prompt, so nothing was requested.
+            if app.raise_closing().is_some() {
+                return ok(json!({"requested": false, "reason": "a Save prompt is already open: answer it first"}));
+            }
+            // A windowless root is no window: closing it would end the app, not close a window.
+            if viewport == egui::ViewportId::ROOT && windowless_root(ctx) {
+                return err("no document window is open");
+            }
             ok(json!({"requested": WindowHost::of(ctx).act(viewport, WindowAction::Close)}))
         }
         "ui.clipboard" => clipboard(ctx, p),
