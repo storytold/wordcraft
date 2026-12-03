@@ -1,6 +1,8 @@
 use super::format::fmt;
 use super::{CmdError, CmdResult, LineSpacing, ListKind, NumRef, ParaProps, Session, Style, StyleKind, Value, json, p, sel_result};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use wordcraft_doc::Block;
 
 /// Toggle lists using effective paragraph numbering; an explicit off request removes numbering.
 pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
@@ -89,10 +91,64 @@ pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
     sel_result(s)
 }
 
+fn add_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::StyleSheet, id: &str) {
+    // Content can name a style by its id or its display name; count both against the canonical id.
+    let key = sheet.find(id).map(|st| st.id.clone()).unwrap_or_else(|| id.to_string());
+    *counts.entry(key).or_insert(0) += 1;
+}
+
+/// How many paragraphs, runs and tables reference each style, keyed by canonical style id.
+/// Paragraphs without an explicit pStyle count towards the sheet's default style (Normal), so
+/// "Styles in use" never hides Normal. Both the Manage Styles dialog and the right-hand Styles
+/// pane read this: the pane's right-click shows the number, and the dialog's recommended sort
+/// uses it so custom styles (which have no `uiPriority`) visibly respond to the sort choice.
+pub fn style_use_counts(s: &Session) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+
+    fn walk_blocks(blocks: &wordcraft_doc::Blocks, sheet: &wordcraft_doc::StyleSheet, counts: &mut BTreeMap<String, usize>) {
+        for b in blocks {
+            match &**b {
+                Block::Para(p) => {
+                    let id = p.props.style.clone().unwrap_or_else(|| sheet.resolve_para(&p.props).style);
+                    add_count(counts, sheet, &id);
+                    for r in &p.runs {
+                        if let Some(id) = &r.props.style {
+                            add_count(counts, sheet, id);
+                        }
+                    }
+                }
+                Block::Table(t) => {
+                    if let Some(id) = &t.props.style {
+                        add_count(counts, sheet, id);
+                    }
+                    for row in &t.rows {
+                        for cell in &row.cells {
+                            walk_blocks(&cell.blocks, sheet, counts);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for story in [wordcraft_doc::StoryRef::Body]
+        .into_iter()
+        .chain(s.doc.parts.keys().map(|k| wordcraft_doc::StoryRef::Part(*k)))
+    {
+        if let Some(blocks) = s.doc.story(story) {
+            walk_blocks(blocks, &s.doc.styles, &mut counts);
+        }
+    }
+    counts
+}
+
 /// Manage Styles' list: paragraph, character, linked and table styles (a linked pair once, as
-/// its paragraph half), sorted as recommended (priority, then name) or alphabetically.
+/// its paragraph half), sorted as recommended (most used, then priority, then name) or
+/// alphabetically.
 pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
     let sheet = &s.doc.styles;
+    let counts = style_use_counts(s);
+    let in_use = |st: &Style| counts.contains_key(&st.id);
     let links_back = |a: &Style, b: &str| sheet.get(b).is_some_and(|x| x.linked.as_deref() == Some(a.id.as_str()));
     let mut list: Vec<&Style> = sheet
         .styles
@@ -109,7 +165,16 @@ pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
     if alphabetical {
         list.sort_by_cached_key(|st| st.name.to_lowercase());
     } else {
-        list.sort_by_cached_key(|st| (st.priority.unwrap_or(99), st.name.to_lowercase()));
+        // "As Recommended": most used first, then Word's uiPriority, then name. Custom styles
+        // almost always have no uiPriority; without the usage key they all fell back to name and
+        // switching the sort order looked like it did nothing.
+        list.sort_by_cached_key(|st| {
+            (
+                std::cmp::Reverse(counts.get(&st.id).copied().unwrap_or(0)),
+                st.priority.unwrap_or(99),
+                st.name.to_lowercase(),
+            )
+        });
     }
     Value::Array(
         list.into_iter()
@@ -125,11 +190,15 @@ pub fn manage_list(s: &Session, alphabetical: bool) -> Value {
                     StyleKind::Character => "character",
                     _ => "table",
                 };
+                let builtin = st.builtin || (st.kind == StyleKind::Table && crate::cmd::table_style::is_builtin_table_style(st));
                 json!({
                     "id": st.id,
                     "name": st.name,
                     "type": ty,
-                    "builtIn": st.builtin || (st.kind == StyleKind::Table && crate::cmd::table_style::is_builtin_table_style(st)),
+                    "builtIn": builtin,
+                    "inUse": in_use(st),
+                    "useCount": counts.get(&st.id).copied().unwrap_or(0),
+                    "custom": !builtin,
                     "inGallery": st.quick && !st.hidden && st.kind != StyleKind::Table,
                     "hidden": st.hidden,
                     "basedOn": st.based_on.as_deref().and_then(|b| sheet.get(b)).map(|b| b.name.clone()),

@@ -4,6 +4,7 @@ pub mod accessibility;
 pub mod canvas;
 pub mod caret;
 pub mod chart;
+pub mod cleanup_tools;
 pub mod citations;
 pub mod column;
 pub mod connectors;
@@ -18,6 +19,7 @@ pub mod find_pattern;
 pub mod fmt_revisions;
 pub mod font;
 pub mod format;
+pub mod heading_tools;
 pub mod index;
 pub mod ink_shape;
 pub mod insert;
@@ -26,6 +28,7 @@ pub mod lists;
 pub mod mailings;
 pub mod md_source;
 pub mod moves;
+pub mod nav;
 pub mod objects;
 pub mod options;
 pub mod outline;
@@ -65,10 +68,13 @@ pub fn registry() -> Registry {
     let mut v = Vec::new();
     v.extend(text::specs());
     v.extend(caret::specs());
+    v.extend(nav::specs());
     v.extend(column::specs());
     v.extend(edit::specs());
     v.extend(paste::specs());
     v.extend(format::specs());
+    v.extend(heading_tools::specs());
+    v.extend(cleanup_tools::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
     v.extend(para::specs());
@@ -146,10 +152,17 @@ pub fn sel_result(s: &Session) -> CmdResult {
 /// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
 /// column), just the cells' own.
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
-    if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
-    {
-        return segs.iter().map(|(a, _)| a.path.clone()).collect();
+    // WordCraft-Nav: a style "Select All Instances" is a disjoint column of paragraphs, not a
+    // table cell range. Honour its segments whatever produced them, so formatting applies only to
+    // the matching paragraphs and not to everything between the first and last instance.
+    if let Some(segs) = s.column_segments() {
+        let mut out: Vec<wordcraft_doc::Path> = Vec::new();
+        for (a, _) in segs {
+            if !out.contains(&a.path) {
+                out.push(a.path.clone());
+            }
+        }
+        return out;
     }
     let (a, b) = s.sel.ordered();
     s.doc.para_paths_in(&a, &b)
