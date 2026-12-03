@@ -307,7 +307,8 @@ fn control_keyboard_reaches_the_background_document_once() {
     assert_eq!(body_text(h.state()), "Seed", "one Undo reverses the one text input");
 }
 
-/// Control text and keys target the focused widget of a dialog, not the document, and Escape closes it.
+/// Control text and keys target the focused widget of a dialog, not the document. The Find dialog is modeless, so the
+/// first Escape reverts the field's typing and the second closes the dialog.
 #[test]
 fn control_keyboard_keeps_the_background_widget_target() {
     let mut a = app();
@@ -325,7 +326,10 @@ fn control_keyboard_keeps_the_background_widget_target() {
     assert_eq!(body_text(h.state()), "Seed", "the Find field, not the document, owns the input");
     send(&mut h, "ui.key", json!({"key": "Escape"}));
     frames(&mut h, 6);
-    assert_eq!(open(&mut h), 0, "Escape closes the dialog");
+    assert!(open(&mut h) > 0, "the first Escape reverts the field and leaves the dialog open");
+    send(&mut h, "ui.key", json!({"key": "Escape"}));
+    frames(&mut h, 6);
+    assert_eq!(open(&mut h), 0, "the second Escape closes the dialog");
     assert_eq!(body_text(h.state()), "Seed");
 }
 
@@ -360,4 +364,29 @@ fn a_script_opens_the_dialog_a_launcher_command_asks_for() {
     let r = call(&mut b, &ctx, "engine.execute", json!({"command": "insert.icon"}));
     assert!(r["result"]["icons"].is_array(), "{r}");
     assert!(b.dialog_host.open_dialogs().is_empty(), "a script's Insert Icon without an id opens no picker");
+}
+
+/// Every method the Methods table of `docs/control-protocol.md` lists is one the control channel answers: none falls
+/// through to the commands as an unknown id. The input methods moved to the framework's names in #7101, and the table
+/// kept `ui.press`, `ui.drag` and `ui.text`.
+#[test]
+fn every_method_the_protocol_doc_lists_is_answered() {
+    let doc = include_str!("../../../../docs/control-protocol.md");
+    // `lines`, so a checkout with CRLF line endings (Windows) reads the table too.
+    let methods: Vec<&str> = doc
+        .lines()
+        .skip_while(|line| *line != "## Methods")
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .filter_map(|row| row.strip_prefix("| `")?.split(" |").next())
+        .flat_map(|cell| cell.split(" / "))
+        .map(|name| name.trim_matches('`'))
+        .collect();
+    assert!(methods.contains(&"engine.execute"), "the Methods table: {methods:?}");
+    let ctx = installed();
+    for method in methods {
+        let r = call(&mut app(), &ctx, method, json!({}));
+        let unknown = wordcraft_engine::CmdError::Unknown(method.to_string()).to_string();
+        assert_ne!(r["error"].as_str(), Some(unknown.as_str()), "the doc lists `{method}`, which the control channel doesn't answer");
+    }
 }

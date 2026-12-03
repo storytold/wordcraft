@@ -13,14 +13,14 @@ use craft::color_ui::ui::{ColorPickerDialog, ColorPickerDialogLayout, ColorPicke
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::ui::buttons::{SplitButton, SplitMenu};
-use craft::ui::choice::SwatchTable;
+use craft::ui::choice::{CellMarks, SwatchTable};
 use craft::ui::contract::{BodyCx, Hover, NoValue, Props as _, Show as _, clicked};
 use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::menu::{MenuItem, MenuItemOutput};
-use craft::ui::primitives::{IconMark, IconSpec};
+use craft::ui::primitives::{Glyph, IconMark, IconSpec, StrokeWidth};
 use craft::ui::runtime::env::Label;
-use craft::ui::style::DataColor;
-use egui::{Color32, Ui};
+use craft::ui::style::{DataColor, UiTokens};
+use egui::{Color32, Painter, Rect, Stroke, StrokeKind, Ui, vec2};
 use serde_json::{Value, json};
 use wordcraft_doc::Rgb;
 
@@ -241,16 +241,74 @@ pub fn apply(app: &mut WordApp, target: &Target, hex: &str) {
     }
 }
 
-/// The colour a target has now (the dialog's Current swatch).
+/// The colour every item has, `None` for no items, no colour, or items that differ.
+fn agree(mut colors: impl Iterator<Item = Option<Rgb>>) -> Option<Rgb> {
+    let first = colors.next()??;
+    colors.all(|c| c == Some(first)).then_some(first)
+}
+
+/// The shading the given cells share; cells a ragged table lacks are skipped, not read as unshaded.
+fn cell_shading(table: &wordcraft_doc::Table, cells: impl IntoIterator<Item = (usize, usize)>) -> Option<Rgb> {
+    agree(cells.into_iter().filter_map(|(r, c)| table.rows.get(r)?.cells.get(c).map(|cell| cell.props.shading)))
+}
+
+/// The colour a target has now (the dialog's Current swatch), read from what its command changes:
+/// `para.shading` reads the selected text's shading when the selection is text within one paragraph,
+/// else the paragraphs'; `shape.effects` reads shapes only. `None` when it has none, is Automatic,
+/// differs across the selection, or cannot be read (a picture's icon colour is not stored).
 fn current_of(app: &mut WordApp, target: &Target) -> Option<Rgb> {
+    use wordcraft_doc::InlineObject;
     let Target::Run { cmd, .. } = target else { return None };
+    let s = &app.session;
+    let shapes = |o: &InlineObject| matches!(o, InlineObject::Shape { .. }) || o.is_canvas();
+    let objects = || wordcraft_engine::cmd::objects::target_objects(s, shapes).into_iter().map(|(_, o)| o);
     match cmd.as_str() {
-        "format.color" => {
-            let st = wordcraft_engine::cmd::format::state(&app.session);
-            st.get("color").and_then(Value::as_str).and_then(parse)
+        "format.color" | "format.underlineColor" => {
+            let st = wordcraft_engine::cmd::format::cached_state(s);
+            let key = if cmd == "format.color" { "color" } else { "underlineColor" };
+            st.get(key).and_then(Value::as_str).and_then(parse)
         }
+        // The command shades the selected text, not its paragraph, when the selection is text within one.
+        "para.shading" if wordcraft_engine::cmd::para::shades_text(s) => {
+            wordcraft_engine::cmd::format::cached_state(s).get("shading").and_then(Value::as_str).and_then(parse)
+        }
+        "para.shading" => agree(
+            wordcraft_engine::cmd::selected_paths(s)
+                .iter()
+                .map(|path| s.doc.para(s.sel.focus.story, path).and_then(|p| s.doc.styles.resolve_para(&p.props).shading)),
+        ),
+        "table.shading" => {
+            let (tp, _, _) = s.sel.focus.path.cell()?;
+            let table = s.doc.table(s.sel.focus.story, &tp)?;
+            cell_shading(table, wordcraft_engine::cmd::table::selected_cells(s))
+        }
+        "design.pageColor" => s.doc.settings.page_color,
+        "shape.fill" => agree(objects().map(|o| {
+            let fill = match &o {
+                InlineObject::Shape { fill, .. } => fill.as_ref(),
+                o => o.canvas_style().and_then(|c| c.fill.as_ref()),
+            };
+            match fill {
+                Some(wordcraft_doc::fill::Fill::Solid { color, .. }) => Some(*color),
+                _ => None,
+            }
+        })),
+        "shape.outline" => agree(objects().map(|o| match &o {
+            InlineObject::Shape { stroke, .. } => *stroke,
+            o => o.canvas_style().and_then(|c| c.stroke),
+        })),
+        // Glow is applied to shapes only, so a canvas in the selection is not read.
+        "shape.effects" => agree(objects().filter(|o| matches!(o, InlineObject::Shape { .. })).map(|o| match &o {
+            InlineObject::Shape { effects, .. } => effects.glow.as_ref().map(|g| g.color),
+            _ => None,
+        })),
         _ => None,
     }
+}
+
+/// Whether the selection's font colour is uniformly Automatic.
+fn current_is_auto(app: &WordApp) -> bool {
+    wordcraft_engine::cmd::format::state(&app.session).get("color").and_then(Value::as_str) == Some("auto")
 }
 
 /// The colour a split button's main part applies: what its target remembers, else what is in effect.
@@ -287,9 +345,9 @@ pub struct ColorPick {
     pub response: egui::Response,
     /// The colour picked in this pass.
     pub picked: Option<Rgb>,
-    /// What the pointer over a swatch did to the live preview: it shows while the pointer is over a
-    /// swatch and ends when it leaves.
-    pub preview: craft::behavior::Preview<Rgb>,
+    /// What the pointer over a swatch or menu choice did to the live preview: `Some(c)` for a
+    /// palette colour, `None` for Automatic / No Color, and `Ended` when the pointer leaves.
+    pub preview: craft::behavior::Preview<Option<Rgb>>,
     /// The main part's stay of a split button; `Hover::default()` for a body without one.
     pub hover: Hover,
 }
@@ -307,7 +365,7 @@ fn swatch_table(
     let out = SwatchTable::new(name.to_string(), &swatches)
         .per_row(per_row)
         .tips(true)
-        .marked(|i: &usize| colors.get(*i).copied() == current && current.is_some())
+        .marks(|i: &usize| CellMarks::default().edge(colors.get(*i).copied() == current && current.is_some()))
         .show_all(ui);
     let picked = out.selected.and_then(|i| colors.get(i).copied());
     let preview = match out.preview {
@@ -318,14 +376,34 @@ fn swatch_table(
     (picked, preview, out.response)
 }
 
-/// Two previews of one pass: a start wins over an end, as the pointer moving from one table to
+/// Two previews of one pass: a start wins over an end, as the pointer moving from one control to
 /// the next ends one and starts the other.
-fn merge_preview(a: craft::behavior::Preview<Rgb>, b: craft::behavior::Preview<Rgb>) -> craft::behavior::Preview<Rgb> {
+fn merge_preview<T>(a: craft::behavior::Preview<T>, b: craft::behavior::Preview<T>) -> craft::behavior::Preview<T> {
     use craft::behavior::Preview;
     match (a, b) {
         (Preview::Shows(c), _) | (_, Preview::Shows(c)) => Preview::Shows(c),
         (Preview::Ended, _) | (_, Preview::Ended) => Preview::Ended,
         _ => Preview::Unchanged,
+    }
+}
+
+/// Tracks hover preview transitions for a single `MenuItem` inside a colour drop-down so hovering
+/// it previews `None` and leaving or closing the drop-down ends the preview.
+fn item_preview(ctx: &egui::Context, key: egui::Id, hovered: bool, open: bool) -> craft::behavior::Preview<Option<Rgb>> {
+    use craft::behavior::Preview;
+    let was = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if !open {
+        if was {
+            ctx.data_mut(|d| d.remove::<bool>(key));
+            return Preview::Ended;
+        }
+        return Preview::Unchanged;
+    }
+    if hovered != was {
+        ctx.data_mut(|d| d.insert_temp(key, hovered));
+        if hovered { Preview::Shows(None) } else { Preview::Ended }
+    } else {
+        Preview::Unchanged
     }
 }
 
@@ -360,7 +438,7 @@ pub fn palette(ui: &mut Ui, app: &mut WordApp, target: Target) -> ColorPick {
     if more.ran {
         open_for(app, &target, current, ColorPickerTab::Standard);
     }
-    ColorPick { response: more.response, picked, preview, hover: Hover::default() }
+    ColorPick { response: more.response, picked, preview: preview.map(Some), hover: Hover::default() }
 }
 
 /// A command colour drop-down's body: [`palette`]; the caller closes the drop-down.
@@ -390,30 +468,33 @@ enum Above {
 }
 
 /// A split button whose main part runs `main` and whose arrow opens `body`.
+/// `body` returns its `ColorPick` and whether its `Automatic` / `No Color` item is hovered.
 fn split_with(
     ui: &mut Ui,
     app: &mut WordApp,
     label: Label,
     icon: IconSpec<'static>,
     main: CommandRef,
-    mut body: impl FnMut(&mut Ui, &mut WordApp, &mut BodyCx<'_>) -> ColorPick,
+    mut body: impl FnMut(&mut Ui, &mut WordApp, &mut BodyCx<'_>) -> (ColorPick, bool),
 ) -> ColorPick {
-    let mut inner: Option<(Option<Rgb>, craft::behavior::Preview<Rgb>)> = None;
+    let mut inner: Option<(Option<Rgb>, craft::behavior::Preview<Option<Rgb>>, bool)> = None;
     // The arrow is its own button, named "<label> options" so it is told from the main part (#3172).
     let arrow_name = crate::i18n::fmt(tl!("{name} options"), &[("name", label.as_str())]);
     let out = SplitButton::<NoValue>::command(
         main,
         SplitMenu::Body(Box::new(|ui: &mut Ui, cx: &mut BodyCx<'_>| {
-            let pick = body(ui, app, cx);
-            inner = Some((pick.picked, pick.preview));
+            let (pick, empty_hovered) = body(ui, app, cx);
+            inner = Some((pick.picked, pick.preview, empty_hovered));
         })),
     )
     .label(label)
     .arrow_label(arrow_name)
     .icon(icon)
     .show(ui);
-    let (picked, preview) = inner.unwrap_or((None, craft::behavior::Preview::Unchanged));
-    ColorPick { response: out.response, picked, preview, hover: out.hover }
+    let open = inner.is_some();
+    let (picked, swatch_preview, empty_hovered) = inner.unwrap_or((None, craft::behavior::Preview::Unchanged, false));
+    let empty_preview = item_preview(ui.ctx(), out.response.id.with("empty_hover"), empty_hovered, open);
+    ColorPick { response: out.response, picked, preview: merge_preview(swatch_preview, empty_preview), hover: out.hover }
 }
 
 /// The split button of a colour `target`: the icon of its command with a bar of the remembered
@@ -433,24 +514,29 @@ fn color_split(ui: &mut Ui, app: &mut WordApp, label: Label, target: Target, abo
         _ => CommandRef::new(cmd.clone()),
     };
     split_with(ui, app, label, icon, main, |ui, app, cx| {
+        let mut empty_hovered = false;
         match above {
             Above::Nothing => {}
             Above::Automatic => {
                 let auto = CommandRef::with_params("format.color", json!({"color": "auto"}));
-                if MenuItem::new(tl!("Automatic").to_string()).command(auto).show(ui).ran {
+                let item = MenuItem::new(tl!("Automatic").to_string()).command(auto).check(current_is_auto(app)).show(ui);
+                if item.ran {
                     cx.request_close();
                 }
+                empty_hovered = item.response.hovered() && !item.ran;
             }
             Above::NoColor => {
                 let none = CommandRef::with_params(cmd.clone(), json!({"color": null}));
-                if MenuItem::new(tl!("No Color").to_string()).command(none).show(ui).ran {
+                let item = MenuItem::new(tl!("No Color").to_string()).command(none).show(ui);
+                if item.ran {
                     cx.request_close();
                 }
+                empty_hovered = item.response.hovered() && !item.ran;
             }
         }
         let pick = menu(ui, app, target.clone());
         close_after(&pick, cx);
-        pick
+        (pick, empty_hovered)
     })
 }
 
@@ -480,17 +566,15 @@ pub(crate) fn highlight_button_appearance(name: &str) -> (&'static str, Option<C
 /// The highlight drop-down: the highlight colours five to a row, then No Color. A pick, No Color
 /// too, becomes the split button's colour, as in Word: after No Color a click on the button
 /// removes highlighting (#2105).
-fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> ColorPick {
+fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (ColorPick, bool) {
     use wordcraft_doc::props::Highlight;
-    let in_effect = Some(wordcraft_engine::cmd::format::state(&app.session))
-        .and_then(|st| st.get("highlight").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| "none".into());
+    let in_effect = wordcraft_engine::cmd::format::uniform_highlight(&app.session);
     let shown: Vec<(&Highlight, Rgb)> = Highlight::ALL.iter().skip(1).filter_map(|h| h.rgb().map(|c| (h, c))).collect();
     let swatches: Vec<(Label, Srgba)> = shown.iter().map(|(h, c)| (Label::from(tl!(h.name()).to_string()), srgba(*c))).collect();
     let out = SwatchTable::new("Highlight Colors".to_string(), &swatches)
         .per_row(5)
         .tips(true)
-        .marked(|i: &usize| shown.get(*i).is_some_and(|(h, _)| h.ooxml() == in_effect))
+        .marks(|i: &usize| CellMarks::default().edge(shown.get(*i).is_some_and(|(_, c)| in_effect == Some(Some(*c)))))
         .show_all(ui);
     let mut picked = None;
     if let Some((h, c)) = out.selected.and_then(|i| shown.get(i)) {
@@ -500,16 +584,20 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> ColorP
         cx.request_close();
     }
     let preview = match out.preview {
-        craft::behavior::Preview::Shows(i) => shown.get(i).map_or(craft::behavior::Preview::Unchanged, |(_, c)| craft::behavior::Preview::Shows(*c)),
+        craft::behavior::Preview::Shows(i) => {
+            shown.get(i).map_or(craft::behavior::Preview::Unchanged, |(_, c)| craft::behavior::Preview::Shows(Some(*c)))
+        }
         craft::behavior::Preview::Ended => craft::behavior::Preview::Ended,
         _ => craft::behavior::Preview::Unchanged,
     };
     let none = CommandRef::with_params("format.highlight", json!({"color": "none"}));
-    if MenuItem::new(tl!("No Color").to_string()).command(none).show(ui).ran {
+    let no_color = MenuItem::new(tl!("No Color").to_string()).command(none).check(in_effect == Some(None)).show(ui);
+    if no_color.ran {
         app.canvas.last_highlight = "none".into();
         cx.request_close();
     }
-    ColorPick { response: out.response, picked, preview, hover: Hover::default() }
+    let empty_hovered = no_color.response.hovered() && !no_color.ran;
+    (ColorPick { response: out.response, picked, preview, hover: Hover::default() }, empty_hovered)
 }
 
 /// Text Highlight Color: the highlight grid under the arrow; the main part applies the remembered
@@ -529,18 +617,19 @@ pub fn highlight_split(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>) 
 // More Colors…
 
 /// The Colors dialog: Standard honeycomb and greys, Custom compact picker. `current` is the colour
-/// the target has now; `key` comes back in the result.
+/// the target has now, `None` when it has none: Current then shows no colour (as in v0.19.1) and
+/// Restore does nothing, while New starts on black. `key` comes back in the result.
 pub fn more_colors(current: Option<Rgb>, key: String, tab: ColorPickerTab) -> ColorPickerDialog {
     let (cells, greys) = standard_cells();
-    ColorPickerDialog::new(key, tl!("Colors").to_string(), current.map_or(Srgba::rgb(0.0, 0.0, 0.0), srgba))
+    let dialog = ColorPickerDialog::new(key, tl!("Colors").to_string(), current.map_or(Srgba::rgb(0.0, 0.0, 0.0), srgba))
         .layout(ColorPickerDialogLayout::Tabbed)
         .standard(cells, greys)
-        .compare(current.is_some())
-        .tab(tab)
+        .tab(tab);
+    if current.is_some() { dialog } else { dialog.no_current() }
 }
 
 /// Opens the Colors dialog for `target`, remembering where its answer goes.
-fn open_for(app: &mut WordApp, target: &Target, current: Option<Rgb>, tab: ColorPickerTab) -> DialogId {
+pub(crate) fn open_for(app: &mut WordApp, target: &Target, current: Option<Rgb>, tab: ColorPickerTab) -> DialogId {
     app.more_colors.insert(MORE_KEY.to_string(), target.clone());
     crate::dialogs::host::open_with(app, None, more_colors(current, MORE_KEY.to_string(), tab), DialogHooks { prepare: None, settle: settle_more })
 }
@@ -613,6 +702,23 @@ pub enum AutoFace {
     Several(Vec<Srgba>),
 }
 
+/// The swatch of a choice of several colours (By author): the colours side by side in equal shares, framed as a one-colour
+/// swatch is.
+#[derive(craft::ui::contract::MemoProps)]
+struct SwatchShares(Vec<Srgba>);
+
+impl Glyph for SwatchShares {
+    fn paint(&self, painter: &Painter, tokens: &UiTokens, rect: Rect, color: Color32, _mirrored: bool) {
+        let width = rect.width() / self.0.len().max(1) as f32;
+        for (at, share) in self.0.iter().enumerate() {
+            let part = Rect::from_min_size(rect.min + vec2(width * at as f32, 0.0), vec2(width, rect.height()));
+            painter.rect_filled(part, 0.0, color32(rgb_of(*share)));
+        }
+        let stroke = Stroke::new(StrokeWidth::Thin.points(tokens, painter.pixels_per_point()), color);
+        painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+    }
+}
+
 /// What a colour field did in a pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColorFieldResponse {
@@ -630,7 +736,7 @@ pub fn color_field(ui: &mut Ui, label: &Label, value: &mut String, empty: &Color
     let (shown, text) = match (current, empty) {
         (Some(c), _) => (Some(srgba(c)), Label::from(c.hex())),
         (None, ColorFieldEmpty::NoColor) => (None, Label::from(tl!("No Color").to_string())),
-        // PLAN: framework gap: `IconSpec` has no multi-share swatch face, so `AutoFace::Several` shows its first colour until `IconSource` can paint `SwatchFace` shares (ribbon-w2).
+        // Two or more `AutoFace::Several` colours paint as `SwatchShares` (below); a single one paints as itself.
         (None, ColorFieldEmpty::Automatic { label, face, .. }) => (
             match face {
                 AutoFace::One(c) => Some(*c),
@@ -639,7 +745,14 @@ pub fn color_field(ui: &mut Ui, label: &Label, value: &mut String, empty: &Color
             label.clone(),
         ),
     };
-    let icon = shown.map_or_else(IconSpec::empty_swatch, IconSpec::swatch);
+    let shares = match (current, empty) {
+        (None, ColorFieldEmpty::Automatic { face: AutoFace::Several(colors), .. }) if colors.len() > 1 => Some(SwatchShares(colors.clone())),
+        _ => None,
+    };
+    let icon = match &shares {
+        Some(shares) => IconSpec::glyph(shares),
+        None => shown.map_or_else(IconSpec::empty_swatch, IconSpec::swatch),
+    };
     let spoken_value = current.map_or_else(|| text.as_str().to_string(), |c| format!("#{}", c.hex()));
     let spoken = format!("{} {spoken_value}", label.as_str());
     let field = SplitButton::<NoValue>::body(text, |ui: &mut Ui, cx: &mut BodyCx<'_>| {
@@ -765,5 +878,63 @@ mod tests {
         assert_eq!(app.canvas.last_font_color, "7A3EC8");
         assert_eq!(app.ui.recent_colors.first().map(String::as_str), Some("7A3EC8"));
         assert!(app.more_colors.is_empty(), "no entry outlives its dialog");
+    }
+
+    /// The Current swatch reads what the selection has, and says "no colour" where there is none or it
+    /// differs (#7984).
+    #[test]
+    fn current_reads_the_selection_and_is_none_when_unset_or_mixed() {
+        let c = |hex: u8| Rgb(hex, hex, hex);
+        assert_eq!(agree([Some(c(1)), Some(c(1))].into_iter()), Some(c(1)), "all alike");
+        assert_eq!(agree([Some(c(1)), Some(c(2))].into_iter()), None, "mixed");
+        assert_eq!(agree([Some(c(1)), None].into_iter()), None, "one has none");
+        assert_eq!(agree(std::iter::empty()), None, "nothing selected");
+
+        // Set on the caret's paragraph directly: the commands lay the page out, which costs ~0.7 s.
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let shading = Target::cmd("para.shading");
+        assert_eq!(current_of(&mut app, &shading), None, "no shading yet");
+        assert_eq!(current_of(&mut app, &Target::cmd("table.shading")), None, "no table, no colour");
+        assert_eq!(current_of(&mut app, &Target::cmd("shape.fill")), None, "no shape selected");
+        let at = app.session.sel.focus.clone();
+        app.session.doc.para_mut(at.story, &at.path).unwrap().props.shading = Some(c(0xAA));
+        assert_eq!(current_of(&mut app, &shading), Some(c(0xAA)), "a collapsed caret reads its paragraph");
+    }
+
+    /// Text selected inside a paragraph is what Shading changes, so Current must not report the
+    /// paragraph's shading for it (#7984).
+    #[test]
+    fn partial_selection_reads_the_text_shading_not_the_paragraph() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("hello world")), crate::Services::default());
+        let at = app.session.sel.focus.clone();
+        app.session.doc.para_mut(at.story, &at.path).unwrap().props.shading = Some(Rgb(0xAA, 0xAA, 0xAA));
+        let mut end = at.clone();
+        end.off = 5;
+        app.session.sel = wordcraft_engine::Selection { anchor: at, focus: end };
+        let shading = Target::cmd("para.shading");
+        assert_eq!(current_of(&mut app, &shading), None, "the text has no shading, whatever its paragraph has");
+        let _ = app.session.run("format.shading", &json!({"color": "112233"}));
+        assert_eq!(current_of(&mut app, &shading), Some(Rgb(0x11, 0x22, 0x33)), "the selected run's shading");
+    }
+
+    /// A ragged table's missing cells do not blank Current when the real cells agree (#7984).
+    #[test]
+    fn table_shading_skips_missing_cells() {
+        let mut t = wordcraft_doc::Table::new(2, 2, 100.0);
+        t.rows[1].cells.pop();
+        for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+            cell.props.shading = Some(Rgb(1, 2, 3));
+        }
+        let all = [(0, 0), (0, 1), (1, 0), (1, 1)];
+        assert_eq!(cell_shading(&t, all), Some(Rgb(1, 2, 3)), "the missing (1,1) is skipped");
+        t.rows[0].cells[1].props.shading = None;
+        assert_eq!(cell_shading(&t, all), None, "a real unshaded cell still blanks it");
+    }
+
+    /// A target with no colour opens with no Current colour, not black (#7984).
+    #[test]
+    fn no_current_colour_is_not_black() {
+        assert!(more_colors(None, "k".into(), ColorPickerTab::Standard).has_no_current());
+        assert!(!more_colors(Some(Rgb(0, 0, 0)), "k".into(), ColorPickerTab::Standard).has_no_current(), "a real black stays a current colour");
     }
 }

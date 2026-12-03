@@ -76,6 +76,20 @@ fn system_help(h: &egui_kittest::Harness<'static, WordApp>) -> Option<String> {
     h.query_by_label_contains("Your system has animation effects").and_then(|n| n.accesskit_node().label()).map(|s| s.to_string())
 }
 
+/// Deserializing settings with thousands of unknown keys runs in linear time and does not fail.
+#[test]
+fn unknown_settings_keys_load_in_linear_time() {
+    let mut map = serde_json::Map::new();
+    for i in 0..20_000 {
+        map.insert(format!("unknownKey{i}"), json!(i));
+    }
+    map.insert("miniToolbar".into(), json!(false));
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(map)).unwrap();
+    let (prefs, errors) = legacy_ui_json(&bytes).unwrap();
+    assert!(errors.is_empty());
+    assert!(!prefs.mini_toolbar);
+}
+
 /// File › Options must not offer a way around the protected document's author check.
 #[test]
 fn user_name_field_disables_when_protection_starts() {
@@ -188,8 +202,8 @@ fn save_privacy_checkboxes_set_the_privacy_options() {
     assert_eq!(a.session.prefs.region.as_deref(), Some("pl-PL"));
 }
 
-/// File › Options › Accessibility › Animation effects: the help line follows the runtime's resolved
-/// motion while System is chosen, and an explicit choice overrides it.
+/// File › Options › Accessibility › Animation effects: the help line reports the system setting
+/// while System is chosen and hardware is drawing.
 #[test]
 fn animation_effects_is_an_accessibility_option() {
     use crate::theme::Animations;
@@ -205,6 +219,48 @@ fn animation_effects_is_an_accessibility_option() {
     assert_eq!(h.state().ui.animations, Animations::On);
     options_frames(&mut h, 3);
     assert_eq!(system_help(&h), None, "only said while the system is followed");
+}
+
+/// #8364: Software drawing provides a separate reason when the system allows animations.
+#[test]
+fn animation_help_distinguishes_software_drawing_from_the_system_setting() {
+    use egui_kittest::kittest::Queryable;
+
+    const SOFTWARE_HELP: &str = "Animation effects are turned off because the window is drawn using software rendering.";
+    const GENERAL_HELP: &str = "Smooth scrolling and zooming, and menus and buttons that fade in. Off shows every change at once.";
+    let mut a = app();
+    a.set_software_drawing(true);
+    let mut h = options_harness(a, system_reducing_motion(false));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_some());
+    assert_eq!(system_help(&h), None);
+
+    for choice in ["on", "off"] {
+        h.state_mut().run("ui.animations", json!({"value": choice})).unwrap();
+        options_frames(&mut h, 3);
+        assert!(h.query_by_label_contains(GENERAL_HELP).is_some(), "{choice}: general help");
+        assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none(), "{choice}: no software restriction help");
+        assert_eq!(system_help(&h), None, "{choice}: no system setting help");
+    }
+
+    let mut a = app();
+    a.set_software_drawing(true);
+    let h = options_harness(a, system_reducing_motion(true));
+    assert_eq!(system_help(&h).as_deref(), Some("Your system has animation effects turned off."));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none());
+}
+
+/// #2221: a window drawn by the processor stops the animations that follow the system; On still plays.
+#[test]
+fn software_drawing_stops_animations_that_follow_the_system() {
+    use crate::theme::Animations;
+    use craft::behavior::MotionMode;
+    let mut a = app();
+    assert_eq!(a.ui.animations, Animations::System);
+    assert_ne!(a.resolved_root().motion, MotionMode::Off, "a graphics card animates");
+    a.set_software_drawing(true);
+    assert_eq!(a.resolved_root().motion, MotionMode::Off);
+    a.ui.animations = Animations::On;
+    assert_eq!(a.resolved_root().motion, MotionMode::Full, "the person's own choice stands");
 }
 
 /// #838: in a Polish region lengths read `2,54 cm` (the region's unit and decimal comma).
@@ -439,4 +495,122 @@ fn escape_does_not_commit_the_custom_dictionary_path() {
     assert_eq!(h.state().session.prefs.custom_dictionary, None);
     assert_eq!(dictionary_field_text(&h), "", "the field shows the saved (empty) path");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #7987: the Read Aloud speed is a slider, not only a number box.
+#[test]
+fn read_aloud_speed_is_a_slider() {
+    use egui_kittest::kittest::Queryable;
+    let h = options_harness(app(), system_reducing_motion(false));
+    let _ = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Speed");
+}
+
+/// #7987: the Agents page names itself once.
+#[test]
+fn agents_page_has_one_heading() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "agents"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+    use egui_kittest::kittest::NodeT;
+    // The nav entry is a list item; every other node that carries the name is a title.
+    let titles = h.query_all_by_label("Agents").filter(|n| n.accesskit_node().role() != egui::accesskit::Role::ListItem).count();
+    assert_eq!(titles, 2, "the page's group and its title, no second heading");
+}
+
+/// #7987: a hint sits under the setting it explains, not in a page footnote at the bottom.
+#[test]
+fn display_and_save_hints_sit_under_their_rows() {
+    let mut a = app();
+    let (display, save, privacy) = with_model(&mut a, true, |m| {
+        let pages = m.pages();
+        let help_of = |page: &str, key: &str| {
+            let p = pages.iter().find(|p| p.id == page).expect("page");
+            let r = p.groups.iter().flat_map(|g| g.rows.iter()).find(|r| r.key == key).expect("row");
+            (p.footnote.is_none(), r.help.is_some())
+        };
+        (help_of("display", "display.allMarks"), help_of("save", "save.autosave"), help_of("save", "save.removeDateTime"))
+    });
+    assert_eq!(display, (true, true));
+    assert_eq!(save, (true, true));
+    assert_eq!(privacy, (true, true), "the Privacy hint under its row");
+}
+
+/// #7987: a folder setting has Apply and Clear. Typing alone saves nothing, Apply saves the typed path, and Clear
+/// returns to the default.
+#[test]
+fn folder_settings_have_apply_and_clear() {
+    use egui_kittest::kittest::Queryable;
+    let dir = std::env::temp_dir().join(format!("wc-ui-folder-row-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_string_lossy().into_owned();
+    for (pane, label, saved) in [
+        ("advanced", "User templates:", (|a: &WordApp| a.session.prefs.user_templates_folder.clone()) as fn(&WordApp) -> Option<String>),
+        ("language", "Dictionaries folder:", |a: &WordApp| a.session.prefs.dictionaries_folder.clone()),
+    ] {
+        let mut a = app();
+        a.run("ui.backstage", json!({"value": true, "page": "options", "pane": pane})).unwrap();
+        let mut h = crate::test_harness::builder().build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        options_frames(&mut h, 3);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).focus();
+        options_frames(&mut h, 2);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).type_text(&path);
+        options_frames(&mut h, 3);
+        assert_eq!(saved(h.state()), None, "{label} typing alone saved");
+        h.get_by_label("Apply").click();
+        options_frames(&mut h, 3);
+        assert_eq!(saved(h.state()).as_deref(), Some(path.as_str()), "{label} Apply");
+        h.get_by_label("Clear").click();
+        options_frames(&mut h, 3);
+        assert_eq!(saved(h.state()), None, "{label} Clear");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #8018: an empty Initials box paints the initials it falls back to.
+#[test]
+fn empty_initials_box_paints_the_default_initials() {
+    fn painted(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        shapes.iter().for_each(|c| walk(&c.shape, out));
+    }
+    let shown = || {
+        let mut a = app();
+        a.session.author = "Zora Quentin".into();
+        a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"})).unwrap();
+        let mut h = crate::test_harness::builder().build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        options_frames(&mut h, 3);
+        let mut texts = Vec::new();
+        painted(&h.output().shapes, &mut texts);
+        texts
+    };
+    assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }

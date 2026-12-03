@@ -201,6 +201,9 @@ fn user_assignments_become_overrides() {
             ),
             (Some(("Mod+F1", "view.focus")), "Mod+F1", command("view.focus")),
             (Some(("Alt+Q", "view.focus")), "Alt+Q", if mac { command("view.focus") } else { tell_me.clone() }),
+            (None, "Mod+R", command("para.alignRight")),
+            (None, "Alt+R", None),
+            (None, "Mod+Alt+Shift+R", None),
         ];
         for (assign, ask, want) in rows {
             let mut h = alt_frame_app();
@@ -284,6 +287,103 @@ fn copied_bold_app() -> WordApp {
     a
 }
 
+/// #5616: after Mod+Shift+V (Paste Formatting) and a paired browser paste event, a later
+/// menu-bar paste (`Event::Paste`) with no key or pointer press in between still keeps source
+/// formatting instead of reading the earlier Mod+Shift as Keep Text Only.
+#[test]
+fn the_ignored_paste_uses_up_its_paste_modifiers() {
+    let mut h = app_harness(copied_bold_app());
+    let chord = Modifiers { shift: true, ..mod_held() };
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(chord), key_event(Key::V, true, chord), egui::Event::Paste("x".into())]);
+    batch_frame(&mut h, vec![key_event(Key::V, false, Modifiers::NONE), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "source target");
+    assert!(is_bold(&mut h));
+    run(&mut h, "select.text", json!({"text": "target"}));
+    offer(&h, vec![ClipItem::Html("<p><i>menu</i></p>".into()), ClipItem::Text("menu".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("menu".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source menu");
+    let state = run(&mut h, "format.state", json!({}));
+    assert_ne!(
+        state.get("bold").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "a later menu-bar paste does not inherit target's bold via Keep Text Only: {state}"
+    );
+    assert_eq!(state.get("italic").and_then(serde_json::Value::as_bool), Some(true), "a later menu-bar paste keeps clipboard formatting: {state}");
+}
+
+/// #5616: on a desktop no paste event follows Mod+Shift+V's key, so none is swallowed: a later
+/// `Mod+V` paste with a clipboard offer pastes.
+#[test]
+fn a_desktop_paste_after_mod_shift_v_is_not_swallowed() {
+    let mut h = app_harness(copied_bold_app());
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "source target");
+    assert!(is_bold(&mut h));
+    run(&mut h, "select.text", json!({"text": "target"}));
+    offer(&h, bold_flavours("later"));
+    let ctrl = mod_held();
+    mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "source later");
+}
+
+/// #5616: Mod+Shift+C (Copy Formatting), Shift released, Mod still held or released: Mod+C's
+/// chord isn't the paste's modifiers, so a subsequent Mod+V paste keeps HTML's formatting (bold).
+#[test]
+fn an_unrelated_keys_modifiers_do_not_steer_a_later_paste() {
+    for mod_still_held in [false, true] {
+        let mut h = alt_frame_app();
+        offer(&h, bold_flavours("external"));
+        let chord = Modifiers { shift: true, ..mod_held() };
+        mods_frame(&mut h, chord, vec![key_event(Key::C, true, chord)]);
+        let after = if mod_still_held { mod_held() } else { Modifiers::NONE };
+        mods_frame(&mut h, after, vec![key_event(Key::C, false, after)]);
+        let ctrl = mod_held();
+        mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+        assert_eq!(body(h.state()), "external");
+        assert!(is_bold(&mut h), "held={mod_still_held}: Mod+V keeps the HTML's bold");
+    }
+}
+
+/// #5616: the browser paste event after a formatting paste is dropped before an open equation
+/// can type it (while the same paste without Mod+Shift+V first reaches the equation).
+#[test]
+fn the_ignored_paste_event_never_reaches_an_open_equation() {
+    // Control: without Mod+Shift+V first, the paste reaches the open equation.
+    let mut control = app_harness(copied_bold_app());
+    control.state_mut().canvas.paste_event_follows_chord = true;
+    offer(&control, vec![ClipItem::Text("zzz".into())]);
+    run(&mut control, "insert.equation", json!({"linear": "abc"}));
+    mods_frame(&mut control, mod_held(), vec![egui::Event::Paste("zzz".into())]);
+    assert_eq!(linear(&mut control), "abczzz", "control: Paste reaches an open equation without Mod+Shift+V first");
+
+    // Same-frame and delayed browser paste after Mod+Shift+V (Paste Formatting) are both ignored.
+    for same_frame in [false, true] {
+        let mut h = app_harness(copied_bold_app());
+        h.state_mut().canvas.paste_event_follows_chord = true;
+        offer(&h, vec![ClipItem::Text("zzz".into())]);
+        run(&mut h, "insert.equation", json!({"linear": "abc"}));
+        let chord = Modifiers { shift: true, ..mod_held() };
+        let before = h.state().session.math.clone();
+        assert!(before.is_some());
+        if same_frame {
+            batch_frame(&mut h, vec![key_event(Key::V, true, chord), egui::Event::Paste("zzz".into())]);
+            crate::test_harness::frame(&mut h);
+        } else {
+            mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+            mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+            mods_frame(&mut h, mod_held(), vec![egui::Event::Paste("zzz".into())]);
+        }
+        assert_eq!(h.state().session.math, before, "same_frame={same_frame}: Paste Formatting keeps the equation open");
+        assert_eq!(linear(&mut h), "abc", "same_frame={same_frame}: the ignored paste typed nothing into the equation");
+        assert_eq!(body(h.state()), "source abc", "same_frame={same_frame}: the ignored paste did not paste into the body");
+    }
+}
+
 /// Paste Formatting on a chord the user bound pastes the copied formatting once.
 #[test]
 fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
@@ -295,6 +395,41 @@ fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::P, false, Modifiers::NONE)]);
     assert_eq!(body(h.state()), "source target", "the text stays");
     assert!(is_bold(&mut h), "the formatting was pasted onto the selection");
+}
+
+/// F4 bound alongside Mod+Shift+V neither falls back to plain-text paste nor arms browser paste
+/// suppression when its modifiers are released.
+#[test]
+fn paste_formatting_on_f4_alongside_mod_shift_v_leaves_later_paste_alone() {
+    let mut app = copied_bold_app();
+    app.session.keymap_mut().insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "F4".to_string()]);
+    let mut h = app_harness(app);
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F4, true, Modifiers::NONE)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F4, false, Modifiers::NONE)]);
+    assert!(is_bold(&mut h), "F4 pasted formatting");
+    assert!(!h.state().canvas.ignore_next_paste, "F4 does not arm browser paste suppression even while Mod+Shift+V is bound");
+    offer(&h, vec![ClipItem::Text("!".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("!".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source !", "a standalone paste right after F4 is not swallowed");
+}
+
+/// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
+/// still suppresses the paired paste before typing runs.
+#[test]
+fn delayed_ignored_paste_followed_by_typing_in_same_frame_drops_only_paste() {
+    let mut h = app_harness(copied_bold_app());
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert!(h.state().canvas.ignore_next_paste);
+
+    batch_frame(&mut h, vec![egui::Event::Paste("zzz".into()), key_event(Key::A, true, Modifiers::NONE), egui::Event::Text("a".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source a", "paired paste dropped, subsequent typing kept");
 }
 
 /// A press or release of `key` with `modifiers`.
@@ -326,6 +461,84 @@ fn mod_v_released_mod_first_pastes_the_clipboard_picture() {
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, true, Modifiers::NONE)]);
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
     assert_eq!(pictures(h.state_mut()), 1);
+}
+
+/// #5859: Mod+V admits a rich-only clipboard (HTML or RTF with no plain-text or picture flavor)
+/// and still routes an image+HTML clipboard with no plain-text flavor to picture paste.
+#[test]
+fn mod_v_pastes_rich_only_clipboard_and_preserves_picture_routing() {
+    let ctrl = mod_held();
+
+    let mut h = alt_frame_app();
+    offer(&h, vec![ClipItem::Html("<p><b>html-only</b></p>".into())]);
+    mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "html-only", "Mod+V pastes HTML-only clipboard");
+    assert!(is_bold(&mut h), "HTML-only paste keeps formatting");
+
+    let mut h = alt_frame_app();
+    offer(&h, vec![ClipItem::Rtf(r"{\rtf1\ansi {\b rtf-only}}".into())]);
+    mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "rtf-only", "Mod+V pastes RTF-only clipboard");
+    assert!(is_bold(&mut h), "RTF-only paste keeps formatting");
+
+    let mut h = alt_frame_app();
+    offer(
+        &h,
+        vec![
+            ClipItem::Image(std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4]))),
+            ClipItem::Html("<p><b>fallback</b></p>".into()),
+        ],
+    );
+    mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(pictures(h.state_mut()), 1, "image+HTML with no plain text routes to picture paste");
+    assert_eq!(body(h.state()), "", "picture paste does not fall back to HTML text");
+
+    let dir = std::env::temp_dir().join(format!("wc-mod-v-uri-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("clip.png");
+    std::fs::write(&png, crate::paste_picture::png_from_rgba(4, 4, vec![200; 64]).unwrap()).unwrap();
+    let raw = png.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let uri = if raw.starts_with('/') { format!("file://{raw}\r\n") } else { format!("file:///{raw}\r\n") };
+    let mut h = alt_frame_app();
+    offer(&h, vec![ClipItem::custom(craft::platform::clipboard::URI_LIST, uri.into_bytes()), ClipItem::Html("<p><b>fallback</b></p>".into())]);
+    mods_frame(&mut h, ctrl, vec![key_event(Key::V, true, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(pictures(h.state_mut()), 1, "URI list+HTML with no plain text routes to picture file paste");
+    assert_eq!(body(h.state()), "", "picture file paste does not fall back to HTML text");
+}
+
+/// #819: Alt+Q reaches Search/commands even when the canvas does not hold focus.
+#[test]
+fn alt_shortcuts_work_without_the_canvas_focused() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Text")), Default::default());
+    app.run("view.focus", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    if let Some(focused_id) = h.ctx.memory(|m| m.focused()) {
+        h.ctx.memory_mut(|m| m.surrender_focus(focused_id));
+    }
+    crate::test_harness::frames(&mut h, 1);
+    assert!(!h.state().canvas.focused(&h.ctx.clone()), "canvas is unfocused");
+
+    let alt = egui::Modifiers { alt: true, ..Default::default() };
+    mods_frame(&mut h, alt, vec![key_event(Key::Q, true, alt)]);
+    crate::test_harness::frames(&mut h, 2);
+    use egui_kittest::kittest::Queryable as _;
+    assert!(h.query_by_role(egui::accesskit::Role::Dialog).is_some(), "Alt+Q opens Search/commands with canvas unfocused");
 }
 
 /// Alt held, keypad 0 2 3 3, Alt released: é (й on a Russian system) is typed, the digits
@@ -1223,6 +1436,34 @@ fn oversized_ime_events_are_ignored() {
     alt_frame(&mut h, vec![commit(&long)]);
     assert_eq!(body(h.state()), "", "no equation prefix is committed");
     assert!(resynced(&h), "the refused commit starts the composition afresh");
+}
+
+#[test]
+fn observe_ime_drops_a_preedit_without_focus() {
+    let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 6);
+    assert!(h.state().canvas.focused(&h.ctx.clone()), "canvas starts focused");
+
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: "に".into(), active_range_chars: Some(0..1) }));
+    crate::test_harness::frames(&mut h, 1);
+    assert_eq!(h.state().canvas.ime_preedit.as_str(), "に");
+    assert_eq!(h.state().canvas.ime_preedit_range, Some(0..1));
+
+    if let Some(focused_id) = h.ctx.memory(|m| m.focused()) {
+        h.ctx.memory_mut(|m| m.surrender_focus(focused_id));
+    }
+    crate::test_harness::frames(&mut h, 1);
+    assert!(!h.state().canvas.focused(&h.ctx.clone()), "focus moved off canvas");
+    assert!(h.state().canvas.ime_preedit.is_empty(), "no composition is kept for an unfocused editor");
+    assert_eq!(h.state().canvas.ime_preedit_range, None);
 }
 
 #[test]

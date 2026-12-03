@@ -1,16 +1,15 @@
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
-use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+use craft::menu::ribbon::{Gallery, GalleryFace, GalleryItem, RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button, ToggleButton};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
-use craft::ui::tile_grid::{CaptionPlace, Tile};
+use craft::ui::primitives::{ContentPainterCx, FacePaint};
 
-use super::common::{menu_button, size_field};
+use super::common::{menu_button, size_field, two_rows};
 use super::{WordApp, json};
-use crate::equation_tab::pick_tile;
 
 /// Chart Design and SmartArt Design › Size: the selected graphic's height and width in points. A
 /// size outside the range is shown as it is and writes nothing.
@@ -18,10 +17,10 @@ fn graphic_size(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("size", tl!("Size").to_string(), IconId::new("size").into()), |ui| {
         let (w0, h0) =
             wordcraft_engine::cmd::objects::selected(&app.session).and_then(|(_, o)| o.frame().map(|(w, h, _)| (w, h))).unwrap_or((0.0, 0.0));
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            for (label, key, v0) in [("H:", "height", h0), ("W:", "width", w0)] {
-                size_field(ui, app, label, key, v0, false, 36.0..=2000.0);
-            }
+        // Two rows of fields spread over the ribbon's height, as Home's Font and Paragraph (`two_rows`).
+        two_rows(ui, |ui, at| {
+            let (label, key, v0) = if at == 0 { ("H:", "height", h0) } else { ("W:", "width", w0) };
+            size_field(ui, app, label, key, v0, false, 36.0..=2000.0);
         });
     });
 }
@@ -60,14 +59,24 @@ pub(super) fn smart_art_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         let on = layouts.iter().position(|l| *l == g.layout);
         let colors = g.colors;
         let theme = &theme;
-        let line = ui.visuals().weak_text_color();
-        let picked = pick_tile(ui, tl!("Layouts"), 4, CaptionPlace::None, on, layouts.len(), |at| match layouts.get(at).copied() {
-            Some(layout) => Tile::new(tl!(layout.label()).to_string())
-                .thumb(ThumbAspect::new(46, 31), move |cx, r| crate::dialogs_smart_art::preview(cx, r, layout, colors, theme, line)),
-            None => Tile::new(String::new()),
-        });
+        let line = craft::ui::style::rgba_color(craft::ui::runtime::env::Env::of(ui).tokens.color.text.muted);
+        // One strip of small previews, as the old ribbon: the strip steps and its More button lists them all.
+        let painters: Vec<Box<dyn Fn(&ContentPainterCx, egui::Rect) + '_>> = layouts
+            .iter()
+            .map(|&layout| {
+                Box::new(move |cx: &ContentPainterCx, r: egui::Rect| crate::dialogs_smart_art::preview(cx, r, layout, colors, theme, line))
+                    as Box<dyn Fn(&ContentPainterCx, egui::Rect) + '_>
+            })
+            .collect();
+        let items: Vec<GalleryItem<'_, usize>> = layouts
+            .iter()
+            .zip(&painters)
+            .enumerate()
+            .map(|(at, (layout, paint))| GalleryItem { key: at, label: tl!(layout.label()).into(), face: GalleryFace::Paint(&**paint) })
+            .collect();
+        let out = Gallery::new(tl!("Layouts").to_string(), &items, on.as_ref()).tiles(6, 3).aspect(ThumbAspect::new(46, 31)).show(ui);
         // A pick of the current layout does nothing.
-        if let Some(layout) = picked.and_then(|i| layouts.get(i)).copied().filter(|l| *l != g.layout) {
+        if let Some(layout) = out.picked.and_then(|i| layouts.get(i)).copied().filter(|l| *l != g.layout) {
             let _ = app.run("smartArt.layout", json!({"layout": layout.id()}));
         }
     });
@@ -77,18 +86,24 @@ pub(super) fn smart_art_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         let face = Button::new(tl!("Change\nColors").to_string()).icon(IconId::new("smartArtColors")).arrangement(Arrangement::Stacked);
         let _ = menu_button(ui, face, tl!("Change\nColors").to_string(), None, |ui, _| {
             let custom = g.has_custom_colors();
-            for colors in SmartArtColors::ALL {
+            for (idx, colors) in SmartArtColors::ALL.into_iter().enumerate() {
+                let theme = theme.clone();
                 MenuItem::command(CommandRef::with_params("smartArt.colors", json!({"variant": colors.id()})))
                     .label(crate::dialogs_smart_art::colors_label(colors))
                     .radio_mark(g.colors == colors && !custom)
-                    .sample(move |cx, r| crate::dialogs_smart_art::swatches(cx, r, colors, theme))
+                    .sample(
+                        ThumbAspect::new(2, 1),
+                        FacePaint::new(idx as u64, move |cx, r| crate::dialogs_smart_art::swatches(cx, r, colors, &theme)),
+                    )
                     .show(ui);
             }
             // Active while items carry their own colours; set in the Text Pane.
+            let theme = theme.clone();
+            let g = g.clone();
             let mut row = MenuItem::new(tl!("Custom").to_string())
                 .enabled(custom)
                 .radio_mark(custom)
-                .sample(move |cx, r| crate::dialogs_smart_art::custom_swatches(cx, r, g, theme));
+                .sample(ThumbAspect::new(2, 1), FacePaint::new(0x100, move |cx, r| crate::dialogs_smart_art::custom_swatches(cx, r, &g, &theme)));
             if !custom {
                 row = row.tooltip(tl!("Set the colors in the Text Pane to use custom colors.").to_string());
             }
