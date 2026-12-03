@@ -204,3 +204,32 @@ fn a_joined_first_line_moved_below_the_shared_line_takes_its_own_height() {
         body[0].bottom
     );
 }
+
+#[test]
+fn a_joined_first_line_on_the_shared_line_holds_the_next_line_below_the_grid_estimate() {
+    // "Omega"'s short first word stays on "Alpha"'s line. On a line grid a much larger word later
+    // in the paragraph raises the paragraph's estimate (#4859); while the first line shares the
+    // row, the second line starts below the larger of that row and the estimate.
+    let second_line_offset = |big: bool| {
+        let omega = format!("ok {}big", "word ".repeat(80));
+        let len = omega.len();
+        let mut d = Document::from_text(&format!("Alpha\n{omega}"));
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+        if big {
+            d.format_range(&Pos::body(1, len - 3), &Pos::body(1, len), &|c| c.size = Some(60.0)).unwrap();
+        }
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.line_spacing = Some(LineSpacing::Multiple(1.0));
+        d.last_section.doc_grid =
+            Some(wordcraft_doc::section::DocGrid { kind: wordcraft_doc::section::DocGridType::Lines, line_pitch: 18.0, char_space: 0 });
+        let l = lay(&d);
+        let lines = hit::page_lines(&l.pages[0], StoryRef::Body);
+        let alpha = lines.iter().find(|h| h.path == &Path::top(0)).unwrap();
+        let body: Vec<_> = lines.iter().filter(|h| h.path == &Path::top(1)).collect();
+        assert!(body.len() > 2, "setup: the body text runs to several lines (big word {big})");
+        assert!(body[0].top < alpha.bottom - 1.0, "setup: the first word shares Alpha's line (big word {big})");
+        assert!(body[1].top >= alpha.bottom - 0.01, "the second line starts inside the shared line (big word {big})");
+        body[1].top - alpha.top
+    };
+    let (plain, raised) = (second_line_offset(false), second_line_offset(true));
+    assert!(raised > plain + 1.0, "the larger estimate holds the second line lower: {raised} vs {plain}");
+}
