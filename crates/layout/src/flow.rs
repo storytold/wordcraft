@@ -483,12 +483,15 @@ impl<'a> Flow<'a> {
         }
         // Its own footnotes go on its page too, below a separator if they are the page's first,
         // and its space after then stays clear of them (as in `fit_lines`).
+        // A look ahead: list and equation numbers in the notes don't count yet.
         let notes = para_notes(ctx.doc, self.p, &self.pl);
         let mut new_notes: Vec<NoteBox> = Vec::new();
+        let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
         for l in &self.pl.lines {
             let line_notes = notes_on_line(ctx, pb, l, &notes, &new_notes);
             new_notes.extend(line_notes);
         }
+        (ctx.counters, ctx.eq_count) = (counters, eq_count);
         let sep_h = if pb.notes.is_empty() && !new_notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 };
         let height = height + sep_h + new_notes.iter().map(|n| n.h).sum::<f32>();
         let has_notes = !pb.notes.is_empty() || !new_notes.is_empty();

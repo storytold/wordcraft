@@ -18959,6 +18959,38 @@ fn keep_with_next_counts_the_kept_paragraphs_footnotes() {
     assert!(stayed, "with room for the note the heading stays on the first page");
 }
 
+/// Measuring a kept heading's footnote for keep with next doesn't count the note's automatic
+/// equation numbers or list items twice: the numbers after it read as without keep with next.
+#[test]
+fn keep_with_next_counts_a_notes_numbers_once() {
+    crate::test_fonts();
+    let eq = |s: &str| InlineObject::Equation {
+        linear: s.into(),
+        display: true,
+        math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear(s), ..Default::default() },
+    };
+    let numbers = |keep_next: bool| {
+        let mut d = Document::new();
+        let items = numbered(&mut d, &["Note item.", "Body item."], ParaProps::default());
+        let mut note_eq = wordcraft_doc::Paragraph::with_text("", Default::default());
+        note_eq.insert_object(0, eq("a=b#"), &Default::default()).unwrap();
+        let blocks = vec![wordcraft_doc::para_block(items[0].clone()), wordcraft_doc::para_block(note_eq)];
+        let id = d.add_part(wordcraft_doc::PartKind::Footnote, blocks);
+        let mut heading = wordcraft_doc::Paragraph::with_text("HEADING", Default::default());
+        heading.props.keep_next = Some(keep_next);
+        heading
+            .insert_object(7, InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() }, &Default::default())
+            .unwrap();
+        let mut body_eq = wordcraft_doc::Paragraph::with_text("", Default::default());
+        body_eq.insert_object(0, eq("c=d#"), &Default::default()).unwrap();
+        d.body = vec![heading, items[1].clone(), body_eq].into_iter().map(wordcraft_doc::para_block).collect();
+        let l = lay(&d);
+        (equation_numbers(&l), labels(&l))
+    };
+    let plain = numbers(false);
+    assert_eq!(plain.1, ["2.", "1."], "the body item, then the note's");
+    assert_eq!(numbers(true), plain);
+}
 
 /// Page-anchored body text frames use page coordinates; other anchors remain in body flow.
 #[test]
