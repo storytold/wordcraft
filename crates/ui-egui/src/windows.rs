@@ -113,9 +113,11 @@ pub struct Windows {
     /// Whether the root OS window had focus in the last pass; a [`DocumentWindow`] reports its own gain
     /// (`focus_gained`), the root's is read from the window host's facts.
     root_focused: bool,
-    /// Whether the root entry's window got its first placement (windowless root only: the root has
-    /// no OS window to take the saved place, so the first document window does).
-    root_placed: bool,
+    /// The window that takes and keeps the saved place (windowless root only: the root has no OS
+    /// window, so the first document window does). It stays this window: one that later becomes the
+    /// root entry must not jump to the saved place.
+    // lean: once it closes no window saves its place; hand the key over (save-only) if users miss it.
+    main_window: Option<WindowId>,
     /// Documents whose window could not open: they get no new window, or every frame would retry.
     failed_open: Vec<u64>,
 }
@@ -132,7 +134,7 @@ impl Windows {
             shown: id,
             arranged: arrange::State::default(),
             root_focused: false,
-            root_placed: false,
+            main_window: None,
             failed_open: Vec::new(),
         }
     }
@@ -597,14 +599,18 @@ impl WordApp {
             if raise {
                 window = window.raise();
             }
-            let main = windowless && id == root;
+            let first = windowless && id == root && self.windows.main_window.is_none();
+            if first {
+                self.windows.main_window = Some(id);
+            }
+            let main = windowless && self.windows.main_window == Some(id);
             if main {
                 // Every frame, so the place is saved as the user moves or sizes the window.
                 window = window.remember(SaveKey::new("wordcraft.main_window"));
             }
             if place && let Some(rect) = self.cascade_from(ui, id, step) {
                 window = window.first_placed(rect);
-            } else if main && !std::mem::replace(&mut self.windows.root_placed, true) {
+            } else if first {
                 // The first window takes the place the root window had: the saved one, else the default size.
                 let default = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1440.0, 920.0));
                 window = window.first_placed(default);
