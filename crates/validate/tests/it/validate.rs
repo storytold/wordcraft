@@ -7574,136 +7574,22 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
         }
     }
 
-    // Direct-child named entity references whose replacement markup was not examined leave the
-    // open AlternateContent block's selection unresolved from that point forward (same forward
-    // poisoning semantics as an Unresolved Choice): deferred leading-Fallback geometry and later
-    // branches in that block grade Warning / MsDocumented (never Error) and the package verdict is
-    // Incomplete from the unexamined entity reference.
-    for (label, body) in [
-        (
-            "leading Fallback followed by direct-child entity holding Choice",
-            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&choice;</mc:AlternateContent>"#),
-        ),
-        (
-            "direct-child unexamined entity before Supported Choice",
-            format!(
-                r#"<mc:AlternateContent>&choice;<mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
-            ),
-        ),
-        (
-            "nested pending leading Fallback poisoned by outer block's direct-child unexamined entity",
-            format!(
-                r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback>&choice;</mc:AlternateContent>"#
-            ),
-        ),
-        (
-            "leading Fallback followed by direct-child unexamined entity after an earlier unexamined entity in the part",
-            format!(r#"&choice;<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&choice;</mc:AlternateContent>"#),
-        ),
-    ] {
-        let report = run_diagram(&body);
-        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {:?}", report.findings);
-        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
-        let ent_dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-        assert_eq!(ent_dml.len(), 2, "{label}: {ent_dml:?}");
-        for attr in ["arcTo attribute wR", "arcTo attribute hR"] {
-            let matching: Vec<_> = ent_dml.iter().filter(|f| f.message.contains(attr)).collect();
-            assert_eq!(matching.len(), 1, "{label}/{attr}: {ent_dml:?}");
-            assert_eq!(
-                (matching[0].severity, matching[0].evidence),
-                (Severity::Warning, Evidence::MsDocumented),
-                "{label}/{attr}: {:?}",
-                matching[0]
-            );
-        }
-    }
+    // Leading mc:Fallback followed by a direct-child named entity whose replacement text contains
+    // an mc:Choice leaves selection unproven: deferred leading-Fallback geometry grades Warning /
+    // MsDocumented (never Error) and the package verdict is Incomplete from the unexamined entity.
+    let entity_choice = run_diagram(&format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&choice;</mc:AlternateContent>"#));
+    assert_eq!(entity_choice.verdict, Verdict::Incomplete, "{:?}", entity_choice.findings);
+    assert!(!entity_choice.findings.iter().any(|f| f.severity == Severity::Error), "{:?}", entity_choice.findings);
+    let ent_dml: Vec<_> = entity_choice.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(ent_dml.len(), 2, "{ent_dml:?}");
+    assert!(ent_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{ent_dml:?}");
 
-    // Direct-child entity from an unresolvable DOCTYPE subset (external DTD) after leading Fallback
-    // also leaves replacement markup unexamined: Warning / MsDocumented and Incomplete.
-    {
-        let xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE dgm:layoutDef SYSTEM "ext.dtd">
-<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
-               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
-               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-               xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
-  <mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&extchoice;</mc:AlternateContent>
-</dgm:layoutDef>"#
-        );
-        let mut doc = Doc::minimal();
-        doc.set("word/diagrams/layout1.xml", xml);
-        let report = validate(&doc);
-        assert_eq!(report.verdict, Verdict::Incomplete, "external-subset entity: {:?}", report.findings);
-        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "external-subset entity: {:?}", report.findings);
-        let ent_dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-        assert_eq!(ent_dml.len(), 2, "external-subset entity: {ent_dml:?}");
-        assert!(ent_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{ent_dml:?}");
-    }
-
-    // Controls: entities whose replacement was fully examined (plain-text entity) or unexamined
-    // entities that are NOT direct children of the AlternateContent block (outside the block, or
-    // nested inside mc:Fallback) must not disrupt the measured Error / Observed grading; and an
-    // earlier established Supported Choice is never retroactively downgraded.
-    for (label, body) in [
-        (
-            "leading Fallback followed by fully examined plain-text entity",
-            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&plain;</mc:AlternateContent>"#),
-        ),
-        (
-            "unexamined entity before closed leading-Fallback block",
-            format!(r#"&choice;<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "unexamined entity after closed leading-Fallback block",
-            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>&choice;"#),
-        ),
-        (
-            "unexamined entity nested inside leading Fallback (not a direct child of AlternateContent)",
-            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}&choice;</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "established Supported Choice before direct-child unexamined entity",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice>&choice;<mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
-            ),
-        ),
-    ] {
-        let report = run_diagram(&body);
-        assert_eq!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
-        let ctrl_dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-        assert_eq!(ctrl_dml.len(), 2, "{label}: {ctrl_dml:?}");
-        assert!(ctrl_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{label}: {ctrl_dml:?}");
-    }
-
-    // Forward-only control: after a definitively selected Supported Choice, a direct-child
-    // unexamined entity does not unset selection, so a trailing mc:Fallback stays definitively
-    // unselected (Warning / Observed, not MsDocumented), with Verdict::Incomplete from the entity.
-    let unselected_after_entity = run_diagram(&format!(
-        r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice>&choice;<mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
-    ));
-    assert_eq!(unselected_after_entity.verdict, Verdict::Incomplete, "{:?}", unselected_after_entity.findings);
-    let unsel_dml: Vec<_> = unselected_after_entity.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-    assert_eq!(unsel_dml.len(), 2, "{unsel_dml:?}");
-    assert!(unsel_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::Observed), "{unsel_dml:?}");
-
-    // Nested-block isolation control: a direct-child unexamined entity inside an inner
-    // AlternateContent affects only the inner block (inner leading-Fallback geometry -> Warning /
-    // MsDocumented) while the outer block's own leading-Fallback geometry still grades Error /
-    // Observed at outer block close.
-    let inner_bad = shape("507.5");
-    let nested_isolation = run_diagram(&format!(
-        r#"<mc:AlternateContent><mc:Fallback>{bad}<mc:AlternateContent><mc:Fallback>{inner_bad}</mc:Fallback>&choice;</mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
-    ));
-    assert_eq!(nested_isolation.verdict, Verdict::Fail, "{:?}", nested_isolation.findings);
-    let nested_dml: Vec<_> = nested_isolation.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-    assert_eq!(nested_dml.len(), 4, "{nested_dml:?}");
-    let outer_dml: Vec<_> = nested_dml.iter().filter(|f| f.message.contains("407.666666666667")).collect();
-    let inner_dml: Vec<_> = nested_dml.iter().filter(|f| f.message.contains("507.5")).collect();
-    assert_eq!(outer_dml.len(), 2, "{nested_dml:?}");
-    assert_eq!(inner_dml.len(), 2, "{nested_dml:?}");
-    assert!(outer_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{outer_dml:?}");
-    assert!(inner_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{inner_dml:?}");
+    // Control: the same shape with a fully examined plain-text entity keeps Error / Observed and Fails.
+    let plain_entity = run_diagram(&format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&plain;</mc:AlternateContent>"#));
+    assert_eq!(plain_entity.verdict, Verdict::Fail, "{:?}", plain_entity.findings);
+    let plain_dml: Vec<_> = plain_entity.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(plain_dml.len(), 2, "{plain_dml:?}");
+    assert!(plain_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{plain_dml:?}");
 
     // Established selection in the same DOCTYPE-tolerated part still emits Error / Observed and Fails.
     let established = run_diagram(&format!(
@@ -7713,6 +7599,141 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
     let est_dml: Vec<_> = established.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
     assert_eq!(est_dml.len(), 2, "{est_dml:?}");
     assert!(est_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{est_dml:?}");
+}
+
+#[test]
+fn dml_coordinate_alternate_content_entity_scope_and_nesting() {
+    let shape = |radius: &str| {
+        format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        )
+    };
+    let ok = shape("407");
+    let bad = shape("407.666666666667");
+    let inner_bad = shape("507.5");
+
+    let run_diagram = |doctype: &str, body: &str| {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+{doctype}
+<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+               xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+               xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  {body}
+</dgm:layoutDef>"#
+        );
+        let mut doc = Doc::minimal();
+        doc.set("word/diagrams/layout1.xml", xml);
+        validate(&doc)
+    };
+
+    let internal_dtd = r#"<!DOCTYPE dgm:layoutDef [
+  <!ENTITY choice '<mc:Choice Requires="wps"><a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407" hR="407" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom></mc:Choice>'>
+]>"#;
+    let external_dtd = r#"<!DOCTYPE dgm:layoutDef SYSTEM "ext.dtd">"#;
+
+    // Direct-child unexamined entities poison only the open AlternateContent block forward
+    // (never Error; Warning / MsDocumented + Incomplete), including external DOCTYPE subsets,
+    // forward poisoning before a Supported Choice, outer blocks wrapping nested pending Fallbacks,
+    // and repeated unexamined entities after an earlier entity in the part.
+    for (label, dtd, body) in [
+        (
+            "direct-child unexamined entity before Supported Choice",
+            internal_dtd,
+            format!(
+                r#"<mc:AlternateContent>&choice;<mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "nested pending leading Fallback poisoned by outer block's direct-child unexamined entity",
+            internal_dtd,
+            format!(
+                r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback>&choice;</mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "direct-child unexamined entity after an earlier unexamined entity in the part",
+            internal_dtd,
+            format!(r#"&choice;<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&choice;</mc:AlternateContent>"#),
+        ),
+        (
+            "direct-child entity from an unresolvable external DOCTYPE subset after leading Fallback",
+            external_dtd,
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>&extchoice;</mc:AlternateContent>"#),
+        ),
+    ] {
+        let report = run_diagram(dtd, &body);
+        assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {:?}", report.findings);
+        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        assert!(dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{label}: {dml:?}");
+    }
+
+    // Controls: unexamined entities outside the AlternateContent block, nested inside mc:Fallback
+    // (not a direct child of AlternateContent), or after an already-established Supported Choice
+    // must keep the measured Error / Observed grading.
+    for (label, body) in [
+        (
+            "unexamined entity before closed leading-Fallback block",
+            format!(r#"&choice;<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "unexamined entity after closed leading-Fallback block",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>&choice;"#),
+        ),
+        (
+            "unexamined entity nested inside leading Fallback",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}&choice;</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "established Supported Choice before direct-child unexamined entity",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice>&choice;<mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+    ] {
+        let report = run_diagram(internal_dtd, &body);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{label}: {dml:?}");
+    }
+
+    // Forward-only control: after a definitively selected Supported Choice, a direct-child
+    // unexamined entity does not unset selection, so a trailing mc:Fallback stays definitively
+    // unselected (Warning / Observed, not MsDocumented), with Verdict::Incomplete from the entity.
+    let unselected_after_entity = run_diagram(
+        internal_dtd,
+        &format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice>&choice;<mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+    );
+    assert_eq!(unselected_after_entity.verdict, Verdict::Incomplete, "{:?}", unselected_after_entity.findings);
+    let unsel_dml: Vec<_> = unselected_after_entity.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(unsel_dml.len(), 2, "{unsel_dml:?}");
+    assert!(unsel_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::Observed), "{unsel_dml:?}");
+
+    // Nested-block isolation control: a direct-child unexamined entity inside an inner
+    // AlternateContent affects only the inner block (inner leading-Fallback geometry -> Warning /
+    // MsDocumented) while the outer block's own leading-Fallback geometry still grades Error /
+    // Observed at outer block close.
+    let nested_isolation = run_diagram(
+        internal_dtd,
+        &format!(
+            r#"<mc:AlternateContent><mc:Fallback>{bad}<mc:AlternateContent><mc:Fallback>{inner_bad}</mc:Fallback>&choice;</mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+        ),
+    );
+    assert_eq!(nested_isolation.verdict, Verdict::Fail, "{:?}", nested_isolation.findings);
+    let nested_dml: Vec<_> = nested_isolation.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(nested_dml.len(), 4, "{nested_dml:?}");
+    let outer_dml: Vec<_> = nested_dml.iter().filter(|f| f.message.contains("407.666666666667")).collect();
+    let inner_dml: Vec<_> = nested_dml.iter().filter(|f| f.message.contains("507.5")).collect();
+    assert_eq!(outer_dml.len(), 2, "{nested_dml:?}");
+    assert_eq!(inner_dml.len(), 2, "{nested_dml:?}");
+    assert!(outer_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{outer_dml:?}");
+    assert!(inner_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented), "{inner_dml:?}");
 }
 
 #[test]
