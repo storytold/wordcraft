@@ -2991,3 +2991,36 @@ fn plain_text_compare_preserves_inherited_header_when_owner_merges_into_survivor
     assert_eq!(acc_doc.last_section.headers.default, None, "document compare strips headerless revised slot");
     assert!(stored_hf_ids(&acc_doc).is_empty(), "document compare leaves no header part");
 }
+
+/// #6276 CR4 finding 6: `section_index_for_block` resolves the first inclusive section via binary
+/// search over ordered `end_block` values across boundary cases (including trailing section break
+/// sharing `end_block` with `last_section`, out-of-range clamping, and 10k sections x 10k blocks).
+#[test]
+fn section_index_for_block_binary_search_handles_boundaries_and_10k_sections() {
+    // Boundary case: body ends on a section break paragraph so the penultimate section and
+    // `last_section` share the same `end_block`; lookup must return the first inclusive match.
+    let trailing_break_body = vec![text_para("S0"), break_para(SectionProps::default()), text_para("S1"), break_para(SectionProps::default())];
+    // Sections: sec0 ends at 1, sec1 ends at 3, last_section ends at 3.
+    let got = compare::test_section_index_for_blocks(&trailing_break_body, &[0, 1, 2, 3, 4, 99]);
+    assert_eq!(got, vec![0, 0, 1, 1, 2, 2], "first inclusive match for shared trailing end_block and clamped OOB");
+
+    // Single section (no breaks).
+    let single_body = vec![text_para("Only0"), text_para("Only1")];
+    assert_eq!(compare::test_section_index_for_blocks(&single_body, &[0, 1, 5]), vec![0, 0, 0]);
+
+    // Scale case: 10,000 sections (each 1 text block + 1 break block) queried for all 20,001 blocks.
+    const SECS: usize = 10_000;
+    let mut big_body = Vec::with_capacity(SECS * 2 + 1);
+    for _ in 0..SECS {
+        big_body.push(text_para("p"));
+        big_body.push(break_para(SectionProps::default()));
+    }
+    big_body.push(text_para("last"));
+    let queries: Vec<usize> = (0..big_body.len()).collect();
+    let results = compare::test_section_index_for_blocks(&big_body, &queries);
+    assert_eq!(results.len(), big_body.len());
+    for (block_idx, &sec_idx) in results.iter().enumerate() {
+        let expected = (block_idx / 2).min(SECS);
+        assert_eq!(sec_idx, expected, "block {block_idx} maps to section {expected}");
+    }
+}

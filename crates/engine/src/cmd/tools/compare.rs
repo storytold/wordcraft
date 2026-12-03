@@ -1313,9 +1313,20 @@ pub(super) fn test_align_sections_greedy(
     (stats.pairs, stats.all_legal)
 }
 
-/// Returns the index of the section in `secs` containing top-level body block `block_idx`.
+/// Returns the index of the first section in `secs` containing top-level body block `block_idx`
+/// (first inclusive `end_block >= block_idx`), using binary search over the monotonically
+/// non-decreasing `end_block` values produced by [`collect_section_info`].
 fn section_index_for_block(secs: &[SectionInfo], block_idx: usize) -> usize {
-    secs.iter().position(|s| block_idx <= s.end_block).unwrap_or_else(|| secs.len().saturating_sub(1))
+    secs.partition_point(|s| s.end_block < block_idx).min(secs.len().saturating_sub(1))
+}
+
+#[cfg(test)]
+pub(super) fn test_section_index_for_blocks(body: &[Arc<Block>], queries: &[usize]) -> Vec<usize> {
+    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+    let empty_parts = BTreeMap::new();
+    let empty_media = BTreeMap::new();
+    let secs = collect_section_info(body, &SectionProps::default(), &empty_parts, HfMediaLookup::orig(&empty_media), &opts, None);
+    queries.iter().map(|&bi| section_index_for_block(&secs, bi)).collect()
 }
 
 /// Whether `b` is a content block (non-empty/non-wholly-deleted paragraph or table) that survives
