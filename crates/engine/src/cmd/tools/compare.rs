@@ -749,6 +749,18 @@ fn earlier_carriers_exact(lo_orig: &Paragraph, lo_rev: &Paragraph, characters: b
     !(lo_orig.is_empty() && non_default_first_run(lo_rev)) && !(lo_rev.is_empty() && non_default_first_run(lo_orig))
 }
 
+/// Whether the original and revised break-carrier paragraphs have identical paragraph formatting
+/// properties and carry no pre-existing paragraph-property or numbering revisions, so the
+/// surviving carrier at `hi` matches the relocated break's paragraph properties across the mark
+/// join on both endpoints.
+fn break_carriers_match_para_props(orig_carrier: &Paragraph, rev_carrier: &Paragraph) -> bool {
+    orig_carrier.props.formatting() == rev_carrier.props.formatting()
+        && orig_carrier.props.fmt_change.is_none()
+        && orig_carrier.props.num_change.is_none()
+        && rev_carrier.props.fmt_change.is_none()
+        && rev_carrier.props.num_change.is_none()
+}
+
 /// Verified single section-break relocation that satisfies the structural gate.
 struct GatedRelocation<'a> {
     del_idx: usize,
@@ -786,8 +798,9 @@ struct GateInput<'a, 'b> {
 /// 6. Base-resolver exactness preconditions hold: no empty join-side carrier, no styled empty
 ///    carrier on either endpoint, no non-default first-run formatting on the non-empty side of an
 ///    empty↔text carrier transition, no mixed-formatting token on either earlier carrier at the
-///    comparison's effective diff granularity, and no terminal-paragraph involvement in the
-///    comparison's changes.
+///    comparison's effective diff granularity, matching paragraph properties (without pre-existing
+///    property revisions) on the original and revised break carriers, and no terminal-paragraph
+///    involvement in the comparison's changes.
 fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocation<'a>> {
     let &GateInput { doc, old, revised, new, out, origins, deleted_breaks, inserted_breaks, characters } = input;
     // Conditions 1 & 4: exactly one deleted break and one inserted break.
@@ -855,15 +868,22 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
     }
     // - Any empty carrier on either endpoint with non-default mark formatting falls back, as does
     //   an empty non-join carrier paired with non-default first-run formatting (whose resolution
-    //   would overwrite the empty paragraph's mark in `Paragraph::delete`) or any mixed-formatting
+    //   would overwrite the empty paragraph's mark in `Paragraph::delete`), any mixed-formatting
     //   token on either earlier carrier at the effective diff granularity (whose mid-token
-    //   formatting `word_diff` would flatten).
+    //   formatting `word_diff` would flatten), or differing paragraph properties between the
+    //   original and revised break carriers (so the surviving carrier at `hi` cannot diverge from
+    //   the break-bearing paragraph's properties across the mark join).
     let hi_origin = origins.get(hi)?;
     let styled_empty_carrier = |p: &Paragraph| p.is_empty() && !p.mark.is_empty();
     if [Some(lo_orig), Some(lo_rev), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(styled_empty_carrier) {
         return None;
     }
     if !earlier_carriers_exact(lo_orig, lo_rev, characters) {
+        return None;
+    }
+    let orig_carrier = origins.get(del_idx)?.orig_para()?;
+    let rev_carrier = origins.get(ins_idx)?.rev_para()?;
+    if !break_carriers_match_para_props(orig_carrier, rev_carrier) {
         return None;
     }
 
