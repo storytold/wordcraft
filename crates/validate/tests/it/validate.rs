@@ -7067,20 +7067,41 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                     r#"<mc:AlternateContent><mc:Choice Requires="future2099"><mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
             ),
+            (
+                "nested: outer Fallback-first wrapping definitively unselected inner Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: definitively unselected outer Fallback wrapping inner Fallback-first",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="w14">{ok}</mc:Choice></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
         ],
         Verdict::Pass,
         Severity::Warning,
         Evidence::Observed,
     );
 
-    // Unresolved mc:AlternateContent branches (unlisted, undeclared, or empty Requires prefix):
-    // an Unresolved Choice encountered while no selection is established makes selection uncertain
-    // from that point forward, so its own geometry and every later branch (including a later
-    // Supported Choice and Fallback) grade Warning / MsDocumented and Verdict::Pass. Uncertainty
-    // is forward-only and never reaches back to an earlier Supported Choice (probe s1). In
-    // particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice) is Warning
-    // rather than Error because Word refuses that file for the MCE construction, not measurably
-    // for the geometry.
+    // Unresolved mc:AlternateContent branches (unlisted, undeclared, malformed, or empty Requires
+    // prefix; or Fallback-first construction):
+    // - An Unresolved Choice encountered while no selection is established leaves uncertainty
+    //   persisting forward through later branches (even when a later Choice names a supported
+    //   capability), so its own geometry and every later branch grade Warning / MsDocumented in a
+    //   non-Strict part with no definitively unselected enclosing branch (Strict parts and
+    //   definitively unselected enclosing branches grade Warning / Observed), and Verdict::Pass
+    //   when nothing else fails. Uncertainty never reaches back to an earlier definitively
+    //   selected Supported Choice.
+    // - A Fallback encountered before any Choice has no selection established and selection not
+    //   yet determinable at that position: when any Choice (or unresolved branch / second
+    //   Fallback) follows in the block (probes s2/s2b, whose integer control s2-int also refuses
+    //   in Word for Mac), selection is unestablished and both the leading Fallback and trailing
+    //   branches grade Warning / MsDocumented (never Error).
+    // - In particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice) is Warning
+    //   rather than Error because Word refuses that file for the MCE construction, not measurably
+    //   for the geometry.
     assert_mc_cases(
         &[
             (
@@ -7100,19 +7121,19 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
             (
-                "FredApps R3 regression: unlisted earlier Choice + bad later Supported Choice",
+                "FredApps R3 regression: unlisted earlier Choice + later Choice naming supported capability bad",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
             ),
             (
-                "FredApps R3 regression: empty unlisted earlier Choice + bad later Supported Choice",
+                "FredApps R3 regression: empty unlisted earlier Choice + later Choice naming supported capability bad",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="future2099"/><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
             ),
             (
-                "later Supported Choice bad after foreign first Choice",
+                "later Choice naming supported capability bad after foreign first Choice",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
                 ),
@@ -7177,6 +7198,50 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 ),
             ),
             (
+                // Probe s2 / s2-int (Word for Mac): Fallback-first refuses with integer radii too,
+                // so selection is unestablished and geometry grades Warning / MsDocumented.
+                "s2: Fallback-first bad before integer Supported Choice",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#),
+            ),
+            (
+                // Probe s2b shape: Fallback-first before a trailing foreign Choice also grades
+                // Warning / MsDocumented (selection unestablished).
+                "s2b: Fallback-first bad before integer foreign Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="foreign">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "Fallback-first bad before empty trailing Supported Choice",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps"/></mc:AlternateContent>"#),
+            ),
+            (
+                "Fallback-first with bad geometry in trailing Choice naming supported capability",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{ok}</mc:Fallback><mc:Choice Requires="wps">{bad}</mc:Choice></mc:AlternateContent>"#),
+            ),
+            (
+                "duplicate Fallback before any Choice",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            ),
+            (
+                "nested: outer Fallback-first wrapping inner choice-less Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: outer Fallback-first wrapping inner Supported Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: outer Supported Choice wrapping inner Fallback-first",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="w14">{ok}</mc:Choice></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
                 "nested: unresolved outer Fallback and unresolved inner Fallback",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
@@ -7198,8 +7263,10 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
             (
-                // Probe s1 (Word for Mac): a later foreign-Requires Choice does not downgrade an
-                // earlier Supported Choice's Error (forward-only uncertainty).
+                // Probe s1 (over-determined: s1-int also refuses independently for the trailing
+                // foreign Choice): the first Choice's Error rests on its locally definitively
+                // selected Supported-Choice branch state being a measured refusal cause in
+                // isolation, and a trailing foreign Choice does not reach back to downgrade it.
                 "s1: selected Supported Choice bad before foreign Choice and integer Fallback",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
@@ -7217,19 +7284,6 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 "selected Choice with multi-prefix allowlisted Requires bad",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
-                ),
-            ),
-            (
-                // Probe s2 (Word for Mac): Fallback placed before any Choice is operative content.
-                "s2: Fallback-first bad before integer Supported Choice",
-                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#),
-            ),
-            (
-                // Probe s2b shape: Fallback before a trailing foreign Choice still grades operative
-                // (Fallback-first position measured operative by s2).
-                "s2b shape: Fallback-first bad before integer foreign Choice",
-                format!(
-                    r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="foreign">{ok}</mc:Choice></mc:AlternateContent>"#
                 ),
             ),
             ("choice-less Fallback selected bad", format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#)),
@@ -7490,6 +7544,16 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
             "resolved AlternateContent with entity-obscured Requires value before Fallback",
             format!(r#"<mc:AlternateContent><mc:Choice Requires="&req;">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
+        (
+            "resolved AlternateContent with leading Fallback before unresolved Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><q:Choice xmlns:q="&mcns;" Requires="wps">{ok}</q:Choice></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unclosed leading Fallback (malformed before AlternateContent close) flushes Warning without Error",
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback>"#),
+        ),
     ] {
         let report = run_diagram(&body);
         assert_ne!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
@@ -7668,7 +7732,7 @@ fn dml_coordinate_profile_branch_decision_table() {
             ),
         ),
         (
-            "unresolved: later Supported Choice after unlisted Choice",
+            "unresolved: later Choice naming supported capability after unlisted Choice",
             BranchKind::Unresolved,
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
@@ -7680,6 +7744,11 @@ fn dml_coordinate_profile_branch_decision_table() {
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
             ),
+        ),
+        (
+            "unresolved: Fallback-first before Supported Choice",
+            BranchKind::Unresolved,
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#),
         ),
         (
             "unresolved: entity-obscured AlternateContent",

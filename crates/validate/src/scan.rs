@@ -389,10 +389,12 @@ impl StoryFacts {
 /// Evidence basis for a deferred `DML-COORDINATE` Warning.
 #[derive(Clone, Copy)]
 pub(crate) enum DmlWarnEvidence {
-    /// Word-measured toleration (Strict part or definitively unselected `mc:AlternateContent` branch).
+    /// Strict part, definitively unselected enclosing `mc:AlternateContent` branch, or
+    /// unresolved part profile alone (selection established or bare content).
     ObservedContext,
-    /// Unresolved part profile, unresolved `AlternateContent` selection, unmeasured attribute,
-    /// lexical class, entity encoding, or out-of-schema-range integer.
+    /// Unresolved `AlternateContent` selection (in a non-Strict part with no definitively
+    /// unselected enclosing branch), unmeasured attribute, lexical class, entity encoding, or
+    /// out-of-schema-range integer.
     Unmeasured,
 }
 
@@ -713,9 +715,9 @@ struct Frame {
     /// This frame is an `mc:AlternateContent` element.
     alt: bool,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
-    /// enclosing block's current branch: the `(branch, in_selected_branch)`
-    /// pair to restore when this frame closes.
-    alt_branch_prev: Option<(u32, bool)>,
+    /// enclosing block's current branch: the `(branch, in_selected_branch, in_pending_fallback)`
+    /// tuple to restore when this frame closes.
+    alt_branch_prev: Option<(u32, bool, bool)>,
     /// The element was opened inside a skipped `mc:AlternateContent` subtree, so its closing event
     /// must not touch the frame counters or report structural findings.
     suppressed: bool,
@@ -790,6 +792,9 @@ struct State {
     alt_depth: usize,
     /// One coverage note per part that contains `mc:AlternateContent`.
     alt_noted: bool,
+    /// Total deferred measured fractional `DML-COORDINATE` findings currently buffered across open
+    /// leading-`mc:Fallback` frames in `alt_stack`, capped at `findings_per_rule + 1`.
+    pending_dml_total: usize,
     /// Profile of this part's root element namespace (Transitional, Strict, or Unresolved).
     part_profile: PartProfile,
     /// The per-category fact budget, copied from [`crate::Limits`].
@@ -1079,7 +1084,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.alt_stack*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1171,7 +1176,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
-                check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
+                check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1222,7 +1227,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
-                check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
+                check_dml_coordinates(&mut state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1240,8 +1245,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
                 if is_alt {
-                    state.alt_depth = state.alt_depth.saturating_sub(1);
-                    state.alt_stack.pop();
+                    exit_alt(&mut state, part, &mut out, acc);
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
@@ -1251,8 +1255,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.declared.pop();
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
-                        state.alt_depth = state.alt_depth.saturating_sub(1);
-                        state.alt_stack.pop();
+                        exit_alt(&mut state, part, &mut out, acc);
                     }
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
@@ -1309,6 +1312,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         }
         buf.clear();
     }
+    flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
     if out.malformed.is_none() && !budget_stopped {
         if !state.frames.is_empty() {
             out.malformed = Some("unclosed element at end of part".to_string());
@@ -1476,7 +1480,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1";
+        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1495,9 +1499,12 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             branch: 0,
             is_mc,
             choice_seen: false,
+            fallback_seen: false,
             selected_seen: false,
             selection_unresolved: !is_mc,
             in_selected_branch: false,
+            in_pending_fallback: false,
+            pending_dml_findings: Vec::new(),
         });
         if !state.alt_noted {
             acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
@@ -1513,6 +1520,73 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
         }
     }
     is_alt
+}
+
+/// Close the innermost `mc:AlternateContent` block and resolve any measured fractional
+/// `DML-COORDINATE` findings buffered inside a leading `mc:Fallback`.
+fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*2,field.dml_coordinate_warnings*4,field.pending_dml_findings*7";
+        scope: "leading mc:Fallback geometry grading resolved at mc:AlternateContent close";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "grade a leading mc:Fallback as selected only when the AlternateContent closes with no Choice and no unresolved selection; otherwise grade Warning with MsDocumented evidence (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
+        package_loss: "independent";
+    }
+    state.alt_depth = state.alt_depth.saturating_sub(1);
+    let Some(closed) = state.alt_stack.pop() else {
+        return;
+    };
+    if closed.pending_dml_findings.is_empty() {
+        return;
+    }
+    if !closed.choice_seen && !closed.selection_unresolved {
+        if let Some(outer) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback) {
+            outer.pending_dml_findings.extend(closed.pending_dml_findings);
+            return;
+        }
+        state.pending_dml_total = state.pending_dml_total.saturating_sub(closed.pending_dml_findings.len());
+        for msg in closed.pending_dml_findings {
+            match state.part_profile {
+                PartProfile::Transitional => acc.add_dml_coordinate_error(part.to_string(), msg),
+                PartProfile::Unresolved | PartProfile::Strict => {
+                    if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+                        out.dml_coordinate_warnings.push((DmlWarnEvidence::ObservedContext, msg));
+                    }
+                }
+            }
+        }
+    } else {
+        state.pending_dml_total = state.pending_dml_total.saturating_sub(closed.pending_dml_findings.len());
+        for msg in closed.pending_dml_findings {
+            if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+                out.dml_coordinate_warnings.push((DmlWarnEvidence::Unmeasured, msg));
+            }
+        }
+    }
+}
+
+/// Flush any measured fractional `DML-COORDINATE` findings buffered inside unclosed leading
+/// `mc:Fallback` blocks (malformed XML or scan budget stop) as `Warning` / `MsDocumented` so
+/// scanned-prefix invalid values are never dropped and never emit Error without a closed
+/// choice-less block.
+fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize) {
+    observation_contract! {
+        rules: "DML-COORDINATE";
+        collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.pending_dml_findings*2";
+        scope: "unclosed leading mc:Fallback geometry findings at scan exit";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "grade unclosed leading mc:Fallback findings as Warning with MsDocumented evidence because choice-less selection was not established";
+        package_loss: "independent";
+    }
+    for ctx in state.alt_stack.drain(..) {
+        state.pending_dml_total = state.pending_dml_total.saturating_sub(ctx.pending_dml_findings.len());
+        for msg in ctx.pending_dml_findings {
+            if out.dml_coordinate_warnings.len() <= cap {
+                out.dml_coordinate_warnings.push((DmlWarnEvidence::Unmeasured, msg));
+            }
+        }
+    }
 }
 
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
@@ -2225,9 +2299,10 @@ enum ChoiceState {
     Supported,
     /// At least one required prefix resolved to a URI not on the allowlist, could not be resolved
     /// (undeclared, malformed, or entity-obscured), or `Requires` itself was empty or unreadable.
-    /// When encountered before selection is established, makes selection uncertain from this branch
-    /// forward (never reaches back to an earlier Supported `Choice`, per `s1`); after selection is
-    /// established, the branch is simply unselected.
+    /// When encountered before selection is established, uncertainty persists forward through
+    /// later branches (even when a later `Choice` names a supported capability) and never reaches
+    /// back to an earlier definitively selected Supported `Choice`; after selection is
+    /// established, the branch is definitively unselected.
     Unresolved,
     /// Reserved for capabilities a Word measurement proves Word rejects without confounding MCE
     /// rejection. Never populated by inference; [`is_unsupported_word_mce_capability`] always
@@ -2340,21 +2415,30 @@ fn choice_requires_state(attrs: &[Attribute], res: &NamespaceResolver, declared:
 /// Enclosing `mc:AlternateContent` selection status for custom geometry checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DmlBranchSelection {
-    /// Outside every `mc:AlternateContent`, or inside the Supported-selected branch of every
-    /// enclosing `mc:AlternateContent` (including an `mc:Fallback` encountered before any `Choice`,
-    /// per `s2`, or with no `Choice` in the block).
+    /// Outside every `mc:AlternateContent`, or inside a definitively selected branch of every
+    /// enclosing `mc:AlternateContent`.
     Selected,
-    /// Inside a definitively unselected branch of at least one enclosing `mc:AlternateContent`.
+    /// Inside a definitively unselected branch of at least one enclosing `mc:AlternateContent`
+    /// (for example, a later `Choice` or `mc:Fallback` after a Supported `Choice` with no pending
+    /// uncertainty).
     Unselected,
     /// At least one enclosing `AlternateContent` has unresolved selection (for example, an
-    /// Unresolved `Choice` before selection, a branch following it, an `mc:Fallback` after only
-    /// non-selected `Choice`s, or an entity-obscured `AlternateContent` / `xmlns` / `Requires`)
-    /// and none is definitively unselected.
+    /// Unresolved `Choice` before selection, any later branch in that block even when a later
+    /// `Choice` names a supported capability, an `mc:Fallback` after Choices when no selection was
+    /// established, a trailing branch after a leading `mc:Fallback`, or an entity-obscured
+    /// `AlternateContent` / `xmlns` / `Requires`) and none is definitively unselected.
     Unresolved,
+    /// Inside a leading `mc:Fallback` (no selection established and selection not yet determinable
+    /// at that position because a `Choice` may still follow) in at least one enclosing
+    /// `mc:AlternateContent`, with every other enclosing `mc:AlternateContent` Selected (none
+    /// definitively Unselected and none already Unresolved). Resolved at block close: Selected if
+    /// no `Choice` or unresolved branch follows in the block, otherwise Unresolved.
+    PendingLeadingFallback,
 }
 
 /// Determine whether the current XML event sits in an established Supported-selected branch, a
-/// definitively unselected branch, or an unresolved `AlternateContent` context.
+/// definitively unselected branch, an unresolved `AlternateContent` context, or a leading
+/// `mc:Fallback` whose selection awaits block close.
 fn dml_branch_selection(state: &State) -> DmlBranchSelection {
     observation_contract! {
         rules: "-";
@@ -2365,40 +2449,55 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
         package_loss: "independent";
     }
     let mut unresolved = false;
+    let mut pending = false;
     for ctx in &state.alt_stack {
         if ctx.is_mc && !ctx.selection_unresolved {
-            if !ctx.in_selected_branch {
+            if ctx.in_selected_branch {
+                continue;
+            }
+            if ctx.in_pending_fallback {
+                pending = true;
+            } else {
                 return DmlBranchSelection::Unselected;
             }
         } else {
             unresolved = true;
         }
     }
-    if unresolved { DmlBranchSelection::Unresolved } else { DmlBranchSelection::Selected }
+    if unresolved {
+        DmlBranchSelection::Unresolved
+    } else if pending {
+        DmlBranchSelection::PendingLeadingFallback
+    } else {
+        DmlBranchSelection::Selected
+    }
 }
 
 /// Report invalid custom geometry literals from the XML events in every branch.
-/// Measured Errors require ALL of: Transitional part profile + Supported-selected branch (bare
-/// drawing, Supported `mc:Choice` before any uncertainty, or `mc:Fallback` before any `Choice` at
-/// every enclosing level; `AlternateContent` branches are evaluated in document order with
-/// forward-only uncertainty) + measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else
-/// is Warning, buffered in `out` (bounded to one entry past the per-rule finding cap) and flushed
-/// after all XML parts have been scanned so Warnings cannot crowd out measured Errors at the cap.
+/// Measured Errors require ALL of: Transitional part profile + definitively selected branch at
+/// every enclosing level (bare drawing, first Supported `mc:Choice` before any uncertainty or
+/// leading `Fallback`, or a choice-less `mc:Fallback` with no `Choice` anywhere in its block;
+/// `AlternateContent` branches are evaluated in document order with forward-only uncertainty, and
+/// a leading `mc:Fallback` is deferred until block close so Fallback-first blocks never Error) +
+/// measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else is Warning, buffered in
+/// `out` (bounded to one entry past the per-rule finding cap) and flushed after all XML parts have
+/// been scanned so Warnings cannot crowd out measured Errors at the cap.
 ///
 /// Warning grade precedence for measured fractional geometry:
 /// 1. Strict part profile, definitively unselected enclosing `mc:AlternateContent` branch, OR
 ///    unresolved part profile alone (selection established or bare content)
 ///    -> `Warning` / `Observed` (`DmlWarnEvidence::ObservedContext`).
 /// 2. Unresolved `AlternateContent` selection (only in a non-Strict part with no definitively
-///    unselected enclosing branch)
+///    unselected enclosing branch; Strict part or definitively unselected enclosing branch stays
+///    `Warning` / `Observed`)
 ///    -> `Warning` / `MsDocumented` (`DmlWarnEvidence::Unmeasured`).
-fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
+fn check_dml_coordinates(state: &mut State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
-        collections: "field.dml_coordinate_warnings*2,field.frames*1";
+        collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.frames*1,field.pending_dml_findings*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected in document order (bare drawing, first Supported Choice before any uncertainty, or Fallback before any Choice; an Unresolved Choice before selection makes selection uncertain forward-only and after selection is unselected); Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches, and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection (in a non-Strict part with no definitively unselected enclosing branch); other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is definitively selected in document order (bare drawing, first Supported Choice before any uncertainty or leading Fallback, or a Fallback in a block with no Choice at all; an Unresolved Choice before selection leaves uncertainty persisting forward through later branches even when a later Choice names a supported capability and never reaches back to an earlier definitively selected Choice, while a Fallback before any Choice has no selection established and selection not yet determinable at that position so it is deferred to block close and grades Warning with MsDocumented evidence if any Choice or unresolved branch follows or the block does not close); Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches (a later Choice or Fallback after a Supported Choice with no pending uncertainty), and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2426,6 +2525,16 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
                         DmlWarnEvidence::ObservedContext
                     }
                     (PartProfile::Transitional | PartProfile::Unresolved, DmlBranchSelection::Unresolved) => DmlWarnEvidence::Unmeasured,
+                    (PartProfile::Transitional | PartProfile::Unresolved, DmlBranchSelection::PendingLeadingFallback) => {
+                        if state.pending_dml_total <= acc.limits.findings_per_rule
+                            && let Some(ctx) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback)
+                        {
+                            ctx.pending_dml_findings
+                                .push(format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local));
+                            state.pending_dml_total = state.pending_dml_total.saturating_add(1);
+                        }
+                        continue;
+                    }
                 }
             }
             CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => DmlWarnEvidence::Unmeasured,
@@ -2570,20 +2679,32 @@ struct AltCtx {
     /// Whether the opening element resolved to the actual Markup Compatibility namespace (`NS_MC`).
     is_mc: bool,
     /// Whether this block has already seen any direct `Choice` child (`mc:Choice` or unresolved).
-    /// `mc:Fallback` encountered before any `Choice` grades as operative/selected content (`s2`).
     choice_seen: bool,
+    /// Whether this block has already seen any direct `Fallback` child (`mc:Fallback` or
+    /// unresolved).
+    fallback_seen: bool,
     /// Whether this `mc:AlternateContent` block has already seen its established selected branch
-    /// (the first `Supported` `mc:Choice` while no uncertainty is pending, or `mc:Fallback`
-    /// encountered before any `Choice`).
+    /// (the first `Supported` `mc:Choice` while no uncertainty is pending and no leading
+    /// `Fallback` preceded it).
     selected_seen: bool,
     /// Whether branch selection for this block is uncertain from this point forward (the
     /// `AlternateContent` element's namespace could not be resolved, an earlier direct
     /// `Choice`/`Fallback` before selection was unresolved, a `Choice` before selection evaluated
-    /// to [`ChoiceState::Unresolved`], or `mc:Fallback` appeared after only non-selected
-    /// `Choice`s). Uncertainty is forward-only and never reaches back to branches already graded.
+    /// to [`ChoiceState::Unresolved`], a `Choice` or second `Fallback` followed a leading
+    /// `Fallback`, or `mc:Fallback` appeared after non-selected `Choice`s). Uncertainty persists
+    /// forward through later branches (even when a later `Choice` names a supported capability)
+    /// and never reaches back to an earlier definitively selected `Choice`.
     selection_unresolved: bool,
     /// Whether the scanner is currently inside this block's established selected branch.
     in_selected_branch: bool,
+    /// Whether the scanner is currently inside a leading `mc:Fallback` (encountered before any
+    /// `Choice` or earlier `Fallback`, with no selection established and selection not yet
+    /// determinable at that position). Resolved at block close: selected only if no `Choice` or
+    /// unresolved branch follows in the block.
+    in_pending_fallback: bool,
+    /// Measured fractional `a:arcTo` `wR`/`hR` finding messages captured while inside a leading
+    /// `mc:Fallback`, deferred until this block closes so Fallback-first blocks never Error.
+    pending_dml_findings: Vec<String>,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2667,7 +2788,13 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
 /// are different alternatives — and returns the block's previous
 /// branch value, which the caller restores when the branch element
 /// closes (its frame carries it; an empty element restores at once).
-fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, own_decls: &[String]) -> Option<(u32, bool)> {
+fn assign_alt_branch(
+    state: &mut State,
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    own_decls: &[String],
+) -> Option<(u32, bool, bool)> {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1,field.declared*1,field.frames*1";
@@ -2687,7 +2814,7 @@ fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &
         return None;
     }
     let ctx = state.alt_stack.last_mut()?;
-    let prev = (ctx.branch, ctx.in_selected_branch);
+    let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
     if id.local == "Choice" {
@@ -2695,46 +2822,74 @@ fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &
     }
     if ctx.selection_unresolved {
         ctx.in_selected_branch = false;
+        ctx.in_pending_fallback = false;
     } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
         match id.local.as_str() {
-            "Choice" if !ctx.selected_seen => match choice_requires_state(attrs, res, &state.declared, own_decls) {
-                ChoiceState::Supported => {
-                    ctx.selected_seen = true;
-                    ctx.in_selected_branch = true;
-                }
-                ChoiceState::Unsupported => {
-                    ctx.in_selected_branch = false;
-                }
-                ChoiceState::Unresolved => {
+            "Choice" if !ctx.selected_seen => {
+                if ctx.fallback_seen {
+                    // Fallback-first construction: a Choice following a leading Fallback leaves
+                    // selection unestablished for both the leading Fallback and this Choice.
                     ctx.selection_unresolved = true;
                     ctx.in_selected_branch = false;
-                }
-            },
-            "Fallback" if !ctx.selected_seen => {
-                if !ctx.choice_seen {
-                    ctx.selected_seen = true;
-                    ctx.in_selected_branch = true;
+                    ctx.in_pending_fallback = false;
                 } else {
+                    match choice_requires_state(attrs, res, &state.declared, own_decls) {
+                        ChoiceState::Supported => {
+                            ctx.selected_seen = true;
+                            ctx.in_selected_branch = true;
+                            ctx.in_pending_fallback = false;
+                        }
+                        ChoiceState::Unsupported => {
+                            ctx.in_selected_branch = false;
+                            ctx.in_pending_fallback = false;
+                        }
+                        ChoiceState::Unresolved => {
+                            ctx.selection_unresolved = true;
+                            ctx.in_selected_branch = false;
+                            ctx.in_pending_fallback = false;
+                        }
+                    }
+                }
+            }
+            "Fallback" if !ctx.selected_seen => {
+                if !ctx.choice_seen && !ctx.fallback_seen {
+                    // Leading Fallback before any Choice: no selection is established and
+                    // selection is not yet determinable at this position (selected only if no
+                    // Choice or unresolved branch follows before block close).
+                    ctx.fallback_seen = true;
+                    ctx.in_selected_branch = false;
+                    ctx.in_pending_fallback = true;
+                } else {
+                    ctx.fallback_seen = true;
                     ctx.selection_unresolved = true;
                     ctx.in_selected_branch = false;
+                    ctx.in_pending_fallback = false;
                 }
             }
             _ => {
+                if id.local == "Fallback" {
+                    ctx.fallback_seen = true;
+                }
                 ctx.in_selected_branch = false;
+                ctx.in_pending_fallback = false;
             }
         }
     } else if unresolved {
+        if id.local == "Fallback" {
+            ctx.fallback_seen = true;
+        }
         if !ctx.selected_seen {
             ctx.selection_unresolved = true;
         }
         ctx.in_selected_branch = false;
+        ctx.in_pending_fallback = false;
     }
     Some(prev)
 }
 
 /// Restore the innermost block's branch value saved by
 /// `assign_alt_branch` when its branch element closes.
-fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
+fn restore_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1";
@@ -2744,11 +2899,12 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
         package_loss: "independent";
     }
 
-    if let Some((prev_branch, prev_selected)) = prev
+    if let Some((prev_branch, prev_selected, prev_pending_fallback)) = prev
         && let Some(ctx) = state.alt_stack.last_mut()
     {
         ctx.branch = prev_branch;
         ctx.in_selected_branch = prev_selected;
+        ctx.in_pending_fallback = prev_pending_fallback;
     }
 }
 
