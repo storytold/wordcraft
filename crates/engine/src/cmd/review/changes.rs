@@ -264,11 +264,10 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
             // A whole-paragraph mark that resolves to removal at the end of its container takes
-            // the paragraph with it (there is no follower for `resolve_para` to join).
-            let trailing = s
-                .doc
-                .para(st, &path)
-                .is_some_and(|p| ((p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept)) && !crate::cmd::has_next_para(s, st, &path));
+            // the paragraph with it (there is no follower for `resolve_para` to join). A paragraph
+            // followed by a table is not the end: removing it could make two tables adjacent.
+            let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
+            let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
             resolve_para(s, st, &path, (0, len), (true, true), accept)?;
             if trailing {
