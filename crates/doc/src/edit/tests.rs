@@ -1358,6 +1358,49 @@ fn insert_fragment_remaps_drawing_ids_in_nested_groups() {
     assert_eq!(glued, Some(child_id), "the group connector follows the child");
 }
 
+/// #8168: drawing-id remap walks group nesting beyond the text-box depth limit.
+#[test]
+fn insert_fragment_remaps_drawing_ids_in_deeply_nested_groups() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let child = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    let connector = drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None);
+    let mut obj = InlineObject::Group {
+        w: 20.0,
+        h: 20.0,
+        ch_w: 20.0,
+        ch_h: 20.0,
+        float: Default::default(),
+        canvas: None,
+        children: vec![GroupChild { x: 0.0, y: 0.0, obj: child }, GroupChild { x: 0.0, y: 0.0, obj: connector }],
+    };
+    // Ten nested groups: deeper than MAX_BOX_DEPTH, which only limits text-box adoption.
+    for _ in 0..9 {
+        obj = InlineObject::Group {
+            w: 20.0,
+            h: 20.0,
+            ch_w: 20.0,
+            ch_h: 20.0,
+            float: Default::default(),
+            canvas: None,
+            children: vec![GroupChild { x: 0.0, y: 0.0, obj }],
+        };
+    }
+    let mut src_p = Paragraph::new();
+    src_p.insert_object(0, obj, &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(src_p)], ..Default::default() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let pairs = body_shapes(&d);
+    let shape = pairs.first().expect("the deep child shape").0;
+    let glued = pairs.get(1).and_then(|p| p.1).expect("the deep connector");
+    assert_ne!(shape, 1, "the deep child gets a fresh id: {pairs:?}");
+    assert_eq!(glued, shape, "the deep connector follows its shape: {pairs:?}");
+}
+
 /// #8168: a shape and connector in a text-box story carried by the fragment are remapped together.
 #[test]
 fn insert_fragment_remaps_drawing_ids_in_text_box_parts() {

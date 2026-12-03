@@ -680,27 +680,28 @@ fn block_has_shape(b: &Block) -> bool {
 /// Visit every shape in the fragment's blocks (table cells included) and text-box `parts`.
 fn each_shape_in(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, f: &mut dyn FnMut(&mut InlineObject)) {
     for b in blocks {
-        each_para_mut(b, 0, &mut |p| p.objects.iter_mut().for_each(|o| each_shape_obj_mut(o, 0, f)));
+        each_para_mut(b, 0, &mut |p| p.objects.iter_mut().for_each(|o| each_shape_obj_mut(o, f)));
     }
     for part in parts.values_mut() {
         for b in &mut part.blocks {
             if !block_has_shape(b) {
                 continue;
             }
-            each_para_mut(Arc::make_mut(b), 0, &mut |p| p.objects.iter_mut().for_each(|o| each_shape_obj_mut(o, 0, f)));
+            each_para_mut(Arc::make_mut(b), 0, &mut |p| p.objects.iter_mut().for_each(|o| each_shape_obj_mut(o, f)));
         }
     }
 }
 
-fn each_shape_obj_mut(o: &mut InlineObject, depth: usize, f: &mut dyn FnMut(&mut InlineObject)) {
-    match o {
-        InlineObject::Shape { .. } => f(o),
-        InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => {
-            for c in children {
-                each_shape_obj_mut(&mut c.obj, depth + 1, f);
-            }
+/// Walk every group depth with an explicit stack: drawing ids must be unique however deeply a
+/// fragment nests its groups. `MAX_BOX_DEPTH` stays for text-box adoption, not for this walk.
+fn each_shape_obj_mut(o: &mut InlineObject, f: &mut dyn FnMut(&mut InlineObject)) {
+    let mut stack = vec![o];
+    while let Some(obj) = stack.pop() {
+        match obj {
+            InlineObject::Shape { .. } => f(obj),
+            InlineObject::Group { children, .. } => stack.extend(children.iter_mut().map(|c| &mut c.obj)),
+            _ => {}
         }
-        _ => {}
     }
 }
 
