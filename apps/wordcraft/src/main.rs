@@ -19,6 +19,7 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod drop_intake;
 mod launch_profile;
 #[cfg(target_os = "macos")]
 mod native_menu;
@@ -40,7 +41,7 @@ use craft::platform::appearance::SystemReader;
 use craft::platform::clipboard::{Clipboard, ClipboardImage, SystemClipboard};
 use craft::platform::default_app::{DefaultApp, DefaultAppError};
 use craft::platform::logs::{self, LogNames, crash};
-use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
+use craft::platform::open::{FileIntake, IntakeSender};
 use craft::print::spool::Spool;
 use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
@@ -134,11 +135,7 @@ impl eframe::App for App {
     /// Hands the app what the runtime gathered since the last frame (fired commands) and the
     /// runtime the input the app gives back, before any pass of the frame runs.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // Once per frame, before any pass; the files stay in `raw` for the runtime's own reading.
-        let files = dropped_files(raw);
-        if !files.is_empty() {
-            self.drops.dropped(files);
-        }
+        drop_intake::forward_app_input(&self.drops, raw);
         self.before_input(ctx);
     }
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -150,21 +147,6 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.finish();
     }
-}
-
-/// The files dropped in this frame's input, as the intake carries them: a file with a path by its
-/// path, a file without one by its bytes.
-fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
-    raw.dropped_files
-        .iter()
-        .map(|file| {
-            let path = Some(file.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty());
-            let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // A file without a path (the web) carries its bytes; one that cannot be read is dropped as empty.
-            let bytes = if path.is_none() { file.bytes().ok().map(std::sync::Arc::from) } else { None };
-            DroppedFile { path, name, bytes }
-        })
-        .collect()
 }
 
 /// Whether the window runs through XWayland (X11) rather than native Wayland, and the log line
@@ -675,9 +657,12 @@ fn main() -> eframe::Result {
             }
         }
     }));
+    let drops = intake.sender();
+    if windowless_trial {
+        options.viewport_hooks = Some(Arc::new(drop_intake::ChildDrops(drops.clone())));
+    }
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
-    let drops = intake.sender();
     #[cfg(target_os = "macos")]
     let _apple_events = craft::platform::open::apple_events::install(sender);
     #[cfg(not(target_os = "macos"))]
@@ -1012,6 +997,7 @@ mod launch_arg_tests {
 #[cfg(test)]
 mod smoke {
     use super::*;
+    use craft::platform::open::DroppedFile;
     use craft::ui::testing::Frames;
     use serde_json::json;
 
