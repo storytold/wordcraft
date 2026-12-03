@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use wordcraft_doc::ribbon::MAX_RIBBON_ITEMS;
 use wordcraft_doc::{Document, Ribbon, RibbonButton, RibbonGroup, RibbonTab};
 
-use crate::xml::{self, El, esc};
+use craft_xml::{Canonical, El, Options, esc};
 
 /// The Office 2010 custom UI namespace (written), and the Office 2007 one (read).
 pub const NS_CUSTOM_UI14: &str = "http://schemas.microsoft.com/office/2009/07/customui";
@@ -31,7 +31,11 @@ pub fn is_v14(bytes: &[u8]) -> bool {
 }
 
 fn parse(bytes: &[u8]) -> Option<El> {
-    xml::parse_ns(bytes, &[("ui", NS_CUSTOM_UI14), ("ui", NS_CUSTOM_UI12)]).ok()
+    // Both custom UI namespaces read as `ui:…`, whichever prefix (or none) the file used;
+    // namespace declarations are dropped, they are not ribbon attributes.
+    const NS: &[(&str, &str)] = &[("ui", NS_CUSTOM_UI14), ("ui", NS_CUSTOM_UI12)];
+    let canonical = Canonical::new(NS);
+    Options::canonical(&canonical).parse(bytes).ok()
 }
 
 /// The element's name, when it is in the custom UI namespace (or none).
@@ -44,7 +48,7 @@ fn name(e: &El) -> &str {
 }
 
 fn els(e: &El) -> impl Iterator<Item = &El> {
-    e.els()
+    e.elements()
 }
 
 /// No text, and no attributes but `allowed` (`startFromScratch="false"` is the default anyway).
@@ -220,10 +224,15 @@ pub fn write(r: &Ribbon) -> String {
     x
 }
 
+/// `Document::passthrough` key for the package and document relationships WordCraft neither
+/// models nor writes itself: `owner\ttype\tpart` lines (`P` for the package, `D` for the main
+/// document). The same bookkeeping `craft-docx` reads and writes there.
+pub const UNMODELLED_ROOTS: &str = "wordcraft:unmodelled.roots";
+
 /// A richer ribbon kept from the file (not modelled), as its part's bytes: the Office 2010 one
 /// when the file has both.
 pub fn kept_part(doc: &Document) -> Option<&[u8]> {
-    let roots = doc.passthrough.get(crate::package::UNMODELLED_ROOTS)?;
+    let roots = doc.passthrough.get(UNMODELLED_ROOTS)?;
     let parts: Vec<&[u8]> = String::from_utf8_lossy(roots)
         .lines()
         .filter_map(|line| {
@@ -239,7 +248,7 @@ pub fn kept_part(doc: &Document) -> Option<&[u8]> {
 
 /// Whether the file brought a richer ribbon of its own (kept unchanged; its buttons can't be edited).
 pub fn has_kept_ribbon(doc: &Document) -> bool {
-    doc.passthrough.get(crate::package::UNMODELLED_ROOTS).is_some_and(|roots| {
+    doc.passthrough.get(UNMODELLED_ROOTS).is_some_and(|roots| {
         String::from_utf8_lossy(roots).lines().any(|line| {
             let mut f = line.split('\t');
             f.next() == Some("P") && f.next().is_some_and(is_ribbon_rel)

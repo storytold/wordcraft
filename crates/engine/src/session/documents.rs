@@ -48,6 +48,7 @@ pub struct DocState {
     pub(super) sel: Selection,
     pub(super) view: ViewState,
     pub(super) pending: Option<CharProps>,
+    pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
@@ -106,6 +107,7 @@ impl DocState {
             sel: Selection::caret(start),
             view,
             pending: None,
+            pending_at: None,
             path: None,
             file_name: None,
             dirty: false,
@@ -211,6 +213,7 @@ impl Session {
             sel: _,
             view: _,
             pending: _,
+            pending_at: _,
             path: _,
             file_name: _,
             dirty: _,
@@ -265,6 +268,7 @@ impl Session {
             collab: _,
             depth: _,
             user_dict_path: _,
+            default_user_dict_path: _,
             clipboard: _,
             clipboard_text: _,
             clipboard_html: _,
@@ -274,6 +278,7 @@ impl Session {
             author: _,
             initials: _,
             painter: _,
+            copied_format: _,
             // What the drawn window knows of the others: its front end sets it as it draws.
             windows: _,
             status: _,
@@ -286,13 +291,17 @@ impl Session {
             prefs: _,
             system_region: _,
             keymap: _,
+            // Stamped with the document id and revision, so one cache serves every document.
+            findings: _,
             ribbon: _,
             editing_lang: _,
+            math_left: _,
             math_latex: _,
             math_normal_text: _,
             last_highlight: _,
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
+            format_state: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
@@ -315,6 +324,7 @@ impl Session {
             sel,
             view,
             pending,
+            pending_at,
             path,
             file_name,
             dirty,
@@ -366,6 +376,7 @@ impl Session {
         swap(&mut self.sel, sel);
         swap(&mut self.view, view);
         swap(&mut self.pending, pending);
+        swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);

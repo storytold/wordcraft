@@ -634,3 +634,18 @@ pub fn macro_bar(app: &mut WordApp, ui: &mut Ui) {
         },
     );
 }
+
+/// Whether [`macro_bar`] shows: a document with macros, macros off for it, and the bar not
+/// dismissed for it yet. What the shell's top slot asks before drawing the bar.
+pub fn macro_bar_offer(app: &WordApp) -> bool {
+    visible()
+        && app.session.prefs.macro_security == "prompt"
+        && !app.session.macros_enabled
+        && app.macro_bar_done != Some(app.session.document_id())
+        && wordcraft_docx::has_macros(&app.session.doc)
+}
+
+/// The macros-disabled bar where the shell draws a top slot.
+pub fn macro_bar_slot(ui: &mut egui::Ui, _cx: &mut craft::ui::contract::BodyCx<'_>, app: &mut WordApp) {
+    macro_bar(app, ui);
+}

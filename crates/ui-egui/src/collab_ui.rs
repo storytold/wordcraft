@@ -399,7 +399,7 @@ enum Action {
 }
 
 pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
-    let Some(crate::dialogs::Dialog::Share(mut d)) = app.dialog.take() else { return };
+    let Some(crate::office_dialog::OfficeDialog::Share(mut d)) = app.dialog.take() else { return };
     let mut open = true;
     let mut action = Action::None;
     let dirty = app.session.dirty;
@@ -417,12 +417,12 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
         action = Action::Close;
     }
     match action {
-        Action::None => app.dialog = Some(crate::dialogs::Dialog::Share(d)),
+        Action::None => app.dialog = Some(crate::office_dialog::OfficeDialog::Share(d)),
         Action::Close => app.canvas.want_focus = true,
         Action::Go => {
             if let Err(e) = go(app, &d) {
                 d.error = e;
-                app.dialog = Some(crate::dialogs::Dialog::Share(d));
+                app.dialog = Some(crate::office_dialog::OfficeDialog::Share(d));
             } else {
                 app.canvas.want_focus = true;
             }

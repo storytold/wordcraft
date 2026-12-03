@@ -219,7 +219,7 @@ impl PluginDialog {
 
 /// Runs what OK does in the open add-in dialog (tests and agents): false when nothing ran.
 pub fn press_ok(app: &mut WordApp) -> bool {
-    let Some(crate::dialogs::Dialog::Plugin(mut d)) = app.dialog.take() else { return false };
+    let Some(crate::office_dialog::OfficeDialog::Plugin(mut d)) = app.dialog.take() else { return false };
     let action = d.ok();
     finish(app, d, action)
 }
@@ -227,7 +227,7 @@ pub fn press_ok(app: &mut WordApp) -> bool {
 /// Draws the add-in dialog in `app.dialog` (the caller made sure it is one) and does what the
 /// user asks of it.
 pub fn show(app: &mut WordApp, ctx: &egui::Context) {
-    let Some(crate::dialogs::Dialog::Plugin(mut d)) = app.dialog.take() else { return };
+    let Some(crate::office_dialog::OfficeDialog::Plugin(mut d)) = app.dialog.take() else { return };
     let mut open = true;
     let mut action = Action::None;
     let title = d.title();
@@ -255,7 +255,7 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
 fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
     match action {
         Action::None => {
-            app.dialog = Some(crate::dialogs::Dialog::Plugin(d));
+            app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(d));
             false
         }
         Action::Close => {
@@ -273,7 +273,7 @@ fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
                 Err(e) => {
                     d.error = e;
                     if app.dialog.is_none() {
-                        app.dialog = Some(crate::dialogs::Dialog::Plugin(d));
+                        app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(d));
                     }
                 }
             }
