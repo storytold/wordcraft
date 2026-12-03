@@ -514,7 +514,12 @@ impl PageBuilder<'_> {
     /// `reach` is how far the text reaches past the column's left and right edges (a paragraph's
     /// negative indents).
     pub(crate) fn fresh(&self, reach: (f32, f32)) -> bool {
-        self.at_top() && self.top <= self.page_top + 0.01 && !self.framed_here(reach)
+        self.at_page_top() && !self.framed_here(reach)
+    }
+    /// At the top of the page's text with nothing placed above it. A page-anchored frame is not
+    /// content above it: a paragraph with a page break before needs no new page for one.
+    pub(crate) fn at_page_top(&self) -> bool {
+        self.at_top() && self.top <= self.page_top + 0.01
     }
     /// A page-anchored body text frame's wrap area reaches into the current column's text,
     /// widened by `reach` on the left and right.

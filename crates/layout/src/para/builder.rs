@@ -581,6 +581,13 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            // The ligature glyph's kerning pair with the following glyph belongs after its last
+            // letter, not on the head inside the ligature (#8618).
+            if let Some((head, rest)) = self.clusters.get_mut(i..=i + n).and_then(|cs| cs.split_first_mut())
+                && let Some(last) = rest.last_mut()
+            {
+                last.kern = std::mem::take(&mut head.kern);
+            }
             i += n + 1;
         }
     }

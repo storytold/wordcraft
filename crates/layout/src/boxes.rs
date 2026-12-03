@@ -363,7 +363,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     }
                     floats.insert(oi, r);
                 }
-                let rel = rel_exclusions(&excl, 0.0, y);
+                let rel = rel_exclusions(&excl, 0.0, y, applied);
                 if !rel.is_empty() {
                     pl = ctx.para_labelled(p, width, table, &rel, applied, label);
                 }

@@ -281,13 +281,13 @@ impl<'e> Breaker<'e> {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
             // its first line) is a block the first line must start below, with that space before
-            // laid out again under it (#7143). Exclusions are relative to the first line, so look
-            // `space_before` above it too: the space the flow actually laid out, so an object
-            // above a gap that collapsing, contextual spacing or a page top removed takes no
-            // room, while the part of a merged gap that was laid out still does.
+            // laid out again under it (#7143). Exclusions are relative to the first line's
+            // original top (0), so keep the band anchored there (`[-before, est_h]`) even after
+            // `row_spans` or `skip_row` moves `self.top` down past a side-wrapping object (#8614):
+            // only the space the flow actually laid out above 0 holds a space-before obstruction.
             if self.first && self.space_before > 0.0 {
                 let before = self.space_before;
-                let row = (self.top - before, self.est_h + before, self.table_h);
+                let row = (-before, self.est_h + before, self.table_h);
                 if let Some(below) = self
                     .exclusions
                     .iter()
@@ -1066,10 +1066,11 @@ impl Scan {
                 self.x += w;
             }
             _ => {
-                // Its room is given as the text after it is laid out. A line scanned again (at a
-                // new height or in another span) starts that room from nothing, not from what the
-                // earlier scan gave it.
-                if let Some(c) = pl.clusters.get_mut(j) {
+                // A right tab's room grows from nothing with its text (a tab moved on from the
+                // line before may still hold the width it had there).
+                if stop.align == TabAlign::Right
+                    && let Some(c) = pl.clusters.get_mut(j)
+                {
                     c.adv = 0.0;
                 }
                 self.pending_tab = Some((j, stop, self.x));
@@ -1080,12 +1081,17 @@ impl Scan {
         }
     }
 
-    /// Whether text after a right/centre tab grows leftwards into the tab's space first.
+    /// Whether text after a right/centre tab grows leftwards into the tab's space first. Up to a
+    /// right stop it fits even past the right indent (Word: a TOC entry whose text ends
+    /// less than a digit short of the indent keeps its page number on its line when the stop is
+    /// at the margin); unshifted, the text after the tab ends at `x - room`.
     fn absorbs(&self, pl: &ParaLayout, advance: f32) -> bool {
         self.pending_tab.is_some_and(|(tj, stop, _)| {
             let room = pl.clusters.get(tj).map(|t| t.adv).unwrap_or(0.0);
             match stop.align {
-                TabAlign::Right | TabAlign::Decimal => room >= advance,
+                // Not where a floating object narrows the line: the text would run into it.
+                TabAlign::Right => room >= advance || (!self.narrowed && self.x - room + advance <= stop.pos + 0.01),
+                TabAlign::Decimal => room >= advance,
                 TabAlign::Center => room >= advance / 2.0 && self.x + advance / 2.0 <= self.right_edge + 0.01,
                 _ => false,
             }
@@ -1161,7 +1167,9 @@ impl Scan {
     /// Text after a decimal/centre/right tab shifts as it grows.
     fn shift_pending_tab(&mut self, pl: &mut ParaLayout) {
         let Some((tj, stop, tx)) = self.pending_tab else { return };
-        let seg_w = self.x - tx;
+        // For a right tab `x` includes the room the tab has so far (it starts from none).
+        let old = pl.clusters.get(tj).map(|c| c.adv).unwrap_or(0.0);
+        let seg_w = self.x - tx - if stop.align == TabAlign::Right { old } else { 0.0 };
         let shift = match stop.align {
             TabAlign::Right => stop.pos - tx - seg_w,
             TabAlign::Center => stop.pos - tx - seg_w / 2.0,
@@ -1170,7 +1178,6 @@ impl Scan {
             _ => 0.0,
         };
         let shift = shift.max(0.0);
-        let old = pl.clusters.get(tj).map(|c| c.adv).unwrap_or(0.0);
         if (shift - old).abs() > 0.001 {
             let delta = shift - old;
             if let Some(c) = pl.clusters.get_mut(tj) {
