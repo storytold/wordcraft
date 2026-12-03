@@ -160,7 +160,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         };
         let out = diff_body_blocks(&mut s.doc, &old, &new, &revised, &mut ctx);
         if *ctx.section_fallbacks == 0 {
-            compare_last_section(&mut s.doc, &revised.last_section, &mut ctx);
+            compare_last_section(&mut s.doc, &revised, &mut ctx);
         }
         if compare_notes {
             diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
@@ -501,15 +501,22 @@ fn merge_section(
     wordcraft_doc::SectionProps { headers: orig.headers, footers: orig.footers, fmt_change, ..rev_clean }
 }
 
-/// Compare the trailing section's page setup (`doc.last_section` vs `revised_last`) so both Accept
-/// All and Reject All reproduce each side's final section properties. No-op when formatting
-/// comparison is disabled, revised is plain text, or the setups match.
-fn compare_last_section(doc: &mut Document, revised_last: &wordcraft_doc::SectionProps, ctx: &mut DiffCtx<'_>) {
+/// Compare the trailing section's page setup (`doc.last_section` vs `revised.last_section`) so
+/// both Accept All and Reject All reproduce each side's final section properties. No-op when
+/// formatting comparison is disabled, revised is plain text, or the setups match. When the
+/// trailing section's header/footer assignments or contents differ, fall back without mutating
+/// `doc.last_section` and increment `ctx.section_fallbacks` so `"sections"` is reported in
+/// `"notHonoured"`.
+fn compare_last_section(doc: &mut Document, revised: &Document, ctx: &mut DiffCtx<'_>) {
     if ctx.plain_revised || !ctx.opts.formatting {
         return;
     }
+    if headers_and_footers_identical(&doc.parts, &[&doc.last_section], &revised.parts, &[&revised.last_section]).is_none() {
+        *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+        return;
+    }
     let orig_clean = strip_section(&doc.last_section);
-    let rev_clean = strip_section(revised_last);
+    let rev_clean = strip_section(&revised.last_section);
     if orig_clean == rev_clean {
         return;
     }
@@ -1025,7 +1032,9 @@ fn apply_gated_relocation(
 /// - When formatting comparison is disabled (or revised is plain text), matched paragraphs keep
 ///   their original section breaks with no structural marks or change-count bumps.
 /// - When all intermediate breaks stay on their exact same matched paragraphs, merge page-setup
-///   differences via `merge_section`.
+///   differences via `merge_section` only if all sections' header/footer assignments and contents
+///   match via [`headers_and_footers_identical`]; otherwise fall back to base `out` untouched and
+///   increment `ctx.section_fallbacks` so `"sections"` is reported in `"notHonoured"`.
 /// - When structural section-break differences exist, run reconciliation ONLY if
 ///   [`check_relocation_gate`] passes (pairing the single deleted and inserted break structurally,
 ///   with no content-equality header search). Outside the gate, return `out` untouched (byte-
@@ -1081,6 +1090,12 @@ fn reconcile_section_breaks(
     }
 
     if deleted_breaks.is_empty() && inserted_breaks.is_empty() {
+        let orig_sections = document_sections(old, &doc.last_section);
+        let rev_sections = document_sections(new, &revised.last_section);
+        if headers_and_footers_identical(&doc.parts, &orig_sections, &revised.parts, &rev_sections).is_none() {
+            *ctx.section_fallbacks = ctx.section_fallbacks.saturating_add(1);
+            return out;
+        }
         merge_matched_sections(doc, &mut out, origins, None, ctx);
         return out;
     }
