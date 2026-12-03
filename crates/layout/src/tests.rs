@@ -8896,6 +8896,73 @@ fn moved_kept_paragraph_lays_out_no_space_before_under_an_object_at_its_top() {
     assert!((top - bottom).abs() < 0.01, "the first line {top} starts at the rule's bottom {bottom}, with no space before laid out above it");
 }
 
+/// #8614: when a side-wrapping object pushes the first line down before it is placed, the
+/// space-before Top-and-Bottom band must stay anchored to the first line's original top (0), not
+/// shift down with `self.top` into the paragraph's area and re-apply `space_before` below a
+/// Top-and-Bottom object ending there.
+#[test]
+fn side_wrapping_push_does_not_shift_space_before_band_into_para_area() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const BEFORE: f32 = 12.0;
+
+    let build = |with_top_bottom: bool| {
+        let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+        for block in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+                p.props.space_before = Some(0.0);
+                p.props.space_after = Some(0.0);
+                p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+            }
+        }
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+            p.props.space_before = Some(BEFORE);
+        }
+        let plain = lay(&d);
+        let top_of = |l: &DocLayout, block: u32| {
+            l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let anchor_y = top_of(&plain, 0);
+        let probe_y = top_of(&plain, 1);
+
+        // Full-width side-wrapping object starting at the probe's original top and extending 30 pt
+        // down, pushing the probe's first line to probe_y + 30.
+        let side = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y - anchor_y, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(500.0, 30.0, side), &Default::default()).unwrap();
+
+        if with_top_bottom {
+            // Top-and-Bottom object inside the side-wrapped vertical span (18..22 pt below probe_y),
+            // below the original first line [0, 14] and above the Square object's bottom (30).
+            let tb = Float {
+                wrap: Wrap::TopAndBottom,
+                h_rel: Anchor::Column,
+                v_rel: Anchor::Paragraph,
+                y: probe_y + 18.0 - anchor_y,
+                ..Default::default()
+            };
+            d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 4.0, tb), &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        top_of(&l, 1)
+    };
+
+    let plain_wrap_top = build(false);
+    let with_tb_top = build(true);
+    assert!(
+        (with_tb_top - plain_wrap_top).abs() < 0.01,
+        "probe first line {with_tb_top} must stay at plain-wrap position {plain_wrap_top} without re-applying space_before"
+    );
+}
+
 #[test]
 fn float_follows_its_paragraph_to_the_next_page() {
     crate::test_fonts();
@@ -19651,4 +19718,79 @@ fn evict_unused_caps_stale_entries_across_repeated_edits() {
         layout(&d, &mut c, &LayoutOptions::default());
         assert!(c.len() <= base + 1025, "stale cache entries must be bounded (got {}, base {base})", c.len());
     }
+}
+
+/// #8613: a Top-and-Bottom object ending above a paragraph's applied space before cannot affect
+/// it, so paragraphs below keep empty exclusions and hit the cache when shifted vertically, and
+/// paragraphs below it in a box are not laid out twice.
+#[test]
+fn top_and_bottom_float_above_space_before_keeps_cache_hits_on_shift() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    let mut d = Document::from_text(&"line\n".repeat(12));
+    for block in &mut d.body {
+        if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+            p.props.line_spacing = Some(LineSpacing::Exactly(12.0));
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+        }
+    }
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(4).map(Arc::make_mut) {
+        p.props.space_before = Some(12.0);
+    }
+    let f = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 10.0, f), &Default::default()).unwrap();
+
+    let mut c = LayoutCache::new();
+    let before = layout(&d, &mut c, &LayoutOptions::default());
+    let y_before = before.caret(&Pos::body(6, 0)).unwrap().top;
+    let misses = c.misses;
+
+    d.insert_text(&Pos::body(2, 0), &"word ".repeat(30), &Default::default()).unwrap();
+    let after = layout(&d, &mut c, &LayoutOptions::default());
+    let y_after = after.caret(&Pos::body(6, 0)).unwrap().top;
+    assert!(y_after > y_before + 10.0, "paragraphs below shifted down ({y_before} -> {y_after})");
+    assert_eq!(c.misses, misses + 1, "only the edited paragraph should miss the cache");
+}
+
+/// #8613: in table cells and other boxes, paragraphs below a Top-and-Bottom float (and clear of
+/// its space-before band) get empty exclusions, so they are laid out once and hit the cache when
+/// shifted vertically.
+#[test]
+fn top_and_bottom_float_in_cell_keeps_cache_hits_on_shift() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    let mut d = Document::new();
+    let mut t = Table::new(1, 1, 468.0);
+    t.props.fixed = true;
+    t.rows[0].cells[0].blocks = (0..6)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&format!("cell line {i}"), Default::default());
+            p.props.line_spacing = Some(LineSpacing::Exactly(12.0));
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+    d.body = vec![Arc::new(wordcraft_doc::Block::Table(t))];
+    let cell_pos = |para: usize| Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, para as u32]), off: 0 };
+    let f = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() };
+    d.insert_object(&cell_pos(0), rect_shape(100.0, 10.0, f), &Default::default()).unwrap();
+
+    let mut c = LayoutCache::new();
+    let before = layout(&d, &mut c, &LayoutOptions::default());
+    let y_before = before.caret(&cell_pos(4)).unwrap().top;
+    // Paragraph 0 holds the float so it lays out twice; paragraphs 1..6 sit below it and lay out once each.
+    assert_eq!(c.misses, 7, "paragraphs below the float should be laid out only once");
+    let misses = c.misses;
+
+    d.insert_text(&cell_pos(1), &"word ".repeat(30), &Default::default()).unwrap();
+    let after = layout(&d, &mut c, &LayoutOptions::default());
+    let y_after = after.caret(&cell_pos(4)).unwrap().top;
+    assert!(y_after > y_before + 10.0, "cell paragraphs below shifted down ({y_before} -> {y_after})");
+    assert_eq!(c.misses, misses + 1, "only the edited cell paragraph should miss the cache");
 }

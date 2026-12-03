@@ -186,6 +186,7 @@ impl WordApp {
             clipboard_published: _,
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
+            read_from: _,
             parked: _,
             // Per window.
             ui,
