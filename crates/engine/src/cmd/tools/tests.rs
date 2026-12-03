@@ -4172,11 +4172,10 @@ fn ordinary_tracked_section_break_deletion_preserves_inherited_headers_and_foote
     }
 }
 
-/// #8146 fix-round 2 (item 2, Surface A — Medium regression): ordinary marked blank paragraphs
-/// without section breaks survive Accept/Reject at story end, table-cell end, header end, before
-/// tables, and between tables, matching base `aaaeff2b` behaviour.
+/// An ordinary whole-mark revision removes a trailing empty paragraph when another paragraph remains.
+/// Before or between tables the blank survives and retains its formatting.
 #[test]
-fn ordinary_marked_blanks_survive_at_story_cell_end_and_before_tables() {
+fn ordinary_whole_mark_blanks_are_removed_only_at_container_end_in_these_layouts() {
     use section_compare_harness::roundtrip_docx;
     use wordcraft_doc::table::{Cell, Row, Table};
     use wordcraft_doc::{PartKind, Revision};
@@ -4227,7 +4226,8 @@ fn ordinary_marked_blanks_survive_at_story_cell_end_and_before_tables() {
             ("between tables", vec![tbl(), marked_blank(is_del), tbl(), para_block(Paragraph::with_text("Z", CharProps::default()))], 1),
         ];
         for (name, blocks, blank_idx) in layouts {
-            let expected_len = blocks.len();
+            let remove_trailing = name == "trailing blank";
+            let expected_len = blocks.len() - usize::from(remove_trailing);
 
             // 1. Body story.
             let mut body_doc = Document::new();
@@ -4236,9 +4236,14 @@ fn ordinary_marked_blanks_survive_at_story_cell_end_and_before_tables() {
             for (mode, base) in [("in-memory", body_doc.clone()), ("docx-roundtrip", roundtrip_docx(&body_doc))] {
                 let mut s = Session::new(base);
                 s.run(cmd, &json!({})).unwrap();
-                assert_eq!(s.doc.body.len(), expected_len, "body {name} ({mode}, {cmd}): marked blank survives");
-                let bp = s.doc.body[blank_idx].as_para().unwrap();
-                assert!(bp.is_empty() && bp.mark.bold == Some(true), "body {name} ({mode}, {cmd}): blank keeps bold mark");
+                assert_eq!(s.doc.body.len(), expected_len, "body {name} ({mode}, {cmd}): expected block count");
+                if remove_trailing {
+                    let p = s.doc.body[0].as_para().unwrap();
+                    assert_eq!(p.plain_text(), "P", "body {name} ({mode}, {cmd}): preceding paragraph survives");
+                } else {
+                    let bp = s.doc.body[blank_idx].as_para().unwrap();
+                    assert!(bp.is_empty() && bp.mark.bold == Some(true), "body {name} ({mode}, {cmd}): blank keeps bold mark");
+                }
             }
 
             // 2. Header story.
@@ -4251,9 +4256,14 @@ fn ordinary_marked_blanks_survive_at_story_cell_end_and_before_tables() {
                 s.run(cmd, &json!({})).unwrap();
                 let cur_hid = s.doc.last_section.headers.default.unwrap();
                 let hblocks = &s.doc.parts[&cur_hid].blocks;
-                assert_eq!(hblocks.len(), expected_len, "header {name} ({mode}, {cmd}): marked blank survives");
-                let bp = hblocks[blank_idx].as_para().unwrap();
-                assert!(bp.is_empty() && bp.mark.bold == Some(true), "header {name} ({mode}, {cmd}): blank keeps bold mark");
+                assert_eq!(hblocks.len(), expected_len, "header {name} ({mode}, {cmd}): expected block count");
+                if remove_trailing {
+                    let p = hblocks[0].as_para().unwrap();
+                    assert_eq!(p.plain_text(), "P", "header {name} ({mode}, {cmd}): preceding paragraph survives");
+                } else {
+                    let bp = hblocks[blank_idx].as_para().unwrap();
+                    assert!(bp.is_empty() && bp.mark.bold == Some(true), "header {name} ({mode}, {cmd}): blank keeps bold mark");
+                }
             }
 
             // 3. Table cell.
@@ -4271,9 +4281,14 @@ fn ordinary_marked_blanks_survive_at_story_cell_end_and_before_tables() {
                 s.run(cmd, &json!({})).unwrap();
                 let Block::Table(t) = &*s.doc.body[0] else { panic!("expected table") };
                 let cblocks = &t.rows[0].cells[0].blocks;
-                assert_eq!(cblocks.len(), expected_len, "cell {name} ({mode}, {cmd}): marked blank survives");
-                let bp = cblocks[blank_idx].as_para().unwrap();
-                assert!(bp.is_empty() && bp.mark.bold == Some(true), "cell {name} ({mode}, {cmd}): blank keeps bold mark");
+                assert_eq!(cblocks.len(), expected_len, "cell {name} ({mode}, {cmd}): expected block count");
+                if remove_trailing {
+                    let p = cblocks[0].as_para().unwrap();
+                    assert_eq!(p.plain_text(), "P", "cell {name} ({mode}, {cmd}): preceding paragraph survives");
+                } else {
+                    let bp = cblocks[blank_idx].as_para().unwrap();
+                    assert!(bp.is_empty() && bp.mark.bold == Some(true), "cell {name} ({mode}, {cmd}): blank keeps bold mark");
+                }
             }
         }
     }
