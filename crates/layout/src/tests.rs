@@ -19291,6 +19291,44 @@ fn body_text_wraps_around_a_page_anchored_text_frame() {
     assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
 }
 
+/// A page-anchored text frame is not content above the paragraph after it: a paragraph with a
+/// page break before stays on the frame's page, and the frame's wrap area moves it below or
+/// beside the frame.
+#[test]
+fn a_page_break_before_after_a_page_anchored_frame_keeps_one_page() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let caret_after = |wrap: &str| {
+        let mut d = Document::new();
+        let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+        framed.props.frame = Some(TextFrame {
+            w: Some(150.0),
+            h: Some(100.0),
+            h_exact: true,
+            x: 72.0,
+            y: 72.0,
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            wrap: wrap.into(),
+            ..Default::default()
+        });
+        d.insert_block(StoryRef::Body, &Path::top(0), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+        let mut body = wordcraft_doc::Paragraph::with_text("Body line", Default::default());
+        body.props.page_break_before = Some(true);
+        d.insert_block(StoryRef::Body, &Path::top(1), (*wordcraft_doc::para_block(body)).clone()).unwrap();
+        let l = lay(&d);
+        (l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap(), l.pages.len())
+    };
+    let (below, pages) = caret_after("notBeside");
+    assert_eq!(below.page, 0, "a page break before after a frame stays on the frame's page");
+    assert_eq!(pages, 1, "the frame's page is the only page: {pages}");
+    assert!(below.top >= 172.0 - 0.5, "the text is below the frame: {}", below.top);
+    let (beside, pages) = caret_after("around");
+    assert_eq!(beside.page, 0, "a page break before after a frame stays on the frame's page");
+    assert_eq!(pages, 1, "the frame's page is the only page: {pages}");
+    assert!(beside.x >= 222.0 - 0.5, "the text is beside the frame: {}", beside.x);
+}
+
 /// A page-anchored text frame outside the column still blocks a paragraph whose negative indent
 /// takes its text over the frame: the text goes on to the next page. A right-to-left paragraph's
 /// leading indent is on the right.
