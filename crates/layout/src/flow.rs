@@ -109,7 +109,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
-    let pl = ctx.para_labelled(p, width, None, &[], label);
+    let pl = ctx.para_labelled(p, width, None, &[], 0.0, label);
     let notes = para_notes(ctx.doc, p, &pl);
     let mut new_notes = Vec::new();
     for line in &pl.lines {
