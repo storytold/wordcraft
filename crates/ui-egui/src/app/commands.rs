@@ -14,7 +14,9 @@ use crate::colors;
 type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
 
 impl WordApp {
-    /// `run` for a command a mouse drag on a table sends: the view stays where it is.
+    /// Runs a command from a pointer gesture without automatically scrolling to the caret.
+    /// Table and ruler gestures and picture or shape selection use this when the pointer
+    /// already identifies the target.
     pub(crate) fn run_keep_view(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.canvas.keep_view = true;
         let r = self.run(id, params);
@@ -444,7 +446,7 @@ impl WordApp {
             self.canvas.read_first_visible = None;
         }
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
-        // A mouse drag on a table (`run_keep_view`) does the same (#1738). A caret in an empty
+        // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
         // the view follows it. Saving, exporting, printing, the document's properties and File ›
         // Options move neither the caret nor the text, so the view stays where the user is
