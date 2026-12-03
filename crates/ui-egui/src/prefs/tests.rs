@@ -219,3 +219,55 @@ fn recent_list_edits_are_final_and_persist() {
     assert!(c.ui.recent.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #8189: recent paths inside the user's home directory are stored as `~/...` and resolved on load.
+#[test]
+fn recent_paths_inside_home_contract_and_expand() {
+    use std::path::Path;
+
+    let home = Path::new("/home/alice");
+    let inside = home.join("Docs").join("test.docx");
+    let contracted = super::contract_recent_path_with(&inside.to_string_lossy(), Some(home));
+    assert_eq!(contracted, "~/Docs/test.docx");
+    assert_eq!(super::expand_recent_path_with(&contracted, Some(home)), inside.to_string_lossy());
+
+    // Paths outside home, with `..`, and the home directory itself stay unchanged.
+    assert_eq!(super::contract_recent_path_with("/tmp/outside.docx", Some(home)), "/tmp/outside.docx");
+    assert_eq!(super::contract_recent_path_with("/home/alice/../etc/passwd", Some(home)), "/home/alice/../etc/passwd");
+    assert_eq!(super::contract_recent_path_with(&home.to_string_lossy(), Some(home)), home.to_string_lossy());
+    if cfg!(not(windows)) {
+        let literal_backslash = "/home/alice/Docs/a\\b.docx";
+        assert_eq!(super::contract_recent_path_with(literal_backslash, Some(home)), literal_backslash);
+        assert_eq!(super::expand_recent_path_with("~/Docs/a\\b.docx", Some(home)), literal_backslash);
+        // Case-sensitive on Unix.
+        assert_eq!(super::contract_recent_path_with("/home/Alice/Docs/test.docx", Some(home)), "/home/Alice/Docs/test.docx");
+    } else {
+        let win_home = Path::new(r"C:\Users\Alice");
+        assert_eq!(super::contract_recent_path_with(r"c:\users\alice\Docs\test.docx", Some(win_home)), "~/Docs/test.docx");
+        assert_eq!(super::expand_recent_path_with("~/Docs/C:notes.docx", Some(win_home)), "~/Docs/C:notes.docx");
+    }
+    assert_eq!(super::expand_recent_path_with("~/Docs/../outside.docx", Some(home)), "~/Docs/../outside.docx");
+    assert_eq!(super::expand_recent_path_with("/tmp/outside.docx", Some(home)), "/tmp/outside.docx");
+    assert_eq!(super::expand_recent_path_with("~/Docs/test.docx", None), "~/Docs/test.docx");
+
+    // Round-trip through WordApp::prefs / apply_prefs using the process home directory.
+    let real_home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(std::path::PathBuf::from);
+    if let Some(real_home) = real_home {
+        let doc = real_home.join("WordCraftSyncTest").join("notes.docx");
+        let doc_str = doc.to_string_lossy().into_owned();
+        let mut a = app();
+        a.ui.recent = vec![doc_str.clone(), "/tmp/outside.docx".into()];
+        let saved = a.prefs();
+        assert_eq!(saved.recent, vec!["~/WordCraftSyncTest/notes.docx".to_string(), "/tmp/outside.docx".to_string()]);
+
+        let mut loaded = saved;
+        loaded.recent.push(doc_str.clone());
+        a.apply_prefs(loaded);
+        assert_eq!(a.ui.recent, vec![doc_str, "/tmp/outside.docx".to_string()]);
+        assert!(a.run("ui.recentRemove", json!({"path": "~/WordCraftSyncTest/notes.docx"})).is_ok());
+        assert_eq!(a.ui.recent, vec!["/tmp/outside.docx".to_string()]);
+    }
+}

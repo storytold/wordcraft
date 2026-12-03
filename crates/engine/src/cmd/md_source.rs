@@ -103,7 +103,7 @@ fn exact_text(s: &Session) -> Option<String> {
         return res.clone();
     }
     let kept = [s.md_file.latest.as_deref(), s.md_file.saved.as_deref()];
-    let res = kept.into_iter().flatten().find(|text| parse(&s.doc, text).same_content(&s.doc)).map(str::to_string);
+    let res = kept.into_iter().flatten().find(|text| parse(&s.doc, text).is_ok_and(|d| d.same_content(&s.doc))).map(str::to_string);
     *s.md_file.cached_exact.borrow_mut() = Some((s.rev(), res.clone()));
     res
 }
@@ -216,15 +216,16 @@ fn enter(s: &mut Session) -> Result<(), CmdError> {
     // The file's own text when it still says what the document holds, so nothing is lost.
     let (text, loses_content, block_lines) = match exact_text(s) {
         Some(text) => {
-            let (_, lines) = parse_with_lines(&s.doc, &text);
+            let (_, lines) = parse_with_lines(&s.doc, &text)?;
             (text, false, lines)
         }
         None => {
-            let text = wordcraft_formats::markdown::export(&s.doc);
+            let text = wordcraft_formats::markdown::export(&s.doc)
+                .map_err(|e| CmdError::Failed(format!("the document cannot be written as Markdown: {e}")))?;
             if text.len() > MAX_SOURCE_BYTES {
                 return Err(CmdError::Failed(too_long()));
             }
-            let (doc, lines) = parse_with_lines(&s.doc, &text);
+            let (doc, lines) = parse_with_lines(&s.doc, &text)?;
             let loses_content = !doc.same_content(&s.doc);
             (text, loses_content, lines)
         }
@@ -289,7 +290,19 @@ pub fn apply(s: &mut Session) {
         }
         (src.text.clone(), src.entry_text.clone(), src.entry_doc.clone(), src.has_step, src.entry_lines.clone())
     };
-    let (doc, lines) = if text == *entry_text { ((*entry_doc).clone(), entry_lines) } else { parse_with_lines(&s.doc, &text) };
+    let (doc, lines) = if text == *entry_text {
+        ((*entry_doc).clone(), entry_lines)
+    } else {
+        // The text cannot be read as Markdown: the document stays as it is, rather than
+        // becoming an empty one.
+        match parse_with_lines(&s.doc, &text) {
+            Ok(v) => v,
+            Err(e) => {
+                s.status = e.to_string();
+                return;
+            }
+        }
+    };
     let step = if !has_step {
         s.checkpoint(LABEL);
         Some(s.undo_mark())
@@ -313,19 +326,20 @@ pub fn apply(s: &mut Session) {
 
 /// `text` as a document and block lines, with what isn't in Markdown from `current`: its page, settings,
 /// properties and language, as opening the file gave it.
-fn parse_with_lines(current: &Document, text: &str) -> (Document, Vec<usize>) {
-    let (mut doc, lines) = wordcraft_formats::markdown::import_on_with_lines(text, &current.last_section);
+fn parse_with_lines(current: &Document, text: &str) -> Result<(Document, Vec<usize>), CmdError> {
+    let (mut doc, lines) = wordcraft_formats::markdown::import_on_with_lines(text, &current.last_section)
+        .map_err(|e| CmdError::Failed(format!("the Markdown cannot be read: {e}")))?;
     doc.ensure_nonempty();
     doc.settings = current.settings.clone();
     doc.core = current.core.clone();
     Arc::make_mut(&mut doc.styles).default_chr.lang = current.styles.default_chr.lang.clone();
-    (doc, lines)
+    Ok((doc, lines))
 }
 
 /// `text` as a document, with what isn't in Markdown from `current`: its page, settings,
 /// properties and language, as opening the file gave it.
-fn parse(current: &Document, text: &str) -> Document {
-    parse_with_lines(current, text).0
+fn parse(current: &Document, text: &str) -> Result<Document, CmdError> {
+    parse_with_lines(current, text).map(|(doc, _)| doc)
 }
 
 /// The byte offset where `line` starts, or the end of a text with fewer lines.
