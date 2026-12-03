@@ -239,7 +239,7 @@ const PORTUGUESE: DateNames = DateNames {
 };
 
 /// German (Word's Windows NLS forms): `MMMM` = `März`, `MMM` = `Mrz`, `ddd` = `Fr` (two
-/// letters), and `dd.MM.yyyy` for a field without a picture. Covers de-DE, de-AT, de-CH.
+/// letters), and `dd.MM.yyyy` for a field without a picture. Covers de-DE, de-CH and bare `de`.
 const GERMAN: DateNames = DateNames {
     months: ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
     months_short: ["Jan", "Feb", "Mrz", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"],
@@ -248,13 +248,27 @@ const GERMAN: DateNames = DateNames {
     default: "dd.MM.yyyy",
 };
 
-/// Choose month and weekday names according to the primary language subtag.
+/// Austrian Standard German: January is `Jänner`, abbreviated `Jän` (Österreichisches
+/// Wörterbuch; Windows NLS `de-AT`). Every other month and weekday matches [`GERMAN`].
+const GERMAN_AUSTRIA: DateNames = DateNames {
+    months: ["Jänner", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
+    months_short: ["Jän", "Feb", "Mrz", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"],
+    days: ["Donnerstag", "Freitag", "Samstag", "Sonntag", "Montag", "Dienstag", "Mittwoch"],
+    days_short: ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"],
+    default: "dd.MM.yyyy",
+};
+
+/// Choose month and weekday names from the language tag: the primary subtag picks the language,
+/// and a region subtag refines it (`de-AT` writes `Jänner`). Tags compare case-insensitively, as
+/// `w:lang` values do.
 fn date_names(lang: Option<&str>) -> &'static DateNames {
-    let primary = lang.and_then(|l| l.trim().split(['-', '_']).next()).unwrap_or("");
+    let mut subtags = lang.unwrap_or("").trim().split(['-', '_']);
+    let primary = subtags.next().unwrap_or("");
     if primary.eq_ignore_ascii_case("pt") {
         &PORTUGUESE
     } else if primary.eq_ignore_ascii_case("de") {
-        &GERMAN
+        // Austria keeps `Jänner` / `Jän`; Germany and Switzerland keep `Januar` / `Jan`.
+        if subtags.any(|region| region.eq_ignore_ascii_case("AT")) { &GERMAN_AUSTRIA } else { &GERMAN }
     } else {
         &ENGLISH
     }
@@ -600,12 +614,41 @@ mod date_time_locale_tests {
         assert_eq!(format("MMMM", 20), "outubro");
     }
 
-    /// German month and weekday names, and the default picture, are chosen by the primary
-    /// language subtag (de-DE, de-AT, de-CH), as in Word (#7146).
+    /// German month and weekday names, and the default picture, are chosen by the language tag
+    /// (de-DE, de-AT, de-CH), as in Word (#7146).
     #[test]
     fn german_date_names_render_for_de() {
         assert_eq!(format_date_parts_in("dddd, d. MMMM yyyy", Some("de-DE"), 2026, 11, 21, (12, 0, 0), 2), "Samstag, 21. November 2026");
         assert_eq!(default_date_picture(Some("de-CH")), "dd.MM.yyyy");
+    }
+
+    /// Windows NLS short forms: two-letter weekdays (`Mo`, `Di`…) and `Mrz` for March, with no
+    /// trailing full stop (#7146).
+    #[test]
+    fn german_short_names_match_windows_nls() {
+        let format = |pic| format_date_parts_in(pic, Some("de-DE"), 2026, 3, 15, (12, 0, 0), 3);
+        assert_eq!(format("ddd, d. MMM yyyy"), "So, 15. Mrz 2026");
+        assert_eq!(format("dddd"), "Sonntag");
+        assert_eq!(format("MMM"), "Mrz");
+    }
+
+    /// Austrian Standard German writes January as `Jänner` (`Jän`), while Germany, Switzerland
+    /// and bare `de` keep `Januar` (`Jan`); every other name is shared (#7146).
+    #[test]
+    fn austrian_german_january_is_jaenner() {
+        let january = |lang, pic| format_date_parts_in(pic, Some(lang), 2026, 1, 15, (12, 0, 0), 0);
+        assert_eq!(january("de-AT", "MMMM"), "Jänner");
+        assert_eq!(january("de-AT", "MMM"), "Jän");
+        assert_eq!(january("de_at", "MMMM"), "Jänner", "region subtags compare case-insensitively");
+        for lang in ["de-DE", "de-CH", "de"] {
+            assert_eq!(january(lang, "MMMM"), "Januar", "{lang}");
+            assert_eq!(january(lang, "MMM"), "Jan", "{lang}");
+        }
+        // Only January differs: February and March read the same in Austria and Germany.
+        for month in [2, 3] {
+            let names = |lang| format_date_parts_in("MMMM MMM", Some(lang), 2026, month, 1, (12, 0, 0), 0);
+            assert_eq!(names("de-AT"), names("de-DE"));
+        }
     }
 
     /// A pt-BR dynamic field keeps its result after DOCX round-trip and refresh.
