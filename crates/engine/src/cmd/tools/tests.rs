@@ -56,6 +56,40 @@ fn compare_marks_a_whole_paragraph_and_its_mark() {
 }
 
 #[test]
+fn resolving_a_middle_paragraph_keeps_the_caret_with_its_text() {
+    for (original, revised, command) in [
+        ("A\nB\nC", "A\nNEW\nB\nC", "review.rejectAll"),
+        ("A\nOLD\nB\nC", "A\nB\nC", "review.acceptAll"),
+    ] {
+        let mut s = Session::new(Document::from_text(original));
+        s.run("review.compare", &json!({"text": revised})).unwrap();
+        s.sel = Selection::caret(Pos::body(2, 1));
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nC");
+        assert!(s.sel.is_collapsed());
+        assert_eq!(s.sel.focus, Pos::body(1, 1), "{command} keeps the caret after B");
+        s.run("text.insert", &json!({"text": "!"})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB!\nC");
+    }
+}
+
+#[test]
+fn accepting_a_middle_paragraph_join_keeps_the_backward_selection() {
+    let mut s = Session::new(Document::from_text("A\néDROP\nX🙂B\nC"));
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.sel = Selection { anchor: Pos::body(1, "é".len()), focus: Pos::body(2, "X".len()) };
+    s.run("text.delete", &json!({})).unwrap();
+    s.sel = Selection { anchor: Pos::body(2, "X🙂".len()), focus: Pos::body(1, 0) };
+
+    s.run("review.acceptAll", &json!({"stopTracking": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\né🙂B\nC");
+    assert_eq!(s.sel.anchor, Pos::body(1, "é🙂".len()));
+    assert_eq!(s.sel.focus, Pos::body(1, 0));
+    s.run("text.insert", &json!({"text": "Q"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nQB\nC");
+}
+
+#[test]
 fn compare_marks_an_empty_paragraphs_mark() {
     // An empty inserted paragraph is stamped on its mark, though `format` skips its empty range.
     let mut s = Session::new(Document::from_text("A\nB"));
