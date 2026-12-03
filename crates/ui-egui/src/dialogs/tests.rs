@@ -2492,7 +2492,7 @@ fn cell_margins_dialog_converts_a_typed_length_back_to_points() {
 }
 
 /// #7980: the Organizer shows this document's styles and the other file's side by side, with Copy, Delete and
-/// Rename between them, all inside the dialog.
+/// Rename between them and the template chooser under the list it controls.
 #[test]
 fn organizer_shows_both_lists_and_its_buttons() {
     use egui::accesskit::Role;
@@ -2514,6 +2514,15 @@ fn organizer_shows_both_lists_and_its_buttons() {
             .any(|b| b.rect().left() >= mine.right() - 1.0 && b.rect().right() <= other.left() + 1.0);
         assert!(between, "{name} stands between the lists {mine:?} {other:?}");
     }
+    let heading = rect(&h, Role::Label, "Template");
+    let path = rect(&h, Role::TextInput, "Template");
+    let browse = rect(&h, Role::Button, "Browse…");
+    assert!(heading.bottom() <= other.top(), "the empty template pane has a visible heading");
+    assert!(path.left() >= other.left() - 1.0 && path.top() >= other.bottom(), "the path is below the template list: {path:?} {other:?}");
+    assert!(
+        browse.left() >= path.right() && browse.center().y >= path.top() && browse.center().y <= path.bottom(),
+        "Browse sits beside the template path: {browse:?} {path:?}"
+    );
 }
 
 /// Part of #7980: the Organizer's two lists have a visible frame, as before the port; without it an empty list is a
