@@ -235,8 +235,10 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
 left out keeps what the style chain gives. A field name the object doesn't know is refused, with
-an error naming it. A field set to `null` is accepted and keeps its current value; it does not
-clear the field. (An unknown name set to `null` is still ignored.) Lengths are points. A colour is a hex string `"RRGGBB"` or
+an error naming it. A field set to `null` supplies no direct update; it does not clear the field,
+though the command's own fallback rules can still change a related field (for example `format.set`
+fills `sizeCs` from `size` when `sizeCs` is omitted or null). (An unknown name set to `null` is
+still ignored.) Lengths are points. A colour is a hex string `"RRGGBB"` or
 `"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
 
 ```json
@@ -276,7 +278,7 @@ clear the field. (An unknown name set to `null` is still ignored.) Lengths are p
 | `ins`, `del`, `fmtChange` | | Track Changes bookkeeping (revision indexes) |
 
 `format.set` also applies `size`, `bold` and `italic` to `sizeCs`, `boldCs` and `italicCs` when
-those aren't given; `styles.modify` sets only what it is given.
+those are omitted or null; `styles.modify` sets only what it is given.
 
 A **Border** is `{"style": …, "width": pt, "color": colour | null, "space": pt}` (`space` is
 the distance from the text). Missing fields are `none`, 0, no colour and 0, so a border needs a
