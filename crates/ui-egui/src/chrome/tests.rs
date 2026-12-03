@@ -770,8 +770,11 @@ fn the_autosave_knob_sits_right_when_on_and_mirrors_right_to_left() {
     a.ui.language = "en".into();
     // Mark the document as saved here without touching disk (`session.dirty` stays false).
     let path = std::path::PathBuf::from("draft.docx");
+    // A save to the document's own file records both (`note_file_on_disk`): the file is read
+    // from disk, so the switch can be turned on again after it has been turned off.
     a.session.path = Some(path.clone());
-    a.autosave_path = Some(path);
+    a.autosave_path = Some(path.clone());
+    a.read_from = Some(path);
 
     let mut h = harness(a);
     // Arabic UI labels draw even when built without `CRAFT_FONTS_DIR` (embedded Arabic faces).
