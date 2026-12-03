@@ -3926,6 +3926,7 @@ fn compare_many_changed_sections_reuses_single_format_revision_slot() {
             kind: RevisionKind::Insert,
             author: format!("Prior {i}"),
             date: "2020-01-01T00:00:00Z".into(),
+            date_utc: None,
             move_name: None,
         });
     }
@@ -3968,6 +3969,7 @@ fn compare_self_preserves_pending_intermediate_and_trailing_section_revisions() 
         kind: RevisionKind::Format,
         author: "Reviewer".into(),
         date: "2026-01-01T00:00:00Z".into(),
+        date_utc: None,
         move_name: None,
     });
     let mut a = Paragraph::with_text("A", CharProps::default());
@@ -4194,6 +4196,7 @@ fn ordinary_marked_blanks_survive_at_story_cell_end_and_before_tables() {
         kind: if is_del { RevisionKind::Delete } else { RevisionKind::Insert },
         author: "Tester".into(),
         date: "2026-01-01T00:00:00Z".into(),
+        date_utc: None,
         move_name: None,
     };
 
@@ -4347,7 +4350,7 @@ fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
     {
         let mut doc = Document::new();
         doc.body.clear();
-        doc.revisions.push(Revision { kind: RevisionKind::Insert, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), move_name: None });
+        doc.revisions.push(Revision { kind: RevisionKind::Insert, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), date_utc: None, move_name: None });
         let (kh, kf) = populate(&mut doc, "Keep");
         let mut blank = Paragraph::new();
         blank.mark.ins = Some(0);
@@ -4376,7 +4379,7 @@ fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
     for (name, at_end) in [("before table", false), ("at body end", true)] {
         let mut doc = Document::new();
         doc.body.clear();
-        doc.revisions.push(Revision { kind: RevisionKind::Delete, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), move_name: None });
+        doc.revisions.push(Revision { kind: RevisionKind::Delete, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), date_utc: None, move_name: None });
         let (kh, kf) = populate(&mut doc, "Keep");
         let mut blank = Paragraph::new();
         blank.mark.del = Some(0);
@@ -4404,7 +4407,7 @@ fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
     {
         let mut doc = Document::new();
         doc.body.clear();
-        doc.revisions.push(Revision { kind: RevisionKind::Delete, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), move_name: None });
+        doc.revisions.push(Revision { kind: RevisionKind::Delete, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), date_utc: None, move_name: None });
         let (kh, kf) = populate(&mut doc, "Keep");
         let mut e = Paragraph::with_text("E", CharProps::default());
         e.section = Some(Box::new(SectionProps { headers: kh, footers: kf, ..Default::default() }));
