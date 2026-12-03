@@ -405,8 +405,8 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             app.canvas.focus_page(ctx);
             ok(json!({}))
         }
-        // The root's close goes through the close guard, as the OS button's does.
-        "ui.closeWindow" => ok(json!({"requested": WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close)})),
+        // Close the active window through the same guard as its OS close button.
+        "ui.closeWindow" => ok(json!({"requested": WindowHost::of(ctx).act(app.active_viewport(), WindowAction::Close)})),
         "ui.clipboard" => clipboard(ctx, p),
         "ui.replayAt" => {
             let Some(at) = p.get("at").and_then(Value::as_f64) else { return err("missing `at`") };
