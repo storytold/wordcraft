@@ -13,6 +13,14 @@ draws the document itself, so there it stays as it is. The mechanism comes
 from the prototype in storytold/craft-libs#584; the framework docs (`docs/craft-framework.md` in
 craft-libs) will carry it.
 
+## Amendment 2026-12-03: X11 keeps a visible root
+
+On X11, XWayland and BSD on X11, egui's windowless root (`RootViewportMode::Windowless`, storytold/egui#91)
+returns `UnsupportedConfiguration`. There WordCraft falls back to the visible windowed root. The close
+rules in [the spec](../specs/multi-window-close.md) still apply: the window the user closes is the one that
+goes, and nothing adopts another document. Revisit when egui supports the windowless root on X11 (asked of
+Skylar, 2026-12-03).
+
 ## Considered options
 
 - **Root takes over another document** (the old behaviour): no framework change, but it is the reported bug,
