@@ -305,7 +305,16 @@ pub(crate) fn greyed_out(s: &Session, id: &str, facts: impl FnOnce() -> Facts) -
         }
     }
     let comment_ok = id.starts_with("review.") && (id.contains("Comment") || id == "review.reply");
-    let tracked = matches!(id, "review.accept" | "review.reject" | "review.acceptAll" | "review.rejectAll" | "review.trackChanges");
+    let tracked = matches!(
+        id,
+        "review.accept"
+            | "review.reject"
+            | "review.acceptAndNext"
+            | "review.rejectAndNext"
+            | "review.acceptAll"
+            | "review.rejectAll"
+            | "review.trackChanges"
+    );
     match mode {
         "readOnly" => (!facts().exceptions).then_some("the document is protected (read only)"),
         "forms" => (facts().fillable == 0).then_some("the document is protected (read only)"),
