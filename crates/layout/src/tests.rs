@@ -26,6 +26,7 @@ mod pages;
 mod styleref;
 mod table_contact;
 mod table_first_line;
+mod text_alignment;
 mod textbox;
 mod times_twin_fallback;
 mod vertical;
