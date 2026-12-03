@@ -89,9 +89,14 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         formatting: p::bool(v, "formatting").unwrap_or(true),
         characters: matches!(level, "character" | "char"),
     };
-    let compare_headers_footers = p::bool(v, "headersFooters").unwrap_or(true);
+    // A plain-text revised side carries no headers or footers of its own, so keep the original's
+    // intact instead of marking every header and footer deleted against an empty body document.
+    let compare_headers_footers = !plain_revised && p::bool(v, "headersFooters").unwrap_or(true);
     let compare_notes = p::bool(v, "footnotes").unwrap_or(true);
     let mut not_honoured: Vec<&str> = ["moves", "comments", "textBoxes", "fields"].into_iter().filter(|k| v.get(*k).is_some()).collect();
+    if plain_revised && p::bool(v, "headersFooters") == Some(true) {
+        not_honoured.push("headersFooters");
+    }
     let author = p::str(v, "author").map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).unwrap_or_else(|| s.author.clone());
     let date = crate::cmd::now_iso();
     let orig_sec_pairs = s.doc.sections();

@@ -5445,6 +5445,36 @@ fn compare_reject_by_selection_one_by_one_restores_flags() {
     assert!(s.doc.settings.even_odd_headers, "even_odd_headers restored after rejecting last change by selection");
 }
 
+/// #5837 / #8129: comparing against plain `"text"` has no revised headers/footers, so existing
+/// headers, footers, and layout flags are kept intact instead of being marked deleted.
+#[test]
+fn compare_text_preserves_existing_headers_and_footers() {
+    let make_doc = || {
+        let mut s = Session::new(Document::from_text("Original body."));
+        s.run("insert.header", &json!({"text": "Kept Header"})).unwrap();
+        s.run("insert.footer", &json!({"text": "Kept Footer"})).unwrap();
+        s.doc.last_section.title_page = true;
+        s.doc.settings.even_odd_headers = true;
+        s
+    };
+
+    let mut s = make_doc();
+    let res = s.run("review.compare", &json!({"text": "Revised body."})).unwrap();
+    assert!(s.doc.last_section.title_page);
+    assert!(s.doc.settings.even_odd_headers);
+    assert!(!res["notHonoured"].as_array().unwrap().contains(&json!("headersFooters")));
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let hdr_id = s.doc.last_section.headers.default.expect("default header preserved");
+    let ftr_id = s.doc.last_section.footers.default.expect("default footer preserved");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(hdr_id)), "Kept Header");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(ftr_id)), "Kept Footer");
+
+    let mut s2 = make_doc();
+    let res2 = s2.run("review.compare", &json!({"text": "Revised body.", "headersFooters": true})).unwrap();
+    assert!(res2["notHonoured"].as_array().unwrap().contains(&json!("headersFooters")));
+    assert_eq!(s2.doc.plain_text(StoryRef::Part(s2.doc.last_section.headers.default.unwrap())), "Kept Header");
+}
+
 /// #3518: every run and paragraph mark of a story, as (story, path, lang, noProof) rows.
 fn proofing_rows(s: &Session) -> Vec<(StoryRef, Option<String>, Option<bool>)> {
     let stories = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
