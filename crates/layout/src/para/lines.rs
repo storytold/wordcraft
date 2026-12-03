@@ -14,6 +14,9 @@ const MIN_LINE_WIDTH: f32 = 1.0;
 struct Breaker<'e> {
     level: Option<&'e Level>,
     rp: wordcraft_doc::resolve::ResolvedPara,
+    /// The space before the paragraph that the flow laid out above it, which a Top-and-Bottom
+    /// object in it is laid out again below (see [`ParaEnv::space_before`]).
+    space_before: f32,
     mark_style: u32,
     exclusions: &'e [Exclusion],
     n: usize,
@@ -211,6 +214,7 @@ impl<'e> Breaker<'e> {
             // Exact spacing fixes the table-contact boundary even when the mark has other metrics.
             // Keep the existing estimate for shapes and for non-exact spacing.
             table_h: if let LineSpacing::Exactly(h) = rp.line_spacing { h } else { est_h },
+            space_before: env.space_before,
             rp,
             first_x0: None,
             hcache: Vec::new(),
@@ -247,12 +251,13 @@ impl<'e> Breaker<'e> {
         loop {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
-            // its first line) is a block the first line must start below, with the space before
+            // its first line) is a block the first line must start below, with that space before
             // laid out again under it (#7143). Exclusions are relative to the first line, so look
-            // `before` above it too; objects still further up (the previous paragraph's space
-            // after) fall outside this band and take no room.
-            if self.first && self.rp.space_before > 0.0 {
-                let before = self.rp.space_before.max(0.0);
+            // `space_before` above it too: the space the flow actually laid out, so an object
+            // above a gap that collapsing, contextual spacing or a page top removed takes no
+            // room, while the part of a merged gap that was laid out still does.
+            if self.first && self.space_before > 0.0 {
+                let before = self.space_before;
                 let row = (self.top - before, self.est_h + before, self.table_h);
                 if let Some(below) = self
                     .exclusions

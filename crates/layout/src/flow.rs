@@ -155,6 +155,10 @@ struct Flow<'a> {
     label: Option<(String, Level)>,
     /// Where it was expected to start; floats anchored here are placed again if it starts elsewhere.
     guess: f32,
+    /// The space before it that its layout (`pl`) was broken with: the declared space before
+    /// until the flow settles what it really lays out, then that, so a later relay keeps a
+    /// Top-and-Bottom object in it pushing the first line to the same place.
+    space_applied: f32,
     excl_mark: usize,
     /// Where its automatic equation numbers start: each layout of it again counts from here.
     eq_start: u32,
@@ -207,6 +211,7 @@ impl<'a> Flow<'a> {
             width,
             label,
             guess,
+            space_applied: space_before,
             excl_mark,
             eq_start,
             float_rects,
@@ -243,13 +248,14 @@ impl<'a> Flow<'a> {
         });
         (self.float_rects, self.pl, self.rel) = (rects, pl, rel);
         self.late = LateFloats::new(&late);
+        self.space_applied = before;
         (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
     }
 
     /// Lay the paragraph out again around the wrap areas `rel`, with its fields on their pages.
     fn relay(&mut self, ctx: &mut Ctx, rel: &[para::Exclusion]) -> Arc<ParaLayout> {
-        let (p, width, eq_start, label) = (self.p, self.laid_width, self.eq_start, &self.label);
-        with_page_map(ctx, &mut self.page_map, |ctx| again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, rel, label.clone())))
+        let (p, width, eq_start, label, space_before) = (self.p, self.laid_width, self.eq_start, &self.label, self.space_applied);
+        with_page_map(ctx, &mut self.page_map, |ctx| again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, rel, space_before, label.clone())))
     }
 
     /// The space before the paragraph, after the one between it and the previous paragraph is
@@ -641,6 +647,7 @@ impl<'a> Flow<'a> {
             (self.float_rects, self.pl, self.rel) = (rects, relaid, relaid_rel);
             (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
             self.anchor_y = y0;
+            self.space_applied = 0.0;
             self.l0 = k;
         }
     }
@@ -926,7 +933,7 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
     let width = (pb.col_w() - indent - outline::SYMBOL_W).max(72.0);
     let q = outline::outline_para(ctx.doc, p, o.view.plain);
     ctx.fields.page = pb.number;
-    let pl = ctx.para_labelled(&q, width, None, &[], label);
+    let pl = ctx.para_labelled(&q, width, None, &[], 0.0, label);
     pb.y += pl.rp.space_before.max(0.0);
     let n = pl.lines.len();
     let l1 = if o.view.first_line_only && level >= outline::BODY { n.min(1) } else { n };
@@ -1038,6 +1045,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                         typing_word: None,
                         numeral: ctx.opts.numeral,
                         exclusions: &[],
+                        space_before: 0.0,
                         eq_number: ctx.eq_count,
                         read_line_spacing: if ctx.opts.view == ViewMode::Read { ctx.opts.read_line_spacing } else { None },
                         grid: ctx.grid,

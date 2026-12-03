@@ -354,6 +354,7 @@ mod label_spacing_tests {
             field_codes: false,
             grid: Grid::default(),
             exclusions: &[],
+            space_before: 0.0,
             eq_number: 0,
             numeral: crate::NumeralMode::default(),
             read_line_spacing: None,

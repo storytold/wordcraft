@@ -529,7 +529,7 @@ fn anchor_floats_but(
         }
     }
     let rel = rel_exclusions(&body_wraps(ctx, pb), col_x, y0);
-    let pl = ctx.para_labelled(p, width, None, &rel, label.clone());
+    let pl = ctx.para_labelled(p, width, None, &rel, before, label.clone());
     (rects, pl, rel)
 }
 

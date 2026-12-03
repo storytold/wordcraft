@@ -6965,6 +6965,143 @@ fn paragraph_drops_below_an_object_in_its_space_before() {
     assert!((top - plain).abs() < 0.01, "in space after: probe first line {top} must not move from {plain}");
 }
 
+/// #7143, #7276 follow-up: only the space before that is really laid out above a paragraph can
+/// hold a Top-and-Bottom object. Space before removed by collapsing against the paragraph above,
+/// by same-style contextual spacing, or at the top of a page takes no room, so a rule there must
+/// not push the paragraph down. The part of the gap that *is* applied still counts.
+#[test]
+fn top_and_bottom_float_in_space_before_not_laid_out_takes_no_room() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const RULE_H: f32 = 1.0;
+
+    // Paragraph 1's space before and paragraph 0's space after make the gap between them, which
+    // Word merges. Exact 14 pt lines keep the geometry steady. Paragraph 1's own contextual
+    // spacing (or its page break) can remove the space before, leaving paragraph 0's after.
+    let document = |after: f32, before: f32, contextual: bool, page_break: bool| {
+        let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+        for block in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+                p.props.space_before = Some(0.0);
+                p.props.space_after = Some(after);
+                p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+                p.props.contextual_spacing = Some(false);
+            }
+        }
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+            p.props.space_before = Some(before);
+            p.props.contextual_spacing = Some(contextual);
+            p.props.page_break_before = Some(page_break);
+        }
+        d
+    };
+    // The page and top of block `block`'s first line.
+    let top_in = |l: &DocLayout, block: u32| {
+        l.pages.iter().enumerate().find_map(|(pi, page)| {
+            page.items.iter().find_map(|i| match i {
+                Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some((pi, *y)),
+                _ => None,
+            })
+        })
+    };
+    // The rule's bottom is `above` points above the probe's first line; it is anchored in
+    // paragraph `anchor`. Returns the probe's page, its top, and the drawn rules.
+    let lines = |after: f32, before: f32, contextual: bool, page_break: bool, anchor: u32, above: f32| {
+        let plain = lay(&document(after, before, contextual, page_break));
+        let (pi, probe) = top_in(&plain, 1).unwrap();
+        let (_, anchor_top) = top_in(&plain, anchor).unwrap();
+        let mut d = document(after, before, contextual, page_break);
+        let f = Float {
+            wrap: Wrap::TopAndBottom,
+            h_rel: Anchor::Column,
+            v_rel: Anchor::Paragraph,
+            y: probe - above - RULE_H - anchor_top,
+            ..Default::default()
+        };
+        d.insert_object(&Pos::body(anchor as usize, 0), rect_shape(144.0, RULE_H, f), &Default::default()).unwrap();
+        let l = lay(&d);
+        let (page, top) = top_in(&l, 1).unwrap();
+        let rules = shapes(&l.pages[page].items);
+        (page == pi, probe, top, rules)
+    };
+    let mut failures = Vec::new();
+    let mut check = |after: f32, before: f32, contextual: bool, page_break: bool, anchor: u32, above: f32, delta: f32, label: &str| {
+        let (same_page, plain, top, rules) = lines(after, before, contextual, page_break, anchor, above);
+        if !same_page {
+            failures.push(format!("{label}: the probe moved to another page: {rules:?}"));
+        } else if rules.len() != 1 {
+            failures.push(format!("{label}: {} rules drawn, not one: {rules:?}", rules.len()));
+        } else if (top - plain - delta).abs() >= 0.01 {
+            failures.push(format!("{label}: probe first line {top} moved {} from {plain}, expected {delta}", top - plain));
+        }
+    };
+
+    // 12 pt before collapsed against 12 pt after: none of the space before is laid out, so the
+    // rule in that 12 pt space after moves nothing.
+    check(12.0, 12.0, false, false, 0, 6.0, 0.0, "collapsed space before");
+    // 12 pt before against 8 pt after: 4 pt of it is laid out, so a rule ending 2 pt above the
+    // first line passes it to 2 pt below the rule...
+    check(8.0, 12.0, false, false, 0, 2.0, 2.0, "applied part of a merged space before");
+    // ...but the 8 pt collapsed above it still takes no room.
+    check(8.0, 12.0, false, false, 0, 6.0, 0.0, "collapsed part of a merged space before");
+    // A rule reaching into the first line below a collapsed space before takes the line below it
+    // with no space (none was laid out above), not with the whole declared 12 pt.
+    check(12.0, 12.0, false, false, 0, -6.0, 6.0, "line under a rule with the space before collapsed");
+    // The same when part of the gap is laid out: the line goes under the rule plus those 4 pt.
+    check(8.0, 12.0, false, false, 0, -2.0, 6.0, "line under a rule with part of the space before applied");
+    // Contextual spacing removes paragraph 1's space before; paragraph 0's after remains.
+    check(12.0, 12.0, true, false, 0, 6.0, 0.0, "contextual space before");
+    // At the top of a page (a page break before) the space before is suppressed.
+    check(0.0, 12.0, false, true, 1, 6.0, 0.0, "space before at a page top");
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+/// #7276 follow-up: a paragraph moved whole to the next page by Keep lines together lays out no
+/// space before there, so a Top-and-Bottom object at its top takes only its own height above the
+/// first line, not the space before it declares.
+#[test]
+fn moved_kept_paragraph_lays_out_no_space_before_under_an_object_at_its_top() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    // 53 lines of 12 pt leave one line of the 648 pt body, too little for the kept paragraph.
+    const FILL: usize = 53;
+    const RULE_H: f32 = 2.0;
+
+    let text = format!("{}word {}", "x\n".repeat(FILL), "word ".repeat(40));
+    let mut d = Document::from_text(&text);
+    for i in 0..=FILL {
+        let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(12.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+        p.props.widow_control = Some(false);
+    }
+    let probe = d.para_mut(StoryRef::Body, &Path::top(FILL)).unwrap();
+    probe.props.keep_lines = Some(true);
+    probe.props.space_before = Some(12.0);
+    let f = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() };
+    d.insert_object(&Pos::body(FILL, 0), rect_shape(144.0, RULE_H, f), &Default::default()).unwrap();
+
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "the filler keeps the kept paragraph off page 1");
+    let top = l.pages[1]
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [FILL as u32] => Some(*y),
+            _ => None,
+        })
+        .expect("the kept paragraph starts page 2");
+    let rules = shapes(&l.pages[1].items);
+    assert_eq!(rules.len(), 1, "the rule is drawn with the paragraph: {rules:?}");
+    let bottom = rules[0].bottom();
+    assert!((top - bottom).abs() < 0.01, "the first line {top} starts at the rule's bottom {bottom}, with no space before laid out above it");
+}
+
 #[test]
 fn float_follows_its_paragraph_to_the_next_page() {
     crate::test_fonts();
