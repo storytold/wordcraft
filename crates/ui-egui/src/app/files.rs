@@ -545,6 +545,10 @@ impl WordApp {
             return Ok(json!({"closed": true, "window": true}));
         }
         if params.get("save").and_then(Value::as_bool) == Some(true) {
+            // A comment still being typed refuses before anything is written.
+            if let Some(e) = crate::control::close_refused(self, "file.close", params) {
+                return Err(e.into());
+            }
             // Automation's `save: true`: write the document, then close it. Never a prompt (spec rule 8).
             if let Some(pending) = self.save_for_close()? {
                 return Ok(pending);
@@ -596,6 +600,7 @@ impl WordApp {
         }
         match self.save_for_prompt()? {
             PromptSave::Saved => Ok(None),
+            // lean: only the browser picker saves later and it has no control channel, so the close is not resumed.
             PromptSave::Later => Ok(Some(json!({"pending": "save"}))),
             PromptSave::NotSaved => Err("the document was not saved, so it stays open".into()),
         }

@@ -81,8 +81,13 @@ pub(crate) fn close_refused(app: &WordApp, id: &str, params: &Value) -> Option<&
     // The document the command closes: `file.close` the shown one, `file.closeDocument` the one
     // its `id` names (the active one by default) (#3274).
     let target = match id {
-        // `save: true` is saved, then closed, by `file.close` itself (spec rule 8).
-        "file.close" if params.get("save").and_then(Value::as_bool) == Some(true) => return None,
+        // `save: true` is saved, then closed, by `file.close` itself (spec rule 8); a comment
+        // still being typed is not saved by that, so it still refuses.
+        "file.close" if params.get("save").and_then(Value::as_bool) == Some(true) => {
+            let force = params.get("force").and_then(Value::as_bool) == Some(true);
+            let target = app.session.document_id();
+            return (!force && app.document_has_comment_drafts(target)).then_some(COMMENT_UNSAVED);
+        }
         "file.close" => app.session.document_id(),
         "file.closeDocument" => match params.get("id") {
             None | Some(Value::Null) => app.session.document_id(),

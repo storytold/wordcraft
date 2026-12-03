@@ -1170,7 +1170,8 @@ fn ui_closewindow_closes_the_active_window_or_the_one_named() {
     assert_eq!(ctl(&mut a, &rig, "ui.closeWindow", json!({"window": 9999}))["ok"], false);
 }
 
-/// Spec rule 3: clicking another window while the Save prompt is up brings the prompt back.
+/// Spec rule 3: clicking another window while the Save prompt is up brings the prompt back
+/// (existing focus handling already does; this pins it).
 #[test]
 fn clicking_another_window_while_a_prompt_is_up_raises_the_prompt() {
     let mut rig = Rig::new();
