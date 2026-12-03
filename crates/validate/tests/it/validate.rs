@@ -7157,6 +7157,26 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 format!(r#"<mc:AlternateContent><mc:Choice Requires="">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
             ),
             (
+                // Malformed non-NCName Requires prefix (`1w` begins with a digit): must remain
+                // Unresolved even when the lenient XML resolver binds `xmlns:1w` to an allowlisted URI.
+                "malformed non-NCName Requires prefix (1w) bound to allowlisted URI in Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice xmlns:1w="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="1w">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "Fallback bad behind malformed non-NCName Requires prefix (1w) bound to allowlisted URI",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice xmlns:1w="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="1w">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "mixed allowlisted + malformed non-NCName Requires prefix (wps 1w) in Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice xmlns:1w="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="wps 1w">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
                 "nested: unresolved outer Fallback and unresolved inner Fallback",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#

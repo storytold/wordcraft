@@ -557,13 +557,15 @@ conditions hold:
      pending, it establishes selection: its geometry grades as selected, and
      every later branch is definitively unselected.
    - **Unresolved `Choice`**: any `Requires` prefix resolves to an unlisted URI,
-     fails to resolve (undeclared, malformed, or entity-obscured), or `Requires`
-     is empty or entity-obscured. Encountered while no selection is established,
-     it makes selection uncertain from that point on: its own geometry and every
-     later branch (including a later Supported `Choice` and `mc:Fallback`) grade
-     `Warning` / `MsDocumented`. Uncertainty is forward-only — it never reaches
-     back to branches already graded (`s1`). Encountered after selection is
-     established, an Unresolved `Choice` is simply unselected content.
+     is malformed (not a valid XML 1.0 `NCName`, e.g. beginning with a digit,
+     even if a lenient resolver binds it), fails to resolve (undeclared or
+     entity-obscured), or `Requires` is empty or entity-obscured. Encountered
+     while no selection is established, it makes selection uncertain from that
+     point on: its own geometry and every later branch (including a later
+     Supported `Choice` and `mc:Fallback`) grade `Warning` / `MsDocumented`.
+     Uncertainty is forward-only — it never reaches back to branches already
+     graded (`s1`). Encountered after selection is established, an Unresolved
+     `Choice` is simply unselected content.
    - **Unsupported `Choice`**: reserved for capabilities a Word measurement
      proves Word rejects without confounding MCE rejection; currently
      unpopulated (no capability is populated by inference).

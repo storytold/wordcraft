@@ -463,13 +463,13 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// operative/selected only when encountered before any `Choice` (including
 /// choice-less blocks).
 /// Error requires ALL of: Transitional part profile (root namespace resolved to
-/// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
+/// a non-Strict URI), Supported-selected branch at every enclosing level (bare
 /// drawing, Supported `mc:Choice`, or `mc:Fallback` before any `Choice`, with
-/// `Requires` evaluated against a closed exact-URI allowlist of Word MCE
-/// capabilities including `w` and `wps`) + measured fractional geometry (raw
-/// XML attribute values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an
-/// `i64`-representable whole part in `a:arcTo` `wR`/`hR` in Transitional or
-/// Strict DrawingML namespace).
+/// `Requires` prefixes validated as XML 1.0 `NCName`s and evaluated against a
+/// closed exact-URI allowlist of Word MCE capabilities including `w` and `wps`),
+/// and measured fractional geometry (raw XML attribute values matching
+/// `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole part in
+/// `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
 /// Every other invalid geometry finding is graded Warning via
 /// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
 /// Strict parts, definitively unselected enclosing `mc:AlternateContent`
@@ -478,10 +478,11 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// reserved for unresolved `AlternateContent` selection (including an
 /// Unresolved `Choice` before selection, any branch following it, or an
 /// `mc:Fallback` after only non-selected `Choice`s) in a non-Strict part with
-/// no definitively unselected enclosing branch. Unmeasured sibling attributes and unmeasured invalid lexical classes (`+`-prefixed
-/// fractions, non-space padding, entity/character-reference encodings, exponent
-/// forms, leading/trailing dots, empty/whitespace-only, out-of-schema-range
-/// integers, or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
+/// no definitively unselected enclosing branch. Unmeasured sibling attributes
+/// and unmeasured invalid lexical classes (`+`-prefixed fractions, non-space
+/// padding, entity/character-reference encodings, exponent forms,
+/// leading/trailing dots, empty/whitespace-only, out-of-schema-range integers,
+/// or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
