@@ -28,6 +28,27 @@ use wordcraft_doc::Document;
 /// (`wordcraft_docx::package::MAX_ENTRIES`); checked before `zip` parses them (#3660).
 pub const MAX_ZIP_ENTRIES: u64 = 20_000;
 
+/// The document as the shared model the format crates read and write.
+///
+/// A conversion that fails is an error, never an empty document or an empty file: the caller
+/// says so instead of writing a file with nothing in it.
+pub(crate) fn to_shared(doc: &Document) -> Result<craft_wordmodel::Document, String> {
+    wordcraft_docx::to_shared_model(doc).map_err(|e| e.to_string())
+}
+
+/// The shared model as the app's document model. A conversion that fails is an error, never
+/// an empty document.
+pub(crate) fn from_shared(shared: craft_wordmodel::Document) -> Result<Document, String> {
+    wordcraft_docx::from_shared_model(shared).map_err(|e| e.to_string())
+}
+
+/// The page a file that gives no page size starts on, as the shared model.
+pub(crate) fn shared_section(page: &wordcraft_doc::SectionProps) -> Result<craft_wordmodel::SectionProps, String> {
+    let mut d = Document::new();
+    d.last_section = page.clone();
+    Ok(to_shared(&d)?.last_section)
+}
+
 /// Extensions this crate handles.
 pub const EXTENSIONS: &[&str] =
     &["txt", "text", "md", "markdown", "html", "htm", "xhtml", "mht", "mhtml", "rtf", "odt", "ott", "fodt", "tex", "latex", "ltx"];
@@ -35,15 +56,15 @@ pub const EXTENSIONS: &[&str] =
 /// Import `bytes` in the format named by `ext` (no dot, any case). `None` = not our format.
 pub fn import(ext: &str, bytes: &[u8]) -> Option<Result<Document, String>> {
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    let r = match ext.as_str() {
+    let r: Result<Document, String> = match ext.as_str() {
         "txt" | "text" => Ok(txt::import(bytes)),
-        "md" | "markdown" => Ok(markdown::import(&txt::decode(bytes))),
-        "html" | "htm" | "xhtml" => Ok(html::import_page(&html::decode(bytes), &|_| None)),
-        "mht" | "mhtml" => Ok(mht::import(bytes)),
+        "md" | "markdown" => markdown::import(&txt::decode(bytes)),
+        "html" | "htm" | "xhtml" => html::import_page(&html::decode(bytes), &|_| None),
+        "mht" | "mhtml" => mht::import(bytes),
         "rtf" => rtf::import(bytes),
         "odt" | "ott" => odt::import(bytes),
         "fodt" => odt::import_flat(bytes),
-        "tex" | "latex" | "ltx" => Ok(latex::import(bytes)),
+        "tex" | "latex" | "ltx" => latex::import(bytes),
         _ => return None,
     };
     Some(r.map(|mut d| {
@@ -57,33 +78,36 @@ pub fn import(ext: &str, bytes: &[u8]) -> Option<Result<Document, String>> {
 /// formats keep the page their file gives.
 pub fn import_on(ext: &str, bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Option<Result<Document, String>> {
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    let mut doc = match ext.as_str() {
+    let mut doc: Result<Document, String> = match ext.as_str() {
         "odt" | "ott" => return Some(odt::import_on(bytes, page)),
         "fodt" => return Some(odt::import_flat_on(bytes, page)),
-        "txt" | "text" => txt::import_on(bytes, page),
+        "txt" | "text" => Ok(txt::import_on(bytes, page)),
         "md" | "markdown" => markdown::import_on(&txt::decode(bytes), page),
         "html" | "htm" | "xhtml" => html::import_on(&html::decode(bytes), &|_| None, page),
         "mht" | "mhtml" => mht::import_on(bytes, page),
         _ => return import(&ext, bytes),
     };
-    doc.ensure_nonempty();
-    Some(Ok(doc))
+    if let Ok(d) = doc.as_mut() {
+        d.ensure_nonempty();
+    }
+    Some(doc)
 }
 
 /// Export `doc` in the format named by `ext`. `None` = not our format.
 pub fn export(ext: &str, doc: &Document) -> Option<Result<Vec<u8>, String>> {
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    Some(match ext.as_str() {
+    let out: Result<Vec<u8>, String> = match ext.as_str() {
         "txt" | "text" => Ok(txt::export(doc)),
-        "md" | "markdown" => Ok(markdown::export(doc).into_bytes()),
-        "html" | "htm" | "xhtml" => Ok(html::export(doc).into_bytes()),
-        "rtf" => Ok(rtf::export(doc).into_bytes()),
+        "md" | "markdown" => markdown::export(doc).map(String::into_bytes),
+        "html" | "htm" | "xhtml" => html::export(doc).map(String::into_bytes),
+        "rtf" => rtf::export(doc).map(String::into_bytes),
         "odt" => odt::export(doc),
         "ott" => odt::export_template(doc),
         "fodt" => odt::export_flat(doc),
-        "tex" | "latex" | "ltx" => Ok(latex::export(doc).into_bytes()),
+        "tex" | "latex" | "ltx" => latex::export(doc).map(String::into_bytes),
         _ => return None,
-    })
+    };
+    Some(out)
 }
 
 /// How [`export_with`] writes a copy.
