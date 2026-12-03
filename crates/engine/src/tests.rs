@@ -5162,6 +5162,48 @@ fn no_markup_view_lays_out_the_final_text() {
 }
 
 #[test]
+fn horizontal_caret_skips_hidden_tracked_deletions() {
+    let mut s = s();
+    let text = "Aé🧪ZUVΩT";
+    let before = Pos::body(0, "A".len());
+    let between = Pos::body(0, "Aé".len());
+    let after = Pos::body(0, "Aé🧪".len());
+    let far_start = Pos::body(0, "Aé🧪ZUV".len());
+    let far_end = Pos::body(0, "Aé🧪ZUVΩ".len());
+    run(&mut s, "document.setText", json!({"text": text}));
+    // Keep the adjacent deleted characters in separate formatting runs.
+    s.doc.format_range(&before, &between, &|c| c.bold = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "é🧪"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "Ω"}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.doc.para_at(&before).unwrap().deleted_ranges(), [before.off..between.off, between.off..after.off, far_start.off..far_end.off]);
+
+    s.sel = crate::Selection::caret(before.clone());
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé".len()), "visible markup still has ordinary caret stops");
+
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    s.sel = crate::Selection::caret(before.clone());
+    run(&mut s, "caret.right", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, before);
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪Z".len()), "Right crosses the next visible character in one step");
+
+    s.sel = crate::Selection::caret(after);
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Left crosses the previous visible character in one step");
+    assert!(s.sel.is_collapsed());
+
+    s.sel = crate::Selection::caret(Pos::body(0, "Aé🧪Z".len()));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "a distant deletion does not change a visible stop");
+    s.sel = crate::Selection::caret(far_end);
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "Left also skips the later deletion");
+}
+
+#[test]
 fn replace_all_is_tracked() {
     let mut s = s();
     let original = "We walked towards the light, then towards home.";
