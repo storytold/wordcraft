@@ -1,3 +1,4 @@
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 use super::*;
@@ -116,6 +117,62 @@ fn symbol_dialog_inserts_with_its_font() {
     // (normal text) inserts without a font.
     f.font.clear();
     assert_eq!(f.params().unwrap(), json!({"char": "\u{2665}"}));
+}
+
+/// #7326: Recently used symbols and Symbols map use compact tile sizing so the dialog
+/// fits comfortably within default window bounds without vertical overflow.
+#[test]
+fn symbol_dialog_uses_compact_tile_grids() {
+    let mut a = app();
+    remember_symbol(&mut a, "©", "DejaVu Sans");
+    let mut h = testing::harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "the symbol dialog is open");
+    let dialog = h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Symbol").rect();
+    assert!(dialog.height() <= 900.0, "complete dialog should fit within default desktop viewport: {}", dialog.height());
+    assert!(dialog.max.y <= 900.0, "complete dialog should not overflow viewport bottom: {}", dialog.max.y);
+    let symbols = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Symbols").rect();
+    assert!(symbols.height() < 500.0, "symbols grid should be compact: {}", symbols.height());
+    let recent = h.get_by_role_and_label(egui::accesskit::Role::ListBox, "Recently used symbols:").rect();
+    assert!(recent.height() < 80.0, "recently used symbols row should be compact: {}", recent.height());
+}
+
+fn h_recent(a: &mut WordApp) {
+    remember_symbol(a, "©", "DejaVu Sans");
+}
+
+/// #7972: the Symbols map shows rows of characters (not one strip), with the Recently used heading
+/// and the note that the code is Unicode hex.
+#[test]
+fn symbol_dialog_shows_the_map_in_rows() {
+    use egui::accesskit::Role;
+    let mut a = app();
+    h_recent(&mut a);
+    let mut h = testing::harness(a);
+    crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("Recently used symbols:").count(), 1, "the heading is the row's one name");
+    h.get_by_role_and_label(Role::ListBox, "Recently used symbols:");
+    let map = h.get_by_role_and_label(Role::ListBox, "Symbols").rect();
+    let tile = h.query_all_by_label("A").map(|n| n.rect()).find(|r| map.contains_rect(*r)).expect("a tile in the map");
+    assert!(map.height() > 3.0 * tile.height(), "the map is several rows tall: {} vs a tile {}", map.height(), tile.height());
+    h.get_by_label("from Unicode (hex)");
+}
+
+/// #7973: Insert Diagram offers every layout in its grid, not the first row of three.
+#[test]
+fn insert_diagram_dialog_shows_every_layout() {
+    use egui::accesskit::Role;
+    let mut h = testing::harness(app());
+    crate::dialogs::open(h.state_mut(), "insertSmartArt", &json!({})).expect("the dialog opens");
+    // The tiles' heights settle over a few passes.
+    h.run_steps(10);
+    let grid = h.get_by_role_and_label(Role::ListBox, "Layouts").rect();
+    for layout in wordcraft_doc::smart_art::SmartArtLayout::ALL {
+        let shown = h.query_all_by_label(layout.label()).any(|n| grid.contains(n.rect().center()));
+        assert!(shown, "{} is shown in the grid", layout.label());
+    }
 }
 
 /// The Field dialog builds the field code from its options.
@@ -354,4 +411,22 @@ fn date_time_dialog_keeps_open_and_displays_invalid_picture_error() {
     }
     assert!(a.dialog_host.get_dyn(id).is_some(), "the dialog stays open");
     assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "");
+}
+
+/// #4832: Document Information fields are offered and format instructions match the chosen
+/// format.
+#[test]
+fn field_dialog_lists_the_document_information_fields() {
+    let listed: Vec<&str> = FIELDS.iter().filter(|(_, cat, _)| *cat == "Document Information").map(|(n, _, _)| *n).collect();
+    for name in ["COMMENTS", "KEYWORDS", "LASTSAVEDBY", "NUMCHARS", "REVNUM", "SUBJECT"] {
+        assert!(listed.contains(&name), "{name} in {listed:?}");
+    }
+    let a = app();
+    let mut f = FieldForm::new(&a);
+    f.select("REVNUM");
+    f.number_format = "ROMAN".into();
+    f.preserve = false;
+    assert_eq!(f.instruction(), r"REVNUM \* ROMAN");
+    f.select("SUBJECT");
+    assert_eq!(f.instruction(), "SUBJECT");
 }

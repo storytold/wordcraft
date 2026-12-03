@@ -11,7 +11,7 @@ use wordcraft_engine::Session;
 
 use crate::{Services, WordApp};
 
-/// The window kit with the root and one child viewport: what each reports about itself and
+/// The window kit with the root and child viewports: what each reports about itself and
 /// what the frames sent and drew.
 struct Rig {
     kit: Kit,
@@ -23,22 +23,23 @@ struct Rig {
     commands: Vec<(ViewportId, ViewportCommand)>,
     /// The viewports that drew in the last frame, in order.
     drawn: Vec<ViewportId>,
+    /// How the viewports asked to open their windows in every frame so far.
+    builders: Vec<egui::ViewportBuilder>,
 }
 
 impl Rig {
     fn new() -> Rig {
-        Rig { kit: Kit::new(), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new() }
+        Rig { kit: Kit::new(), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
     }
 
     fn ctx(&self) -> egui::Context {
         self.kit.ctx.clone()
     }
 
-    /// The facts of the root (`child` false) or of the kit's one child, which the kit reports for whichever child
-    /// viewport the app opens: a request made for any non-root viewport (`close`, `focus`) is the child's.
+    /// Common geometry; child focus and close events are addressed to individual viewports.
     fn info(&self, child: bool) -> ViewportInfo {
         let is_it = |v: &ViewportId| (*v != ViewportId::ROOT) == child;
-        let events = if self.closing.iter().any(is_it) { vec![ViewportEvent::Close] } else { Vec::new() };
+        let events = if !child && self.closing.contains(&ViewportId::ROOT) { vec![ViewportEvent::Close] } else { Vec::new() };
         // The window host reads a window's facts (focus included) only once it has reported its inner rect.
         let size = if child { egui::vec2(400.0, 300.0) } else { egui::vec2(800.0, 600.0) };
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -48,8 +49,13 @@ impl Rig {
     /// One frame of every window.
     fn frame(&mut self, a: &mut WordApp) {
         self.kit.root_info(self.info(false));
-        // The kit has one child, whichever viewport the app opens it in.
         self.kit.child_info(self.info(true));
+        if let Some(focused) = self.focused {
+            self.kit.focus(focused);
+        }
+        for &closing in self.closing.iter().filter(|&&id| id != ViewportId::ROOT) {
+            self.kit.close(closing);
+        }
         // PLAN: assumed `embed::before_input(ctx, |out| app.frame_input(out))` (sh.A2) from app-hub.
         craft::ui::shell::embed::before_input(&self.kit.ctx, |out| a.frame_input(out));
         let out = self.kit.frame(Vec::new(), Vec::new(), |ui| {
@@ -58,9 +64,17 @@ impl Rig {
             craft::ui::shell::embed::logic(ui.ctx(), || a.close_decision());
             a.ui(ui);
         });
+        self.builders.extend(out.builders.into_iter().map(|(_, b)| b));
         self.commands = out.commands;
         self.drawn = out.trees.iter().map(|(v, _)| *v).collect();
         self.closing.clear();
+        // A native Close command asks the OS for a close event; the kit records commands
+        // without echoing them. Deliver each actual target on the following frame.
+        for (viewport, command) in &self.commands {
+            if *command == ViewportCommand::Close && !self.closing.contains(viewport) {
+                self.closing.push(*viewport);
+            }
+        }
     }
 
     fn frames(&mut self, a: &mut WordApp, n: usize) {
@@ -92,6 +106,438 @@ fn app(text: &str) -> WordApp {
 
 fn text(a: &WordApp) -> String {
     a.session.doc.plain_text(StoryRef::Body).trim().to_string()
+}
+
+#[test]
+fn closing_a_shared_document_window_returns_to_its_peer_not_an_unrelated_document() {
+    let mut a = app("Shared draft");
+    let doc = a.session.document_id();
+    let peer = a.windows.shown();
+    a.new_window();
+    let closing = a.windows.shown();
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Other draft"})).unwrap();
+    let other = a.session.document_id();
+    a.show_window(closing);
+    a.close_window(closing);
+    assert_eq!(a.windows.shown(), peer, "the remaining window on this document comes forward");
+    assert_eq!(a.session.document_id(), doc);
+    assert_eq!(text(&a), "Shared draft");
+    assert!(a.session.dirty && a.session.is_open(other));
+    assert_eq!(a.window_count(), 2);
+}
+
+#[test]
+fn a_second_dirty_window_close_keeps_the_first_windows_save_prompt() {
+    let mut a = app("First draft");
+    let first = a.windows.shown();
+    let first_doc = a.session.document_id();
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Second draft"})).unwrap();
+    let second = a.windows.shown();
+    let second_doc = a.session.document_id();
+    a.close_window(first);
+    let original = a.closing.as_ref().unwrap().prompt;
+    a.close_window(second);
+    let close = a.closing.as_ref().unwrap();
+    assert_eq!(close.guard.current(), Some(&first_doc), "a close already asking must not be replaced");
+    assert_eq!(close.prompt, original);
+    a.show_window(first);
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(a.closing.is_none());
+    assert!(a.session.is_open(first_doc) && a.session.is_open(second_doc));
+    a.close_window(second);
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(a.session.is_open(first_doc) && !a.session.is_open(second_doc));
+    assert_eq!(text(&a), "First draft");
+    assert!(a.session.dirty);
+}
+
+#[test]
+fn an_answer_in_a_parked_windows_prompt_is_consumed_without_losing_either_draft() {
+    let mut rig = Rig::new();
+    let mut a = app("First draft");
+    rig.frames(&mut a, 2);
+    let first = a.windows.shown();
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Second draft"})).unwrap();
+    let second = a.windows.shown();
+    a.close_window(first);
+    let id = a.closing.as_ref().unwrap().prompt.unwrap();
+    a.dialog_host.cancel_by_id(&rig.ctx(), id);
+    a.show_window(second);
+    a.pump_close_prompt();
+    assert!(a.closing.is_none(), "the answered prompt must not leave a permanent close hold");
+    assert_eq!(a.windows.shown(), second, "polling a parked prompt preserves the active window");
+    assert_eq!(text(&a), "Second draft");
+    assert!(a.session.dirty);
+    a.show_window(first);
+    assert_eq!(text(&a), "First draft");
+    assert!(a.session.dirty);
+}
+
+#[test]
+fn a_host_without_native_windows_closes_the_document_it_shows() {
+    let mut a = app("Behind");
+    let behind = a.session.document_id();
+    a.ctx = Some(crate::test_harness::context());
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Shown"})).unwrap();
+    let shown = a.session.document_id();
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Hold);
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&shown));
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(!a.session.is_open(shown) && a.session.is_open(behind));
+    assert_eq!(text(&a), "Behind");
+    assert!(a.session.dirty);
+}
+
+#[test]
+fn an_embedded_host_does_not_close_a_cached_child_viewport() {
+    let mut rig = Rig::new();
+    let mut a = app("Behind");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Shown"})).unwrap();
+    let shown = a.session.document_id();
+    rig.frames(&mut a, 2);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    rig.ctx().set_embed_viewports(true);
+    assert_eq!(a.active_viewport(), ViewportId::ROOT, "the embedded document is drawn in the root, not its old OS viewport");
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Hold);
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&shown));
+}
+
+#[test]
+fn control_close_targets_the_active_child_and_preserves_the_root_document() {
+    let mut rig = Rig::new();
+    let mut a = app("Root draft");
+    let root_doc = a.session.document_id();
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Child draft"})).unwrap();
+    let child_doc = a.session.document_id();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT);
+    let (req, _) = ControlRequest::new("ui.closeWindow", json!({}));
+    assert!(matches!(crate::control::handle(&mut a, &rig.ctx(), &req), Reply::Done(_)));
+    rig.frame(&mut a);
+    assert!(rig.sent(child, &ViewportCommand::Close), "the request must reach the active child, not the root");
+    rig.frames(&mut a, 2);
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&child_doc));
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(a.session.is_open(root_doc) && !a.session.is_open(child_doc));
+    assert_eq!(text(&a), "Root draft");
+    assert!(a.session.dirty);
+}
+
+#[test]
+fn native_close_events_address_only_the_requested_one_of_three_documents() {
+    for close_root in [true, false] {
+        let mut rig = Rig::new();
+        let mut a = app("Root");
+        let root = a.session.document_id();
+        rig.frames(&mut a, 2);
+        a.run("file.new", json!({})).unwrap();
+        a.run("text.insert", json!({"text": "First child"})).unwrap();
+        let child_doc = a.session.document_id();
+        rig.frames(&mut a, 2);
+        let child = a.active_viewport();
+        a.run("file.new", json!({})).unwrap();
+        a.run("text.insert", json!({"text": "Other child"})).unwrap();
+        let other = a.session.document_id();
+        rig.frames(&mut a, 2);
+        rig.close(if close_root { ViewportId::ROOT } else { child });
+        rig.frames(&mut a, 2);
+        let target = if close_root { root } else { child_doc };
+        assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&target));
+        a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+        assert!(!a.session.is_open(target));
+        assert!(a.session.is_open(other) && a.session.document_dirty(other));
+        let kept = if close_root { child_doc } else { root };
+        assert!(a.session.is_open(kept) && a.session.document_dirty(kept));
+        assert_eq!(a.window_count(), 2);
+    }
+}
+
+#[test]
+fn replacing_a_guarded_document_does_not_leave_a_permanent_close_hold() {
+    let mut a = app("Replaced draft");
+    a.run("file.close", json!({})).unwrap();
+    a.session.set_document(wordcraft_doc::Document::new());
+    a.sync_document();
+    assert!(a.closing.is_none(), "a guard cannot keep waiting for a document that no longer exists");
+    a.run("text.insert", json!({"text": "Replacement"})).unwrap();
+    a.run("file.close", json!({})).unwrap();
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&a.session.document_id()));
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(a.closing.is_none() && a.session.dirty);
+    assert_eq!(text(&a), "Replacement");
+}
+
+#[test]
+fn a_queued_request_wakes_the_window_that_must_handle_it() {
+    let mut rig = Rig::new();
+    let mut a = app("Root");
+    let root = a.windows.shown();
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let (child_doc, child) = (a.session.document_id(), a.active_viewport());
+    a.show_window(root);
+    let wakes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let callback = wakes.clone();
+    rig.ctx().set_repaint_observer(move |request| callback.lock().unwrap().push(request.viewport_id));
+    assert!(a.queue_for_window(child_doc, &json!({"document": child_doc, "dialog": "print"})));
+    assert!(wakes.lock().unwrap().contains(&child), "an idle child must wake to show its request");
+}
+
+#[test]
+fn a_second_clean_window_close_waits_for_the_original_prompt() {
+    let mut rig = Rig::new();
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    let root_doc = a.session.document_id();
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Child draft"})).unwrap();
+    let child_doc = a.session.document_id();
+    rig.frames(&mut a, 2);
+    a.close_window(a.windows.shown());
+    a.close_window(a.windows.root_key());
+    rig.frames(&mut a, 3);
+    assert_eq!(a.window_count(), 2, "a second close must wait, including an unrelated clean window");
+    assert!(a.session.is_open(root_doc));
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&child_doc));
+    let id = a.closing.as_ref().unwrap().prompt.unwrap();
+    assert!(a.dialog_host.cancel_by_id(&rig.ctx(), id), "the first window still owns an answerable prompt");
+    rig.frame(&mut a);
+    assert!(a.closing.is_none() && a.session.dirty);
+    assert_eq!(text(&a), "Child draft");
+    a.close_window(a.windows.root_key());
+    rig.frames(&mut a, 3);
+    assert_eq!(a.window_count(), 1, "after Cancel the clean window can close normally");
+    assert!(!a.session.is_open(root_doc) && a.session.is_open(child_doc));
+}
+
+fn parked_prompt_answer(answer: craft::quit::CloseAnswer, name: &str, saved_text: &str) {
+    let path = docx_on_disk(name, "First");
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    // Keep the synthetic edit unsaved while the real per-window logic ticks AutoSave.
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("text.insert", json!({"text": " edited"})).unwrap();
+    rig.frames(&mut a, 2);
+    let (first, first_doc) = (a.windows.shown(), a.session.document_id());
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Second draft"})).unwrap();
+    let (second, second_doc) = (a.windows.shown(), a.session.document_id());
+    rig.frames(&mut a, 2);
+    assert!(a.session.document_dirty(first_doc), "the fixture must retain unsaved work before closing");
+    a.close_window(first);
+    rig.frame(&mut a);
+    assert!(a.enter_window(first), "the recorded prompt owner remains open");
+    let id = a.closing.as_ref().unwrap().prompt.unwrap();
+    a.dialog_host.get_mut_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).unwrap().set_answer(answer);
+    assert!(a.dialog_host.confirm_by_id(&rig.ctx(), id));
+    a.show_window(second);
+    rig.frames(&mut a, 3);
+    assert!(a.closing.is_none());
+    assert!(!a.session.is_open(first_doc) && a.session.is_open(second_doc));
+    assert_eq!(text(&a), "Second draft");
+    assert!(a.session.dirty, "the other document must not be marked saved");
+    let mut saved = Session::new(wordcraft_doc::Document::new());
+    saved.run("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(saved.doc.plain_text(StoryRef::Body).trim(), saved_text);
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
+#[test]
+fn save_answers_belong_to_the_prompt_window_even_after_another_window_is_shown() {
+    parked_prompt_answer(craft::quit::CloseAnswer::Save, "guard-owner-save", "First edited");
+}
+
+#[test]
+fn discard_answers_belong_to_the_prompt_window_even_after_another_window_is_shown() {
+    parked_prompt_answer(craft::quit::CloseAnswer::DontSave, "guard-owner-discard", "First");
+}
+
+#[test]
+fn a_programmatic_second_close_waits_for_the_original_prompt() {
+    let mut a = app("Kept draft");
+    let (first, document) = (a.windows.shown(), a.session.document_id());
+    a.run("file.new", json!({})).unwrap();
+    let clean = a.windows.shown();
+    a.close_window(first);
+    let prompt = a.closing.as_ref().unwrap().prompt;
+    a.show_window(clean);
+    let result = a.execute("file.close", json!({})).unwrap();
+    assert_eq!(a.window_count(), 2, "a direct close must wait too, even for a clean document");
+    assert_eq!(result["done"], false);
+    assert_eq!(a.closing.as_ref().unwrap().prompt, prompt);
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&document));
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(a.closing.is_none() && a.session.document_dirty(document));
+    a.show_window(clean);
+    a.execute("file.close", json!({})).unwrap();
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(text(&a), "Kept draft");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RepeatedClose {
+    User,
+    Guard,
+    Direct,
+}
+
+fn repeat_close(a: &mut WordApp, call: RepeatedClose) -> serde_json::Value {
+    match call {
+        RepeatedClose::User => a.run("file.close", json!({})),
+        RepeatedClose::Guard => a.begin_closing(craft::quit::CloseScope::Close, vec![a.session.document_id()], "file.close".into(), json!({})),
+        RepeatedClose::Direct => a.execute("file.close", json!({})),
+    }
+    .unwrap()
+}
+
+fn close_waiting_in_another_window() -> (WordApp, u64, u64, u64) {
+    let mut a = app("Original draft");
+    let (owner, original) = (a.windows.shown(), a.session.document_id());
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Other draft"})).unwrap();
+    let (other, document) = (a.windows.shown(), a.session.document_id());
+    a.close_window(owner);
+    a.show_window(other);
+    (a, original, other, document)
+}
+
+fn assert_stale_close_reports_cancelled(call: RepeatedClose) {
+    let (mut a, original, _, document) = close_waiting_in_another_window();
+    // An external close can arrive before the next frame reconciles the parked prompt.
+    a.session.close_document(original).unwrap();
+    assert!(a.closing.is_some());
+    let result = repeat_close(&mut a, call);
+    assert!(a.closing.is_none(), "{call:?}: the obsolete operation ended");
+    assert_eq!(result["done"], false, "{call:?}: {result}");
+    assert!(result.get("pending").is_none(), "{call:?}: a cancelled operation cannot still be pending: {result}");
+    assert_eq!(a.session.document_id(), document);
+    assert!(a.session.is_open(document) && a.session.dirty, "{call:?}: the unrelated draft stays open and unsaved");
+    assert_eq!(text(&a), "Other draft");
+    let next = a.run("file.close", json!({})).unwrap();
+    assert_eq!(next["pending"], "saveChanges", "{call:?}: a later close can ask normally");
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&document));
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(a.closing.is_none() && a.session.dirty);
+}
+
+#[test]
+fn a_stale_user_close_reports_cancellation_without_closing_the_other_draft() {
+    assert_stale_close_reports_cancelled(RepeatedClose::User);
+}
+
+#[test]
+fn a_stale_guard_close_reports_cancellation_without_closing_the_other_draft() {
+    assert_stale_close_reports_cancelled(RepeatedClose::Guard);
+}
+
+#[test]
+fn a_stale_direct_close_reports_cancellation_without_closing_the_other_draft() {
+    assert_stale_close_reports_cancelled(RepeatedClose::Direct);
+}
+
+#[test]
+fn repeated_close_callers_report_pending_only_for_a_live_operation() {
+    for call in [RepeatedClose::User, RepeatedClose::Guard, RepeatedClose::Direct] {
+        let (mut a, original, other, document) = close_waiting_in_another_window();
+        let prompt = a.closing.as_ref().unwrap().prompt;
+        let result = repeat_close(&mut a, call);
+        assert_eq!(result["done"], false, "{call:?}: {result}");
+        assert_eq!(result["pending"], "close", "{call:?}: {result}");
+        assert_eq!(a.closing.as_ref().unwrap().prompt, prompt, "{call:?}: keep the original prompt");
+        assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&original));
+        assert!(a.session.is_open(original) && a.session.is_open(document));
+        a.show_window(other);
+        assert_eq!(text(&a), "Other draft");
+        assert!(a.session.dirty);
+        a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+        assert!(a.closing.is_none());
+    }
+}
+
+#[test]
+fn native_close_entries_consume_a_stale_operation_without_closing_another_window() {
+    for root in [false, true] {
+        let (mut a, original, other, document) = close_waiting_in_another_window();
+        let mut rig = Rig::new();
+        rig.frames(&mut a, 2);
+        a.show_window(other);
+        a.session.close_document(original).unwrap();
+        if root {
+            assert!(matches!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Hold));
+        } else {
+            a.close_window(a.windows.shown());
+        }
+        assert!(a.closing.is_none(), "the stale operation was consumed");
+        assert_eq!(a.session.document_id(), document);
+        assert_eq!(text(&a), "Other draft");
+        assert!(a.session.is_open(document) && a.session.dirty, "neither native entry closes the unrelated draft");
+    }
+}
+
+#[test]
+fn an_answer_from_another_view_closes_only_the_recorded_prompt_window() {
+    let mut a = app("Shared draft");
+    let owner = a.windows.shown();
+    a.close_window(owner);
+    a.new_window();
+    let peer = a.windows.shown();
+    assert_ne!(peer, owner);
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(a.windows.shown(), peer, "the answer must close the prompt's view, not the active peer");
+    assert!(a.closing.is_none() && a.session.dirty);
+    assert_eq!(text(&a), "Shared draft");
+}
+
+#[test]
+fn switching_documents_in_one_window_cancels_its_obsolete_guard() {
+    let mut a = app("Kept first draft");
+    a.windows.single();
+    let first = a.session.document_id();
+    a.run("file.close", json!({})).unwrap();
+    a.run("file.new", json!({})).unwrap();
+    assert!(a.closing.is_none(), "the discarded prompt must not leave a close hold behind");
+    assert!(a.session.is_open(first) && a.session.document_dirty(first));
+    a.run("text.insert", json!({"text": "Second draft"})).unwrap();
+    a.run("file.close", json!({})).unwrap();
+    assert_eq!(a.closing.as_ref().unwrap().guard.current(), Some(&a.session.document_id()));
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(a.closing.is_none() && a.session.dirty);
+}
+
+#[test]
+fn externally_closing_a_guarded_background_document_releases_the_close_hold() {
+    let mut rig = Rig::new();
+    let mut a = app("First");
+    let (first, first_doc) = (a.windows.shown(), a.session.document_id());
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Second"})).unwrap();
+    let second = a.windows.shown();
+    rig.frames(&mut a, 2);
+    a.close_window(first);
+    rig.frame(&mut a);
+    a.show_window(second);
+    a.session.close_document(first_doc).unwrap();
+    a.sync_document();
+    assert!(a.closing.is_none(), "reconcile the obsolete guard before pruning its host or returning early");
+    rig.frames(&mut a, 2);
+    a.close_window(second);
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(!a.quit());
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(a.quit_requested);
 }
 
 /// What the window asks: `saveChanges` while a close waits on the Save prompt, else the key of the
@@ -513,4 +959,98 @@ fn every_open_replaces_an_untouched_blank_document_in_its_window() {
         assert_eq!(text(&a), "Second", "{how}: it shows the opened file");
     }
     std::fs::remove_dir_all(second.parent().unwrap()).ok();
+}
+
+/// #3634: a NUL in the document title never reaches an OS window title (X11 and Wayland panic on
+/// it): not a native window's builder, not a `Title` command, not the window menu. Checks what the
+/// frames send, so a new title source that skips `display_title` fails here.
+#[test]
+fn nul_in_the_document_title_never_reaches_an_os_window_title() {
+    for raw in ["\u{0}", "a\u{0}b"] {
+        let mut rig = Rig::new();
+        let mut a = app("x");
+        a.run("file.properties", json!({"title": raw})).unwrap();
+        let mut sent = Vec::new();
+        for i in 0..6 {
+            if i == 3 {
+                a.run("view.newWindow", json!({})).unwrap();
+                assert_eq!(a.window_count(), 2);
+            }
+            rig.frame(&mut a);
+            sent.extend(rig.commands.iter().filter_map(|(_, c)| if let ViewportCommand::Title(t) = c { Some(t.clone()) } else { None }));
+        }
+        sent.extend(rig.builders.iter().filter_map(|b| b.title.clone()));
+        sent.extend(a.switch_windows_entries().into_iter().map(|e| e.1));
+        assert!(rig.builders.iter().any(|b| b.title.is_some()), "the new window's builder carries a title");
+        for t in &sent {
+            assert!(std::ffi::CString::new(t.as_str()).is_ok(), "an OS window title without NUL ({raw:?}): {t:?}");
+        }
+    }
+}
+
+/// Issue #117: a viewport command schedules a repaint, so resending an unchanged window title every
+/// frame would keep the app redrawing at the monitor's refresh rate while idle. WordCraft supplies
+/// a stable `window_title()` to `AppShell` every frame so `craft-libs` (`ui-contract` windows
+/// `native.rs`) deduplicates `SetTitle` per viewport and idle frames emit no
+/// `ViewportCommand::Title`.
+#[test]
+fn window_title_is_sent_only_when_it_changes() {
+    let mut rig = Rig::new();
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    let titles = |rig: &mut Rig, a: &mut WordApp| -> Vec<(ViewportId, String)> {
+        rig.frame(a);
+        rig.commands
+            .iter()
+            .filter_map(|(v, c)| match c {
+                ViewportCommand::Title(t) => Some((*v, t.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let initial_title = a.window_title();
+    // The title goes out on the first frame that sets it.
+    assert_eq!(titles(&mut rig, &mut a), vec![(ViewportId::ROOT, initial_title.clone())], "first frame sends the window title");
+    assert!(titles(&mut rig, &mut a).is_empty(), "subsequent idle frame sends no title");
+    assert!(titles(&mut rig, &mut a).is_empty(), "steady idle sends no title");
+    a.run("text.insert", json!({"text": "edit"})).unwrap();
+    let dirty_title = a.window_title();
+    assert_ne!(dirty_title, initial_title, "editing the document changes the window title");
+    assert_eq!(titles(&mut rig, &mut a), vec![(ViewportId::ROOT, dirty_title)], "dirty document changes the title stem, sending it once");
+    assert!(titles(&mut rig, &mut a).is_empty(), "steady state after edit sends no title");
+}
+
+/// When the root window closes and WordCraft promotes another open window into the root viewport,
+/// `WordApp::paint_window` supplies the promoted window's `window_title()` every frame so
+/// `ViewportId::ROOT` receives the new title once and emits no further `ViewportCommand::Title`
+/// while idle (per-viewport deduplication lives in `craft-libs` `ui-contract` windows `native.rs`).
+#[test]
+fn root_viewport_receives_promoted_windows_title_after_root_closes() {
+    let mut rig = Rig::new();
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_title(), super::title("Document1", false));
+
+    a.run("file.new", json!({})).unwrap();
+    let promoted = a.windows.shown();
+    let promoted_title = a.window_title();
+    assert_eq!(promoted_title, super::title("Document2", false));
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 2);
+
+    rig.close(ViewportId::ROOT);
+    rig.frame(&mut a);
+    assert_eq!((a.window_count(), a.windows.root.get()), (1, promoted), "the remaining window moves into the root viewport");
+    let root_titles: Vec<&str> = rig
+        .commands
+        .iter()
+        .filter_map(|(v, c)| match c {
+            ViewportCommand::Title(t) if *v == ViewportId::ROOT => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(root_titles, [promoted_title.as_str()], "root viewport receives the promoted window's title");
+
+    rig.frame(&mut a);
+    let idle_titles = rig.commands.iter().filter(|(v, c)| *v == ViewportId::ROOT && matches!(c, ViewportCommand::Title(_))).count();
+    assert_eq!(idle_titles, 0, "idle frame after promotion sends no duplicate title");
 }
