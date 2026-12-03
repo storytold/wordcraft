@@ -922,13 +922,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                         }
                     }
                 }
-                // The mini toolbar's anchor is settled in the pass that shows it. Anchor only to visible
-                // selection geometry, and to the live selection while a preview moves the text.
-                let anchor_rects = if app.canvas.command_previewed.is_some() {
-                    live_selection_screen_rects(app, body.pages)
-                } else {
-                    screen_rects(&selected, body.pages)
-                };
+                // The mini toolbar's anchor always comes from the live selection, never from a
+                // command preview. On the frame a hover starts a preview the page is still drawn
+                // from the old layout; switching the anchor from preview rects to live rects on
+                // the next frame moved the bar under the pointer, which cleared the preview and
+                // made the bar flicker. One stable source removes that oscillation.
+                let anchor_rects = live_selection_screen_rects(app, body.pages);
                 app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(app));
                 // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
                 crate::mini_toolbar::show(app, ui, body);

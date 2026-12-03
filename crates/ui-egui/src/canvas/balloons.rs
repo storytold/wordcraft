@@ -54,8 +54,11 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
             What::Revision(revision) => BalloonItem::revision(revision, c.page, c.anchor),
         })
         .collect();
-    let scale = out.pages.first().map_or(1.0, |p| p.scale as f32);
-    let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw * scale) } else { (BalloonPlace::Floating, FLOAT_WIDTH * scale) };
+    // A card is UI, not page content: keep it a fixed screen size at every zoom. Multiplying by the
+    // page scale made a 216 pt card balloon to ~3x at high zoom while its text stayed the same size,
+    // leaving a huge empty card. BalloonPlace::Column still puts it beside the page, clamped into the
+    // work area so it stays on screen when a zoomed page is wider than the window.
+    let (place, width) = if mw > 0.0 { (BalloonPlace::Column, mw) } else { (BalloonPlace::Floating, FLOAT_WIDTH) };
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
     let shown =
         CommentBalloons::new(tl!("Comments"), &out.pages, &items, &mut app.canvas.comments).place(place).width(width).read_only(!editable).show(ui);
@@ -190,7 +193,8 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
         if is_reply(comment) || (only_shown && shown != Some(id)) {
             continue;
         }
-        let Some(anchor) = anchor_of(layout, app.session.page_hint, &pos) else { continue };
+        let end = comment_end_of(app, &pos, id).unwrap_or_else(|| pos.clone());
+        let Some(anchor) = anchor_of(layout, app.session.page_hint, &end) else { continue };
         let color = color_of(&author_name(&comment.author));
         if let Some(thread) = thread_of(app, id, anchor.0, anchor.1, color) {
             cards.push(Card { page: anchor.0, anchor: anchor.1, pos, what: What::Thread(thread) });
@@ -228,6 +232,28 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
 fn anchor_of(layout: &DocLayout, page_hint: usize, pos: &Pos) -> Option<(usize, Pos2)> {
     let caret = layout.caret_on(pos, page_hint)?;
     Some((caret.page, Pos2::new(caret.x, caret.top + caret.height)))
+}
+
+/// The position of the comment's end marker, so the leader hangs from the bottom-right of the
+/// marked run rather than its left edge. Falls back to the start for a one-sided anchor.
+fn comment_end_of(app: &WordApp, start: &Pos, id: u32) -> Option<Pos> {
+    let doc = &app.session.doc;
+    let container = doc.container(start.story, &start.path)?;
+    // A selection can span paragraphs: CommentStart sits in the first one and CommentEnd in a
+    // later one. Walk the paragraphs from the start in document order, not just the start one.
+    let from = start.path.last();
+    for index in from..container.len() {
+        let Some(para) = container.get(index).and_then(|b| b.as_para()) else { continue };
+        for off in para.object_offsets() {
+            if index == from && off <= start.off {
+                continue;
+            }
+            if matches!(para.object_at(off), Some(wordcraft_doc::InlineObject::CommentEnd { id: end }) if *end == id) {
+                return Some(Pos { story: start.story, path: start.path.with_last(index), off });
+            }
+        }
+    }
+    None
 }
 
 fn author_name(a: &str) -> String {

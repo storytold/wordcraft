@@ -441,18 +441,36 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     if let Some(start) = open {
         ranges.push((start, para.len()));
     }
+    // WPS marks a comment's text with a light red box and a red outline.
+    let fill = Rgb(0xF3, 0xD5, 0xD5);
+    let border = Rgb(0xCD, 0x54, 0x54);
     for (start, end) in ranges {
         if end <= ctx.line.start || start >= ctx.line.stop {
             continue;
         }
         for (x0, x1) in ctx.pl.x_spans(ctx.li, start.max(ctx.line.start), end.min(ctx.line.stop)) {
             if x1 > x0 {
-                out.push(Draw::Fill {
-                    rect: Rect::new(ctx.x + x0, ctx.top, x1 - x0, ctx.line.height),
-                    color: Rgb(0xEF, 0xE3, 0xF7),
-                    alpha: ctx.alpha,
-                    text_bg: false,
-                });
+                let rect = Rect::new(ctx.x + x0, ctx.top, x1 - x0, ctx.line.height);
+                out.push(Draw::Fill { rect, color: fill, alpha: ctx.alpha, text_bg: false });
+                let w = 0.6;
+                for (ax, ay, bx, by) in [
+                    (rect.x, rect.y, rect.x + rect.w, rect.y),
+                    (rect.x, rect.y + rect.h, rect.x + rect.w, rect.y + rect.h),
+                    (rect.x, rect.y, rect.x, rect.y + rect.h),
+                    (rect.x + rect.w, rect.y, rect.x + rect.w, rect.y + rect.h),
+                ] {
+                    out.push(Draw::Line {
+                        x0: ax,
+                        y0: ay,
+                        x1: bx,
+                        y1: by,
+                        width: w,
+                        color: border,
+                        stroke: Stroke::Solid,
+                        alpha: ctx.alpha,
+                        text_bg: None,
+                    });
+                }
             }
         }
     }
