@@ -97,6 +97,11 @@ mod native {
         publish_checked(path, bytes, Some(captured), |_| Ok(()))
     }
     #[cfg(test)]
+    fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        publish_with(path, bytes, |_| Ok(()))
+    }
+
+    #[cfg(test)]
     fn publish_with(path: &Path, bytes: &[u8], before_commit: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
         publish_checked(path, bytes, None, before_commit)
     }
