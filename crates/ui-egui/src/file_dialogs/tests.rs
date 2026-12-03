@@ -1844,9 +1844,10 @@ fn a_waiting_quit_launches_no_queued_dialog_but_its_own_save_as() {
     assert_eq!(desk.leases(vc), 0, "the queued third is still not launched");
 }
 
-/// Three windows with their own clean documents, attached with live native windows; the third is drawn.
+/// Three windows with their own clean documents and live native attachments; the third is drawn.
+/// If `third_untitled` is set, the third is still a new blank document awaiting its first edit.
 #[cfg(not(target_arch = "wasm32"))]
-fn three_attached_windows() -> (WordApp, [u64; 3], [egui::ViewportId; 3], Desk, egui::Context) {
+fn three_attached_windows(third_untitled: bool) -> (WordApp, [u64; 3], [egui::ViewportId; 3], Desk, egui::Context) {
     let (mut app, _) = async_app();
     app.enable_windowless_trial(true);
     let dir = scratch("windowless-three-windows");
@@ -1855,9 +1856,10 @@ fn three_attached_windows() -> (WordApp, [u64; 3], [egui::ViewportId; 3], Desk, 
         if n > 0 {
             app.run("file.new", json!({})).unwrap();
         }
-        // Saved, so nothing is unsaved until a test types.
-        app.run("text.insert", json!({"text": format!("Saved document {n}")})).unwrap();
-        app.run("file.save", json!({"path": dir.join(format!("saved-{n}.docx"))})).unwrap();
+        if n != 2 || !third_untitled {
+            app.run("text.insert", json!({"text": format!("Saved document {n}")})).unwrap();
+            app.run("file.save", json!({"path": dir.join(format!("saved-{n}.docx"))})).unwrap();
+        }
         assert!(!app.session.document_dirty(app.session.document_id()));
         windows.push(app.windows.shown());
     }
@@ -1892,7 +1894,7 @@ fn quit_after_two_dialogs_with_a_third_queued(app: &mut WordApp, windows: [u64; 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_clean_quit_replayed_in_a_pump_launches_nothing_after_it() {
-    let (mut app, windows, viewports, mut desk, ctx) = three_attached_windows();
+    let (mut app, windows, viewports, mut desk, ctx) = three_attached_windows(false);
     quit_after_two_dialogs_with_a_third_queued(&mut app, windows, &mut desk, &ctx);
     app.pump_owned_picks(&ctx, &mut desk);
     assert!(app.quit_requested, "nothing unsaved: the replayed quit is decided in this pump");
@@ -1903,8 +1905,9 @@ fn a_clean_quit_replayed_in_a_pump_launches_nothing_after_it() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_quit_prompts_save_as_takes_the_place_of_its_windows_queued_pick() {
-    let (mut app, windows, viewports, mut desk, ctx) = three_attached_windows();
+    let (mut app, windows, viewports, mut desk, ctx) = three_attached_windows(true);
     assert!(app.enter_window(windows[2]));
+    assert!(app.session.path.is_none(), "the quit guard's Save must use Save As");
     app.run("text.insert", json!({"text": "Third unsaved draft"})).unwrap();
     let third_doc = app.session.document_id();
     quit_after_two_dialogs_with_a_third_queued(&mut app, windows, &mut desk, &ctx);
