@@ -219,8 +219,7 @@ impl WordApp {
         self.windows.viewport_of(ctx, id).unwrap_or(ViewportId::ROOT)
     }
 
-    /// The viewport of the window with key `key` (the number `view.switchWindows` and the window
-    /// menu give): `None` when there is no such window or its OS window isn't open yet.
+    /// The viewport of the window with key `key` (the number `ui.inspect` windows gives: `current`, `others[].id`): `None` when there is no such window or its OS window isn't open yet.
     pub fn window_viewport(&self, key: u64) -> Option<ViewportId> {
         let ctx = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows())?;
         self.windows.viewport(ctx, key)

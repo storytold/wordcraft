@@ -918,6 +918,33 @@ fn a_programmatic_close_of_one_of_two_windows_on_a_document_is_accepted() {
     assert!(refused.is_some(), "closing the document would lose the work: {refused:?}");
 }
 
+/// `file.close {"save": true}` on a document shown in two windows closes the window alone but
+/// still writes the document first.
+#[test]
+fn a_saving_close_of_one_of_two_windows_writes_the_document() {
+    let mut rig = Rig::new();
+    let mut a = app("");
+    let path = docx_on_disk("saving-close", "First");
+    a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    rig.frames(&mut a, 2);
+    a.run("text.insert", json!({"text": " more"})).unwrap();
+    a.run("view.newWindow", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 2);
+    assert!(a.session.dirty);
+    let before = std::fs::read(&path).unwrap();
+
+    let (req, _reply) = ControlRequest::new("engine.execute", json!({"command": "file.close", "params": {"save": true}}));
+    let r = match crate::control::handle(&mut a, &rig.ctx(), &req) {
+        Reply::Done(v) => v,
+        _ => json!({"ok": false, "error": "not a reply"}),
+    };
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(a.window_count(), 1, "the window closed");
+    assert!(!a.session.dirty, "the document was saved");
+    assert_ne!(std::fs::read(&path).unwrap(), before, "the file on disk changed");
+}
+
 /// The file picks the app asked for, answered when the test says so.
 type Shown = Arc<ScriptedFiles>;
 

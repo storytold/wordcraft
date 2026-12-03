@@ -191,6 +191,10 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
             // Close, with the same guard as the window's: unsaved changes need `force`.
             if id == "file.close" {
                 if let Some(e) = close_refused_for(app, doc, &params) {
+                    // lean: `save` writes the shown document only; a background one needs file.save after making it active.
+                    if params.get("save").and_then(Value::as_bool) == Some(true) {
+                        return err(format!("{e} (`save` applies to the shown document only: make this one active first, or save it, then close)"));
+                    }
                     return err(e);
                 }
                 return match app.session.close_document(doc) {
@@ -423,7 +427,7 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
                 None => app.active_viewport(),
                 Some(w) => match w.as_u64().and_then(|key| app.window_viewport(key)) {
                     Some(v) => v,
-                    None => return err("`window` is not an open window: use a key from view.switchWindows"),
+                    None => return err("`window` is not an open window: use a key from ui.inspect windows (`current`, `others[].id`)"),
                 },
             };
             ok(json!({"requested": WindowHost::of(ctx).act(viewport, WindowAction::Close)}))

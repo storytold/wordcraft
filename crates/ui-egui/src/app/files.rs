@@ -541,6 +541,14 @@ impl WordApp {
         if let Some(result) = self.raise_closing() {
             return Ok(result);
         }
+        if self.closes_only_its_window("file.close", params) {
+            // `save: true` still writes the document, which stays open in the other windows.
+            if params.get("save").and_then(Value::as_bool) == Some(true)
+                && let Some(pending) = self.save_for_close()?
+            {
+                return Ok(pending);
+            }
+        }
         if self.closes_only_its_window("file.close", params) && self.close_window_only() {
             return Ok(json!({"closed": true, "window": true}));
         }

@@ -115,7 +115,7 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `ui.dialog.set` | `dialog` (an `id` from `ui.inspect`'s `dialogs`, or `"top"`), `field` and `value`, or `fields` (`[{"field", "value"}]`, all or none) | sets the dialog's fields |
 | `ui.dialog.confirm` | `dialog`, `choice?` (which button of a prompt) | answers OK, as the default button does |
 | `ui.dialog.cancel` | `dialog` | closes the dialog, as Escape does |
-| `ui.closeWindow` | `window?` | the close button of the window with that key (from `view.switchWindows`), the active window by default: unsaved work brings up the Save prompt in that window; the reply's `requested` says whether the close was asked for |
+| `ui.closeWindow` | `window?` | the close button of the window with that key (from `ui.inspect` → `windows`: `current`, `others[].id`), the active window by default: unsaved work brings up the Save prompt in that window; the reply's `requested` says whether the close was asked for |
 | `ui.clipboard` | `text?`, `html?`, `rtf?`, `png?` (base64) | puts those flavours on the clipboard; the reply's `offered` lists them |
 | `ui.replayAt` | `at` (0–1) | holds Ink Replay at that fraction of its length, while Ink Replay is on |
 | `app.quit` | `force?` | quits (see [Closing the document](#closing-the-document)) |
