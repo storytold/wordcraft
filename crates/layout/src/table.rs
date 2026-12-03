@@ -87,6 +87,26 @@ struct Turned {
     top: f32,
 }
 
+/// The minimum height of the rows a vertically merged cell starting at row `ri`, grid column
+/// `g`, spans, when it spans more than one and each has a minimum (`w:hRule="atLeast"`): Word
+/// wraps the cell's turned text to it when the lines fit across the column.
+fn merged_min_height(t: &Table, ri: usize, g: usize) -> Option<f32> {
+    let starts = t.cell_at_grid(ri, g).and_then(|ci| t.rows.get(ri)?.cells.get(ci)).is_some_and(|c| c.props.vmerge == VMerge::Restart);
+    if !starts {
+        return None;
+    }
+    let min = |r: &Row| r.props.height.filter(|h| h.is_finite() && *h > 0.0 && r.props.height_rule == HeightRule::AtLeast);
+    let mut total = min(t.rows.get(ri)?)?;
+    let mut k = ri + 1;
+    while let Some(r) = t.rows.get(k)
+        && t.cell_at_grid(k, g).is_some_and(|ci| t.grid_col(k, ci) == g && r.cells.get(ci).is_some_and(|c| c.props.vmerge == VMerge::Continue))
+    {
+        total += min(r)?;
+        k += 1;
+    }
+    (k > ri + 1).then_some(total)
+}
+
 /// The number of grid columns of `t` ([`Table::cols`]), which walks every row (each row counted
 /// as a step of [`crate::work`]).
 fn grid_cols(t: &Table) -> usize {
@@ -569,7 +589,8 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         indent - first_cell_left_margin_in(t, margins_def)
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
-    let room = (avail - start_offset.max(0.0)).max(1.0);
+    // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
+    let room = (avail - start_offset.max(0.0)).max(acc.min(avail) / 2.0).max(1.0);
     if ctx.opts.view == ViewMode::Read && acc > room && !matches!(t.props.align, Some(Align::Center | Align::Right)) {
         let k = room / acc;
         colx.iter_mut().for_each(|c| *c *= k);
@@ -628,11 +649,13 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             let span = cell.span();
             let x0 = colx.get(g).copied().unwrap_or(acc);
             let x1 = colx.get((g + span).min(ncols)).copied().unwrap_or(acc);
-            // Right to left: grid columns run from the right edge, and the start (left) margin
-            // is on the cell's right.
+            // Right to left: grid columns run from the right edge. The margins stay on the sides
+            // they name: Word for Windows keeps a cell's `w:left` (or `w:start`) margin on its
+            // left in a right-to-left table, the cell's and the table's alike, though it draws the
+            // cell's `w:left` border on its right.
             let (x0, x1) = if rtl { ((acc - x1).max(0.0), (acc - x0).max(0.0)) } else { (x0, x1) };
             let m = cell.props.resolved_margins(margins_def);
-            let margins = if rtl { [row_top, m[3], row_bottom, m[1]] } else { [row_top, m[1], row_bottom, m[3]] };
+            let margins = [row_top, m[1], row_bottom, m[3]];
             let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
             let region = region_of(t, style.as_ref(), ri, g, span, ncols);
             // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
@@ -684,11 +707,21 @@ pub fn layout_table(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], ava
             } else if turn.is_turned() {
                 collapsed = false;
                 // Turned text: its lines run along the cell's height. An exact row height sets
-                // their length; otherwise they get the length the text needs unwrapped and the row
-                // grows to fit (the second pass lays them out again if the row ends up taller).
+                // their length, and a minimum height does when the lines fit across the column;
+                // otherwise they get the length the text needs unwrapped and the row grows to fit
+                // (the second pass lays them out again if the row ends up taller).
                 let snap = (ctx.counters.clone(), ctx.eq_count);
-                let len = match (row.props.height, row.props.height_rule) {
-                    (Some(h), HeightRule::Exact) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
+                let merged = merged_min_height(t, ri, g);
+                let preferred = merged.or(row.props.height.filter(|h| h.is_finite() && *h > 0.0)).map(|h| h.clamp(4.0, TURNED_LIMIT));
+                let at_least = merged.is_some() || row.props.height_rule == HeightRule::AtLeast;
+                let wrapped = preferred.filter(|_| !ctx.boxes.inside() && at_least).filter(|h| {
+                    let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, *h, text, depth));
+                    (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
+                    probe.height.max(probe.floats_bottom) <= cw + 0.01
+                });
+                let len = match (row.props.height, row.props.height_rule, wrapped) {
+                    (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
+                    (_, _, Some(h)) => h,
                     _ => {
                         let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth)).items;
                         (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);

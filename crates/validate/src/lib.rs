@@ -839,9 +839,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.content_types*3,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part or relationships-owner content types";
+        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 56 part-role and declaration-form combinations, 47 with an adverse outcome and 9 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships and diagram layout, colors, and quickStyle parts in the internal entity and ATTLIST forms, and XHTML altChunk in external identifier form without an internal subset. These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured and remain Warning with ByConstruction evidence under the general unmeasured rule), XHTML altChunk in external identifier form without an internal subset, and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -867,7 +867,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
                     || rels_owner
                         .as_ref()
                         .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
-                || (form == ExternalOnly
+                || (matches!(form, ExternalOnly(_))
                     && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
                     && alt_chunk_targets
                         .get_or_insert_with(|| relationship_targets(pkg, "aFChunk"))
@@ -883,32 +883,32 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             };
             let is_measured_adverse = match (form, rels_owner.as_deref()) {
                 (Other, _) => false,
-                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => internal_form,
-                (InternalEntity | InternalAttlist, Some(owner)) => {
+                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
+                (_, Some(owner)) if has_unique_rels_owner(pkg, owner) => {
                     let content_type = pkg.content_types.of(owner);
-                    (form == InternalEntity && is_main_document(owner, content_type))
+                    (form != InternalAttlist && is_main_document(owner, content_type))
                         || content_type == Some(package::CHART_CONTENT_TYPE)
                         || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || (form == InternalEntity
-                            && matches!(
-                                content_type,
-                                Some(
-                                    package::HEADER_CONTENT_TYPE
-                                        | package::FOOTER_CONTENT_TYPE
-                                        | package::ENDNOTES_CONTENT_TYPE
-                                        | package::COMMENTS_CONTENT_TYPE
-                                )
-                            ))
+                        || matches!(
+                            content_type,
+                            Some(
+                                package::HEADER_CONTENT_TYPE
+                                    | package::FOOTER_CONTENT_TYPE
+                                    | package::ENDNOTES_CONTENT_TYPE
+                                    | package::COMMENTS_CONTENT_TYPE
+                            )
+                        )
+                        || (matches!(form, ExternalOnly(_))
+                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
                 }
-                (ExternalOnly, Some(_)) => false,
+                (_, Some(_)) => false,
                 (_, None) => {
                     let content_type = pkg.content_types.of(&entry.name);
                     is_main_document(&entry.name, content_type)
                         || is_measured_adverse_doctype(form, content_type)
-                        || (form == InternalEntity
-                            && custom_xml_targets
-                                .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                                .contains(entry.name.to_ascii_lowercase().as_str()))
+                        || custom_xml_targets
+                            .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
+                            .contains(entry.name.to_ascii_lowercase().as_str())
                 }
             };
             if is_measured_adverse {
@@ -920,8 +920,47 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     }
 }
 
-/// The adverse non-relationships roles in the isolated, closure, and forms probe series.
+/// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
+/// archive entry-identity and duplicate discovery.
+fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.collapsed_names*1,field.entries*1,lookup.canonical_entry*1";
+        scope: "relationships owner part identity; requires complete archive entry-identity and duplicate discovery and an observed entry with no duplicate or case-colliding archive record";
+        loss: "archive entry cap, raw central-directory record cap, or unreadable entry with unrecoverable identity";
+        fallback: "incomplete discovery or absent, unknown, duplicated, or case-colliding owners return false and never supply observed owner evidence";
+        package_loss: "independent";
+    }
+
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
+        return false;
+    }
+    let owner = owner.trim_start_matches('/');
+    let Resolution::One(_) = canonical_entry(pkg, owner) else {
+        return false;
+    };
+    if pkg.collapsed_names.iter().any(|name| name.eq_ignore_ascii_case(owner)) {
+        return false;
+    }
+    let mut matched = 0usize;
+    for entry in &pkg.entries {
+        if !entry.is_dir && entry.name.eq_ignore_ascii_case(owner) {
+            matched += 1;
+            if matched > 1 {
+                return false;
+            }
+        }
+    }
+    matched == 1
+}
+
+/// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
 fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
+    use scan::{DoctypeForm, ExternalIdSyntax};
+
+    if form == DoctypeForm::Other {
+        return false;
+    }
     // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
     if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
         return true;
@@ -932,10 +971,8 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::FONT_TABLE_CONTENT_TYPE
             | package::THEME_CONTENT_TYPE
             | package::NUMBERING_CONTENT_TYPE
-            | "application/vnd.ms-word.stylesWithEffects+xml",
-        ) => true,
-        Some(
-            package::HEADER_CONTENT_TYPE
+            | "application/vnd.ms-word.stylesWithEffects+xml"
+            | package::HEADER_CONTENT_TYPE
             | package::FOOTER_CONTENT_TYPE
             | package::FOOTNOTES_CONTENT_TYPE
             | package::ENDNOTES_CONTENT_TYPE
@@ -946,10 +983,13 @@ fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&st
             | package::COMMENTS_IDS_CONTENT_TYPE
             | package::PEOPLE_CONTENT_TYPE
             | "application/vnd.openxmlformats-package.core-properties+xml"
-            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
-            | "application/vnd.ms-office.classificationlabels+xml"
-            | "application/vnd.ms-office.webextension+xml",
-        ) => form == scan::DoctypeForm::InternalEntity,
+            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
+        ) => true,
+        // Batch 3 (#7735, 2026-11-28): external PUBLIC is tolerated on both Windows and web for
+        // classification labels and web extensions, while external SYSTEM is refused on web.
+        Some("application/vnd.ms-office.classificationlabels+xml" | "application/vnd.ms-office.webextension+xml") => {
+            matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::ExternalOnly(ExternalIdSyntax::System))
+        }
         _ => false,
     }
 }
@@ -4632,6 +4672,17 @@ fn decode_alternate_image_step<'a>(
             return Ok(AlternateStep::Done(AlternateAssessment::Unusable));
         }
     }
+    // `tiff` 0.11 splices `JPEGTables` (tag 347) onto every `ModernJPEG` chunk before handing the
+    // concatenation to `zune-jpeg`, hiding a frame header placed in `JPEGTables` or missing from
+    // the strip. Per TIFF Technical Note #2, `JPEGTables` is a tables-only abbreviated stream and
+    // each strip or tile must carry its own frame header.
+    if let Some(page) = tiff_page.as_ref() {
+        match media_workspace::tiff_jpeg_tables_conforming(bytes, page) {
+            Some(true) => {}
+            Some(false) => return Ok(AlternateStep::Done(AlternateAssessment::Unusable)),
+            None => return Err(CodecError::LimitExceeded("alternate image header inspection limit".into())),
+        }
+    }
     Ok(AlternateStep::Done(AlternateAssessment::Usable))
 }
 
@@ -5392,6 +5443,44 @@ mod budget_tests {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &bytes)], DRAWN, "png"));
             assert_eq!(report.verdict == Verdict::Incomplete && report.findings.is_empty(), !admitted, "{chain} edges, back edge {back}: {report:?}");
         }
+        // TIFF 6.0 §2: the main IFD `next` chain is a flat list of peers at depth 0, so a 12-page
+        // chain (> max_depth = 10) never trips the nesting-depth bound and decodes cleanly.
+        let image_node = |sub: Option<usize>, next: Option<usize>| {
+            let mut entries = vec![(256u16, 4u16, None, 1u32), (257, 4, None, 1), (258, 3, None, 8), (259, 3, None, 1), (262, 3, None, 1)];
+            entries.extend([(273, 4, None, 0), (277, 3, None, 1), (278, 4, None, 1), (279, 4, None, 1)]);
+            entries.extend(sub.map(|to| (330, 4, Some(to), 0)));
+            entries.extend(next.map(|to| (0xffff, 4, Some(to), 0)));
+            entries
+        };
+        let build_decodable = |mut directories: Vec<Vec<(u16, u16, Option<usize>, u32)>>| {
+            let pixel = graph_tiff(&directories).len() as u32 - 1;
+            for entry in directories.iter_mut().flatten().filter(|entry| entry.0 == 273) {
+                entry.3 = pixel;
+            }
+            graph_tiff(&directories)
+        };
+        let peer_chain = build_decodable((0..12).map(|i| image_node(None, (i + 1 < 12).then_some(i + 1))).collect());
+        let peer_report = validate_bytes(&media_zip(&[("word/media/drawn.png", &peer_chain)], DRAWN, "png"));
+        assert_eq!(
+            (peer_report.verdict, peer_report.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "12-page peer chain must stay at depth 0: {peer_report:?}"
+        );
+        // SubIFD depth 6 (> tiff_ifd's MAX_SUB_DEPTH = 4, <= max_depth = 10) still decodes IFD0 cleanly,
+        // while depth 11 stops at the validator depth bound as Incomplete without grading.
+        let sub_tree = |depth: usize| {
+            let mut dirs = vec![image_node(Some(1), None)];
+            dirs.extend((1..=depth).map(|i| node((i < depth).then_some(i + 1), None)));
+            build_decodable(dirs)
+        };
+        let depth6 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(6))], DRAWN, "png"));
+        assert_eq!(
+            (depth6.verdict, depth6.findings.first().map(|f| (f.rule, f.severity))),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "valid IFD0 with depth-6 SubIFD tree must decode: {depth6:?}"
+        );
+        let depth11 = validate_bytes(&media_zip(&[("word/media/drawn.png", &sub_tree(11))], DRAWN, "png"));
+        assert_eq!((depth11.verdict, depth11.findings.is_empty()), (Verdict::Incomplete, true), "{depth11:?}");
     }
 
     #[test]
@@ -6414,6 +6503,183 @@ mod budget_tests {
     }
 
     #[test]
+    fn media_magic_tiff_jpegtables_sof_is_charged_from_the_spliced_stream() {
+        // TIFF Technical Note #2 defines JPEGTables (tag 347) as an abbreviated tables-only
+        // datastream (SOI..EOI), but tiff 0.11 strips its last two bytes and prepends them to each
+        // strip after stripping the strip's first two bytes, handing the spliced stream straight
+        // to zune-jpeg. The workspace estimator must therefore walk that spliced stream so an SOF
+        // in JPEGTables (or framing shifted across the splice) cannot undercharge zune-jpeg.
+        let sof = |marker: u8, side: u16| [&[0xff, marker, 0, 11, 8][..], &side.to_be_bytes(), &side.to_be_bytes(), &[1, 1, 0x11, 0]].concat();
+        let sos: &[u8] = &[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0];
+        let wrap = |body: &[u8]| [&[0xff, 0xd8][..], body, &[0xff, 0xd9]].concat();
+        // Build a one-strip Compression=7 8x8 grayscale TIFF carrying JPEGTables (tag 347, UNDEFINED).
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            assert_eq!(bytes.len() as u32, tables_at);
+            bytes.extend(tables);
+            assert_eq!(bytes.len() as u32, strip_at);
+            bytes.extend(strip);
+            bytes
+        };
+        let debit = |bytes: &[u8]| {
+            let page = probe_page(bytes);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| media_workspace::decode(Format::Tiff, bytes, page.width, page.height, Some(&page)).unwrap())
+        };
+        let baseline_8 = debit(&tiff_with_tables(&wrap(&[]), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        // 1. SOF2 (64x64) lives in JPEGTables while the strip holds only SOS: must charge 64x64 progressive.
+        let sof_in_tables = debit(&tiff_with_tables(&wrap(&sof(0xc2, 64)), &wrap(sos)));
+        assert!(sof_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_in_tables}");
+        // 2. SOF2 (64x64) + SOS in JPEGTables ahead of a decoy SOF0 (8x8) in the strip.
+        let sof_and_sos_in_tables =
+            debit(&tiff_with_tables(&wrap(&[sof(0xc2, 64), sos.to_vec()].concat()), &wrap(&[sof(0xc0, 8), sos.to_vec()].concat())));
+        assert!(sof_and_sos_in_tables - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {sof_and_sos_in_tables}");
+        // 3. A COM segment in JPEGTables whose length crosses the splice swallows the decoy SOF0 (8x8)
+        //    in the strip and exposes SOF2 (64x64) right after it.
+        let decoy = sof(0xc0, 8);
+        let com_len = (2 + decoy.len()) as u16;
+        let tables_straddle = wrap(&[&[0xff, 0xfe][..], &com_len.to_be_bytes()].concat());
+        let strip_straddle = wrap(&[decoy, sof(0xc2, 64), sos.to_vec()].concat());
+        let straddled = debit(&tiff_with_tables(&tables_straddle, &strip_straddle));
+        assert!(straddled - baseline_8 >= 3 * (64 * 64 - 8 * 8), "{baseline_8} {straddled}");
+        // 4. Valid TIFF Tech Note #2 split: move DQT/DHT from an encoded 8x8 JPEG into JPEGTables and
+        //    keep SOF0+SOS+scan in the strip; validation still decodes cleanly to a Warning.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        let sof_pos = full_jpeg.windows(2).position(|w| w == [0xff, 0xc0]).expect("baseline SOF0");
+        let valid_tables = [&full_jpeg[..sof_pos], &[0xff, 0xd9]].concat();
+        let valid_strip = [&[0xff, 0xd8][..], &full_jpeg[sof_pos..]].concat();
+        let valid_tiff = tiff_with_tables(&valid_tables, &valid_strip);
+        let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &valid_tiff)], DRAWN, "png"));
+        assert_eq!((report.verdict, report.findings.first().map(|f| f.severity)), (Verdict::Pass, Some(Severity::Warning)), "{report:?}");
+    }
+
+    #[test]
+    fn media_magic_tiff_jpegtables_requires_frame_header_in_strip_not_only_in_tables() {
+        // Per TIFF Technical Note #2, JPEGTables (tag 347) is an abbreviated tables-only stream
+        // and each strip or tile must carry its own frame header (SOF). Because `tiff` 0.11
+        // splices tag 347 onto each chunk before handing the concatenation to `zune-jpeg`, an
+        // image whose sole SOF lives in tag 347 decodes unless each stream is checked
+        // independently.
+        let image = codecs::Image::from_u8(8, 8, codecs::ChannelLayout::Gray, vec![128; 64]).unwrap();
+        let full_jpeg = codecs::encode(&image, Format::Jpeg, &codecs::EncodeOptions::default()).unwrap();
+        assert_eq!(&full_jpeg[..2], b"\xff\xd8");
+        assert_eq!(&full_jpeg[full_jpeg.len() - 2..], b"\xff\xd9");
+
+        // Parse JPEG segments by length up to SOS, placing every DQT and DHT in shared tables
+        // and isolating the SOF segment and the SOS..EOI scan tail.
+        let mut tables_body = Vec::new();
+        let mut sof_seg = Vec::new();
+        let mut at = 2usize;
+        let sos_start = loop {
+            assert_eq!(full_jpeg[at], 0xff);
+            let seg_start = at;
+            while full_jpeg[at] == 0xff {
+                at += 1;
+            }
+            let code = full_jpeg[at];
+            at += 1;
+            if code == 0xda {
+                break seg_start;
+            }
+            let len = usize::from(u16::from_be_bytes([full_jpeg[at], full_jpeg[at + 1]]));
+            let end = at + len;
+            match code {
+                0xdb | 0xc4 => tables_body.extend_from_slice(&full_jpeg[seg_start..end]),
+                0xc0..=0xcf if !matches!(code, 0xc4 | 0xc8 | 0xcc) => sof_seg.extend_from_slice(&full_jpeg[seg_start..end]),
+                _ => {}
+            }
+            at = end;
+        };
+        assert!(!tables_body.is_empty(), "encoded JPEG must have DQT/DHT segments");
+        assert!(!sof_seg.is_empty(), "encoded JPEG must have an SOF segment");
+        let scan_to_eoi = &full_jpeg[sos_start..];
+
+        let tiff_with_tables = |tables: &[u8], strip: &[u8]| {
+            let dir_size = 8u32 + 2 + 12 * 10 + 4;
+            let tables_at = dir_size;
+            let strip_at = tables_at + tables.len() as u32;
+            let mut bytes = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+            for (tag, ty, count, value) in [
+                (256u16, 4u16, 1u32, 8u32),
+                (257, 4, 1, 8),
+                (258, 3, 1, 8),
+                (259, 3, 1, 7),
+                (262, 3, 1, 1),
+                (273, 4, 1, strip_at),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, strip.len() as u32),
+                (347, 7, tables.len() as u32, tables_at),
+            ] {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(ty.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(tables);
+            bytes.extend(strip);
+            bytes
+        };
+        let grade = |tables: &[u8], strip: &[u8]| {
+            let tiff = tiff_with_tables(tables, strip);
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", &tiff)], DRAWN, "png"));
+            (report.verdict, report.findings.first().map(|f| (f.rule, f.severity)))
+        };
+
+        // 1. Shared tables only (all DQT/DHT in tag 347), frame and scan in strip -> Pass / Warning.
+        let shared_tables = [&[0xff, 0xd8][..], &tables_body, &[0xff, 0xd9]].concat();
+        let frame_and_scan_strip = [&[0xff, 0xd8][..], &sof_seg, scan_to_eoi].concat();
+        assert_eq!(
+            grade(&shared_tables, &frame_and_scan_strip),
+            (Verdict::Pass, Some(("MEDIA-MAGIC", Severity::Warning))),
+            "proper Tech Note #2 split must pass with MEDIA-MAGIC Warning"
+        );
+
+        // 2. Shared tables plus sole SOF in tag 347, scan only in strip -> must NOT earn Warning.
+        let tables_with_sof = [&[0xff, 0xd8][..], &tables_body, &sof_seg, &[0xff, 0xd9]].concat();
+        let scan_only_strip = [&[0xff, 0xd8][..], scan_to_eoi].concat();
+        assert_eq!(
+            grade(&tables_with_sof, &scan_only_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "sole SOF in JPEGTables must not satisfy the structural check"
+        );
+
+        // 3. Shared tables only, strip with no frame or scan -> Fail / Error.
+        let empty_strip = [0xff, 0xd8, 0xff, 0xd9];
+        assert_eq!(
+            grade(&shared_tables, &empty_strip),
+            (Verdict::Fail, Some(("MEDIA-MAGIC", Severity::Error))),
+            "strip with no frame or scan must fail with MEDIA-MAGIC Error"
+        );
+    }
+
+    #[test]
     fn media_magic_tiff_workspace_charges_each_worker_its_decoder_state() {
         // The codec opens one `tiff` decoder per band worker, and each rebuilds the directory and
         // both strip tables (and expands them through 32-byte values on the way). The debit must
@@ -7386,7 +7652,10 @@ mod budget_tests {
         assert_eq!(cell(&format!("q:p {q}")).verdict, Verdict::Incomplete);
         let math = |wrapper: &str| story(&format!(r#"<w:p><{wrapper} xmlns:q="urn:&year;"><m:f/></{wrapper}></w:p>"#));
         assert_eq!(rules(&math("q:vendor")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:gc")), ["MATH-PLACEMENT"]);
+        assert_eq!(rules(&math("q:wrap")), ["MATH-PLACEMENT"]);
         assert_eq!(math("q:num").verdict, Verdict::Incomplete);
+        assert_eq!(math("q:deg").verdict, Verdict::Incomplete);
         // The same holds where a block level or a deletion is decided by an ancestor: undecided, never silent.
         let deleted = |wrapper: &str| {
             let name = wrapper.split(' ').next().unwrap_or_default();
@@ -8755,6 +9024,109 @@ mod budget_tests {
             "the duplicate must still be reported under a generous budget: {:?}",
             full.findings
         );
+    }
+
+    /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
+    /// Error/Observed evidence for relationships-part XML-DOCTYPE findings, even when one header
+    /// entry is visible in the examined prefix.
+    #[test]
+    fn xml_doctype_incomplete_discovery_rels_owner_grades_warning_by_construction() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let header = format!(r#"<w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let header_rels = br#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
+        fn doctype_finding(report: &Report) -> &Finding {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/header1.xml.rels"))
+                .unwrap_or_else(|| panic!("expected XML-DOCTYPE on header1.xml.rels: {report:?}"))
+        }
+
+        // Case 1: entry-count cap (`entries_truncated = true`) leaves a sixth entry unexamined
+        // while one header entry and its rels sit inside the examined prefix.
+        let truncated_entries_zip = tiny_zip(&[
+            ("[Content_Types].xml", ct.clone()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/header1.xml", header.clone()),
+            ("word/_rels/header1.xml.rels", header_rels.clone()),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 5, ..Limits::default() });
+        assert_eq!(capped.verdict, Verdict::Incomplete, "entry-capped package should be Incomplete: {capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.contains("only the first 5 were examined")),
+            "expected entry-truncation coverage note: {:?}",
+            capped.coverage_notes
+        );
+        let finding = doctype_finding(&capped);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: the same package under complete discovery grades Error/Observed.
+        let full = validate_bytes_limited(&truncated_entries_zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Fail, "complete discovery control should Fail: {full:?}");
+        let finding = doctype_finding(&full);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
+        // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
+        // pushes raw directory records from 6 to 7.
+        let truncated_dir_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels.clone()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 6, ..Limits::default() });
+        assert!(
+            capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_dir.coverage_notes
+        );
+        let finding = doctype_finding(&capped_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // Control: with complete central-directory discovery, the duplicate is unrelated (`word/pad.xml`),
+        // so `word/header1.xml` is uniquely resolved and grades Error/Observed.
+        let full_dir = validate_bytes_limited(&truncated_dir_zip, Limits::default());
+        assert_eq!(full_dir.verdict, Verdict::Fail, "complete directory control should Fail: {full_dir:?}");
+        let finding = doctype_finding(&full_dir);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+
+        // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
+        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
+        let hidden_dup_header_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/header1.xml", header.clone()),
+                ("word/_rels/header1.xml.rels", header_rels),
+                ("word/xeader1.xml", header),
+            ]),
+            b"word/xeader1.xml",
+            b"word/header1.xml",
+        );
+        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 5, ..Limits::default() });
+        assert!(
+            capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped_hidden.coverage_notes
+        );
+        let finding = doctype_finding(&capped_hidden);
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
