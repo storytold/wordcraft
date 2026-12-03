@@ -18992,6 +18992,63 @@ fn keep_with_next_counts_a_notes_numbers_once() {
     assert_eq!(numbers(true), plain);
 }
 
+/// A kept paragraph's footnote after its own page break goes on the next page with the text
+/// after the break, so it doesn't move the paragraph's start off this page.
+#[test]
+fn keep_lines_ignores_a_footnote_after_its_page_break() {
+    crate::test_fonts();
+    let start_page = |fillers: usize, with_note: bool| {
+        let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), widow_control: Some(false), ..Default::default() };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        let mut d = Document::new();
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), &plain)).collect();
+        let text = format!("Before the break.{}After the break.", wordcraft_doc::para::PAGE_BREAK);
+        d.body.push(para(&text, &ParaProps { keep_lines: Some(true), ..plain.clone() }));
+        if with_note {
+            footnote(&mut d, &Pos::body(fillers, text.len()), &"A note long enough to wrap over several lines. ".repeat(6));
+        }
+        lay(&d).caret(&Pos::body(fillers, 0)).unwrap().page
+    };
+    let fit = (20..100).find(|n| start_page(*n, false) == 1).expect("a filler count that moves the paragraph") - 1;
+    for n in fit - 8..=fit {
+        assert_eq!(start_page(n, true), 0, "the note after the break leaves the start on the first page: {n}");
+    }
+}
+
+/// A kept paragraph whose footnote is too long for any page still moves whole to the next page
+/// when it doesn't fit here: the note starts below it there and continues on the pages after.
+#[test]
+fn keep_lines_moves_with_a_footnote_that_continues() {
+    crate::test_fonts();
+    let pages = |fillers: usize, with_note: bool| {
+        let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), widow_control: Some(false), ..Default::default() };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        let mut d = Document::new();
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), &plain)).collect();
+        let text = "Kept lines that wrap over several lines of the page. ".repeat(8);
+        d.body.push(para(&text, &ParaProps { keep_lines: Some(true), ..plain.clone() }));
+        if with_note {
+            footnote(&mut d, &Pos::body(fillers, text.len()), &"A note longer than any page. ".repeat(400));
+        }
+        let l = lay(&d);
+        (l.caret(&Pos::body(fillers, 0)).unwrap().page, l.caret(&Pos::body(fillers, text.len())).unwrap().page)
+    };
+    let fit = (20..100).find(|n| pages(*n, false).0 == 1).expect("a filler count that moves the paragraph") - 1;
+    for n in fit + 1..=fit + 4 {
+        let (first, last) = pages(n, true);
+        assert_eq!(first, last, "the kept lines stay together: {n}");
+        assert_eq!(first, 1, "they move to the second page: {n}");
+    }
+}
+
 /// Page-anchored body text frames use page coordinates; other anchors remain in body flow.
 #[test]
 fn a_body_text_frame_respects_its_anchors() {
