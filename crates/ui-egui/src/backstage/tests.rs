@@ -950,7 +950,7 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
     a.run("text.insert", json!({"text": "Some text"})).unwrap();
     a.run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
     let mut h = harness(a, egui::vec2(700.0, 500.0));
-    h.run_steps(8);
+    h.run_steps(6);
     let column = h.query_all_by_label("Print").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the settings column");
     let pane = h.query_all_by_label("Sheet 1 of 1").map(|n| n.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the preview");
     assert!(pane.min.x >= column.max.x + 8.0, "a gap between the column and the preview: {column:?} {pane:?}");
