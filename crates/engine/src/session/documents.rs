@@ -137,6 +137,8 @@ impl DocState {
             merge: Default::default(),
             math: None,
             password: None,
+            #[cfg(target_os = "linux")]
+            confirmed_output: None,
             #[cfg(not(target_arch = "wasm32"))]
             recovery_slot: Default::default(),
             also_selected: Vec::new(),
