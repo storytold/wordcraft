@@ -1530,7 +1530,7 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
         collections: "field.alt_stack*2,field.dml_coordinate_warnings*4,field.pending_dml_findings*7";
         scope: "leading mc:Fallback geometry grading resolved at mc:AlternateContent close";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
-        fallback: "grade a leading mc:Fallback as selected only when the AlternateContent closes with no Choice and no unresolved selection; otherwise grade Warning with MsDocumented evidence (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
+        fallback: "grade a leading mc:Fallback (no selection established and selection not yet determinable at that position) as selected only when the AlternateContent closes with no Choice and no unresolved selection; otherwise grade Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
         package_loss: "independent";
     }
     state.alt_depth = state.alt_depth.saturating_sub(1);
@@ -1576,7 +1576,7 @@ fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize)
         collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.pending_dml_findings*2";
         scope: "unclosed leading mc:Fallback geometry findings at scan exit";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
-        fallback: "grade unclosed leading mc:Fallback findings as Warning with MsDocumented evidence because choice-less selection was not established";
+        fallback: "grade unclosed leading mc:Fallback findings as Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch because choice-less selection was not established (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
         package_loss: "independent";
     }
     for ctx in state.alt_stack.drain(..) {
@@ -2436,9 +2436,10 @@ enum DmlBranchSelection {
     PendingLeadingFallback,
 }
 
-/// Determine whether the current XML event sits in an established Supported-selected branch, a
+/// Determine whether the current XML event sits in a definitively selected branch, a
 /// definitively unselected branch, an unresolved `AlternateContent` context, or a leading
-/// `mc:Fallback` whose selection awaits block close.
+/// `mc:Fallback` (no selection established and selection not yet determinable at that position)
+/// whose selection awaits block close.
 fn dml_branch_selection(state: &State) -> DmlBranchSelection {
     observation_contract! {
         rules: "-";
@@ -2477,8 +2478,10 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
 /// Measured Errors require ALL of: Transitional part profile + definitively selected branch at
 /// every enclosing level (bare drawing, first Supported `mc:Choice` before any uncertainty or
 /// leading `Fallback`, or a choice-less `mc:Fallback` with no `Choice` anywhere in its block;
-/// `AlternateContent` branches are evaluated in document order with forward-only uncertainty, and
-/// a leading `mc:Fallback` is deferred until block close so Fallback-first blocks never Error) +
+/// `AlternateContent` branches are evaluated locally in document order with forward-only
+/// uncertainty (even when a later `Choice` names a supported capability), and a leading
+/// `mc:Fallback` (no selection established and selection not yet determinable at that position)
+/// is deferred until block close so Fallback-first blocks never Error) +
 /// measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else is Warning, buffered in
 /// `out` (bounded to one entry past the per-rule finding cap) and flushed after all XML parts have
 /// been scanned so Warnings cannot crowd out measured Errors at the cap.
@@ -2497,7 +2500,7 @@ fn check_dml_coordinates(state: &mut State, id: &ElemId, attrs: &[Attribute], pa
         collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.frames*1,field.pending_dml_findings*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is definitively selected in document order (bare drawing, first Supported Choice before any uncertainty or leading Fallback, or a Fallback in a block with no Choice at all; an Unresolved Choice before selection leaves uncertainty persisting forward through later branches even when a later Choice names a supported capability and never reaches back to an earlier definitively selected Choice, while a Fallback before any Choice has no selection established and selection not yet determinable at that position so it is deferred to block close and grades Warning with MsDocumented evidence if any Choice or unresolved branch follows or the block does not close); Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches (a later Choice or Fallback after a Supported Choice with no pending uncertainty), and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is definitively selected in document order (bare drawing, first Supported Choice before any uncertainty or leading Fallback, or a Fallback in a block with no Choice at all; branches are evaluated locally so after an Unresolved Choice before selection uncertainty persists forward through later branches even when a later Choice names a supported capability and never reaches back to an earlier definitively selected Choice, while a Fallback before any Choice has no selection established and selection not yet determinable at that position so it is deferred to block close and grades Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch if any Choice or unresolved branch follows or the block does not close); Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches (a later Choice or Fallback after a Supported Choice with no pending uncertainty), and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches always report Warning with Observed evidence); other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
