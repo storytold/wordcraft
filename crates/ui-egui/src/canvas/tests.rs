@@ -793,6 +793,24 @@ fn the_text_pointer_stays_off_the_grey_around_the_page() {
     assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "press and move in one frame keep the text pointer");
     h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.step();
+
+    // A Ctrl/⌘ press in the grey area is ignored: no unit selection starts and the pointer stays an arrow.
+    let ctrl = egui::Modifiers::COMMAND;
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    h.event(egui::Event::ModifiersChanged(ctrl));
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl });
+    h.step();
+    assert!(h.state().canvas.unit_drag.is_none(), "a Ctrl/⌘ press in the grey area does not start a unit selection");
+    assert!(!h.state().canvas.dragging, "a Ctrl/⌘ press in the grey area does not start a drag");
+    assert!(h.state().session.sel.is_collapsed(), "a Ctrl/⌘ press in the grey area does not select text");
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow during a Ctrl/⌘ press in the grey area");
+    h.event(egui::Event::PointerMoved(further_beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow during a Ctrl/⌘ drag in the grey area");
+    h.event(egui::Event::PointerButton { pos: further_beside, button: egui::PointerButton::Primary, pressed: false, modifiers: ctrl });
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
 }
 
 /// #4410: with the Format Painter armed, a double-click on a word paints that word, and the
