@@ -8963,6 +8963,121 @@ fn side_wrapping_push_does_not_shift_space_before_band_into_para_area() {
     );
 }
 
+/// #8687: when a Top-and-Bottom object pushes the first line down into a second Top-and-Bottom
+/// object, the paragraph's space before is laid out again below the second object too.
+#[test]
+fn stacked_top_and_bottom_objects_reapply_space_before() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const BEFORE: f32 = 12.0;
+
+    let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+    for block in &mut d.body {
+        if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        }
+    }
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+        p.props.space_before = Some(BEFORE);
+    }
+    let plain = lay(&d);
+    let top_of = |l: &DocLayout, block: u32| {
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some(*y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let anchor_y = top_of(&plain, 0);
+    let probe_y = top_of(&plain, 1);
+
+    // First Top-and-Bottom object ending 5 pt above the probe's original first line (inside its
+    // 12 pt space before), pushing the line down to -5 + 12 = 7..21 pt below probe_y.
+    let first =
+        Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y - 10.0 - anchor_y, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 5.0, first), &Default::default()).unwrap();
+
+    // Second Top-and-Bottom object from 17 to 27 pt below the probe's original first line,
+    // below the unpushed first line's `est_h` (~15 pt) but reaching into the moved line [7, 21+].
+    let second =
+        Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y + 17.0 - anchor_y, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 10.0, second), &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let top = top_of(&l, 1);
+    let second_bottom = shapes(&l.pages[0].items).iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (top - (second_bottom + BEFORE)).abs() < 0.01,
+        "probe first line {top} must start at second object bottom {second_bottom} + {BEFORE} space before"
+    );
+}
+
+/// #8614 / #8687: when a side-wrapping object pushes the first line down into a Top-and-Bottom
+/// object (via either `row_spans` or `skip_row`), the line moves below it without re-applying
+/// `space_before`.
+#[test]
+fn side_wrapping_push_into_top_and_bottom_does_not_reapply_space_before() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const BEFORE: f32 = 12.0;
+
+    // 500 pt leaves no span (`row_spans` Err); 445 pt leaves a ~23 pt strip that `skip_row` skips.
+    for side_width in [500.0, 445.0] {
+        let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+        for block in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+                p.props.space_before = Some(0.0);
+                p.props.space_after = Some(0.0);
+                p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+            }
+        }
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+            p.props.space_before = Some(BEFORE);
+        }
+        let plain = lay(&d);
+        let top_of = |l: &DocLayout, block: u32| {
+            l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let anchor_y = top_of(&plain, 0);
+        let probe_y = top_of(&plain, 1);
+
+        // Side-wrapping object from 0 to 30 pt below the probe's original first line, pushing the
+        // first line down to [30, 44] below probe_y.
+        let side = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y - anchor_y, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(side_width, 30.0, side), &Default::default()).unwrap();
+
+        // Top-and-Bottom object from 32 to 36 pt below probe_y: below the original first line
+        // [0, 14] and reaching into the side-wrapped line [30, 44].
+        let tb =
+            Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y + 32.0 - anchor_y, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 4.0, tb), &Default::default()).unwrap();
+
+        let l = lay(&d);
+        let top = top_of(&l, 1);
+        let tb_bottom = shapes(&l.pages[0].items).iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (top - tb_bottom).abs() < 0.01,
+            "side_width={side_width}: probe first line {top} must start at Top-and-Bottom bottom {tb_bottom} without re-applying {BEFORE} space before"
+        );
+    }
+}
+
 #[test]
 fn float_follows_its_paragraph_to_the_next_page() {
     crate::test_fonts();
