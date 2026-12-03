@@ -518,6 +518,28 @@ fn the_page_in_view_follows_the_caret_while_it_is_on_screen() {
     assert_eq!(viewed_page(caret(2, 90.0), scrolled(330.0), &layout, 100.0), 3, "a caret just above the window is not in view");
 }
 
+/// Two Up centres the shorter page of a spread: the next spread's shorter first page starts lower than its row, and
+/// the gap to the page above is measured to the row's top, so a visible sliver of page 0 still counts (#7149).
+#[test]
+fn the_page_in_view_measures_to_the_next_spreads_top() {
+    use craft::behavior::kurbo::Rect;
+    // Heights 100,100 | 100,200; row gap 10: tops 0,0 | 160 (centred), 110.
+    let rects = vec![
+        Rect::new(0.0, 0.0, 80.0, 100.0),
+        Rect::new(90.0, 0.0, 170.0, 100.0),
+        Rect::new(0.0, 160.0, 80.0, 260.0),
+        Rect::new(90.0, 110.0, 170.0, 310.0),
+    ];
+    let layout = craft::pages::layout::PagedLayout {
+        rects,
+        size: Default::default(),
+        columns: 2,
+        bands: vec![(0.0, 100.0), (0.0, 100.0), (0.0, 100.0), (0.0, 200.0)],
+    };
+    assert_eq!(viewed_page(None, 80.0, &layout, 100.0), 0, "20 points of the first spread are more than the 10-point gap");
+    assert_eq!(viewed_page(None, 95.0, &layout, 100.0), 2, "5 points are a sliver");
+}
+
 /// #856: the left margin beside body text is Word's selection bar. A click selects the line,
 /// a double-click the paragraph, a triple-click (or Ctrl/⌘+click) the document; dragging
 /// selects whole lines and Shift+click extends by lines.
