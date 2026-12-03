@@ -480,10 +480,14 @@ impl<'a> Flow<'a> {
     /// paragraph to start (as [`Self::keep_together`] asks of a paragraph's start), or its last
     /// lines (two under widow/orphan control) go over with that paragraph, as in Word. All of
     /// them going over returns `l0`, and the caller moves on even from a column's top: the
-    /// balancing pass then runs onto another page and the columns are tried taller.
+    /// balancing pass then runs onto another page and the columns are tried taller. Nothing
+    /// moves in the full-height pass that is the balancing's fallback, nor when the paragraph's
+    /// tail and the next paragraph's start could not fit a full column.
     fn kept_tail_end(&self, ctx: &mut Ctx, pb: &PageBuilder, rooms: Rooms, fit: &Fit) -> usize {
         let (rp, n, l0) = (&self.pl.rp, self.n(), self.l0);
-        let balancing = pb.balance.is_some_and(|(page, _)| page + 1 == pb.pages.len());
+        // Not in the full-height fallback pass, which must keep the original layout.
+        let column = pb.uncapped_bottom() - pb.top;
+        let balancing = pb.balance.is_some_and(|(page, h)| page + 1 == pb.pages.len() && h + 0.01 < column);
         if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || !balancing || pb.web {
             return fit.l1;
         }
@@ -491,7 +495,8 @@ impl<'a> Flow<'a> {
         let tail = last.top + last.height - first.top + rooms.bottom;
         let need =
             tail + gap_after(ctx, self.block, rp, self.label.is_some()) + next_first_line(ctx, self.block, self.width, 0, &mut ctx.counters.clone());
-        if pb.y + need <= pb.bottom + 0.01 {
+        // A need no column can hold is left alone, as `keep_together` leaves it.
+        if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
             return fit.l1;
         }
         let mut l1 = n.saturating_sub(if rp.widow_control { 2 } else { 1 }).max(l0);
