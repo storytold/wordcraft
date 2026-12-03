@@ -37,7 +37,7 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
     let mut absent: HashMap<&str, usize> = HashMap::new();
     // The first line from which no line has text outside a code fence.
     let mut no_text_from = usize::MAX;
-    let code_blank = code_blanks(&src_lines);
+    let (code_blank, comment) = code_blanks(&src_lines);
     for block in &doc.body {
         let needle = match block.as_ref() {
             Block::Para(p) => p.text.split_whitespace().next().unwrap_or(""),
@@ -76,7 +76,7 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
             }
         } else if cursor >= src_lines.len() {
             found = src_lines.len();
-        } else if let Some(at) = blank_code_line(block, needle, &src_lines, &code_blank, cursor) {
+        } else if let Some(at) = blank_code_line(block, needle, &src_lines, &code_blank, &comment, cursor) {
             found = at;
             cursor = (at + 1).min(src_lines.len());
         } else if cursor < no_text_from {
@@ -97,9 +97,9 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
 }
 
 /// The line of a blank code line: the first blank line of a code block (see [`code_blanks`]) at
-/// or after `cursor`, when only blank lines and fences come before it. `src_lines.len()` when the
-/// text ends first, and `None` when a line with text comes first.
-fn blank_code_line(block: &Block, needle: &str, src_lines: &[&str], code_blank: &[bool], cursor: usize) -> Option<usize> {
+/// or after `cursor`, when only blank lines, fences and HTML comment lines come before it.
+/// `src_lines.len()` when the text ends first, and `None` when a line with other text comes first.
+fn blank_code_line(block: &Block, needle: &str, src_lines: &[&str], code_blank: &[bool], comment: &[bool], cursor: usize) -> Option<usize> {
     let Block::Para(p) = block else { return None };
     if !needle.is_empty() || p.props.style.as_deref() != Some(CODE_STYLE) {
         return None;
@@ -109,7 +109,7 @@ fn blank_code_line(block: &Block, needle: &str, src_lines: &[&str], code_blank: 
             if code_blank.get(i).copied().unwrap_or(false) {
                 return Some(i);
             }
-        } else if !is_fence(l) {
+        } else if !is_fence(l) && !comment.get(i).copied().unwrap_or(false) {
             return None;
         }
     }
@@ -152,8 +152,9 @@ fn is_indented_code(line: &str) -> bool {
 }
 
 /// For each line, whether it is a blank line of a code block: inside a fenced block, or between
-/// two indented code lines with only blank lines between them.
-fn code_blanks(src_lines: &[&str]) -> Vec<bool> {
+/// two indented code lines with only blank lines between them. The second list holds, for each
+/// line, whether it is part of an HTML comment that starts at the left margin.
+fn code_blanks(src_lines: &[&str]) -> (Vec<bool>, Vec<bool>) {
     // Forward: whether a blank line is inside a fence, or follows an indented code line.
     let mut open: Option<(char, usize)> = None;
     let mut after_indented = false;
@@ -161,35 +162,35 @@ fn code_blanks(src_lines: &[&str]) -> Vec<bool> {
     // starts at the left margin counts: an indented one may belong to a list item, where it ends
     // with the item.
     let mut in_comment = false;
-    let forward: Vec<(bool, bool)> = src_lines
+    let forward: Vec<(bool, bool, bool)> = src_lines
         .iter()
         .map(|l| {
             let blank = l.trim().is_empty();
             if in_comment {
                 in_comment = !l.contains("-->");
-                return (false, false);
+                return (false, false, true);
             }
             if open.is_none() && l.starts_with("<!--") {
                 in_comment = !l.contains("-->");
                 after_indented = false;
-                return (false, false);
+                return (false, false, true);
             }
             match (open, fence_run(l)) {
                 (None, Some(run)) => {
                     open = Some(run);
                     after_indented = false;
-                    (false, false)
+                    (false, false, false)
                 }
                 (Some((c, n)), Some((c2, n2))) if c2 == c && n2 >= n && l.trim_start_matches([' ', '\t']).trim_start_matches(c).trim().is_empty() => {
                     open = None;
-                    (false, false)
+                    (false, false, false)
                 }
-                (Some(_), _) => (blank, false),
+                (Some(_), _) => (blank, false, false),
                 (None, None) => {
                     if !blank {
                         after_indented = is_indented_code(l);
                     }
-                    (false, blank && after_indented)
+                    (false, blank && after_indented, false)
                 }
             }
         })
@@ -197,15 +198,17 @@ fn code_blanks(src_lines: &[&str]) -> Vec<bool> {
     // Backward: a blank line after an indented code line is a code line only when another
     // indented code line follows it.
     let mut out = vec![false; src_lines.len()];
+    let mut comment = vec![false; src_lines.len()];
     let mut before_indented = false;
     for (i, l) in src_lines.iter().enumerate().rev() {
-        let (fenced, after) = forward[i];
+        let (fenced, after, in_comment) = forward[i];
         if !l.trim().is_empty() {
             before_indented = is_indented_code(l) && fence_run(l).is_none();
         }
         out[i] = fenced || (after && before_indented);
+        comment[i] = in_comment;
     }
-    out
+    (out, comment)
 }
 
 pub fn export(doc: &Document) -> Result<String, String> {

@@ -968,6 +968,10 @@ fn block_lines_keep_blank_code_lines_on_their_own_lines() {
     let md = "- item\n  <!--\n\n```\na\n\nb\n```\n";
     let (_, lines) = crate::markdown::import_on_with_lines(md, &Default::default()).unwrap();
     assert_eq!(lines[lines.len() - 3..], [4, 5, 6]);
+    // A comment before the opening fence does not stop the search for a blank first code line.
+    let md = "<!-- comment -->\n```\n\nfoo\n```\nNext\n";
+    let (_, lines) = crate::markdown::import_on_with_lines(md, &Default::default()).unwrap();
+    assert_eq!(lines, [2, 3, 5]);
 }
 
 /// A document's hyperlink can be `javascript:` (WordCraft refuses to follow it); the exported
