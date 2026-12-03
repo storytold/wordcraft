@@ -1344,7 +1344,7 @@ fn vb() -> egui::ViewportId {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn next_pass(ctx: &egui::Context) {
-    let _ = ctx.run_ui(Default::default(), |_| {});
+    ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
