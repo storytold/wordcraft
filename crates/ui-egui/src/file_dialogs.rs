@@ -214,8 +214,25 @@ impl WordApp {
             self.file_dialog = Some(pending);
             return;
         }
-        // If the logical window survived a document replacement, remove only dialogs this job
-        // opened there. A closed window already lost its host. The private ticket dies either way.
+        self.cancel_document_save_chooser(ctx, pending, replaced);
+    }
+
+    /// A failed native attachment parks the logical window but makes its chooser unusable.
+    /// Cancel only that ticket, before another viewport can settle it or the user retries the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_windowless_save_as_for_mount_failure(&mut self, ctx: &egui::Context, window: u64) {
+        if self.file_dialog.as_ref().and_then(|pending| pending.windowless.as_ref()).is_some_and(|job| job.window == window)
+            && let Some(pending) = self.file_dialog.take()
+        {
+            self.cancel_document_save_chooser(ctx, pending, false);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_document_save_chooser(&mut self, ctx: &egui::Context, pending: PendingDialog, replaced: bool) {
+        let Some(job) = pending.windowless else { return };
+        // If the logical window survived a rejection or document replacement, remove only dialogs
+        // this job opened there. A closed window already lost its host. The private ticket dies either way.
         if let Some(host) = self.window_dialog_host_mut(job.window) {
             if let Some((id, serial)) = job.chooser
                 && host.open_serial(id) == Some(serial)

@@ -1197,3 +1197,23 @@ fn windowless_save_as_does_not_cancel_a_later_replace_prompt_with_the_same_id() 
     assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_cancels_when_its_own_surface_is_rejected() {
+    let (mut app, files, first, first_doc, peer, peer_doc) = two_windowless_drafts();
+    let ctx = egui::Context::default();
+    begin_trial_save(&mut app, first, peer);
+    pump_trial_save(&mut app, &ctx);
+    app.cancel_windowless_save_as_for_mount_failure(&ctx, peer);
+    assert!(app.file_dialog.is_some(), "a rejected peer is not the picker's owner");
+    assert!(app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>());
+
+    app.cancel_windowless_save_as_for_mount_failure(&ctx, first);
+    assert!(app.file_dialog.is_none() && app.closing.is_none());
+    assert!(!app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>());
+    assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    assert_eq!(app.session.document_id(), peer_doc);
+    assert!(files.requests().is_empty());
+    assert!(!app.quit_requested);
+}
