@@ -19,6 +19,7 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod document_panels;
 mod drop_intake;
 mod launch_profile;
 #[cfg(target_os = "macos")]
@@ -62,6 +63,8 @@ struct App {
     native_menu: Option<craft::menu::NativeMenu>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
+    /// Native parent windows for the owned picker route, populated only in windowless mode.
+    document_windows: document_panels::DocumentWindows,
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
     /// queue the OS's requests are read from.
     drops: IntakeSender,
@@ -88,14 +91,17 @@ impl App {
     /// One frame's logic: what the OS asked, the app, its file dialogs, then the root window's close
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
+        // Validate native incarnations before WordApp logic can settle an available answer.
+        self.app.pump_owned_picks(ctx, &mut self.document_windows);
         self.app.logic(ctx);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
         self.pump_file_panels(ctx, frame);
-        // A quit that waits for nothing (the documents are answered for) closes the root window.
-        if self.app.quit_requested && !self.app.printing.busy() {
+        // Keep the event loop (and display) alive while a native picker may still use its
+        // parent's handles. Inbound native close is held by WordApp's close decision too.
+        if self.app.quit_requested && !self.app.printing.busy() && !self.app.native_file_panels_open() {
             WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
         }
         // The decision holds the close while a Save Changes prompt is open; a closure over
@@ -114,7 +120,7 @@ impl App {
 
     fn pump_file_panels(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
-        self.app.pump_windowless_save_as(ctx, |panels, host| panels.pump_with::<eframe::Frame>(host, None));
+        self.app.pump_owned_picks(ctx, &mut self.document_windows);
     }
 
     /// Everything that must happen before the process ends, whichever way the window closes.
@@ -658,6 +664,8 @@ fn main() -> eframe::Result {
     let drops = intake.sender();
     // Each start's options, from scratch: a fallback start gets the plain windowed ones.
     let hook_drops = drops.clone();
+    let document_windows = document_panels::DocumentWindows::default();
+    let hook_windows = document_windows.clone();
     let native_options = move |mode: eframe::RootViewportMode| {
         let mut options = eframe::NativeOptions {
             root_viewport_mode: mode,
@@ -680,7 +688,7 @@ fn main() -> eframe::Result {
             }));
         }
         if mode == eframe::RootViewportMode::Windowless {
-            options.viewport_hooks = Some(Arc::new(drop_intake::ChildDrops(hook_drops.clone())));
+            options.viewport_hooks = Some(hook_windows.hooks(hook_drops.clone()));
         }
         options
     };
@@ -846,6 +854,7 @@ fn main() -> eframe::Result {
             native_menu: native_menu::install(&ctx, &app),
             app,
             panels,
+            document_windows,
             drops,
             settings,
             spool,
@@ -1076,6 +1085,7 @@ mod smoke {
                     native_menu: None,
                     app,
                     panels,
+                    document_windows: Default::default(),
                     drops,
                     settings,
                     spool,
