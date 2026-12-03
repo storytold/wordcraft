@@ -1041,3 +1041,43 @@ fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
         assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn save_as_format_loss_requires_current_consent_and_destination() {
+    for action in ["cancel", "replace", "edit", "continue"] {
+        let dir = scratch(&format!("save-as-loss-{action}"));
+        let path = dir.join("converted.odt");
+        std::fs::write(&path, b"Existing destination").unwrap();
+        let (mut app, files) = async_app();
+        typed(&mut app);
+        app.save_as_dialog();
+        answer(&files, path.to_str());
+        assert_eq!(app.poll_file_dialog().unwrap().unwrap()["pending"], "saveFormatLoss");
+        assert_eq!(std::fs::read(&path).unwrap(), b"Existing destination");
+        let id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+        let context = egui::Context::default();
+        if action == "cancel" {
+            app.dialog_host.cancel_by_id(&context, id);
+        } else {
+            if action == "replace" {
+                std::fs::write(&path, b"Changed destination").unwrap();
+            } else if action == "edit" {
+                app.run("text.insert", json!({"text": " After consent was requested"})).unwrap();
+            }
+            app.dialog_host.confirm_by_id(&context, id);
+        }
+        crate::dialogs::prompts::settle_save_format_loss(&mut app, &context, id);
+        if action == "continue" {
+            assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+            assert!(saved_text(&path).contains(UNSAVED));
+            assert!(!app.session.dirty);
+        } else {
+            assert!(app.session.path.is_none());
+            assert!(app.session.dirty);
+            let current: &[u8] = if action == "replace" { b"Changed destination" } else { b"Existing destination" };
+            assert_eq!(std::fs::read(&path).unwrap(), current);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

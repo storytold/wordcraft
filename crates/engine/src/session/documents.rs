@@ -241,6 +241,8 @@ impl Session {
             merge: _,
             math: _,
             password: _,
+            #[cfg(target_os = "linux")]
+            confirmed_output: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery_slot: _,
             also_selected: _,
