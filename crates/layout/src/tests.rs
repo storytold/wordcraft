@@ -18575,6 +18575,39 @@ fn body_text_wraps_around_a_page_anchored_text_frame() {
     assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
 }
 
+/// A page-anchored text frame outside the column still blocks a paragraph whose negative indent
+/// takes its text over the frame: the text goes on to the next page. A right-to-left paragraph's
+/// leading indent is on the right.
+#[test]
+fn a_frame_beside_the_column_blocks_text_with_a_negative_indent() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let page_of_body = |frame_x: f32, rtl: bool| {
+        let mut d = Document::new();
+        let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+        framed.props.frame = Some(TextFrame {
+            w: Some(50.0),
+            h: Some(720.0),
+            h_exact: true,
+            x: frame_x,
+            y: 72.0,
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            wrap: "notBeside".into(),
+            ..Default::default()
+        });
+        d.insert_block(StoryRef::Body, &Path::top(0), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+        let mut body = wordcraft_doc::Paragraph::with_text("Body line", Default::default());
+        body.props.indent_left = Some(-72.0);
+        body.props.bidi = Some(rtl);
+        d.insert_block(StoryRef::Body, &Path::top(1), (*wordcraft_doc::para_block(body)).clone()).unwrap();
+        let l = lay(&d);
+        l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap().page
+    };
+    assert_eq!(page_of_body(0.0, false), 1, "text reaching left over the frame starts on the next page");
+    assert_eq!(page_of_body(562.0, true), 1, "right-to-left text reaching right over the frame starts on the next page");
+}
+
 #[test]
 fn env_hash_memoizes_styles_and_invalidates_on_change() {
     let mut d = Document::new();

@@ -491,12 +491,15 @@ impl PageBuilder<'_> {
     /// At the top with nothing above on this page, so moving on gains no room. A continuous
     /// section starting mid-page is at its top but not fresh: what doesn't fit there goes to the
     /// next page (#3907).
-    pub(crate) fn fresh(&self) -> bool {
-        self.at_top() && self.top <= self.page_top + 0.01 && !self.framed_here()
+    /// `reach` is how far the text reaches past the column's left and right edges (a paragraph's
+    /// negative indents).
+    pub(crate) fn fresh(&self, reach: (f32, f32)) -> bool {
+        self.at_top() && self.top <= self.page_top + 0.01 && !self.framed_here(reach)
     }
-    /// A page-anchored body text frame's wrap area reaches into the current column's text.
-    fn framed_here(&self) -> bool {
-        let (x0, x1) = (self.col_x(), self.col_x() + self.col_w());
+    /// A page-anchored body text frame's wrap area reaches into the current column's text,
+    /// widened by `reach` on the left and right.
+    fn framed_here(&self, (left, right): (f32, f32)) -> bool {
+        let (x0, x1) = (self.col_x() - left, self.col_x() + self.col_w() + right);
         self.framed.iter().any(|r| r.x < x1 && r.right() > x0 && r.y < self.bottom && r.bottom() > self.y)
     }
     /// Move to the next column or page.
