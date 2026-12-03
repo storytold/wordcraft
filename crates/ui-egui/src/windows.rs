@@ -71,6 +71,14 @@ fn window_container_id(id: WindowId) -> egui::Id {
     egui::Id::unique(("wordcraft.window", id.get()))
 }
 
+/// The native surface of a window in the windowless trial.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeMount {
+    Pending,
+    Attached,
+    Rejected,
+}
+
 /// An open window.
 pub(crate) struct Window {
     /// The document it shows.
@@ -88,12 +96,20 @@ pub(crate) struct Window {
     raise: bool,
     /// Its OS window opens cascaded from the window before it; used once, when it first shows.
     place: bool,
+    mount: NativeMount,
+    /// A retry uses a fresh declaration: eframe blocks a rejected id until it has seen a full pass without it.
+    mount_attempt: u64,
 }
 
 impl Window {
     /// A window on `doc`; `place` cascades its OS window from the others when it first shows.
     fn new(doc: u64, ui: Option<Box<WindowUi>>, view: Option<WindowView>, place: bool) -> Window {
-        Window { doc, ui, requests: Vec::new(), view, raise: false, place }
+        Window { doc, ui, requests: Vec::new(), view, raise: false, place, mount: NativeMount::Pending, mount_attempt: 0 }
+    }
+
+    fn container_id(&self, id: WindowId) -> egui::Id {
+        let base = window_container_id(id);
+        if self.mount_attempt == 0 { base } else { base.with(self.mount_attempt) }
     }
 }
 
@@ -191,9 +207,17 @@ impl Windows {
         self.list.get_mut(id)
     }
 
-    /// The window showing document `doc`, the most recently focused if several do.
+    /// The most recently focused window showing document `doc`, preferring an attached view.
     fn of_doc(&self, doc: u64) -> Option<u64> {
-        self.list.recent().find(|&id| self.list.get(id).is_some_and(|w| w.doc == doc)).map(WindowId::get)
+        let mut fallback = None;
+        for id in self.list.recent() {
+            let Some(w) = self.list.get(id).filter(|w| w.doc == doc) else { continue };
+            if !self.windowless_trial || w.mount == NativeMount::Attached {
+                return Some(id.get());
+            }
+            fallback.get_or_insert(id.get());
+        }
+        fallback
     }
 
     /// The document of the window focused last before `key`'s, if any.
@@ -210,7 +234,11 @@ impl Windows {
         if !self.windowless_trial && id == self.root {
             return Some(ViewportId::ROOT);
         }
-        WindowHost::of(ctx).viewport_of(window_container_id(id))
+        let window = self.list.get(id)?;
+        if self.windowless_trial && window.mount != NativeMount::Attached {
+            return None;
+        }
+        WindowHost::of(ctx).viewport_of(window.container_id(id))
     }
 
     /// [`Windows::viewport_of`] for the window with the app's key `key`.
@@ -227,7 +255,13 @@ impl WordApp {
 
     /// How many windows are open.
     pub fn window_count(&self) -> usize {
-        if self.windows.native { self.windows.list.len() } else { 1 }
+        if self.windows.windowless_trial {
+            self.windows.list.iter().filter(|(_, w)| w.mount != NativeMount::Rejected).count()
+        } else if self.windows.native {
+            self.windows.list.len()
+        } else {
+            1
+        }
     }
 
     /// The egui viewport of the active window, the one focused last. Returns ROOT when there is
@@ -361,10 +395,13 @@ impl WordApp {
     }
 
     /// Close the drawn window alone: other windows show its document, which stays open as it is.
-    pub(crate) fn close_window_only(&mut self) -> bool {
-        let Some(next) = self.other_window_on_document() else { return false };
+    pub(crate) fn close_window_only(&mut self) -> Result<bool, String> {
+        let Some(next) = self.other_window_on_document() else { return Ok(false) };
+        if let Some(error) = self.rejected_draft_blocks_last_surface_close() {
+            return Err(error);
+        }
         self.close_shown_window(next);
-        true
+        Ok(true)
     }
 
     /// The drawn window's document has closed: draw window `to` and close this one.
@@ -383,6 +420,14 @@ impl WordApp {
             self.windows.list.focus(id);
             if let Some(w) = self.windows.list.get_mut(id) {
                 w.raise = true;
+                if w.mount == NativeMount::Rejected {
+                    w.mount = NativeMount::Pending;
+                    w.mount_attempt = w.mount_attempt.wrapping_add(1);
+                    w.place = true;
+                    if let Some(ctx) = &self.ctx {
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
         self.settle_windows();
@@ -467,6 +512,9 @@ impl WordApp {
     /// it comes forward; else the window shows the next document. The session leaves a new blank
     /// document when it was the last.
     pub(crate) fn close_shown_document(&mut self) -> Result<(), String> {
+        if let Some(error) = self.rejected_draft_blocks_last_surface_close() {
+            return Err(error);
+        }
         let doc = self.session.document_id();
         let next = self.windows.next_doc(self.windows.shown());
         self.session.close_document(doc).map_err(|e| e.to_string())?;
@@ -583,11 +631,15 @@ impl WordApp {
         let step = StyleCx::with_root(&ctx, |cx| cx.tokens.size.window.cascade);
         let ids: Vec<WindowId> = self.windows.list.ids().filter(|&id| self.windows.windowless_trial || id != self.windows.root).collect();
         let mut closes = Vec::new();
+        let mut rejected = Vec::new();
         for id in ids {
             let Some(w) = self.windows.list.get_mut(id) else { continue };
+            if w.mount == NativeMount::Rejected {
+                continue;
+            }
             let (raise, place) = (std::mem::take(&mut w.raise), std::mem::take(&mut w.place));
             let mut window = DocumentWindow::new(Self::title_in(&menu, id))
-                .id(window_container_id(id))
+                .id(w.container_id(id))
                 .overlay(|overlay| overlay.size_limits(SizeLimits::at_least(MIN_SIZE)));
             if raise {
                 window = window.raise();
@@ -595,7 +647,27 @@ impl WordApp {
             if place && let Some(rect) = self.cascade_from(ui, id, step) {
                 window = window.first_placed(rect);
             }
-            let out = window.show(ui, |ui, cx| self.draw_window(ui, cx, id)).output;
+            let shown = if self.windows.windowless_trial {
+                match window.try_show(ui, |ui, cx| self.draw_window(ui, cx, id)) {
+                    Ok(shown) => shown,
+                    Err(_) => {
+                        if let Some(w) = self.windows.list.get_mut(id) {
+                            w.mount = NativeMount::Rejected;
+                            rejected.push(id);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                window.show(ui, |ui, cx| self.draw_window(ui, cx, id))
+            };
+            if self.windows.windowless_trial
+                && shown.inner.is_some()
+                && let Some(w) = self.windows.list.get_mut(id)
+            {
+                w.mount = NativeMount::Attached;
+            }
+            let out = shown.output;
             if out.focus_gained {
                 self.windows.list.focus(id);
             }
@@ -603,8 +675,82 @@ impl WordApp {
                 closes.push(id);
             }
         }
+        self.recover_rejected_mounts(&rejected, &ctx);
         self.window_events(&closes, &ctx);
         self.after_windows();
+    }
+
+    /// Quit cannot ask about a draft while every view of it lacks a native surface.
+    pub(crate) fn rejected_draft_blocks_quit(&mut self) -> Option<String> {
+        self.report_unavailable_draft(None)
+    }
+
+    /// Closing a document or its view must not retire the last surface if another unsaved
+    /// document may still be inaccessible. The user can retry its view first.
+    pub(crate) fn rejected_draft_blocks_last_surface_close(&mut self) -> Option<String> {
+        let shown = self.windows.shown;
+        if !self.windows.windowless_trial
+            || self.windows.list.get(shown).is_none_or(|w| w.mount != NativeMount::Attached)
+            || self.windows.list.iter().any(|(id, w)| id != shown && w.mount == NativeMount::Attached)
+        {
+            return None;
+        }
+        self.report_unavailable_draft(Some(shown))
+    }
+
+    fn report_unavailable_draft(&mut self, without: Option<WindowId>) -> Option<String> {
+        if !self.windows.windowless_trial {
+            return None;
+        }
+        let blocked = self.windows.list.iter().any(|(_, window)| {
+            window.mount != NativeMount::Attached
+                && (window.mount_attempt > 0 || window.mount == NativeMount::Rejected)
+                && (self.document_unsaved_by_id(window.doc) || self.document_has_comment_drafts(window.doc))
+                && !self.windows.list.iter().any(|(id, other)| Some(id) != without && other.doc == window.doc && other.mount == NativeMount::Attached)
+        });
+        if !blocked {
+            return None;
+        }
+        let message = tl!("An unsaved document's window did not open. Use View > Switch Windows to retry before closing.").to_string();
+        self.status_long(message.clone());
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        Some(message)
+    }
+
+    /// Stop declaring failed surfaces without closing their documents or taking down other windows.
+    fn recover_rejected_mounts(&mut self, rejected: &[WindowId], ctx: &egui::Context) {
+        if rejected.is_empty() {
+            return;
+        }
+        for id in rejected {
+            log::warn!("native document window {} could not be opened", id.get());
+        }
+        if self.closing.as_ref().is_some_and(|c| rejected.iter().any(|id| id.get() == c.window)) {
+            // Its dialog cannot be answered. End the close operation without deciding for the user.
+            self.cancel_closing();
+        }
+        let survivor = self
+            .windows
+            .list
+            .recent()
+            .find(|&id| self.windows.list.get(id).is_some_and(|w| w.mount == NativeMount::Attached && self.session.is_open(w.doc)));
+        if let Some(survivor) = survivor {
+            self.enter_window(survivor.get());
+            self.windows.list.focus(survivor);
+            self.status_long(tl!("A document window could not open. Use View > Switch Windows to try again."));
+        } else if self.window_count() == 0 {
+            // All native declarations failed. A clean startup can exit normally rather than wait
+            // on an invisible window; never discard work that automation has already changed.
+            if self.has_unsaved_documents() {
+                log::error!("no native document window opened; WordCraft is keeping unsaved documents open");
+            } else {
+                log::error!("no native document window opened; restart WordCraft without the windowless trial");
+                self.quit();
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// After the frame's drawing: windows opened or closed meanwhile settle, and the active
@@ -658,7 +804,7 @@ impl WordApp {
             if self.quit_requested || !self.windows.list.contains(id) {
                 continue;
             }
-            if self.windows.list.len() > 1 {
+            if self.window_count() > 1 {
                 self.close_window(id.get());
             } else if self.windows.windowless_trial && self.closing.is_none() && self.enter_window(id.get()) {
                 // No native root close will follow. Quit through the existing guard, then let

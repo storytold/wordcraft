@@ -39,10 +39,13 @@ impl WordApp {
     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        if id == "file.close"
-            && let Some(result) = self.raise_closing()
-        {
-            return Ok(result);
+        if id == "file.close" {
+            if let Some(result) = self.raise_closing() {
+                return Ok(result);
+            }
+            if let Some(error) = self.rejected_draft_blocks_last_surface_close() {
+                return Err(error);
+            }
         }
         // Undo and Redo act on whole steps: a SmartArt typing run still open is folded into its one step first,
         // or Undo would take back only the last keystroke of it.

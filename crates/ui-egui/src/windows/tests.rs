@@ -119,6 +119,143 @@ fn text(a: &WordApp) -> String {
     a.session.doc.plain_text(StoryRef::Body).trim().to_string()
 }
 
+/// Run through the real immediate viewport declaration with a renderer that declines one
+/// attachment as eframe does: it returns without calling that viewport's body.
+fn rejecting_frame(kit: &Kit, a: &mut WordApp, rejected: Option<ViewportId>) -> (Vec<ViewportId>, Vec<ViewportId>) {
+    mount_frame(kit, a, rejected, None)
+}
+
+fn mount_frame(kit: &Kit, a: &mut WordApp, rejected: Option<ViewportId>, closing: Option<ViewportId>) -> (Vec<ViewportId>, Vec<ViewportId>) {
+    use std::{cell::RefCell, rc::Rc};
+
+    let calls = Rc::new(RefCell::new((Vec::new(), Vec::new())));
+    let rendered = calls.clone();
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let id = viewport.ids.this;
+        rendered.borrow_mut().0.push(id);
+        if rejected == Some(id) {
+            return;
+        }
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let events = if closing == Some(id) { vec![ViewportEvent::Close] } else { Vec::new() };
+        let info = ViewportInfo { parent: Some(viewport.ids.parent), inner_rect: Some(rect), outer_rect: Some(rect), events, ..Default::default() };
+        let mut input = egui::RawInput { viewport_id: id, screen_rect: Some(rect), ..Default::default() };
+        input.viewports.insert(id, info);
+        let _ = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        rendered.borrow_mut().1.push(id);
+    });
+    craft::ui::shell::embed::before_input(&kit.ctx, |out| a.frame_input(out));
+    let _ = kit.frame(Vec::new(), Vec::new(), |ui| {
+        a.logic(ui.ctx());
+        a.ui(ui);
+    });
+    std::mem::take(&mut *calls.borrow_mut())
+}
+
+#[test]
+fn rejected_child_keeps_its_draft_and_the_survivor_can_edit_and_retry() {
+    let kit = Kit::new();
+    let mut a = app("Survivor draft");
+    a.enable_windowless_trial(true);
+    let survivor = a.windows.shown();
+    let survivor_doc = a.session.document_id();
+    let (_, drawn) = rejecting_frame(&kit, &mut a, None);
+    let survivor_view = a.windows.viewport(&kit.ctx, survivor).unwrap();
+    assert!(drawn.contains(&survivor_view));
+
+    a.run("file.new", json!({})).unwrap();
+    a.run("text.insert", json!({"text": "Parked draft"})).unwrap();
+    let parked = a.windows.shown();
+    let parked_doc = a.session.document_id();
+    let rejected = ViewportId::from_hash_of(super::window_container_id(a.windows.id_of(parked).unwrap()));
+    let (attempted, drawn) = rejecting_frame(&kit, &mut a, Some(rejected));
+    assert!(attempted.contains(&rejected) && !drawn.contains(&rejected));
+    assert!(drawn.contains(&survivor_view));
+    assert_eq!((a.windows.shown(), a.session.document_id()), (survivor, survivor_doc));
+    assert_eq!(a.windows.viewport(&kit.ctx, survivor), Some(survivor_view));
+    assert_eq!(a.windows.viewport(&kit.ctx, parked), None);
+    assert!(a.status_message().is_some(), "the surviving window is warned");
+    assert!(!a.quit_requested && a.closing.is_none());
+    assert!(a.session.document_dirty(parked_doc));
+    a.run("text.insert", json!({"text": " continues"})).unwrap();
+    assert_eq!(text(&a), "Survivor draft continues");
+    let (attempted, _) = rejecting_frame(&kit, &mut a, Some(rejected));
+    assert!(!attempted.contains(&rejected), "an unrelated repaint cannot retry the failed declaration");
+
+    mount_frame(&kit, &mut a, Some(rejected), Some(survivor_view));
+    assert!(!a.quit_requested && a.closing.is_none(), "native Close cannot consume the only attached surface or start an invisible guard");
+    assert_eq!(a.windows.viewport(&kit.ctx, survivor), Some(survivor_view));
+    assert!(a.run("file.close", json!({})).is_err(), "interactive File Close cannot open an unrelated Save Changes prompt");
+    assert!(a.closing.is_none());
+    let quit = a.ask_before_quit();
+    assert_eq!(quit["quit"], false);
+    assert!(quit["error"].is_string() && a.closing.is_none(), "explicit Quit reports why it is refused");
+    assert!(a.session.document_dirty(survivor_doc) && a.session.document_dirty(parked_doc));
+
+    a.show_window(parked);
+    let (_, drawn) = rejecting_frame(&kit, &mut a, Some(rejected));
+    let new_view = a.windows.viewport(&kit.ctx, parked).unwrap();
+    assert_ne!(new_view, rejected);
+    assert!(drawn.contains(&new_view) && drawn.contains(&survivor_view));
+    assert_eq!(a.session.document_id(), parked_doc);
+    assert_eq!(text(&a), "Parked draft");
+    assert!(!a.quit());
+    assert!(a.closing.is_some(), "after a successful retry, Quit can ask in the document's own window");
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert!(!a.quit_requested && a.closing.is_none());
+    assert!(a.session.document_dirty(survivor_doc) && a.session.document_dirty(parked_doc));
+}
+
+#[test]
+fn closing_an_attached_view_does_not_close_the_dirty_document_behind_its_rejected_peer() {
+    let kit = Kit::new();
+    let mut a = app("Shared unsaved draft");
+    a.enable_windowless_trial(true);
+    let doc = a.session.document_id();
+    let survivor = a.windows.shown();
+    rejecting_frame(&kit, &mut a, None);
+
+    a.new_window();
+    let peer = a.windows.id_of(a.windows.shown()).unwrap();
+    let rejected = ViewportId::from_hash_of(super::window_container_id(peer));
+    rejecting_frame(&kit, &mut a, Some(rejected));
+    assert!(a.closes_only_its_window("file.close", &json!({})));
+    assert!(a.execute("file.close", json!({})).is_err(), "the rejected view-only close is not retried as a document close");
+    assert_eq!(a.windows.shown(), survivor);
+    assert_eq!(a.session.document_id(), doc);
+    assert!(a.session.dirty && a.closing.is_none());
+    assert_eq!(text(&a), "Shared unsaved draft");
+}
+
+#[test]
+fn a_clean_start_with_no_attached_document_window_requests_shutdown() {
+    let kit = Kit::new();
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.enable_windowless_trial(true);
+    let first = a.windows.id_of(a.windows.shown()).unwrap();
+    let rejected = ViewportId::from_hash_of(super::window_container_id(first));
+    let (attempted, drawn) = rejecting_frame(&kit, &mut a, Some(rejected));
+    assert!(attempted.contains(&rejected) && drawn.is_empty());
+    assert!(a.quit_requested && a.closing.is_none(), "a clean invisible app shouldn't wait for input");
+    assert!(a.windows.viewports(&kit.ctx).is_empty());
+}
+
+#[test]
+fn a_rejected_first_window_does_not_discard_preexisting_edits() {
+    let kit = Kit::new();
+    let mut a = app("Unsaved before attach");
+    a.enable_windowless_trial(true);
+    let first = a.windows.id_of(a.windows.shown()).unwrap();
+    let rejected = ViewportId::from_hash_of(super::window_container_id(first));
+    let (_, drawn) = rejecting_frame(&kit, &mut a, Some(rejected));
+    assert!(drawn.is_empty());
+    assert!(!a.quit_requested && a.closing.is_none());
+    assert!(a.session.dirty);
+    assert_eq!(text(&a), "Unsaved before attach");
+    let (attempted, _) = rejecting_frame(&kit, &mut a, Some(rejected));
+    assert!(attempted.is_empty());
+}
+
 #[test]
 fn closing_a_shared_document_window_returns_to_its_peer_not_an_unrelated_document() {
     let mut a = app("Shared draft");

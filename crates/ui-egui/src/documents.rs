@@ -214,6 +214,9 @@ impl WordApp {
         if self.closing.is_some() {
             return json!({"quit": false});
         }
+        if let Some(error) = self.rejected_draft_blocks_quit() {
+            return json!({"quit": false, "error": error});
+        }
         self.ui.backstage = false;
         match self.begin_closing(craft::quit::CloseScope::Quit, documents, "file.close".into(), json!({"quit": true})) {
             Ok(_) => json!({"quit": self.quit_requested}),

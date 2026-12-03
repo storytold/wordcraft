@@ -541,7 +541,7 @@ impl WordApp {
         if let Some(result) = self.raise_closing() {
             return Ok(result);
         }
-        if self.closes_only_its_window("file.close", params) && self.close_window_only() {
+        if self.closes_only_its_window("file.close", params) && self.close_window_only()? {
             return Ok(json!({"closed": true, "window": true}));
         }
         if let Some(e) = crate::control::close_refused(self, "file.close", params) {
