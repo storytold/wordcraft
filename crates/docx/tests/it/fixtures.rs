@@ -2444,33 +2444,51 @@ fn note_separators_and_continuation_notice_round_trip() {
     check(&wordcraft_docx::read(&out).unwrap());
 }
 
-/// A picture frame shape in a footnote or endnote separator opens as the same shape kind as it does
-/// in the body, instead of failing the whole document. (The test name dates from when the body
-/// opened this shape as a rectangle.)
+/// A hyperlinked nested group in a footnote or endnote separator is flattened through the block
+/// mapping just as it is in the document body.
 #[test]
-fn a_frame_shape_in_a_note_separator_reads_as_a_rectangle() {
-    let frame = r#"<w:r><w:drawing><wp:inline><wp:extent cx="508000" cy="381000"/><wp:docPr id="1" name="F"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:prstGeom prst="frame"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#;
+fn linked_nested_group_in_a_note_separator_is_flattened() {
+    let inner = r#"<wpg:grpSp><wpg:cNvPr id="3" name="Inner"><a:hlinkClick r:id="rId9"/></wpg:cNvPr><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="635000" y="0"/><a:ext cx="635000" cy="635000"/><a:chOff x="0" y="0"/><a:chExt cx="635000" cy="635000"/></a:xfrm></wpg:grpSpPr><wps:wsp><wps:cNvPr id="4" name="Frame"/><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm><a:prstGeom prst="frame"/></wps:spPr><wps:bodyPr/></wps:wsp></wpg:grpSp>"#;
+    let group = format!(
+        r#"<w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="635000"/><wp:docPr id="1" name="Outer"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/><a:chOff x="0" y="0"/><a:chExt cx="1270000" cy="635000"/></a:xfrm></wpg:grpSpPr>{inner}</wpg:wgp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+    );
     let notes = |root: &str, item: &str| {
-        format!(r#"<w:{root} {W_NS}><w:{item} w:type="separator" w:id="-1"><w:p>{frame}<w:r><w:separator/></w:r></w:p></w:{item}></w:{root}>"#)
+        format!(r#"<w:{root} {W_NS}><w:{item} w:type="separator" w:id="-1"><w:p>{group}<w:r><w:separator/></w:r></w:p></w:{item}></w:{root}>"#)
     };
     let footnotes = notes("footnotes", "footnote");
     let endnotes = notes("endnotes", "endnote");
+    let link_rels = rels(&[("rId9", "hyperlink", "https://example.com/")]);
     let bytes = docx(
-        &format!("<w:p>{frame}</w:p>"),
-        &[("rId1", "footnotes", "footnotes.xml"), ("rId2", "endnotes", "endnotes.xml")],
-        &[("word/footnotes.xml", &footnotes), ("word/endnotes.xml", &endnotes)],
+        &format!("<w:p>{group}</w:p>"),
+        &[("rId1", "footnotes", "footnotes.xml"), ("rId2", "endnotes", "endnotes.xml"), ("rId9", "hyperlink", "https://example.com/")],
+        &[
+            ("word/footnotes.xml", &footnotes),
+            ("word/_rels/footnotes.xml.rels", &link_rels),
+            ("word/endnotes.xml", &endnotes),
+            ("word/_rels/endnotes.xml.rels", &link_rels),
+        ],
     );
     let d = wordcraft_docx::read(&bytes).unwrap();
-    let shapes = |p: &Paragraph| -> Vec<(ShapeKind, f32)> {
-        p.objects.iter().filter_map(|o| if let InlineObject::Shape { kind, w, .. } = o { Some((*kind, *w)) } else { None }).collect()
+    let flattened = |p: &Paragraph| -> Vec<(f32, f32, ShapeKind, f32)> {
+        let Some(children) = p.objects.iter().find_map(|o| match o {
+            InlineObject::Group { children, .. } => Some(children),
+            _ => None,
+        }) else {
+            panic!("{:?}", p.objects);
+        };
+        children
+            .iter()
+            .map(|c| match &c.obj {
+                InlineObject::Shape { kind, w, .. } => (c.x, c.y, *kind, *w),
+                other => panic!("{other:?}"),
+            })
+            .collect()
     };
-    let in_body = shapes(d.body[0].as_para().unwrap());
-    assert_eq!(in_body.len(), 1, "{in_body:?}");
-    assert_eq!(in_body[0].1, 40.0);
-    assert_eq!(in_body[0].0, ShapeKind::Frame);
+    let in_body = flattened(d.body[0].as_para().unwrap());
+    assert_eq!(in_body, [(50.0, 0.0, ShapeKind::Frame, 50.0)]);
     for separators in [&d.footnote_separators, &d.endnote_separators] {
         let sep = separators.separator.as_ref().unwrap()[0].as_para().unwrap();
-        assert_eq!(shapes(sep), in_body);
+        assert_eq!(flattened(sep), in_body);
     }
 }
 
