@@ -65,11 +65,12 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         row_cells.first().map(|f| std::iter::once(f.x).chain(row_cells.iter().map(|b| b.right())).collect()).unwrap_or_default();
     // While a column marker is dragged the markers show where the preview puts their borders (the ruler draws them
     // where it is told), so the grabbed marker follows the pointer and the ones right of it move along.
+    let caret_row_idx = app.session.sel.focus.path.cell().map(|(_, r, _)| r);
     let mods = crate::table_resize::mods_now(ui.ctx());
     let borders: Vec<f32> = borders_page
         .iter()
         .enumerate()
-        .map(|(line, &x)| to_start(app.canvas.table_resize.as_ref().and_then(|d| d.ruler_line_x(mods, line)).unwrap_or(x)))
+        .map(|(line, &x)| to_start(crate::table_resize::caret_drag(app, pi).and_then(|d| d.ruler_line_x(mods, caret_row_idx, line)).unwrap_or(x)))
         .collect();
     let row_y = row_cells.first().map_or(0.0, |b| b.y + b.h / 2.0);
     let bottoms = row_bottoms(app, layout, pi);
@@ -100,6 +101,18 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         .gutter(f64::from(sect.gutter))
         .mirrored_even(mirrored)
         .show_at(ui, canvas_rect);
+
+    if crate::table_resize::measuring(app, ui.ctx(), pi) {
+        let bar = output.ruler.edit.response.rect;
+        let painter = ui.painter_at(bar);
+        let t = ui.visuals();
+        for (mid, w) in crate::table_resize::widths(app, ui.ctx(), layout, pi) {
+            let at = egui::pos2(placed.rect.min.x + mid * placed.scale as f32, bar.center().y);
+            let text = painter.layout_no_wrap(app.session.format_length(w), egui::FontId::proportional(9.5), t.text_color());
+            painter.rect_filled(egui::Rect::from_center_size(at, text.size() + egui::vec2(4.0, 0.0)), 1.0, t.window_fill());
+            painter.galley(at - text.size() / 2.0, text, t.text_color());
+        }
+    }
 
     if let Some(k) = output.ruler.kind {
         app.canvas.tab_kind = doc_align(k);
