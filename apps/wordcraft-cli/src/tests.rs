@@ -1,6 +1,23 @@
 use super::*;
 use std::io::Read;
 
+/// The desktop app's Nightly bootstrap is never a CLI option, in either spelling.
+#[test]
+fn the_launcher_profile_bootstrap_is_refused_in_both_forms() {
+    for argv in [
+        &["--launch-profile", "nightly-v1", "--profile-root", "/nightly/profiles/wordcraft", "--version"][..],
+        &["--launch-profile=nightly-v1", "--profile-root=/nightly/profiles/wordcraft"][..],
+        &["--profile-root", "/nightly/profiles/wordcraft"][..],
+    ] {
+        let argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
+        assert!(launcher_profile_flag(&argv), "{argv:?}");
+    }
+    for argv in [&["--version"][..], &["proof.check", "--launch-profiles"][..], &["--profile-roots"][..]] {
+        let argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
+        assert!(!launcher_profile_flag(&argv), "{argv:?}");
+    }
+}
+
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).into()).collect()
 }
@@ -213,10 +230,12 @@ fn only_the_opened_file_may_be_other_than_unicode() {
     assert_eq!(ok(vec!["run".into(), "--print".into(), "--file".into(), latin1()]), Some(PathBuf::from(latin1())));
     assert_eq!(ok(vec!["info".into(), "in.docx".into()]), None);
     // Every command that opens a file reaches the open with it (no such file here), so
-    // `OPENS_FILE` and the commands' own arguments agree.
+    // `OPENS_FILE` and the commands' own arguments agree. `validate` takes exactly one path, so it
+    // is checked separately below, together with its exit-3 usage status.
     let missing = || OsString::from_vec(b"/definitely/not/caf\xe9.docx".to_vec());
     let mut opening: Vec<Vec<OsString>> = OPENS_FILE
         .iter()
+        .filter(|(cmd, _)| *cmd != "validate")
         .map(|(cmd, n)| [vec![(*cmd).into()], vec![OsString::from("refresh"); *n], vec![missing(), "out.png".into()]].concat())
         .collect();
     opening.push(vec!["run".into(), "--file".into(), missing()]);
@@ -224,6 +243,7 @@ fn only_the_opened_file_may_be_other_than_unicode() {
         let e = run(&raw).unwrap_err().to_string();
         assert!(e.contains("No such file"), "{raw:?}: {e}");
     }
+    assert!(matches!(run(&["validate".into(), missing()]), Err(Failure::Status(3))));
     for (raw, n) in [
         (vec!["zotero".into(), latin1(), "in.docx".into()], 2),
         (vec!["render".into(), "in.docx".into(), latin1()], 3),
@@ -281,6 +301,7 @@ fn every_agent_entry_point_refuses_to_start_without_both_roots() {
         ("run", NotAgent("runs the commands and script named on its command line, then exits")),
         ("commands", NotAgent("lists the commands; touches no file")),
         ("parity", NotAgent("prints the feature catalog; touches no file")),
+        ("validate", NotAgent("validates the one file named on its command line, then exits")),
         ("mcp", Agent),
         ("zotero", NotAgent("runs one named Zotero command; Zotero's replies edit citations and name no file")),
     ];
@@ -544,6 +565,64 @@ fn script_builds_a_document_and_saves_docx_and_pdf_relative_to_the_script() {
 }
 
 #[test]
+fn run_saves_each_cli_output_and_still_accepts_a_single_save() {
+    let dir = script_dir("cli-saves");
+    let input = dir.join("in.docx");
+    let docx = dir.join("out.docx");
+    let pdf = dir.join("out.pdf");
+    run(&args(&["run", "--template", "sample", "--save", &input.to_string_lossy()])).unwrap();
+    run(&args(&["run", "--file", &input.to_string_lossy(), "--save", &docx.to_string_lossy(), "--save", &pdf.to_string_lossy()])).unwrap();
+    assert_eq!(listed_text(&open(&docx, None).unwrap().doc).unwrap(), listed_text(&open(&input, None).unwrap().doc).unwrap());
+    assert!(std::fs::read(pdf).unwrap().starts_with(b"%PDF"));
+}
+
+#[test]
+fn run_saves_script_and_cli_outputs() {
+    let dir = script_dir("mixed-saves");
+    let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.txt","script.docx"]}"#);
+    let first = dir.join("cli.txt");
+    let second = dir.join("cli.docx");
+    run(&args(&["run", "--save", &first.to_string_lossy(), "--script", &script, "--save", &second.to_string_lossy()])).unwrap();
+    for path in [dir.join("script.txt"), dir.join("script.docx"), first, second] {
+        assert!(path.is_file(), "{} was not written", path.display());
+    }
+}
+
+#[test]
+fn run_rejects_a_missing_second_save_path_before_writing() {
+    let dir = script_dir("missing-save");
+    let first = dir.join("first.docx");
+    let first_path = first.to_string_lossy();
+    for tail in [vec!["--save"], vec!["--save", "--print"], vec!["--save", ""]] {
+        let mut argv: Vec<&str> = vec!["run", "--save", &first_path];
+        argv.extend(tail);
+        assert_eq!(run(&args(&argv)), Err("run: --save requires a path".into()));
+        assert!(!first.exists());
+    }
+}
+
+#[test]
+fn run_preflights_script_and_cli_outputs_in_order_before_writing() {
+    let dir = script_dir("preflight-saves");
+    let first = dir.join("first.docx");
+    let invalid = dir.join("missing/later.docx");
+    let last = dir.join("missing-too/last.docx");
+    let mut script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["missing-script/script.docx"]}"#);
+    let first_path = first.to_string_lossy();
+    let invalid_path = invalid.to_string_lossy();
+    let last_path = last.to_string_lossy();
+    let argv = |script: &str| args(&["run", "--save", &first_path, "--save", &invalid_path, "--script", script, "--save", &last_path]);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("script.docx"), "{err}");
+    assert!(!first.exists());
+
+    script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.docx"]}"#);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("later.docx"), "{err}");
+    assert!(!first.exists() && !dir.join("script.docx").exists());
+}
+
+#[test]
 fn script_with_a_bad_output_writes_no_output() {
     let dir = script_dir("badout");
     let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["a.docx","b.xyz"]}"#);
@@ -683,6 +762,114 @@ fn script_parse_resolves_paths_against_the_base() {
     assert_eq!(s.commands.len(), 1);
 }
 
+/// Finding 3: a surplus operand is a usage error (exit 3) rejected in the operand check, before any
+/// file is validated, so a valid first path can no longer make `validate a.docx b.docx` print PASS.
+/// The two paths are DIFFERENT files and validating either one would return `Ok`; the code path
+/// returns `Status(3)` from the `paths.len() != 1` check before `validate_path` runs, so no file was
+/// validated to produce it. (A `Status(3)` on its own does not prove that — `validate` also returns
+/// it for an I/O error after a single valid operand reaches the validator — which is why the
+/// operand check, not the status, is what establishes the rejection happened first.)
+#[test]
+fn validate_rejects_missing_or_surplus_operands_without_validating() {
+    let dir = std::env::temp_dir().join(format!("wc-cli-validate-args-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first.docx");
+    let second = dir.join("second.docx");
+    run(&args(&["run", "--template", "sample", "--save", &first.to_string_lossy()])).unwrap();
+    run(&args(&["run", "--template", "sample", "--save", &second.to_string_lossy()])).unwrap();
+    let (first, second) = (first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned());
+    assert_ne!(first, second, "the two operands must be different files");
+    assert_eq!(run(&args(&["validate", &first])), Ok(()), "one valid path reports PASS");
+    assert_eq!(
+        run(&args(&["validate", &first, &second])),
+        Err(Failure::Status(3)),
+        "two different paths are a usage error; validating either would return Ok, so it validated neither"
+    );
+    assert_eq!(run(&args(&["validate"])), Err(Failure::Status(3)), "no path is a usage error");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Finding 4: `validate` is in `OPENS_FILE`, so a file name that is not valid Unicode reaches the
+/// validator by its preserved path rather than being rejected as a bad argument.
+/// APFS refuses invalid UTF-8 file names, so macOS covers native path handling without creating one.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn validate_accepts_a_file_name_that_is_not_unicode() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = std::env::temp_dir().join(format!("wc-cli-validate-nonutf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = wordcraft_doc::Document::from_text("Bonjour");
+    let bytes = wordcraft_engine::io::save_bytes("x.docx", &doc).unwrap();
+    let mut name = dir.as_os_str().to_os_string().into_vec();
+    name.extend_from_slice(b"/caf\xe9.docx");
+    let path = PathBuf::from(OsString::from_vec(name));
+    std::fs::write(&path, bytes).unwrap();
+    let raw = vec![OsString::from("validate"), path.into_os_string()];
+    assert_eq!(run(&raw), Ok(()), "a non-Unicode path validates and reports PASS");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A real `.docx` archive with `extra` parts added: content types, package relationships, the main
+/// document and an empty main relationships part. Used to drive `validate_bytes` from real bytes so
+/// a document-controlled entry name is shown to reach the report the way production does.
+fn validate_fixture_zip(extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = craft_zip::Writer::new();
+    w.add(
+        "[Content_Types].xml",
+        br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        craft_zip::Compression::Stored,
+    )
+    .unwrap();
+    w.add(
+        "_rels/.rels",
+        br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        craft_zip::Compression::Stored,
+    )
+    .unwrap();
+    w.add(
+        "word/document.xml",
+        br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#,
+        craft_zip::Compression::Stored,
+    )
+    .unwrap();
+    for (name, bytes) in extra {
+        w.add(name, bytes, craft_zip::Compression::Stored).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+/// Finding 5: document-controlled text (a ZIP entry name) is escaped in the human report, while the
+/// JSON form keeps serde's escaping. The input is a real archive whose entry name carries a control
+/// character, so the test shows the name actually reaches the escaped fields (part and message).
+#[test]
+fn human_report_escapes_document_controlled_text() {
+    let evil = "word/evil\u{1b}[2J.bin";
+    let printable = "word/café—naïve.bin";
+    let zip = validate_fixture_zip(&[(evil, b"x"), (printable, b"x")]);
+    let report = wordcraft_validate::validate_bytes(&zip);
+    // The undeclared part carries the raw control character in its part field and its message.
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some(evil))
+        .unwrap_or_else(|| panic!("expected CT-UNDECLARED at the control-character name: {:#?}", report.findings));
+    assert!(finding.message.contains(evil), "the name reaches the message too: {:?}", finding.message);
+
+    let human = render_validate_report(&report);
+    assert!(!human.contains('\u{1b}'), "no raw escape survives the human report: {human:?}");
+    assert!(human.contains("\\u{1b}"), "{human:?}");
+    assert!(human.contains("[2J"), "the surrounding name text is kept as written: {human:?}");
+    // Printable Unicode in a name is left as written.
+    assert!(human.contains(printable), "printable Unicode must be untouched: {human:?}");
+
+    // JSON output is unchanged by the human escaping: serde still emits the control character as
+    // its own JSON escape.
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("\\u001b"), "{json}");
+}
+
 #[test]
 fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
     let hidden = "a\u{ad}b\u{200b}c\u{200d}d\u{2060}e\u{2064}f\u{feff}g\u{e0041}h\u{e007f}i\u{85}j\u{202e}k";
@@ -697,4 +884,19 @@ fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
     assert!(!line.chars().any(is_unsafe_char), "{line}");
     assert!(line.contains("\\ud800") || line.contains("\\udb40"), "{line}");
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
+}
+
+/// Native non-Unicode paths survive argument parsing and reach the validator's I/O error path.
+/// No file is created: APFS refuses invalid UTF-8 names. The original bytes, rather than their
+/// lossy display spelling, must be retained even when options precede the operand.
+#[cfg(unix)]
+#[test]
+fn validate_preserves_a_non_unicode_path_without_creating_a_file() {
+    use std::os::unix::ffi::OsStringExt;
+    let raw_path = OsString::from_vec(b"wordcraft-nonexistent-caf\xe9.docx".to_vec());
+    let raw = vec![OsString::from("validate"), OsString::from("--json"), raw_path.clone()];
+    let (_, parsed) = text_args(&raw).unwrap();
+    assert_eq!(parsed.as_deref(), Some(Path::new(&raw_path)));
+    assert!(parsed.as_deref().unwrap().to_str().is_none());
+    assert_eq!(run(&raw), Err(Failure::Status(3)), "native path reaches I/O handling");
 }
