@@ -17,6 +17,7 @@ mod header_legacy_float;
 mod joined;
 mod keep_next_section;
 mod ligature;
+mod line_end_kern;
 pub(crate) mod linear;
 mod missing_glyphs;
 mod nbsp;
@@ -1002,7 +1003,7 @@ fn a_megabyte_long_word_lays_out_quickly() {
 
 /// A cluster with the given advance and kind, for the tests that measure a word by hand.
 fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluster {
-    para::Cluster { start: 0, end: 1, adv, kind, style: 0, g0: 0, g1: 1, break_after, obj_h: 0.0, obj_d: 0.0, dot: false }
+    para::Cluster { start: 0, end: 1, adv, kind, style: 0, g0: 0, g1: 1, break_after, obj_h: 0.0, obj_d: 0.0, dot: false, kern: 0.0 }
 }
 
 /// A word that a negative advance makes narrower still fits beside a float: the width of a word
@@ -2007,6 +2008,54 @@ fn leader_dots_are_spaced_and_placed_as_in_word() {
             assert!((end - last).abs() < 1e-2, "{case}: the last dot is at {end}, not the last that ends before {number}: {last}");
         }
     }
+}
+
+/// A TOC entry with a right indent and its right tab at the margin, past the indent (Word's TOC
+/// styles): the page number may end past the indent, up to the stop. Like Word, the number stays
+/// on the text's line whenever it fits between the text and the stop, also when the text ends
+/// less than a digit short of the indent; when it doesn't fit there, the tab and the number go
+/// to the next line as before.
+#[test]
+fn right_tab_past_the_right_indent_takes_its_number_up_to_the_stop() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let stop = 72.0 + 468.0;
+    let mut close = 0;
+    for indent in [28.35f32, 6.0] {
+        let edge = stop - indent;
+        for m in 20..40 {
+            for r in 2..7 {
+                let text = format!("{}{}\t104", "abc ".repeat(m), "y".repeat(r));
+                let n = text.chars().count();
+                let tab = n - 4;
+                let mut d = Document::from_text(&text);
+                d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+                    p.indent_right = Some(indent);
+                    p.tabs = Some(vec![TabStop { pos: 468.0, align: TabAlign::Right, leader: TabLeader::Dot }]);
+                })
+                .unwrap();
+                let l = lay(&d);
+                let Some(para) = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.clone()) } else { None })
+                else {
+                    panic!("no lines")
+                };
+                let line_of = |k: usize| para.lines.iter().position(|l| l.c0 <= k && k < l.c1).unwrap();
+                // Where the text ends and how wide the number is (the text's last letter and the number
+                // are each on one line; the last two letters are both a "y").
+                let last = l.caret(&Pos::body(0, tab - 1)).unwrap().x;
+                let text_end = last + (last - l.caret(&Pos::body(0, tab - 2)).unwrap().x);
+                let end = l.caret(&Pos::body(0, n)).unwrap().x;
+                let number = end - l.caret(&Pos::body(0, n - 3)).unwrap().x;
+                assert!((end - stop).abs() < 0.5, "indent {indent}, {m} words + {r}: number ends at {end}");
+                assert_eq!(line_of(tab), line_of(n - 1), "indent {indent}, {m} words + {r}: the tab and its number are on different lines");
+                let same = line_of(tab) == line_of(tab - 1);
+                assert_eq!(same, text_end + number <= stop + 0.01, "indent {indent}, {m} words + {r}: text ends at {text_end}, number {number} wide");
+                if same && text_end > edge - number / 3.0 {
+                    close += 1;
+                }
+            }
+        }
+    }
+    assert!(close > 0, "no entry whose text ends within a digit of the indent");
 }
 
 /// A left tab whose only stop is past the right indent wraps; on the next line it still can't
@@ -3752,6 +3801,74 @@ fn turned_text_uses_min_height() {
             .unwrap();
         assert!(lines > 1);
     }
+}
+
+/// A minimum height is the turned text's length only while the lines wrapped to it fit across the
+/// column. In a narrow cell they would pile up sideways, so the text keeps its unwrapped length
+/// instead: it runs on past the minimum and the row grows to hold it, rather than spilling out.
+#[test]
+fn turned_text_in_a_narrow_cell_keeps_its_unwrapped_length() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    for turn in [TextDirection::Up, TextDirection::Down] {
+        let mut d = Document::from_text("After");
+        let mut t = Table::new(1, 2, 60.0);
+        t.props.style = None;
+        t.rows[0].props.height = Some(80.0);
+        t.rows[0].props.height_rule = HeightRule::AtLeast;
+        t.rows[0].cells[1].props.text_direction = turn;
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"word ".repeat(12), Default::default()))];
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let it = l.pages[0].items.iter().find(|it| matches!(it, Placed::Lines { path, .. } if path.0 == [0, 0, 1, 0])).unwrap();
+        let lines = if let Placed::Lines { l0, l1, .. } = it { l1 - l0 } else { 0 };
+        assert_eq!(lines, 1, "{turn:?}: the lines at 80pt would not fit across the narrow cell");
+        let b = it.turned_bounds().unwrap();
+        assert!(b.w < 20.0, "{turn:?}: one line across the cell, not a stack spilling sideways: {b:?}");
+        assert!(b.h > 80.0, "{turn:?}: the text keeps its unwrapped length and the row grows: {b:?}");
+    }
+}
+
+/// The probe is skipped inside a text box: the box's own layout decides its size, so turned text
+/// there keeps its unwrapped length even when the lines at the minimum height would fit across
+/// the cell (which is exactly when a body table would take the minimum as the length).
+#[test]
+fn a_text_box_skips_the_min_height_probe_for_turned_text() {
+    use wordcraft_doc::props::HeightRule;
+    crate::test_fonts();
+    let mut d = Document::from_text("Before\nafter");
+    let mut t = Table::new(1, 2, 468.0);
+    t.props.style = None;
+    t.rows[0].props.height = Some(80.0);
+    t.rows[0].props.height_rule = HeightRule::AtLeast;
+    t.rows[0].cells[1].props.text_direction = TextDirection::Down;
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"word ".repeat(12), Default::default()))];
+    let id = d.add_part(wordcraft_doc::PartKind::TextBox, vec![wordcraft_doc::Block::Table(t).into()]);
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 468.0,
+        h: 400.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: Some(id),
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let off = d.para(StoryRef::Body, &Path::top(0)).map_or(0, |p| p.len());
+    d.insert_object(&Pos::body(0, off), shape, &Default::default()).unwrap();
+    let l = lay(&d);
+    let it = l.pages[0]
+        .items
+        .iter()
+        .find(|it| matches!(it, Placed::Lines { story: StoryRef::Part(s), path, .. } if *s == id && path.0 == [0, 0, 1, 0]))
+        .unwrap();
+    let lines = if let Placed::Lines { l0, l1, .. } = it { l1 - l0 } else { 0 };
+    assert_eq!(lines, 1, "the text box skips the probe: the text keeps its unwrapped length");
+    let b = it.turned_bounds().unwrap();
+    assert!(b.h > 80.0, "and so it runs on past the minimum height: {b:?}");
 }
 
 #[test]
@@ -8566,6 +8683,219 @@ fn top_and_bottom_float_pushes_its_own_first_line_down() {
     assert!((c.top - top).abs() < 2.0, "{c:?} vs {top}");
 }
 
+/// #7143: a Top-and-Bottom rectangle anchored to one paragraph that ends inside the *next*
+/// paragraph's space before (or reaches into its first line) pushes that paragraph down to the
+/// rectangle's bottom **plus** the space before. A rectangle in the previous paragraph's space
+/// after must move nothing.
+#[test]
+fn paragraph_drops_below_an_object_in_its_space_before() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const BEFORE: f32 = 12.0;
+    const RULE_H: f32 = 1.0;
+
+    // Paragraph 0 holds the rule; paragraph 1 has the space before. Exact 14 pt lines keep the
+    // geometry steady. The gap between them is paragraph 1's space before, or (case 3) paragraph
+    // 0's space after.
+    let document = |rule_y: Option<f32>, before: f32, after: f32| {
+        let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+        for block in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+                p.props.space_before = Some(0.0);
+                p.props.space_after = Some(after);
+                p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+            }
+        }
+        if let Some(y) = rule_y {
+            let f = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y, ..Default::default() };
+            d.insert_object(&Pos::body(0, 0), rect_shape(144.0, RULE_H, f), &Default::default()).unwrap();
+        }
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+            p.props.space_before = Some(before);
+        }
+        d
+    };
+    let lines = |d: &Document| {
+        let l = lay(d);
+        let top = |block: u32| {
+            l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let rules = shapes(&l.pages[0].items);
+        (top(0), top(1), rules)
+    };
+    let (anchor, probe, _) = lines(&document(None, BEFORE, 0.0));
+    assert!(probe > anchor + 14.0, "the probe starts below the anchor line and its space before");
+
+    // Case 1: the rule ends 6 pt into the probe's 12 pt space before (wholly inside it).
+    // Case 2: the rule ends 6 pt into the probe's first line.
+    let mut failures = Vec::new();
+    for (rule_bottom, label) in [(probe - 6.0, "inside space before"), (probe + 6.0, "over first line")] {
+        let y = rule_bottom - RULE_H - anchor;
+        let (_, top, shapes) = lines(&document(Some(y), BEFORE, 0.0));
+        assert_eq!(shapes.len(), 1, "{label}: one rule drawn: {shapes:?}");
+        let bottom = shapes[0].bottom();
+        assert!((bottom - rule_bottom).abs() < 1.0, "{label}: rule bottom {bottom} vs {rule_bottom}");
+        if top < bottom + BEFORE - 0.01 {
+            failures.push(format!("{label}: probe first line {top} must start at rule bottom {bottom} + {BEFORE} space before"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+
+    // Case 3: the same rule in the previous paragraph's 12 pt space after (the probe has no
+    // space before of its own) takes no room, as in Word.
+    let (anchor, plain, _) = lines(&document(None, 0.0, BEFORE));
+    let y = plain - 6.0 - RULE_H - anchor;
+    let (_, top, shapes) = lines(&document(Some(y), 0.0, BEFORE));
+    assert_eq!(shapes.len(), 1, "in space after: one rule drawn: {shapes:?}");
+    assert!((top - plain).abs() < 0.01, "in space after: probe first line {top} must not move from {plain}");
+}
+
+/// #7143, #7276 follow-up: only the space before that is really laid out above a paragraph can
+/// hold a Top-and-Bottom object. Space before removed by collapsing against the paragraph above,
+/// by same-style contextual spacing, or at the top of a page takes no room, so a rule there must
+/// not push the paragraph down. The part of the gap that *is* applied still counts.
+#[test]
+fn top_and_bottom_float_in_space_before_not_laid_out_takes_no_room() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const RULE_H: f32 = 1.0;
+
+    // Paragraph 1's space before and paragraph 0's space after make the gap between them, which
+    // Word merges. Exact 14 pt lines keep the geometry steady. Paragraph 1's own contextual
+    // spacing (or its page break) can remove the space before, leaving paragraph 0's after.
+    let document = |after: f32, before: f32, contextual: bool, page_break: bool| {
+        let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+        for block in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+                p.props.space_before = Some(0.0);
+                p.props.space_after = Some(after);
+                p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+                p.props.contextual_spacing = Some(false);
+            }
+        }
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+            p.props.space_before = Some(before);
+            p.props.contextual_spacing = Some(contextual);
+            p.props.page_break_before = Some(page_break);
+        }
+        d
+    };
+    // The page and top of block `block`'s first line.
+    let top_in = |l: &DocLayout, block: u32| {
+        l.pages.iter().enumerate().find_map(|(pi, page)| {
+            page.items.iter().find_map(|i| match i {
+                Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some((pi, *y)),
+                _ => None,
+            })
+        })
+    };
+    // The rule's bottom is `above` points above the probe's first line; it is anchored in
+    // paragraph `anchor`. Returns the probe's page, its top, and the drawn rules.
+    let lines = |after: f32, before: f32, contextual: bool, page_break: bool, anchor: u32, above: f32| {
+        let plain = lay(&document(after, before, contextual, page_break));
+        let (pi, probe) = top_in(&plain, 1).unwrap();
+        let (_, anchor_top) = top_in(&plain, anchor).unwrap();
+        let mut d = document(after, before, contextual, page_break);
+        let f = Float {
+            wrap: Wrap::TopAndBottom,
+            h_rel: Anchor::Column,
+            v_rel: Anchor::Paragraph,
+            y: probe - above - RULE_H - anchor_top,
+            ..Default::default()
+        };
+        d.insert_object(&Pos::body(anchor as usize, 0), rect_shape(144.0, RULE_H, f), &Default::default()).unwrap();
+        let l = lay(&d);
+        let (page, top) = top_in(&l, 1).unwrap();
+        let rules = shapes(&l.pages[page].items);
+        (page == pi, probe, top, rules)
+    };
+    let mut failures = Vec::new();
+    let mut check = |after: f32, before: f32, contextual: bool, page_break: bool, anchor: u32, above: f32, delta: f32, label: &str| {
+        let (same_page, plain, top, rules) = lines(after, before, contextual, page_break, anchor, above);
+        if !same_page {
+            failures.push(format!("{label}: the probe moved to another page: {rules:?}"));
+        } else if rules.len() != 1 {
+            failures.push(format!("{label}: {} rules drawn, not one: {rules:?}", rules.len()));
+        } else if (top - plain - delta).abs() >= 0.01 {
+            failures.push(format!("{label}: probe first line {top} moved {} from {plain}, expected {delta}", top - plain));
+        }
+    };
+
+    // 12 pt before collapsed against 12 pt after: none of the space before is laid out, so the
+    // rule in that 12 pt space after moves nothing.
+    check(12.0, 12.0, false, false, 0, 6.0, 0.0, "collapsed space before");
+    // 12 pt before against 8 pt after: 4 pt of it is laid out, so a rule ending 2 pt above the
+    // first line passes it to 2 pt below the rule...
+    check(8.0, 12.0, false, false, 0, 2.0, 2.0, "applied part of a merged space before");
+    // ...but the 8 pt collapsed above it still takes no room.
+    check(8.0, 12.0, false, false, 0, 6.0, 0.0, "collapsed part of a merged space before");
+    // A rule reaching into the first line below a collapsed space before takes the line below it
+    // with no space (none was laid out above), not with the whole declared 12 pt.
+    check(12.0, 12.0, false, false, 0, -6.0, 6.0, "line under a rule with the space before collapsed");
+    // The same when part of the gap is laid out: the line goes under the rule plus those 4 pt.
+    check(8.0, 12.0, false, false, 0, -2.0, 6.0, "line under a rule with part of the space before applied");
+    // Contextual spacing removes paragraph 1's space before; paragraph 0's after remains.
+    check(12.0, 12.0, true, false, 0, 6.0, 0.0, "contextual space before");
+    // At the top of a page (a page break before) the space before is suppressed.
+    check(0.0, 12.0, false, true, 1, 6.0, 0.0, "space before at a page top");
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+/// #7276 follow-up: a paragraph moved whole to the next page by Keep lines together lays out no
+/// space before there, so a Top-and-Bottom object at its top takes only its own height above the
+/// first line, not the space before it declares.
+#[test]
+fn moved_kept_paragraph_lays_out_no_space_before_under_an_object_at_its_top() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    // 53 lines of 12 pt leave one line of the 648 pt body, too little for the kept paragraph.
+    const FILL: usize = 53;
+    const RULE_H: f32 = 2.0;
+
+    let text = format!("{}word {}", "x\n".repeat(FILL), "word ".repeat(40));
+    let mut d = Document::from_text(&text);
+    for i in 0..=FILL {
+        let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(12.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+        p.props.widow_control = Some(false);
+    }
+    let probe = d.para_mut(StoryRef::Body, &Path::top(FILL)).unwrap();
+    probe.props.keep_lines = Some(true);
+    probe.props.space_before = Some(12.0);
+    let f = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() };
+    d.insert_object(&Pos::body(FILL, 0), rect_shape(144.0, RULE_H, f), &Default::default()).unwrap();
+
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "the filler keeps the kept paragraph off page 1");
+    let top = l.pages[1]
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [FILL as u32] => Some(*y),
+            _ => None,
+        })
+        .expect("the kept paragraph starts page 2");
+    let rules = shapes(&l.pages[1].items);
+    assert_eq!(rules.len(), 1, "the rule is drawn with the paragraph: {rules:?}");
+    let bottom = rules[0].bottom();
+    assert!((top - bottom).abs() < 0.01, "the first line {top} starts at the rule's bottom {bottom}, with no space before laid out above it");
+}
+
 #[test]
 fn float_follows_its_paragraph_to_the_next_page() {
     crate::test_fonts();
@@ -9842,6 +10172,7 @@ fn a_line_breaks_after_the_space_of_an_opening_bracket() {
     assert!(lines.iter().any(|l| l.trim_end().ends_with('(')), "no line ends with the bracket: {lines:?}");
 }
 
+/// The lines of the body's first paragraph, as text.
 /// The text of every laid-out line.
 fn body_lines(l: &DocLayout, text: &str) -> Vec<String> {
     l.pages
@@ -18924,6 +19255,25 @@ fn many_list_definitions_keep_the_list_numbering_in_order() {
     assert_eq!(labels.last().copied(), Some("512."));
 }
 
+/// The right-tab rule above is for right tabs only: a decimal tab whose number doesn't fit by the
+/// margin still wraps, as on main (the review's case: with the rule applied to decimal tabs too
+/// the number stayed on the line and ran 38 pt past the margin).
+#[test]
+fn a_decimal_tab_by_the_margin_still_wraps_its_number() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let text = format!("{}\t12.3456789", "x".repeat(84));
+    let n = text.chars().count();
+    let mut d = Document::from_text(&text);
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+        p.indent_right = Some(6.0);
+        p.tabs = Some(vec![TabStop { pos: 468.0, align: TabAlign::Decimal, leader: TabLeader::None }]);
+    })
+    .unwrap();
+    let l = lay(&d);
+    let (first, end) = (l.caret(&Pos::body(0, 0)).unwrap(), l.caret(&Pos::body(0, n)).unwrap());
+    assert!(end.top > first.top, "the number stays on the first line and ends at {}", end.x);
+}
+
 /// Page-anchored body text frames use page coordinates; other anchors remain in body flow.
 #[test]
 fn a_body_text_frame_respects_its_anchors() {
@@ -19006,6 +19356,44 @@ fn body_text_wraps_around_a_page_anchored_text_frame() {
     let next = caret_after("notBeside", 720.0);
     assert_eq!(next.page, 1, "text after a frame that fills the page starts on the next page: {next:?}");
     assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
+}
+
+/// A page-anchored text frame is not content above the paragraph after it: a paragraph with a
+/// page break before stays on the frame's page, and the frame's wrap area moves it below or
+/// beside the frame.
+#[test]
+fn a_page_break_before_after_a_page_anchored_frame_keeps_one_page() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let caret_after = |wrap: &str| {
+        let mut d = Document::new();
+        let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+        framed.props.frame = Some(TextFrame {
+            w: Some(150.0),
+            h: Some(100.0),
+            h_exact: true,
+            x: 72.0,
+            y: 72.0,
+            h_anchor: "page".into(),
+            v_anchor: "page".into(),
+            wrap: wrap.into(),
+            ..Default::default()
+        });
+        d.insert_block(StoryRef::Body, &Path::top(0), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+        let mut body = wordcraft_doc::Paragraph::with_text("Body line", Default::default());
+        body.props.page_break_before = Some(true);
+        d.insert_block(StoryRef::Body, &Path::top(1), (*wordcraft_doc::para_block(body)).clone()).unwrap();
+        let l = lay(&d);
+        (l.caret(&Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }).unwrap(), l.pages.len())
+    };
+    let (below, pages) = caret_after("notBeside");
+    assert_eq!(below.page, 0, "a page break before after a frame stays on the frame's page");
+    assert_eq!(pages, 1, "the frame's page is the only page: {pages}");
+    assert!(below.top >= 172.0 - 0.5, "the text is below the frame: {}", below.top);
+    let (beside, pages) = caret_after("around");
+    assert_eq!(beside.page, 0, "a page break before after a frame stays on the frame's page");
+    assert_eq!(pages, 1, "the frame's page is the only page: {pages}");
+    assert!(beside.x >= 222.0 - 0.5, "the text is beside the frame: {}", beside.x);
 }
 
 /// A page-anchored text frame outside the column still blocks a paragraph whose negative indent

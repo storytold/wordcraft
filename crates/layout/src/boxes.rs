@@ -280,13 +280,13 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
-                let mut pl = ctx.para_labelled(p, width, table, &[], label.clone());
+                let mut pl = ctx.para_labelled(p, width, table, &[], 0.0, label.clone());
                 // A text frame (a footer's page number in a frame, say) is placed apart, like a
                 // floating object, and the text after it wraps around it; it takes no room in
                 // the flow.
                 if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
                     let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
-                    let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], label) } else { pl };
+                    let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], 0.0, label) } else { pl };
                     let h = match fr.h {
                         Some(h) if fr.h_exact => h,
                         Some(h) => h.max(pf.height),
@@ -318,7 +318,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // body path. Keep text and wrap exclusions relative to the text's actual top.
                 // A paragraph going on from a shared line has its origin at that line's top.
                 let para_top = taken.as_ref().map_or(y, |t| t.joint.top);
-                y += if i == 0 { before } else { before.max(0.0) };
+                let applied = if i == 0 { before } else { before.max(0.0) };
+                y += applied;
                 TakenUp::start(taken.as_ref(), &mut y, &mut excl);
                 // Floating objects anchored here: place them, then wrap the text around them.
                 // One left out of the layout (hidden, or deleted in the final text) takes no room.
@@ -364,7 +365,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 let rel = rel_exclusions(&excl, 0.0, y);
                 if !rel.is_empty() {
-                    pl = ctx.para_labelled(p, width, table, &rel, label);
+                    pl = ctx.para_labelled(p, width, table, &rel, applied, label);
                 }
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.
@@ -800,7 +801,7 @@ impl Joint {
     /// taller than the text going on from it), with the room for its bottom border (Word).
     pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> (f32, Vec<WrapArea>) {
         let eq = ctx.eq_count;
-        let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], None));
+        let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], 0.0, None));
         let (gap, height) = probe.lines.first().map_or((0.0, self.height), |l| ((self.baseline - (l.baseline - l.top)).max(0.0), l.height));
         let rect = Rect::new(self.left, self.top, (self.end - self.left).max(0.0), (gap + height - 0.01).max(0.01));
         let mut areas = vec![(rect, false, None, WrapText::Right, false)];

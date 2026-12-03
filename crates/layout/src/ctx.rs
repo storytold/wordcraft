@@ -113,10 +113,19 @@ struct ParaEnvInput<'a> {
     label: Option<(String, Level)>,
     table: Option<&'a para::CellText>,
     exclusions: &'a [para::Exclusion],
+    space_before: f32,
     eq_number: u32,
     typing_word: Option<(usize, usize)>,
     fitted: &'a [(usize, f32)],
     joined: bool,
+}
+
+/// The flow's wrap context for a paragraph's layout, as its cache key needs it: the areas text
+/// flows around (relative to its first line) and the space before it the flow laid out, which
+/// reaches up to them (see [`para::ParaEnv::space_before`]).
+struct WrapAreas<'a> {
+    exclusions: &'a [para::Exclusion],
+    space_before: f32,
 }
 
 /// A header or footer (`story`) laid out for page `number` of a section (`sect`, `mirror`): its
@@ -252,6 +261,7 @@ impl Ctx<'_> {
             typing_word: None,
             numeral: self.opts.numeral,
             exclusions: &[],
+            space_before: 0.0,
             eq_number: 0,
             read_line_spacing: None,
             grid: para::Grid::default(),
@@ -299,16 +309,18 @@ impl Ctx<'_> {
 
     /// Lay out `p` with its already counted `label`, so laying a paragraph out again (around
     /// floating objects, or after it moved) doesn't advance the list counters twice.
+    /// `space_before` is the space before `p` that the flow laid out above it ([`para::ParaEnv`]).
     pub(crate) fn para_labelled(
         &mut self,
         p: &Paragraph,
         width: f32,
         table: Option<&para::CellText>,
         exclusions: &[para::Exclusion],
+        space_before: f32,
         label: Option<(String, Level)>,
     ) -> Arc<ParaLayout> {
         let fitted = self.fitted_boxes(p);
-        let (key, eq_number) = self.para_key(p, width, table, exclusions, label.as_ref(), &fitted);
+        let (key, eq_number) = self.para_key(p, width, table, WrapAreas { exclusions, space_before }, label.as_ref(), &fitted);
         self.cache.used.insert(key.clone());
         if let Some(pl) = self.cache.paras.get(&key) {
             self.cache.hits += 1;
@@ -323,6 +335,7 @@ impl Ctx<'_> {
                 label,
                 table,
                 exclusions,
+                space_before,
                 eq_number,
                 typing_word: typing,
                 fitted: &fitted,
@@ -347,7 +360,7 @@ impl Ctx<'_> {
             return None;
         }
         let kept = (self.eq_count, self.uses_totals);
-        let (key, eq_number) = self.para_key(p, width, None, &[], label.as_ref(), &[]);
+        let (key, eq_number) = self.para_key(p, width, None, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &[]);
         (self.eq_count, self.uses_totals) = kept;
         if key.typing.is_some() {
             return None;
@@ -365,6 +378,7 @@ impl Ctx<'_> {
                 label,
                 table: None,
                 exclusions: &[],
+                space_before: 0.0,
                 eq_number,
                 typing_word: None,
                 fitted: &[],
@@ -387,7 +401,7 @@ impl Ctx<'_> {
         measure: impl FnOnce(&ParaLayout) -> (f32, f32),
     ) -> (f32, f32) {
         let fitted = self.fitted_boxes(p);
-        let (key, eq_number) = self.para_key(p, width, table, &[], label.as_ref(), &fitted);
+        let (key, eq_number) = self.para_key(p, width, table, WrapAreas { exclusions: &[], space_before: 0.0 }, label.as_ref(), &fitted);
         self.cache.used.insert(key.clone());
         if let Some(m) = self.cache.measures.get(&key) {
             self.cache.hits += 1;
@@ -402,6 +416,7 @@ impl Ctx<'_> {
                 label,
                 table,
                 exclusions: &[],
+                space_before: 0.0,
                 eq_number,
                 typing_word: typing,
                 fitted: &fitted,
@@ -455,10 +470,11 @@ impl Ctx<'_> {
         p: &Paragraph,
         width: f32,
         table: Option<&para::CellText>,
-        exclusions: &[para::Exclusion],
+        wrap: WrapAreas<'_>,
         label: Option<&(String, Level)>,
         fitted: &[(usize, f32)],
     ) -> (Key, u32) {
+        let WrapAreas { exclusions, space_before } = wrap;
         let page = if has_page_fields(p) { Some(self.fields.page_key()) } else { None };
         if self.track_totals && !self.uses_totals && has_total_fields(p) {
             self.uses_totals = true;
@@ -483,6 +499,7 @@ impl Ctx<'_> {
             table: table.map(|t| self.table_key(t)).unwrap_or(0),
             notes: if p.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) { self.notes_hash } else { 0 },
             excl: if exclusions.is_empty() { 0 } else { hash_of(&format!("{exclusions:?}")) },
+            space_before: space_before.to_bits(),
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
@@ -512,7 +529,7 @@ impl Ctx<'_> {
     }
 
     fn para_env<'b>(&'b self, input: ParaEnvInput<'b>) -> para::ParaEnv<'b> {
-        let ParaEnvInput { width, label, table, exclusions, eq_number, typing_word, fitted, joined } = input;
+        let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fitted, joined } = input;
         para::ParaEnv {
             doc: self.doc,
             width,
@@ -526,6 +543,7 @@ impl Ctx<'_> {
             typing_word,
             numeral: self.opts.numeral,
             exclusions,
+            space_before,
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
