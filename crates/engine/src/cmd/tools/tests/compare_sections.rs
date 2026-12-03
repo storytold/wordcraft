@@ -2801,3 +2801,135 @@ fn deleted_final_section_after_inheriting_middle_section_strips_final_header_on_
     assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Final Override Header", "rej-c");
     assert!(crate::cmd::insert::removed_final_hf_slots(&rej).is_none(), "Reject All cleans up marker");
 }
+
+/// #6276 CR4 finding 2: when a surviving non-final section matched to the revised final section
+/// gains a new header/footer (`New Final`) while `doc.last_section` still carries a deleted
+/// header/footer (`Old Final`), Compare must track both references until resolution so Accept All
+/// installs `New Final` and Reject All restores `Old Final` (while keeping the empty-slot path).
+#[test]
+fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
+    let tmp = TempTestDir::new("wc-cmp-6276-gained-final-occupied");
+
+    // Case 1: Original `[no header] / [Old Final]` -> Revised `[New Final]`.
+    let mut base = Document::new();
+    let h_old = add_hf(&mut base, false, "Old Final Header");
+    base.body = vec![text_para("Keep section zero body."), break_para(SectionProps::default()), text_para("Deleted final body.")];
+    base.last_section.headers.default = Some(h_old);
+
+    let mut rev = Document::new();
+    let h_new = add_hf(&mut rev, false, "New Final Header");
+    rev.body = vec![text_para("Keep section zero body.")];
+    rev.last_section.headers.default = Some(h_new);
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "occupied", base, &rev);
+    for (label, doc) in [("occ-mem", &compared), ("occ-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let old_id = doc.last_section.headers.default.expect("Old Final tracked on last_section");
+        assert_part_wholly_deleted(doc, old_id, label);
+        let del_brk = doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .find(|p| p.section.is_some() && p.mark.del.is_some())
+            .expect("deleted break carries gained New Final");
+        let new_id = del_brk.section.as_ref().unwrap().headers.default.expect("New Final tracked on deleted break");
+        assert_ne!(old_id, new_id, "{label}: distinct parts tracked for Old Final and New Final");
+        assert_part_wholly_inserted(doc, new_id, "New Final Header", label);
+    }
+
+    for (label, doc) in [("occ-acc-mem", compared.clone()), ("occ-acc-rt", reopened.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 1, "{label}: merged into one final section");
+        let hdr_id = acc.last_section.headers.default.expect("Accept All installs New Final");
+        assert_part_live(&acc, hdr_id, "New Final Header", label);
+        assert_eq!(stored_hf_ids(&acc).len(), 1, "{label}: Old Final stripped");
+    }
+
+    for (label, doc) in [("occ-rej-mem", compared), ("occ-rej-rt", reopened)] {
+        let rej = resolve_and_roundtrip(&tmp, label, doc, false);
+        assert_no_dangling_or_orphaned_hf(&rej, label);
+        assert_eq!(rej.sections().len(), 2, "{label}: Reject All restores two sections");
+        assert_eq!(rej.sections()[0].1.headers.default, None, "{label}: section 0 restored without header");
+        let hdr_id = rej.last_section.headers.default.expect("Reject All restores Old Final");
+        assert_part_live(&rej, hdr_id, "Old Final Header", label);
+        assert_eq!(stored_hf_ids(&rej).len(), 1, "{label}: New Final stripped");
+    }
+
+    // Case 2: Intervening deleted section with a protected shared header must not overwrite the
+    // gained `New Final` on Accept All.
+    let mut base_shared = Document::new();
+    let h_shared = add_hf(&mut base_shared, false, "Shared Header");
+    let h_old2 = add_hf(&mut base_shared, false, "Old Final 2");
+    base_shared.body = vec![
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_shared), ..Default::default() }, ..Default::default() }),
+        text_para("Section B surviving body."),
+        break_para(SectionProps::default()),
+        text_para("Section C deleted body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_shared), ..Default::default() }, ..Default::default() }),
+        text_para("Section D deleted final body."),
+    ];
+    base_shared.last_section.headers.default = Some(h_old2);
+
+    let mut rev_shared = Document::new();
+    let rh_shared = add_hf(&mut rev_shared, false, "Shared Header");
+    let rh_new2 = add_hf(&mut rev_shared, false, "New Final 2");
+    rev_shared.body = vec![
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_shared), ..Default::default() }, ..Default::default() }),
+        text_para("Section B surviving body."),
+    ];
+    rev_shared.last_section.headers.default = Some(rh_new2);
+
+    let (_, reopened_shared) = compare_and_roundtrip(&tmp, "occ-shared", base_shared, &rev_shared);
+    let acc_shared = resolve_and_roundtrip(&tmp, "occ-shared-acc", reopened_shared.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_shared, "occ-shared-acc");
+    assert_eq!(acc_shared.sections().len(), 2);
+    assert_part_live(&acc_shared, acc_shared.sections()[0].1.headers.default.unwrap(), "Shared Header", "occ-shared-acc-0");
+    assert_part_live(&acc_shared, acc_shared.last_section.headers.default.unwrap(), "New Final 2", "occ-shared-acc-1");
+
+    let rej_shared = resolve_and_roundtrip(&tmp, "occ-shared-rej", reopened_shared, false);
+    assert_no_dangling_or_orphaned_hf(&rej_shared, "occ-shared-rej");
+    assert_eq!(rej_shared.sections().len(), 4);
+    assert_eq!(rej_shared.sections()[1].1.headers.default, None);
+    assert_part_live(&rej_shared, rej_shared.last_section.headers.default.unwrap(), "Old Final 2", "occ-shared-rej-3");
+
+    // Case 3: Empty-slot control (`[no header] / [no header]` -> `[New Final]`) still attaches
+    // directly to `doc.last_section`.
+    let mut base_empty = Document::new();
+    base_empty.body = vec![text_para("Keep section zero body."), break_para(SectionProps::default()), text_para("Deleted final body.")];
+
+    let (cmp_empty, rt_empty) = compare_and_roundtrip(&tmp, "empty-slot", base_empty, &rev);
+    for (label, doc) in [("emp-mem", &cmp_empty), ("emp-rt", &rt_empty)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let id = doc.last_section.headers.default.expect("empty-slot path attaches directly to last_section");
+        assert_part_wholly_inserted(doc, id, "New Final Header", label);
+    }
+    let acc_empty = resolve_and_roundtrip(&tmp, "emp-acc", rt_empty.clone(), true);
+    assert_part_live(&acc_empty, acc_empty.last_section.headers.default.unwrap(), "New Final Header", "emp-acc");
+    let rej_empty = resolve_and_roundtrip(&tmp, "emp-rej", rt_empty, false);
+    assert_eq!(rej_empty.last_section.headers.default, None);
+    assert!(stored_hf_ids(&rej_empty).is_empty());
+
+    // Case 4: Inline section break on surviving section 0 (`[inline break, no header] / [Old Final]`
+    // -> `[New Final]`) also round-trips Accept All and Reject All cleanly.
+    let mut base_inline = Document::new();
+    let h_old_inline = add_hf(&mut base_inline, false, "Old Inline Final");
+    let mut p_inline = Paragraph::with_text("Keep section zero body.", CharProps::default());
+    p_inline.section = Some(Box::new(SectionProps::default()));
+    base_inline.body = vec![Arc::new(Block::Para(p_inline)), text_para("Deleted final body.")];
+    base_inline.last_section.headers.default = Some(h_old_inline);
+
+    let (_, rt_inline) = compare_and_roundtrip(&tmp, "occ-inline", base_inline, &rev);
+    assert_no_dangling_or_orphaned_hf(&rt_inline, "occ-inline-rt");
+    let acc_inline = resolve_and_roundtrip(&tmp, "occ-inline-acc", rt_inline.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc_inline, "occ-inline-acc");
+    assert_eq!(acc_inline.sections().len(), 1);
+    assert_part_live(&acc_inline, acc_inline.last_section.headers.default.unwrap(), "New Final Header", "occ-inline-acc");
+    let rej_inline = resolve_and_roundtrip(&tmp, "occ-inline-rej", rt_inline, false);
+    assert_no_dangling_or_orphaned_hf(&rej_inline, "occ-inline-rej");
+    assert_eq!(rej_inline.sections().len(), 2);
+    assert_eq!(rej_inline.sections()[0].1.headers.default, None);
+    assert_part_live(&rej_inline, rej_inline.last_section.headers.default.unwrap(), "Old Inline Final", "occ-inline-rej");
+}

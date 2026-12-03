@@ -2171,12 +2171,14 @@ fn mark_deleted_section_parts(
 
     let mut removed_final_slots = [false; 6];
     let orig_last_u = orig_secs.len().saturating_sub(1);
+    let rev_last_v = rev_secs.len().saturating_sub(1);
     if !is_surviving.get(orig_last_u).copied().unwrap_or(true)
         && let Some(last_o) = orig_secs.get(orig_last_u)
     {
         for (slot, id) in last_o.own_slots().into_iter().enumerate() {
+            let replaced_by_gained = gained_slots.iter().any(|g| g.rev_v == rev_last_v && g.slot == slot);
             if let Some(id) = id
-                && deleted_parts.contains(&id)
+                && (deleted_parts.contains(&id) || replaced_by_gained)
                 && let Some(flag) = removed_final_slots.get_mut(slot)
             {
                 *flag = true;
@@ -2192,9 +2194,15 @@ fn mark_deleted_section_parts(
     (gained_slots, removed_final_slots)
 }
 
-/// Resolves the surviving carrier in `out` (or `doc.last_section`) for a gained slot, ensuring a
-/// gained part is never attached to a paragraph carrying a deletion mark and never overwrites an
-/// already-populated slot.
+/// Resolves the carrier in `out` (or `doc.last_section`) for a gained slot.
+///
+/// For non-final revised sections, attaches only to a surviving (non-deleted) break paragraph with
+/// an empty slot. For the final revised section, attaches directly to `doc.last_section` when its
+/// slot is empty; when `doc.last_section` still holds an existing reference (e.g. a deleted final
+/// header/footer awaiting Accept/Reject), stages the gained part on the matched surviving section's
+/// deleted break paragraph in the trailing merge group so both references survive DOCX round-trip
+/// (Accept All installs the gained part onto `doc.last_section`; Reject All strips it and restores
+/// the original final part).
 fn resolve_gained_target(
     doc: &Document,
     out: &[Arc<Block>],
@@ -2203,7 +2211,20 @@ fn resolve_gained_target(
     g: &GainedSlot,
 ) -> Option<Option<usize>> {
     if g.rev_v.saturating_add(1) == rev_count {
-        return section_slot(&doc.last_section, g.slot).is_none().then_some(None);
+        if section_slot(&doc.last_section, g.slot).is_none() {
+            return Some(None);
+        }
+        let old_idx = g.orig_u.and_then(|u| orig_secs.get(u)?.break_block)?;
+        let out_idx = old_break_to_out.get(&old_idx).copied()?;
+        if !live_break_out_indices.last().is_none_or(|&last_live| out_idx > last_live) {
+            return None;
+        }
+        let Some(Block::Para(p)) = out.get(out_idx).map(|b| &**b) else { return None };
+        let sec = p.section.as_deref()?;
+        if p.mark.del.is_none() || section_slot(sec, g.slot).is_some() {
+            return None;
+        }
+        return Some(Some(out_idx));
     }
     let out_idx = if live_break_out_indices.len().saturating_add(1) == rev_count {
         live_break_out_indices.get(g.rev_v).copied()?
