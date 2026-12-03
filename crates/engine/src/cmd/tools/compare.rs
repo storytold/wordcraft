@@ -699,8 +699,8 @@ fn non_rev_char_props(c: &CharProps) -> CharProps {
 
 /// Whether any token produced by [`tokens`] spans runs whose non-revision character properties
 /// differ. `word_diff` stamps each token's starting run properties across the whole token, so
-/// such a token on the non-empty side of an empty↔text carrier transition would silently lose
-/// mid-token formatting.
+/// such a token on either earlier carrier paragraph would silently lose mid-token formatting at
+/// that diff granularity.
 fn has_mixed_formatting_token(p: &Paragraph, characters: bool) -> bool {
     let ranges: Vec<(std::ops::Range<usize>, &CharProps)> = p.run_ranges().collect();
     if ranges.len() <= 1 {
@@ -735,6 +735,18 @@ fn has_mixed_formatting_token(p: &Paragraph, characters: bool) -> bool {
         }
     }
     false
+}
+
+/// Whether the earlier carrier pair `(lo_orig, lo_rev)` can be diffed at the comparison's
+/// effective granularity without flattening mid-token character formatting or overwriting an
+/// empty non-join carrier's default paragraph mark during resolution.
+fn earlier_carriers_exact(lo_orig: &Paragraph, lo_rev: &Paragraph, characters: bool) -> bool {
+    let lo_chars = characters && !para_exceeds_char_limit(lo_orig, MAX_CHAR_DIFF) && !para_exceeds_char_limit(lo_rev, MAX_CHAR_DIFF);
+    if has_mixed_formatting_token(lo_orig, lo_chars) || has_mixed_formatting_token(lo_rev, lo_chars) {
+        return false;
+    }
+    let non_default_first_run = |p: &Paragraph| !non_rev_char_props(p.props_of_char(0)).is_empty();
+    !(lo_orig.is_empty() && non_default_first_run(lo_rev)) && !(lo_rev.is_empty() && non_default_first_run(lo_orig))
 }
 
 /// Verified single section-break relocation that satisfies the structural gate.
@@ -772,9 +784,10 @@ struct GateInput<'a, 'b> {
 /// 5. No genuine section addition/removal and identical header/footer assignments per slot across
 ///    all sections (including `last_section`) by 1-to-1 part identity and content.
 /// 6. Base-resolver exactness preconditions hold: no empty join-side carrier, no styled empty
-///    carrier on either endpoint (nor non-default first-run formatting or mixed-formatting tokens
-///    on the non-empty side of an empty↔text carrier transition), and no terminal-paragraph
-///    involvement in the comparison's changes.
+///    carrier on either endpoint, no non-default first-run formatting on the non-empty side of an
+///    empty↔text carrier transition, no mixed-formatting token on either earlier carrier at the
+///    comparison's effective diff granularity, and no terminal-paragraph involvement in the
+///    comparison's changes.
 fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocation<'a>> {
     let &GateInput { doc, old, revised, new, out, origins, deleted_breaks, inserted_breaks, characters } = input;
     // Conditions 1 & 4: exactly one deleted break and one inserted break.
@@ -843,16 +856,14 @@ fn check_relocation_gate<'a>(input: &GateInput<'a, '_>) -> Option<GatedRelocatio
     // - Any empty carrier on either endpoint with non-default mark formatting falls back, as does
     //   an empty non-join carrier paired with non-default first-run formatting (whose resolution
     //   would overwrite the empty paragraph's mark in `Paragraph::delete`) or any mixed-formatting
-    //   token (whose mid-token formatting `word_diff` would drop at token granularity).
+    //   token on either earlier carrier at the effective diff granularity (whose mid-token
+    //   formatting `word_diff` would flatten).
     let hi_origin = origins.get(hi)?;
     let styled_empty_carrier = |p: &Paragraph| p.is_empty() && !p.mark.is_empty();
     if [Some(lo_orig), Some(lo_rev), hi_origin.orig_para(), hi_origin.rev_para()].into_iter().flatten().any(styled_empty_carrier) {
         return None;
     }
-    let lo_chars = characters && !para_exceeds_char_limit(lo_orig, MAX_CHAR_DIFF) && !para_exceeds_char_limit(lo_rev, MAX_CHAR_DIFF);
-    let empty_to_text_unsafe =
-        |non_empty: &Paragraph| !non_rev_char_props(non_empty.props_of_char(0)).is_empty() || has_mixed_formatting_token(non_empty, lo_chars);
-    if (lo_orig.is_empty() && empty_to_text_unsafe(lo_rev)) || (lo_rev.is_empty() && empty_to_text_unsafe(lo_orig)) {
+    if !earlier_carriers_exact(lo_orig, lo_rev, characters) {
         return None;
     }
 
