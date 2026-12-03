@@ -36,6 +36,11 @@ use serde_json::{Value, json};
 
 use crate::WordApp;
 
+/// The SDK `PathRow`'s own picks in the windowless trial: the frame host's file service binds them to the drawn window
+/// and hands them to the owned route below ([`path_rows`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod path_rows;
+
 /// Most font files one Add Font pick tries; the rest of a bigger selection is skipped.
 const MAX_FONTS_PER_PICK: usize = 2000;
 
@@ -95,6 +100,10 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+    /// Windowless trial: hand the answer back to the `PathRow` that filed ticket `id` from that dialog opening
+    /// ([`path_rows`]); the row writes it into its own form field.
+    #[cfg(not(target_arch = "wasm32"))]
+    Row(path_rows::RowTarget),
 }
 
 /// What to do once Save As has written the document.
@@ -200,6 +209,10 @@ pub(crate) struct OwnedPicks {
     deferred: Vec<ExitIntent>,
     /// The app is exiting: no pick is admitted or launched; launched panels only drain.
     quiescing: bool,
+    /// The `PathRow` picks' draw scope, staged picks and answers, shared with the frame host's [`path_rows::RowFiles`].
+    rows: path_rows::RowRoute,
+    /// The frame host carrying [`path_rows::RowFiles`], and the generation of the app host it wraps.
+    env_host: Option<(u64, std::sync::Arc<craft::host::Host>)>,
 }
 
 /// A close or quit waiting for system dialogs to end.
@@ -288,6 +301,10 @@ enum PickEnd {
     Changed,
     /// Another prompt took the Replace confirmation's place.
     Replaced,
+    /// The dialog opening a `PathRow` pick was filed from closed or was replaced.
+    FormClosed,
+    /// The `PathRow` that filed it forgot its ticket.
+    Forgotten,
 }
 
 #[cfg(test)]
@@ -312,7 +329,7 @@ impl WordApp {
     /// Whether a file dialog is open for the drawn window (its answer hasn't arrived yet).
     pub fn file_dialog_open(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.owned_picks.jobs.iter().any(|job| job.window == self.windows.shown()) {
+        if self.owned_picks.jobs.iter().any(|job| job.window == self.windows.shown()) || self.owned_picks.rows.staged_for(self.windows.shown()) {
             return true;
         }
         self.file_dialog.is_some()
@@ -423,6 +440,9 @@ impl WordApp {
     /// clean up, then replay a close or quit that waited for system dialogs.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn pump_owned_picks(&mut self, ctx: &egui::Context, desk: &mut impl OwnerPanels) {
+        // `PathRow` picks whose owner's drawing did not hand them over (it ended early) join here, bound to the owner
+        // they were filed in, never to the window drawn now.
+        self.admit_row_picks(None);
         // Cancelled after their one panel launched: nothing is queued, so this launches nothing; it
         // collects the dialog's late answer and drops it. If that answer would open the in-app
         // chooser or a Replace question, they open on this throwaway host and the next pump finds
@@ -464,6 +484,11 @@ impl WordApp {
             && !self.pin_is_live(job.window, pin)
         {
             return Err(PickEnd::Changed);
+        }
+        if let AfterPick::Row(row) = &job.after
+            && !self.row_form_live(job.window, job.document, row.form)
+        {
+            return Err(PickEnd::FormClosed);
         }
         if job.answer.is_some() {
             return Ok(());
@@ -736,6 +761,9 @@ impl WordApp {
             PickEnd::Replaced => tl!("The Replace confirmation changed. Try saving again."),
             PickEnd::Changed => tl!("The document window for this file dialog changed. Try again."),
             PickEnd::Gone => tl!("The document window for this Save As is no longer available."),
+            PickEnd::FormClosed => tl!("The dialog that asked for this file has closed."),
+            // Its row let go of it; there is nothing to say.
+            PickEnd::Forgotten => return,
         });
     }
 
@@ -756,12 +784,24 @@ impl WordApp {
     /// pinned pick, the desktop still has exactly the native window it was pinned to.
     #[cfg(not(target_arch = "wasm32"))]
     fn owned_answer_current(&self, job: &OwnedPick) -> bool {
-        self.window_shows_document(job.window, job.document) && job.pin.is_none_or(|pin| self.pin_is_live(job.window, pin))
+        self.window_shows_document(job.window, job.document)
+            && job.pin.is_none_or(|pin| self.pin_is_live(job.window, pin))
+            && match &job.after {
+                AfterPick::Row(row) => self.row_form_live(job.window, job.document, row.form),
+                _ => true,
+            }
     }
 
     /// Settle an owned pick's answer in its own window, then draw the window that was drawn.
     #[cfg(not(target_arch = "wasm32"))]
     fn settle_owned_pick(&mut self, job: OwnedPick, picked: Picked) -> Result<Value, String> {
+        if let AfterPick::Row(row) = job.after {
+            // Nothing runs here: the row that filed the ticket takes the answer on its owner's next draw.
+            if let Some(ticket) = &job.ticket {
+                self.windowless_save_folders = ticket.files.last_folders();
+            }
+            return Ok(self.settle_row_pick(job.window, job.document, row, job.pin, picked));
+        }
         let previous = self.windows.shown();
         if !self.enter_window(job.window) || self.session.switch_document(job.document).is_err() {
             if matches!(job.after, AfterPick::SaveAs { after: AfterSave::Closing, .. }) {
@@ -842,6 +882,17 @@ impl WordApp {
             // replace it or an in-progress close with the browser recovery command.
             let job = &self.owned_picks.jobs[at];
             if job.in_app || job.answer.is_some() || job.ticket.as_ref().is_some_and(|t| t.chooser.is_some()) {
+                return None;
+            }
+            if matches!(job.after, AfterPick::Row(_)) {
+                // A `PathRow` pick keeps its row as its completion: its system dialog is given up for the in-app
+                // chooser on the same window, which answers the same row.
+                let job = &mut self.owned_picks.jobs[at];
+                job.in_app = true;
+                let window = job.window;
+                if let Some(ticket) = job.ticket.take() {
+                    self.retire_ticket(window, ticket);
+                }
                 return None;
             }
             let job = self.owned_picks.jobs.remove(at);
@@ -956,6 +1007,9 @@ impl WordApp {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.add_fonts(vec![(path.clone(), json!({"path": path}))])
             }
+            // Settled by `settle_owned_pick` into the row's own ticket; no command runs for it.
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Row(_) => Ok(json!({"cancelled": picked.is_none()})),
             #[cfg(not(target_arch = "wasm32"))]
             AfterPick::Sources => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };

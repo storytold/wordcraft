@@ -286,7 +286,12 @@ impl WordApp {
             self.host = std::sync::Arc::new(self.host.with_lang(lang.craft_lang()));
         }
         let commands: CommandInput = self.command_input();
-        FrameInput::new(self.root_env()).commands(commands).host(self.host.clone())
+        // The windowless trial's host routes `PathRow` picks to the window that files them (`file_dialogs::path_rows`).
+        #[cfg(not(target_arch = "wasm32"))]
+        let host = self.frame_host();
+        #[cfg(target_arch = "wasm32")]
+        let host = self.host.clone();
+        FrameInput::new(self.root_env()).commands(commands).host(host)
     }
 
     /// Start-up with no document to open (#766): show File › Home (Blank document, the templates

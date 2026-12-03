@@ -167,7 +167,12 @@ impl WordApp {
         updates_ui::run(self);
         crate::dialogs::host::prepare(self);
         let had_dialogs = !self.dialog_host.is_empty();
+        // A `PathRow` pick filed in the run is bound to the exact dialog opening running it (windowless trial).
+        #[cfg(not(target_arch = "wasm32"))]
+        self.begin_row_forms();
         self.dialog_host.run(ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.end_row_forms();
         crate::dialogs::host::settle(self, ctx);
         crate::dialogs::chrome::apply_modal_nudge(self, ui);
         if moved(self) {

@@ -403,6 +403,11 @@ impl WordApp {
         self.focus_window(key);
     }
 
+    /// Window `key`'s dialog host, wherever its state is.
+    pub(crate) fn window_dialog_host(&self, key: u64) -> Option<&craft::ui::dialog::DialogHost> {
+        if key == self.windows.shown() { Some(&self.dialog_host) } else { self.windows.get(key)?.ui.as_ref().map(|ui| &ui.dialog_host) }
+    }
+
     pub(crate) fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {
         if key == self.windows.shown() { Some(&mut self.dialog_host) } else { self.windows.get_mut(key)?.ui.as_mut().map(|ui| &mut ui.dialog_host) }
     }
@@ -891,7 +896,12 @@ impl WordApp {
         if self.windows.shown() != key {
             return;
         }
+        // `PathRow` picks filed while this window draws belong to it and its document (windowless trial).
+        #[cfg(not(target_arch = "wasm32"))]
+        let rows = self.enter_row_scope(&ctx);
         self.window_ui(ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.leave_row_scope(rows);
         arrange::forward_scroll(self, &ctx);
     }
 
