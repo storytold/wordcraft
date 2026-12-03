@@ -334,3 +334,55 @@ fn a_justified_line_adjusts_spaces_without_the_line_end_pair() {
         }
     }
 }
+
+#[test]
+fn auto_hyphenation_uses_the_unkerned_width_before_a_negative_pair() {
+    crate::test_fonts();
+    let text = "word consideration";
+    let family = legacy_kern_family("Kerhy", 'n', 's', -300);
+    let doc = |indent_right: f32| {
+        let mut d = Document::from_text(text);
+        d.settings.auto_hyphenation = true;
+        d.settings.hyphenation_zone = 0.0;
+        let st = Arc::make_mut(&mut d.styles);
+        st.default_chr.kern = Some(1.0);
+        st.default_chr.font = Some(family.into());
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.indent_right = Some(indent_right)).unwrap();
+        d
+    };
+    let base = first_para(&doc(0.0));
+    let k = *base
+        .hyph_after
+        .iter()
+        .find(|&&k| {
+            let i = k as usize;
+            text.get(base.clusters[i].start..base.clusters[i].end) == Some("n")
+                && base.clusters.get(i + 1).and_then(|c| text.get(c.start..c.end)) == Some("s")
+        })
+        .expect("expected automatic hyphenation point at \"con-sideration\"");
+    let k = k as usize;
+    let kern = base.clusters[k].kern;
+    assert!(kern < -0.5, "the test font kerns \"ns\": {kern}");
+    let paired_no_hyph: f32 = base.clusters[..=k].iter().map(|c| c.adv).sum();
+    // Wide enough for "word con-" with room to spare so we can measure the hyphen advance.
+    let probe = first_para(&doc(468.0 - (paired_no_hyph + 12.0)));
+    assert_eq!(probe.lines[0].c1, k + 1);
+    let hyph_w = probe.lines[0].hyphen.expect("probe should hyphenate at \"con-\"").2;
+    let paired = paired_no_hyph + hyph_w;
+    let alone = paired - kern;
+
+    // Between the kerned and unkerned widths (plus hyphen): "con-" would overrun the margin
+    // once the "ns" pair is dropped, so the line must fall back to the earlier space.
+    let mid = first_para(&doc(468.0 - (paired + alone) / 2.0));
+    let m0 = &mid.lines[0];
+    assert!(m0.hyphen.is_none(), "hyphenated line {} overran right edge {}", m0.end_x(), m0.right);
+    assert_eq!(m0.stop, "word ".len(), "expected fallback to space break, got {:?}", &text[..m0.stop]);
+
+    // Wide enough for the unkerned letters plus hyphen: the break at "con-" fits inside the margin.
+    let fit = first_para(&doc(468.0 - (alone + 0.004)));
+    let f0 = &fit.lines[0];
+    assert_eq!(f0.c1, k + 1);
+    assert!(f0.hyphen.is_some());
+    assert!(f0.end_x() <= f0.right + 0.01, "end_x {} ran past right edge {}", f0.end_x(), f0.right);
+    assert!((f0.end_x() - alone).abs() < 0.01);
+}
