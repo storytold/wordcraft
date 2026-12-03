@@ -78,12 +78,9 @@ pub fn paint_for(fill: &wordcraft_doc::fill::Fill, frame: Rect) -> Option<Paint>
     let stops = g.stops.iter().map(|s| (s.pos / 100.0, s.color, 1.0 - s.transparency / 100.0)).collect();
     let (cx, cy) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
     Some(match g.kind {
-        GradientKind::Linear { angle, scaled } => {
-            let (s, c) = angle.to_radians().sin_cos();
-            // Scaled: the isolines of the square's gradient stretched with the frame.
-            let (dx, dy) = if scaled && frame.w > 0.0 && frame.h > 0.0 { (c / frame.w, s / frame.h) } else { (c, s) };
-            let len = dx.hypot(dy);
-            let (dx, dy) = if len > 0.0 && len.is_finite() { (dx / len, dy / len) } else { (1.0, 0.0) };
+        GradientKind::Linear { .. } => {
+            // The angle as given, or that of the frame squashed to a square when `scaled`.
+            let (dx, dy) = g.kind.linear_direction(frame.w, frame.h).unwrap_or((1.0, 0.0));
             let half = (frame.w * dx.abs() + frame.h * dy.abs()) / 2.0;
             Paint::Linear { p0: (cx - dx * half, cy - dy * half), p1: (cx + dx * half, cy + dy * half), stops }
         }
