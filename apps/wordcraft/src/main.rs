@@ -92,7 +92,7 @@ impl App {
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
-        self.panels.pump_with(self.app.dialog_host_mut(), frame);
+        self.pump_file_panels(ctx, frame);
         // A quit that waits for nothing (the documents are answered for) closes the root window.
         if self.app.quit_requested && !self.app.printing.busy() {
             WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
@@ -108,7 +108,12 @@ impl App {
             embed::before_ui(ui.ctx(), frame);
         }
         self.app.ui(ui);
+        self.pump_file_panels(ui.ctx(), frame);
+    }
+
+    fn pump_file_panels(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
+        self.app.pump_windowless_save_as(ctx, |panels, host| panels.pump_with::<eframe::Frame>(host, None));
     }
 
     /// Everything that must happen before the process ends, whichever way the window closes.

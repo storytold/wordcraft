@@ -1041,3 +1041,126 @@ fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
         assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn two_windowless_drafts() -> (WordApp, Arc<ScriptedFiles>, u64, u64, u64, u64) {
+    let (mut app, files) = async_app();
+    app.enable_windowless_trial(true);
+    app.run("text.insert", json!({"text": "First unsaved draft"})).unwrap();
+    let (first, first_doc) = (app.windows.shown(), app.session.document_id());
+    app.run("file.new", json!({})).unwrap();
+    app.run("text.insert", json!({"text": "Peer unsaved draft"})).unwrap();
+    let (peer, peer_doc) = (app.windows.shown(), app.session.document_id());
+    assert_ne!(first, peer);
+    assert_ne!(first_doc, peer_doc);
+    assert!(app.session.path.is_none() && app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    (app, files, first, first_doc, peer, peer_doc)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn begin_trial_save(app: &mut WordApp, first: u64, peer: u64) {
+    app.close_window(first);
+    assert_eq!(app.run("ui.saveChanges", json!({"answer": "save"})).unwrap()["pending"], "saveAs");
+    app.show_window(peer);
+    assert_eq!(app.windows.shown(), peer, "the peer takes focus before the next panel pump");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pump_trial_save(app: &mut WordApp, ctx: &egui::Context) {
+    app.pump_windowless_save_as(ctx, |panels, host| panels.pump_with::<eframe::Frame>(host, None));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn choose_trial_save_path(app: &mut WordApp, ctx: &egui::Context, window: u64, path: &std::path::Path) {
+    let host = app.window_dialog_host_mut(window).unwrap();
+    let chooser = host.get::<FileChooser>().unwrap().id();
+    host.set_json_field(ctx, chooser, "folder", json!(path.parent().unwrap())).unwrap();
+    host.set_json_field(ctx, chooser, "name", json!(path.file_name().unwrap().to_string_lossy())).unwrap();
+    // The real chooser waits for its background folder listing before accepting a new path.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if host.confirm_by_id(ctx, chooser) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the temporary folder should become available to the chooser");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_untitled_close_save_as_stays_with_its_document_after_peer_focus() {
+    let (mut app, files, first, first_doc, peer, peer_doc) = two_windowless_drafts();
+    let dir = scratch("windowless-save-as");
+    let destination = dir.join("draft.docx");
+    let ctx = egui::Context::default();
+
+    begin_trial_save(&mut app, first, peer);
+    pump_trial_save(&mut app, &ctx);
+    assert_eq!(app.session.document_id(), peer_doc);
+    assert!(!app.dialog_host_mut().is_open::<FileChooser>(), "the chooser is not on the focused peer's host");
+    assert!(app.window_dialog_host_mut(first).unwrap().cancel::<FileChooser>(&ctx), "the initiating window owns the in-app chooser");
+    pump_trial_save(&mut app, &ctx);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["done"], false);
+    assert!(!destination.exists() && !app.quit_requested);
+    assert_eq!(app.window_count(), 2);
+    assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    assert!(app.enter_window(first));
+    assert!(app.session.path.is_none());
+    assert_eq!(body_text(&app).trim(), "First unsaved draft");
+    assert!(app.enter_window(peer));
+    assert!(app.session.path.is_none());
+    assert_eq!(body_text(&app).trim(), "Peer unsaved draft");
+
+    let sentinel = b"Existing file stays until Replace is answered";
+    std::fs::write(&destination, sentinel).unwrap();
+    begin_trial_save(&mut app, first, peer);
+    pump_trial_save(&mut app, &ctx);
+    // The chooser answers the bare name; adding .docx produces a collision the panels must ask about.
+    choose_trial_save_path(&mut app, &ctx, first, &destination.with_extension(""));
+    pump_trial_save(&mut app, &ctx);
+    assert!(app.poll_file_dialog().is_none());
+    assert_eq!(std::fs::read(&destination).unwrap(), sentinel);
+    assert!(!app.dialog_host_mut().is_open::<StandardPrompt>());
+    assert!(app.window_dialog_host_mut(first).unwrap().confirm::<StandardPrompt>(&ctx), "the initiating window also owns Replace");
+    pump_trial_save(&mut app, &ctx);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["done"], true);
+    let saved = saved_text(&destination);
+    assert!(saved.contains("First unsaved draft"));
+    assert!(!saved.contains("Peer unsaved draft"));
+    assert!(!app.session.is_open(first_doc) && !app.quit_requested);
+    assert_eq!(app.window_count(), 1);
+    assert_eq!(app.session.document_id(), peer_doc);
+    assert!(app.session.dirty && app.session.path.is_none());
+    assert_eq!(body_text(&app).trim(), "Peer unsaved draft");
+    assert!(files.requests().is_empty(), "the shared native file service never received the request");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_discards_its_late_answer_when_the_owner_closes() {
+    let (mut app, files, first, first_doc, peer, peer_doc) = two_windowless_drafts();
+    let dir = scratch("windowless-stale-save-as");
+    let destination = dir.join("stale.docx");
+    let ctx = egui::Context::default();
+    begin_trial_save(&mut app, first, peer);
+    pump_trial_save(&mut app, &ctx);
+    choose_trial_save_path(&mut app, &ctx, first, &destination);
+    pump_trial_save(&mut app, &ctx);
+    // Put the answer in the service, then invalidate the owner before WordApp sees it.
+    app.session.close_document(first_doc).unwrap();
+    app.prune_windows();
+    assert!(app.poll_file_dialog().is_none());
+    app.pump_windowless_save_as(&ctx, |_, _| panic!("a stale job must not be pumped on the survivor"));
+    assert!(!destination.exists() && !app.quit_requested);
+    assert_eq!(app.session.document_id(), peer_doc);
+    assert!(app.session.dirty && app.session.path.is_none());
+    assert_eq!(body_text(&app).trim(), "Peer unsaved draft");
+    app.close_window(peer);
+    assert_eq!(app.run("ui.saveChanges", json!({"answer": "save"})).unwrap()["pending"], "saveAs");
+    pump_trial_save(&mut app, &ctx);
+    assert!(app.dialog_host_mut().is_open::<FileChooser>(), "a fresh ticket can open on the survivor's own host");
+    assert!(files.requests().is_empty(), "no routed ticket leaked into the shared file service");
+    let _ = std::fs::remove_dir_all(dir);
+}

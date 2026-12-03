@@ -134,6 +134,8 @@ impl WordApp {
             read_aloud_error: None,
             autosave_path: None,
             saves_in_flight: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            windowless_save_folders: Default::default(),
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
             recovery_seen: false,

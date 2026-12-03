@@ -10,7 +10,16 @@
 //! zenity, #576) the service opens the framework's fallback chooser itself; the app only asks
 //! for it by name with [`PickRequest::fallback`].
 
+#[cfg(not(target_arch = "wasm32"))]
+use craft::dialogs::{
+    service::{FilePanels, FileService},
+    ui::FileChooser,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use craft::host::{Files, Wake};
 use craft::host::{PickId, PickRequest, Picked};
+#[cfg(not(target_arch = "wasm32"))]
+use craft::ui::dialog::{DialogHost, StackDialog, StandardPrompt};
 use serde_json::{Value, json};
 
 use crate::WordApp;
@@ -90,6 +99,20 @@ pub(crate) enum AfterSave {
 pub(crate) struct PendingDialog {
     id: PickId,
     after: AfterPick,
+    #[cfg(not(target_arch = "wasm32"))]
+    windowless: Option<Box<DocumentSaveChooser>>,
+}
+
+/// One private file service for a windowless Save As. Dropping it drops the ticket and its
+/// panel state, without sending this request through another window's native panel queue.
+#[cfg(not(target_arch = "wasm32"))]
+struct DocumentSaveChooser {
+    window: u64,
+    document: u64,
+    files: FileService,
+    panels: FilePanels,
+    /// One chooser instance on the owner host; do not cancel a later one with the same ID.
+    chooser: Option<(craft::ui::dialog::DialogId, u64)>,
 }
 
 /// How asking for a file went.
@@ -123,50 +146,161 @@ impl WordApp {
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.windows.windowless_trial()
+            && let AfterPick::SaveAs { document, .. } = &after
+        {
+            let ctx = self.ctx.clone();
+            let wake = Wake::new(move || {
+                if let Some(ctx) = &ctx {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            });
+            let (files, panels) = FileService::new(wake);
+            let files = files.with_last_folders(self.windowless_save_folders.clone());
+            let id = files.pick(req.fallback(true));
+            let windowless = Some(Box::new(DocumentSaveChooser { window: self.windows.shown(), document: *document, files, panels, chooser: None }));
+            self.file_dialog = Some(PendingDialog { id, after, windowless });
+            return Asked::Pending;
+        }
         let fallback = req.fallback || self.fallback_chooser;
         let id = self.host.files().pick(req.fallback(fallback));
-        self.file_dialog = Some(PendingDialog { id, after });
+        self.file_dialog = Some(PendingDialog {
+            id,
+            after,
+            #[cfg(not(target_arch = "wasm32"))]
+            windowless: None,
+        });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
+    }
+
+    /// Pump the trial Save As on the initiating document's host, not the currently shown one.
+    /// The desktop passes a pump with no native parent; the request explicitly opts into the chooser.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pump_windowless_save_as(&mut self, ctx: &egui::Context, pump: impl FnOnce(&mut FilePanels, &mut DialogHost)) {
+        let Some(mut pending) = self.file_dialog.take() else { return };
+        let Some(job) = pending.windowless.as_mut() else {
+            self.file_dialog = Some(pending);
+            return;
+        };
+        if self.save_chooser_owner_exists(job)
+            && let Some(host) = self.window_dialog_host_mut(job.window)
+        {
+            let had_chooser = host.is_open::<FileChooser>();
+            let question = job.panels.open_questions().next();
+            pump(&mut job.panels, host);
+            if !had_chooser && let Some(chooser) = host.get::<FileChooser>() {
+                let id = chooser.id();
+                job.chooser = host.open_serial(id).map(|serial| (id, serial));
+                // The root pump can run after the owner was drawn; show the chooser next frame.
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            if question != job.panels.open_questions().next() {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            self.file_dialog = Some(pending);
+            return;
+        }
+        // If the logical window survived a document replacement, remove only dialogs this job
+        // opened there. A closed window already lost its host. The private ticket dies either way.
+        if let Some(host) = self.window_dialog_host_mut(job.window) {
+            if let Some((id, serial)) = job.chooser
+                && host.open_serial(id) == Some(serial)
+            {
+                host.cancel_by_id(ctx, id);
+                let _ = host.take_by_id::<FileChooser>(id);
+            }
+            for id in job.panels.open_questions() {
+                host.cancel_by_id(ctx, id);
+                let _ = host.take_by_id::<StandardPrompt>(id);
+            }
+        }
+        if matches!(pending.after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
+            && self.closing.as_ref().is_some_and(|c| c.window == job.window && c.document == job.document)
+        {
+            self.cancel_closing();
+        }
+        self.status(tl!("The document window for this Save As is no longer available."));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_chooser_owner_exists(&self, job: &DocumentSaveChooser) -> bool {
+        self.session.is_open(job.document) && self.window_has_document(job.window, job.document)
     }
 
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
-        let id = self.file_dialog.as_ref()?.id;
-        let picked = self.host.files().take_answer(id)?;
+        let pending = self.file_dialog.as_ref()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let picked = if let Some(job) = &pending.windowless {
+            // Leave an obsolete job for the panel pump to remove from its original host.
+            if !self.save_chooser_owner_exists(job) {
+                return None;
+            }
+            job.files.take_answer(pending.id)?
+        } else {
+            self.host.files().take_answer(pending.id)?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let picked = self.host.files().take_answer(pending.id)?;
         let d = self.file_dialog.take()?;
-        if matches!(d.after, AfterPick::Recipients) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let restore = if let Some(job) = d.windowless {
+            let previous = self.windows.shown();
+            if !self.enter_window(job.window) || self.session.switch_document(job.document).is_err() {
+                if matches!(d.after, AfterPick::SaveAs { after: AfterSave::Closing, .. }) {
+                    self.cancel_closing();
+                }
+                return Some(Err(tl!("The document window for this Save As is no longer available.").into()));
+            }
+            self.windowless_save_folders = job.files.last_folders();
+            Some(previous)
+        } else {
+            None
+        };
+        let result = self.finish_file_answer(d.after, picked);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(window) = restore {
+            self.enter_window(window);
+        }
+        Some(result)
+    }
+
+    /// Settle the selected answer in the window it belongs to.
+    fn finish_file_answer(&mut self, after: AfterPick, picked: Picked) -> Result<Value, String> {
+        if matches!(after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
         match picked {
-            Picked::Cancelled => Some(self.finish_pick(d.after, None)),
+            Picked::Cancelled => self.finish_pick(after, None),
             Picked::Unavailable(cause) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.status(craft::dialogs::ui::UnavailableWords::default().sentence(&cause));
                 #[cfg(target_arch = "wasm32")]
                 self.status(format!("No file dialog can open: {cause}"));
-                Some(self.finish_pick(d.after, None))
+                self.finish_pick(after, None)
             }
             Picked::Failed(reason) => {
                 // A plain Save As has no prompt to carry the reason to and Backstage hides the
                 // status bar, so the Save As page says it too.
-                if matches!(d.after, AfterPick::SaveAs { after: AfterSave::Nothing, .. }) {
+                if matches!(after, AfterPick::SaveAs { after: AfterSave::Nothing, .. }) {
                     self.fail_save_as(&reason);
                 } else {
                     self.status(reason);
                 }
-                Some(self.finish_pick(d.after, None))
+                self.finish_pick(after, None)
             }
             Picked::Paths(paths) => {
                 let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                Some(self.finish_picks(d.after, paths))
+                self.finish_picks(after, paths)
             }
-            Picked::Saved { path, .. } => Some(self.finish_picks(d.after, vec![path.to_string_lossy().into_owned()])),
-            Picked::Contents(files) => Some(self.finish_contents(d.after, files)),
+            Picked::Saved { path, .. } => self.finish_picks(after, vec![path.to_string_lossy().into_owned()]),
+            Picked::Contents(files) => self.finish_contents(after, files),
             // The page handed the save over as a download: the save finishes under that name, which
             // the engine answers with `downloaded`, and the document keeps the file it had.
-            Picked::Downloaded(name) => Some(self.finish_pick(d.after, Some(name))),
+            Picked::Downloaded(name) => self.finish_pick(after, Some(name)),
         }
     }
 
@@ -174,6 +308,11 @@ impl WordApp {
     /// returns the format of the export it was for, if any. `ui.fileBrowser` reuses it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
+        // This picker already is in-app and owned by its initiating document. Do not steal it
+        // from another window or replace its in-progress close via the browser recovery command.
+        if self.file_dialog.as_ref()?.windowless.is_some() {
+            return None;
+        }
         let d = self.file_dialog.take()?;
         self.host.files().forget(d.id);
         let export = if let AfterPick::Export { ext } = &d.after { Some(ext.clone()) } else { None };

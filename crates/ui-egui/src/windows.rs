@@ -131,6 +131,12 @@ impl Windows {
         }
     }
 
+    /// Whether every native document is drawn in a child viewport.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn windowless_trial(&self) -> bool {
+        self.windowless_trial
+    }
+
     /// Whether documents get native windows of their own.
     pub(crate) fn native(&self) -> bool {
         self.native

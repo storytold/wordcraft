@@ -515,6 +515,9 @@ pub struct WordApp {
     pub(crate) closing: Option<app::Closing>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).
     file_dialog: Option<file_dialogs::PendingDialog>,
+    /// Remember the folder for each purpose served by the isolated windowless chooser.
+    #[cfg(not(target_arch = "wasm32"))]
+    windowless_save_folders: std::collections::HashMap<String, std::path::PathBuf>,
     /// Whether the in-app file chooser is forced in place of the system one.
     pub(crate) fallback_chooser: bool,
     /// File › Info: the property field being typed in and the document revision after its last
