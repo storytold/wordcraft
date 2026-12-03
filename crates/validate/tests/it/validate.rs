@@ -6540,19 +6540,26 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
         validate(&doc)
     };
 
-    // Unselected mc:AlternateContent branches: validator grades Warning / Observed (no Error) and returns Verdict::Pass.
+    // Definitively unselected mc:AlternateContent branches: validator grades Warning / Observed
+    // (no Error) and returns Verdict::Pass. Under Warning grade precedence, a definitively
+    // unselected enclosing branch reports Warning / Observed even if another enclosing
+    // AlternateContent has unresolved selection.
     for (label, body) in [
         (
-            "fallback-only-bad with satisfiable Choice",
+            "fallback-only-bad with Supported Choice",
             format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
-            "fallback-only-bad with empty satisfiable Choice",
+            "fallback-only-bad with empty Supported Choice",
             format!(r#"<mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
             "fallback-only-bad with no-Requires Choice",
             format!(r#"<mc:AlternateContent><mc:Choice>{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "fallback-only-bad with Requires=\"w wps\" Choice (CodeRabbit 4782348484)",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="w wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
             "fallback-only-bad with allowlisted Choice Requires (wpg wp14 w15 a14)",
@@ -6567,24 +6574,16 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             ),
         ),
         (
-            "second Choice bad after satisfiable first Choice",
+            "second Choice bad after Supported first Choice",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
             ),
         ),
         (
-            "unselected foreign Choice bad while Fallback valid",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "unselected family-shaped unmeasured Choice (2099/wordprocessingShape) bad while Fallback valid",
+            "second Choice with unlisted capability bad after Supported first Choice",
             format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
             ),
-        ),
-        (
-            "unselected unlisted Strict-URI Choice bad while Fallback valid",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
             "nested: selected outer Choice, unselected inner Fallback",
@@ -6599,9 +6598,15 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             ),
         ),
         (
-            "nested: unselected second outer Choice, selected inner Fallback",
+            "nested: unselected second outer Choice wrapping inner unresolved AlternateContent",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14"><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "nested: unresolved outer Choice wrapping definitively unselected inner Fallback",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099"><mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
             ),
         ),
     ] {
@@ -6617,54 +6622,123 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
         }
     }
 
-    // Selected mc:AlternateContent branches: validator grades Error / Observed and returns Verdict::Fail.
+    // Unresolved mc:AlternateContent branches (unlisted, undeclared, or empty Requires prefix):
+    // an Unresolved Choice makes the whole AlternateContent's selection uncertain, so no branch
+    // in it (that Choice, later Choices, or Fallback) is treated as selected -> Warning / MsDocumented
+    // and Verdict::Pass. In particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice)
+    // is Warning rather than Error because Word refuses that file for the MCE construction, not
+    // measurably for the geometry.
     for (label, body) in [
         (
-            "selected first Choice bad",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            "unresolved foreign Choice bad while Fallback valid",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
-            "selected Choice with no Requires bad",
-            format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            "unresolved family-shaped unmeasured Choice (2099/wordprocessingShape) bad while Fallback valid",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
         ),
         (
-            "selected Choice with multi-prefix allowlisted Requires bad",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            "unresolved unlisted Strict-URI Choice bad while Fallback valid",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
-            "second Choice selected after foreign first Choice",
+            "FredApps R3 regression: unlisted earlier Choice + bad later Supported Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "FredApps R3 regression: empty unlisted earlier Choice + bad later Supported Choice",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099"/><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "later Supported Choice bad after foreign first Choice",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
             ),
         ),
         (
-            "Fallback bad with only foreign-namespace Choice",
+            // q1b-shaped: Word refuses that file for the MCE construction, not measurably for the geometry.
+            "q1b-shaped: Fallback bad behind foreign-namespace Choice",
             format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
-            "Fallback bad with family-shaped unmeasured Choice Requires",
+            "FredApps R3 regression: Fallback bad behind unlisted family-shaped Choice",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
             ),
         ),
         (
-            "Fallback bad with mixed allowlisted+foreign Requires Choice",
+            "Fallback bad behind mixed allowlisted+foreign Requires Choice",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="wps foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
             ),
         ),
         (
-            "Fallback bad with spoofed OOXML-like namespace URIs",
+            "Fallback bad behind spoofed OOXML-like namespace URIs",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="spoof1">{ok}</mc:Choice><mc:Choice Requires="spoof2">{ok}</mc:Choice><mc:Choice Requires="spoof3">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
             ),
         ),
         (
-            "Fallback bad with undeclared Requires prefix",
+            "Fallback bad behind undeclared Requires prefix",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="undeclared">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
             ),
         ),
+        (
+            "empty Requires attribute bad in Choice",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "Fallback bad behind empty Requires attribute Choice",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "nested: unresolved outer Fallback and unresolved inner Fallback",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+    ] {
+        let report = run_mc(&body);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {:?}", report.findings);
+        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
+        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+        for attr in ["wR", "hR"] {
+            let Some(finding) = dml.iter().find(|f| f.message.contains(attr)) else {
+                panic!("{label}: missing {attr}: {dml:?}");
+            };
+            assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{label}/{attr}: {finding:?}");
+        }
+    }
+
+    // Supported-selected mc:AlternateContent branches and bare drawing: validator grades
+    // Error / Observed and returns Verdict::Fail.
+    for (label, body) in [
+        ("bare drawing outside AlternateContent (r2)", bad.clone()),
+        (
+            "selected first Choice bad (wps)",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "selected Choice with no Requires bad (r1)",
+            format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "selected Choice with Requires=\"w wps\" bad (CodeRabbit 4782348484)",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="w wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "selected Choice with multi-prefix allowlisted Requires bad",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        ("choice-less Fallback selected bad", format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#)),
         (
             "nested: selected outer Choice and selected inner Choice",
             format!(
@@ -6672,9 +6746,9 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             ),
         ),
         (
-            "nested: selected outer Fallback and selected inner Fallback",
+            "nested: selected outer choice-less Fallback and selected inner choice-less Fallback",
             format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+                r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
             ),
         ),
     ] {

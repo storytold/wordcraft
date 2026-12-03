@@ -389,9 +389,10 @@ impl StoryFacts {
 /// Evidence basis for a deferred `DML-COORDINATE` Warning.
 #[derive(Clone, Copy)]
 pub(crate) enum DmlWarnEvidence {
-    /// Word-measured toleration (Strict part or unselected `mc:AlternateContent` branch).
+    /// Word-measured toleration (Strict part or definitively unselected `mc:AlternateContent` branch).
     ObservedContext,
-    /// Unmeasured attribute, lexical class, entity encoding, or out-of-schema-range integer.
+    /// Unresolved part profile, unresolved `AlternateContent` selection, unmeasured attribute,
+    /// lexical class, entity encoding, or out-of-schema-range integer.
     Unmeasured,
 }
 
@@ -789,8 +790,8 @@ struct State {
     alt_depth: usize,
     /// One coverage note per part that contains `mc:AlternateContent`.
     alt_noted: bool,
-    /// Whether this part's root element namespace is a Strict OOXML URI (`http://purl.oclc.org/ooxml/...`).
-    strict_part: bool,
+    /// Profile of this part's root element namespace (Transitional, Strict, or Unresolved).
+    part_profile: PartProfile,
     /// The per-category fact budget, copied from [`crate::Limits`].
     fact_cap: usize,
     /// A fact budget was exhausted; no further facts are collected.
@@ -1149,7 +1150,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                record_root_profile(&mut state, is_root, &id);
                 let Some(attrs) = open_attributes(&e, &mut out) else {
                     push_unknown_prefix(&mut out, &state.declared, &own_declarations(&e), id.unknown.as_deref());
                     break;
@@ -1159,6 +1159,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
                 note_unresolved_element(&mut state, &mut id, &[]);
+                record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
@@ -1201,7 +1202,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     root_count += 1;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                record_root_profile(&mut state, is_root, &id);
                 let Some(attrs) = open_attributes(&e, &mut out) else {
                     push_unknown_prefix(&mut out, &state.declared, &own_declarations(&e), id.unknown.as_deref());
                     break;
@@ -1210,6 +1210,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
+                record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
@@ -1485,6 +1486,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             seq: state.alt_seq,
             branch: 0,
             is_mc,
+            choice_seen: false,
             selected_seen: false,
             selection_unresolved: !is_mc,
             in_selected_branch: false,
@@ -2130,10 +2132,27 @@ fn dml_coord_spec(local: &str, is_path: bool) -> &'static [(&'static str, CoordK
     }
 }
 
-/// Record whether this part's root element belongs to the Strict OOXML namespace family.
+/// Root namespace profile of the part currently being scanned.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PartProfile {
+    /// Root element namespace resolved to a Transitional (non-Strict) URI.
+    Transitional,
+    /// Root element namespace resolved to a Strict OOXML URI (`http://purl.oclc.org/ooxml/...`).
+    Strict,
+    /// Root element namespace could not be resolved by the scanner (for example, entity-obscured
+    /// `xmlns`, undeclared prefix, or no namespace binding).
+    #[default]
+    Unresolved,
+}
+
+/// Record the namespace profile of this part's root element.
 fn record_root_profile(state: &mut State, is_root: bool, id: &ElemId) {
     if is_root {
-        state.strict_part = id.ns.is_some_and(is_strict_ooxml_ns);
+        state.part_profile = match id.ns {
+            Some(ns) if !id.unresolved && is_strict_ooxml_ns(ns) => PartProfile::Strict,
+            Some(ns) if !id.unresolved && !ns.is_empty() => PartProfile::Transitional,
+            _ => PartProfile::Unresolved,
+        };
     }
 }
 
@@ -2142,23 +2161,35 @@ fn is_strict_ooxml_ns(ns: &[u8]) -> bool {
     ns.starts_with(b"http://purl.oclc.org/ooxml/")
 }
 
+/// Whether `ns` is an exact full namespace URI proven by a Word measurement to be rejected as an
+/// `mc:Choice/@Requires` capability without confounding MCE rejection.
+///
+/// Currently always returns `false`: no capability is populated by inference.
+fn is_unsupported_word_mce_capability(ns: &[u8]) -> bool {
+    let _ = ns;
+    false
+}
+
 /// Whether `ns` is an exact full namespace URI known to be supported by Word as an
 /// `mc:Choice/@Requires` capability.
 ///
 /// The measured anchor is `http://schemas.microsoft.com/office/word/2010/wordprocessingShape`
 /// (`wps`, corpus document `d60c276dc845` and Word for Mac 16.114.4 context probes).
-/// The remaining entries are the complete URIs of Word's shipped MCE capability namespaces
-/// (`wordprocessingGroup`, `wordprocessingCanvas`, `wordprocessingInk`, `wordprocessingDrawing`,
-/// 2010/2012 WordprocessingML, and 2010/2012 DrawingML extensions) that appear as `Requires`
-/// values in Word-produced documents.
+/// The remaining entries are Word's own main WordprocessingML namespace (`w`) and the complete
+/// URIs of Word's shipped MCE capability namespaces (`wordprocessingGroup`,
+/// `wordprocessingCanvas`, `wordprocessingInk`, `wordprocessingDrawing`, 2010/2012
+/// WordprocessingML, and 2010/2012 DrawingML extensions) that Word resolves as `Requires`
+/// capabilities.
 ///
-/// Match by exact URI equality only — never prefix or namespace-family matching.
+/// Match by exact URI equality only — closed list, never prefix or namespace-family matching.
 /// Additions require a Word measurement or a Word-produced document showing the `Requires` value.
 fn is_word_mce_capability(ns: &[u8]) -> bool {
     matches!(
         ns,
-        // Word 2010 shapes (wps — measured anchor).
-        b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+        // WordprocessingML main namespace (w).
+        b"http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            // Word 2010 shapes (wps — measured anchor).
+            | b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
             // Word 2010 shape groups, drawing canvas, ink, and drawing extensions (wpg, wpc, wpi, wp14).
             | b"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
             | b"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"
@@ -2178,91 +2209,99 @@ fn is_word_mce_capability(ns: &[u8]) -> bool {
     )
 }
 
-/// Evaluation outcome of an `mc:Choice/@Requires` attribute.
+/// Three-state evaluation outcome of an `mc:Choice/@Requires` attribute.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ChoiceRequires {
+enum ChoiceState {
     /// Every required prefix resolved to an exact URI in [`is_word_mce_capability`] (or `Requires`
-    /// was absent).
-    Satisfied,
-    /// At least one required prefix resolved to an unlisted URI, was undeclared, or was malformed.
-    Unsatisfied,
-    /// The `Requires` attribute value or one of its prefix declarations was entity-obscured and
-    /// could not be resolved by the scanner.
+    /// was absent — measured in Word for Mac probe `r1`).
+    Supported,
+    /// At least one required prefix resolved to a URI not on the allowlist, could not be resolved
+    /// (undeclared, malformed, or entity-obscured), or `Requires` itself was empty or unreadable.
+    /// Makes the whole enclosing `mc:AlternateContent`'s selection uncertain.
     Unresolved,
+    /// Reserved for capabilities a Word measurement proves Word rejects without confounding MCE
+    /// rejection. Never populated by inference; [`is_unsupported_word_mce_capability`] always
+    /// returns `false` today.
+    Unsupported,
 }
 
 /// Evaluate a single prefix token from `mc:Choice/@Requires` against [`is_word_mce_capability`].
-fn prefix_requires_state(prefix: &str, res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceRequires {
+fn prefix_requires_state(prefix: &str, res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceState {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
         scope: "namespace scope for one mc:Choice Requires prefix";
         loss: "XML event/depth budget; entity-obscured xmlns declaration";
-        fallback: "treat unresolved prefix bindings as unresolved rather than selected or unsatisfied";
+        fallback: "treat unlisted, undeclared, malformed, or entity-obscured prefix bindings as unresolved rather than supported or unsupported";
         package_loss: "independent";
     }
     if prefix.is_empty() || prefix.as_bytes().contains(&b':') {
-        return ChoiceRequires::Unsatisfied;
+        return ChoiceState::Unresolved;
     }
     if nearest_binding(declared, own_decls, prefix) == Binding::Unresolved {
-        return ChoiceRequires::Unresolved;
+        return ChoiceState::Unresolved;
     }
     let qname = format!("{prefix}:_");
     match res.resolve_attribute(QName(qname.as_bytes())).0 {
-        ResolveResult::Bound(Namespace(ns)) if is_word_mce_capability(ns) => ChoiceRequires::Satisfied,
-        _ => ChoiceRequires::Unsatisfied,
+        ResolveResult::Bound(Namespace(ns)) if is_word_mce_capability(ns) => ChoiceState::Supported,
+        ResolveResult::Bound(Namespace(ns)) if is_unsupported_word_mce_capability(ns) => ChoiceState::Unsupported,
+        _ => ChoiceState::Unresolved,
     }
 }
 
-/// Evaluate an `mc:Choice` element's `Requires` attribute:
-/// - Missing `Requires` is [`ChoiceRequires::Satisfied`] (measured in Word for Mac probe `r1`:
+/// Evaluate an `mc:Choice` element's `Requires` attribute into [`ChoiceState`]:
+/// - Missing `Requires` is [`ChoiceState::Supported`] (measured in Word for Mac probe `r1`:
 ///   fractional radii inside an `mc:Choice` with no `Requires` attribute are refused).
 /// - If every whitespace-delimited prefix resolves to an exact URI in [`is_word_mce_capability`],
-///   returns [`ChoiceRequires::Satisfied`]; any unlisted URI (including a family-shaped one)
-///   returns [`ChoiceRequires::Unsatisfied`].
-/// - If `Requires` itself or any non-unsatisfied prefix binding cannot be resolved because of an
-///   entity reference, returns [`ChoiceRequires::Unresolved`].
-fn choice_requires_state(attrs: &[Attribute], res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceRequires {
+///   returns [`ChoiceState::Supported`].
+/// - If any prefix resolves to a URI in [`is_unsupported_word_mce_capability`] (currently none),
+///   returns [`ChoiceState::Unsupported`].
+/// - Otherwise (any unlisted URI, undeclared/malformed prefix, empty `Requires`, or
+///   entity-obscured `Requires` / `xmlns`), returns [`ChoiceState::Unresolved`].
+fn choice_requires_state(attrs: &[Attribute], res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceState {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
         scope: "mc:Choice Requires attribute evaluation in current namespace scope";
         loss: "XML event/depth budget; entity-obscured Requires or xmlns declaration";
-        fallback: "withhold Error by returning Unresolved when Requires or its prefix binding cannot be resolved";
+        fallback: "withhold Error by returning Unresolved when Requires or any prefix binding is unlisted, empty, undeclared, or unreadable";
         package_loss: "independent";
     }
     let Some(attr) = attrs.iter().find(|a| a.key.as_ref() == b"Requires") else {
-        return ChoiceRequires::Satisfied;
+        return ChoiceState::Supported;
     };
     let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
-        return ChoiceRequires::Unresolved;
+        return ChoiceState::Unresolved;
     };
+    let mut saw_prefix = false;
     let mut unresolved = false;
     for prefix in value.split([' ', '\t', '\r', '\n']).filter(|prefix| !prefix.is_empty()) {
+        saw_prefix = true;
         match prefix_requires_state(prefix, res, declared, own_decls) {
-            ChoiceRequires::Satisfied => {}
-            ChoiceRequires::Unsatisfied => return ChoiceRequires::Unsatisfied,
-            ChoiceRequires::Unresolved => unresolved = true,
+            ChoiceState::Supported => {}
+            ChoiceState::Unsupported => return ChoiceState::Unsupported,
+            ChoiceState::Unresolved => unresolved = true,
         }
     }
-    if unresolved { ChoiceRequires::Unresolved } else { ChoiceRequires::Satisfied }
+    if !saw_prefix || unresolved { ChoiceState::Unresolved } else { ChoiceState::Supported }
 }
 
 /// Enclosing `mc:AlternateContent` selection status for custom geometry checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DmlBranchSelection {
-    /// Outside every `mc:AlternateContent`, or inside the established selected branch of every
-    /// enclosing `mc:AlternateContent`.
+    /// Outside every `mc:AlternateContent`, or inside the Supported-selected branch of every
+    /// enclosing `mc:AlternateContent` (including a choice-less `mc:Fallback`).
     Selected,
     /// Inside a definitively unselected branch of at least one enclosing `mc:AlternateContent`.
     Unselected,
     /// At least one enclosing `AlternateContent` has unresolved selection (for example, an
-    /// entity-obscured `xmlns` or `Requires` value) and none is definitively unselected.
+    /// unlisted `Requires` capability, a `Fallback` behind a Choice, or an entity-obscured
+    /// `xmlns` / `Requires`) and none is definitively unselected.
     Unresolved,
 }
 
-/// Determine whether the current XML event sits in an established selected branch, a definitively
-/// unselected branch, or an unresolved `AlternateContent` context.
+/// Determine whether the current XML event sits in an established Supported-selected branch, a
+/// definitively unselected branch, or an unresolved `AlternateContent` context.
 fn dml_branch_selection(state: &State) -> DmlBranchSelection {
     observation_contract! {
         rules: "-";
@@ -2286,19 +2325,25 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
 }
 
 /// Report invalid custom geometry literals from the XML events in every branch.
-/// Measured Errors (in Transitional parts, outside `mc:AlternateContent` or inside the established
-/// selected branch of every enclosing `mc:AlternateContent`) are emitted immediately; Warnings
-/// (Word-measured tolerations in Strict parts / unselected MCE branches, withheld Warnings inside
-/// unresolved `AlternateContent`, and unmeasured invalid literals) are buffered in `out` (bounded
-/// to one entry past the per-rule finding cap) and flushed after all XML parts have been scanned
-/// so Warnings cannot crowd out measured Errors at the cap.
+/// Measured Errors require ALL of: Transitional part profile + Supported-selected branch (bare
+/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback` at every enclosing level) +
+/// measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else is Warning, buffered in
+/// `out` (bounded to one entry past the per-rule finding cap) and flushed after all XML parts
+/// have been scanned so Warnings cannot crowd out measured Errors at the cap.
+///
+/// Warning grade precedence for measured fractional geometry:
+/// 1. Strict part profile OR definitively unselected enclosing `mc:AlternateContent` branch
+///    -> `Warning` / `Observed` (`DmlWarnEvidence::ObservedContext`).
+/// 2. Unresolved part profile OR unresolved `AlternateContent` selection (only in a non-Strict
+///    part with no definitively unselected enclosing branch)
+///    -> `Warning` / `MsDocumented` (`DmlWarnEvidence::Unmeasured`).
 fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
         collections: "field.dml_coordinate_warnings*2,field.frames*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence in Transitional parts when outside AlternateContent or inside the established selected branch of every enclosing AlternateContent, Warning with Observed evidence in Strict parts or definitively unselected AlternateContent branches, and Warning with MsDocumented evidence when enclosing AlternateContent selection is unresolved; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected (bare drawing, Supported Choice, or choice-less Fallback); Warning grade precedence: Strict parts and definitively unselected enclosing AlternateContent branches report Warning with Observed evidence, while unresolved part profiles and unresolved AlternateContent selections report Warning with MsDocumented evidence only in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2313,18 +2358,20 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         let Some((raw_source, normalized)) = dml_attr_values(attrs, attr_name.as_bytes()) else { continue };
         let warning_evidence = match classify_dml_coord(raw_source, normalized.as_deref(), kind) {
             CoordLiteral::Valid => continue,
-            CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => match dml_branch_selection(state) {
-                DmlBranchSelection::Selected if !state.strict_part => {
-                    acc.add_dml_coordinate_error(
-                        part.to_string(),
-                        format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
-                    );
-                    continue;
+            CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => {
+                match (state.part_profile, dml_branch_selection(state)) {
+                    (PartProfile::Transitional, DmlBranchSelection::Selected) => {
+                        acc.add_dml_coordinate_error(
+                            part.to_string(),
+                            format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
+                        );
+                        continue;
+                    }
+                    (PartProfile::Strict, _) | (_, DmlBranchSelection::Unselected) => DmlWarnEvidence::ObservedContext,
+                    (PartProfile::Transitional, DmlBranchSelection::Unresolved)
+                    | (PartProfile::Unresolved, DmlBranchSelection::Selected | DmlBranchSelection::Unresolved) => DmlWarnEvidence::Unmeasured,
                 }
-                DmlBranchSelection::Selected | DmlBranchSelection::Unselected => DmlWarnEvidence::ObservedContext,
-                DmlBranchSelection::Unresolved if state.strict_part => DmlWarnEvidence::ObservedContext,
-                DmlBranchSelection::Unresolved => DmlWarnEvidence::Unmeasured,
-            },
+            }
             CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => DmlWarnEvidence::Unmeasured,
         };
         // Save one extra Warning past the cap to exercise the accumulator's truncation path
@@ -2466,12 +2513,16 @@ struct AltCtx {
     branch: u32,
     /// Whether the opening element resolved to the actual Markup Compatibility namespace (`NS_MC`).
     is_mc: bool,
-    /// Whether this `mc:AlternateContent` block has already seen its selected branch (the first
-    /// satisfiable `mc:Choice`, or `mc:Fallback` when no `mc:Choice` was satisfiable).
+    /// Whether this block has already seen any direct `Choice` child (`mc:Choice` or unresolved).
+    /// `mc:Fallback` is selected only when no `Choice` precedes it.
+    choice_seen: bool,
+    /// Whether this `mc:AlternateContent` block has already seen its established selected branch
+    /// (the first `Supported` `mc:Choice`, or `mc:Fallback` when no `Choice` is present).
     selected_seen: bool,
-    /// Whether branch selection for this block is unresolved (the `AlternateContent` element's
-    /// namespace could not be resolved, or an earlier direct `Choice`/`Fallback` or `Requires`
-    /// check before selection could not be resolved).
+    /// Whether branch selection for this block is uncertain (the `AlternateContent` element's
+    /// namespace could not be resolved, an earlier direct `Choice`/`Fallback` before selection
+    /// was unresolved, a `Choice` before selection evaluated to [`ChoiceState::Unresolved`], or
+    /// `mc:Fallback` appeared behind a non-selected `Choice`).
     selection_unresolved: bool,
     /// Whether the scanner is currently inside this block's established selected branch.
     in_selected_branch: bool,
@@ -2581,26 +2632,34 @@ fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &
     let prev = (ctx.branch, ctx.in_selected_branch);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
+    if id.local == "Choice" {
+        ctx.choice_seen = true;
+    }
     if ctx.selection_unresolved {
         ctx.in_selected_branch = false;
     } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
         match id.local.as_str() {
             "Choice" if !ctx.selected_seen => match choice_requires_state(attrs, res, &state.declared, own_decls) {
-                ChoiceRequires::Satisfied => {
+                ChoiceState::Supported => {
                     ctx.selected_seen = true;
                     ctx.in_selected_branch = true;
                 }
-                ChoiceRequires::Unsatisfied => {
+                ChoiceState::Unsupported => {
                     ctx.in_selected_branch = false;
                 }
-                ChoiceRequires::Unresolved => {
+                ChoiceState::Unresolved => {
                     ctx.selection_unresolved = true;
                     ctx.in_selected_branch = false;
                 }
             },
             "Fallback" if !ctx.selected_seen => {
-                ctx.selected_seen = true;
-                ctx.in_selected_branch = true;
+                if !ctx.choice_seen {
+                    ctx.selected_seen = true;
+                    ctx.in_selected_branch = true;
+                } else {
+                    ctx.selection_unresolved = true;
+                    ctx.in_selected_branch = false;
+                }
             }
             _ => {
                 ctx.in_selected_branch = false;

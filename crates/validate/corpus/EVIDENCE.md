@@ -338,34 +338,58 @@ Context probes derived from `d60c276dc845` (one variable per probe; controls: or
 
 | Context | Fractional radii in `custGeom` |
 |---|---|
-| Selected `mc:Choice` (first satisfiable, `Requires="wps"`; corpus document context) | REFUSES |
+| Selected `mc:Choice` (first Supported, `Requires="wps"`; corpus document context) | REFUSES |
 | Selected `mc:Choice` with no `Requires` attribute (`r1`) | REFUSES |
-| Second, unselected `mc:Choice` | OPENS |
-| `mc:Fallback` while a satisfiable `mc:Choice` precedes it | OPENS |
-| `mc:Fallback` as selected branch (no satisfiable `mc:Choice`) | REFUSES |
+| Second, unselected `mc:Choice` (after Supported `mc:Choice`) | OPENS |
+| `mc:Fallback` while a Supported `mc:Choice` precedes it | OPENS |
+| `mc:Fallback` behind a foreign-namespace `mc:Choice` (`q1b`) | CONFOUNDED (Word refuses the MCE construction; geometry attribution unmeasurable) |
 | Strict package (`http://purl.oclc.org/ooxml/...` namespaces, `conformance="strict"`) | OPENS |
 | Outside any `mc:AlternateContent` (bare `w:drawing`, Transitional; `r2`) | REFUSES |
 
-`DML-COORDINATE` is graded `Error` with `Observed` evidence only for raw
-(undecoded, unnormalized) XML attribute values matching
-`[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable signed whole part in
-`wR`/`hR` on `a:arcTo` in either the Transitional
-(`http://schemas.openxmlformats.org/drawingml/2006/main`) or Strict
-(`http://purl.oclc.org/ooxml/drawingml/main`) DrawingML namespace, and only in
-Transitional parts (root element namespace not under
-`http://purl.oclc.org/ooxml/`) when outside `mc:AlternateContent` or inside the
-established selected branch of every enclosing `mc:AlternateContent` (the first
-`mc:Choice` with no `Requires` attribute — measured `r1` — or whose `Requires`
-prefixes all resolve by exact URI equality to the explicit allowlist of shipped
-Word MCE capability namespaces anchored on
-`http://schemas.microsoft.com/office/word/2010/wordprocessingShape`; otherwise
-`mc:Fallback`). The same measured fractional radii in Strict parts or
-definitively unselected `mc:AlternateContent` branches emit `Warning` with
-`Observed` evidence (the toleration is Word-measured) and do not fail a package;
-when enclosing `AlternateContent` selection is unresolved (for example, an
-entity-obscured `xmlns` or `Requires` value), `Error` is withheld and the
-radii emit `Warning` with `MsDocumented` evidence. Unmeasured
-schema-typed sibling attributes
+`DML-COORDINATE` is graded `Error` with `Observed` evidence only when ALL three
+conditions hold:
+
+1. **Transitional part profile**: the part's root element namespace resolves to
+   a non-Strict URI (not under `http://purl.oclc.org/ooxml/`). Strict parts and
+   parts whose root namespace cannot be resolved by the scanner (for example,
+   entity-obscured `xmlns`, undeclared prefix, or no namespace binding) never
+   emit `Error`.
+2. **Supported-selected branch**: outside every `mc:AlternateContent`, or inside
+   the Supported-selected branch of every enclosing `mc:AlternateContent`. Each
+   `mc:Choice` evaluates to one of three states:
+   - **Supported**: `Requires` is absent (measured `r1`), or every
+     whitespace-delimited prefix resolves by exact URI equality to the closed
+     allowlist of Word MCE capability URIs (`w`, anchored on `wps`, plus Word's
+     shipped 2010/2012 WordprocessingML and DrawingML capability URIs).
+   - **Unresolved**: any `Requires` prefix resolves to an unlisted URI, fails to
+     resolve (undeclared, malformed, or entity-obscured), or `Requires` is empty
+     or entity-obscured. An Unresolved `Choice` makes the whole enclosing
+     `mc:AlternateContent`'s selection uncertain; no branch in it (that Choice,
+     later Choices, or `mc:Fallback`) may be treated as selected.
+   - **Unsupported**: reserved for capabilities a Word measurement proves Word
+     rejects without confounding MCE rejection; currently unpopulated (no
+     capability is populated by inference).
+   `mc:Fallback` is treated as selected only when `mc:AlternateContent` contains
+   no `Choice` at all; a `mc:Fallback` behind any `Choice` (`Supported`,
+   `Unresolved`, or `Unsupported`) is never treated as selected.
+3. **Measured fractional geometry**: raw (undecoded, unnormalized) XML attribute
+   values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable signed
+   whole part in `wR`/`hR` on `a:arcTo` in either the Transitional
+   (`http://schemas.openxmlformats.org/drawingml/2006/main`) or Strict
+   (`http://purl.oclc.org/ooxml/drawingml/main`) DrawingML namespace.
+
+Every other invalid geometry finding is graded `Warning` and does not fail a
+package. **Warning grade precedence** for measured fractional radii:
+
+1. **Strict parts and definitively unselected enclosing `mc:AlternateContent`
+   branches** (for example, a second `mc:Choice` or `mc:Fallback` after a
+   Supported `mc:Choice`) report `Warning` with `Observed` evidence (Word
+   toleration is measured).
+2. **Unresolved part profiles and unresolved `AlternateContent` selections**
+   report `Warning` with `MsDocumented` evidence only in a non-Strict part with
+   no definitively unselected enclosing branch.
+
+Unmeasured schema-typed sibling attributes
 (`ST_AdjCoordinate`, `ST_AdjAngle`, `ST_PositiveCoordinate`) and all unmeasured
 invalid numeric lexical classes (`+`-prefixed fractions, non-space whitespace
 padding such as `\t`/`\r`/`\n`, character-reference or entity-encoded
