@@ -61,6 +61,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"next"?: bool (then select the next change)}"#),
         CommandSpec::new("review.reject", "Reject", "Review › Changes", |s, v| resolve_sel_then(s, v, false))
             .params(r#"{"next"?: bool (then select the next change)}"#),
+        CommandSpec::new("review.acceptAndNext", "Accept and Move to Next", "Review › Changes", |s, _| {
+            resolve_sel_then(s, &json!({"next": true}), true)
+        }),
+        CommandSpec::new("review.rejectAndNext", "Reject and Move to Next", "Review › Changes", |s, _| {
+            resolve_sel_then(s, &json!({"next": true}), false)
+        }),
         CommandSpec::new("review.nextChange", "Next Change", "Review › Changes", |s, _| nav_change(s, 1)).pure(),
         CommandSpec::new("review.previousChange", "Previous Change", "Review › Changes", |s, _| nav_change(s, -1)).pure(),
         CommandSpec::new("review.markup", "Display for Review", "Review › Tracking", |s, v| {
