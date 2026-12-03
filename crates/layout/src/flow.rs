@@ -110,6 +110,12 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let pl = ctx.para_labelled(p, width, None, &[], label);
+    let notes = para_notes(ctx.doc, p, &pl);
+    let mut new_notes = Vec::new();
+    for line in &pl.lines {
+        new_notes.extend(notes_on_line(ctx, pb, line, &notes, &new_notes));
+    }
+    add_notes(pb, new_notes, &notes, pl.lines.last().map_or(0, |line| line.c1));
     let height = fr.h.map_or(pl.height, |h| if fr.h_exact { h } else { h.max(pl.height) });
     let float = frame_float(&fr);
     let page = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
