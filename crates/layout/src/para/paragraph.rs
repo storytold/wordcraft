@@ -62,6 +62,7 @@ impl Slot {
             obj_h,
             obj_d,
             dot: false,
+            kern: 0.0,
         }
     }
 }
@@ -101,6 +102,11 @@ fn is_special(c: char) -> bool {
 fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     let doc = env.doc;
     let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
+    // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
+    // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
+    if env.table.is_some() && doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
+        rp.widow_control = false;
+    }
     if let Some(spacing) = env.read_line_spacing.filter(|s| s.is_finite() && (1.0..=2.0).contains(s)) {
         rp.line_spacing = wordcraft_doc::props::LineSpacing::Multiple(spacing);
     }
@@ -392,6 +398,11 @@ impl<'a> Shaped<'a> {
                 },
                 _ => w,
             };
+            // Word keeps the height in whole twips and drops the rest of the EMUs: 2007874 EMU
+            // (3161.99tw) is drawn 158.05pt high, and only that has to fit above the bottom margin
+            // (Word for Mac and Windows). Back to whole EMUs first: f32 points keep them to the EMU
+            // for pictures up to a page high.
+            let h = (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32;
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
             let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and
@@ -533,14 +544,20 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
     }
 }
 
-/// The list label, shaped; none on a paragraph containing only a page break: Word hides it there.
-/// The list counter has already advanced, so the following item keeps its number.
+/// The list label, shaped; none on a paragraph containing only a page break, nor on one that goes
+/// on from the line of the paragraph before (#3986): Word hides it there. The list counter has
+/// already advanced, so the following item keeps its number.
 fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     let (p, rp) = (cx.p, cx.rp);
     let break_only =
         b.clusters.iter().any(|c| c.kind == ClKind::PageBreak) && b.clusters.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker));
-    let (text, lvl) = cx.env.label.as_ref().filter(|_| !break_only)?;
-    let rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
+    let (text, lvl) = cx.env.label.as_ref().filter(|_| !break_only && !cx.env.joined)?;
+    let mut rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
+    // Word never kerns a list number, whatever the kerning of the paragraph mark or the level
+    // (measured in Word for Mac: "11)" in Times New Roman with kerning on is 16 pt wide, not
+    // the 15.55 pt of the kerned "11", so it passes a 312-twip hanging indent and the text goes on
+    // to the next tab stop).
+    Arc::make_mut(&mut rc).kern = 0.0;
     // A bullet no installed font can draw would come from whatever icon font has its
     // private-use code (Font Awesome's Twitter logo at U+F081, #1683): it shows the level's
     // default bullet instead.
@@ -676,9 +693,13 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     if rp.snap_to_grid {
         snap_chars(&mut sh.b, &p.text, &env.grid);
     }
-    // Text on a character grid keeps to its cells.
-    let auto_space =
-        if rp.snap_to_grid && env.grid.chars.is_some() { Vec::new() } else { auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn) };
+    // Text snapping to every cell of a character grid (`snapToChars`) keeps to its cells. On a
+    // `linesAndChars` grid Word keeps the automatic space, as on a line grid (#6584).
+    let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
+        Vec::new()
+    } else {
+        auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn)
+    };
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
@@ -713,6 +734,8 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         left_out: Vec::new(),
         enclosures,
         auto_space,
+        joined: env.joined,
+        row_est: 0.0,
     };
     let auto = env.doc.settings.auto_hyphenation && !pl.rp.suppress_hyphens;
     pl.hyph_after = hyphenation_points(&bt.text, |i| bt.to_para(i), &pl, auto, env.doc.settings.hyphenate_caps, &runs);
@@ -851,6 +874,15 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara) -> Vec
     if !before_slash.is_empty() {
         found.extend(before_slash);
     }
+    // Word breaks after a space whatever follows it, where UAX #14 keeps a space with a closing
+    // bracket or punctuation after it (LB13: "x :=", "false );", "JDK} ,") and an opening bracket
+    // with the space after it (LB14: "( word"). Measured in Word for Mac and Windows: the next line
+    // starts with ":=", ";", ",", ".", ")", "]", "}", "!", "?", "%", or with "word" after "( ". Not
+    // before another space or a no-break space: the spaces stay together; nor before a word joiner
+    // or a zero-width space, which UAX #14 never lets start a line (LB11, LB7).
+    found.extend(text.match_indices(' ').map(|(i, _)| i + 1).filter(|&i| {
+        text.get(i..).and_then(|t| t.chars().next()).is_some_and(|c| !c.is_whitespace() && !matches!(c, '\u{2060}' | '\u{FEFF}' | '\u{200B}'))
+    }));
 
     // Word breaks after a hyphen even when a digit follows ("2016-" / "2022"), where UAX #14
     // keeps a hyphen and a number together (LB25), and when a slash and a letter follow

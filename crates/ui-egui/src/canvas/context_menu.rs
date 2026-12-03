@@ -67,7 +67,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         }
         None => {}
     }
-    if !open {
+    if !open || app.modal_open() {
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
         return;
@@ -107,7 +107,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
 /// A row labelled `label` that runs command `id` with `params`; its chord, enabled state and
 /// action come from the command, its wording from the menu (one command id serves several rows).
 fn item(ui: &mut Ui, label: &str, id: &str, params: Value) {
-    let _ = MenuItem::new(tl!(label).to_string()).command(CommandRef::with_params(id, params)).show(ui);
+    // `MenuItem::command`, not `new(..).command(..)`: only the row's own binding shows the command's chord.
+    let _ = MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui);
 }
 
 fn rule(ui: &mut Ui) {
@@ -150,12 +151,11 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         let _ = Menu::submenu_row(ui, tl!("Synonyms").to_string(), |ui, _cx| {
             for w in syn.iter().filter_map(|x| x.as_str()) {
                 if MenuItem::new(w.to_string()).show(ui).ran {
-                    let _ = app.run("select.word", json!({}));
-                    let (a, b) = app.session.sel.ordered();
-                    let trimmed = app.session.doc.para_at(&a).and_then(|p| p.text.get(a.off..b.off)).map(|t| t.trim_end().len()).unwrap_or(0);
-                    let end = wordcraft_doc::Pos { off: a.off + trimmed, ..b };
-                    app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: end });
-                    let _ = app.run("text.insert", json!({"text": w, "raw": true}));
+                    // The word the synonyms were looked up for: quotes around it stay (#6517).
+                    if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
+                        app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });
+                        let _ = app.run("text.insert", json!({"text": w, "raw": true}));
+                    }
                 }
             }
         });
