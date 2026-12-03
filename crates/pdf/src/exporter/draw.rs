@@ -280,16 +280,13 @@ impl Exporter<'_> {
 
     /// The page's linear gradient fill, its stops' transparencies carried into the shading.
     pub(super) fn page_gradient(&mut self, s: &mut Surface, g: &wordcraft_doc::fill::Gradient, w: f32, h: f32) {
-        use wordcraft_doc::fill::GradientKind;
         if !(ok(w) && ok(h) && w > 0.0 && h > 0.0) || !gradient_paints(g) {
             return;
         }
         let Some(p) = rect_path(&Rect::new(0.0, 0.0, w, h)) else { return };
-        let angle = match g.kind {
-            GradientKind::Linear { angle, .. } if angle.is_finite() => angle,
-            _ => 90.0,
-        };
-        let (dx, dy) = (angle.to_radians().cos(), angle.to_radians().sin());
+        // A `scaled` line takes the angle of the page squashed to a square, as a shape fill's
+        // gradient does; a path gradient or no angle runs top to bottom, as it did.
+        let (dx, dy) = g.kind.linear_direction(w, h).unwrap_or((0.0, 1.0));
         let len = w * dx.abs() + h * dy.abs();
         let (cx, cy) = (w / 2.0, h / 2.0);
         let stops: Vec<krilla::paint::Stop> = g

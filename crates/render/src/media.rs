@@ -622,14 +622,11 @@ pub(crate) fn page_fill_rect(page: &Page) -> Option<kurbo::Rect> {
 /// (and so its document page) at `g`'s angle, long enough to cover both its corners. 0° runs left
 /// to right and 90° top to bottom; a non-linear kind, or none, runs top to bottom.
 pub(crate) fn page_gradient_line(page: &Page, g: &wordcraft_doc::fill::Gradient) -> Option<((f32, f32), (f32, f32))> {
-    use wordcraft_doc::fill::GradientKind;
     let rect = page_fill_rect(page)?;
     let (w, h) = (rect.width(), rect.height());
-    let angle = match g.kind {
-        GradientKind::Linear { angle, .. } if angle.is_finite() => f64::from(angle),
-        _ => 90.0,
-    };
-    let (dx, dy) = (angle.to_radians().cos(), angle.to_radians().sin());
+    // A `scaled` line takes the angle of the page squashed to a square, as a shape fill's gradient
+    // does; a path gradient or no angle runs top to bottom, as it did.
+    let (dx, dy) = g.kind.linear_direction(w as f32, h as f32).map(|(x, y)| (x as f64, y as f64)).unwrap_or((0.0, 1.0));
     let len = w * dx.abs() + h * dy.abs();
     let (cx, cy) = (w / 2.0, h / 2.0);
     let end = |k: f64| ((cx + dx * len / 2.0 * k) as f32, (cy + dy * len / 2.0 * k) as f32);

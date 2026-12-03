@@ -597,12 +597,13 @@ fn paint_draft_fill(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) {
         DraftFill::Solid { color } => {
             p.rect_filled(rect, 0.0, crate::theme::c32(*color));
         }
-        DraftFill::Gradient { start, end, angle, transparency, transparency_touched, stops, kind } => {
+        DraftFill::Gradient { start, end, angle: _, transparency, transparency_touched, stops, kind } => {
             match kind {
                 // The preview draws the same stops Apply sends: endpoint pickers over the
                 // document's own stops, not just the two endpoints.
                 GradientKind::Linear { .. } => {
-                    paint_gradient(p, rect, &Draft::gradient_stops(stops, *start, *end, *transparency, *transparency_touched), *angle);
+                    let (dx, dy) = kind.linear_direction(rect.width(), rect.height()).unwrap_or((0.0, 1.0));
+                    paint_gradient(p, rect, &Draft::gradient_stops(stops, *start, *end, *transparency, *transparency_touched), (dx, dy));
                 }
                 // Apply keeps a path gradient's geometry; the preview draws linear bands only, so
                 // it says the fill cannot be shown here instead of drawing a linear stand-in.
@@ -635,18 +636,18 @@ fn paint_draft_fill(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) {
     }
 }
 
-/// Paints a linear gradient over `rect`: `stops` (position 0–100, colour, transparency) run at
-/// `angle` (0° left to right, 90° top to bottom, clockwise), each stop's colour composited over the
-/// white page at its transparency. Bands perpendicular to the gradient are drawn past `rect` and
-/// clipped to it, so the preview matches the page's own shading.
-fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], angle: f32) {
+/// Paints a linear gradient over `rect`: `stops` (position 0–100, colour, transparency) run along
+/// the box's gradient direction, each stop's colour composited over the white page at its
+/// transparency. Bands perpendicular to the gradient are drawn past `rect` and
+/// clipped to it, so the preview matches the page's own shading. `d` is the unit vector the fill
+/// runs along, `GradientKind::linear_direction` of the draft's own kind and the preview's box.
+fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], (dx, dy): (f32, f32)) {
     let Some(first) = stops.first() else { return };
-    if !(angle.is_finite() && rect.width() > 0.0 && rect.height() > 0.0) {
+    if !(dx.is_finite() && dy.is_finite() && rect.width() > 0.0 && rect.height() > 0.0) {
         p.rect_filled(rect, 0.0, over_paper(*first));
         return;
     }
-    let a = angle.to_radians();
-    let d = vec2(a.cos(), a.sin());
+    let d = vec2(dx, dy);
     let n = vec2(-d.y, d.x);
     let c = rect.center();
     let proj = |q: Pos2| (q.x - c.x) * d.x + (q.y - c.y) * d.y;
