@@ -46,6 +46,20 @@ fn click_at(h: &mut H, at: Pos2) {
     steps(h, 3);
 }
 
+/// A primary double click at `at`: two clicks a few frames apart, inside egui's double click delay.
+fn double_click_at(h: &mut H, at: Pos2) {
+    // Let the click before it age out, or the pair would count as a triple click.
+    steps(h, 40);
+    h.event(egui::Event::PointerMoved(at));
+    for _ in 0..2 {
+        h.event(button(at, egui::PointerButton::Primary, true));
+        h.app_frame();
+        h.event(button(at, egui::PointerButton::Primary, false));
+        h.app_frame();
+    }
+    steps(h, 3);
+}
+
 /// A primary drag from `from` to `to` in six moves.
 fn drag_between(h: &mut H, from: Pos2, to: Pos2) {
     h.event(egui::Event::PointerMoved(from));
@@ -195,7 +209,7 @@ fn ruler_tab_stops_are_set_moved_and_cleared_with_the_pointer() {
     let step = 4.5_f32;
     let near = |stops: &[(f32, TabAlign)], want: f32| stops.len() == 1 && stops[0].1 == TabAlign::Center && (stops[0].0 - want).abs() <= step;
     // Lets the double-click time pass before the next press.
-    let settle = |h: &mut H| steps(h, 30);
+    let settle = |h: &mut H| steps(h, 40);
     let stops = |h: &H| {
         let s = &h.state().session;
         let para = s.doc.para_at(&s.sel.focus).expect("a paragraph");
@@ -253,23 +267,24 @@ fn comment_harness() -> (H, u32) {
     a.run("select.text", json!({"text": "text"})).unwrap();
     let id = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
     a.run("view.commentsPane", json!({"value": false})).unwrap();
-    (window(a), id)
+    (window_dt(a, Some(1.0 / 60.0)), id)
 }
 
 /// Click comment `id`'s balloon (from no selected balloon): the card is selected with no edit open (as in Word), then
-/// its message is opened for editing as the card's Edit does, and takes the keyboard in its field.
+/// a double click opens its message for editing, and takes the keyboard in its field.
 fn click_balloon(h: &mut H, id: u32) {
     select_balloon_card(h, id);
     open_edit(h, id);
 }
 
-/// Opens message 0 of comment `id` for editing as the card's Edit does, unless a draft is already open (a refused one
+/// Double-clicks comment `id`'s card to open message 0 for editing, unless a draft is already open (a refused one
 /// is kept), and clicks into its field. Nothing opens where comments can't change.
 fn open_edit(h: &mut H, id: u32) {
     if crate::app::command_board::command_enabled(h.state(), "review.editComment") {
         if h.state().canvas.comments.editing.is_none() {
-            let text = comment_text(h.state(), id);
-            h.state_mut().canvas.comments.edit(craft::review::ThreadId(u64::from(id)), 0, text);
+            let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+            double_click_at(h, card.left_top() + vec2(30.0, 8.0));
+            assert!(h.state().canvas.comments.editing.is_some(), "a double click on the card opens its edit");
         }
         steps(h, 2);
     }
@@ -343,7 +358,7 @@ fn an_empty_comment_balloon_deletes() {
         }
         let id = a.run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap() as u32;
         a.run("view.commentsPane", json!({"value": false})).unwrap();
-        let mut h = window(a);
+        let mut h = window_dt(a, Some(1.0 / 60.0));
         click_balloon(&mut h, id);
         let resolve = h.get_by_label("Resolve").rect().center();
         click_at(&mut h, resolve);
