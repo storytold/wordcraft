@@ -450,8 +450,9 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// Strict DrawingML namespace) emit `Error` / `Observed`; unmeasured sibling
 /// attributes and unmeasured invalid lexical classes (`+`-prefixed fractions,
 /// non-space padding, entity/character-reference encodings, exponent forms,
-/// leading/trailing dots, empty/whitespace-only, out-of-`i64`-range) emit
-/// `Warning` / `MsDocumented` via [`Acc::add_graded`].
+/// leading/trailing dots, empty/whitespace-only, out-of-schema-range integers,
+/// or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented` via
+/// [`Acc::add_graded`].
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
@@ -590,6 +591,8 @@ pub(crate) struct Acc {
     coverage: Vec<String>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
+    /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
+    dml_coordinate_errors: usize,
     incomplete: bool,
     limits: Limits,
     rule_counts: HashMap<&'static str, usize>,
@@ -631,6 +634,24 @@ impl Acc {
         if !self.dml_coordinate_checked {
             self.ran(DML_COORDINATE.id);
             self.dml_coordinate_checked = true;
+        }
+    }
+
+    /// Count a measured `DML-COORDINATE` Error across the whole document and emit it via
+    /// [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
+    /// append duplicate truncation coverage notes.
+    pub(crate) fn add_dml_coordinate_error(&mut self, part: String, message: String) {
+        observation_contract! {
+            rules: "DML-COORDINATE";
+            collections: "-";
+            scope: "document-wide measured DML-COORDINATE error count and capped emission";
+            loss: "per-rule finding cap";
+            fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
+            package_loss: "independent";
+        }
+        self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
+        if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
+            self.add(DML_COORDINATE.id, Some(part), message);
         }
     }
 
@@ -1507,7 +1528,6 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut pooled_refs = 0usize;
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
-    let mut dml_coordinate_errors = 0usize;
     let mut dml_coordinate_warnings: Vec<(String, String)> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
@@ -1541,7 +1561,6 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let Some(text) = &e.decoded else { continue };
         let mut scanned = scan::scan_part(&e.name, text, role, acc);
 
-        dml_coordinate_errors = dml_coordinate_errors.saturating_add(scanned.dml_coordinate_errors);
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
@@ -1636,7 +1655,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             acc.add("XML-INVALID-CHAR", Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
-    flush_dml_coordinate_warnings(dml_coordinate_warnings, dml_coordinate_errors, acc);
+    flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
         acc.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", acc.limits.facts));
@@ -1687,7 +1706,7 @@ fn append_dml_coordinate_warnings(warnings: &mut Vec<(String, String)>, part: &s
 
 /// Emit deferred `DML-COORDINATE` Warnings after all XML parts have been scanned, keeping at
 /// most one overflow Warning when measured Errors have not already exceeded the cap.
-fn flush_dml_coordinate_warnings(warnings: Vec<(String, String)>, errors_seen: usize, acc: &mut Acc) {
+fn flush_dml_coordinate_warnings(warnings: Vec<(String, String)>, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
         collections: "type.Vec*1";
@@ -1697,6 +1716,7 @@ fn flush_dml_coordinate_warnings(warnings: Vec<(String, String)>, errors_seen: u
         package_loss: "independent";
     }
 
+    let errors_seen = acc.dml_coordinate_errors;
     let remaining = if errors_seen > acc.limits.findings_per_rule { 0 } else { (acc.limits.findings_per_rule - errors_seen).saturating_add(1) };
     for (part, message) in warnings.into_iter().take(remaining) {
         acc.add_graded(DML_COORDINATE.id, Severity::Warning, Evidence::MsDocumented, Some(part), message);
@@ -5783,12 +5803,47 @@ mod budget_tests {
         assert!(warn_dml.iter().all(|f| f.severity == Severity::Warning));
         assert_eq!(warn_only.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(), 1);
 
-        // Errors-only overflow with extra Warnings retains only Errors up to the cap.
+        // Errors-only overflow with extra Warnings retains only Errors up to the cap and emits
+        // exactly one truncation coverage note.
         let err_overflow = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{err_arc}{warn_arc}{err_arc}{err_arc}")), limits);
         assert_eq!(err_overflow.verdict, Verdict::Fail, "{err_overflow:?}");
         let err_dml: Vec<_> = err_overflow.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
         assert_eq!(err_dml.len(), 4, "{err_dml:?}");
         assert!(err_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed));
+        assert_eq!(
+            err_overflow.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+            1,
+            "single-part overflow errors must not duplicate truncation notes: {:?}",
+            err_overflow.coverage_notes
+        );
+
+        // Cross-part error overflow: cap 4, six measured Errors across two parts (2+4, 4+2, and
+        // 6+2 with extra Warnings) must retain four Errors, emit exactly one DML-COORDINATE
+        // truncation coverage note, and Fail.
+        for (label, doc_arcs, hdr_arcs) in [
+            ("2+4 errors across two parts", err_arc.to_string(), format!("{err_arc}{err_arc}")),
+            ("4+2 errors across two parts", format!("{err_arc}{err_arc}"), err_arc.to_string()),
+            ("6+2 errors plus warnings across two parts", format!("{warn_arc}{err_arc}{err_arc}{err_arc}"), format!("{err_arc}{warn_arc}")),
+        ] {
+            let two_part = tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", wrap_doc(&doc_arcs)),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/header1.xml", wrap_hdr(&hdr_arcs)),
+            ]);
+            let report = validate_bytes_limited(&two_part, limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+            assert_eq!(dml.len(), 4, "{label}: {dml:?}");
+            assert!(dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{label}: {dml:?}");
+            assert_eq!(
+                report.coverage_notes.iter().filter(|n| n.starts_with("more than 4 DML-COORDINATE")).count(),
+                1,
+                "{label}: duplicate truncation notes: {:?}",
+                report.coverage_notes
+            );
+        }
 
         // Exact cap (2 Warnings + 2 Errors == 4) records all 4 with no truncation note.
         let exact = validate_bytes_limited(&zip_doc(&format!("{warn_arc}{err_arc}")), limits);

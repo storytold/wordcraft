@@ -345,7 +345,10 @@ six measured forms above. Unmeasured schema-typed sibling attributes
 invalid numeric lexical classes (`+`-prefixed fractions, non-space whitespace
 padding such as `\t`/`\r`/`\n`, character-reference or entity-encoded
 spellings, empty or whitespace-only values, lone signs, lone dots,
-leading/trailing dots, scientific/exponent notation, out-of-`i64`-range
-integers or whole parts, and non-integer path dimensions) are graded `Warning`
-with `MsDocumented` evidence and do not fail a package. Integers, guide names,
+leading/trailing dots, scientific/exponent notation, integers outside their
+schema type's bounds (`ST_PositiveCoordinate`: `0..=27273042316900`,
+`ST_CoordinateUnqualified`: `-27273042329600..=27273042316900`, `ST_Angle`:
+`-2147483648..=2147483647`), out-of-`i64`-range whole parts, and non-integer
+path dimensions) are graded `Warning`
+with `MsDocumented` evidence and do not fail a package. In-range integers, guide names,
 and unit-qualified coordinate measures are preserved.

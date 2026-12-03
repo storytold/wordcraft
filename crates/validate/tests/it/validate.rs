@@ -6435,3 +6435,70 @@ fn dml_coordinate_warnings_at_cap_do_not_crowd_out_measured_errors() {
     let cap_notes = report.coverage_notes.iter().filter(|n| n.starts_with("more than 5000 DML-COORDINATE")).count();
     assert_eq!(cap_notes, 1, "truncation note should be emitted once: {:?}", report.coverage_notes);
 }
+
+#[test]
+fn dml_coordinate_integer_schema_bounds_warn_without_failing() {
+    // Repro: one above ST_PositiveCoordinate max (27273042316900) on a:path/@w warns without Failing.
+    let repro = r#"<a:custGeom><a:pathLst><a:path w="27273042316901" h="100">
+        <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+    </a:path></a:pathLst></a:custGeom>"#;
+    let repro_report = geometry_report(repro, false);
+    assert_eq!(repro_report.verdict, Verdict::Pass, "{:?}", repro_report.findings);
+    let repro_dml: Vec<_> = repro_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(repro_dml.len(), 1, "{repro_dml:?}");
+    assert_eq!((repro_dml[0].severity, repro_dml[0].evidence), (Severity::Warning, Evidence::MsDocumented));
+    assert!(repro_dml[0].message.contains("path attribute w") && repro_dml[0].message.contains("\"27273042316901\""), "{repro_dml:?}");
+
+    // Boundary-valid values stay Valid (no findings):
+    // - ST_PositiveCoordinate: 0 and 27273042316900
+    // - ST_AdjCoordinate: negative coordinates (-100, -27273042329600) and +27273042316900
+    // - ST_AdjAngle: i32::MIN (-2147483648) and i32::MAX (2147483647)
+    let valid_bounds = r#"<a:custGeom>
+        <a:ahLst>
+            <a:ahXY minX="-27273042329600" maxX="27273042316900" minY="-100" maxY="0"><a:pos x="-50" y="27273042316900"/></a:ahXY>
+            <a:ahPolar minR="-27273042329600" maxR="27273042316900" minAng="-2147483648" maxAng="2147483647"><a:pos x="0" y="0"/></a:ahPolar>
+        </a:ahLst>
+        <a:cxnLst><a:cxn ang="-2147483648"><a:pos x="-1" y="1"/></a:cxn></a:cxnLst>
+        <a:rect l="-27273042329600" t="-100" r="27273042316900" b="0"/>
+        <a:pathLst><a:path w="27273042316900" h="0">
+            <a:moveTo><a:pt x="-100" y="-27273042329600"/></a:moveTo>
+            <a:arcTo wR="-407" hR="27273042316900" stAng="-2147483648" swAng="2147483647"/>
+        </a:path></a:pathLst>
+    </a:custGeom>"#;
+    let valid_report = geometry_report(valid_bounds, false);
+    assert_eq!(valid_report.verdict, Verdict::Pass, "{:?}", valid_report.findings);
+    assert!(valid_report.findings.is_empty(), "in-range values must stay Valid: {:?}", valid_report.findings);
+
+    // Out-of-range integers per schema type emit Warning / MsDocumented and never Fail:
+    // - ST_PositiveCoordinate: -1 and 27273042316901
+    // - ST_AdjCoordinate: -27273042329601 and 27273042316901 (including a:arcTo wR/hR!)
+    // - ST_AdjAngle: -2147483649 and 2147483648
+    let out_of_range = r#"<a:custGeom>
+        <a:cxnLst><a:cxn ang="2147483648"><a:pos x="0" y="0"/></a:cxn></a:cxnLst>
+        <a:pathLst><a:path w="-1" h="27273042316901">
+            <a:moveTo><a:pt x="-27273042329601" y="27273042316901"/></a:moveTo>
+            <a:arcTo wR="27273042316901" hR="-27273042329601" stAng="-2147483649" swAng="2147483648"/>
+        </a:path></a:pathLst>
+    </a:custGeom>"#;
+    let oor_report = geometry_report(out_of_range, true);
+    assert_eq!(oor_report.verdict, Verdict::Pass, "out-of-range integers must never Fail: {:?}", oor_report.findings);
+    let expected = [
+        ("cxn attribute ang", "\"2147483648\""),
+        ("path attribute w", "\"-1\""),
+        ("path attribute h", "\"27273042316901\""),
+        ("pt attribute x", "\"-27273042329601\""),
+        ("pt attribute y", "\"27273042316901\""),
+        ("arcTo attribute wR", "\"27273042316901\""),
+        ("arcTo attribute hR", "\"-27273042329601\""),
+        ("arcTo attribute stAng", "\"-2147483649\""),
+        ("arcTo attribute swAng", "\"2147483648\""),
+    ];
+    let oor_dml: Vec<_> = oor_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(oor_dml.len(), expected.len(), "{oor_dml:?}");
+    for (attr, raw) in expected {
+        let Some(finding) = oor_dml.iter().find(|f| f.message.contains(attr) && f.message.contains(raw)) else {
+            panic!("missing Warning for {attr} {raw}: {oor_dml:?}");
+        };
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{attr}/{raw}: {finding:?}");
+    }
+}

@@ -12,7 +12,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
 
 use crate::observed::{CompleteSet, Completeness, Observed};
-use crate::{Acc, DML_COORDINATE, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
+use crate::{Acc, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
 
 /// Parsed numeric value; invalid spellings remain explicitly separate from valid keys.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -429,8 +429,6 @@ pub(crate) struct PartScan {
     /// Deferred `DML-COORDINATE` warning messages collected during this part scan, bounded so
     /// Warnings can be flushed after all XML parts without crowding out measured Errors.
     pub dml_coordinate_warnings: Vec<String>,
-    /// Number of measured `DML-COORDINATE` Error findings emitted during this part scan.
-    pub dml_coordinate_errors: usize,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -1094,7 +1092,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         fact_capped: false,
         refs_capped: false,
         dml_coordinate_warnings: Vec::new(),
-        dml_coordinate_errors: 0,
         facts_complete: false,
         syntax_complete: false,
     };
@@ -1963,19 +1960,46 @@ fn check_header_source(state: &mut State, id: &ElemId, role: PartRole, part: &st
     }
 }
 
-/// Lexical domains used by the custom geometry types in the DrawingML model.
+/// Schema-defined integer bounds for DrawingML custom geometry types (`dml-main.xsd`).
+/// `ST_CoordinateUnqualified` (§20.1.10.19): `i32::MIN * 12_700 ..= i32::MAX * 12_700`.
+const DML_COORD_MIN: i64 = -27_273_042_329_600;
+const DML_COORD_MAX: i64 = 27_273_042_316_900;
+/// `ST_Angle` (§20.1.10.3): `xsd:int`.
+const DML_ANGLE_MIN: i64 = i32::MIN as i64;
+const DML_ANGLE_MAX: i64 = i32::MAX as i64;
+
+/// Schema lexical domains and integer bounds used by the custom geometry types in `dml-main.xsd`.
 #[derive(Clone, Copy)]
 enum CoordKind {
-    /// `ST_PositiveCoordinate` (path dimensions).
-    Integer,
-    /// `ST_AdjCoordinate` and `ST_AdjAngle` also allow guide names.
-    Adjustable,
+    /// `ST_PositiveCoordinate` (§20.1.10.41, path dimensions): integer only, `0..=27273042316900`.
+    PositiveCoordinate,
+    /// `ST_AdjCoordinate` (§20.1.10.2, coordinates/radii): `ST_CoordinateUnqualified`
+    /// (`-27273042329600..=27273042316900`), `ST_UniversalMeasure`, or `ST_GeomGuideName`.
+    AdjCoordinate,
+    /// `ST_AdjAngle` (§20.1.10.1, angles): `ST_Angle` (`xsd:int`, `-2147483648..=2147483647`)
+    /// or `ST_GeomGuideName`.
+    AdjAngle,
+}
+
+impl CoordKind {
+    fn allows_guide_name(self) -> bool {
+        matches!(self, Self::AdjCoordinate | Self::AdjAngle)
+    }
+
+    fn int_in_range(self, value: i64) -> bool {
+        match self {
+            Self::PositiveCoordinate => (0..=DML_COORD_MAX).contains(&value),
+            Self::AdjCoordinate => (DML_COORD_MIN..=DML_COORD_MAX).contains(&value),
+            Self::AdjAngle => (DML_ANGLE_MIN..=DML_ANGLE_MAX).contains(&value),
+        }
+    }
 }
 
 /// Classification of a custom geometry attribute value against its lexical domain.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoordLiteral {
-    /// Valid integer, or (for adjustable attributes) a non-numeric guide name or universal measure.
+    /// Valid in-range integer, or (for adjustable attributes) a non-numeric guide name or
+    /// universal measure.
     Valid,
     /// Measured-refused decimal-fraction spelling (#8231, Word for Mac 16.114.4, 2026-12-02):
     /// raw XML attribute source matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable
@@ -1983,8 +2007,8 @@ enum CoordLiteral {
     MeasuredDecimalFraction,
     /// Any other invalid numeric literal (unmeasured signs such as `+`, non-space whitespace
     /// padding, entity/character-reference-encoded spellings, empty/whitespace-only, lone sign,
-    /// lone dot, leading/trailing dot, scientific notation, integer or whole part outside `i64`
-    /// range, or non-integer on an integer-only type).
+    /// lone dot, leading/trailing dot, scientific notation, integer outside its schema type's
+    /// bounds or whole part outside `i64` range, or non-integer on an integer-only type).
     OtherInvalid,
 }
 
@@ -2032,8 +2056,8 @@ fn classify_dml_coord(raw_source: &str, normalized: Option<&str>, kind: CoordKin
         return CoordLiteral::OtherInvalid;
     };
     let value = normalized.trim_matches([' ', '\t', '\r', '\n']);
-    if value.parse::<i64>().is_ok() {
-        return CoordLiteral::Valid;
+    if let Ok(int_value) = value.parse::<i64>() {
+        return if kind.int_in_range(int_value) { CoordLiteral::Valid } else { CoordLiteral::OtherInvalid };
     }
     if is_measured_decimal_fraction(raw_source) {
         return CoordLiteral::MeasuredDecimalFraction;
@@ -2041,7 +2065,7 @@ fn classify_dml_coord(raw_source: &str, normalized: Option<&str>, kind: CoordKin
     let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
     let numeric =
         unsigned.is_empty() || unsigned == "." || (unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') && value.parse::<f64>().is_ok());
-    if matches!(kind, CoordKind::Adjustable) && !numeric { CoordLiteral::Valid } else { CoordLiteral::OtherInvalid }
+    if kind.allows_guide_name() && !numeric { CoordLiteral::Valid } else { CoordLiteral::OtherInvalid }
 }
 
 /// The parser keeps each custom geometry scope even inside AlternateContent.
@@ -2069,15 +2093,15 @@ fn is_observed_decimal_attr(local: &str, attr: &str) -> bool {
 /// Entries outside [`is_observed_decimal_attr`] (and unmeasured invalid literals on any entry)
 /// are unmeasured and graded Warning / MsDocumented.
 fn dml_coord_spec(local: &str, is_path: bool) -> &'static [(&'static str, CoordKind)] {
-    use CoordKind::{Adjustable, Integer};
+    use CoordKind::{AdjAngle, AdjCoordinate, PositiveCoordinate};
     match local {
-        "arcTo" => &[("wR", Adjustable), ("hR", Adjustable), ("stAng", Adjustable), ("swAng", Adjustable)],
-        "pt" | "pos" => &[("x", Adjustable), ("y", Adjustable)],
-        "rect" => &[("l", Adjustable), ("t", Adjustable), ("r", Adjustable), ("b", Adjustable)],
-        "ahXY" => &[("minX", Adjustable), ("maxX", Adjustable), ("minY", Adjustable), ("maxY", Adjustable)],
-        "ahPolar" => &[("minR", Adjustable), ("maxR", Adjustable), ("minAng", Adjustable), ("maxAng", Adjustable)],
-        "cxn" => &[("ang", Adjustable)],
-        "path" if is_path => &[("w", Integer), ("h", Integer)],
+        "arcTo" => &[("wR", AdjCoordinate), ("hR", AdjCoordinate), ("stAng", AdjAngle), ("swAng", AdjAngle)],
+        "pt" | "pos" => &[("x", AdjCoordinate), ("y", AdjCoordinate)],
+        "rect" => &[("l", AdjCoordinate), ("t", AdjCoordinate), ("r", AdjCoordinate), ("b", AdjCoordinate)],
+        "ahXY" => &[("minX", AdjCoordinate), ("maxX", AdjCoordinate), ("minY", AdjCoordinate), ("maxY", AdjCoordinate)],
+        "ahPolar" => &[("minR", AdjCoordinate), ("maxR", AdjCoordinate), ("minAng", AdjAngle), ("maxAng", AdjAngle)],
+        "cxn" => &[("ang", AdjAngle)],
+        "path" if is_path => &[("w", PositiveCoordinate), ("h", PositiveCoordinate)],
         _ => &[],
     }
 }
@@ -2108,10 +2132,8 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         match classify_dml_coord(raw_source, normalized.as_deref(), kind) {
             CoordLiteral::Valid => {}
             CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => {
-                out.dml_coordinate_errors = out.dml_coordinate_errors.saturating_add(1);
-                acc.add(
-                    DML_COORDINATE.id,
-                    Some(part.to_string()),
+                acc.add_dml_coordinate_error(
+                    part.to_string(),
                     format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
                 );
             }
