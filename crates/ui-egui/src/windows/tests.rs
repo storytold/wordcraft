@@ -129,26 +129,38 @@ fn mount_frame(kit: &Kit, a: &mut WordApp, rejected: Option<ViewportId>, closing
     use std::{cell::RefCell, rc::Rc};
 
     let calls = Rc::new(RefCell::new((Vec::new(), Vec::new())));
-    let rendered = calls.clone();
+    // egui's renderer is thread-local and libtest runs each case on its own thread. The
+    // weak reference also disarms rejection and close injection after this frame returns.
+    let rendered = Rc::downgrade(&calls);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
     egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
         let id = viewport.ids.this;
-        rendered.borrow_mut().0.push(id);
-        if rejected == Some(id) {
-            return;
+        let frame = rendered.upgrade();
+        if let Some(frame) = &frame {
+            frame.borrow_mut().0.push(id);
+            if rejected == Some(id) {
+                return;
+            }
         }
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let events = if closing == Some(id) { vec![ViewportEvent::Close] } else { Vec::new() };
+        let events = if frame.is_some() && closing == Some(id) { vec![ViewportEvent::Close] } else { Vec::new() };
         let info = ViewportInfo { parent: Some(viewport.ids.parent), inner_rect: Some(rect), outer_rect: Some(rect), events, ..Default::default() };
         let mut input = egui::RawInput { viewport_id: id, screen_rect: Some(rect), ..Default::default() };
         input.viewports.insert(id, info);
-        let _ = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
-        rendered.borrow_mut().1.push(id);
+        ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui)).drop_without_applying_deltas();
+        if let Some(frame) = frame {
+            frame.borrow_mut().1.push(id);
+        }
     });
     craft::ui::shell::embed::before_input(&kit.ctx, |out| a.frame_input(out));
-    let _ = kit.frame(Vec::new(), Vec::new(), |ui| {
-        a.logic(ui.ctx());
-        a.ui(ui);
-    });
+    // Both passes discard texture deltas: don't mix this fake renderer with Kit's backing
+    // texture store, which would then see root updates for allocations discarded by the child.
+    let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+    kit.ctx
+        .run_ui(input, |ui| {
+            a.logic(ui.ctx());
+            a.ui(ui);
+        })
+        .drop_without_applying_deltas();
     std::mem::take(&mut *calls.borrow_mut())
 }
 
