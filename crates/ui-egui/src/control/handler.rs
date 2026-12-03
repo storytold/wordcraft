@@ -81,6 +81,8 @@ pub(crate) fn close_refused(app: &WordApp, id: &str, params: &Value) -> Option<&
     // The document the command closes: `file.close` the shown one, `file.closeDocument` the one
     // its `id` names (the active one by default) (#3274).
     let target = match id {
+        // `save: true` is saved, then closed, by `file.close` itself (spec rule 8).
+        "file.close" if params.get("save").and_then(Value::as_bool) == Some(true) => return None,
         "file.close" => app.session.document_id(),
         "file.closeDocument" => match params.get("id") {
             None | Some(Value::Null) => app.session.document_id(),
@@ -89,7 +91,8 @@ pub(crate) fn close_refused(app: &WordApp, id: &str, params: &Value) -> Option<&
         },
         _ => return None,
     };
-    close_refused_for(app, target, params)
+    let refusal = close_refused_for(app, target, params);
+    if id == "file.close" && refusal == Some(UNSAVED) { Some(UNSAVED_CLOSE) } else { refusal }
 }
 
 /// The refusal for closing the document `target` with unsaved work in it: the same work the
@@ -109,6 +112,9 @@ fn close_refused_for(app: &WordApp, target: u64, params: &Value) -> Option<&'sta
 }
 
 const UNSAVED: &str = "the document has unsaved changes: save it first, or pass {\"force\": true} to discard them and close";
+/// `file.close` also takes `save` (spec rule 8).
+const UNSAVED_CLOSE: &str =
+    "unsaved changes: pass save or force ({\"save\": true} writes the document, then closes; {\"force\": true} closes without saving)";
 const COMMENT_UNSAVED: &str = "a comment is still being edited: finish it first, or pass {\"force\": true} to discard it";
 
 /// Quitting closes every open document, so unsaved work needs the same explicit `force` as
@@ -406,7 +412,17 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             ok(json!({}))
         }
         // Close the active window through the same guard as its OS close button.
-        "ui.closeWindow" => ok(json!({"requested": WindowHost::of(ctx).act(app.active_viewport(), WindowAction::Close)})),
+        // `window` names another window by its key; none means the active one (spec rule 8).
+        "ui.closeWindow" => {
+            let viewport = match p.get("window").filter(|w| !w.is_null()) {
+                None => app.active_viewport(),
+                Some(w) => match w.as_u64().and_then(|key| app.window_viewport(key)) {
+                    Some(v) => v,
+                    None => return err("`window` is not an open window: use a key from view.switchWindows"),
+                },
+            };
+            ok(json!({"requested": WindowHost::of(ctx).act(viewport, WindowAction::Close)}))
+        }
         "ui.clipboard" => clipboard(ctx, p),
         "ui.replayAt" => {
             let Some(at) = p.get("at").and_then(Value::as_f64) else { return err("missing `at`") };

@@ -219,6 +219,13 @@ impl WordApp {
         self.windows.viewport_of(ctx, id).unwrap_or(ViewportId::ROOT)
     }
 
+    /// The viewport of the window with key `key` (the number `view.switchWindows` and the window
+    /// menu give): `None` when there is no such window or its OS window isn't open yet.
+    pub fn window_viewport(&self, key: u64) -> Option<ViewportId> {
+        let ctx = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows())?;
+        self.windows.viewport(ctx, key)
+    }
+
     /// Whether a close request for the root viewport closes only the window drawn there: true
     /// while other windows are open. The root adopts another entry then, and the host keeps the
     /// app running.
@@ -543,8 +550,10 @@ impl WordApp {
         let root = self.windows.root;
         // The root window gaining OS focus makes its entry the active one, as a child's `focus_gained` does.
         let root_focused = WindowHost::of(&ctx).facts(ViewportId::ROOT).is_some_and(|facts| facts.focused);
+        let mut gained = None;
         if root_focused && !std::mem::replace(&mut self.windows.root_focused, root_focused) {
             self.windows.list.focus(root);
+            gained = Some(root);
         }
         self.windows.root_focused = root_focused;
         let menu = self.window_menu();
@@ -566,10 +575,15 @@ impl WordApp {
             let out = window.show(ui, |ui, cx| self.draw_window(ui, cx, id)).output;
             if out.focus_gained {
                 self.windows.list.focus(id);
+                gained = Some(id);
             }
             if out.close_requested.is_some() {
                 closes.push(id);
             }
+        }
+        // Clicking another window while a Save prompt is up brings the prompt back (spec rule 3).
+        if gained.is_some_and(|g| self.closing.as_ref().is_some_and(|c| c.window != g.get())) {
+            let _ = self.raise_closing();
         }
         self.window_events(&closes);
         self.after_windows();
