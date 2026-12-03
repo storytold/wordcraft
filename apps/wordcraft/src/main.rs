@@ -721,6 +721,7 @@ fn main() -> eframe::Result {
             let host = Arc::new(
                 Host::builder(wordcraft_ui_egui::APP)
                     .i18n(wordcraft_ui_egui::i18n::catalogs())
+                    .commands(wordcraft_ui_egui::i18n::commands())
                     .files(Arc::new(file_service))
                     .settings(Arc::new(settings.clone()))
                     .lang(lang.craft_lang())
@@ -1034,6 +1035,7 @@ mod smoke {
             let host = Arc::new(
                 Host::builder(wordcraft_ui_egui::APP)
                     .i18n(wordcraft_ui_egui::i18n::catalogs())
+                    .commands(wordcraft_ui_egui::i18n::commands())
                     .files(Arc::new(files))
                     .settings(Arc::new(settings.clone()))
                     .lang(lang.craft_lang())
