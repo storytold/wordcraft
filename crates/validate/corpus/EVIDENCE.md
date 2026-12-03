@@ -586,18 +586,40 @@ conditions hold:
        selection is established and selection is not yet determinable at that
        position**: grading of its measured fractional radii (in a non-Strict
        part with no definitively unselected enclosing branch) is deferred until
-       the `mc:AlternateContent` closes. If the block closes with no `Choice`
-       at all (and no unresolved branch or second `Fallback`), the `Fallback`
-       resolves as selected (unchanged). If any `Choice` (or unresolved branch
-       or second `Fallback`) follows in the block — or the block does not close
-       — selection is unestablished (`s2`/`s2b`; `s2-int` proves the
-       Fallback-first construction refuses with integer radii too, so the
-       geometry grading is `Warning` because selection is unestablished, not
-       because Word tolerates the radii): the leading `Fallback` and any
-       trailing branch in that block grade `Warning` / `MsDocumented` in a
-       non-Strict part with no definitively unselected enclosing branch (Strict
-       parts and definitively unselected enclosing branches grade `Warning` /
-       `Observed`) and never emit `Error`.
+       the `mc:AlternateContent` closes.
+     - **Leading-Fallback verdict boundary**: because of this deferral rule, a
+       leading `mc:Fallback`'s measured fractional geometry reaches `Error`
+       **only** when its `mc:AlternateContent` block closes containing
+       **exactly one resolved `mc:Fallback` and no `Choice` (and no unresolved
+       branch, and no second resolved `Fallback`)** — and, when nested inside
+       another pending leading `mc:Fallback`, only when every enclosing pending
+       block also closes satisfying that same condition (on close, an
+       otherwise-selected inner block hands its deferred findings to the
+       nearest pending outer block, which determines the final grade). `Error`
+       requires selection proven at block close, which has three deliberate
+       consequences (by design of the deferral rule, not incidents):
+       1. **A leading `mc:Fallback` followed by any `Choice`** → `Warning`
+          (selection unestablished; measured `s2`/`s2b`; `s2-int` proves the
+          Fallback-first construction refuses with integer radii too, so the
+          geometry grading is `Warning` because selection is unestablished, not
+          because Word tolerates the radii). Both the leading `Fallback` and
+          any trailing branch in that block grade `Warning` / `MsDocumented` in
+          a non-Strict part with no definitively unselected enclosing branch
+          (`Warning` / `Observed` in a Strict part or definitively unselected
+          enclosing branch) and never emit `Error`.
+       2. **A block with a second resolved `mc:Fallback`** (or an unresolved
+          branch following the leading `Fallback`) → the first `mc:Fallback` is
+          not established as selected → `Warning` (`Warning` / `MsDocumented`
+          in a non-Strict part with no definitively unselected enclosing branch;
+          `Warning` / `Observed` in a Strict part or definitively unselected
+          enclosing branch) and never `Error`.
+       3. **An unclosed `mc:AlternateContent` block, or a scan budget stop
+          before the block closes** → selection is unproven → no `Error` from
+          the deferred findings (they flush as `Warning` / `MsDocumented` in a
+          non-Strict part with no definitively unselected enclosing branch;
+          Strict parts and definitively unselected enclosing branches already
+          graded `Warning` / `Observed` at encounter; the package verdict may
+          be `Incomplete` from the budget stop itself).
      - A `Fallback` is **definitively unselected** (`Warning` / `Observed`)
        only when a Supported `Choice` precedes it with no pending uncertainty.
      - A `Fallback` after `Choice`s when no selection is established (such as
@@ -622,8 +644,9 @@ package. **Warning grade precedence** for measured fractional radii:
 2. **Unresolved `AlternateContent` selection** (including an Unresolved
    `Choice` before selection, any later branch in that block even when a later
    `Choice` names a supported capability, a `Fallback` after `Choice`s when no
-   selection is established, a Fallback-first block where any `Choice` or
-   unresolved branch follows a leading `Fallback`, or an entity-obscured
+   selection is established, a leading `Fallback` followed by any `Choice`, a
+   second resolved `Fallback`, or an unresolved branch, an unclosed or
+   scan-budget-stopped leading-`Fallback` block, or an entity-obscured
    `AlternateContent` / `xmlns` / `Requires`) is the only measured-radii case
    that reports `Warning` with `MsDocumented` evidence — and only in a
    non-Strict part with no definitively unselected enclosing branch (Strict

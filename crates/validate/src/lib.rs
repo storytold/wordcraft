@@ -470,25 +470,39 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// - An `mc:Fallback` before any `Choice` (and before any earlier `Fallback`)
 ///   when no selection is established and no uncertainty is pending has no
 ///   selection established and selection is not yet determinable at that
-///   position: it resolves as selected only when the `mc:AlternateContent`
-///   closes with no `Choice` at all (and no unresolved branch or second
-///   `Fallback`), and otherwise (Fallback-first or unclosed) has unresolved
-///   selection and never emits `Error` (`Warning` / `MsDocumented` in a
-///   non-Strict part with no definitively unselected enclosing branch; Strict
-///   parts and definitively unselected enclosing branches stay `Warning` /
-///   `Observed`). A `Fallback` is definitively unselected only when a Supported
-///   `Choice` precedes it with no pending uncertainty; after `Choice`s when no
-///   selection is established, it has unresolved selection.
+///   position. Because `Error` requires selection proven at block close, its
+///   geometry reaches `Error` only when the `mc:AlternateContent` block closes
+///   containing exactly one resolved `mc:Fallback` and no `Choice` (and no
+///   unresolved branch and no second resolved `Fallback`), and — when nested
+///   inside another pending leading `Fallback` — only once every pending outer
+///   block also closes satisfying that same condition. By deliberate design of
+///   the deferral rule (not as incidents), this has three consequences:
+///   (1) a leading `Fallback` followed by any `Choice` → `Warning` (selection
+///   unestablished; measured `s2`/`s2b` + `s2-int`);
+///   (2) a block with a second resolved `Fallback` (or an unresolved branch) →
+///   the first `Fallback` is not established as selected → `Warning`;
+///   (3) an unclosed block, or a scan budget stop before the block closes →
+///   selection unproven → no `Error` from the deferred findings (the verdict
+///   may be `Incomplete` from the stop itself).
+///   In each non-Error case, the deferred findings grade `Warning` /
+///   `MsDocumented` in a non-Strict part with no definitively unselected
+///   enclosing branch (Strict parts and definitively unselected enclosing
+///   branches stay `Warning` / `Observed`). A `Fallback` is definitively
+///   unselected only when a Supported `Choice` precedes it with no pending
+///   uncertainty; after `Choice`s when no selection is established, it has
+///   unresolved selection.
 ///
 /// Error requires ALL of: Transitional part profile (root namespace resolved to
 /// a non-Strict URI), definitively selected branch at every enclosing level
 /// (bare drawing, first Supported `mc:Choice` before any uncertainty or leading
-/// `Fallback`, or a `Fallback` in a block with no `Choice` at all, with
-/// `Requires` prefixes validated as XML 1.0 `NCName`s and evaluated against a
-/// closed exact-URI allowlist of Word MCE capabilities including `w` and `wps`),
-/// and measured fractional geometry (raw XML attribute values matching
-/// `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole part in
-/// `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
+/// `Fallback`, or a leading `mc:Fallback` in a closed block containing exactly
+/// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, and no second
+/// resolved `Fallback`, with `Requires` prefixes validated as XML 1.0 `NCName`s
+/// and evaluated against a closed exact-URI allowlist of Word MCE capabilities
+/// including `w` and `wps`), and measured fractional geometry (raw XML
+/// attribute values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an
+/// `i64`-representable whole part in `a:arcTo` `wR`/`hR` in Transitional or
+/// Strict DrawingML namespace).
 /// Every other invalid geometry finding is graded Warning via
 /// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
 /// Strict parts, definitively unselected enclosing `mc:AlternateContent`
@@ -498,11 +512,12 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// `MsDocumented` is reserved for unresolved `AlternateContent` selection
 /// (including an Unresolved `Choice` before selection, any later branch in that
 /// block even when a later `Choice` names a supported capability, an
-/// `mc:Fallback` after `Choice`s when no selection is established, or a
-/// Fallback-first block where any `Choice` or unresolved branch follows a
-/// leading `Fallback`) in a non-Strict part with no definitively unselected
-/// enclosing branch (Strict parts and definitively unselected enclosing
-/// branches always take precedence and report `Warning` / `Observed`).
+/// `mc:Fallback` after `Choice`s when no selection is established, a leading
+/// `Fallback` followed by any `Choice`, a second resolved `Fallback`, or an
+/// unresolved branch, or an unclosed or scan-budget-stopped leading-`Fallback`
+/// block) in a non-Strict part with no definitively unselected enclosing branch
+/// (Strict parts and definitively unselected enclosing branches always take
+/// precedence and report `Warning` / `Observed`).
 /// Unmeasured sibling attributes and unmeasured invalid lexical classes
 /// (`+`-prefixed fractions, non-space padding, entity/character-reference
 /// encodings, exponent forms, leading/trailing dots, empty/whitespace-only,
