@@ -1524,13 +1524,18 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 
 /// Close the innermost `mc:AlternateContent` block and resolve any measured fractional
 /// `DML-COORDINATE` findings buffered inside a leading `mc:Fallback`.
+///
+/// An otherwise-selected block (closed with exactly one resolved `mc:Fallback`, no `Choice`, no
+/// unresolved branch, and no second resolved `mc:Fallback`) hands its findings to the nearest
+/// pending outer block if one exists, or emits them as selected otherwise; any other closing
+/// state downgrades them to `Warning` / `MsDocumented`.
 fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
         collections: "field.alt_stack*2,field.dml_coordinate_warnings*4,field.pending_dml_findings*7";
         scope: "leading mc:Fallback geometry grading resolved at mc:AlternateContent close";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
-        fallback: "grade a leading mc:Fallback (no selection established and selection not yet determinable at that position) as selected only when the AlternateContent closes with no Choice and no unresolved selection; otherwise grade Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
+        fallback: "Error requires selection proven at block close: grade a leading mc:Fallback (no selection established and selection not yet determinable at that position) as selected only when the AlternateContent closes containing exactly one resolved Fallback, no Choice, no unresolved branch, and no second resolved Fallback (when nested inside another pending leading Fallback, an otherwise-selected inner block hands its findings to the nearest pending outer block, which determines the final grade); otherwise (by deliberate consequence of the deferral rule: a leading Fallback followed by any Choice, a second resolved Fallback, or an unresolved branch) grade Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
         package_loss: "independent";
     }
     state.alt_depth = state.alt_depth.saturating_sub(1);
@@ -1567,16 +1572,19 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
 }
 
 /// Flush any measured fractional `DML-COORDINATE` findings buffered inside unclosed leading
-/// `mc:Fallback` blocks (malformed XML or scan budget stop) as `Warning` / `MsDocumented` so
-/// scanned-prefix invalid values are never dropped and never emit Error without a closed
-/// choice-less block.
+/// `mc:Fallback` blocks (malformed XML or scan budget stop) as `Warning` / `MsDocumented`:
+/// because `Error` requires selection proven at block close (a closed block containing exactly
+/// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, and no second resolved
+/// `mc:Fallback`), an unclosed block or scan budget stop leaves selection unproven, so deferred
+/// findings emit no `Error` (while the package verdict may be `Incomplete` from the budget stop
+/// itself).
 fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize) {
     observation_contract! {
         rules: "DML-COORDINATE";
         collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.pending_dml_findings*2";
         scope: "unclosed leading mc:Fallback geometry findings at scan exit";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
-        fallback: "grade unclosed leading mc:Fallback findings as Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch because choice-less selection was not established (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter)";
+        fallback: "deliberate consequence of requiring selection proven at block close: for an unclosed block or a scan budget stop before the block closes, selection is unproven so deferred leading-Fallback findings emit no Error and flush as Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches already graded Warning with Observed evidence at encounter; the package verdict may be Incomplete from the stop itself)";
         package_loss: "independent";
     }
     for ctx in state.alt_stack.drain(..) {
@@ -2425,14 +2433,21 @@ enum DmlBranchSelection {
     /// At least one enclosing `AlternateContent` has unresolved selection (for example, an
     /// Unresolved `Choice` before selection, any later branch in that block even when a later
     /// `Choice` names a supported capability, an `mc:Fallback` after Choices when no selection was
-    /// established, a trailing branch after a leading `mc:Fallback`, or an entity-obscured
-    /// `AlternateContent` / `xmlns` / `Requires`) and none is definitively unselected.
+    /// established, a trailing `Choice`, second resolved `mc:Fallback`, or unresolved branch after
+    /// a leading `mc:Fallback`, or an entity-obscured `AlternateContent` / `xmlns` / `Requires`)
+    /// and none is definitively unselected.
     Unresolved,
     /// Inside a leading `mc:Fallback` (no selection established and selection not yet determinable
-    /// at that position because a `Choice` may still follow) in at least one enclosing
-    /// `mc:AlternateContent`, with every other enclosing `mc:AlternateContent` Selected (none
-    /// definitively Unselected and none already Unresolved). Resolved at block close: Selected if
-    /// no `Choice` or unresolved branch follows in the block, otherwise Unresolved.
+    /// at that position) in one or more enclosing `mc:AlternateContent` blocks, with every other
+    /// enclosing `mc:AlternateContent` Selected (none definitively Unselected and none already
+    /// Unresolved). Several enclosing blocks may be pending at once; findings buffer on the
+    /// innermost pending block. On close, an otherwise-selected inner block (closing with exactly
+    /// one resolved `mc:Fallback`, no `Choice`, no unresolved branch, and no second resolved
+    /// `mc:Fallback`) hands its findings to the nearest pending outer block, which determines the
+    /// final grade (resolving as Selected only when no pending outer block remains). If any
+    /// pending block sees a `Choice`, a second resolved `mc:Fallback`, or an unresolved branch —
+    /// or fails to close before scan exit — its deferred findings resolve as Unresolved (`Warning`,
+    /// never `Error`).
     PendingLeadingFallback,
 }
 
@@ -2477,14 +2492,24 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
 /// Report invalid custom geometry literals from the XML events in every branch.
 /// Measured Errors require ALL of: Transitional part profile + definitively selected branch at
 /// every enclosing level (bare drawing, first Supported `mc:Choice` before any uncertainty or
-/// leading `Fallback`, or a choice-less `mc:Fallback` with no `Choice` anywhere in its block;
-/// `AlternateContent` branches are evaluated locally in document order with forward-only
-/// uncertainty (even when a later `Choice` names a supported capability), and a leading
-/// `mc:Fallback` (no selection established and selection not yet determinable at that position)
-/// is deferred until block close so Fallback-first blocks never Error) +
-/// measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else is Warning, buffered in
-/// `out` (bounded to one entry past the per-rule finding cap) and flushed after all XML parts have
-/// been scanned so Warnings cannot crowd out measured Errors at the cap.
+/// leading `Fallback`, or a leading `mc:Fallback` in a closed block containing exactly one
+/// resolved `mc:Fallback`, no `Choice`, no unresolved branch, and no second resolved
+/// `mc:Fallback`; `AlternateContent` branches are evaluated locally in document order with
+/// forward-only uncertainty even when a later `Choice` names a supported capability, and a
+/// leading `mc:Fallback` is deferred until block close so `Error` requires selection proven at
+/// block close) + measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else is Warning,
+/// buffered in `out` (bounded to one entry past the per-rule finding cap) and flushed after all
+/// XML parts have been scanned so Warnings cannot crowd out measured Errors at the cap.
+///
+/// Leading-Fallback verdict boundary: by deliberate consequence of the deferral rule (not as
+/// incidents — `Error` requires selection proven at block close, with nested pending blocks
+/// handing findings outward to the nearest pending outer block):
+/// - a leading `mc:Fallback` followed by any `Choice` -> `Warning` (selection unestablished;
+///   measured `s2`/`s2b` + `s2-int`);
+/// - a block with a second resolved `mc:Fallback` (or an unresolved branch) -> the first
+///   `mc:Fallback` is not established as selected -> `Warning`;
+/// - an unclosed block, or a scan budget stop before the block closes -> selection unproven ->
+///   no `Error` from the deferred findings (the verdict may be `Incomplete` from the stop itself).
 ///
 /// Warning grade precedence for measured fractional geometry:
 /// 1. Strict part profile, definitively unselected enclosing `mc:AlternateContent` branch, OR
@@ -2500,7 +2525,7 @@ fn check_dml_coordinates(state: &mut State, id: &ElemId, attrs: &[Attribute], pa
         collections: "field.alt_stack*1,field.dml_coordinate_warnings*2,field.frames*1,field.pending_dml_findings*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is definitively selected in document order (bare drawing, first Supported Choice before any uncertainty or leading Fallback, or a Fallback in a block with no Choice at all; branches are evaluated locally so after an Unresolved Choice before selection uncertainty persists forward through later branches even when a later Choice names a supported capability and never reaches back to an earlier definitively selected Choice, while a Fallback before any Choice has no selection established and selection not yet determinable at that position so it is deferred to block close and grades Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch if any Choice or unresolved branch follows or the block does not close); Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches (a later Choice or Fallback after a Supported Choice with no pending uncertainty), and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches always report Warning with Observed evidence); other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is definitively selected in document order (bare drawing, first Supported Choice before any uncertainty or leading Fallback, or a leading Fallback in a closed block containing exactly one resolved Fallback, no Choice, no unresolved branch, and no second resolved Fallback; branches are evaluated locally so after an Unresolved Choice before selection uncertainty persists forward through later branches even when a later Choice names a supported capability and never reaches back to an earlier definitively selected Choice, while a leading Fallback has no selection established and selection not yet determinable at that position so it is deferred to block close, with nested pending blocks handing findings outward to the nearest pending outer block). Leading-Fallback verdict boundary (deliberate consequences of requiring selection proven at block close, not incidents): (1) a leading Fallback followed by any Choice -> Warning (selection unestablished; measured s2/s2b + s2-int); (2) a block with a second resolved Fallback (or an unresolved branch) -> the first Fallback is not established as selected -> Warning; (3) an unclosed block, or a scan budget stop before the block closes -> selection unproven -> no Error from the deferred findings (verdict may be Incomplete from the stop itself). In each non-Error leading-Fallback case, findings grade Warning with MsDocumented evidence in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches grade Warning with Observed evidence). Warning grade precedence: Strict parts, definitively unselected enclosing AlternateContent branches (a later Choice or Fallback after a Supported Choice with no pending uncertainty), and unresolved part profiles alone (selection established or bare content) report Warning with Observed evidence, while Warning with MsDocumented evidence is reserved for unresolved AlternateContent selection in a non-Strict part with no definitively unselected enclosing branch (Strict parts and definitively unselected enclosing branches always report Warning with Observed evidence); other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2702,11 +2727,14 @@ struct AltCtx {
     in_selected_branch: bool,
     /// Whether the scanner is currently inside a leading `mc:Fallback` (encountered before any
     /// `Choice` or earlier `Fallback`, with no selection established and selection not yet
-    /// determinable at that position). Resolved at block close: selected only if no `Choice` or
-    /// unresolved branch follows in the block.
+    /// determinable at that position). Resolved at block close: selected only when the block
+    /// closes containing exactly one resolved `mc:Fallback`, no `Choice`, no unresolved branch,
+    /// and no second resolved `mc:Fallback` (handing findings to the nearest pending outer block
+    /// when nested).
     in_pending_fallback: bool,
     /// Measured fractional `a:arcTo` `wR`/`hR` finding messages captured while inside a leading
-    /// `mc:Fallback`, deferred until this block closes so Fallback-first blocks never Error.
+    /// `mc:Fallback`, deferred until this block closes (or handed to the nearest pending outer
+    /// block when nested) so `Error` requires selection proven at block close.
     pending_dml_findings: Vec<String>,
 }
 
@@ -2857,8 +2885,9 @@ fn assign_alt_branch(
             "Fallback" if !ctx.selected_seen => {
                 if !ctx.choice_seen && !ctx.fallback_seen {
                     // Leading Fallback before any Choice: no selection is established and
-                    // selection is not yet determinable at this position (selected only if no
-                    // Choice or unresolved branch follows before block close).
+                    // selection is not yet determinable at this position (selected only when the
+                    // block closes with exactly one resolved Fallback, no Choice, no unresolved
+                    // branch, and no second resolved Fallback).
                     ctx.fallback_seen = true;
                     ctx.in_selected_branch = false;
                     ctx.in_pending_fallback = true;
