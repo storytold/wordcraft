@@ -434,10 +434,9 @@ fn page_number_format_keeps_or_clears_the_start() {
     assert_eq!(back["pageNumStart"], 1);
 }
 
-/// An exact (negative) top or bottom margin read from a Word file survives Margins and
-/// Orientation as in Word: changing another margin keeps it, and turning the page puts its size on
-/// the side it moves to (measured in Word: T -60 B -60 L 72 R 72, Left 80 keeps T -60 B -60;
-/// landscape gives the sides 60 and 60).
+/// An exact (negative) top or bottom margin survives Margins and Orientation: changing another
+/// margin keeps it exact, and turning the page moves its size, as a plain margin, to the side it
+/// goes to.
 #[test]
 fn exact_margins_survive_margins_and_orientation() {
     let mut s = doc();

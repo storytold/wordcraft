@@ -1106,10 +1106,8 @@ fn a_page_reference_into_nested_text_boxes_stops_where_layout_does() {
 
 /// Word's exact margins: a negative top (bottom) margin starts (ends) the body at its size from
 /// the page edge even when the header (footer) is taller, and the two overlap (ECMA-376
-/// §17.6.11, `w:pgMar` below zero; DOC `dyaTop` / `dyaBottom`). Measured in Word on a synthetic
-/// A4 page with six 14pt header and footer lines and ±60pt margins: the body starts at 60pt and
-/// ends 60pt above the bottom edge with the negative margins, and fits on two pages instead of
-/// three. The positive margins stay "at least": the header and footer push the body.
+/// §17.6.11, `w:pgMar` below zero; DOC `dyaTop` / `dyaBottom`), so the same text fits on fewer
+/// pages. Positive margins stay "at least": a taller header or footer pushes the body.
 #[test]
 fn negative_margins_are_exact_and_let_the_header_and_footer_overlap_the_body() {
     crate::test_fonts();
