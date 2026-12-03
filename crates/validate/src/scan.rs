@@ -2225,7 +2225,9 @@ enum ChoiceState {
     Supported,
     /// At least one required prefix resolved to a URI not on the allowlist, could not be resolved
     /// (undeclared, malformed, or entity-obscured), or `Requires` itself was empty or unreadable.
-    /// Makes the whole enclosing `mc:AlternateContent`'s selection uncertain.
+    /// When encountered before selection is established, makes selection uncertain from this branch
+    /// forward (never reaches back to an earlier Supported `Choice`, per `s1`); after selection is
+    /// established, the branch is simply unselected.
     Unresolved,
     /// Reserved for capabilities a Word measurement proves Word rejects without confounding MCE
     /// rejection. Never populated by inference; [`is_unsupported_word_mce_capability`] always
@@ -2298,13 +2300,15 @@ fn choice_requires_state(attrs: &[Attribute], res: &NamespaceResolver, declared:
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DmlBranchSelection {
     /// Outside every `mc:AlternateContent`, or inside the Supported-selected branch of every
-    /// enclosing `mc:AlternateContent` (including a choice-less `mc:Fallback`).
+    /// enclosing `mc:AlternateContent` (including an `mc:Fallback` encountered before any `Choice`,
+    /// per `s2`, or with no `Choice` in the block).
     Selected,
     /// Inside a definitively unselected branch of at least one enclosing `mc:AlternateContent`.
     Unselected,
     /// At least one enclosing `AlternateContent` has unresolved selection (for example, an
-    /// unlisted `Requires` capability, a `Fallback` behind a Choice, or an entity-obscured
-    /// `xmlns` / `Requires`) and none is definitively unselected.
+    /// Unresolved `Choice` before selection, a branch following it, an `mc:Fallback` after only
+    /// non-selected `Choice`s, or an entity-obscured `AlternateContent` / `xmlns` / `Requires`)
+    /// and none is definitively unselected.
     Unresolved,
 }
 
@@ -2334,10 +2338,11 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
 
 /// Report invalid custom geometry literals from the XML events in every branch.
 /// Measured Errors require ALL of: Transitional part profile + Supported-selected branch (bare
-/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback` at every enclosing level) +
-/// measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else is Warning, buffered in
-/// `out` (bounded to one entry past the per-rule finding cap) and flushed after all XML parts
-/// have been scanned so Warnings cannot crowd out measured Errors at the cap.
+/// drawing, Supported `mc:Choice` before any uncertainty, or `mc:Fallback` before any `Choice` at
+/// every enclosing level; `AlternateContent` branches are evaluated in document order with
+/// forward-only uncertainty) + measured fractional geometry (`a:arcTo` `wR`/`hR`). Everything else
+/// is Warning, buffered in `out` (bounded to one entry past the per-rule finding cap) and flushed
+/// after all XML parts have been scanned so Warnings cannot crowd out measured Errors at the cap.
 ///
 /// Warning grade precedence for measured fractional geometry:
 /// 1. Strict part profile OR definitively unselected enclosing `mc:AlternateContent` branch
@@ -2351,7 +2356,7 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         collections: "field.dml_coordinate_warnings*2,field.frames*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected (bare drawing, Supported Choice, or choice-less Fallback); Warning grade precedence: Strict parts and definitively unselected enclosing AlternateContent branches report Warning with Observed evidence, while unresolved part profiles and unresolved AlternateContent selections report Warning with MsDocumented evidence only in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence only when the part profile is Transitional and every enclosing AlternateContent is Supported-selected in document order (bare drawing, first Supported Choice before any uncertainty, or Fallback before any Choice; an Unresolved Choice before selection makes selection uncertain forward-only and after selection is unselected); Warning grade precedence: Strict parts and definitively unselected enclosing AlternateContent branches report Warning with Observed evidence, while unresolved part profiles and unresolved AlternateContent selections report Warning with MsDocumented evidence only in a non-Strict part with no definitively unselected enclosing branch; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; measured Errors are emitted ahead of Warnings; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2522,15 +2527,17 @@ struct AltCtx {
     /// Whether the opening element resolved to the actual Markup Compatibility namespace (`NS_MC`).
     is_mc: bool,
     /// Whether this block has already seen any direct `Choice` child (`mc:Choice` or unresolved).
-    /// `mc:Fallback` is selected only when no `Choice` precedes it.
+    /// `mc:Fallback` encountered before any `Choice` grades as operative/selected content (`s2`).
     choice_seen: bool,
     /// Whether this `mc:AlternateContent` block has already seen its established selected branch
-    /// (the first `Supported` `mc:Choice`, or `mc:Fallback` when no `Choice` is present).
+    /// (the first `Supported` `mc:Choice` while no uncertainty is pending, or `mc:Fallback`
+    /// encountered before any `Choice`).
     selected_seen: bool,
-    /// Whether branch selection for this block is uncertain (the `AlternateContent` element's
-    /// namespace could not be resolved, an earlier direct `Choice`/`Fallback` before selection
-    /// was unresolved, a `Choice` before selection evaluated to [`ChoiceState::Unresolved`], or
-    /// `mc:Fallback` appeared behind a non-selected `Choice`).
+    /// Whether branch selection for this block is uncertain from this point forward (the
+    /// `AlternateContent` element's namespace could not be resolved, an earlier direct
+    /// `Choice`/`Fallback` before selection was unresolved, a `Choice` before selection evaluated
+    /// to [`ChoiceState::Unresolved`], or `mc:Fallback` appeared after only non-selected
+    /// `Choice`s). Uncertainty is forward-only and never reaches back to branches already graded.
     selection_unresolved: bool,
     /// Whether the scanner is currently inside this block's established selected branch.
     in_selected_branch: bool,

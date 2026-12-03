@@ -447,34 +447,41 @@ pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-P
 /// while opening the integer twin (`407`) cleanly.
 /// Follow-up context probes (Word for Mac 16.114.4) narrowed refusal further:
 /// Word refuses fractional radii in the selected `mc:Choice` (first Supported
-/// Choice, including a Choice with no `Requires` attribute — probe `r1`) or
-/// outside any `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while
-/// opening fractional radii in an unselected second `mc:Choice`, in
-/// `mc:Fallback` when a Supported Choice precedes it, or in a Strict part
+/// Choice, including a Choice with no `Requires` attribute — probe `r1` — and
+/// even when a foreign-`Requires` `Choice` follows it — probe `s1`), in an
+/// `mc:Fallback` placed before any `Choice` (probe `s2`), or outside any
+/// `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while opening
+/// fractional radii in an unselected second `mc:Choice`, in `mc:Fallback` when
+/// a Supported Choice precedes it, or in a Strict part
 /// (`http://purl.oclc.org/ooxml/...` root namespace). The foreign-namespace
-/// `mc:Fallback` probe is confounded (Word refuses that file for its MCE
-/// construction rather than measurably for the geometry), so `mc:Fallback` is
-/// treated as selected only when `mc:AlternateContent` contains no `Choice` at
-/// all.
+/// `mc:Fallback` probe (`q1b`) is confounded (Word refuses that file for its
+/// MCE construction rather than measurably for the geometry), so branches in an
+/// `mc:AlternateContent` are evaluated in document order: an Unresolved
+/// `Choice` before selection makes selection uncertain from that point forward
+/// (never reaching back to an earlier Supported `Choice`), an Unresolved
+/// `Choice` after selection is simply unselected, and `mc:Fallback` is
+/// operative/selected only when encountered before any `Choice` (including
+/// choice-less blocks).
 /// Error requires ALL of: Transitional part profile (root namespace resolved to
 /// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
-/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback`, with `Requires`
-/// evaluated against a closed exact-URI allowlist of Word MCE capabilities
-/// including `w` and `wps`) + measured fractional geometry (raw XML attribute
-/// values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole
-/// part in `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
+/// drawing, Supported `mc:Choice`, or `mc:Fallback` before any `Choice`, with
+/// `Requires` evaluated against a closed exact-URI allowlist of Word MCE
+/// capabilities including `w` and `wps`) + measured fractional geometry (raw
+/// XML attribute values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an
+/// `i64`-representable whole part in `a:arcTo` `wR`/`hR` in Transitional or
+/// Strict DrawingML namespace).
 /// Every other invalid geometry finding is graded Warning via
 /// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
 /// Strict parts and definitively unselected enclosing `mc:AlternateContent`
 /// branches report `Warning` / `Observed`; unresolved part profiles and
-/// unresolved `AlternateContent` selections (including any `Choice` with an
-/// unlisted, undeclared, empty, or entity-obscured `Requires`, or a `Fallback`
-/// behind any `Choice`) report `Warning` / `MsDocumented` only in a non-Strict
-/// part with no definitively unselected enclosing branch. Unmeasured sibling
-/// attributes and unmeasured invalid lexical classes (`+`-prefixed fractions,
-/// non-space padding, entity/character-reference encodings, exponent forms,
-/// leading/trailing dots, empty/whitespace-only, out-of-schema-range integers,
-/// or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
+/// unresolved `AlternateContent` selections (including an Unresolved `Choice`
+/// before selection, any branch following it, or an `mc:Fallback` after only
+/// non-selected `Choice`s) report `Warning` / `MsDocumented` only in a
+/// non-Strict part with no definitively unselected enclosing branch. Unmeasured
+/// sibling attributes and unmeasured invalid lexical classes (`+`-prefixed
+/// fractions, non-space padding, entity/character-reference encodings, exponent
+/// forms, leading/trailing dots, empty/whitespace-only, out-of-schema-range
+/// integers, or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
 pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
 /// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
 /// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2

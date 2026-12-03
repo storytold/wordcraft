@@ -528,8 +528,11 @@ Context probes derived from `d60c276dc845` (one variable per probe; controls: or
 |---|---|
 | Selected `mc:Choice` (first Supported, `Requires="wps"`; corpus document context) | REFUSES |
 | Selected `mc:Choice` with no `Requires` attribute (`r1`) | REFUSES |
+| Selected `mc:Choice` (first Supported, `Requires="wps"`) followed by a foreign-`Requires` `mc:Choice` and integer `mc:Fallback` (`s1`) | REFUSES |
 | Second, unselected `mc:Choice` (after Supported `mc:Choice`) | OPENS |
 | `mc:Fallback` while a Supported `mc:Choice` precedes it | OPENS |
+| `mc:Fallback` placed before an integer Supported `mc:Choice` (`Requires="wps"`) (`s2`) | REFUSES |
+| `mc:Fallback` placed before an integer foreign-`Requires` `mc:Choice` (`s2b`) | REFUSES (confounded by the foreign MCE construction; Fallback-first position is measured operative by `s2`) |
 | `mc:Fallback` behind a foreign-namespace `mc:Choice` (`q1b`) | CONFOUNDED (Word refuses the MCE construction; geometry attribution unmeasurable) |
 | Strict package (`http://purl.oclc.org/ooxml/...` namespaces, `conformance="strict"`) | OPENS |
 | Outside any `mc:AlternateContent` (bare `w:drawing`, Transitional; `r2`) | REFUSES |
@@ -543,23 +546,33 @@ conditions hold:
    entity-obscured `xmlns`, undeclared prefix, or no namespace binding) never
    emit `Error`.
 2. **Supported-selected branch**: outside every `mc:AlternateContent`, or inside
-   the Supported-selected branch of every enclosing `mc:AlternateContent`. Each
-   `mc:Choice` evaluates to one of three states:
-   - **Supported**: `Requires` is absent (measured `r1`), or every
+   an operative/selected branch of every enclosing `mc:AlternateContent`. Within
+   one `mc:AlternateContent`, direct child branches are evaluated in document
+   order:
+   - **Supported `Choice`**: `Requires` is absent (measured `r1`), or every
      whitespace-delimited prefix resolves by exact URI equality to the closed
      allowlist of Word MCE capability URIs (`w`, anchored on `wps`, plus Word's
      shipped 2010/2012 WordprocessingML and DrawingML capability URIs).
-   - **Unresolved**: any `Requires` prefix resolves to an unlisted URI, fails to
-     resolve (undeclared, malformed, or entity-obscured), or `Requires` is empty
-     or entity-obscured. An Unresolved `Choice` makes the whole enclosing
-     `mc:AlternateContent`'s selection uncertain; no branch in it (that Choice,
-     later Choices, or `mc:Fallback`) may be treated as selected.
-   - **Unsupported**: reserved for capabilities a Word measurement proves Word
-     rejects without confounding MCE rejection; currently unpopulated (no
-     capability is populated by inference).
-   `mc:Fallback` is treated as selected only when `mc:AlternateContent` contains
-   no `Choice` at all; a `mc:Fallback` behind any `Choice` (`Supported`,
-   `Unresolved`, or `Unsupported`) is never treated as selected.
+     Encountered while no selection is established and no uncertainty is
+     pending, it establishes selection: its geometry grades as selected, and
+     every later branch is definitively unselected.
+   - **Unresolved `Choice`**: any `Requires` prefix resolves to an unlisted URI,
+     fails to resolve (undeclared, malformed, or entity-obscured), or `Requires`
+     is empty or entity-obscured. Encountered while no selection is established,
+     it makes selection uncertain from that point on: its own geometry and every
+     later branch (including a later Supported `Choice` and `mc:Fallback`) grade
+     `Warning` / `MsDocumented`. Uncertainty is forward-only — it never reaches
+     back to branches already graded (`s1`). Encountered after selection is
+     established, an Unresolved `Choice` is simply unselected content.
+   - **Unsupported `Choice`**: reserved for capabilities a Word measurement
+     proves Word rejects without confounding MCE rejection; currently
+     unpopulated (no capability is populated by inference).
+   - **`mc:Fallback`**: encountered before any `Choice`, it grades as operative
+     content (bare-content grading: `Error` in an established Transitional
+     part), per `s2`. A `Fallback` with no `Choice` anywhere in the block is
+     selected. A `Fallback` after a Supported `Choice` is definitively
+     unselected; after only Unresolved `Choice`s (`q1b`), it is
+     unresolved-selection.
 3. **Measured fractional geometry**: raw (undecoded, unnormalized) XML attribute
    values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable signed
    whole part in `wR`/`hR` on `a:arcTo` in either the Transitional

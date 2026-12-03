@@ -7074,11 +7074,13 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
     );
 
     // Unresolved mc:AlternateContent branches (unlisted, undeclared, or empty Requires prefix):
-    // an Unresolved Choice makes the whole AlternateContent's selection uncertain, so no branch
-    // in it (that Choice, later Choices, or Fallback) is treated as selected -> Warning / MsDocumented
-    // and Verdict::Pass. In particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice)
-    // is Warning rather than Error because Word refuses that file for the MCE construction, not
-    // measurably for the geometry.
+    // an Unresolved Choice encountered while no selection is established makes selection uncertain
+    // from that point forward, so its own geometry and every later branch (including a later
+    // Supported Choice and Fallback) grade Warning / MsDocumented and Verdict::Pass. Uncertainty
+    // is forward-only and never reaches back to an earlier Supported Choice (probe s1). In
+    // particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice) is Warning
+    // rather than Error because Word refuses that file for the MCE construction, not measurably
+    // for the geometry.
     assert_mc_cases(
         &[
             (
@@ -7176,6 +7178,14 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
             (
+                // Probe s1 (Word for Mac): a later foreign-Requires Choice does not downgrade an
+                // earlier Supported Choice's Error (forward-only uncertainty).
+                "s1: selected Supported Choice bad before foreign Choice and integer Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
                 "selected Choice with no Requires bad (r1)",
                 format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
@@ -7187,6 +7197,19 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
                 "selected Choice with multi-prefix allowlisted Requires bad",
                 format!(
                     r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                // Probe s2 (Word for Mac): Fallback placed before any Choice is operative content.
+                "s2: Fallback-first bad before integer Supported Choice",
+                format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="wps">{ok}</mc:Choice></mc:AlternateContent>"#),
+            ),
+            (
+                // Probe s2b shape: Fallback before a trailing foreign Choice still grades operative
+                // (Fallback-first position measured operative by s2).
+                "s2b shape: Fallback-first bad before integer foreign Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback><mc:Choice Requires="foreign">{ok}</mc:Choice></mc:AlternateContent>"#
                 ),
             ),
             ("choice-less Fallback selected bad", format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#)),
