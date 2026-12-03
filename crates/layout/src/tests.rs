@@ -18548,10 +18548,12 @@ fn a_body_text_frame_respects_its_anchors() {
         ..Default::default()
     });
     d.insert_block(StoryRef::Body, &Path::top(5), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+    let note = footnote(&mut d, &Pos::body(5, "Framed line".len()), "Frame note payload.");
     let l = lay(&d);
     let at = l.caret(&Pos { story: StoryRef::Body, path: Path::top(5), off: 0 }).unwrap();
     assert!((at.x - 340.0).abs() < 0.5, "page-anchored frame x: {}", at.x);
     assert!((at.top - 180.0).abs() < 0.5, "page-anchored frame y: {}", at.top);
+    assert!(l.caret(&d.start_of(StoryRef::Part(note))).is_some(), "the framed paragraph's footnote is placed");
 
     let mut flowing = wordcraft_doc::Paragraph::with_text("Margin-anchored line", Default::default());
     flowing.props.frame =
