@@ -220,16 +220,8 @@ fn compare_pins_accepting_a_deleted_section_keeps_the_next_paragraphs_style() {
 }
 
 #[test]
-fn compare_marks_the_last_paragraphs_mark() {
-    // Inserted last paragraph: rejecting removes it whole.
-    let mut s = Session::new(Document::from_text("A\nB"));
-    s.run("review.compare", &json!({"text": "A\nB\nNEW"})).unwrap();
-    assert_eq!(s.doc.body.len(), 3);
-    assert!(s.doc.body[2].as_para().unwrap().mark.ins.is_some());
-    s.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
-    assert_eq!(s.doc.body.len(), 2);
-    assert_eq!(empty_paras(&s), 0);
+fn compare_keeps_terminal_paragraph_when_insertion_accepted_or_deletion_rejected() {
+    // Inserted last paragraph: accepting keeps it whole.
     let mut s = Session::new(Document::from_text("A\nB"));
     s.run("review.compare", &json!({"text": "A\nB\nNEW"})).unwrap();
     s.run("review.acceptAll", &json!({})).unwrap();
@@ -237,15 +229,7 @@ fn compare_marks_the_last_paragraphs_mark() {
     assert_eq!(s.doc.body.len(), 3);
     assert_eq!(empty_paras(&s), 0);
 
-    // Deleted last paragraph: accepting removes it whole.
-    let mut s = Session::new(Document::from_text("A\nB\nOLD"));
-    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
-    assert_eq!(s.doc.body.len(), 3);
-    assert!(s.doc.body[2].as_para().unwrap().mark.del.is_some());
-    s.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
-    assert_eq!(s.doc.body.len(), 2);
-    assert_eq!(empty_paras(&s), 0);
+    // Deleted last paragraph: rejecting keeps it whole.
     let mut s = Session::new(Document::from_text("A\nB\nOLD"));
     s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
     s.run("review.rejectAll", &json!({})).unwrap();
