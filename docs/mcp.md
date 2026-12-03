@@ -73,8 +73,9 @@ PDF in one run without a window:
 `file` (a document to open) and `template` are optional, and `--file` / `--template` on the command
 line win. A command is `{"command": id, "params": {…}}` or just the id. `save` is a path or a list;
 each output's format follows its extension. Relative `file` and `save` paths resolve against the
-script's folder (the working folder for stdin). `--cmd` flags run after the script's commands and
-`--save` after its outputs. The run starts with one open document. `file.new` and `file.open`
+script's folder (the working folder for stdin). `--cmd` flags run after the script's commands.
+Repeat `--save OUT` to write additional outputs in command-line order, after the script's outputs.
+Each `--save` requires a path. The run starts with one open document. `file.new` and `file.open`
 open another one and make it active; later commands and the saves work on the active document.
 `view.switchWindows` lists the open documents (with `--print` their ids show), and
 `view.switchWindows={"id": n}` makes one active. A failing command stops the run with `command N (id): …` and exit
