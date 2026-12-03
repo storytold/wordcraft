@@ -48,7 +48,7 @@ use craft::print::spool::Spool;
 use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
-use craft::ui::shell::embed;
+use craft::ui::shell::embed::{self, CloseDecision};
 use craft::window::restore::{self, Store};
 use craft::window::system::SystemWindows;
 use wordcraft_engine::Session;
@@ -99,14 +99,23 @@ impl App {
             native_menu::update(menu, &mut self.app, ctx);
         }
         self.pump_file_panels(ctx, frame);
-        // Keep the event loop (and display) alive while a native picker may still use its
-        // parent's handles. Inbound native close is held by WordApp's close decision too.
-        if self.app.quit_requested && !self.app.printing.busy() && !self.app.native_file_panels_open() {
-            WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
+        // Once the document guards have settled Quit, no final UI pass may open another picker.
+        // Keep the event loop and display alive for handles already in use.
+        if self.app.quit_requested {
+            self.app.quiesce_native_file_panels();
+            if !self.app.printing.busy() && !self.app.native_file_panels_open() {
+                WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
+            }
         }
-        // The decision holds the close while a Save Changes prompt is open; a closure over
-        // `close_requested` would ask again on every frame of the prompt.
-        embed::logic(ctx, || self.app.close_decision());
+        // A platform close can be accepted without setting quit_requested (e.g. no unsaved work).
+        // Shut off new launches only when that final close is accepted, not before a Save prompt.
+        embed::logic(ctx, || {
+            let decision = self.app.close_decision();
+            if matches!(decision, CloseDecision::Close) {
+                self.app.quiesce_native_file_panels();
+            }
+            decision
+        });
     }
 
     /// One pass of the root window's UI.
