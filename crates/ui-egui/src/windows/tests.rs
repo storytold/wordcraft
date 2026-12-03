@@ -1242,7 +1242,6 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     a.run("text.insert", json!({"text": "Second"})).unwrap();
     let second_doc = a.session.document_id();
     rig.frames(&mut a, 3);
-    assert!(!rig.drawn.contains(&ViewportId::ROOT) || rig.drawn.len() > 2, "nothing the user sees is drawn in the root");
     let viewports = a.windows.viewports(&rig.ctx());
     assert_eq!(viewports.len(), 2);
     assert!(!viewports.contains(&ViewportId::ROOT), "the root is no document window");

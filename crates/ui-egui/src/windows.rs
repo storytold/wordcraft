@@ -598,12 +598,17 @@ impl WordApp {
             if raise {
                 window = window.raise();
             }
+            let main = windowless && id == root;
+            if main {
+                // Every frame, so the place is saved as the user moves or sizes the window.
+                window = window.remember(SaveKey::new("wordcraft.main_window"));
+            }
             if place && let Some(rect) = self.cascade_from(ui, id, step) {
                 window = window.first_placed(rect);
-            } else if windowless && id == root && !std::mem::replace(&mut self.windows.root_placed, true) {
+            } else if main && !std::mem::replace(&mut self.windows.root_placed, true) {
                 // The first window takes the place the root window had: the saved one, else the default size.
                 let default = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1440.0, 920.0));
-                window = window.remember(SaveKey::new("wordcraft.main_window")).first_placed(default);
+                window = window.first_placed(default);
             }
             let mut drawn = false;
             let out = window
@@ -683,7 +688,8 @@ impl WordApp {
             } else if self.ctx.as_ref().is_some_and(windowless_root) {
                 // The only window has no root to take its close: it asks as a quit does, which
                 // ends the app once every document is answered for.
-                if self.close_requested()
+                if self.raise_closing().is_none()
+                    && self.close_requested()
                     && let Some(ctx) = &self.ctx
                 {
                     WindowHost::of(ctx).act(ViewportId::ROOT, WindowAction::Close);
