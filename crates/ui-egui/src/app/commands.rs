@@ -43,6 +43,16 @@ impl WordApp {
             if let Some(result) = self.raise_closing() {
                 return Ok(result);
             }
+            // Before any Save Changes prompt: this window's own system file dialog may still use it,
+            // so the close (or the quit it continues) waits for that dialog and then runs as asked.
+            #[cfg(not(target_arch = "wasm32"))]
+            if params.get("quit").and_then(Value::as_bool) == Some(true) {
+                if self.defer_quit_for_native_panels() {
+                    return Ok(json!({"closed": false, "deferred": true}));
+                }
+            } else if self.defer_close_for_native_panel(self.windows.shown()) {
+                return Ok(json!({"closed": false, "deferred": true}));
+            }
             if let Some(error) = self.rejected_draft_blocks_last_surface_close() {
                 return Err(error);
             }

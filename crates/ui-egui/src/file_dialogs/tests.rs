@@ -1605,12 +1605,12 @@ fn a_document_closed_under_its_pending_system_dialog_keeps_that_window_leased_un
     app.pump_owned_picks(&ctx, &mut desk);
     assert_eq!(app.owned_picks.jobs.len(), 1);
     assert_eq!(app.owned_picks.jobs[0].window, peer, "only the closed window's pick ends");
-    assert_eq!(app.owned_picks.retired.len(), 1, "its pending dialog is forgotten, not finished");
+    assert_eq!(app.owned_picks.retired.len(), 1, "its pending dialog is left to finish, not cancelled");
     assert_eq!(desk.leases(va()), 1, "so its parent stays leased");
     assert_eq!(desk.leases(vb()), 1, "the peer's lease is untouched");
     assert!(app.native_file_panels_open());
 
-    // The backend answers: the late answer is dropped, then the parent is released.
+    // The dialog finishes: its late answer is dropped, then the parent is released.
     desk.pending = false;
     app.pump_owned_picks(&ctx, &mut desk);
     assert!(app.owned_picks.retired.is_empty());
@@ -1702,4 +1702,89 @@ fn closing_a_window_waits_for_its_own_pending_system_dialog_but_not_for_others()
     app.pump_owned_picks(&ctx, &mut desk);
     assert!(app.closing.as_ref().is_some_and(|c| c.window == peer), "the deferred close goes on through its unsaved prompt");
     assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn no_more_than_two_system_dialogs_launch_in_one_pass() {
+    let (mut app, _, first, _, peer, _, mut desk, ctx) = attached_drafts();
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    desk.pending = true;
+    begin_trial_save(&mut app, first, peer);
+    app.open_dialog();
+    app.run("file.new", json!({})).unwrap();
+    let third = app.windows.shown();
+    let vc = egui::ViewportId::from_hash_of("third");
+    app.attach_window_for_test(third, vc);
+    desk.lookup.set(vc, Some(5));
+    app.open_dialog();
+    assert_eq!(app.owned_picks.jobs.len(), 3);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented.len(), super::MAX_NATIVE_OPERATIONS, "three picks in one pass launch two dialogs");
+    assert_eq!(desk.leases(vc), 0, "the third waits, holding nothing");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_given_up_system_dialog_still_holds_its_windows_close() {
+    let (mut app, _, _, _, peer, peer_doc, mut desk, ctx) = attached_drafts();
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    desk.pending = true;
+    app.save_as_dialog();
+    app.pump_owned_picks(&ctx, &mut desk);
+    // `ui.fileBrowser` gives the system dialog up: it is not cancelled, and its window stays leased.
+    let _ = app.give_up_file_dialog();
+    assert!(app.owned_picks.jobs.is_empty());
+    assert_eq!(app.owned_picks.retired.len(), 1);
+    assert_eq!(desk.leases(vb()), 1);
+    app.close_window(peer);
+    assert!(app.closing.is_none() && app.window_shows_document(peer, peer_doc), "its window's close waits for it");
+
+    desk.pending = false;
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.owned_picks.retired.is_empty());
+    assert_eq!(desk.leases(vb()), 0);
+    assert!(app.closing.as_ref().is_some_and(|c| c.window == peer), "the close goes on once the dialog has finished");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quiescing_admits_and_launches_nothing_and_drains_launched_dialogs() {
+    let (mut app, _, first, _, peer, _, mut desk, ctx) = attached_drafts();
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    desk.pending = true;
+    desk.lookup.set(va(), None);
+    assert!(app.enter_window(first));
+    app.open_dialog();
+    app.show_window(peer);
+    app.save_as_dialog();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented, vec![(vb(), nz(2))]);
+
+    app.quiesce_native_file_panels();
+    assert!(app.owned_picks.jobs.is_empty(), "the waiting pick is dropped unpumped");
+    assert!(app.native_file_panels_open(), "the launched dialog still uses its window");
+    app.open_dialog();
+    assert!(app.owned_picks.jobs.is_empty(), "nothing is admitted while exiting");
+    desk.lookup.set(va(), Some(1));
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented.len(), 1, "a final pass launches nothing");
+    assert!(!app.window_dialog_host_mut(first).unwrap().is_open::<FileChooser>());
+
+    desk.pending = false;
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(!app.native_file_panels_open(), "the drain ends once the dialog has finished");
+    assert_eq!(desk.leases(vb()), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_updaters_quit_waits_for_a_pending_system_dialog_without_prompting() {
+    let (mut app, _, _, _, _, _, mut desk, ctx) = attached_drafts();
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    desk.pending = true;
+    app.save_as_dialog();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(app.ask_before_quit(), json!({"quit": false, "deferred": true}));
+    assert!(app.closing.is_none() && !app.quit_requested);
 }

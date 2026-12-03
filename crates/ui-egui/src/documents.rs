@@ -206,6 +206,12 @@ impl WordApp {
     /// turn and asks Save / Don't Save / Cancel about it. A guard already running keeps its open
     /// prompt. With none left, the app quits.
     pub(crate) fn ask_before_quit(&mut self) -> Value {
+        // Every way to quit comes here (the updater too): while a system file dialog may still use
+        // a window, no prompt starts; the quit goes on by itself once the dialogs have ended.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.defer_quit_for_native_panels() {
+            return json!({"quit": false, "deferred": true});
+        }
         let documents = self.unsaved_documents();
         if documents.is_empty() {
             self.quit_requested = true;

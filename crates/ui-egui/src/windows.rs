@@ -351,8 +351,12 @@ impl WordApp {
     /// Whether window `key` shows open document `document` now. The drawn window's entry is updated
     /// only when another window is drawn, so its document is read from the drawn state.
     pub(crate) fn window_shows_document(&self, key: u64, document: u64) -> bool {
-        let shown = if key == self.windows.shown() { Some(self.shown_document) } else { self.windows.get(key).map(|w| w.doc) };
-        shown == Some(document) && self.session.is_open(document)
+        self.window_document(key) == Some(document) && self.session.is_open(document)
+    }
+
+    /// The document window `key` shows, read from the drawn state for the drawn window.
+    pub(crate) fn window_document(&self, key: u64) -> Option<u64> {
+        if key == self.windows.shown() { Some(self.shown_document) } else { self.windows.get(key).map(|w| w.doc) }
     }
 
     /// Clear the per-window state a pick of window `key` left pending (Change Picture's target, a
