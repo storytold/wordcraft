@@ -3,6 +3,7 @@
 
 #[allow(unused_imports)]
 use crate::*;
+use wordcraft_doc::Pos;
 use wordcraft_doc::props::LineSpacing;
 use wordcraft_doc::section::{DocGrid, DocGridType};
 
