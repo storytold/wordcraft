@@ -827,8 +827,9 @@ impl Joint {
     }
 
     /// Paragraph `p` of a box `width` wide going on from here, unless a page break comes before
-    /// it, it runs right to left or it is a text frame (`frames`: placed apart, sharing no line):
-    /// without its space before, as [`Joint::fit`] lays it out.
+    /// it, it runs right to left, or it is a text frame placed apart (`frames` and `cell_frame`
+    /// both hold, sharing no line; in a table cell, only frames anchored to `"text"`): without
+    /// its space before, as [`Joint::fit`] lays it out.
     fn take_up(
         self,
         ctx: &mut Ctx,
