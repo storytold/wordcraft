@@ -6540,87 +6540,99 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
         validate(&doc)
     };
 
+    let assert_mc_cases = |cases: &[(&str, String)], want_verdict: Verdict, want_sev: Severity, want_ev: Evidence| {
+        for (label, body) in cases {
+            let report = run_mc(body);
+            assert_eq!(report.verdict, want_verdict, "{label}: {:?}", report.findings);
+            if want_sev != Severity::Error {
+                assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
+            }
+            let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+            assert_eq!(dml.len(), 2, "{label}: {dml:?}");
+            for attr in ["wR", "hR"] {
+                let Some(finding) = dml.iter().find(|f| f.message.contains(attr)) else {
+                    panic!("{label}: missing {attr}: {dml:?}");
+                };
+                assert_eq!((finding.severity, finding.evidence), (want_sev, want_ev), "{label}/{attr}: {finding:?}");
+            }
+        }
+    };
+
     // Definitively unselected mc:AlternateContent branches: validator grades Warning / Observed
     // (no Error) and returns Verdict::Pass. Under Warning grade precedence, a definitively
     // unselected enclosing branch reports Warning / Observed even if another enclosing
     // AlternateContent has unresolved selection.
-    for (label, body) in [
-        (
-            "fallback-only-bad with Supported Choice",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "fallback-only-bad with empty Supported Choice",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "fallback-only-bad with no-Requires Choice",
-            format!(r#"<mc:AlternateContent><mc:Choice>{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "fallback-only-bad with Requires=\"w wps\" Choice (CodeRabbit 4782348484)",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="w wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "fallback-only-bad with allowlisted Choice Requires (wpg wp14 w15 a14)",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wpg wp14 w15 a14">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+    assert_mc_cases(
+        &[
+            (
+                "fallback-only-bad with Supported Choice",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
             ),
-        ),
-        (
-            "fallback-only-bad with prefix declared on Choice itself",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice xmlns:localwps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="localwps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "fallback-only-bad with empty Supported Choice",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
             ),
-        ),
-        (
-            "second Choice bad after Supported first Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "fallback-only-bad with no-Requires Choice",
+                format!(r#"<mc:AlternateContent><mc:Choice>{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
             ),
-        ),
-        (
-            "second Choice with unlisted capability bad after Supported first Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "fallback-only-bad with Requires=\"w wps\" Choice (CodeRabbit 4782348484)",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="w wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
             ),
-        ),
-        (
-            "nested: selected outer Choice, unselected inner Fallback",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Choice Requires="w14">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "fallback-only-bad with allowlisted Choice Requires (wpg wp14 w15 a14)",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wpg wp14 w15 a14">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "nested: unselected outer Fallback, selected inner Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+            (
+                "fallback-only-bad with prefix declared on Choice itself",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice xmlns:localwps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" Requires="localwps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "nested: unselected second outer Choice wrapping inner unresolved AlternateContent",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14"><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice></mc:AlternateContent>"#
+            (
+                "second Choice bad after Supported first Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "nested: unresolved outer Choice wrapping definitively unselected inner Fallback",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="future2099"><mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "second Choice with unlisted capability bad after Supported first Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-    ] {
-        let report = run_mc(&body);
-        assert_eq!(report.verdict, Verdict::Pass, "{label}: {:?}", report.findings);
-        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
-        for attr in ["wR", "hR"] {
-            let Some(finding) = dml.iter().find(|f| f.message.contains(attr)) else {
-                panic!("{label}: missing {attr}: {dml:?}");
-            };
-            assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::Observed), "{label}/{attr}: {finding:?}");
-        }
-    }
+            (
+                "nested: selected outer Choice, unselected inner Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Choice Requires="w14">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: unselected outer Fallback, selected inner Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: unselected second outer Choice wrapping inner unresolved AlternateContent",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14"><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: unresolved outer Choice wrapping definitively unselected inner Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="future2099"><mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+        ],
+        Verdict::Pass,
+        Severity::Warning,
+        Evidence::Observed,
+    );
 
     // Unresolved mc:AlternateContent branches (unlisted, undeclared, or empty Requires prefix):
     // an Unresolved Choice makes the whole AlternateContent's selection uncertain, so no branch
@@ -6628,141 +6640,134 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
     // and Verdict::Pass. In particular, the q1b-shaped case (Fallback behind a foreign-Requires Choice)
     // is Warning rather than Error because Word refuses that file for the MCE construction, not
     // measurably for the geometry.
-    for (label, body) in [
-        (
-            "unresolved foreign Choice bad while Fallback valid",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "unresolved family-shaped unmeasured Choice (2099/wordprocessingShape) bad while Fallback valid",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+    assert_mc_cases(
+        &[
+            (
+                "unresolved foreign Choice bad while Fallback valid",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="foreign">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "unresolved unlisted Strict-URI Choice bad while Fallback valid",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "FredApps R3 regression: unlisted earlier Choice + bad later Supported Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "unresolved family-shaped unmeasured Choice (2099/wordprocessingShape) bad while Fallback valid",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "FredApps R3 regression: empty unlisted earlier Choice + bad later Supported Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="future2099"/><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "unresolved unlisted Strict-URI Choice bad while Fallback valid",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
-        ),
-        (
-            "later Supported Choice bad after foreign first Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "FredApps R3 regression: unlisted earlier Choice + bad later Supported Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            // q1b-shaped: Word refuses that file for the MCE construction, not measurably for the geometry.
-            "q1b-shaped: Fallback bad behind foreign-namespace Choice",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "FredApps R3 regression: Fallback bad behind unlisted family-shaped Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "FredApps R3 regression: empty unlisted earlier Choice + bad later Supported Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="future2099"/><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "Fallback bad behind mixed allowlisted+foreign Requires Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "later Supported Choice bad after foreign first Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "Fallback bad behind spoofed OOXML-like namespace URIs",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="spoof1">{ok}</mc:Choice><mc:Choice Requires="spoof2">{ok}</mc:Choice><mc:Choice Requires="spoof3">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            (
+                // q1b-shaped: Word refuses that file for the MCE construction, not measurably for the geometry.
+                "q1b-shaped: Fallback bad behind foreign-namespace Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "Fallback bad behind undeclared Requires prefix",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="undeclared">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            (
+                "FredApps R3 regression: Fallback bad behind unlisted family-shaped Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-        (
-            "empty Requires attribute bad in Choice",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "Fallback bad behind empty Requires attribute Choice",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "nested: unresolved outer Fallback and unresolved inner Fallback",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+            (
+                "Fallback bad behind mixed allowlisted+foreign Requires Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
             ),
-        ),
-    ] {
-        let report = run_mc(&body);
-        assert_eq!(report.verdict, Verdict::Pass, "{label}: {:?}", report.findings);
-        assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{label}: {:?}", report.findings);
-        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
-        for attr in ["wR", "hR"] {
-            let Some(finding) = dml.iter().find(|f| f.message.contains(attr)) else {
-                panic!("{label}: missing {attr}: {dml:?}");
-            };
-            assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{label}/{attr}: {finding:?}");
-        }
-    }
+            (
+                "Fallback bad behind spoofed OOXML-like namespace URIs",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="spoof1">{ok}</mc:Choice><mc:Choice Requires="spoof2">{ok}</mc:Choice><mc:Choice Requires="spoof3">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "Fallback bad behind undeclared Requires prefix",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="undeclared">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "empty Requires attribute bad in Choice",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            ),
+            (
+                "Fallback bad behind empty Requires attribute Choice",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+            ),
+            (
+                "nested: unresolved outer Fallback and unresolved inner Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+        ],
+        Verdict::Pass,
+        Severity::Warning,
+        Evidence::MsDocumented,
+    );
 
     // Supported-selected mc:AlternateContent branches and bare drawing: validator grades
     // Error / Observed and returns Verdict::Fail.
-    for (label, body) in [
-        ("bare drawing outside AlternateContent (r2)", bad.clone()),
-        (
-            "selected first Choice bad (wps)",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "selected Choice with no Requires bad (r1)",
-            format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "selected Choice with Requires=\"w wps\" bad (CodeRabbit 4782348484)",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="w wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        (
-            "selected Choice with multi-prefix allowlisted Requires bad",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
-        ),
-        ("choice-less Fallback selected bad", format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#)),
-        (
-            "nested: selected outer Choice and selected inner Choice",
-            format!(
-                r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+    assert_mc_cases(
+        &[
+            ("bare drawing outside AlternateContent (r2)", bad.clone()),
+            (
+                "selected first Choice bad (wps)",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
-        ),
-        (
-            "nested: selected outer choice-less Fallback and selected inner choice-less Fallback",
-            format!(
-                r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+            (
+                "selected Choice with no Requires bad (r1)",
+                format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
             ),
-        ),
-    ] {
-        let report = run_mc(&body);
-        assert_eq!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
-        let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
-        assert_eq!(dml.len(), 2, "{label}: {dml:?}");
-        for attr in ["wR", "hR"] {
-            let Some(finding) = dml.iter().find(|f| f.message.contains(attr)) else {
-                panic!("{label}: missing {attr}: {dml:?}");
-            };
-            assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed), "{label}/{attr}: {finding:?}");
-        }
-    }
+            (
+                "selected Choice with Requires=\"w wps\" bad (CodeRabbit 4782348484)",
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="w wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+            ),
+            (
+                "selected Choice with multi-prefix allowlisted Requires bad",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            ("choice-less Fallback selected bad", format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#)),
+            (
+                "nested: selected outer Choice and selected inner Choice",
+                format!(
+                    r#"<mc:AlternateContent><mc:Choice Requires="wps"><mc:AlternateContent><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent></mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+            (
+                "nested: selected outer choice-less Fallback and selected inner choice-less Fallback",
+                format!(
+                    r#"<mc:AlternateContent><mc:Fallback><mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+                ),
+            ),
+        ],
+        Verdict::Fail,
+        Severity::Error,
+        Evidence::Observed,
+    );
 
     // Strict parts (root element namespace under http://purl.oclc.org/ooxml/...) emit
     // Warning / Observed for measured fractional radii (never Error), while unmeasured sibling
@@ -7029,4 +7034,215 @@ fn dml_coordinate_unresolved_alternate_content_withholds_error() {
     let est_dml: Vec<_> = established.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
     assert_eq!(est_dml.len(), 2, "{est_dml:?}");
     assert!(est_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{est_dml:?}");
+}
+
+#[test]
+fn dml_coordinate_profile_branch_decision_table() {
+    #[derive(Clone, Copy)]
+    enum ProfileKind {
+        Transitional,
+        Strict,
+        Unresolved,
+    }
+    #[derive(Clone, Copy)]
+    enum BranchKind {
+        SupportedSelected,
+        Bare,
+        Unselected,
+        Unresolved,
+    }
+
+    let shape = |radius: &str| {
+        format!(
+            r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+            <a:arcTo wR="{radius}" hR="{radius}" stAng="0" swAng="cd4"/>
+            </a:path></a:pathLst></a:custGeom>"#
+        )
+    };
+    let ok = shape("407");
+    let bad = shape("407.666666666667");
+
+    let common_ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"
+                xmlns:future2099="http://schemas.microsoft.com/office/word/2099/wordprocessingShape""#;
+
+    let wrap_profile = |profile_label: &str, body: &str| -> String {
+        match profile_label {
+            "transitional" => format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dgm:layoutDef [
+  <!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006">
+]>
+<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" {common_ns}>
+  {body}
+</dgm:layoutDef>"#
+            ),
+            "strict" => format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dgm:layoutDef [
+  <!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006">
+]>
+<dgm:layoutDef xmlns:dgm="http://purl.oclc.org/ooxml/drawingml/diagram" {common_ns}>
+  {body}
+</dgm:layoutDef>"#
+            ),
+            "unresolved-entity-prefix" => format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dgm:layoutDef [
+  <!ENTITY dgmns "http://schemas.openxmlformats.org/drawingml/2006/diagram">
+  <!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006">
+]>
+<dgm:layoutDef xmlns:dgm="&dgmns;" {common_ns}>
+  {body}
+</dgm:layoutDef>"#
+            ),
+            "unresolved-entity-default" => format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE layoutDef [
+  <!ENTITY dgmns "http://schemas.openxmlformats.org/drawingml/2006/diagram">
+  <!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006">
+]>
+<layoutDef xmlns="&dgmns;" {common_ns}>
+  {body}
+</layoutDef>"#
+            ),
+            "unresolved-unbound-root" => format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE layoutDef [
+  <!ENTITY mcns "http://schemas.openxmlformats.org/markup-compatibility/2006">
+]>
+<layoutDef {common_ns}>
+  {body}
+</layoutDef>"#
+            ),
+            other => panic!("unexpected profile label: {other}"),
+        }
+    };
+
+    let profiles = [
+        ("transitional", ProfileKind::Transitional),
+        ("strict", ProfileKind::Strict),
+        ("unresolved-entity-prefix", ProfileKind::Unresolved),
+        ("unresolved-entity-default", ProfileKind::Unresolved),
+        ("unresolved-unbound-root", ProfileKind::Unresolved),
+    ];
+
+    let branches = [
+        (
+            "supported-selected: Choice Requires=wps",
+            BranchKind::SupportedSelected,
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "supported-selected: Choice Requires=w wps",
+            BranchKind::SupportedSelected,
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="w wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "supported-selected: Choice without Requires",
+            BranchKind::SupportedSelected,
+            format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "supported-selected: choice-less Fallback",
+            BranchKind::SupportedSelected,
+            format!(r#"<mc:AlternateContent><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        ("bare: outside AlternateContent", BranchKind::Bare, bad.clone()),
+        (
+            "unselected: Fallback behind Supported Choice",
+            BranchKind::Unselected,
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "unselected: second Choice behind Supported Choice",
+            BranchKind::Unselected,
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Choice Requires="w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unselected: outer unselected Fallback wrapping inner unresolved AlternateContent",
+            BranchKind::Unselected,
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback><mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unselected: outer unresolved AlternateContent wrapping inner unselected Fallback",
+            BranchKind::Unselected,
+            format!(
+                r#"<mc:AlternateContent xmlns:mc="&mcns;"><mc:Choice Requires="wps"><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="wps">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent></mc:Choice></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unresolved: unlisted Choice",
+            BranchKind::Unresolved,
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unresolved: later Supported Choice after unlisted Choice",
+            BranchKind::Unresolved,
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unresolved: Fallback behind unlisted Choice",
+            BranchKind::Unresolved,
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unresolved: entity-obscured AlternateContent",
+            BranchKind::Unresolved,
+            format!(
+                r#"<mc:AlternateContent xmlns:mc="&mcns;"><mc:Choice Requires="wps">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+    ];
+
+    for (profile_label, profile_kind) in profiles {
+        for (branch_label, branch_kind, body) in &branches {
+            let xml = wrap_profile(profile_label, body);
+            let mut doc = Doc::minimal();
+            doc.set("word/diagrams/layout1.xml", xml);
+            let report = validate(&doc);
+
+            let (want_sev, want_ev) = match (profile_kind, branch_kind) {
+                (ProfileKind::Transitional, BranchKind::SupportedSelected | BranchKind::Bare) => (Severity::Error, Evidence::Observed),
+                (ProfileKind::Strict, _) | (_, BranchKind::Unselected) => (Severity::Warning, Evidence::Observed),
+                (ProfileKind::Transitional, BranchKind::Unresolved)
+                | (ProfileKind::Unresolved, BranchKind::SupportedSelected | BranchKind::Bare | BranchKind::Unresolved) => {
+                    (Severity::Warning, Evidence::MsDocumented)
+                }
+            };
+
+            if want_sev == Severity::Error {
+                assert_eq!(report.verdict, Verdict::Fail, "{profile_label} x {branch_label}: {:?}", report.findings);
+            } else {
+                assert_ne!(report.verdict, Verdict::Fail, "{profile_label} x {branch_label}: {:?}", report.findings);
+                assert!(!report.findings.iter().any(|f| f.severity == Severity::Error), "{profile_label} x {branch_label}: {:?}", report.findings);
+            }
+
+            let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+            assert_eq!(dml.len(), 2, "{profile_label} x {branch_label}: {dml:?}");
+            for attr in ["arcTo attribute wR", "arcTo attribute hR"] {
+                let matching: Vec<_> = dml.iter().filter(|f| f.message.contains(attr)).collect();
+                assert_eq!(matching.len(), 1, "{profile_label} x {branch_label} / {attr}: {dml:?}");
+                assert_eq!(
+                    (matching[0].severity, matching[0].evidence),
+                    (want_sev, want_ev),
+                    "{profile_label} x {branch_label} / {attr}: {:?}",
+                    matching[0]
+                );
+            }
+        }
+    }
 }
