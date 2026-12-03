@@ -16166,3 +16166,28 @@ fn nested_group_text_box_survives_mutating_session_commands() {
         assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "nested group box");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-export-source-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("draft.docx");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "original"}));
+    run(&mut s, "file.save", json!({"path": original}));
+    let saved = std::fs::read(&original).unwrap();
+    run(&mut s, "text.insert", json!({"text": " revised"}));
+
+    let pdf = dir.join("alias.pdf");
+    let png = dir.join("alias.png");
+    std::fs::hard_link(&original, &pdf).unwrap();
+    std::os::unix::fs::symlink(&original, &png).unwrap();
+    for (command, path) in [("file.saveAs", &original), ("file.exportPdf", &pdf), ("file.exportPng", &png)] {
+        let error = s.run(command, &json!({"path": path, "copy": true})).unwrap_err();
+        assert!(error.to_string().contains("working document"), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
+    assert!(s.dirty);
+    std::fs::remove_dir_all(dir).unwrap();
+}
