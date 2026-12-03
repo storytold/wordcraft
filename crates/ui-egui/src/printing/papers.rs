@@ -49,7 +49,7 @@ impl QueuePapers {
                             .into_iter()
                             .filter(|form| [form.size.0, form.size.1].iter().all(|n| (1.0..=14_400.0).contains(n)))
                             .enumerate()
-                            .map(|(index, form)| (format!("queue:{generation}:{index}"), form))
+                            .map(|(index, form)| (format!("queue:{generation}:{}:{index}", self.queue), form))
                             .collect();
                     }
                     self.pending = None;
