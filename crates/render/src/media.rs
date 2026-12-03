@@ -619,8 +619,9 @@ pub(crate) fn page_fill_rect(page: &Page) -> Option<kurbo::Rect> {
 }
 
 /// Where a page gradient's line runs, in page points: through the centre of the page's fill area
-/// (and so its document page) at `g`'s angle, long enough to cover both its corners. 0° runs left
-/// to right and 90° top to bottom; a non-linear kind, or none, runs top to bottom.
+/// (and so its document page), long enough to cover both its corners. 0° runs left to right and
+/// 90° top to bottom; `scaled` takes the angle of the page squashed to a square, as a shape fill's
+/// gradient does; a non-linear kind, or none, runs top to bottom.
 pub(crate) fn page_gradient_line(page: &Page, g: &wordcraft_doc::fill::Gradient) -> Option<((f32, f32), (f32, f32))> {
     let rect = page_fill_rect(page)?;
     let (w, h) = (rect.width(), rect.height());
