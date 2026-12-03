@@ -25,15 +25,14 @@ mod lookup;
 mod names;
 
 use face::{BUNDLED, FontBytes};
-pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, bundled};
+pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, bundled, bundled_inter};
 #[cfg(test)]
 use fallback_data::{Coverage, RUN_FALLBACK_CACHE_CHARS, SYS_FALLBACK_MAX_FILE, file_coverage, ranges_hold};
 #[cfg(not(target_arch = "wasm32"))]
 use fallback_data::{CoverageIndex, SysFallback};
-use fallback_data::{FallbackCache, RunFallbackCache};
+use fallback_data::{DiagramFallbackCache, FallbackCache, RunFallbackCache};
 #[cfg(not(target_arch = "wasm32"))]
 use names::CatalogEntry;
-pub(crate) use names::face_names;
 pub use names::{LocalName, base_style, name_language_matches, system_font_dirs};
 use names::{MAX_FILE_FACES, enumerate_faces, make_face};
 #[cfg(test)]
@@ -43,20 +42,67 @@ pub(crate) use names::{last_resort_face, legacy_family};
 
 static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
 
+/// Fixed-capacity FIFO cache shared by outline and hinting tables so old zoom/script entries evict
+/// incrementally instead of wiping the whole table at once.
+pub(super) struct BoundedCache<K, V> {
+    map: HashMap<K, V>,
+    order: std::collections::VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, V> {
+    pub(super) fn new(cap: usize) -> Self {
+        Self { map: HashMap::new(), order: std::collections::VecDeque::new(), cap: cap.max(1) }
+    }
+
+    pub(super) fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    pub(super) fn insert(&mut self, key: K, val: V) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = val;
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 /// Process-wide font database.
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
-    outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
+    outlines: Mutex<BoundedCache<(u32, u32), Arc<BezPath>>>,
     /// Screen-hinted outlines per (face, glyph, ppem bits); `None` where the face can't be hinted.
-    hinted: Mutex<HashMap<(u32, u32, u32), Option<Arc<BezPath>>>>,
+    hinted: Mutex<BoundedCache<(u32, u32, u32), Option<Arc<BezPath>>>>,
     /// Light hinting instances per (face, ppem bits); `None` where the face can't be hinted.
-    hinters: Mutex<HashMap<(u32, u32), Option<Arc<HintingInstance>>>>,
+    hinters: Mutex<BoundedCache<(u32, u32), Option<Arc<HintingInstance>>>>,
     /// Fallback faces found per (character, excluded face), valid while the face count is the
     /// one stored (faces are only ever added). Layout asks once per uncovered character, and the
     /// search sorts every loaded face, so without this text in a script the requested font lacks
     /// (Thai, #59) got slower with every font loaded.
     fallbacks: RwLock<FallbackCache>,
     run_fallbacks: RwLock<RunFallbackCache>,
+    diagram_fallbacks: RwLock<DiagramFallbackCache>,
+    #[cfg(test)]
+    diagram_searches: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    diagram_search_hook: Mutex<Option<Box<dyn FnOnce(&FontDb) + Send>>>,
+    #[cfg(test)]
+    diagram_publish_hook: Mutex<Option<Box<dyn FnOnce(&FontDb) + Send>>>,
+    #[cfg(test)]
+    run_style_hook: Mutex<Option<Box<dyn FnOnce(&FontDb) + Send>>>,
     #[cfg(not(target_arch = "wasm32"))]
     catalog: RwLock<Vec<CatalogEntry>>,
     /// Fonts the user added at run time, and the folder they are stored in (#582).
@@ -115,11 +161,20 @@ impl FontDb {
         }
         Self {
             faces: RwLock::new(faces),
-            outlines: Mutex::new(HashMap::new()),
-            hinted: Mutex::new(HashMap::new()),
-            hinters: Mutex::new(HashMap::new()),
+            outlines: Mutex::new(BoundedCache::new(face::OUTLINE_CACHE_MAX)),
+            hinted: Mutex::new(BoundedCache::new(face::HINTED_CACHE_MAX)),
+            hinters: Mutex::new(BoundedCache::new(face::HINTER_CACHE_MAX)),
             fallbacks: RwLock::new(FallbackCache::default()),
             run_fallbacks: RwLock::new(RunFallbackCache::default()),
+            diagram_fallbacks: RwLock::new(DiagramFallbackCache::default()),
+            #[cfg(test)]
+            diagram_searches: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            diagram_search_hook: Mutex::new(None),
+            #[cfg(test)]
+            diagram_publish_hook: Mutex::new(None),
+            #[cfg(test)]
+            run_style_hook: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             catalog: RwLock::new(Vec::new()),
             user: RwLock::new(user::UserFonts::default()),
@@ -148,8 +203,10 @@ impl FontDb {
             self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).enabled = on;
         }
         // Misses remembered while it was off may be found now.
-        self.fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner).map.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = FallbackCache::default();
         *self.run_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = RunFallbackCache::default();
+        *self.diagram_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = DiagramFallbackCache::default();
         #[cfg(target_arch = "wasm32")]
         let _ = on;
     }

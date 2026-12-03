@@ -358,6 +358,8 @@ fn date_pictures_keep_quoted_text() {
     // Two quotes outside quoted text are one too (an apostrophe), not an empty quoted text.
     assert_eq!(format_date_parts("yyyy '' MM", 2026, 10, 21, (0, 0, 0), 0), "2026 ' 10");
     assert_eq!(format_date_parts("d''MM", 2026, 10, 21, (0, 0, 0), 0), "21'10");
+    // Bare `a` is literal, not AM/PM (#3488).
+    assert_eq!(format_date_parts("yyyy a", 2026, 10, 21, (14, 30, 0), 0), "2026 a");
 }
 
 #[test]
@@ -470,14 +472,15 @@ fn japanese_numeral_picture_items() {
 }
 
 /// The weekday items: `aaa` the one kanji, `aaaa` the full name, both from `days_since`
-/// (2026-10-17 is a Saturday); `a`/`aa` keep meaning AM/PM.
+/// (2026-10-17 is a Saturday). Bare `a`/`aa` are literal, as main makes them (#3488); AM/PM is
+/// the `am/pm` token.
 #[test]
 fn japanese_weekday_picture_items() {
     assert_eq!(jp("aaa", 2026, 10, 17), "土");
     assert_eq!(jp("aaaa", 2026, 10, 17), "土曜日");
     assert_eq!(jp("dddd aaaa", 2026, 10, 18), "Sunday 日曜日");
     assert_eq!(jp("aaa/aaaa", 2026, 10, 19), "月/月曜日");
-    assert_eq!(jp("a aa", 2026, 10, 17), "PM PM");
+    assert_eq!(jp("a aa", 2026, 10, 17), "a aa");
 }
 
 /// Pictures that use none of the new items render exactly as they did.
