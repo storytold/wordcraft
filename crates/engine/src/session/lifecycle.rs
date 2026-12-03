@@ -88,6 +88,8 @@ impl Session {
             go_back_step,
         } = DocState::new(doc, 1, ViewState::default());
         Session {
+            #[cfg(target_os = "linux")]
+            confirmed_output: None,
             doc,
             sel,
             view,
