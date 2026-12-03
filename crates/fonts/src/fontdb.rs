@@ -218,6 +218,15 @@ impl FontDb {
         GLOBAL.get_or_init(|| FontDb::with_font_dirs(system_font_dirs()))
     }
 
+    /// A fresh, isolated database holding only the repository's pinned bundled fonts, with
+    /// system fallback disabled.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_fonts() -> Self {
+        let db = Self::with_static_fonts(Vec::new(), BUNDLED.iter().copied());
+        db.set_system_fallback(false);
+        db
+    }
+
     /// Initialize a test process with only the repository's pinned bundled fonts: no optional
     /// craft-fonts, user fonts or system font directories. Call before any global font lookup.
     /// Returns false if a normal global database was already initialized; never replaces it.
@@ -229,9 +238,7 @@ impl FontDb {
             let mut installed = false;
             GLOBAL.get_or_init(|| {
                 installed = true;
-                let db = Self::with_static_fonts(Vec::new(), BUNDLED.iter().copied());
-                db.set_system_fallback(false);
-                db
+                Self::test_fonts()
             });
             installed
         })
