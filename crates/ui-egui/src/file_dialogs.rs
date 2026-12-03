@@ -90,6 +90,7 @@ pub(crate) enum AfterSave {
 pub(crate) struct PendingDialog {
     id: PickId,
     after: AfterPick,
+    export_owner: Option<(u64, u64)>,
 }
 
 /// How asking for a file went.
@@ -124,8 +125,9 @@ impl WordApp {
             return Asked::Busy;
         }
         let fallback = req.fallback || self.fallback_chooser;
+        let export_owner = matches!(after, AfterPick::Export { .. }).then(|| (self.session.document_id(), self.session.rev()));
         let id = self.host.files().pick(req.fallback(fallback));
-        self.file_dialog = Some(PendingDialog { id, after });
+        self.file_dialog = Some(PendingDialog { id, after, export_owner });
         // A service that answered at once is handled right away.
         self.poll_file_dialog().map_or(Asked::Pending, Asked::Done)
     }
@@ -136,6 +138,11 @@ impl WordApp {
         let id = self.file_dialog.as_ref()?.id;
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
+        if matches!(&picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Contents(_) | Picked::Downloaded(_))
+            && d.export_owner.is_some_and(|owner| owner != (self.session.document_id(), self.session.rev()))
+        {
+            return Some(Err(self.fail_export(tl!("The document changed while choosing the export destination. Export it again.").into())));
+        }
         if matches!(d.after, AfterPick::Recipients) {
             self.recipient_list_pending = false;
         }
