@@ -2135,24 +2135,58 @@ fn is_strict_ooxml_ns(ns: &[u8]) -> bool {
     ns.starts_with(b"http://purl.oclc.org/ooxml/")
 }
 
-/// Whether a namespace URI belongs to the known OOXML family evaluated for `mc:Choice/@Requires`:
-/// Transitional (`http://schemas.openxmlformats.org/...`), Microsoft Office extensions
-/// (`http://schemas.microsoft.com/office/...`), or Strict (`http://purl.oclc.org/ooxml/...`).
-fn is_known_ooxml_ns(ns: &[u8]) -> bool {
-    ns.starts_with(b"http://schemas.openxmlformats.org/") || ns.starts_with(b"http://schemas.microsoft.com/office/") || is_strict_ooxml_ns(ns)
+/// Full namespace URIs known to be supported by Word as `mc:Choice/@Requires` capabilities.
+///
+/// The measured anchor is `http://schemas.microsoft.com/office/word/2010/wordprocessingShape`
+/// (`wps`, corpus document `d60c276dc845` and Word for Mac 16.114.4 context probes).
+/// The remaining entries are the complete URIs of Word's shipped MCE capability namespaces
+/// (`wordprocessingGroup`, `wordprocessingCanvas`, `wordprocessingInk`, `wordprocessingDrawing`,
+/// 2010/2012 WordprocessingML, and 2010/2012 DrawingML extensions) that appear as `Requires`
+/// values in Word-produced documents.
+///
+/// Match by exact URI equality only — never prefix or namespace-family matching.
+/// Additions require a Word measurement or a Word-produced document showing the `Requires` value.
+const WORD_MCE_CAPABILITIES: &[&[u8]] = &[
+    // Word 2010 shapes (wps — measured anchor).
+    b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    // Word 2010 shape groups, drawing canvas, ink, and drawing extensions (wpg, wpc, wpi, wp14).
+    b"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    b"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    b"http://schemas.microsoft.com/office/word/2010/wordprocessingInk",
+    b"http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing",
+    // Word 2010 and 2012 WordprocessingML extensions (w14, w15).
+    b"http://schemas.microsoft.com/office/word/2010/wordml",
+    b"http://schemas.microsoft.com/office/word/2012/wordml",
+    // Office 2010 and 2012 DrawingML extensions (a14, pic14, dgm14, cdr14, a15, c15, cs).
+    b"http://schemas.microsoft.com/office/drawing/2010/main",
+    b"http://schemas.microsoft.com/office/drawing/2010/picture",
+    b"http://schemas.microsoft.com/office/drawing/2010/diagram",
+    b"http://schemas.microsoft.com/office/drawing/2010/chartDrawing",
+    b"http://schemas.microsoft.com/office/drawing/2012/main",
+    b"http://schemas.microsoft.com/office/drawing/2012/chart",
+    b"http://schemas.microsoft.com/office/drawing/2012/chartStyle",
+];
+
+/// Whether `ns` is an exact URI in [`WORD_MCE_CAPABILITIES`].
+fn is_word_mce_capability(ns: &[u8]) -> bool {
+    WORD_MCE_CAPABILITIES.iter().any(|&uri| uri == ns)
 }
 
-/// Whether a single prefix token from `mc:Choice/@Requires` resolves in scope to a known OOXML URI.
-fn prefix_resolves_to_known_ooxml(prefix: &str, res: &NamespaceResolver) -> bool {
+/// Whether a single prefix token from `mc:Choice/@Requires` resolves in scope to an allowlisted
+/// Word MCE capability URI.
+fn prefix_resolves_to_word_mce_capability(prefix: &str, res: &NamespaceResolver) -> bool {
     if prefix.is_empty() || prefix.as_bytes().contains(&b':') {
         return false;
     }
     let qname = format!("{prefix}:_");
-    matches!(res.resolve_attribute(QName(qname.as_bytes())).0, ResolveResult::Bound(Namespace(ns)) if is_known_ooxml_ns(ns))
+    matches!(res.resolve_attribute(QName(qname.as_bytes())).0, ResolveResult::Bound(Namespace(ns)) if is_word_mce_capability(ns))
 }
 
-/// Whether an `mc:Choice` element is satisfiable: it has no `Requires` attribute, or every
-/// whitespace-delimited prefix in `Requires` resolves to a namespace URI in the known OOXML family.
+/// Whether an `mc:Choice` element is satisfiable:
+/// - Missing `Requires` is satisfiable (measured in Word for Mac probe `r1`: fractional radii
+///   inside an `mc:Choice` with no `Requires` attribute are refused).
+/// - Otherwise every whitespace-delimited prefix in `Requires` must resolve to an exact URI in
+///   [`WORD_MCE_CAPABILITIES`]; any unlisted URI (including a family-shaped one) is unsatisfiable.
 fn choice_requires_satisfied(attrs: &[Attribute], res: &NamespaceResolver) -> bool {
     let Some(attr) = attrs.iter().find(|a| a.key.as_ref() == b"Requires") else {
         return true;
@@ -2160,7 +2194,7 @@ fn choice_requires_satisfied(attrs: &[Attribute], res: &NamespaceResolver) -> bo
     let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
         return false;
     };
-    value.split([' ', '\t', '\r', '\n']).filter(|prefix| !prefix.is_empty()).all(|prefix| prefix_resolves_to_known_ooxml(prefix, res))
+    value.split([' ', '\t', '\r', '\n']).filter(|prefix| !prefix.is_empty()).all(|prefix| prefix_resolves_to_word_mce_capability(prefix, res))
 }
 
 /// Whether the current XML event sits outside every `mc:AlternateContent` or inside the selected

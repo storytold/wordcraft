@@ -6524,7 +6524,12 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             document_xml(&format!(
                 r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
                         xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                        xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+                        xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"
                         xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"
+                        xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"
+                        xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+                        xmlns:future2099="http://schemas.microsoft.com/office/word/2099/wordprocessingShape"
                         xmlns:sw="http://purl.oclc.org/ooxml/wordprocessingml/main"
                         xmlns:foreign="urn:example:foreign"
                         xmlns:spoof1="http://schemas.openxmlformats.org.evil.example/ns"
@@ -6535,7 +6540,7 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
         validate(&doc)
     };
 
-    // Contexts where Word OPENS (unselected branch): Warning / Observed only, no Error, Verdict::Pass.
+    // Unselected mc:AlternateContent branches: validator grades Warning / Observed (no Error) and returns Verdict::Pass.
     for (label, body) in [
         (
             "fallback-only-bad with satisfiable Choice",
@@ -6550,8 +6555,10 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             format!(r#"<mc:AlternateContent><mc:Choice>{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
-            "fallback-only-bad with Strict-URI Choice Requires",
-            format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
+            "fallback-only-bad with allowlisted Choice Requires (wpg wp14 w15 a14)",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="wpg wp14 w15 a14">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
         ),
         (
             "fallback-only-bad with prefix declared on Choice itself",
@@ -6568,6 +6575,16 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
         (
             "unselected foreign Choice bad while Fallback valid",
             format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
+        ),
+        (
+            "unselected family-shaped unmeasured Choice (2099/wordprocessingShape) bad while Fallback valid",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "unselected unlisted Strict-URI Choice bad while Fallback valid",
+            format!(r#"<mc:AlternateContent><mc:Choice Requires="sw">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
             "nested: selected outer Choice, unselected inner Fallback",
@@ -6600,7 +6617,7 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
         }
     }
 
-    // Contexts where Word REFUSES (selected branch): Error / Observed, Verdict::Fail.
+    // Selected mc:AlternateContent branches: validator grades Error / Observed and returns Verdict::Fail.
     for (label, body) in [
         (
             "selected first Choice bad",
@@ -6611,7 +6628,7 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             format!(r#"<mc:AlternateContent><mc:Choice>{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
-            "selected Choice with multi-prefix known Requires bad",
+            "selected Choice with multi-prefix allowlisted Requires bad",
             format!(r#"<mc:AlternateContent><mc:Choice Requires="wps w14">{bad}</mc:Choice><mc:Fallback>{ok}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
@@ -6625,7 +6642,13 @@ fn dml_coordinate_context_selection_alternate_content_and_strict_parts() {
             format!(r#"<mc:AlternateContent><mc:Choice Requires="foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#),
         ),
         (
-            "Fallback bad with mixed known+foreign Requires Choice",
+            "Fallback bad with family-shaped unmeasured Choice Requires",
+            format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="future2099">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
+            ),
+        ),
+        (
+            "Fallback bad with mixed allowlisted+foreign Requires Choice",
             format!(
                 r#"<mc:AlternateContent><mc:Choice Requires="wps foreign">{ok}</mc:Choice><mc:Fallback>{bad}</mc:Fallback></mc:AlternateContent>"#
             ),
