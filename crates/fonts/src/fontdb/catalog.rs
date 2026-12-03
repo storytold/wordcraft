@@ -187,39 +187,8 @@ impl FontDb {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn scan_font_dirs(&self) -> usize {
-        let mut found = Vec::new();
-        let mut stack = self.font_dirs.clone();
-        // Each folder once, however links lead back to it.
-        let mut visited = std::collections::HashSet::new();
-        while let Some(d) = stack.pop() {
-            if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
-                }
-                let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-                if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
-                    continue;
-                }
-                for f in file_face_names(&p) {
-                    found.push(CatalogEntry {
-                        family: f.family,
-                        style: f.style,
-                        legacy: f.legacy,
-                        full_name: f.full_name,
-                        postscript: f.postscript,
-                        local: f.local,
-                        east_asian: f.east_asian,
-                        path: p.clone(),
-                    });
-                }
-            }
-        }
+        let paths = collect_font_paths(&self.font_dirs);
+        let found = scan_paths_parallel(&paths);
         let n = found.len();
         log::debug!("cataloged {n} system font faces");
         *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
@@ -268,4 +237,92 @@ impl FontDb {
         p.dedup();
         p
     }
+}
+
+/// Collect font file paths under `roots`, following symlinked folders at most once and avoiding
+/// extra metadata calls on regular font files.
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_font_paths(roots: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let mut stack = roots.to_vec();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(d) = stack.pop() {
+        if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let ft = e.file_type().ok();
+            let is_dir = ft.as_ref().is_some_and(std::fs::FileType::is_dir) || (ft.as_ref().is_some_and(std::fs::FileType::is_symlink) && p.is_dir());
+            if is_dir {
+                stack.push(p);
+                continue;
+            }
+            if is_font_extension(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_font_extension(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+    matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn entries_for_file(path: &std::path::Path) -> Vec<CatalogEntry> {
+    file_face_names(path)
+        .into_iter()
+        .map(|f| CatalogEntry {
+            family: f.family,
+            style: f.style,
+            legacy: f.legacy,
+            full_name: f.full_name,
+            postscript: f.postscript,
+            local: f.local,
+            east_asian: f.east_asian,
+            path: path.to_path_buf(),
+        })
+        .collect()
+}
+
+/// Scan font headers across a bounded worker pool so cold OS/AV file opens overlap instead of
+/// serializing behind a single thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_paths_parallel(paths: &[std::path::PathBuf]) -> Vec<CatalogEntry> {
+    if paths.len() < 16 {
+        return paths.iter().flat_map(|p| entries_for_file(p)).collect();
+    }
+    let workers = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).clamp(2, 8).min(paths.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let drain = || {
+        let mut local = Vec::new();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = paths.get(idx) else { break };
+            let entries = entries_for_file(path);
+            if !entries.is_empty() {
+                local.push((idx, entries));
+            }
+        }
+        local
+    };
+    let mut batches: Vec<(usize, Vec<CatalogEntry>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.saturating_sub(1))
+            .filter_map(|_| std::thread::Builder::new().name("font-scan-worker".into()).spawn_scoped(scope, drain).ok())
+            .collect();
+        let mut batches = drain();
+        for h in handles {
+            if let Ok(more) = h.join() {
+                batches.extend(more);
+            }
+        }
+        batches
+    });
+    batches.sort_by_key(|(idx, _)| *idx);
+    batches.into_iter().flat_map(|(_, entries)| entries).collect()
 }
