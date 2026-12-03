@@ -4350,7 +4350,13 @@ fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
     {
         let mut doc = Document::new();
         doc.body.clear();
-        doc.revisions.push(Revision { kind: RevisionKind::Insert, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), date_utc: None, move_name: None });
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Insert,
+            author: "A".into(),
+            date: "2026-01-01T00:00:00Z".into(),
+            date_utc: None,
+            move_name: None,
+        });
         let (kh, kf) = populate(&mut doc, "Keep");
         let mut blank = Paragraph::new();
         blank.mark.ins = Some(0);
@@ -4379,7 +4385,13 @@ fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
     for (name, at_end) in [("before table", false), ("at body end", true)] {
         let mut doc = Document::new();
         doc.body.clear();
-        doc.revisions.push(Revision { kind: RevisionKind::Delete, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), date_utc: None, move_name: None });
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "A".into(),
+            date: "2026-01-01T00:00:00Z".into(),
+            date_utc: None,
+            move_name: None,
+        });
         let (kh, kf) = populate(&mut doc, "Keep");
         let mut blank = Paragraph::new();
         blank.mark.del = Some(0);
@@ -4407,7 +4419,13 @@ fn ordinary_review_sectioned_empty_para_behaviors_match_base() {
     {
         let mut doc = Document::new();
         doc.body.clear();
-        doc.revisions.push(Revision { kind: RevisionKind::Delete, author: "A".into(), date: "2026-01-01T00:00:00Z".into(), date_utc: None, move_name: None });
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "A".into(),
+            date: "2026-01-01T00:00:00Z".into(),
+            date_utc: None,
+            move_name: None,
+        });
         let (kh, kf) = populate(&mut doc, "Keep");
         let mut e = Paragraph::with_text("E", CharProps::default());
         e.section = Some(Box::new(SectionProps { headers: kh, footers: kf, ..Default::default() }));
