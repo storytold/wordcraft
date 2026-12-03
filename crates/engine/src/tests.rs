@@ -16275,3 +16275,82 @@ fn nested_group_text_box_survives_mutating_session_commands() {
         assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "nested group box");
     }
 }
+
+#[test]
+fn copy_refuses_to_fill_clipboard_by_halves_when_export_fails() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("first second"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)}));
+    run(&mut s, "edit.copy", json!({}));
+
+    let prev_text = s.clipboard_text.clone();
+    let prev_html = s.clipboard_html.clone();
+    let prev_rtf = s.clipboard_rtf.clone();
+    let prev_history_len = s.clip_history.len();
+    assert_eq!(prev_text, "first");
+    assert!(!prev_html.is_empty() && !prev_rtf.is_empty());
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 6), "focus": Pos::body(0, 12)}));
+
+    // HTML export fails first.
+    let err = wordcraft_formats::with_shared_conversion_error("html failed", || s.run("edit.copy", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("html failed"), "{err}");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clipboard.as_ref().map(|f| f.plain_text()), Some("first".to_string()));
+    assert_eq!(s.clip_history.len(), prev_history_len);
+
+    // HTML export succeeds and RTF export fails: clipboard still keeps "first" whole.
+    let err = wordcraft_formats::with_shared_conversion_error_after(1, "rtf failed", || s.run("edit.copy", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("rtf failed"), "{err}");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clipboard.as_ref().map(|f| f.plain_text()), Some("first".to_string()));
+    assert_eq!(s.clip_history.len(), prev_history_len);
+
+    // Cut also refuses to delete the selection when export fails.
+    let err = wordcraft_formats::with_shared_conversion_error_after(1, "rtf failed", || s.run("edit.cut", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("rtf failed"), "{err}");
+    assert_eq!(text(&s), "first second");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clip_history.len(), prev_history_len);
+}
+
+#[test]
+fn paste_reports_or_falls_back_when_html_import_fails() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let err = wordcraft_formats::with_shared_conversion_error("html import failed", || {
+        s.run("edit.pasteSpecial", &json!({"as": "html", "html": "<p>new</p>"}))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("html import failed"), "{err}");
+    assert_eq!(text(&s), "kept");
+
+    let fallback = wordcraft_formats::with_shared_conversion_error_after(0, "html import failed", || {
+        cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>", "rtf": "{\\rtf1 from rtf}"}))
+    });
+    assert_eq!(fallback.as_ref().map(|f| f.plain_text()), Some("from rtf".to_string()));
+
+    let none = wordcraft_formats::with_shared_conversion_error("html import failed", || {
+        cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>"}))
+    });
+    assert!(none.is_none());
+}
+
+#[test]
+fn open_and_save_report_format_conversion_errors() {
+    let doc = wordcraft_doc::Document::from_text("hello");
+    wordcraft_formats::with_shared_conversion_error("bridge down", || {
+        for (name, bytes) in [("a.html", b"<p>hello</p>" as &[u8]), ("a.md", b"# hello"), ("a.tex", b"hello")] {
+            let err = crate::io::open_bytes(name, bytes).unwrap_err();
+            assert!(err.contains("bridge down"), "{name}: {err}");
+        }
+        for name in ["a.html", "a.md", "a.tex", "a.rtf"] {
+            let err = crate::io::save_bytes(name, &doc).unwrap_err();
+            assert!(err.contains("bridge down"), "{name}: {err}");
+        }
+    });
+}
