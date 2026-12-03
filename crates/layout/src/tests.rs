@@ -8896,6 +8896,73 @@ fn moved_kept_paragraph_lays_out_no_space_before_under_an_object_at_its_top() {
     assert!((top - bottom).abs() < 0.01, "the first line {top} starts at the rule's bottom {bottom}, with no space before laid out above it");
 }
 
+/// #8614: when a side-wrapping object pushes the first line down before it is placed, the
+/// space-before Top-and-Bottom band must stay anchored to the first line's original top (0), not
+/// shift down with `self.top` into the paragraph's area and re-apply `space_before` below a
+/// Top-and-Bottom object ending there.
+#[test]
+fn side_wrapping_push_does_not_shift_space_before_band_into_para_area() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const BEFORE: f32 = 12.0;
+
+    let build = |with_top_bottom: bool| {
+        let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+        for block in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+                p.props.space_before = Some(0.0);
+                p.props.space_after = Some(0.0);
+                p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+            }
+        }
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+            p.props.space_before = Some(BEFORE);
+        }
+        let plain = lay(&d);
+        let top_of = |l: &DocLayout, block: u32| {
+            l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let anchor_y = top_of(&plain, 0);
+        let probe_y = top_of(&plain, 1);
+
+        // Full-width side-wrapping object starting at the probe's original top and extending 30 pt
+        // down, pushing the probe's first line to probe_y + 30.
+        let side = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y - anchor_y, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(500.0, 30.0, side), &Default::default()).unwrap();
+
+        if with_top_bottom {
+            // Top-and-Bottom object inside the side-wrapped vertical span (18..22 pt below probe_y),
+            // below the original first line [0, 14] and above the Square object's bottom (30).
+            let tb = Float {
+                wrap: Wrap::TopAndBottom,
+                h_rel: Anchor::Column,
+                v_rel: Anchor::Paragraph,
+                y: probe_y + 18.0 - anchor_y,
+                ..Default::default()
+            };
+            d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 4.0, tb), &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        top_of(&l, 1)
+    };
+
+    let plain_wrap_top = build(false);
+    let with_tb_top = build(true);
+    assert!(
+        (with_tb_top - plain_wrap_top).abs() < 0.01,
+        "probe first line {with_tb_top} must stay at plain-wrap position {plain_wrap_top} without re-applying space_before"
+    );
+}
+
 #[test]
 fn float_follows_its_paragraph_to_the_next_page() {
     crate::test_fonts();
