@@ -10,8 +10,13 @@ use super::{
 };
 use crate::colors;
 
+/// The document's own save stamps: zoom, last-modified-by, created, modified and revision.
+type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
+
 impl WordApp {
-    /// `run` for a command a mouse drag on a table sends: the view stays where it is.
+    /// Runs a command from a pointer gesture without automatically scrolling to the caret.
+    /// Table and ruler gestures and picture or shape selection use this when the pointer
+    /// already identifies the target.
     pub(crate) fn run_keep_view(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.canvas.keep_view = true;
         let r = self.run(id, params);
@@ -34,6 +39,11 @@ impl WordApp {
     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if id == "file.close"
+            && let Some(result) = self.raise_closing()
+        {
+            return Ok(result);
+        }
         // Undo and Redo act on whole steps: a SmartArt typing run still open is folded into its one step first,
         // or Undo would take back only the last keystroke of it.
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
@@ -109,6 +119,42 @@ impl WordApp {
         r
     }
 
+    /// File › Export's `copy` (#6131) writes a copy and never the document's own file. A host
+    /// page's Save writes the opened file under its own name and its flag can't say "copy", so a
+    /// copy named like the opened file would overwrite it with unsaved text; and `password`
+    /// changes the document's own later saves. Both are refused before anything is written.
+    fn copy_save(&self, id: &str, name: &str, params: &Value) -> Result<bool, String> {
+        let as_copy = params.get("copy").and_then(Value::as_bool) == Some(true);
+        if !as_copy {
+            return Ok(false);
+        }
+        let opened = self.session.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+        // Compare file names only: a copy given as a path still lands on the opened file's name.
+        let copy_name = std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+        if opened.as_deref() == Some(copy_name.as_str()) {
+            return Err("a copy can't have the same name as the open document: choose another name".into());
+        }
+        if matches!(id, "file.save" | "file.saveAs") && params.get("password").is_some_and(|pw| !pw.is_null()) {
+            return Err("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into());
+        }
+        Ok(true)
+    }
+
+    /// A copy (File › Export, #6131) writes its bytes with fresh save stamps; the document's own
+    /// are then put back, so its next Save still goes to the original file.
+    fn restore_copy_stamps(&mut self, as_copy: bool, stamps: &SaveStamps) {
+        if as_copy {
+            let (zoom, by, created, modified, revision) = stamps;
+            (
+                self.session.doc.settings.zoom,
+                self.session.doc.core.last_modified_by,
+                self.session.doc.core.created,
+                self.session.doc.core.modified,
+                self.session.doc.core.revision,
+            ) = (*zoom, by.clone(), created.clone(), modified.clone(), *revision);
+        }
+    }
+
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
@@ -148,6 +194,9 @@ impl WordApp {
             // Inspect only the suffix bytes: no full-name allocation or UTF-8 slicing.
             let has_pdf_suffix = name.as_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"));
             let name = if id == "file.exportPdf" && !has_pdf_suffix { format!("{name}.pdf") } else { name };
+            // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
+            // its name and its save stamps, as for a PDF.
+            let as_copy = self.copy_save(id, &name, &params)?;
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -167,6 +216,7 @@ impl WordApp {
                 self.session.doc.core.revision,
             );
             // A save is a save, download or not: advance the revision and modified stamp (#262).
+            // A copy carries fresh stamps too, but the document's own are put back after.
             if matches!(id, "file.save" | "file.saveAs") {
                 self.session.stamp_save();
             }
@@ -187,23 +237,26 @@ impl WordApp {
                     return Err(error);
                 }
             };
+            self.restore_copy_stamps(as_copy, &before_stamp);
             // An export is a copy, and so is a save in a format that doesn't keep everything (a
             // page image, plain text): the document itself still has unsaved changes.
-            let marked_saved = matches!(id, "file.save" | "file.saveAs") && keeps_everything(&name);
+            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
-            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> = matches!(id, "file.save" | "file.saveAs").then(|| {
-                let dirty = dirty_before;
-                Box::new(move |session: &mut wordcraft_engine::Session| {
-                    (
-                        session.doc.settings.zoom,
-                        session.doc.core.last_modified_by,
-                        session.doc.core.created,
-                        session.doc.core.modified,
-                        session.doc.core.revision,
-                    ) = before_stamp;
-                    session.dirty = dirty;
-                }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
-            });
+            // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
+            let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
+                (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
+                    let dirty = dirty_before;
+                    Box::new(move |session: &mut wordcraft_engine::Session| {
+                        (
+                            session.doc.settings.zoom,
+                            session.doc.core.last_modified_by,
+                            session.doc.core.created,
+                            session.doc.core.modified,
+                            session.doc.core.revision,
+                        ) = before_stamp;
+                        session.dirty = dirty;
+                    }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
+                });
             // Save As tells the host page the document is now this file, which it only is when the
             // save marks it saved. A Save under a name the page never sent (an untitled document,
             // an imported .doc saved as .docx) is a new file too, never an overwrite.
@@ -393,7 +446,7 @@ impl WordApp {
             self.canvas.read_first_visible = None;
         }
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
-        // A mouse drag on a table (`run_keep_view`) does the same (#1738). A caret in an empty
+        // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
         // the view follows it. Saving, exporting, printing, the document's properties and File ›
         // Options move neither the caret nor the text, so the view stays where the user is
@@ -684,7 +737,7 @@ impl WordApp {
                         }
                         None => {
                             return Some(Err(format!(
-                                "`percent` must be \"auto\" or a number from {} to {}",
+                                "`percent` must be \"auto\" or a finite number (clamped between {} and {})",
                                 theme::InterfaceSize::MIN,
                                 theme::InterfaceSize::MAX
                             )));
@@ -887,8 +940,9 @@ impl WordApp {
                 let Some(path) = p.get("path").and_then(Value::as_str) else {
                     return Some(Err("`path` must name a document on the recent list".into()));
                 };
+                let resolved = crate::prefs::expand_recent_path(path);
                 let before = self.ui.recent.len();
-                self.ui.recent.retain(|r| r != path);
+                self.ui.recent.retain(|r| r != path && r != &resolved);
                 if self.ui.recent.len() == before {
                     return Some(Err(format!("`{path}` is not on the recent list")));
                 }

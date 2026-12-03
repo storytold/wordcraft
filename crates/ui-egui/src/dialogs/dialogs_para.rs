@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use craft::behavior::{Mixed, SelectionChange, keyed};
 use craft::color_ui::ui::ColorPickerTab;
-use craft::pages::ui::table::{BorderEdges, EdgeKey, EdgeLook, EdgePicker, SampleArea};
+use craft::pages::ui::table::{BorderEdges, EdgeKey, EdgeLook, EdgePicker, EdgeSize, SampleArea};
 use craft::text::ui::DocUnit;
 use craft::text::ui::ruler::{TabAlign as UiAlign, TabLeader as UiLeader, TabStop as UiStop};
 use craft::text::ui::tabs_dialog::{MAX_STOPS, TabStopsDialog, TabStopsResult};
@@ -518,7 +518,7 @@ fn lines(ui: &mut Ui, key: &'static str, l: &mut LineForm, area: SampleArea, fil
         Stack::new().show(ui, |ui, _| {
             let mut edges = l.edges(between);
             let sample = EdgeLook::sample(area, fill.map(srgba));
-            let picker = EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut edges)).look(sample);
+            let picker = EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut edges)).look(sample).preview(EdgeSize::Sample);
             let picker = if between { picker.paragraph() } else { picker };
             picker.show(ui);
             l.take_edges(edges, between);
@@ -572,7 +572,7 @@ impl WordForm for BordersForm {
                 let mut none = BorderEdges::default();
                 let area = if self.fill_to_text { SampleArea::Text } else { SampleArea::Paragraph };
                 let sample = EdgeLook::sample(area, Rgb::parse(&self.fill).map(srgba));
-                EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut none)).look(sample).enabled(false).show(ui);
+                EdgePicker::new(word(tl!("Preview")), Bind::bound(&mut none)).look(sample).preview(EdgeSize::Sample).enabled(false).show(ui);
                 Self::apply_to(ui, &mut self.fill_to_text, word(tl!("Paragraph")), word(tl!("Text")));
             }
         }
