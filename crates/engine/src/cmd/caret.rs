@@ -124,10 +124,11 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     }
     let from = s.sel.focus.clone();
     // Equation entry and the grapheme step start at the same visible edge.
-    let edge = logical_edge(s, &from, is_left);
+    let hidden = s.layout_hides_deleted(from.story);
+    let edge = logical_edge(s, &from, is_left, hidden);
     if !ext
         && !s.math_left
-        && let Some(r) = into_equation(s, &from, edge, is_left)
+        && let Some(r) = into_equation(s, &from, edge, is_left, hidden)
     {
         return r;
     }
@@ -141,10 +142,10 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
 /// left, as in Word (#4138). Leaving it puts the caret on the far side, so the same arrow then
 /// moves on instead of going back in. A caret.left/right that itself left an equation (sent
 /// while editing one) moves on too.
-fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool) -> Option<CmdResult> {
+fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> Option<CmdResult> {
     let off = if is_left { edge.checked_sub(OBJ.len_utf8())? } else { edge };
     let para = s.doc.para_at(from)?;
-    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (!s.view.show_markup && para.props_of_char(off).del.is_some()) {
+    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (hidden.any() && hidden.hides(&s.doc, para.props_of_char(off).del)) {
         return None;
     }
     s.sel = Selection::caret(Pos { off, ..from.clone() });
@@ -182,7 +183,7 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
 
 /// The two ends of a hidden deletion share a caret position. Cross the hidden
 /// span before taking the normal grapheme step, including adjacent deletions.
-fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool) -> usize {
+fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl Fn(Option<u32>) -> bool) -> usize {
     // At a run boundary, inspect the byte on the side the caret is moving toward.
     let Some(byte) = off.checked_sub(usize::from(is_left)).filter(|&byte| byte < para.len()) else { return off };
     // Runs store lengths, so find the containing run from the nearer end of the paragraph.
@@ -197,27 +198,28 @@ fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool) -> usize {
         })
     };
     let Some((i, range)) = found else { return off };
-    if para.runs[i].props.del.is_none() {
+    if !hides(para.runs[i].props.del) {
         return off;
     }
     if is_left {
-        range.start - para.runs[..i].iter().rev().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
+        range.start - para.runs[..i].iter().rev().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
     } else {
-        range.end + para.runs[i + 1..].iter().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
+        range.end + para.runs[i + 1..].iter().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
     }
 }
 
-fn logical_edge(s: &Session, from: &Pos, is_left: bool) -> usize {
-    if !s.view.show_markup
+fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> usize {
+    if hidden.any()
         && let Some(para) = s.doc.para_at(from)
     {
-        return hidden_deletion_edge(para, from.off, is_left);
+        return hidden_deletion_edge(para, from.off, is_left, |del| hidden.hides(&s.doc, del));
     }
     from.off
 }
 
 fn logical_step(s: &Session, from: &Pos, is_left: bool) -> Pos {
-    step_from_edge(s, from, logical_edge(s, from, is_left), is_left)
+    let edge = logical_edge(s, from, is_left, s.layout_hides_deleted(from.story));
+    step_from_edge(s, from, edge, is_left)
 }
 
 fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
