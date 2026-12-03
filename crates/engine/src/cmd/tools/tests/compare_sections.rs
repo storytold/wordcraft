@@ -2933,3 +2933,61 @@ fn gained_final_header_survives_when_deleted_final_header_occupies_slot() {
     assert_eq!(rej_inline.sections()[0].1.headers.default, None);
     assert_part_live(&rej_inline, rej_inline.last_section.headers.default.unwrap(), "Old Inline Final", "occ-inline-rej");
 }
+
+/// #6276 CR4 finding 3: plain-text compare against `"Keep"` on `"Cover / empty break / Keep"`
+/// (where Cover owns an explicit header and Final inherits it) must preserve the surviving final
+/// section's effective inherited header when its deleted owner merges into it; document compare
+/// against a headerless revised DOCX must still require an explicit revised reference and delete it.
+#[test]
+fn plain_text_compare_preserves_inherited_header_when_owner_merges_into_survivor() {
+    let tmp = TempTestDir::new("wc-cmp-6276-plain-inherit");
+
+    let mut base = Document::new();
+    let h_cover = add_hf(&mut base, false, "Cover Inherited Header");
+    base.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_cover), ..Default::default() }, ..Default::default() }),
+        text_para("Keep"),
+    ];
+    // Final section inherits `h_cover` (`headers.default == None`).
+
+    // Part A: Plain-text revised input `"Keep"` preserves the inherited header across Compare,
+    // Accept All, and Reject All (both in-memory and DOCX round-tripped).
+    let mut s = Session::new(base.clone());
+    s.run("review.compare", &json!({"text": "Keep", "showIn": "new"})).unwrap();
+    let cmp_path = tmp.path("plain-inherit-cmp.docx");
+    crate::io::save_path(&cmp_path, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+    for (label, doc) in [("plain-mem", &s.doc), ("plain-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let brk_hdr = doc.sections()[0].1.headers.default.expect("cover break keeps inherited header reference");
+        assert_part_live(doc, brk_hdr, "Cover Inherited Header", label);
+    }
+
+    for (label, doc) in [("plain-acc-mem", s.doc.clone()), ("plain-acc-rt", reopened.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 1, "{label}: single surviving section");
+        assert_eq!(acc.plain_text(StoryRef::Body), "Keep", "{label}: surviving body text");
+        let hdr_id = acc.last_section.headers.default.expect("Accept All preserves inherited header on survivor");
+        assert_part_live(&acc, hdr_id, "Cover Inherited Header", label);
+    }
+
+    let rej = resolve_and_roundtrip(&tmp, "plain-rej", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rej, "plain-rej");
+    assert_eq!(rej.sections().len(), 2, "Reject All restores original two sections");
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "Cover Inherited Header", "plain-rej-0");
+    assert_eq!(rej.last_section.headers.default, None, "Reject All restores link-to-previous on final section");
+
+    // Part B: Document compare control (revised DOCX with `"Keep"` and no header) still marks the
+    // deleted owner's header deleted and strips it on Accept All.
+    let mut rev_doc = Document::new();
+    rev_doc.body = vec![text_para("Keep")];
+    let (_, rt_doc) = compare_and_roundtrip(&tmp, "doc-control", base, &rev_doc);
+    let ctrl_hdr = rt_doc.sections()[0].1.headers.default.expect("deleted owner header tracked");
+    assert_part_wholly_deleted(&rt_doc, ctrl_hdr, "doc-control-cmp");
+    let acc_doc = resolve_and_roundtrip(&tmp, "doc-control-acc", rt_doc, true);
+    assert_eq!(acc_doc.last_section.headers.default, None, "document compare strips headerless revised slot");
+    assert!(stored_hf_ids(&acc_doc).is_empty(), "document compare leaves no header part");
+}

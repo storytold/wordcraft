@@ -2123,10 +2123,15 @@ fn mark_deleted_section_parts(
                     false
                 };
                 let rev_explicit = rev_own.get(slot).copied().flatten().is_some();
+                let keep_from_deleted_owner = if plain_revised {
+                    first_survivor_after_owner && owner_merges_into_v
+                } else {
+                    first_survivor_after_owner && owner_merges_into_v && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot)
+                };
                 if owner_survived {
                     surviving_parts.insert(id);
                     false
-                } else if first_survivor_after_owner && owner_merges_into_v && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot) {
+                } else if keep_from_deleted_owner {
                     surviving_parts.insert(id);
                     true
                 } else {
