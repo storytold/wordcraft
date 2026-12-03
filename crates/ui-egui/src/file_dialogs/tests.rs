@@ -1007,7 +1007,7 @@ fn export_writes_a_copy_and_keeps_the_documents_file() {
         a.run("file.save", json!({"path": original.to_string_lossy()})).unwrap();
         a.run("text.insert", json!({"text": " edited"})).unwrap();
         let copy = dir.join(format!("copy.{ext}"));
-        a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(copy.to_string_lossy().into_owned())).unwrap();
+        a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(copy.to_string_lossy().into_owned()), None).unwrap();
         assert_eq!(saved_text(&copy), "first edited", "{ext}: the copy has the edits");
         assert_eq!(a.session.path.as_deref(), Some(original.as_path()), "{ext}: the document keeps its file");
         assert!(a.session.dirty, "{ext}: the document keeps its unsaved changes");
@@ -1027,7 +1027,7 @@ fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
     for ext in ["docx", "odt", "rtf"] {
         let revision = a.session.doc.core.revision;
         let name = format!("copy.{ext}");
-        let result = a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(name.clone())).unwrap();
+        let result = a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(name.clone()), None).unwrap();
         assert_eq!(result["downloaded"], name, "{ext}");
         let request = files.requests().pop().unwrap();
         assert_eq!(request.file_name.as_deref(), Some(name.as_str()), "{ext}");

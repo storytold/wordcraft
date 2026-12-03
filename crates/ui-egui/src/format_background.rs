@@ -14,7 +14,8 @@ use craft::ui::display::Text;
 use craft::ui::form::{Field, SliderField};
 use craft::ui::layout_components::Stack;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
+use craft::ui::style::rgba_color;
 use craft::ui::text::NumberField;
 use egui::{Color32, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use wordcraft_doc::fill::GradientKind;
@@ -24,7 +25,6 @@ use wordcraft_doc::{PagePattern, Rgb};
 use crate::WordApp;
 use crate::colors::{ColorFieldEmpty, Palette, color_field};
 use crate::dialogs::host::{DialogHooks, Settle};
-use crate::theme::Tokens;
 /// The most picture bytes the preview reads: past it the pane shows a dashed frame, like the
 /// engine's thumbnail of an oversized picture. The read stops here, so a huge selection is
 /// refused before it is held whole.
@@ -538,18 +538,14 @@ fn paint_pattern_marks(p: &egui::Painter, rect: Rect, tile: &wordcraft_doc::Patt
 /// A preset's own marks in a small square (the same pattern geometry the page draws), a click
 /// selecting it.
 fn pattern_swatch(ui: &mut Ui, preset: &str, fore: Rgb, back: Rgb, on: bool) -> egui::Response {
-    let t = Tokens::get(ui.ctx());
+    let env = Env::of(ui);
+    let (accent, border) = (rgba_color(env.tokens.color.accent.solid), rgba_color(env.tokens.color.line.border));
     let (r, resp) = ui.allocate_exact_size(vec2(34.0, 30.0), Sense::click());
     let tile = PagePattern { preset: preset.into(), fore, back, transparency: 0.0 };
     ui.painter().rect_filled(r.shrink(2.0), 2.0, crate::theme::c32(back));
     let inner = r.shrink(3.0);
     paint_pattern_marks(ui.painter(), inner, &tile.tile(), 10.0, crate::theme::c32(fore));
-    ui.painter().rect_stroke(
-        r.shrink(2.0),
-        2.0,
-        Stroke::new(if on { 2.0 } else { 1.0 }, if on { t.accent } else { t.border }),
-        egui::StrokeKind::Inside,
-    );
+    ui.painter().rect_stroke(r.shrink(2.0), 2.0, Stroke::new(if on { 2.0 } else { 1.0 }, if on { accent } else { border }), egui::StrokeKind::Inside);
     // One translation serves the screen reader and the hover text, so a non-English interface
     // does not announce English preset names.
     let name = tl!(wordcraft_doc::PATTERN_PRESETS.iter().find(|p| p.name == preset).map_or(preset, |p| p.label));
@@ -559,13 +555,14 @@ fn pattern_swatch(ui: &mut Ui, preset: &str, fore: Rgb, back: Rgb, on: bool) -> 
 
 /// A small page showing the draft fill behind a few lines of text.
 fn preview(app: &WordApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
+    let env = Env::of(ui);
+    let (shadow, edge) = (rgba_color(env.tokens.color.surface.shadow), rgba_color(env.tokens.color.line.frame));
     let (pw, ph) = app.session.doc.sections().first().map(|(_, s)| (s.page_w, s.page_h)).unwrap_or((612.0, 792.0));
     let w = (ui.available_width() - 8.0).clamp(120.0, 240.0);
     let h = (w * ph.max(1.0) / pw.max(1.0)).clamp(80.0, 180.0);
     let (page, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(page.translate(vec2(0.0, 2.0)).expand(1.5), 1.0, t.page_shadow);
+    painter.rect_filled(page.translate(vec2(0.0, 2.0)).expand(1.5), 1.0, shadow);
     painter.rect_filled(page, 0.0, Color32::WHITE);
     let body = page.shrink2(vec2(page.width() * 0.09, page.height() * 0.08));
     paint_draft_fill(app, ui, painter, body);
@@ -586,7 +583,7 @@ fn preview(app: &WordApp, ui: &mut Ui) {
         y += 8.0;
         i += 1;
     }
-    painter.rect_stroke(page, 0.0, Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
+    painter.rect_stroke(page, 0.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     resp.on_hover_text(tl!("Preview"));
 }
 
@@ -745,7 +742,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
         .or_else(|| data_key.clone())
         .or_else(|| media.as_ref().map(|m| format!("media:{doc_id}:{m}:{}", app.session.doc.media.get(m).map_or(0, |b| b.len()))));
     let Some(key) = key else {
-        dashed_frame(p, rect, Tokens::get(ui.ctx()).border_strong);
+        dashed_frame(p, rect, rgba_color(Env::of(ui).tokens.color.line.frame));
         return;
     };
     let tex_id = Id::unique(("formatBackground.picture", &key));
@@ -784,7 +781,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
         }
     };
     let Some(tex) = tex else {
-        dashed_frame(p, rect, Tokens::get(ui.ctx()).border_strong);
+        dashed_frame(p, rect, rgba_color(Env::of(ui).tokens.color.line.frame));
         return;
     };
     p.rect_filled(rect, 0.0, Color32::WHITE);
