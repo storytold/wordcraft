@@ -271,7 +271,7 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                     let _ = Divider::vertical().show(ui);
                     // #6068: clear direct character formatting, keeping the style and numbering.
                     let clear = Button::command(CommandRef::new("format.resetChar"))
-                        .icon(crate::icons::id("clear"))
+                        .icon(crate::icons::spec("clear"))
                         .tooltip(tl!("Reset Character Formatting").to_string())
                         .show(ui);
                     preview_on_hover(app, clear.hover, clear.response.enabled(), "format.resetChar", json!({}), preview);
