@@ -264,6 +264,10 @@ struct Picture {
 
 struct Collector {
     glyphs: Vec<TextGlyph>,
+    /// Each filled glyph's index by its text and position (hundredths of a point), so the
+    /// stroke pass of fill-and-stroke text finds it: the interpreter fills a whole
+    /// text-showing operation before stroking it.
+    filled: HashMap<(String, i64, i64), usize>,
     pictures: Vec<Picture>,
     fonts: HashMap<u128, Arc<CharProps>>,
     pixels: u64,
@@ -313,6 +317,7 @@ impl Collector {
     fn new(pixels: u64, previous_images: usize, max_text_bytes: usize) -> Self {
         Self {
             glyphs: Vec::new(),
+            filled: HashMap::new(),
             pictures: Vec::new(),
             fonts: HashMap::new(),
             pixels,
@@ -362,14 +367,13 @@ impl Device<'_> for Collector {
         if text.is_empty() {
             return;
         }
-        // Fill+stroke draws one glyph twice; stroke-only text must still be editable.
+        // Fill+stroke draws one glyph twice, the whole operation filled before it is stroked;
+        // stroke-only text must still be editable.
+        let key = (text.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
         if matches!(mode, GlyphDrawMode::Stroke(_))
-            && let Some(last) = self.glyphs.last_mut()
-            && last.text == text
-            && (last.x - x).abs() < 0.01
-            && (last.y - y).abs() < 0.01
+            && let Some(filled) = self.filled.remove(&key).and_then(|i| self.glyphs.get_mut(i))
         {
-            Arc::make_mut(&mut last.font).bold = Some(true);
+            Arc::make_mut(&mut filled.font).bold = Some(true);
             return;
         }
         if self.text_bytes + text.len() > self.max_text_bytes {
@@ -400,6 +404,9 @@ impl Device<'_> for Collector {
             (Arc::new(CharProps::default()), 500.0)
         };
         let end = (t * Point::new(advance, 0.0)).x;
+        if matches!(mode, GlyphDrawMode::Fill) {
+            self.filled.insert(key, self.glyphs.len());
+        }
         self.glyphs.push(TextGlyph { text, x, y, end, size, font, color: text_color(paint) });
     }
 
