@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft::keymap::Overrides;
+use craft::ui::runtime::commands::CommandSet as _;
 use craft::ui::runtime::commands::{
     AppCatalog, Binding, CommandDef, CommandInput, CommandRef, CommandState, CommandStates, FireSource, Scope, TypingRule,
 };
@@ -139,6 +140,19 @@ fn gate_registered(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
     (reason.is_none(), reason)
 }
 
+/// The framework edit commands the app's engine commands of the same id run through: the linked set owns their
+/// definition, the engine owns their chords.
+const LINKED_EDIT: [craft::ui::runtime::commands::EditCommands; 5] = {
+    use craft::ui::runtime::commands::EditCommands::{Copy, Cut, Paste, Redo, Undo};
+    [Cut, Copy, Paste, Undo, Redo]
+};
+
+/// The English parts of a registry `location` (`Home › Font`, split as `i18n::location` does); `None` for no place.
+pub(crate) fn location_path(location: &str) -> Option<Vec<&str>> {
+    let path: Vec<&str> = location.split(" › ").filter(|part| !part.is_empty()).collect();
+    (!path.is_empty()).then_some(path)
+}
+
 impl WordApp {
     /// The app's commands as the keymap knows them: every engine command with its default
     /// chords, then the interface commands. The interface commands come last because a tie in the
@@ -171,8 +185,15 @@ impl WordApp {
                 }
                 defs.push(def);
             }
-            for spec in registry.all().iter().filter(|spec| seen.insert(spec.id)) {
+            // The framework's edit set defines Cut, Copy, Paste, Undo and Redo: a catalog def for them is shadowed (and
+            // warned about), so their chords go in as the set's replaced defaults (the `LINKED_EDIT` fold below).
+            for spec in registry.all().iter().filter(|spec| seen.insert(spec.id) && !LINKED_EDIT.iter().any(|c| c.id() == spec.id)) {
                 let mut def = CommandDef::new(CommandRef::new(spec.id), tl!(spec.label), Scope::app());
+                // Its ribbon place is its menu path, in English: Customize Keyboard files it under the tab by name,
+                // and the framework translates each segment where it shows it.
+                if let Some(path) = location_path(spec.location) {
+                    def = def.with_path(path.into_iter().map(str::to_owned).collect());
+                }
                 for binding in default_bindings(spec.shortcut) {
                     def = def.with_default(binding);
                 }
@@ -191,6 +212,8 @@ impl WordApp {
                 interface(CommandRef::new("ui.collapseRibbon"), "Collapse the Ribbon", "Mod+Alt+R");
             }
             interface(CommandRef::new("ui.resetInterfaceSize"), "Reset Interface Size", "Mod+Shift+0");
+            // The File keytips fire it (one badge per page); without an entry it shows its id as its label.
+            defs.push(CommandDef::new(CommandRef::new("ui.backstage"), tl!("File"), Scope::app()));
             for (id, label) in GATED_UI_COMMANDS {
                 defs.push(CommandDef::new(CommandRef::new(*id), tl!(*label), Scope::app()));
             }
@@ -204,6 +227,10 @@ impl WordApp {
             match AppCatalog::new(defs, generation) {
                 Ok(catalog) => {
                     let catalog = catalog.typing_rule(TypingRule::PlainKeysWait);
+                    let catalog = LINKED_EDIT.iter().fold(catalog, |catalog, command| {
+                        let chords = registry.get(command.id()).map(|spec| default_bindings(spec.shortcut).collect()).unwrap_or_default();
+                        catalog.replace_defaults(command.id(), chords)
+                    });
                     self.command_catalog = Some((registry, with_word_chords(catalog)));
                 }
                 Err(error) => {
@@ -321,13 +348,18 @@ impl WordApp {
             let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
             let from_key = fired.source == FireSource::Key;
 
-            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, params) } else { (id, params) };
+            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
+            if from_key && id != "edit.pasteFormat" {
+                self.canvas.ignore_next_paste = false;
+                self.canvas.paste_wait_since = None;
+            }
             // An Undo or Redo that is not a focused field's own edit (S-L187 sends that one to the
             // field) first takes back the gesture under way and every running one (S-L364).
             if matches!(id, "edit.undo" | "edit.redo") {
                 let mut host = std::mem::take(&mut self.edits);
                 host.before_undo(ctx, self);
                 self.edits = host;
+                self.edits_gesture = None;
             }
             let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
             if from_key && result.is_ok() {
@@ -340,25 +372,34 @@ impl WordApp {
                 self.canvas.focus_page(ctx);
             }
         }
+        self.canvas.paste_event_consumed_same_frame = false;
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format
     /// Painter) picked up; with none picked up it pastes the clipboard as text only, as Word for
     /// Windows does (#1537, #4943). Another key bound to Paste Formatting only pastes formatting.
-    /// The framework fires one command per chord, so nothing waits for a browser paste event.
-    fn paste_format_command(&self, ctx: &egui::Context, params: Value) -> (&'static str, Value) {
+    /// On platforms where a browser paste event follows Mod+Shift+V, pasting formatting arms
+    /// `ignore_next_paste` so that paired paste event is dropped.
+    fn paste_format_command(&mut self, ctx: &egui::Context, fired_mods: craft::keymap::Mods, params: Value) -> (&'static str, Value) {
         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
-        // The command runs a pass after its press, when a quick tap's modifiers are already up: with none held the fire
-        // is Mod+Shift+V's while that chord is still the command's.
-        let mods = ctx.input(|i| i.modifiers);
-        let chord = if mods.any() {
-            mods.command && mods.shift && !mods.alt
+        // `fired.mods` carries the chord's modifiers across every OS window, even after a quick
+        // tap releases the physical keys before `run_fired` runs.
+        let platform = if craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac {
+            craft::keymap::Platform::Mac
         } else {
-            let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-            craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
-                .iter()
-                .any(|binding| Some(binding.trigger.chord) == default)
+            craft::keymap::Platform::Windows
         };
+        let eff = fired_mods.effective(platform);
+        let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
+        let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
+        let chord = mod_shift
+            && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
+                .iter()
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+        if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
+            self.canvas.ignore_next_paste = true;
+            self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
+        }
         if !formatting && chord { ("edit.pasteText", json!({})) } else { ("edit.pasteFormat", params) }
     }
 }
@@ -397,11 +438,13 @@ mod tests {
         app.run_fired(&ctx, &output);
         let after_undo = app.session.undo_depth();
         assert_eq!(after_undo + 1, before, "the gesture left no step, and Undo took the one from before it");
+        assert!(app.edits_gesture.is_none(), "Undo clears running edit gesture state");
 
         let mut end = EditEvents::new();
         end.push(EditEvent::commit(id, Mixed::Same(11.0_f32), 20.0_f32));
         crate::undo_marks::apply_edits(&mut app, end, apply);
         assert_eq!(app.session.undo_depth(), after_undo, "the late Commit of the taken-back gesture adds no step");
+        assert!(app.edits_gesture.is_none());
     }
 
     /// #7310: unimplemented Word feature catalog commands publish a disabled state so ribbon

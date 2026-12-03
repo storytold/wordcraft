@@ -20,6 +20,8 @@ mod build_flavor;
 mod control_server;
 mod default_apps;
 mod launch_profile;
+#[cfg(target_os = "macos")]
+mod native_menu;
 mod nightly_session;
 mod prefs;
 mod process_identity;
@@ -54,6 +56,8 @@ use wordcraft_ui_egui::{Services, WordApp, prefs::Prefs};
 /// exit, the print spool it waits for at exit and the control server it stops at exit.
 struct App {
     app: WordApp,
+    #[cfg(target_os = "macos")]
+    native_menu: Option<craft::menu::NativeMenu>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
@@ -71,10 +75,22 @@ struct App {
 }
 
 impl App {
+    fn before_input(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.native_menu {
+            menu.poll(ctx);
+        }
+        embed::before_input(ctx, |out| self.app.frame_input(out));
+    }
+
     /// One frame's logic: what the OS asked, the app, its file dialogs, then the root window's close
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.app.logic(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.native_menu {
+            native_menu::update(menu, &mut self.app, ctx);
+        }
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
         // A quit that waits for nothing (the documents are answered for) closes the root window.
         if self.app.quit_requested && !self.app.printing.busy() {
@@ -123,7 +139,7 @@ impl eframe::App for App {
         if !files.is_empty() {
             self.drops.dropped(files);
         }
-        embed::before_input(ctx, |out| self.app.frame_input(out));
+        self.before_input(ctx);
     }
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.logic_pass(ctx, Some(frame));
@@ -399,34 +415,40 @@ fn report_launch_profile_error(error: &str) {
 
 /// Select the immutable launch profile before any startup service or side effect.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
-    // The trusted Launcher protocol is decided before logging, crash handling, the update helper,
+    // The launch profile is decided before logging, crash handling, the update helper,
     // fonts, preferences or the settings folder.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    // Plain `--version`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`: answered before root validation, process identity, IPC or any window.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv))
-    {
+    // Plain `--version` / `-V` on nightly: answered before root resolution, validation,
+    // process identity, IPC or any window.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         let line = build_flavor::version(build_flavor::COMPILED, env!("WORDCRAFT_BUILT_VERSION"));
         let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| launch_profile::prepare(launch, launch_profile::validate_root))
+    let had_separator = launch_profile::had_launcher_separator(&argv);
+    let early = craft_nightly::prepare_launch(build_flavor::COMPILED, &profile_root::spec(), argv, &craft_nightly::StartupOptions::new())
         .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
+            report_launch_profile_error(&error.to_string());
             std::process::exit(2)
         });
+    // Launcher `--launch-profile nightly-v1 --profile-root <dir> [--] --version` / `-V`:
+    // `craft_nightly::prepare_launch` skips root validation and profile installation for
+    // version queries, so answer and exit before any startup side effect.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        let line = build_flavor::version(build_flavor::COMPILED, env!("WORDCRAFT_BUILT_VERSION"));
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
+        return None;
+    }
+    if let Err(error) = initialize_nightly_process_identity() {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2);
+    }
     let identity = if early.profile.is_nightly() {
         wordcraft_ui_egui::os_window::LaunchIdentity::NightlyV1
     } else {
         wordcraft_ui_egui::os_window::LaunchIdentity::Stable
     };
-    if let Err(error) = launch_profile::install(early.profile).and_then(|()| wordcraft_ui_egui::os_window::select_identity(identity)) {
+    if let Err(error) = wordcraft_ui_egui::os_window::select_identity(identity) {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
@@ -438,7 +460,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
-    Some(early.args)
+    Some(launch_profile::passthrough_args(early.passthrough_args, had_separator))
 }
 
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
@@ -470,6 +492,9 @@ fn main() -> eframe::Result {
     let updates_unsafe = start_over_failed.is_some();
     #[cfg(not(target_os = "linux"))]
     let updates_unsafe = false;
+    // Before any thread or logger starts: re-exec on Linux glibc with MALLOC_TRIM_THRESHOLD_
+    // fixed so large freed document/render buffers return to the OS.
+    wordcraft_engine::malloc_tuning::apply();
     // First, so the panic hook (set once, by this call; the later one only gives it the crash-log
     // folder) and every start-up warning are recorded.
     let logger = logs::install(LogNames::new("wordcraft"));
@@ -723,6 +748,15 @@ fn main() -> eframe::Result {
             }
             let spool = Spool::new(host.jobs_shared().clone());
             let mut app = WordApp::new(session, services(spool.clone(), intake, nightly)).with_host(host).with_settings(settings.clone());
+            // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
+            if let Some(state) = &cc.wgpu_render_state {
+                let info = state.adapter.get_info();
+                let software = info.device_type == eframe::wgpu::DeviceType::Cpu;
+                if software {
+                    log::warn!("graphics: drawing in software on {} ({:?}): animations that follow the system are off", info.name, info.backend);
+                }
+                app.set_software_drawing(software);
+            }
             // PLAN: writer note 9 puts `with_settings` after `with_control`; it comes first here because
             // the region check below reads the saved region the settings apply.
             if std::env::var("WORDCRAFT_FILE_DIALOG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("builtin")) {
@@ -798,6 +832,8 @@ fn main() -> eframe::Result {
                 noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             Ok(Box::new(App {
+                #[cfg(target_os = "macos")]
+                native_menu: native_menu::install(&ctx, &app),
                 app,
                 panels,
                 drops,
@@ -1014,14 +1050,29 @@ mod smoke {
             let drops = intake.sender();
             let session = Session::new(wordcraft_doc::Document::new());
             let app = WordApp::new(session, services(spool.clone(), intake, false)).with_host(host).with_settings(settings.clone());
-            Run { app: App { app, panels, drops, settings, spool, control: None, exit: None }, frames, ctx, sender }
+            Run {
+                app: App {
+                    #[cfg(target_os = "macos")]
+                    native_menu: None,
+                    app,
+                    panels,
+                    drops,
+                    settings,
+                    spool,
+                    control: None,
+                    exit: None,
+                },
+                frames,
+                ctx,
+                sender,
+            }
         }
 
         /// One frame as eframe runs it: the input hook once, the logic once, the UI per pass.
         /// Returns whether the frame sent a close command.
         fn step(&mut self, events: Vec<egui::Event>) -> bool {
             let Run { app, frames, ctx, .. } = self;
-            embed::before_input(ctx, |out| app.app.frame_input(out));
+            app.before_input(ctx);
             let mut first = true;
             frames.frame_without_input(events, |ui| {
                 if std::mem::take(&mut first) {
@@ -1044,7 +1095,7 @@ mod smoke {
         /// cancelling the close.
         fn close_request_is_let_through(&mut self) -> bool {
             let Run { app, ctx, .. } = self;
-            embed::before_input(ctx, |out| app.app.frame_input(out));
+            app.before_input(ctx);
             let mut input =
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0))), ..Default::default() };
             input.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
@@ -1118,6 +1169,47 @@ mod smoke {
             assert!(closed, "Don't Save lets the close through");
         }
     }
+
+    /// A native menu selection reaches the hosted About dialog, including its credits, and Escape
+    /// dismisses it without changing the document. The fake backend supplies the OS selection.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_about_shows_credits_and_closes_with_escape() {
+        use craft::menu::{Backend, Dispatch, Event, ItemRole, MenuBar, NativeMenu};
+
+        struct Selection(Vec<Event>);
+        impl Backend for Selection {
+            fn sync(&mut self, _: &MenuBar) {}
+            fn attach(&mut self, _: Dispatch) {}
+            fn drain(&mut self) -> Vec<Event> {
+                std::mem::take(&mut self.0)
+            }
+        }
+
+        let mut run = Run::new();
+        run.app.app.start_screen();
+        run.settle();
+        let before = run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        let layout = native_menu::layout(&str::to_owned);
+        let about = layout.bar.items().into_iter().find(|item| item.role == Some(ItemRole::About)).unwrap().command.clone();
+        run.app.native_menu = Some(NativeMenu::new(Box::new(Selection(vec![Event::Click(about)]))));
+        run.settle();
+        assert!(run.app.app.dialog_host_mut().shows_modal());
+        let tree = run.frames.tree();
+        for label in ["WordCraft", "Contributors", "Models", "Language data"] {
+            assert!(tree.keys().into_iter().any(|key| craft::ui::testing::access::name(&tree, key) == Some(label)), "About exposes {label}");
+        }
+        run.step(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        run.settle();
+        assert!(run.app.app.dialog_host_mut().is_empty(), "Escape dismisses About");
+        assert_eq!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), before);
+    }
 }
 
 #[cfg(test)]
@@ -1125,14 +1217,22 @@ mod command_line_tests {
     use super::{documents_to_open, split_at_delimiter};
 
     /// The argv the Launcher starts a nightly with, as `prepare_launch` hands it on. The root is the one this
-    /// platform would pass: `/nightly-data/...` has no drive prefix, so on Windows `parse` rightly refuses it.
+    /// platform would pass: `/nightly-data/...` has no drive prefix, so on Windows validation rightly refuses it.
     fn launcher_argv(tail: &[&str]) -> Vec<String> {
         let mut argv: Vec<std::ffi::OsString> = ["--launch-profile", "nightly-v1", "--profile-root", super::launch_profile::launcher_root(), "--"]
             .iter()
             .map(std::ffi::OsString::from)
             .collect();
         argv.extend(tail.iter().map(std::ffi::OsString::from));
-        super::launch_profile::parse(argv).unwrap().args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        let had_separator = super::launch_profile::had_launcher_separator(&argv);
+        let launch = craft_nightly::parse_startup(
+            crate::build_flavor::BuildFlavor::NightlyV1,
+            &crate::profile_root::spec(),
+            argv,
+            &craft_nightly::StartupOptions::new(),
+        )
+        .unwrap();
+        super::launch_profile::passthrough_args(launch.passthrough_args, had_separator).iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]

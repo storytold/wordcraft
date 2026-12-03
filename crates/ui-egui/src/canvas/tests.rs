@@ -17,6 +17,47 @@ fn rest_for_tip(h: &mut H) {
 mod markup;
 mod overlays;
 
+/// A double-click in the body while editing a header closes the header and ends the gesture.
+#[test]
+fn double_clicking_body_while_editing_header_clears_drag_state() {
+    use egui::{Event, PointerButton};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    app.run("insert.header", json!({"text": "Header text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let caret = h.state_mut().session.layout().caret(&Pos::body(0, 0)).expect("body text caret");
+    let at = page_to_screen(h.state_mut(), caret.page, caret.x as f32, caret.top + caret.height * 0.5).expect("body text is on screen");
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.event(Event::PointerMoved(at));
+    for click in 0..2 {
+        h.event(button(true));
+        h.app_frame();
+        if click == 1 {
+            assert!(h.state().canvas.dragging, "the second press starts the gesture");
+            assert!(h.state().canvas.unit_drag.is_none(), "the header switch disables word dragging");
+        }
+        h.event(button(false));
+        h.app_frame();
+        if click == 0 {
+            h.app_frame();
+        }
+    }
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "the double-click closes the header");
+    assert!(!h.state().canvas.dragging, "the press/release gesture has ended");
+    assert!(h.state().canvas.column_drag.is_none(), "column drag state has ended");
+    assert!(h.state().canvas.unit_drag.is_none(), "unit drag state has ended");
+}
+
 /// #3931: while Insert › Table's grid asks for a preview the page is laid out with that
 /// table; the document, its revision and undo history stay as they were, and without a
 /// request the page is the document's own again.
@@ -34,6 +75,23 @@ fn the_page_shows_the_table_the_grid_previews() {
     app.canvas.table_preview = Some((2, 3));
     assert!(std::sync::Arc::ptr_eq(&again, &shown_layout(&mut app)), "a still pointer reuses the preview");
     assert_eq!(cells(&shown_layout(&mut app)), 0, "no request: the document's own page");
+}
+
+#[test]
+fn cached_page_bodies_reuses_buffer_for_same_layout_and_rebuilds_on_change() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+    let layout_a = app.session.layout();
+    let first = app.canvas.cached_page_bodies(&layout_a);
+    let second = app.canvas.cached_page_bodies(&layout_a);
+    assert!(std::rc::Rc::ptr_eq(&first, &second), "same DocLayout reuses cached bodies Rc");
+    assert_eq!(first.len(), layout_a.pages.len());
+
+    app.run("insert.header", json!({"text": "Header marker."})).unwrap();
+    let layout_b = app.session.layout();
+    assert!(!Arc::ptr_eq(&layout_a, &layout_b));
+    let third = app.canvas.cached_page_bodies(&layout_b);
+    assert!(!std::rc::Rc::ptr_eq(&first, &third), "new DocLayout rebuilds cached bodies");
+    assert_eq!(third.len(), layout_b.pages.len());
 }
 
 /// #3931 review: the preview's pages are drawn from the copy they were laid out from. The
@@ -251,6 +309,48 @@ fn drawing_over_the_pages_follows_the_read_mode_page_color() {
     a.run("view.printLayout", json!({})).unwrap();
     assert!(!dark_page(&a));
     assert_eq!(blank(&a), Rgb::WHITE, "the paper under the raster, not the page color");
+}
+
+/// #8019: at 1440 x 900 Read Mode lays out several narrow columns (v0.19.1: 4), not the two the body
+/// text's measure gave after the port.
+#[test]
+fn read_mode_lays_out_several_columns_at_1440() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello WordCraft")), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    let px = ReadingView::screen_scale(1.0) * h.state().session.view.read_width;
+    assert!(px > 0.0 && 4.0 * px < 1440.0, "columns {px} px wide: four do not fit");
+}
+
+/// #8019: the page-turn row (position and Edit Document) sits in the bottom-right quadrant, as in v0.19.1,
+/// not at the bottom left where craft's row starts.
+#[test]
+fn read_mode_pager_is_at_the_bottom_right() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello WordCraft")), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    for label in ["Edit Document", "1 / 1"] {
+        let r = h.get_all_by_label(label).last().unwrap().rect();
+        assert!(r.center().x > screen.center().x && r.center().y > screen.center().y, "{label} at {r:?}: not bottom right");
+    }
 }
 
 /// #299: the caret's colour is worked out only when the caret is drawn: with text selected
@@ -614,6 +714,67 @@ fn an_armed_format_painter_changes_the_pointer() {
     h.state_mut().run("edit.formatPainter", json!({})).unwrap();
     let bar = cursor_after(&mut h, None, over_bar);
     assert!(matches!(bar, None | Some(Cursor::System(CursorIcon::Default))), "the selection bar keeps its arrow: {bar:?}");
+}
+
+/// The text pointer shows over the paper only: the grey beside a page keeps the arrow.
+#[test]
+fn the_text_pointer_stays_off_the_grey_around_the_page() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.step();
+    }
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, 4)).expect("caret");
+    let y = c.top + c.height / 2.0;
+    let on_page = page_to_screen(h.state_mut(), c.page, c.x, y).expect("on screen");
+    let beside = page_to_screen(h.state_mut(), c.page, -40.0, y).expect("on screen");
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "text pointer on the paper");
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow on the grey beside the page");
+
+    // A drag that starts on the page retains its text pointer after moving off it.
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: on_page, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "a drag that began on the page keeps its text pointer");
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+
+    // A drag that begins in the grey area must not inherit the text cursor merely because the
+    // canvas response is dragged. Keep the pointer off the page for the whole drag.
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    let further_beside = beside + egui::vec2(20.0, 0.0);
+    h.event(egui::Event::PointerMoved(further_beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow during a drag that began in the grey area");
+    h.event(egui::Event::PointerButton { pos: further_beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+
+    // A press on the page and a move onto the grey that arrive in one frame: the press decides.
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: on_page, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "press and move in one frame keep the text pointer");
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
 }
 
 /// #4410: with the Format Painter armed, a double-click on a word paints that word, and the
@@ -2318,4 +2479,321 @@ fn a_linked_text_box_shows_and_follows_its_link_from_inside() {
     let s = &h.state().session;
     let (start, _) = wordcraft_engine::cmd::insert::bookmark_range(&s.doc, "Spot").unwrap();
     assert!(s.sel.is_collapsed() && s.sel.focus == start, "the caret went to the bookmark: {:?}", s.sel);
+}
+
+/// Unit-level checks for #7742 (`hostile_numbers_are_ignored` logic): invalid `ScrollSpeed`
+/// codes, non-finite framework wheel/ease inputs, out-of-range `view.zoom` commands, and
+/// `sync_view_state` recovery from non-finite `session.view.zoom`.
+#[test]
+fn hostile_scroll_and_zoom_logic_is_ignored() {
+    use crate::scroll::ScrollSpeed;
+    use craft::behavior::{Wheel, WheelEase, WheelPhase, WheelUnit};
+    use craft::keymap::{Mods, Platform};
+    use craft::ui::canvas::{NavigationOptions, WheelInput, WheelNavigation};
+    use egui::Vec2;
+
+    for bad in ["", "warp", "NaN", "infinity"] {
+        assert_eq!(ScrollSpeed::from_code(bad), None);
+        assert_eq!(ScrollSpeed::from(bad.to_string()), ScrollSpeed::Normal);
+    }
+    for speed in ScrollSpeed::ALL {
+        assert!(speed.wheel_factor().is_finite() && speed.wheel_factor() > 0.0);
+        assert!(speed.touchpad_factor().is_finite() && speed.touchpad_factor() > 0.0);
+    }
+
+    let mut nav_wheel = WheelNavigation::default();
+    let opts = NavigationOptions::default();
+    let wheel_input = |scroll: Vec2, zoom: f32| {
+        WheelInput::of(&Wheel::new(scroll, Mods::NONE, WheelUnit::Point, WheelPhase::Move).zoom(zoom), 16.0, Platform::current())
+    };
+    assert!(nav_wheel.classify(wheel_input(Vec2::new(f32::NAN, f32::INFINITY), 1.0), &opts).is_none());
+    assert!(nav_wheel.classify(wheel_input(Vec2::new(0.0, f32::NEG_INFINITY), 1.0), &opts).is_none());
+    for bad_zoom in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+        assert!(nav_wheel.classify(wheel_input(Vec2::ZERO, bad_zoom), &opts).is_none());
+    }
+
+    let mut ease = WheelEase::default();
+    ease.feed(Vec2::new(f32::NAN, f32::INFINITY), 1.0);
+    ease.feed(Vec2::new(0.0, -30.0), f64::NAN);
+    assert!(!ease.owes());
+    ease.feed(Vec2::new(0.0, -30.0), 1.0);
+    assert_eq!(ease.step(f64::NAN), Vec2::ZERO);
+    assert!(!ease.owes());
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    for bad_cmd in [json!({"value": -10.0}), json!({"value": 1e30}), json!({"value": "warp"})] {
+        assert!(app.run("view.zoom", bad_cmd).is_err());
+    }
+
+    let mut state = PageViewState::default();
+    state.zoom = 1.5;
+    for bad_zoom in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        app.session.view.zoom = bad_zoom;
+        sync_view_state(&app, &mut state);
+        assert_eq!(state.zoom, 1.0, "non-finite session zoom {bad_zoom:?} falls back to 1.0");
+    }
+    app.session.view.zoom = 1.25;
+    sync_view_state(&app, &mut state);
+    assert_eq!(state.zoom, 1.25);
+}
+
+/// Restored from pre-#7101 `scroll::tests::hostile_numbers_are_ignored` (#7317) against the
+/// post-#7101 `ScrollSpeed` + `PageView` canvas wheel/zoom pipeline: hostile zoom/rotation
+/// events, extreme finite wheel deltas, and non-finite view state are ignored or bounded
+/// without poisoning `offset` or `zoom`.
+#[test]
+fn hostile_numbers_are_ignored() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, Vec2};
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Page text"})).unwrap();
+    a.run("layout.break", json!({"kind": "page"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| a);
+    h.run_steps(2);
+
+    let at = h.state().canvas.shown.rect.center();
+    let wheel = |unit, delta, modifiers, source| Event::MouseWheel { unit, delta, phase: TouchPhase::Move, modifiers, source };
+    let finite_view = |app: &WordApp| {
+        let v = &app.canvas.view;
+        v.offset.0.is_finite() && v.offset.1.is_finite() && v.zoom.is_finite() && v.zoom > 0.0 && app.session.view.zoom.is_finite()
+    };
+
+    let start_offset = h.state().canvas.view.offset;
+    let start_zoom = h.state().canvas.view.zoom;
+
+    // Hostile zoom and rotation events over the canvas are ignored.
+    h.event(Event::PointerMoved(at));
+    for bad in [
+        Event::Zoom(f32::NAN),
+        Event::Zoom(f32::INFINITY),
+        Event::Zoom(0.0),
+        Event::Zoom(-1.0),
+        Event::Rotate(f32::NAN),
+        Event::Rotate(f32::INFINITY),
+    ] {
+        h.event(bad);
+    }
+    h.run_steps(1);
+    assert!(finite_view(h.state()));
+    assert_eq!(h.state().canvas.view.offset, start_offset);
+    assert_eq!(h.state().canvas.view.zoom, start_zoom);
+
+    // Normal touchpad input scrolls down cleanly after hostile events.
+    h.event(wheel(MouseWheelUnit::Point, Vec2::new(0.0, -30.0), Modifiers::NONE, MouseWheelSource::Trackpad));
+    h.run_steps(1);
+    let scrolled_offset = h.state().canvas.view.offset;
+    assert!(scrolled_offset.1 > start_offset.1, "normal wheel input scrolls down: {scrolled_offset:?} vs {start_offset:?}");
+
+    // Huge finite deltas in both point and line units stay finite and clamped to document bounds.
+    h.event(wheel(MouseWheelUnit::Point, Vec2::new(0.0, -1e30), Modifiers::NONE, MouseWheelSource::Trackpad));
+    h.run_steps(1);
+    assert!(finite_view(h.state()));
+    assert!(h.state().canvas.view.offset.1.abs() < 1e6, "offset stays clamped to document bounds: {:?}", h.state().canvas.view.offset);
+
+    h.event(wheel(MouseWheelUnit::Line, Vec2::new(0.0, 1e30), Modifiers::NONE, MouseWheelSource::Wheel));
+    h.run_steps(1);
+    assert!(finite_view(h.state()));
+    assert!(h.state().canvas.view.offset.1.abs() < 1e6);
+
+    // Non-finite session zoom is clamped/recovered on the next pass without poisoning canvas state.
+    h.state_mut().session.view.zoom = f32::NAN;
+    h.run_steps(1);
+    assert!(h.state().canvas.view.zoom.is_finite() && h.state().canvas.view.zoom > 0.0);
+    assert!(h.state().canvas.view.offset.0.is_finite() && h.state().canvas.view.offset.1.is_finite());
+}
+
+/// A window in the background shows no caret and asks for no frames to blink one (#7674). The page keeps the keyboard
+/// focus, so the caret blinks again once the window is active again.
+#[test]
+fn the_caret_blinks_only_while_the_window_is_active() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    // No glide or fade: the caret's frames are the blink's alone.
+    a.ui.animations = crate::theme::Animations::Off;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page has the keyboard focus");
+    let blink = std::time::Duration::from_millis(530);
+    let next_frame =
+        |h: &H| h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |viewport| viewport.repaint_delay);
+    assert!(next_frame(&h) <= blink, "an active window asks for a frame within a blink");
+    // The caret is a stroke from its top to its bottom where the layout puts it. The blink runs on the wall clock:
+    // restarted, it is in its on half for the next 530 ms, so a caret the window draws at all is in the frame after.
+    let (top, bottom) = {
+        let app = h.state_mut();
+        let focus = app.session.sel.focus.clone();
+        let c = app.session.layout().caret(&focus).expect("the caret has a place");
+        let mut at = |y| crate::canvas::page_to_screen(app, c.page, c.x, y).expect("the caret's page is on screen");
+        (at(c.top), at(c.top + c.height))
+    };
+    let caret_drawn = |h: &mut H| {
+        h.state_mut().canvas.glide.restart(craft::platform::clock::monotonic_ms());
+        h.app_frame();
+        h.output().shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Path(path) => path.points.len() == 2 && path.points[0].distance(top) < 1.5 && path.points[1].distance(bottom) < 1.5,
+            _ => false,
+        })
+    };
+    assert!(caret_drawn(&mut h), "an active window draws the caret");
+
+    h.input_mut().focused = false;
+    h.event(egui::Event::WindowFocused(false));
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard focus");
+    assert!(next_frame(&h) > blink, "a window in the background asks for no frame to blink the caret");
+    assert!(!caret_drawn(&mut h), "a window in the background draws no caret");
+
+    h.input_mut().focused = true;
+    h.event(egui::Event::WindowFocused(true));
+    h.app_frame();
+    assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
+}
+
+#[test]
+fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
+    let layout = app.session.layout();
+    let first = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc1 = first.doc();
+    app.canvas.page_keys = first.into_keys();
+
+    let second = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc2 = second.doc();
+    app.canvas.page_keys = second.into_keys();
+    assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
+
+    app.run("text.insert", json!({"text": " world"})).unwrap();
+    let layout2 = app.session.layout();
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None);
+    let doc3 = third.doc();
+    app.canvas.page_keys = third.into_keys();
+    assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
+    assert_eq!(doc3.plain_text(wordcraft_doc::StoryRef::Body), " worldhello");
+}
+
+/// #5602: clicking a picture that is partly off the window's edge, or taller than a small
+/// window, selects it without scrolling the view (the selection used to be followed like a
+/// caret).
+#[test]
+fn clicking_a_picture_in_a_small_window_does_not_scroll_the_view() {
+    for width in [160, 700] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        for i in 0..70 {
+            a.run("text.insert", json!({"text": format!("Line {i} of the body text")})).unwrap();
+            a.run("text.newParagraph", json!({})).unwrap();
+        }
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("caret.docStart", json!({})).unwrap();
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+        let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img).clone(), image::ImageFormat::Png).unwrap();
+        a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": width})).unwrap();
+        let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+        a.session.sel = wordcraft_engine::Selection::caret(Pos::body(3, 0));
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(900.0, 420.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        steps(&mut h, 6);
+        let rect = h.state_mut().session.layout().object(&pos, 0).expect("the picture is laid out").rect;
+        let corner = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("the picture is on screen");
+        let view = h.state().canvas.view_rect().expect("the canvas has been shown");
+        // Scroll until the picture's top edge is above the window's: part of it is out of view.
+        let top = corner(&mut h, rect.x, rect.y).y;
+        h.state_mut().canvas.view.offset.1 += f64::from(top - view.top()) + 40.0;
+        steps(&mut h, 6);
+        let before = h.state().canvas.view.offset;
+        let (min, max) = (corner(&mut h, rect.x, rect.y), corner(&mut h, rect.x + rect.w, rect.y + rect.h));
+        let shown = egui::Rect::from_min_max(min, max);
+        assert!(shown.top() < view.top(), "{width}: the picture starts above the window: {shown:?} {view:?}");
+        let at = pos2(shown.center().x, shown.center().y.clamp(view.top() + 10.0, view.bottom() - 10.0));
+        assert!(shown.contains(at), "{width}: the click lands on the picture {shown:?} {view:?}");
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        steps(&mut h, 10);
+        assert_eq!(wordcraft_engine::cmd::objects::selected(&h.state().session).map(|o| o.0), Some(pos), "{width}: the picture is selected");
+        assert_eq!(h.state().canvas.view.offset, before, "{width}: the view stayed where it was");
+    }
+}
+
+/// #5602: Shift-clicking a picture that is partly above the window's top edge adds it to the
+/// selection without scrolling the view back to the picture selected first.
+#[test]
+fn shift_clicking_a_picture_does_not_scroll_the_view() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img).clone(), image::ImageFormat::Png).unwrap();
+    let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+    a.run("insert.picture", json!({"data": data, "width": 160})).unwrap();
+    let first = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    // The inserted picture is selected: a caret after it, or typing would replace it.
+    a.run("caret.docEnd", json!({})).unwrap();
+    for i in 0..10 {
+        a.run("text.insert", json!({"text": format!("Line {i} of the body text")})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+    }
+    a.run("insert.picture", json!({"data": data, "width": 160})).unwrap();
+    let second = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    assert_ne!(first, second);
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let end = Pos { off: first.off + wordcraft_doc::para::OBJ.len_utf8(), ..first.clone() };
+    a.run("select.range", json!({"anchor": first, "focus": end})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(900.0, 420.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let rect = h.state_mut().session.layout().object(&second, 0).expect("the second picture is laid out").rect;
+    let corner = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("the picture is on screen");
+    let view = h.state().canvas.view_rect().expect("the canvas has been shown");
+    // Scroll until the second picture's top edge is above the window's: part of it is out of view.
+    let top = corner(&mut h, rect.x, rect.y).y;
+    h.state_mut().canvas.view.offset.1 += f64::from(top - view.top()) + 20.0;
+    steps(&mut h, 6);
+    let before = h.state().canvas.view.offset;
+    let shown = egui::Rect::from_min_max(corner(&mut h, rect.x, rect.y), corner(&mut h, rect.x + rect.w, rect.y + rect.h));
+    assert!(shown.top() < view.top(), "the picture starts above the window: {shown:?} {view:?}");
+    let at = pos2(shown.center().x, shown.center().y.clamp(view.top() + 10.0, view.bottom() - 10.0));
+    assert!(shown.contains(at), "the click lands on the picture {shown:?} {view:?}");
+    assert_eq!(
+        wordcraft_engine::cmd::objects::picked_objects(&h.state().session),
+        vec![first.clone()],
+        "the first picture is selected before the click: {:?}",
+        h.state().session.sel
+    );
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::SHIFT };
+    h.event_modifiers(press, egui::Modifiers::SHIFT);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    steps(&mut h, 10);
+    let picked = wordcraft_engine::cmd::objects::picked_objects(&h.state().session);
+    assert!(picked.contains(&first) && picked.contains(&second), "both pictures are selected: {picked:?} {:?} at {at:?}", h.state().session.sel);
+    assert_eq!(h.state().canvas.view.offset, before, "the view stayed where it was");
 }
