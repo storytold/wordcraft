@@ -380,33 +380,33 @@ impl WordApp {
     }
 
     pub(crate) fn finish_save_as(&mut self, after: AfterSave, result: Option<Result<Value, String>>) -> Result<Value, String> {
-    // The save's error, kept for the Save Changes prompt to explain (#1445). A plain
-    // Save As (Backstage's Browse…, AutoSave) has no prompt to carry it to, so a
-    // failed write would otherwise leave the Save As page with nothing to say why,
-    // since its own render loop skips the status bar while Backstage is open.
-    // `fail_save_as` reaches both.
-    let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
-    if saved {
-        self.ui.backstage = false;
-        if let Some(ctx) = self.ctx.clone() {
-            self.canvas.focus_page(&ctx);
-        }
-        self.clear_save_as_error();
-    }
-    match after {
-        AfterSave::Nothing => {
-            if let Some(Err(error)) = &result {
-                self.fail_save_as(error);
+        // The save's error, kept for the Save Changes prompt to explain (#1445). A plain
+        // Save As (Backstage's Browse…, AutoSave) has no prompt to carry it to, so a
+        // failed write would otherwise leave the Save As page with nothing to say why,
+        // since its own render loop skips the status bar while Backstage is open.
+        // `fail_save_as` reaches both.
+        let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
+        if saved {
+            self.ui.backstage = false;
+            if let Some(ctx) = self.ctx.clone() {
+                self.canvas.focus_page(&ctx);
             }
-            Ok(json!({"saved": saved}))
+            self.clear_save_as_error();
         }
-        AfterSave::AutoSave => {
-            if saved {
-                self.autosave = true;
-            } else if let Some(Err(error)) = &result {
-                self.fail_save_as(error);
+        match after {
+            AfterSave::Nothing => {
+                if let Some(Err(error)) = &result {
+                    self.fail_save_as(error);
+                }
+                Ok(json!({"saved": saved}))
             }
-            Ok(json!({"saved": saved}))
+            AfterSave::AutoSave => {
+                if saved {
+                    self.autosave = true;
+                } else if let Some(Err(error)) = &result {
+                    self.fail_save_as(error);
+                }
+                Ok(json!({"saved": saved}))
         }
         // PLAN(shell-w8): sh.A7 continue_after_save
         AfterSave::Closing => self.continue_after_save(result, saved),
