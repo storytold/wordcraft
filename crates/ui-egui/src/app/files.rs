@@ -285,6 +285,16 @@ impl WordApp {
         if self.raise_closing().is_some() {
             return CloseDecision::Hold;
         }
+        // Nothing is open, so nothing to ask about (also under a windowless root, whose last document window going is
+        // what asks).
+        if self.session.documents().is_empty() {
+            return CloseDecision::Close;
+        }
+        // A windowless root has no window of its own: its close is a quit (the OS quit, or the last document window
+        // going), never one window's close.
+        if self.ctx.as_ref().is_some_and(craft::ui::runtime::windows::windowless_root) {
+            return if self.close_requested() { CloseDecision::Close } else { CloseDecision::Hold };
+        }
         if self.closes_a_window() {
             // The root window's close button closes that window alone (File › Close in it, which asks
             // about unsaved changes first); the framework leaves the root's window open on `Hold`, and
