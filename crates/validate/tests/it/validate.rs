@@ -6324,3 +6324,114 @@ fn dml_coordinate_unmeasured_arc_radii_lexical_classes_warn_without_observed_fai
         );
     }
 }
+
+#[test]
+fn dml_coordinate_doctype_entity_spellings_emit_warning_with_raw_text() {
+    // DOCTYPE-declared entity radius on a:arcTo wR/hR (and partial entity spelling) must reach
+    // classification using the raw text and emit Warning / MsDocumented, never silently dropped
+    // and never promoted to Error / Observed. Normalizing decimal radii on the same element must
+    // still take the Error / Observed path unchanged.
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE w:document [
+  <!ENTITY wR "407.5">
+  <!ENTITY frac "5">
+  <!ENTITY coord "12.5">
+]>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <w:body>
+    <w:p><w:r>
+      <a:custGeom>
+        <a:ahLst>
+          <a:ahXY minX="&coord;"><a:pos x="0" y="&coord;"/></a:ahXY>
+          <a:ahPolar minAng="&coord;"><a:pos x="r" y="b"/></a:ahPolar>
+        </a:ahLst>
+        <a:cxnLst><a:cxn ang="&coord;"><a:pos x="r" y="b"/></a:cxn></a:cxnLst>
+        <a:rect l="&coord;" t="t" r="r" b="b"/>
+        <a:pathLst>
+          <a:path w="&coord;" h="100">
+            <a:moveTo><a:pt x="&coord;" y="0"/></a:moveTo>
+            <a:arcTo wR="&wR;" hR="407.&frac;" stAng="&coord;" swAng="cd4"/>
+            <a:arcTo wR="&wR;" hR="407.5" stAng="0" swAng="cd4"/>
+          </a:path>
+        </a:pathLst>
+      </a:custGeom>
+    </w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let mut doc = Doc::minimal();
+    doc.set("word/document.xml", xml);
+    let report = validate(&doc);
+    let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+
+    let expected_warnings = [
+        ("ahXY attribute minX", "\"&coord;\""),
+        ("pos attribute y", "\"&coord;\""),
+        ("ahPolar attribute minAng", "\"&coord;\""),
+        ("cxn attribute ang", "\"&coord;\""),
+        ("rect attribute l", "\"&coord;\""),
+        ("path attribute w", "\"&coord;\""),
+        ("pt attribute x", "\"&coord;\""),
+        ("arcTo attribute stAng", "\"&coord;\""),
+        ("arcTo attribute wR", "\"&wR;\""),
+        ("arcTo attribute hR", "\"407.&frac;\""),
+    ];
+    for (attr, raw) in expected_warnings {
+        let found = dml.iter().find(|f| f.message.contains(attr) && f.message.contains(raw));
+        let Some(finding) = found else {
+            panic!("missing Warning for {attr} {raw}: {dml:?}");
+        };
+        assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented), "{attr}/{raw}: {finding:?}");
+    }
+    // The second arcTo has wR="&wR;" (Warning) and hR="407.5" (normalizes cleanly -> Error/Observed).
+    let dml_errors: Vec<_> = dml.iter().filter(|f| f.severity == Severity::Error || f.evidence == Evidence::Observed).collect();
+    assert_eq!(dml_errors.len(), 1, "only normalized decimal hR=\"407.5\" may Fail: {dml:?}");
+    assert_eq!((dml_errors[0].severity, dml_errors[0].evidence), (Severity::Error, Evidence::Observed));
+    assert!(dml_errors[0].message.contains("arcTo attribute hR") && dml_errors[0].message.contains("\"407.5\""), "{dml_errors:?}");
+
+    // In a part where XML-DOCTYPE is tolerated (word/diagrams/layout1.xml), an entity-encoded
+    // radius warns without failing the package.
+    let diagram = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dgm:layoutDef [<!ENTITY wR "407.5">]>
+<dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <a:custGeom><a:pathLst><a:path w="100" h="100">
+    <a:arcTo wR="&wR;" hR="100" stAng="0" swAng="cd4"/>
+  </a:path></a:pathLst></a:custGeom>
+</dgm:layoutDef>"#;
+    let mut tolerated_doc = Doc::minimal();
+    tolerated_doc.set("word/diagrams/layout1.xml", diagram);
+    let tolerated_report = validate(&tolerated_doc);
+    assert_eq!(tolerated_report.verdict, Verdict::Pass, "{:?}", tolerated_report.findings);
+    let diag_dml: Vec<_> = tolerated_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(diag_dml.len(), 1, "{diag_dml:?}");
+    assert_eq!((diag_dml[0].severity, diag_dml[0].evidence), (Severity::Warning, Evidence::MsDocumented));
+    assert!(diag_dml[0].message.contains("\"&wR;\""), "{diag_dml:?}");
+}
+
+#[test]
+fn dml_coordinate_warnings_at_cap_do_not_crowd_out_measured_errors() {
+    // 2,500 arcTo elements with Warning radii ("+12.5") produce 5,000 Warnings (the default
+    // per-rule finding cap), followed by one arcTo with measured Error radii ("12.5").
+    // The measured Errors must survive at the cap and Fail the document while keeping findings bounded.
+    let mut arcs = String::with_capacity(2_501 * 64);
+    for _ in 0..2_500 {
+        arcs.push_str(r#"<a:arcTo wR="+12.5" hR="+12.5" stAng="0" swAng="cd4"/>"#);
+    }
+    arcs.push_str(r#"<a:arcTo wR="12.5" hR="12.5" stAng="0" swAng="cd4"/>"#);
+    let geometry =
+        format!(r#"<a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>{arcs}</a:path></a:pathLst></a:custGeom>"#);
+    let report = geometry_report(&geometry, false);
+
+    assert_eq!(report.verdict, Verdict::Fail, "measured Error after cap must Fail: notes={:?}", report.coverage_notes);
+    let dml: Vec<_> = report.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
+    assert_eq!(dml.len(), 5_000, "DML-COORDINATE findings must stay bounded at the per-rule cap");
+    let errors: Vec<_> = dml.iter().filter(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed).collect();
+    let warnings: Vec<_> = dml.iter().filter(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented).collect();
+    assert_eq!(errors.len(), 2, "both measured Error radii must be retained: {errors:?}");
+    assert_eq!(warnings.len(), 4_998, "remaining cap slots should retain deferred Warnings");
+    assert!(errors.iter().any(|f| f.message.contains("arcTo attribute wR") && f.message.contains("\"12.5\"")));
+    assert!(errors.iter().any(|f| f.message.contains("arcTo attribute hR") && f.message.contains("\"12.5\"")));
+    let cap_notes = report.coverage_notes.iter().filter(|n| n.starts_with("more than 5000 DML-COORDINATE")).count();
+    assert_eq!(cap_notes, 1, "truncation note should be emitted once: {:?}", report.coverage_notes);
+}

@@ -426,6 +426,11 @@ pub(crate) struct PartScan {
     pub fact_capped: bool,
     /// The per-part reference budget dropped at least one `r:id`/`r:embed`/`r:link`.
     pub refs_capped: bool,
+    /// Deferred `DML-COORDINATE` warning messages collected during this part scan, bounded so
+    /// Warnings can be flushed after all XML parts without crowding out measured Errors.
+    pub dml_coordinate_warnings: Vec<String>,
+    /// Number of measured `DML-COORDINATE` Error findings emitted during this part scan.
+    pub dml_coordinate_errors: usize,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -1057,7 +1062,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.alt_stack*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.alt_stack*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1088,6 +1093,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         note_loss: 0,
         fact_capped: false,
         refs_capped: false,
+        dml_coordinate_warnings: Vec::new(),
+        dml_coordinate_errors: 0,
         facts_complete: false,
         syntax_complete: false,
     };
@@ -1146,7 +1153,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
-                check_dml_coordinates(&state, &id, &attrs, part, acc);
+                check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1195,7 +1202,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 push_unknown_prefix(&mut out, &state.declared, &decls, id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
-                check_dml_coordinates(&state, &id, &attrs, part, acc);
+                check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1984,12 +1991,13 @@ enum CoordLiteral {
 /// Return `(raw_source, normalized)` for an unprefixed attribute by exact name.
 ///
 /// `raw_source` is the undecoded UTF-8 attribute slice from the XML source (preserving character
-/// references and literal `\t`/`\r`/`\n` before XML 1.0 attribute-value normalization), while
-/// `normalized` is the XML 1.0 normalized value.
-fn dml_attr_values<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, String)> {
+/// references, entity references, and literal `\t`/`\r`/`\n` before XML 1.0 attribute-value
+/// normalization), while `normalized` is `Some` when XML 1.0 normalization succeeds and `None`
+/// when normalization fails (for example, on a DOCTYPE-declared or unresolvable entity reference).
+fn dml_attr_values<'a>(attrs: &'a [Attribute<'a>], name: &[u8]) -> Option<(&'a str, Option<String>)> {
     let attr = attrs.iter().find(|a| a.key.as_ref() == name)?;
-    let normalized = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned();
     let raw_source = std::str::from_utf8(attr.value.as_ref()).ok()?;
+    let normalized = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(std::borrow::Cow::into_owned);
     Some((raw_source, normalized))
 }
 
@@ -2016,7 +2024,13 @@ fn is_measured_decimal_fraction(raw_source: &str) -> bool {
 /// Classify unqualified numeric literals using both the raw XML attribute source and its
 /// XML 1.0 normalized value. Other tokens in adjustable attributes may be guide names
 /// (including `3cd4`), or a unit-qualified `ST_UniversalMeasure` for coordinates.
-fn classify_dml_coord(raw_source: &str, normalized: &str, kind: CoordKind) -> CoordLiteral {
+/// Values whose XML 1.0 normalization failed (such as DOCTYPE-declared or unresolvable entity
+/// references) classify as [`CoordLiteral::OtherInvalid`] so they reach the Warning path using
+/// their raw text and never enter the `Error` / `Observed` path.
+fn classify_dml_coord(raw_source: &str, normalized: Option<&str>, kind: CoordKind) -> CoordLiteral {
+    let Some(normalized) = normalized else {
+        return CoordLiteral::OtherInvalid;
+    };
     let value = normalized.trim_matches([' ', '\t', '\r', '\n']);
     if value.parse::<i64>().is_ok() {
         return CoordLiteral::Valid;
@@ -2069,13 +2083,16 @@ fn dml_coord_spec(local: &str, is_path: bool) -> &'static [(&'static str, CoordK
 }
 
 /// Report invalid custom geometry literals from the XML events in every branch.
-fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, acc: &mut Acc) {
+/// Measured Errors are emitted immediately; Warnings are buffered in `out` (bounded to one
+/// entry past the per-rule finding cap) and flushed after all XML parts have been scanned so
+/// Warnings cannot crowd out measured Errors at the cap.
+fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: &str, out: &mut PartScan, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
-        collections: "field.frames*1";
+        collections: "field.dml_coordinate_warnings*2,field.frames*1";
         scope: "source-local custom geometry attribute values";
         loss: "source unavailable or malformed; XML event/depth budget";
-        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence; other invalid schema-typed custom geometry attributes and unmeasured lexical classes receive Warning with MsDocumented evidence; report invalid values in the scanned prefix";
+        fallback: "measured decimal-fraction spellings ([ ]*-?[0-9]+\\.[0-9]+[ ]* raw XML source) in a:arcTo wR/hR (Transitional or Strict DrawingML namespace) receive Error with Observed evidence and are emitted ahead of Warnings; other invalid schema-typed custom geometry attributes and unmeasured or unresolvable lexical classes receive Warning with MsDocumented evidence; report invalid values in the scanned prefix";
         package_loss: "independent";
     }
     if !id.a() || !in_custom_geometry(state, id) {
@@ -2088,9 +2105,10 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
         && state.frames.iter().rev().find(|frame| !frame.alt && frame.alt_branch_prev.is_none()).is_some_and(|frame| frame.is_path_lst);
     for &(attr_name, kind) in dml_coord_spec(&id.local, is_path) {
         let Some((raw_source, normalized)) = dml_attr_values(attrs, attr_name.as_bytes()) else { continue };
-        match classify_dml_coord(raw_source, &normalized, kind) {
+        match classify_dml_coord(raw_source, normalized.as_deref(), kind) {
             CoordLiteral::Valid => {}
             CoordLiteral::MeasuredDecimalFraction if is_observed_decimal_attr(&id.local, attr_name) => {
+                out.dml_coordinate_errors = out.dml_coordinate_errors.saturating_add(1);
                 acc.add(
                     DML_COORDINATE.id,
                     Some(part.to_string()),
@@ -2098,13 +2116,12 @@ fn check_dml_coordinates(state: &State, id: &ElemId, attrs: &[Attribute], part: 
                 );
             }
             CoordLiteral::MeasuredDecimalFraction | CoordLiteral::OtherInvalid => {
-                acc.add_graded(
-                    DML_COORDINATE.id,
-                    crate::Severity::Warning,
-                    crate::Evidence::MsDocumented,
-                    Some(part.to_string()),
-                    format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local),
-                );
+                // Save one extra Warning past the cap to exercise the accumulator's truncation path
+                // while emitting measured Errors first across all XML parts.
+                if out.dml_coordinate_warnings.len() <= acc.limits.findings_per_rule {
+                    out.dml_coordinate_warnings
+                        .push(format!("a:{} attribute {attr_name} has invalid coordinate or angle value {raw_source:?} in {part}", id.local));
+                }
             }
         }
     }
