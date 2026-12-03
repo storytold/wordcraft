@@ -352,11 +352,14 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
     out
 }
 
-/// Whether a toggle without a `value` turns its format on. A selection follows its first character
-/// in document order, as Word does: one that starts formatted loses the format, all of it (#6516).
+/// Whether a toggle without a `value` turns its format on. A selection (including a selected
+/// text box or a non-empty column block, whose `sel` is non-collapsed) follows its first
+/// character in document order, as Word does: one that starts formatted loses the format, all of
+/// it (#6516). A collapsed caret (including an empty column block) requires the whole word to
+/// carry the format before toggling it off.
 fn turns_on(s: &Session, has: impl Fn(&ResolvedChar) -> bool) -> bool {
     let chars = resolved(s);
-    if !s.sel.is_collapsed() || selected_text_box(s).is_some() || column_rows(s).is_some() {
+    if !s.sel.is_collapsed() {
         return !chars.first().is_some_and(has);
     }
     !chars.iter().all(has)
