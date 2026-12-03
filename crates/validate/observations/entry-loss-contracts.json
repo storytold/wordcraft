@@ -8,6 +8,9 @@
   "lib.rs::has_unique_rels_owner": [
     "pkg . entries_truncated || pkg . identity_incomplete || pkg . directory_truncated"
   ],
+  "lib.rs::established_role_part": [
+    "! pkg . entries_truncated && ! pkg . identity_incomplete"
+  ],
   "lib.rs::discovery_unavailable": [
     "pkg . entries_truncated || pkg . identity_incomplete"
   ],

@@ -43,6 +43,10 @@ pub(crate) const COMMENTS_IDS_CONTENT_TYPE: &str = "application/vnd.openxmlforma
 pub(crate) const FOOTNOTES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml";
 /// The endnotes part's content type.
 pub(crate) const ENDNOTES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml";
+/// Transitional WordprocessingML numbering relationship.
+pub(crate) const NUMBERING_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+/// Transitional package custom-properties relationship.
+pub(crate) const CUSTOM_PROPERTIES_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
 /// The numbering part's content type.
 pub(crate) const NUMBERING_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 /// The styles part's content type.
@@ -101,6 +105,42 @@ pub(crate) struct ContentTypes {
 }
 
 impl ContentTypes {
+    /// Recheck the role's effective declaration using the attribute required by each element.
+    /// The shared content-type maps retain legacy declarations for the other checks.
+    pub(crate) fn establishes(&self, manifest: &str, part: &str, expected: &str, guard: &mut ParseGuard) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,parser.parse_opc_children*1";
+            scope: "the selected role part's Override with PartName or effective Default with Extension";
+            loss: "incomplete manifest or duplicate effective declarations";
+            fallback: "ignore declarations without their required attributes; require one effective declaration";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return false;
+        }
+        let extension = part.rsplit('/').next().and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext));
+        let part_name = format!("/{part}");
+        let mut matching_override = None;
+        let mut matching_default = None;
+        let (_, inventory_complete) =
+            parse_opc_children(manifest, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
+                let declaration = match e.local_name().as_ref() {
+                    b"Override" if attr_plain(e, b"PartName").is_some_and(|name| name.eq_ignore_ascii_case(&part_name)) => &mut matching_override,
+                    b"Default" if extension.is_some_and(|ext| attr_plain(e, b"Extension").is_some_and(|name| name.eq_ignore_ascii_case(ext))) => {
+                        &mut matching_default
+                    }
+                    _ => return true,
+                };
+                if let Some(content_type) = attr_plain(e, b"ContentType") {
+                    *declaration = Some(declaration.is_none() && content_type.eq_ignore_ascii_case(expected));
+                }
+                true
+            });
+        inventory_complete && matching_override.or(matching_default) == Some(true)
+    }
+
     /// The effective content type of `part` (a package path, leading `/` ignored).
     pub fn of(&self, part: &str) -> Option<&str> {
         observation_contract! {
@@ -227,6 +267,32 @@ pub(crate) struct RelsPart {
     pub incomplete: bool,
     /// A negative package-wide target lookup requires a well-formed OPC container with no lost declarations.
     pub inventory_complete: bool,
+}
+
+/// Check the IDs of all internal candidates against every declaration in their relationships part.
+pub(crate) fn selected_relationship_ids_compete(rp: &RelsPart, matches_kind: impl Fn(&str) -> bool) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashMap*1";
+        scope: "every lexical ID selecting one role, compared with all declarations in the same relationships part";
+        loss: "an incomplete inventory may hide another declaration";
+        fallback: "prove observed collisions only; callers separately require complete discovery";
+        package_loss: "independent";
+    }
+
+    let mut selected_ids = HashMap::new();
+    for rel in rp.rels.iter().filter(|rel| !rel.external && matches_kind(&rel.kind)) {
+        selected_ids.insert(rel.id.as_str(), false);
+    }
+    for rel in &rp.rels {
+        if let Some(seen) = selected_ids.get_mut(rel.id.as_str()) {
+            if *seen {
+                return true;
+            }
+            *seen = true;
+        }
+    }
+    false
 }
 
 /// Everything loaded from a package once.
@@ -653,6 +719,9 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
 fn is_xml_relationship_kind(kind: &str) -> bool {
+    if kind == CUSTOM_PROPERTIES_REL {
+        return true;
+    }
     relationship_kind(kind).is_some_and(|kind| {
         matches!(
             kind,
@@ -1720,6 +1789,23 @@ fn is_office_document_relationship(kind: &str) -> bool {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
             | "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"
     )
+}
+
+/// Whether a package-level entry point uses an ID repeated in the package relationships part.
+pub(crate) fn main_relationship_ids_compete(pkg: &Package) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1";
+        scope: "the package-level Transitional and Strict officeDocument declarations used to select the main document";
+        loss: "unavailable, partial or competing relationship sources may hide a collision";
+        fallback: "report observed collisions; callers separately require complete discovery";
+        package_loss: "independent";
+    }
+
+    pkg.rels
+        .iter()
+        .find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels"))
+        .is_some_and(|rp| selected_relationship_ids_compete(rp, is_office_document_relationship))
 }
 
 /// Whether an owner's relationship declarations are unavailable or only partially examined.

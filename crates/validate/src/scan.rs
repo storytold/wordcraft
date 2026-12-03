@@ -4485,6 +4485,189 @@ pub(crate) fn parse_custom_prop_names(text: &str, cap: usize, guard: &mut ParseG
 /// The custom-properties namespace (docProps/custom.xml).
 const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
 
+const NS_VARIANT_TYPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
+
+/// Read the unique Mark-as-Final property and its direct typed value. A duplicate name,
+/// unrecognized or unreadable value, or unexamined suffix leaves the flag unknown.
+pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<bool, Cow<'static, str>> {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "parser.parse_mark_as_final*1";
+        scope: "the direct property entries in a complete custom-properties XML part";
+        loss: "unresolved namespace or name, duplicate property, or unrecognized or unreadable typed value";
+        fallback: "return unknown on evidence loss; establish a Boolean flag or a known negative on complete input";
+        package_loss: "independent";
+    }
+
+    const UNESTABLISHED: &str = "the _MarkAsFinal property could not be established";
+    let mut failure = Cow::Borrowed(UNESTABLISHED);
+    let mut flag = None;
+    let mut in_property = false;
+    let mut is_bool = None;
+    let mut value = String::new();
+    walk_role_xml(text, NS_CUSTOM_PROPS, "Properties", guard, |event, namespaces, depth| {
+        match event {
+            Event::Start(e) | Event::Empty(e) if depth == 1 => {
+                let id = resolve_elem(namespaces, e.name());
+                if id.local == "property" {
+                    if id.unknown.is_some() || id.unresolved {
+                        return None;
+                    }
+                    if id.local_w(NS_CUSTOM_PROPS) {
+                        let name = attr_plain(&attrs_of(e)?, b"name")?;
+                        if name.eq_ignore_ascii_case("_MarkAsFinal") {
+                            if flag.is_some() || matches!(event, Event::Empty(_)) {
+                                return None;
+                            }
+                            flag = Some(name == "_MarkAsFinal");
+                            in_property = true;
+                        }
+                    }
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if in_property && depth == 2 => {
+                let id = resolve_elem(namespaces, e.name());
+                if is_bool.is_some() || id.unknown.is_some() || id.unresolved {
+                    return None;
+                }
+                // ISO/IEC 29500-1:2008 §22.3.2.2 and A.6.3 define the CT_Property value types.
+                is_bool = Some(match (id.local_w(NS_VARIANT_TYPES), id.local.as_str()) {
+                    (true, "bool") => true,
+                    (
+                        true,
+                        "array" | "blob" | "bstr" | "clsid" | "cy" | "date" | "decimal" | "empty" | "error" | "filetime" | "i1" | "i2" | "i4" | "i8"
+                        | "int" | "lpstr" | "lpwstr" | "null" | "oblob" | "ostorage" | "ostream" | "r4" | "r8" | "storage" | "stream" | "ui1" | "ui2"
+                        | "ui4" | "ui8" | "uint" | "vector" | "vstream",
+                    ) => false,
+                    _ => {
+                        let name = e.name();
+                        let name = String::from_utf8_lossy(name.as_ref());
+                        failure = Cow::Owned(format!("{UNESTABLISHED} (unrecognized value type <{name:.80}>)"));
+                        return None;
+                    }
+                });
+            }
+            Event::Start(_) | Event::Empty(_) if in_property && is_bool == Some(true) => return None,
+            Event::Text(e) if in_property && depth == 2 && !is_whitespace(e) => return None,
+            Event::CData(e) if in_property && depth == 2 => {
+                if !e.iter().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+                    return None;
+                }
+            }
+            Event::GeneralRef(e) if in_property && (depth == 2 || is_bool == Some(true)) => {
+                let character = e.resolve_char_ref().ok()??;
+                if depth == 2 {
+                    if !matches!(character, ' ' | '\t' | '\r' | '\n') {
+                        return None;
+                    }
+                } else {
+                    value.push(character);
+                }
+            }
+            Event::Text(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?),
+            Event::CData(e) if in_property && is_bool == Some(true) => value.push_str(std::str::from_utf8(e.as_ref()).ok()?),
+            Event::End(_) if in_property && depth == 1 => {
+                let is_true = if is_bool? {
+                    match value.trim_matches([' ', '\t', '\r', '\n']) {
+                        "1" | "true" => true,
+                        "0" | "false" => false,
+                        _ => return None,
+                    }
+                } else {
+                    false
+                };
+                flag = flag.map(|exact_name| exact_name && is_true);
+                in_property = false;
+            }
+            _ => {}
+        }
+        Some(())
+    })
+    .ok_or(failure)?;
+    Ok(flag.unwrap_or(false))
+}
+
+/// Count namespace-qualified picture-bullet elements through EOF. The scalar only retains
+/// whether the count reached two, independent of list references or numbering-ID budgets.
+pub(crate) fn parse_multiple_picture_bullets(text: &str, guard: &mut ParseGuard) -> Option<bool> {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "parser.parse_multiple_picture_bullets*1";
+        scope: "all namespace-qualified picture bullets in the selected numbering part";
+        loss: "unresolved picture-bullet namespace or incomplete traversal";
+        fallback: "return unknown; prefix presence alone cannot establish the count";
+        package_loss: "independent";
+    }
+
+    let mut count = 0usize;
+    walk_role_xml(text, NS_W, "numbering", guard, |event, namespaces, _| {
+        if let Event::Start(e) | Event::Empty(e) = event {
+            let id = resolve_elem(namespaces, e.name());
+            if id.local == "numPicBullet" {
+                if id.unknown.is_some() || id.unresolved {
+                    return None;
+                }
+                if id.w() {
+                    count = (count + 1).min(2);
+                }
+            }
+        }
+        Some(())
+    })?;
+    Some(count >= 2)
+}
+
+/// Walk a syntax-checked part with its expected root and give the visitor each event's
+/// containing depth. A prefix cannot establish a completed observation.
+fn walk_role_xml(
+    text: &str,
+    namespace: &str,
+    root: &str,
+    guard: &mut ParseGuard,
+    mut visit: impl FnMut(&Event<'_>, &NamespaceResolver, usize) -> Option<()>,
+) -> Option<()> {
+    observation_contract! {
+        rules: "NUM-MARK-FINAL-PICTURE-BULLETS";
+        collections: "type.Vec*1";
+        scope: "complete namespace-aware traversal of the selected supporting part";
+        loss: "wrong root, unsupported entity expansion, XML event/depth exhaustion, or unreadable event";
+        fallback: "return unknown even if the visitor reached a potential match in the retained prefix";
+        package_loss: "independent";
+    }
+
+    let expanded = if doctype_in_prolog(text).is_some() { Some(expand_content_entities(text)?) } else { None };
+    let mut reader = XmlReader::new(expanded.as_deref().unwrap_or(text));
+    let mut buf = Vec::new();
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    while guard.tick() {
+        let event = reader.read_event_into(&mut buf).ok()?;
+        let opens = matches!(event, Event::Start(_));
+        match &event {
+            Event::Start(e) | Event::Empty(e) if depth == 0 => {
+                let id = resolve_elem(reader.resolver(), e.name());
+                if root_seen || !id.local_w(namespace) || id.local != root {
+                    return None;
+                }
+                root_seen = true;
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1)?;
+                guard.leave();
+            }
+            Event::Eof => return (root_seen && depth == 0).then_some(()),
+            _ => {}
+        }
+        if opens && !guard.enter() {
+            return None;
+        }
+        visit(&event, reader.resolver(), depth)?;
+        depth += usize::from(opens);
+        buf.clear();
+    }
+    None
+}
+
 /// Shared walker for the two name-list parts: collect the name
 /// attribute of every `elem` element in namespace `ns` — as a
 /// `w:`-style namespaced attribute when `namespaced_attr`, else as
