@@ -350,7 +350,7 @@ fn parked_prompt_answer(answer: craft::quit::CloseAnswer, name: &str, saved_text
     rig.frame(&mut a);
     assert!(a.enter_window(first), "the recorded prompt owner remains open");
     let id = a.closing.as_ref().unwrap().prompt.unwrap();
-    a.dialog_host.get_mut_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).unwrap().set_answer(answer);
+    a.dialog_host.get_mut_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).unwrap().set_answer(answer);
     assert!(a.dialog_host.confirm_by_id(&rig.ctx(), id));
     a.show_window(second);
     rig.frames(&mut a, 3);
