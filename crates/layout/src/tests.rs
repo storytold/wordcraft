@@ -686,6 +686,43 @@ fn reading_layout_fits_a_wide_table_to_the_column() {
 }
 
 #[test]
+fn reading_layout_preserves_table_width_with_an_excessive_indent() {
+    crate::test_fonts();
+    for rtl in [false, true] {
+        let frame = |indent, view| {
+            let mut doc = Document::from_text("Before.");
+            doc.settings.compat_mode = 15;
+            let mut table = Table::new(2, 4, 468.0);
+            table.props.fixed = true;
+            table.props.indent = Some(indent);
+            table.props.bidi_visual = rtl;
+            doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+            let opts = LayoutOptions { view, web_width: 360.0, read_height: 600.0, ..Default::default() };
+            let layout = layout(&doc, &mut LayoutCache::new(), &opts);
+            let page = &layout.pages[0];
+            let cells: Vec<_> = page.items.iter().filter_map(|item| if let Placed::Cell { rect, .. } = item { Some(*rect) } else { None }).collect();
+            assert_eq!(cells.len(), 8);
+            let (left, right) = cells.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), cell| (l.min(cell.x), r.max(cell.x + cell.w)));
+            let start = if rtl { page.body.x + page.body.w - right } else { left - page.body.x };
+            (start, right - left, page.body.w)
+        };
+        let (start, width, column) = frame(0.0, ViewMode::Read);
+        let (indented, _, _) = frame(36.0, ViewMode::Read);
+        assert!((indented - start - 36.0).abs() < 0.5, "ordinary indent is preserved");
+        for indent in [400.0, column - 12.0] {
+            let (start, fitted, _) = frame(indent, ViewMode::Read);
+            assert!(fitted + 0.5 >= width / 2.0, "rtl {rtl}, indent {indent}: table is only {fitted} pt wide vs {width} pt without indent");
+            assert!(start >= -0.5 && start + fitted <= column + 0.5, "table fits within the reading column");
+            assert!(start < indent, "reduce the indent to make space for the table");
+        }
+        let (print_start, print_width, _) = frame(0.0, ViewMode::Print);
+        let (print_indented, print_indented_width, _) = frame(400.0, ViewMode::Print);
+        assert!((print_indented - print_start - 400.0).abs() < 0.5, "print layout keeps the authored indent");
+        assert!((print_indented_width - print_width).abs() < 0.5, "print layout keeps the table width");
+    }
+}
+
+#[test]
 fn hit_and_caret_agree() {
     crate::test_fonts();
     let d = Document::from_text("Hello world, this is WordCraft.\nSecond paragraph here.");
@@ -7165,6 +7202,40 @@ fn line_spacing_does_not_scale_pictures() {
 }
 
 #[test]
+fn a_picture_is_as_high_as_its_whole_twips_and_fits_by_them_at_the_page_bottom() {
+    // Word drops the EMUs past a whole twip: a picture 1 EMU short of a twip taller than the room
+    // left is 400pt high and stays, one 1.2tw taller is 400.05pt and moves on (Word for Mac and
+    // Windows: a 209.552pt picture is drawn 209.55pt high).
+    use wordcraft_doc::props::LineSpacing;
+    let room = 400.0;
+    let doc = |pic: f32| {
+        let mut d = Document::from_text("Text");
+        let s = d.last_section.clone();
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(s.page_h - s.margin_bottom - s.margin_top - 20.0 - room);
+        let mut q = wordcraft_doc::Paragraph::with_text("", Default::default());
+        q.props.line_spacing = Some(LineSpacing::Multiple(1.0));
+        q.props.space_before = Some(0.0);
+        q.insert_object(0, picture(100.0, pic, Default::default()), &Default::default()).unwrap();
+        d.body.push(wordcraft_doc::para_block(q));
+        d
+    };
+    let first_line = |l: &DocLayout| {
+        l.pages[0].items.iter().find_map(|i| match i {
+            Placed::Lines { para, l0, .. } if para.lines[*l0].text_asc >= room - 1.0 => Some(para.lines[*l0].text_asc),
+            _ => None,
+        })
+    };
+    // 1 EMU short of a whole twip still drops the twip.
+    let l = lay(&doc(room + 0.05 - 1.0 / 12_700.0));
+    let Some(asc) = first_line(&l) else { panic!("a picture 1 EMU under 400.05pt should stay on page 1 ({} pages)", l.pages.len()) };
+    assert!((asc - room).abs() < 0.001, "the picture is {asc}pt high, want {room}");
+    assert!(first_line(&lay(&doc(room + 0.06))).is_none(), "a picture of 400.05pt should move on");
+}
+
+#[test]
 fn multiple_line_spacing_adds_its_leading_below_the_text() {
     crate::test_fonts();
     use wordcraft_doc::props::LineSpacing;
@@ -9483,6 +9554,38 @@ fn no_line_break_right_after_a_slash() {
         }
     }
     assert!(lines > 10, "{lines} lines");
+}
+
+#[test]
+fn a_line_breaks_after_a_space_before_closing_punctuation() {
+    // UAX #14 (LB13) keeps a space with the ":", ")" or "," after it, so "status := 1" moved down
+    // whole with the word before it; Word breaks at the space and starts the next line with ":="
+    // (measured in Word for Mac and Windows: ":=", ";", ",", ")", "}", "!" all start a line).
+    let text: String =
+        (1..80).map(|i| format!("{} := 1; {} ); {} , ", "w".repeat(i % 9 + 1), "v".repeat(i % 7 + 1), "u".repeat(i % 5 + 1))).collect();
+    let lines = body_lines(&lay(&Document::from_text(&text)), &text);
+    assert!(lines.len() > 5, "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with([':', ')', ','])), "no line starts with the punctuation: {lines:?}");
+}
+
+#[test]
+fn a_line_breaks_after_a_space_before_closing_punctuation_but_not_before_a_word_joiner() {
+    // A word joiner (U+2060, U+FEFF) or a zero-width space (U+200B) after a space never starts a
+    // line (UAX #14 LB11, LB7), so no line may start with one.
+    for joiner in ['\u{2060}', '\u{FEFF}', '\u{200B}'] {
+        let text: String = (1..80).map(|i| format!("{} {joiner}{} ", "w".repeat(i % 9 + 1), "v".repeat(i % 7 + 1))).collect();
+        let lines = body_lines(&lay(&Document::from_text(&text)), &text);
+        assert!(lines.len() > 5, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with(joiner)), "a line starts with U+{:04X}: {lines:?}", joiner as u32);
+    }
+}
+
+#[test]
+fn a_line_breaks_after_the_space_of_an_opening_bracket() {
+    // UAX #14 (LB14) keeps "( " with the word after it; Word breaks after the space.
+    let text: String = (1..60).map(|i| format!("{} ( word ", "w".repeat(i % 9 + 1))).collect();
+    let lines = body_lines(&lay(&Document::from_text(&text)), &text);
+    assert!(lines.iter().any(|l| l.trim_end().ends_with('(')), "no line ends with the bracket: {lines:?}");
 }
 
 /// The text of every laid-out line.
@@ -18249,4 +18352,49 @@ fn many_list_definitions_keep_the_list_numbering_in_order() {
     assert_eq!(labels.len(), 512);
     assert_eq!(labels.first().copied(), Some("1."));
     assert_eq!(labels.last().copied(), Some("512."));
+}
+
+#[test]
+fn env_hash_memoizes_styles_and_invalidates_on_change() {
+    let mut d = Document::new();
+    let mut cache = LayoutCache::new();
+    let opts = LayoutOptions::default();
+    let h0 = crate::cache::env_hash(&d, &mut cache, &opts);
+    assert_eq!(h0, crate::cache::env_hash(&d, &mut cache, &opts));
+
+    Arc::make_mut(&mut d.styles).default_para.space_after = Some(12.0);
+    let h1 = crate::cache::env_hash(&d, &mut cache, &opts);
+    assert_ne!(h1, h0, "modifying stylesheet must invalidate env hash");
+    assert_eq!(h1, crate::cache::env_hash(&d, &mut cache, &opts));
+
+    Arc::make_mut(&mut d.numbering).abstracts.push(Default::default());
+    let h2 = crate::cache::env_hash(&d, &mut cache, &opts);
+    assert_ne!(h2, h1, "modifying numbering must invalidate env hash");
+
+    d.settings.default_tab = 54.0;
+    let h3 = crate::cache::env_hash(&d, &mut cache, &opts);
+    assert_ne!(h3, h2, "modifying default tab must invalidate env hash");
+
+    d.settings.footnote_format = wordcraft_doc::section::NumFormat::LowerRoman;
+    let h4 = crate::cache::env_hash(&d, &mut cache, &opts);
+    assert_ne!(h4, h3, "modifying footnote format must invalidate env hash");
+
+    cache.clear();
+    assert_eq!(h4, crate::cache::env_hash(&d, &mut cache, &opts), "recomputing after clear matches");
+}
+
+#[test]
+fn evict_unused_caps_stale_entries_across_repeated_edits() {
+    crate::test_fonts();
+    let mut d = Document::from_text(&"line\n".repeat(599));
+    let mut c = LayoutCache::new();
+    layout(&d, &mut c, &LayoutOptions::default());
+    let base = c.len();
+    for pass in 0..80 {
+        for para_idx in 0..25 {
+            d.insert_text(&Pos::body(para_idx, 0), if pass % 2 == 0 { "a" } else { "b" }, &Default::default()).unwrap();
+        }
+        layout(&d, &mut c, &LayoutOptions::default());
+        assert!(c.len() <= base + 1025, "stale cache entries must be bounded (got {}, base {base})", c.len());
+    }
 }

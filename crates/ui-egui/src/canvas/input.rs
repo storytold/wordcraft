@@ -233,7 +233,11 @@ impl CanvasTool for PageTextTool<'_> {
         if let Some((page, x, y, clicks)) = self.pointer_at(pointer.pos, pointer.clicks) {
             let story = self.app.session.sel.focus.story;
             let pp = PagePointer { layout: &layout, page, x, y, story, clicks };
-            if handle_completed_click(self.app, &pp) {
+            let completed = handle_completed_click(self.app, &pp);
+            self.app.canvas.dragging = false;
+            self.app.canvas.column_drag = None;
+            self.app.canvas.unit_drag = None;
+            if completed {
                 return;
             }
         }
