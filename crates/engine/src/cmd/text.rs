@@ -40,7 +40,7 @@ fn insert_at_position(s: &mut Session, v: &Value) -> CmdResult {
     s.set_selection(Selection { anchor: at, focus: end });
     s.pending = None;
     super::protect::check_before(s, "text.insert", v)?;
-    insert(s, v)
+    autoformat::insert_at_target(s, v)
 }
 
 /// The text-entry commands: typing, Enter, breaks, Tab, deleting and typed symbols.
@@ -85,6 +85,39 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod positioned_tests {
     use super::*;
+    #[test]
+    fn positioned_raw_paragraph_breaks_do_not_execute_or_rewrite_text() -> Result<(), CmdError> {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &serde_json::json!({"text":"left\rreplace\rteh","raw":true}))?;
+        let replace = serde_json::json!({"at":Pos::body(1,0),"end":Pos::body(1,7),"text":"=rand()\r\n---\nright","raw":true,"paragraphs":true});
+        s.run("text.insertAtPosition", &replace)?;
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "left\n=rand()\n---\nright\nteh");
+        let append = serde_json::json!({"at":Pos::body(4,3),"text":"\nnext","raw":true,"paragraphs":true});
+        s.run("text.insertAtPosition", &append)?;
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "left\n=rand()\n---\nright\nteh\nnext");
+        Ok(())
+    }
+
+    #[test]
+    fn exact_edits_use_the_given_range_and_leave_typing_preferences_alone() -> Result<(), CmdError> {
+        for paragraphs in [false, true] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            s.run("text.insert", &serde_json::json!({"text":"the keep","raw":true}))?;
+            s.prefs.typing_replaces_selection = false;
+            s.prefs.overtype = true;
+            let replace = serde_json::json!({"at":Pos::body(0,0),"end":Pos::body(0,3),"text":"a","raw":true,"paragraphs":paragraphs});
+            s.run("text.insertAtPosition", &replace)?;
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "a keep");
+            let insert = serde_json::json!({"at":Pos::body(0,1),"text":"b","raw":true,"paragraphs":paragraphs});
+            s.run("text.insertAtPosition", &insert)?;
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "ab keep");
+            let delete = serde_json::json!({"at":Pos::body(0,0),"end":Pos::body(0,2),"text":"","raw":true,"paragraphs":paragraphs});
+            s.run("text.insertAtPosition", &delete)?;
+            assert_eq!(s.doc.plain_text(StoryRef::Body), " keep");
+            assert!(s.prefs.overtype && !s.prefs.typing_replaces_selection);
+        }
+        Ok(())
+    }
     #[test]
     fn rectangular_selection_is_never_consumed_by_a_positioned_insert() -> Result<(), CmdError> {
         let mut session = Session::new(wordcraft_doc::Document::new());

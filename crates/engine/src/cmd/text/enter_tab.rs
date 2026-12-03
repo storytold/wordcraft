@@ -77,20 +77,34 @@ pub const MAX_TYPED_PARAGRAPHS: usize = 10_000;
 /// one undo step instead of a command and a whole-document snapshot per line (#3692). Where
 /// Enter would do nothing (a one-line control, a check box, a list) the text is refused and,
 /// like any failed command, nothing of it stays. More than [`MAX_TYPED_PARAGRAPHS`] lines are
-/// refused before anything is typed.
-pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
+/// refused before anything is typed. For positioned raw input, separators are literal breaks,
+/// not keystrokes that can replace the surrounding text with AutoFormat or sample text.
+pub(super) fn insert_paragraphs(s: &mut Session, text: &str, keyboard: bool, raw: bool) -> CmdResult {
     let text = text.replace("\r\n", "\n");
     let lines = text.split(['\n', '\r', '\u{2029}']).count();
     if lines > MAX_TYPED_PARAGRAPHS {
         return Err(CmdError::Params(format!("text.insert: `text` has {lines} lines; type at most {MAX_TYPED_PARAGRAPHS} paragraphs per call")));
     }
-    typing_options(s, &text);
+    if keyboard {
+        typing_options(s, &text);
+    } else if text.is_empty() && !s.sel.is_collapsed() {
+        type_text(s, "")?;
+        return sel_result(s);
+    }
     for (i, line) in text.split(['\n', '\r', '\u{2029}']).enumerate() {
         if i > 0 {
             if crate::cmd::controls::refuses_paragraph(s) {
                 return Err(CmdError::Disabled("text.insert: this content control takes no paragraph breaks".into()));
             }
-            enter(s, false)?;
+            if !keyboard && raw {
+                crate::cmd::controls::prepare_edit(s)?;
+                let at = delete_selection(s)?;
+                let next = crate::cmd::split_para_as(s, &at, false)?;
+                s.sel = Selection::caret(next);
+                s.goal_x = None;
+            } else {
+                enter(s, false)?;
+            }
         }
         if !line.is_empty() {
             type_text(s, line)?;

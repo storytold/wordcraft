@@ -170,11 +170,8 @@ impl WordApp {
             let choice = self.writing.options.iter().find(|s| ui.button(s.as_str()).clicked()).cloned();
             if let Some(text) = choice {
                 self.session.close_typing();
-                let r = if let Some((a, b, _)) = &word {
-                    self.execute("text.insertAtPosition", json!({"at":a,"end":b,"text":text,"raw":true}))
-                } else {
-                    self.execute("text.insert", json!({"text":text,"raw":true}))
-                };
+                let (a, b) = word.as_ref().map_or_else(|| self.session.sel.ordered(), |(a, b, _)| (a.clone(), b.clone()));
+                let r = self.execute("text.insertAtPosition", json!({"at":a,"end":b,"text":text,"raw":true}));
                 self.session.close_typing();
                 match r {
                     Ok(_) => {
