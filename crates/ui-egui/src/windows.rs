@@ -221,7 +221,7 @@ impl WordApp {
     /// `ui.screenshot` and `ui.resize` are its. The root viewport when the windows don't have
     /// viewports of their own (the web app, embedded viewports) or the window has none yet.
     pub fn active_viewport(&self) -> ViewportId {
-        let Some(ctx) = self.ctx.as_ref().filter(|_| self.windows.native) else { return ViewportId::ROOT };
+        let Some(ctx) = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows()) else { return ViewportId::ROOT };
         let id = self.windows.list.active().unwrap_or(self.windows.shown);
         self.windows.viewport_of(ctx, id).unwrap_or(ViewportId::ROOT)
     }
@@ -242,6 +242,15 @@ impl WordApp {
             self.quit_requested = true;
         }
         go
+    }
+
+    /// A close prompt belongs to a window as well as a document: another view is not its owner.
+    pub(crate) fn window_has_document(&self, key: u64, document: u64) -> bool {
+        self.windows.get(key).is_some_and(|w| w.doc == document)
+    }
+
+    pub(crate) fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {
+        if key == self.windows.shown() { Some(&mut self.dialog_host) } else { self.windows.get_mut(key)?.ui.as_mut().map(|ui| &mut ui.dialog_host) }
     }
 
     /// Put the drawn window's state away and draw window `key`, with its document active. False
@@ -311,7 +320,7 @@ impl WordApp {
     }
 
     /// The window that comes forward when the drawn window closes and other windows show its
-    /// document, which then stays open: the one of all the others focused last. `None` when the
+    /// document, which then stays open: the one on that document focused last. `None` when the
     /// drawn window is its document's only one.
     pub(crate) fn other_window_on_document(&self) -> Option<u64> {
         let shown = self.windows.shown;
@@ -319,7 +328,7 @@ impl WordApp {
         if !self.windows.native || !self.windows.list.iter().any(|(id, w)| id != shown && w.doc == doc) {
             return None;
         }
-        self.windows.list.recent().find(|&id| id != shown).map(WindowId::get)
+        self.windows.list.recent().find(|&id| id != shown && self.windows.list.get(id).is_some_and(|w| w.doc == doc)).map(WindowId::get)
     }
 
     /// Whether command `id` (File › Close) closes the drawn window alone, asking nothing: other
@@ -464,7 +473,7 @@ impl WordApp {
             w.requests.push(req.clone());
         }
         if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
+            ctx.request_repaint_of(self.windows.viewport(ctx, key).unwrap_or(ViewportId::ROOT));
         }
         true
     }
@@ -532,6 +541,7 @@ impl WordApp {
         // active window is shown alone: every window would draw the same widgets in one viewport.
         if !WindowHost::of(&ctx).opens_windows() {
             let active = self.windows.list.active().unwrap_or(self.windows.shown);
+            self.reconcile_single_window_close(active.get());
             self.draw_entry(ui, active.get());
             self.after_windows();
             return;
@@ -658,6 +668,9 @@ impl WordApp {
     /// The close button of window `key` (not the last one): File › Close in that window, which
     /// asks about unsaved changes first.
     pub(crate) fn close_window(&mut self, key: u64) {
+        if self.raise_closing().is_some() {
+            return;
+        }
         if !self.enter_window(key) {
             return;
         }

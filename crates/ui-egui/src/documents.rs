@@ -47,6 +47,7 @@ impl WordApp {
     /// With native windows ([`crate::windows`]) the window that shows the document comes to the
     /// front instead, or a new one opens for it.
     pub(crate) fn sync_document(&mut self) {
+        self.reconcile_closing();
         let id = self.session.document_id();
         if self.windows.native() {
             self.prune_windows();
@@ -60,14 +61,9 @@ impl WordApp {
         let left = std::mem::replace(&mut self.shown_document, id);
         let seen = self.carry_document_state(left, id);
         self.window_shows(id);
+        self.reconcile_closing();
 
         self.canvas.show_other_document(seen);
-        // A Save Changes prompt asked about the document that left: it goes, and its answer with it. The
-        // operation stays (a quit closing documents one by one moves on), and an answer that arrives anyway
-        // is refused as being about a replaced document (`apply_close_answer`).
-        if let Some(id) = self.closing.as_mut().and_then(|c| c.prompt.take()) {
-            self.close_prompt(id);
-        }
         if let Some(ctx) = self.ctx.clone() {
             crate::dialogs::host::close_all(self, &ctx);
         }
@@ -452,7 +448,7 @@ mod tests {
         crate::test_harness::frames(&mut h, 4);
         h.state_mut().run("ui.backstage", json!({"page": "home"})).unwrap();
         crate::test_harness::frames(&mut h, 4);
-        let at = h.get_by_label("Studio handbook (sample)").rect().center();
+        let at = h.get_by_label("Studio handbook").rect().center();
         let button =
             |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         h.input_mut().events.extend([egui::Event::PointerMoved(at), button(true)]);
