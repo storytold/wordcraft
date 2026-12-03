@@ -11,6 +11,259 @@ fn compare_marks_changes() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "The dog sat.\nKeep this.\nNew line here.");
 }
 
+/// Top-level body blocks that are empty paragraphs.
+fn empty_paras(s: &Session) -> usize {
+    s.doc.body.iter().filter(|b| matches!(b.as_para(), Some(p) if p.is_empty())).count()
+}
+
+#[test]
+fn compare_marks_a_whole_paragraph_and_its_mark() {
+    // A whole inserted paragraph carries the insertion on its mark, not just on its runs.
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nNEW\nB"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    let mid = s.doc.body[1].as_para().unwrap();
+    assert_eq!(mid.plain_text(), "NEW");
+    assert!(mid.mark.ins.is_some(), "the inserted paragraph's mark is not marked inserted");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "rejecting an inserted paragraph left an empty paragraph behind");
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nNEW\nB"})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nNEW\nB");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0, "accepting an inserted paragraph left an empty paragraph behind");
+
+    // A whole deleted paragraph carries the deletion on its mark.
+    let mut s = Session::new(Document::from_text("A\nOLD\nB"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    let mid = s.doc.body[1].as_para().unwrap();
+    assert_eq!(mid.plain_text(), "OLD");
+    assert!(mid.mark.del.is_some(), "the deleted paragraph's mark is not marked deleted");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "accepting a deleted paragraph left an empty paragraph behind");
+    let mut s = Session::new(Document::from_text("A\nOLD\nB"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nOLD\nB");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0, "rejecting a deleted paragraph left an empty paragraph behind");
+}
+
+#[test]
+fn compare_marks_an_empty_paragraphs_mark() {
+    // An empty inserted paragraph is stamped on its mark, though `format` skips its empty range.
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\n\nB"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    let empty = s.doc.body[1].as_para().unwrap();
+    assert!(empty.is_empty());
+    assert!(empty.mark.ins.is_some(), "the empty inserted paragraph's mark is not marked inserted");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "rejecting an empty inserted paragraph left it behind");
+
+    // An empty deleted paragraph is stamped on its mark too.
+    let mut s = Session::new(Document::from_text("A\n\nB"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    let empty = s.doc.body[1].as_para().unwrap();
+    assert!(empty.is_empty());
+    assert!(empty.mark.del.is_some(), "the empty deleted paragraph's mark is not marked deleted");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "accepting an empty deleted paragraph left it behind");
+}
+
+#[test]
+fn compare_keeps_another_authors_deletion_stamp() {
+    // A paragraph the original already carries as a tracked deletion by another author: Compare
+    // must keep that author's revision on its runs and on its paragraph mark, not re-attribute
+    // the block to its own deletion revision.
+    let mut doc = Document::from_text("A\nOLD\nB");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    for r in &mut p.runs {
+        r.props.del = Some(0);
+    }
+    p.mark.del = Some(0);
+    let mut s = Session::new(doc);
+    s.run("review.compare", &json!({"text": "A\nB", "author": "Bob"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    let mid = s.doc.body[1].as_para().unwrap();
+    assert_eq!(mid.plain_text(), "OLD");
+    assert!(mid.runs.iter().all(|r| r.props.del == Some(0)), "the runs' deletion was re-stamped: {:?}", mid.runs);
+    assert_eq!(mid.mark.del, Some(0), "the paragraph mark's deletion was re-stamped");
+    assert_eq!(s.doc.revisions.first().map(|r| (r.kind, r.author.as_str())), Some((RevisionKind::Delete, "Alice")));
+}
+
+#[test]
+fn compare_terminal_inserted_paragraph_resolves_fully() {
+    // A paragraph inserted at the very end is removed whole when rejected, leaving no empty
+    // paragraph behind.
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nB\nC"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "rejecting a terminal inserted paragraph left an empty paragraph behind");
+}
+
+#[test]
+fn compare_terminal_deleted_paragraph_resolves_fully() {
+    // The mirror of `compare_terminal_inserted_paragraph_resolves_fully`: a paragraph deleted
+    // from the very end is removed whole when accepted, leaving no empty paragraph behind.
+    let mut s = Session::new(Document::from_text("A\nB\nC"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "accepting a terminal deleted paragraph left an empty paragraph behind");
+}
+
+#[test]
+fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
+    // An empty paragraph between two tables is not the container's last block: removing it
+    // would make the tables adjacent, and they would join into one on reopen. Reject All only
+    // clears its mark.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let table = || std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0)));
+    let mut between = Paragraph::default();
+    between.mark.ins = Some(0);
+    doc.body = vec![table(), para_block(between), table(), para_block(Paragraph::with_text("end", Default::default()))];
+    let mut s = Session::new(doc);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let kinds: Vec<bool> = s.doc.body.iter().map(|b| matches!(**b, Block::Table(_))).collect();
+    assert_eq!(kinds, [true, false, true, false]);
+    let kept = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    assert!(kept.is_empty() && kept.mark.ins.is_none(), "{kept:?}");
+}
+
+#[test]
+fn compare_pins_rejecting_an_inserted_section_keeps_the_next_paragraphs_style() {
+    // Pins the fixed behaviour for rejecting an inserted paragraph that carries a section
+    // break. This was a known limitation recorded on `mark_block` (compare.rs): `resolve`'s
+    // `remove_empty_para` refused paragraphs carrying a section, so once the inserted
+    // paragraph's text was rejected the empty paragraph was joined into the next one, which
+    // took its properties ("Body" came back Normal instead of its original Heading 1). Fixed
+    // on main by #5734 (issue #5667): `resolve_para` now removes the section break first, so
+    // the empty paragraph goes whole and the following paragraph keeps its own properties.
+    // After Reject All the original is restored exactly.
+    let mut original = Document::from_text("Intro\nBody");
+    original.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style = Some("Heading1".into());
+    let mut s = Session::new(original);
+
+    let mut rev = Document::from_text("Intro\nAppendix\nBody");
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        p.props.style = Some("Normal".into());
+        p.section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
+    }
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap().props.style = Some("Heading1".into());
+    let path = std::env::temp_dir().join(format!("wc-compare-section-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Intro\nBody");
+    assert_eq!(s.doc.body.len(), 2);
+    let body = s.doc.body[1].as_para().unwrap();
+    assert_eq!(body.plain_text(), "Body");
+    assert_eq!(body.props.style.as_deref(), Some("Heading1"), "the following paragraph keeps its own properties (fixed on main by #5734)");
+}
+
+#[test]
+fn compare_pins_accepting_a_deleted_section_keeps_the_next_paragraphs_style() {
+    // The Accept-side mirror of `compare_pins_rejecting_an_inserted_section_keeps_the_next_paragraphs_style`:
+    // compare deletes a paragraph that carries a section break whole (original `A`, `OLD`
+    // with a section break, `B`; revised `A`, `B`). Accept All goes through the same #5734
+    // branch in `resolve_para` as the reject case: the section break is removed first, so
+    // the emptied paragraph goes whole instead of being joined into the next one. After
+    // Accept All the revised text stands exactly and `B` keeps its own properties.
+    let mut original = Document::from_text("A\nOLD\nB");
+    {
+        let p = original.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        p.props.style = Some("Normal".into());
+        p.section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
+    }
+    original.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap().props.style = Some("Heading1".into());
+    let mut s = Session::new(original);
+
+    let mut rev = Document::from_text("A\nB");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style = Some("Heading1".into());
+    let path = std::env::temp_dir().join(format!("wc-compare-section-accept-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(s.doc.body.len(), 3);
+    let mid = s.doc.body[1].as_para().unwrap();
+    assert_eq!(mid.plain_text(), "OLD");
+    assert!(mid.mark.del.is_some(), "the deleted sectioned paragraph's mark is not marked deleted");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "accepting the deleted sectioned paragraph left it behind");
+    let body = s.doc.body[1].as_para().unwrap();
+    assert_eq!(body.plain_text(), "B");
+    assert_eq!(body.props.style.as_deref(), Some("Heading1"), "the following paragraph keeps its own properties (fixed on main by #5734)");
+}
+
+#[test]
+fn compare_marks_the_last_paragraphs_mark() {
+    // Inserted last paragraph: rejecting removes it whole.
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nB\nNEW"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    assert!(s.doc.body[2].as_para().unwrap().mark.ins.is_some());
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0);
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nB\nNEW"})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nNEW");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0);
+
+    // Deleted last paragraph: accepting removes it whole.
+    let mut s = Session::new(Document::from_text("A\nB\nOLD"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    assert_eq!(s.doc.body.len(), 3);
+    assert!(s.doc.body[2].as_para().unwrap().mark.del.is_some());
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0);
+    let mut s = Session::new(Document::from_text("A\nB\nOLD"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nOLD");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0);
+}
+
+#[test]
+fn compare_keeps_the_only_paragraphs_mark() {
+    let mut s = Session::new(Document::from_text(""));
+    s.doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, s.author.clone(), ""));
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.ins = Some(0);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 1);
+    assert!(s.doc.body[0].as_para().unwrap().mark.ins.is_none());
+}
+
 #[test]
 fn compare_options_ignore_case_and_white_space() {
     let original = "The Cat sat.\nTwo  spaces here.";
@@ -1661,10 +1914,32 @@ fn spreadsheet_rejects_hostile_values() {
     }
 }
 
+/// A CSV too wide or too long for a table is refused, not cut.
+#[test]
+fn insert_spreadsheet_refuses_a_csv_a_table_cannot_hold() {
+    use crate::cmd::insert::MAX_TABLE_ROWS;
+    use wordcraft_doc::table::MAX_COLS;
+    let mut s = Session::new(Document::new());
+    // Wider than a table's columns.
+    let wide = format!("{}\nvalue", "c,".repeat(MAX_COLS));
+    let e = s.run("insert.spreadsheet", &json!({"csv": wide})).unwrap_err();
+    assert!(e.to_string().contains(&format!("{MAX_COLS} columns")), "{e}");
+    // Longer than a table's rows: the records above the limit would be lost quietly.
+    let long = format!("value\n{}", "value\n".repeat(MAX_TABLE_ROWS));
+    let e = s.run("insert.spreadsheet", &json!({"csv": long})).unwrap_err();
+    assert!(e.to_string().contains(&format!("{MAX_TABLE_ROWS} rows")), "{e}");
+    // A table's own width and length are fine.
+    let ok = format!("{}\nvalue", "c,".repeat(MAX_COLS - 1));
+    s.run("insert.spreadsheet", &json!({"csv": ok})).unwrap();
+    let ok = "value\n".repeat(MAX_TABLE_ROWS);
+    s.run("insert.spreadsheet", &json!({"csv": ok})).unwrap();
+}
+
 /// The inspector's removals delete straight from the document, so they aren't tracked: on a
 /// document that tracks changes the text would go with no revision to show for it, and the
 /// revision trail would be broken behind the user's back. The removal is refused instead,
 /// and the document is left as it was.
+
 #[test]
 fn inspect_removals_are_refused_while_the_document_tracks_changes() {
     let mut s = Session::new(Document::from_text("Visible text.\nHidden text."));
