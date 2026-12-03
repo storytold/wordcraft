@@ -10172,7 +10172,6 @@ fn a_line_breaks_after_the_space_of_an_opening_bracket() {
     assert!(lines.iter().any(|l| l.trim_end().ends_with('(')), "no line ends with the bracket: {lines:?}");
 }
 
-/// The lines of the body's first paragraph, as text.
 /// The text of every laid-out line.
 fn body_lines(l: &DocLayout, text: &str) -> Vec<String> {
     l.pages
