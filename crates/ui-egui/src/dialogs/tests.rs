@@ -1037,6 +1037,27 @@ fn page_setup_refuses_margins_that_dont_fit_and_applies_smaller_ones_first() {
     assert_eq!((s.page_w.round(), s.page_h.round(), s.margin_left.round(), s.margin_top.round()), (100.0, 500.0, 18.0, 18.0));
 }
 
+/// #7108: an exact (negative) top or bottom margin Page Setup's OK didn't change stays exact
+/// when another side changes, as with the ruler and `layout.margins`; one changed in the
+/// dialog takes the value shown.
+#[test]
+fn page_setup_keeps_an_exact_margin_it_didnt_change() {
+    let mut h = app_harness(app_with("Page"));
+    h.run_steps(2);
+    let sect = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    {
+        let x = &mut h.state_mut().session.doc.last_section;
+        (x.margin_top, x.margin_bottom) = (-60.0, -40.0);
+    }
+    page_setup(&mut h, |f| f.margins.left = 80.0);
+    assert!(!is_open(h.state(), "pageSetup"));
+    let x = sect(&h);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (-60.0, -40.0, 80.0), "the exact margins kept");
+    page_setup(&mut h, |f| f.margins.top = 50.0);
+    let x = sect(&h);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (50.0, -40.0, 80.0), "the changed one set, the other kept");
+}
+
 /// #1433: one OK in Page Setup is one undo step, whichever order its commands run in (the
 /// size first; the margins first; margins of 0 in between), and Undo restores the section.
 #[test]
