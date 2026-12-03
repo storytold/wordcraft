@@ -188,17 +188,20 @@ impl TableReader {
         let file = std::fs::File::open(path).ok()?;
         let mut reader = TableReader { file, faces: Vec::new() };
         let head = reader.read_at(0, 12)?;
-        // A collection lists where each face's table directory starts.
-        let starts: Vec<u32> = if head.starts_with(b"ttcf") {
+        // A collection lists where each face's table directory starts; standalone fonts start at 0.
+        if head.starts_with(b"ttcf") {
             let n = be32(&head, 8).unwrap_or(0).min(Self::MAX_FACES) as usize;
-            reader.read_at(12, n * 4).map(|b| b.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect()).unwrap_or_default()
-        } else {
-            vec![0]
-        };
-        for start in starts {
-            if let Some(records) = reader.directory(start) {
-                reader.faces.push(records);
+            let offsets = reader
+                .read_at(12, n * 4)
+                .map(|b| b.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect::<Vec<_>>())
+                .unwrap_or_default();
+            for start in offsets {
+                if let Some(records) = reader.directory(start) {
+                    reader.faces.push(records);
+                }
             }
+        } else if let Some(records) = reader.directory_after_head(0, &head) {
+            reader.faces.push(records);
         }
         Some(reader)
     }
@@ -206,6 +209,11 @@ impl TableReader {
     /// The table records of the face whose table directory starts at `start`.
     fn directory(&mut self, start: u32) -> Option<Vec<[u8; 16]>> {
         let dir = self.read_at(start.into(), 12)?;
+        self.directory_after_head(start, &dir)
+    }
+
+    /// Read `tables * 16` directory records right after the 12-byte table header at `start`.
+    fn directory_after_head(&mut self, start: u32, dir: &[u8]) -> Option<Vec<[u8; 16]>> {
         let tables = u16::from_be_bytes(dir.get(4..6)?.try_into().ok()?) as usize;
         let records = self.read_at(u64::from(start) + 12, tables * 16)?;
         Some(records.as_chunks::<16>().0.to_vec())
