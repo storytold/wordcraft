@@ -106,7 +106,7 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
                             // whose time is not [`iso_time_text`] stays unread instead of reading as
                             // the nearest date or time.
                             (Value::Number(_), craft_xlsx::CellValue::Date(text), Some(_))
-                                if !date_part_exists(text) || time_part(text).is_some_and(|time| !iso_time_text(time)) =>
+                                if !date_part_exists(text) || offset_and_z(text) || time_part(text).is_some_and(|time| !iso_time_text(time)) =>
                             {
                                 String::new()
                             }
@@ -123,7 +123,11 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
                             }
                             // A `t="d"` cell the workbook's date system cannot hold, such as a date
                             // before 1904 in the 1904 system, keeps its text.
-                            (Value::Empty, craft_xlsx::CellValue::Date(text), _) if iso_date_text(text) => clamp_cell(text.clone()),
+                            // A time alone that the reader does not convert, such as one with a
+                            // negative offset, keeps its text too.
+                            (Value::Empty, craft_xlsx::CellValue::Date(text), _) if iso_date_text(text) || iso_time_alone(text) => {
+                                clamp_cell(text.clone())
+                            }
                             _ => display(&value, kind, wb.date_1904),
                         };
                         if !s.is_empty() {
@@ -232,16 +236,17 @@ fn display(v: &Value, kind: Option<DateKind>, date_1904: bool) -> String {
 /// [`iso_time_text`], and `craft_xlsx::iso_date_serial` reads it without its offset, since it
 /// does not read a `-` offset.
 fn iso_date_text(text: &str) -> bool {
-    text.trim().trim_end_matches('Z').split_once('-').is_some_and(|(year, rest)| {
-        let checked = match rest.split_once('T') {
-            Some((date, time)) => iso_time_text(time).then(|| format!("2000-{date}T{}", time.split(['+', '-']).next().unwrap_or(time))),
-            None => Some(format!("2000-{rest}")),
-        };
-        !year.is_empty()
-            && year.bytes().all(|b| b.is_ascii_digit())
-            && day_in_month(year, rest)
-            && checked.is_some_and(|checked| craft_xlsx::iso_date_serial(&checked, false).is_some())
-    })
+    !offset_and_z(text)
+        && text.trim().trim_end_matches('Z').split_once('-').is_some_and(|(year, rest)| {
+            let checked = match rest.split_once('T') {
+                Some((date, time)) => iso_time_text(time).then(|| format!("2000-{date}T{}", time.split(['+', '-']).next().unwrap_or(time))),
+                None => Some(format!("2000-{rest}")),
+            };
+            !year.is_empty()
+                && year.bytes().all(|b| b.is_ascii_digit())
+                && day_in_month(year, rest)
+                && checked.is_some_and(|checked| craft_xlsx::iso_date_serial(&checked, false).is_some())
+        })
 }
 
 /// Whether `time` is written as `hh:mm` or `hh:mm:ss` with an optional fraction of a second,
@@ -257,28 +262,33 @@ fn iso_time_text(time: &str) -> bool {
         let (h, m) = match o.split_once(':') {
             Some((h, m)) if m.len() == 2 => (h, m),
             Some(_) => return false,
-            None if o.len() == 4 => o.split_at(2),
+            // A compact offset is four ASCII digits; anything else of that length is rejected
+            // here rather than split, since a split could fall inside a multi-byte character.
+            None if o.len() == 4 && digits(o) => o.split_at(2),
             None => (o, "00"),
         };
         h.len() == 2 && digits(h) && digits(m) && h < "24" && m < "60"
     });
+    // A clock field of ASCII digits whose value is below `limit`.
+    let field = |s: &str, limit: u32| s.len() == 2 && digits(s) && s.parse::<u32>().is_ok_and(|n| n < limit);
     let mut parts = clock.split(':');
     let (Some(h), Some(m)) = (parts.next(), parts.next()) else {
         return false;
     };
     let seconds_ok = parts.next().is_none_or(|s| match s.split_once('.') {
-        Some((whole, fraction)) => digits(whole) && digits(fraction),
-        None => digits(s),
+        Some((whole, fraction)) => field(whole, 60) && digits(fraction),
+        None => field(s, 60),
     });
-    offset_ok && digits(h) && digits(m) && seconds_ok && parts.next().is_none()
+    offset_ok && field(h, 24) && field(m, 60) && seconds_ok && parts.next().is_none()
 }
 
 /// Whether the date in a `t="d"` cell's text, if it has one, names a day its month and year have
-/// (1900-02-29 included, as in [`day_in_month`]). A time alone has no date and passes.
+/// (1900-02-29 included, as in [`day_in_month`]). A time alone has no date and passes; a `T`
+/// needs a date before it.
 fn date_part_exists(text: &str) -> bool {
     let text = text.trim().trim_end_matches('Z');
     let date = text.split('T').next().unwrap_or(text);
-    if !date.contains('-') || date.contains(':') {
+    if !text.contains('T') && (!date.contains('-') || date.contains(':')) {
         return true;
     }
     text.split_once('-').is_some_and(|(year, rest)| !year.is_empty() && year.bytes().all(|b| b.is_ascii_digit()) && day_in_month(year, rest))
@@ -293,6 +303,19 @@ fn time_part(text: &str) -> Option<&str> {
         None if text.contains(':') => Some(text),
         None => None,
     }
+}
+
+/// Whether a `t="d"` cell's time has both a numeric offset and a trailing `Z`, such as
+/// `13:45:00+02:00Z`, which is not ISO 8601.
+fn offset_and_z(text: &str) -> bool {
+    text.trim().ends_with('Z') && time_part(text).is_some_and(|time| time.contains(['+', '-']))
+}
+
+/// Whether a `t="d"` cell's text is a time alone, without a date or `T`, that
+/// [`iso_time_text`] accepts.
+fn iso_time_alone(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains('T') && !offset_and_z(text) && time_part(text).is_some_and(|time| time == text.trim_end_matches('Z') && iso_time_text(time))
 }
 
 /// Whether the `MM-DD` at the start of `rest` names a day that `year` (ASCII digits) has.
@@ -513,6 +536,8 @@ fn custom_date(code: &str) -> Option<DateKind> {
                         break;
                     }
                 }
+                // Skipped text still separates the tokens on either side of it.
+                plain.push(' ');
             }
             '[' => {
                 let mut inner = String::new();
@@ -531,15 +556,22 @@ fn custom_date(code: &str) -> Option<DateKind> {
                 if elapsed.is_none() && inner.chars().all(|q| inner.starts_with(q)) {
                     elapsed = unit;
                 }
+                plain.push(' ');
             }
             '\\' | '_' | '*' => {
                 chars.next();
+                plain.push(' ');
             }
             c => plain.extend(c.to_lowercase()),
         }
     }
     let has = |c: char| plain.contains(c);
-    let date = has('d') || has('y');
+    // `mmm` and longer always show a month; `e` and `ee` show a year, except as the exponent of a
+    // number format such as `0.00E+00`.
+    let runs: Vec<&str> = plain.split(|c: char| !c.is_alphabetic()).filter(|r| !r.is_empty()).collect();
+    let month_name = plain.split(|c: char| c != 'm').any(|r| r.len() >= 3);
+    let era_year = !has('0') && !has('#') && !has('?') && runs.iter().any(|r| r.len() <= 2 && r.bytes().all(|b| b == b'e'));
+    let date = has('d') || has('y') || month_name || era_year;
     // `AM/PM` and `A/P` show the half of the day, a time.
     let time = has('h') || has('s') || plain.contains("am/pm") || plain.contains("a/p");
     if let (Some(unit), false) = (elapsed, date) {
@@ -561,6 +593,11 @@ fn serial_date(serial: f64, date1904: bool, kind: DateKind) -> Option<String> {
         return None;
     }
     let mut days = serial.floor() as i64;
+    // Day 60 of the 1900 system is 29 February 1900, which never was, even when its time of day
+    // rounds up into the next day.
+    if !date1904 && days == 60 && matches!(kind, DateKind::Date | DateKind::DateTime) {
+        return None;
+    }
     // The time of day to the millisecond.
     let mut ms = ((serial - serial.floor()) * 86_400_000.0).round() as i64;
     // A time that rounds up to midnight moves to the next day; a date alone stays on its day.
@@ -645,13 +682,29 @@ fn ods_value(c: &craft_ods::Cell) -> String {
         return String::new();
     }
     let typed = match (c.value_type, c.raw.as_deref().map(str::trim)) {
-        (Some(T::Float | T::Boolean), Some(_)) => c.value().map(|v| format_value(&v)),
+        (Some(T::Float | T::Boolean), Some(_)) => c.value().map(|v| ods_format(&v)),
         (Some(T::Date), Some(v)) => iso_datetime(v),
         (Some(T::Time), Some(v)) => iso_time(v),
-        (Some(T::Percentage | T::Currency | T::String), Some(_)) if c.text.is_empty() => c.value().map(|v| format_value(&v)),
+        (Some(T::Percentage | T::Currency | T::String), Some(_)) if c.text.is_empty() => c.value().map(|v| ods_format(&v)),
         _ => None,
     };
     typed.unwrap_or_else(|| clamp_cell(c.text.clone()))
+}
+
+/// An OpenDocument value as [`format_value`] gives it, except that a number keeps every digit of
+/// its stored value: a whole number under 1E21 without a fraction, anything else as the shortest
+/// text that reads back as the same value. Excel's 15-digit display rounding is not applied.
+fn ods_format(v: &Value) -> String {
+    match v {
+        Value::Number(n) if n.is_finite() => {
+            if n.fract() == 0.0 && n.abs() < 1e21 {
+                format!("{:.0}", n + 0.0)
+            } else {
+                format!("{n}")
+            }
+        }
+        _ => format_value(v),
+    }
 }
 
 /// An ISO 8601 date or date-time (`2024-03-05`, `2024-03-05T13:45:00.000`) as `yyyy-mm-dd`,
@@ -973,6 +1026,68 @@ mod tests {
     }
 
     #[test]
+    fn malformed_date_cell_times_stay_unread() {
+        // A compact offset that is not four ASCII digits, a clock field out of range, a `T` with
+        // no date, and an offset followed by a Z all stay unread.
+        let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1" t="d"><v>06:00+1€</v></c><c r="C1" t="d"><v>2024-03-05T06:00+1€</v></c><c r="D1" t="d"><v>2024-03-05T06:00:60</v></c><c r="E1" t="d"><v>2024-03-05T06:60</v></c><c r="F1" t="d"><v>2024-03-05T24:00</v></c><c r="G1" t="d"><v>T06:00</v></c><c r="H1" t="d"><v>2024-03-05T13:45:00+02:00Z</v></c><c r="I1" t="d"><v>1800-03-05T06:00:00+02:00Z</v></c><c r="J1" t="d"><v>06:00-05:00Z</v></c><c r="K1" t="d"><v>6:0-05:00</v></c><c r="L1" t="d"><v>6:00</v></c></row>"#;
+        let book = styled_workbook(rows, "", r#"<xf numFmtId="0"/>"#);
+        assert_eq!(read_rows(&book, Pick::Index(0)).unwrap().1, [["1"]]);
+        // Valid compact offsets, fractions and times alone are kept.
+        let rows = r#"<row r="1"><c r="A1" t="d"><v>2024-03-05T06:00+0200</v></c><c r="B1" t="d"><v>2024-03-05T06:00:59.5</v></c><c r="C1" t="d"><v>06:00</v></c><c r="D1" t="d"><v>06:00-05:00</v></c><c r="E1" t="d"><v>06:00+05:00</v></c></row>"#;
+        let book = styled_workbook(rows, "", r#"<xf numFmtId="0"/>"#);
+        assert_eq!(
+            read_rows(&book, Pick::Index(0)).unwrap().1,
+            [["2024-03-05T06:00+0200", "2024-03-05 06:00:59.5", "06:00", "06:00-05:00", "06:00+05:00"]]
+        );
+        assert!(!iso_time_text("06:00+1€"));
+        assert!(iso_time_text("06:00+0200"));
+    }
+
+    #[test]
+    fn hostile_date_cell_text_never_panics() {
+        for text in [
+            "06:00+1€",
+            "06:00-€1",
+            "06:00+€€",
+            "T",
+            "T€",
+            "€-€-€T€:€",
+            "06:€:00",
+            "1€-02-03",
+            "2024-0€-03T06:00",
+            "Z",
+            "+Z",
+            "-",
+            ":",
+            "2024-03-05T06:00+1€Z",
+        ] {
+            let _ = (iso_time_text(text), iso_date_text(text), iso_time_alone(text), date_part_exists(text), offset_and_z(text));
+            let rows = format!(r#"<row r="1"><c r="A1" t="d"><v>{text}</v></c></row>"#);
+            let _ = read_rows(&styled_workbook(&rows, "", r#"<xf numFmtId="0"/>"#), Pick::Index(0));
+        }
+    }
+
+    #[test]
+    fn month_names_and_era_years_read_as_dates() {
+        assert_eq!(NumFmt::code("mmm hh:mm").date_kind(45356.75), Some(DateKind::DateTime));
+        assert_eq!(NumFmt::code(r#"mmm" at "hh:mm"#).date_kind(45356.75), Some(DateKind::DateTime));
+        assert_eq!(NumFmt::code(r"mmm\ hh:mm").date_kind(45356.75), Some(DateKind::DateTime));
+        assert_eq!(serial_date(45356.75, false, DateKind::DateTime).as_deref(), Some("2024-03-05 18:00"));
+        assert_eq!(NumFmt::code("hh:mm").date_kind(0.75), Some(DateKind::Time));
+        assert_eq!(NumFmt::code("e/m/d").date_kind(45356.0), Some(DateKind::Date));
+        assert_eq!(NumFmt::code("ee mmm").date_kind(45356.0), Some(DateKind::Date));
+        assert_eq!(NumFmt::code("0.00E+00").date_kind(45356.0), None);
+        assert_eq!(NumFmt::code("General").date_kind(45356.0), None);
+    }
+
+    #[test]
+    fn the_day_that_never_was_stays_unread_when_its_time_rounds_up() {
+        assert_eq!(serial_date(60.9999999999, false, DateKind::DateTime), None);
+        assert_eq!(serial_date(60.9999999999, false, DateKind::Date), None);
+        assert_eq!(serial_date(61.0, false, DateKind::Date).as_deref(), Some("1900-03-01"));
+    }
+
+    #[test]
     fn a_styled_date_cell_keeps_its_time() {
         let rows = r#"<row r="1"><c r="A1" s="1" t="d"><v>2024-03-05T13:45:00</v></c><c r="B1" s="2" t="d"><v>2024-03-05</v></c></row>"#;
         let book = styled_workbook(rows, "", r#"<xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="20"/>"#);
@@ -1072,6 +1187,15 @@ mod tests {
         assert_eq!(rows[1], ["Ada  L\nx", "", "3.5", "2024-03-05", "FALSE", "13:45"]);
         assert_eq!(rows[1], rows[2]);
         assert_eq!(rows[3], ["2024-03-05 13:45:30", "someday", "25%", "9"]);
+    }
+
+    #[test]
+    fn ods_floats_keep_every_digit() {
+        let book = spreadsheet(
+            r#"<table:table table:name="S"><table:table-row><table:table-cell office:value-type="float" office:value="1.0000000000000002"><text:p>1</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="0.1"><text:p>0.1</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="1000000000000000128"><text:p>1</text:p></table:table-cell></table:table-row></table:table>"#,
+        )
+        .unwrap();
+        assert_eq!(read_rows(&book, Pick::Index(0)).unwrap().1, [["1.0000000000000002", "0.1", "1000000000000000128"]]);
     }
 
     #[test]
