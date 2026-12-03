@@ -419,6 +419,12 @@ impl WordApp {
             && form.is_none_or(|(id, serial)| self.window_dialog_host(window).is_some_and(|host| host.open_serial(id) == Some(serial)))
     }
 
+    /// Tell a row its pick will not open (the window's close or quit prompt took its place): Cancelled under its
+    /// ticket, bound as it was filed, so only that row reads it.
+    pub(super) fn cancel_row_pick(&mut self, window: u64, document: u64, row: RowTarget) {
+        self.owned_picks.rows.answer(row.id, RowOwner { window, document }, row.form, row.surface, Picked::Cancelled);
+    }
+
     /// Post a settled row pick's answer under its exact ticket, bound to the native window it was pinned to (or, for
     /// an owner that had none at filing, the one it has now); its row takes it on the owner's next draw. A system
     /// dialog that could not show, or failed, says so in the owner window.
