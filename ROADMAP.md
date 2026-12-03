@@ -1559,6 +1559,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-11-03 | trivial | Progress log: a line breaks after a hyphen before a slash (#3408) |
 | 2026-10-19 | trivial | Progress log: Latin text in right-to-left lines keeps its order (#2150) |
 | 2026-10-30 | trivial | Progress log: Left and Right step into an equation next to the caret (#4138); readiness estimates unchanged |
+| 2026-12-03 | trivial | Progress log: the math symbols no bundled face covered (∮ ∯ ∰ ∬ ∭, the letter-like symbols, the mathematical alphanumerics) draw from a bundled math symbol face, so the web build shows them instead of missing-glyph boxes (#8597); readiness estimates unchanged |
 
 ### Format Painter integration refresh, 2026-10-30
 

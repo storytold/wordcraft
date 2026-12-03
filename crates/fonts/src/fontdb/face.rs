@@ -9,6 +9,11 @@ pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
 /// The bundled fonts (OFL), as font file bytes. Japanese fonts are not bundled: they come from
 /// the optional craft-fonts build input ([`crate::japanese_document_fonts`]).
+///
+/// The last one is the math symbol face: the bundled text faces cover `∫ ∑ ∏ √ ∞`, but none of
+/// them covers the rarer math operators (`∬ ∭ ∮ ∯ ∰`, the `⨀`-class operators), the letter-like
+/// symbols or the mathematical alphanumerics, so a build without system fonts (the web build)
+/// drew them as missing-glyph boxes (#8597).
 pub fn bundled() -> &'static [&'static [u8]] {
     BUNDLED
 }
@@ -37,6 +42,7 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
     INTER_SEMIBOLD,
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../../../assets/fonts/WordCraftMathSymbols-Regular.ttf"),
 ];
 
 #[derive(Clone)]

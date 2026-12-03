@@ -252,6 +252,32 @@ fn characters_the_math_font_lacks_fall_back() {
     }
 }
 
+/// #8597: the rare math operators the bundled text faces lack (`∬ ∭ ∮ ∯ ∰`) draw from the
+/// bundled math symbol face, not as a missing-glyph box. The web build has no system fonts to
+/// fall back on, so without that face they drew as boxes there.
+#[test]
+fn the_rare_math_operators_draw_a_glyph() {
+    crate::test_fonts();
+    let x = || vec![MNode::Run(MRun::new("x"))];
+    for c in ['∬', '∭', '∮', '∯', '∰'] {
+        let nodes = [
+            MNode::Nary { chr: c, lim_loc: None, grow: false, sub_hide: true, sup_hide: true, sub: vec![], sup: vec![], e: x() },
+            MNode::Delim { beg: Some(c), end: Some(c), sep: None, grow: true, shp_match: false, elems: vec![x()] },
+        ];
+        for display in [false, true] {
+            for n in &nodes {
+                let m =
+                    layout_equation(&Math { nodes: vec![n.clone()], ..Default::default() }, "", &rc(), display, 400.0, &MathProps::default(), &mut 0);
+                for it in &m.items {
+                    if let MItem::Glyphs { glyphs, .. } = it {
+                        assert!(glyphs.iter().all(|g| g.0 != 0), "{c:?} drew a missing glyph in {n:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn caret_slots_cover_every_position() {
     crate::test_fonts();

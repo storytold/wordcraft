@@ -1,9 +1,10 @@
 # Layout test fonts
 
-Layout unit tests use only the 13 font files already pinned under `assets/fonts/`: Source Sans 3,
-Source Serif 4, Inter and JetBrains Mono, with their bundled styles. Family listings also include
-legacy style names such as Inter Medium. They do not load installed fonts, user font preferences,
-or the optional `CRAFT_FONTS_DIR` input. No download or extra font checkout is required.
+Layout unit tests use only the 14 font files already pinned under `assets/fonts/`: Source Sans 3,
+Source Serif 4, Inter, JetBrains Mono and the WordCraft Math Symbols face, with their bundled
+styles. Family listings also include legacy style names such as Inter Medium. They do not load
+installed fonts, user font preferences, or the optional `CRAFT_FONTS_DIR` input. No download or
+extra font checkout is required.
 
 Layout entry points (`layout`, `layout_para`, `layout_equation` and
 `display::mark_text_width`) initialize the process-wide font database once in unit-test builds,
