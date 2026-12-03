@@ -17,6 +17,7 @@ mod appimage_env;
 #[cfg(test)]
 mod build_channel;
 mod build_flavor;
+mod clipboard;
 mod control_server;
 mod default_apps;
 mod launch_profile;
@@ -243,6 +244,12 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     let make_default_app: Option<MakeDefault> = None;
     Services {
         print: Some(spool),
+        #[cfg(windows)]
+        clipboard_picture: Some(Box::new(clipboard::picture)),
+        // Other platforms keep the framework's clipboard: a service that always returns None
+        // would be treated as an exclusive reader and suppress bitmap paste and Paste Special.
+        #[cfg(not(windows))]
+        clipboard_picture: None,
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
@@ -617,6 +624,13 @@ fn main() -> eframe::Result {
         None => std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty()).unwrap_or_else(|| wordcraft_ui_egui::os_window::APP_ID.to_string()),
     };
     let mut options = eframe::NativeOptions {
+        // Handle Ctrl+C/X/V ourselves. egui-winit consumes Ctrl+V before the canvas sees it and
+        // answers it with its own arboard clipboard read; on Windows arboard fails outright when a
+        // program puts a damaged "PNG" flavour beside a valid bitmap, emitting no paste event at
+        // all, so the host's DIB reader never ran. As ordinary key events the chord reaches the
+        // canvas, which runs edit.paste and reads the clipboard through the host instead. The
+        // framework's text fields paste via its own clipboard handle, not egui's TextEdit.
+        clipboard_shortcuts: false,
         viewport: egui::ViewportBuilder::default()
             .with_title(wordcraft_ui_egui::os_window::name_for(wordcraft_ui_egui::os_window::identity()))
             .with_app_id(app_id)

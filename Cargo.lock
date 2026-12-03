@@ -9134,6 +9134,7 @@ dependencies = [
 name = "wordcraft"
 version = "0.18.1"
 dependencies = [
+ "clipboard-win",
  "craft",
  "craft-nightly",
  "craft-proof",

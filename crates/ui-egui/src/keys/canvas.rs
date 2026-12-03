@@ -655,7 +655,11 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
 fn paste(app: &mut WordApp, ctx: &egui::Context) {
     let clip = ClipboardHandle::of(ctx);
     let text = clip.read_text().ok().flatten();
-    if text.is_none() && !clip.has(&[RGBA8, URI_LIST, HTML, RTF]) {
+    // The framework's format probe can't see every bitmap (on Windows arboard's DIB read fails
+    // for common clipboard pictures, #3623). When the host supplies a picture service, let the
+    // paste command ask it rather than bailing here.
+    let may_paste_picture = app.services.clipboard_picture.is_some();
+    if text.is_none() && !may_paste_picture && !clip.has(&[RGBA8, URI_LIST, HTML, RTF]) {
         return;
     }
     if let Some(t) = &text
