@@ -50,6 +50,7 @@ struct Breaker<'e> {
     grid: Option<Grid>,
     bidi: bool,
     est_h: f32,
+    row_h: f32,
     table_h: f32,
     first_x0: Option<f32>,
     hcache: Vec<(u32, u32, f32)>,
@@ -166,12 +167,7 @@ pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, l
     let exclusions = mirrored.as_deref().unwrap_or(env.exclusions);
     let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level);
     loop {
-        let mut sc = bk.begin_line(pl);
-        sc.scan(&mut bk, pl);
-        if sc.skip {
-            bk.skip_row(&sc);
-            continue;
-        }
+        let sc = bk.scan_line(pl);
         let end = bk.close_line(pl, sc);
         if bk.next_line(pl, end) {
             break;
@@ -185,13 +181,30 @@ impl<'e> Breaker<'e> {
         let rp = pl.rp.clone();
         let width = env.width.max(MIN_LINE_WIDTH);
         let settings = &env.doc.settings;
-        let est_h = pl
-            .styles
-            .get(mark_style as usize)
-            .map(|st| (st.ascent + st.descent) * if let LineSpacing::Multiple(m) = rp.line_spacing { m } else { 1.0 })
-            .unwrap_or(14.0)
-            .max(1.0);
-        Breaker {
+        let grid = Some(env.grid).filter(|g| g.line.is_some() && rp.snap_to_grid);
+        // Keep a paragraph-wide estimate for layout probes; each row starts with its current
+        // content's estimate and `close_line` rechecks a taller measured line.
+        let mark_natural = pl.styles.get(mark_style as usize).map(|st| st.ascent + st.descent).unwrap_or(14.0);
+        // On a line grid a multiple-spaced line's height follows its tallest run (#4859); without
+        // one the estimate stays at the paragraph mark's, which `Joint::fit` sizes its boundary by.
+        let natural = if matches!(rp.line_spacing, LineSpacing::Multiple(_)) && grid.is_some() {
+            pl.styles
+                .iter()
+                .map(|st| {
+                    let (a, d) = st.line_extent();
+                    a + d
+                })
+                .fold(mark_natural, f32::max)
+        } else {
+            mark_natural
+        };
+        let est_h = match (rp.line_spacing, grid) {
+            (LineSpacing::Multiple(m), Some(g)) => g.multiple_height(natural, m),
+            (LineSpacing::Multiple(m), None) => natural * m,
+            _ => natural,
+        }
+        .max(1.0);
+        let mut breaker = Breaker {
             level,
             mark_style,
             exclusions,
@@ -217,11 +230,11 @@ impl<'e> Breaker<'e> {
             hyph_limit: settings.consecutive_hyphen_limit as usize,
             widths: word_widths(&pl.clusters, &pl.hyph_after),
             rtl_para: rp.bidi,
-            grid: Some(env.grid).filter(|g| g.line.is_some() && rp.snap_to_grid),
+            grid,
             bidi: rp.bidi || !pl.bidi_levels.is_empty(),
             est_h,
+            row_h: 1.0,
             // Exact spacing fixes the table-contact boundary even when the mark has other metrics.
-            // Keep the existing estimate for shapes and for non-exact spacing.
             table_h: if let LineSpacing::Exactly(h) = rp.line_spacing { h } else { est_h },
             space_before: env.space_before,
             rp,
@@ -237,7 +250,9 @@ impl<'e> Breaker<'e> {
             skipped: 0,
             joined: env.joined,
             wrapped_tab: None,
-        }
+        };
+        breaker.reset_row_height(pl);
+        breaker
     }
 
     /// The first line's start: a joined paragraph's first line pushed below the shared line (its
@@ -286,7 +301,7 @@ impl<'e> Breaker<'e> {
                     self.top = self.top.max(below + before);
                 }
             }
-            let row = (self.top, self.est_h, self.table_h);
+            let row = (self.top, self.row_h, self.table_h_for_row());
             match row_spans(self.exclusions, row, (lo, self.base_right), self.tight_indent).map(|mut spans| (spans.pop_front(), spans)) {
                 Ok((Some((a, b)), rest)) => {
                     // Under Word 2003's indent rules a row can start left of the indent too.
@@ -305,6 +320,28 @@ impl<'e> Breaker<'e> {
                     return (lo, self.base_right.max(lo + MIN_LINE_WIDTH), narrowed);
                 }
             }
+        }
+    }
+
+    /// A measured line can be taller than the row's initial estimate (for example, an inline
+    /// picture). Use its actual height for exclusion checks until the row ends.
+    fn table_h_for_row(&self) -> f32 {
+        if matches!(self.rp.line_spacing, LineSpacing::Exactly(_)) { self.table_h } else { self.row_h }
+    }
+
+    fn reset_row_height(&mut self, pl: &ParaLayout) {
+        self.row_h = self.measure(pl, (self.i, (self.i + 1).min(self.n))).height.max(1.0);
+    }
+
+    /// Scan a line, skipping spans too narrow for its first word.
+    fn scan_line(&mut self, pl: &mut ParaLayout) -> Scan {
+        loop {
+            let mut sc = self.begin_line(pl);
+            sc.scan(self, pl);
+            if !sc.skip {
+                return sc;
+            }
+            self.skip_row(pl, &sc);
         }
     }
 
@@ -370,7 +407,7 @@ impl<'e> Breaker<'e> {
 
     /// The first word doesn't fit the span beside a floating object: try the row's next span,
     /// or the next row.
-    fn skip_row(&mut self, sc: &Scan) {
+    fn skip_row(&mut self, pl: &ParaLayout, sc: &Scan) {
         self.skipped += 1;
         if !self.row_rest.is_empty() {
             return;
@@ -381,61 +418,133 @@ impl<'e> Breaker<'e> {
             // Nothing on this row: go below the first object that ends, as when no span is wide enough.
             self.exclusions
                 .iter()
-                .filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, sc.row_lo, self.base_right))
+                .filter(|e| e.intersects_row(self.top, self.row_h, self.table_h_for_row(), sc.row_lo, self.base_right))
                 .map(|e| e.bottom)
                 .reduce(f32::min)
-                .unwrap_or(self.top + self.est_h)
+                .unwrap_or(self.top + self.row_h)
         };
+        self.reset_row_height(pl);
     }
 
     /// Finish the line scanned: lay out its clusters, measure and align it, and add it.
     /// Returns how it ends.
     fn close_line(&mut self, pl: &mut ParaLayout, mut sc: Scan) -> LineEnd {
-        if sc.end == LineEnd::Para || sc.end == LineEnd::Wrap {
-            let xc = sc.x;
-            resolve_tab(pl, &mut sc.pending_tab, &mut sc.xs, sc.c0, xc, &mut sc.x);
+        loop {
+            if sc.end == LineEnd::Para || sc.end == LineEnd::Wrap {
+                let xc = sc.x;
+                resolve_tab(pl, &mut sc.pending_tab, &mut sc.xs, sc.c0, xc, &mut sc.x);
+            }
+            if sc.j >= self.n && sc.end != LineEnd::Wrap && !matches!(sc.end, LineEnd::LineBreak | LineEnd::PageBreak | LineEnd::ColumnBreak) {
+                sc.end = LineEnd::Para;
+            }
+            let (c1, j, hyphen) = self.settle_clusters(pl, &mut sc);
+            let v = self.measure(pl, (sc.c0, c1));
+            if v.height > self.row_h {
+                // If earlier spans already contain lines, keep them at their measured row height.
+                // A taller line starts a new row so `even_row` cannot enlarge those lines into a
+                // float missed by the original estimate.
+                if self.lines.len() > self.row_first {
+                    let row_top = self.top;
+                    let row_end = row_top + even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
+                    self.top = if self.joined {
+                        self.exclusions
+                            .iter()
+                            .filter(|e| e.top_bottom && e.top < row_end + 0.02 && e.bottom > row_top)
+                            .map(|e| e.bottom)
+                            .fold(row_end, f32::max)
+                    } else {
+                        row_end
+                    };
+                    self.row_rest.clear();
+                    self.reset_row_height(pl);
+                    sc = self.scan_line(pl);
+                    continue;
+                }
+                let table_h = if matches!(self.rp.line_spacing, LineSpacing::Exactly(_)) { self.table_h } else { v.height };
+                let row = (self.top, v.height, table_h);
+                // From the row's left edge as `next_span` takes it: behind a drop cap on its lines.
+                let spans = row_spans(self.exclusions, row, (self.row_left(pl), self.base_right), self.tight_indent);
+                let current = spans
+                    .as_ref()
+                    .ok()
+                    .and_then(|spans| spans.iter().position(|(left, right)| *left <= sc.left + 0.01 && *right >= sc.right_edge - 0.01));
+                if let Some(current) = current {
+                    // Keep the remaining spans, updated for the measured height. In a joined
+                    // paragraph they can include the area continuing below the shared line.
+                    self.row_h = v.height;
+                    self.row_rest = spans.as_ref().ok().into_iter().flat_map(|spans| spans.iter().skip(current + 1).copied()).collect();
+                } else {
+                    // The room the line needs: all of it, or at least its first word, since a
+                    // line that is too long for a narrower span wraps there.
+                    let lead = (sc.line_start_x - sc.left).max(0.0);
+                    let line_width = (content_end(pl, &sc, c1) - sc.line_start_x).max(0.0);
+                    let first_word = self.widths.get(sc.c0).copied().unwrap_or(line_width);
+                    let need = lead + line_width.min(first_word);
+                    let fits = spans.as_ref().is_ok_and(|spans| spans.iter().any(|(left, right)| *right - *left + 0.01 >= need));
+                    if fits {
+                        // The measured line meets an exclusion, but it, or its start, fits in one
+                        // of the remaining spans. Rebreak it there at this top using its measured
+                        // height.
+                        self.row_h = v.height;
+                        self.row_rest = spans.as_ref().ok().into_iter().flat_map(|spans| spans.iter().copied()).collect();
+                        sc = self.scan_line(pl);
+                        continue;
+                    }
+                    self.top = match spans {
+                        Err(below) => below,
+                        Ok(_) => {
+                            let lo = if self.tight_indent { tight_row_start(self.exclusions, row, sc.row_lo) } else { sc.row_lo };
+                            self.exclusions
+                                .iter()
+                                .filter(|e| e.intersects_row(self.top, v.height, table_h, lo, self.base_right))
+                                .map(|e| e.bottom)
+                                .reduce(f32::max)
+                                .unwrap_or(self.top + v.height)
+                        }
+                    };
+                    self.row_rest.clear();
+                    self.reset_row_height(pl);
+                    sc = self.scan_line(pl);
+                    continue;
+                }
+            }
+            self.align(pl, &mut sc, c1);
+            let start = pl.clusters.get(sc.c0).map(|c| c.start).unwrap_or(pl.text_len);
+            let stop = if c1 > sc.c0 { pl.clusters.get(c1 - 1).map(|c| c.end).unwrap_or(pl.text_len) } else { start };
+            if self.first_x0.is_none() {
+                self.first_x0 = sc.xs.first().copied();
+            }
+            let end = sc.end;
+            let mut line = Line {
+                top: self.top,
+                height: v.height,
+                baseline: v.baseline,
+                text_asc: v.text_asc,
+                text_desc: v.text_desc,
+                leading: v.leading,
+                c0: sc.c0,
+                c1,
+                xs: sc.xs,
+                leaders: sc.leaders,
+                end,
+                start,
+                stop,
+                left: sc.left,
+                right: sc.right_edge,
+                hyphen,
+                beside: sc.beside,
+                vis: Vec::new(),
+                rtl: self.rtl_para,
+            };
+            if self.bidi {
+                reorder_line(pl, &mut line, self.width);
+            }
+            self.lines.push(line);
+            self.first = false;
+            self.skipped = 0;
+            self.i = j;
+            break end;
         }
-        if sc.j >= self.n && sc.end != LineEnd::Wrap && !matches!(sc.end, LineEnd::LineBreak | LineEnd::PageBreak | LineEnd::ColumnBreak) {
-            sc.end = LineEnd::Para;
-        }
-        let (c1, j, hyphen) = self.settle_clusters(pl, &mut sc);
-        let v = self.measure(pl, (sc.c0, c1));
-        self.align(pl, &mut sc, c1);
-        let start = pl.clusters.get(sc.c0).map(|c| c.start).unwrap_or(pl.text_len);
-        let stop = if c1 > sc.c0 { pl.clusters.get(c1 - 1).map(|c| c.end).unwrap_or(pl.text_len) } else { start };
-        if self.first_x0.is_none() {
-            self.first_x0 = sc.xs.first().copied();
-        }
-        let end = sc.end;
-        let mut line = Line {
-            top: self.top,
-            height: v.height,
-            baseline: v.baseline,
-            text_asc: v.text_asc,
-            text_desc: v.text_desc,
-            leading: v.leading,
-            c0: sc.c0,
-            c1,
-            xs: sc.xs,
-            leaders: sc.leaders,
-            end,
-            start,
-            stop,
-            left: sc.left,
-            right: sc.right_edge,
-            hyphen,
-            beside: sc.beside,
-            vis: Vec::new(),
-            rtl: self.rtl_para,
-        };
-        if self.bidi {
-            reorder_line(pl, &mut line, self.width);
-        }
-        self.lines.push(line);
-        self.first = false;
-        self.skipped = 0;
-        self.i = j;
-        end
     }
 
     /// The line's clusters up to `c1` (at least one, so the paragraph progresses) with an x each
@@ -589,7 +698,7 @@ impl<'e> Breaker<'e> {
         // Document grid: the line takes whole line pitches, its text centred in them.
         let grid = self.grid.as_ref();
         let (height, centred) = match (rp.line_spacing, grid) {
-            (LineSpacing::Multiple(m), Some(g)) => ((g.snap_height(natural) * m).max(g.snap_height(pictures)), true),
+            (LineSpacing::Multiple(m), Some(g)) => (g.multiple_height(natural, m).max(g.snap_height(pictures)), true),
             (LineSpacing::AtLeast(v), Some(g)) => (g.snap_height(natural.max(pictures)).max(v), true),
             (LineSpacing::Multiple(m), None) => {
                 ((text_natural + (m - 1.0) * run_leading + label_extra).max(text_pictures + (m - 1.0).max(0.0) * font_natural), false)
@@ -666,7 +775,15 @@ impl<'e> Breaker<'e> {
             self.row_rest.clear();
         }
         if self.row_rest.is_empty() {
-            self.top += even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
+            let row_height = even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
+            // A joined paragraph's first line shares the row above. Use its paragraph estimate to
+            // keep the following line below the shared row; `Joint::fit` sizes its exclusion with
+            // the same estimate for any remaining border. A first line an exclusion pushed below
+            // the shared row no longer shares it (as `ParaLayout::shares_line`), so its own
+            // height is the row's.
+            let shared_height = self.joined && self.row_first == 0 && self.lines.len() == 1 && self.lines.first().is_some_and(|l| l.top <= 0.01);
+            self.top += if shared_height { row_height.max(self.est_h) } else { row_height };
+            self.reset_row_height(pl);
         }
         if self.i >= self.n {
             // A paragraph ending with a line break gets an empty last line.
@@ -684,7 +801,7 @@ impl<'e> Breaker<'e> {
         let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| (s.ascent, s.descent)).unwrap_or((10.0, 3.0));
         let natural = asc + desc;
         let h = match (rp.line_spacing, grid) {
-            (LineSpacing::Multiple(m), Some(g)) => g.snap_height(natural) * m,
+            (LineSpacing::Multiple(m), Some(g)) => g.multiple_height(natural, m),
             (LineSpacing::AtLeast(v), Some(g)) => g.snap_height(natural).max(v),
             (LineSpacing::Multiple(m), None) => natural * m,
             (LineSpacing::AtLeast(v), None) => natural.max(v),
