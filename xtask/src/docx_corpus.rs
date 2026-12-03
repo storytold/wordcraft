@@ -45,7 +45,8 @@ The corpus is local only (never committed); see corpus/docx/README.md.
 options:
   --dir <path>       corpus directory (required)
   --out <path>       JSON report path (default: target/docx-corpus/report.json);
-                     the Markdown summary is written beside it with an .md extension
+                     the Markdown summary is written beside it with an .md extension,
+                     so a report path ending in .md is refused
   --all-pages        render every page, not only page 1 (capped at 2000 pages)
   --timeout <secs>   timeout for each child process (default: 60, max: 3600)
   --cli <path>       wordcraft-cli binary (default: build it and use the one beside this xtask binary)
@@ -100,6 +101,11 @@ impl Options {
         }
         let dir = dir.ok_or_else(|| format!("--dir is required\n\n{USAGE}"))?;
         let out = out.unwrap_or_else(|| crate::root().join("target/docx-corpus/report.json"));
+        // Windows drops trailing dots and spaces from a file name, so `report.md ` is `report.md`.
+        let name = out.file_name().map(|n| n.to_string_lossy().trim_end_matches([' ', '.']).to_ascii_lowercase()).unwrap_or_default();
+        if name.len() > ".md".len() && name.ends_with(".md") {
+            return Err(format!("--out `{}` ends in .md, the summary's own extension; use a .json path", out.display()));
+        }
         Ok(Self { dir, out, all_pages, timeout: Duration::from_secs(timeout_secs), cli })
     }
 }
@@ -838,6 +844,20 @@ mod tests {
 
     fn opts(dir: PathBuf, out: PathBuf) -> Options {
         Options { dir, out, all_pages: false, timeout: Duration::from_secs(5), cli: None }
+    }
+
+    /// The summary goes to the report path with an .md extension, so a report path that already
+    /// ends in .md would be overwritten by its own summary.
+    #[test]
+    fn an_out_path_ending_in_md_is_refused() {
+        for out in ["report.md", "corpus/REPORT.MD", "report.md ", "report.md."] {
+            let err = Options::parse(&["--dir", "corpus", "--out", out]).err().unwrap_or_default();
+            assert!(err.contains("--out"), "{out}: {err}");
+        }
+        assert!(Options::parse(&["--dir", "corpus", "--out", "report.json"]).is_ok());
+        assert!(Options::parse(&["--dir", "corpus", "--out", "report"]).is_ok());
+        // `.md` has no extension: its summary is `.md.md`.
+        assert!(Options::parse(&["--dir", "corpus", "--out", ".md"]).is_ok());
     }
 
     #[test]

@@ -104,6 +104,11 @@ fn is_special(c: char) -> bool {
 fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     let doc = env.doc;
     let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
+    // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
+    // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
+    if env.table.is_some() && doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
+        rp.widow_control = false;
+    }
     if let Some(spacing) = env.read_line_spacing.filter(|s| s.is_finite() && (1.0..=2.0).contains(s)) {
         rp.line_spacing = wordcraft_doc::props::LineSpacing::Multiple(spacing);
     }
@@ -566,7 +571,12 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
 fn shape_list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     let (p, rp) = (cx.p, cx.rp);
     let (text, lvl) = cx.env.label.as_ref()?;
-    let rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
+    let mut rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
+    // Word never kerns a list number, whatever the kerning of the paragraph mark or the level
+    // (measured in Word for Mac: "11)" in Times New Roman with kerning on is 16 pt wide, not
+    // the 15.55 pt of the kerned "11", so it passes a 312-twip hanging indent and the text goes on
+    // to the next tab stop).
+    Arc::make_mut(&mut rc).kern = 0.0;
     // A bullet no installed font can draw would come from whatever icon font has its
     // private-use code (Font Awesome's Twitter logo at U+F081, #1683): it shows the level's
     // default bullet instead.
