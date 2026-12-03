@@ -1803,3 +1803,43 @@ fn quiescing_leaves_no_chooser_showing_for_a_system_dialogs_fallback() {
     assert!(!app.native_file_panels_open(), "its retired pick settles on the cleanup host");
     assert_eq!(desk.leases(vb()), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_waiting_quit_launches_no_queued_dialog_but_its_own_save_as() {
+    let (mut app, _, first, _, peer, _, mut desk, ctx) = attached_drafts();
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    desk.pending = true;
+    assert!(app.enter_window(first));
+    app.save_as_dialog();
+    app.show_window(peer);
+    app.open_dialog();
+    app.run("file.new", json!({})).unwrap();
+    let third = app.windows.shown();
+    let vc = egui::ViewportId::from_hash_of("third");
+    app.attach_window_for_test(third, vc);
+    desk.lookup.set(vc, Some(5));
+    app.open_dialog();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented.len(), 2, "two open, the third queued");
+
+    assert!(!app.quit(), "quit waits for the two open dialogs");
+    desk.pending = false;
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(!app.native_file_panels_open(), "both dialogs have answered");
+    assert_eq!(desk.parented.len(), 2, "the queued third does not launch while the quit waits");
+    while app.poll_file_dialog().is_some() {}
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.closing.is_some(), "the quit goes on, asking about the drafts");
+    assert_eq!(desk.parented.len(), 2, "still nothing new while the quit asks");
+    assert_eq!(desk.leases(vc), 0);
+
+    // Save in the quit's prompt asks where: that Save As opens, on the prompt's own window.
+    let prompt_window = app.closing.as_ref().unwrap().window;
+    assert_eq!(app.run("ui.saveChanges", json!({"answer": "save"})).unwrap()["pending"], "saveAs");
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented.len(), 3);
+    let expected = if prompt_window == first { va() } else { vb() };
+    assert_eq!(desk.parented.last().map(|p| p.0), Some(expected));
+    assert_eq!(desk.leases(vc), 0, "the queued third is still not launched");
+}

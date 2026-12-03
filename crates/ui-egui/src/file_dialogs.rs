@@ -452,6 +452,8 @@ impl WordApp {
             let _ = retired.files.take_answer(retired.id);
             retired.files.pending_pick().is_some()
         });
+        // A quit whose dialogs have ended goes on before any new launch is scheduled.
+        self.replay_deferred_exits();
         // One pick at a time is out of the list, so admission counts every other one, visited or not.
         // Only a pick without a launched panel launches, so the one out holds no lease then.
         let mut at = 0;
@@ -509,7 +511,7 @@ impl WordApp {
             }
             match job.pin {
                 Some(pin) => {
-                    if self.owned_picks.quiescing || self.native_operations() >= MAX_NATIVE_OPERATIONS {
+                    if self.owned_picks.quiescing || self.native_operations() >= MAX_NATIVE_OPERATIONS || self.quit_pauses_launch(&job.after) {
                         // Earlier system dialogs still use their windows: wait, holding nothing.
                         ctx.request_repaint_after(MISSING_RETRY);
                         return Ok(());
@@ -594,6 +596,16 @@ impl WordApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn native_operations(&self) -> usize {
         self.owned_picks.retired.len() + self.owned_picks.jobs.iter().filter(|job| job.ticket.as_ref().is_some_and(|t| t.lease.is_some())).count()
+    }
+
+    /// Whether a quit holds back launching a pick's system dialog: while the quit waits for earlier
+    /// dialogs, or asks about unsaved documents, no new one opens, except the Save As that a
+    /// close or quit prompt's Save asks for.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn quit_pauses_launch(&self, after: &AfterPick) -> bool {
+        let quitting = self.owned_picks.deferred.contains(&ExitIntent::Quit)
+            || self.closing.as_ref().is_some_and(|c| c.params.get("quit").and_then(Value::as_bool) == Some(true));
+        quitting && !matches!(after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
     }
 
     /// Whether any system file dialog launched by an owned pick may still use its parent window's
