@@ -399,3 +399,33 @@ fn arabic_table_header_row_and_modified_styles_carry_complex_script_bold_and_ita
     let normal = s.doc.styles.get("Normal").unwrap();
     assert_eq!(normal.chr.italic_cs, None, "style keeps inheriting document default's distinct complex-script override");
 }
+
+#[test]
+fn thai_combining_marks_stay_inside_words_for_word_selection_and_formatting() {
+    let text = "บ้าน น้ำ เป็น";
+    let first_word_end = "บ้าน".len();
+    let first_word_with_space = "บ้าน ".len();
+    let on_bo = 0;
+    let on_tone = "บ".len();
+    let on_sara_aa = "บ้".len();
+
+    let s = session(text, false);
+    let para = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(para.word_at(on_bo), (0, first_word_with_space));
+    assert_eq!(para.word_at(on_tone), (0, first_word_with_space));
+    assert_eq!(para.word_at(on_sara_aa), (0, first_word_with_space));
+
+    // Caret before or after the tone mark inside "บ้าน" formats the entire word, not a split piece.
+    for caret_off in [on_tone, on_sara_aa] {
+        let mut s = session(text, false);
+        s.sel = crate::Selection::caret(Pos::body(0, caret_off));
+        run(&mut s, "format.bold", json!({}));
+        let para = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for (i, ch) in text.char_indices() {
+            let p = para.props_of_char(i);
+            let want_bold = i < first_word_end;
+            assert_eq!(p.bold == Some(true), want_bold, "caret {caret_off}, char {ch:?} at {i}");
+            assert_eq!(p.bold_cs == Some(true), want_bold, "caret {caret_off}, cs bold for {ch:?} at {i}");
+        }
+    }
+}
