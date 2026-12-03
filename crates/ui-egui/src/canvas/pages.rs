@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use craft::ui::primitives::textures::MAX_TEXTURE;
+
 use super::{DocLayout, Hash, Hasher, Page, Placed, Pos, Rect, WordApp, json};
 
 /// Streams `Debug` formatting directly into a [`Hasher`] without intermediate `String` allocations.
@@ -253,10 +255,17 @@ pub(super) fn lcd_for(
 /// pixel per device pixel. Otherwise (another view's request, a fit zoom not settled yet, a part of a page shown
 /// reduced) it is rasterised at the side asked for, as before, and is not the screen's own.
 pub(super) fn raster_scale(side: u32, step: u32, longest: f32, native: Option<f32>) -> (f32, bool) {
-    let asked = side as f32 / longest;
+    let largest = MAX_TEXTURE as f32;
+    // `side / longest * longest` can come out a hair over `side`, which rounds up to a pixel too many for a texture.
+    let mut asked = side as f32 / longest;
+    if side <= MAX_TEXTURE && (longest * asked).ceil() > largest {
+        asked = asked.next_down().next_down();
+    }
     let fits = |scale: f32| {
         let pixels = longest * scale;
         scale.is_finite() && scale > 0.0 && pixels.is_finite() && pixels <= side as f32 + 0.5 && pixels > side as f32 - step as f32 - 0.5
+            // A pixel over the largest texture and the store halves the whole picture.
+            && pixels.ceil() <= largest
     };
     match native.filter(|scale| longest.is_finite() && longest > 0.0 && step > 0 && fits(*scale)) {
         Some(scale) => (scale, true),

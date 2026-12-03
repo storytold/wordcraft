@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft::behavior::kurbo::Size;
 use craft::pages::ui::PageSource;
-use craft::ui::primitives::textures::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource};
+use craft::ui::primitives::textures::{LoadedPicture, MAX_TEXTURE, Revision, ThumbRender, ThumbRequest, ThumbSource};
 use wordcraft_doc::{Document, Pos};
 use wordcraft_layout::DocLayout;
 
@@ -128,8 +128,11 @@ impl WordPages {
         // Exactly as many pixels each way as the picture's place on screen has, where that is known and is this
         // scale's: a pixel more and the page view scales the picture into its place.
         let place = self.placed.iter().find(|(page, _)| *page == index).map(|(_, rect)| *rect);
-        let pixels =
-            place.filter(|_| own).and_then(|place| picture_pixels(place, request.region, request.pixels_per_point, (area.w * scale, area.h * scale)));
+        let pixels = place
+            .filter(|_| own)
+            .and_then(|place| picture_pixels(place, request.region, request.pixels_per_point, (area.w * scale, area.h * scale)))
+            // A place can round to a pixel more than the largest texture, and a larger picture is halved.
+            .filter(|(w, h)| *w.max(h) <= MAX_TEXTURE);
         Some((whole, area, scale, own, pixels))
     }
 

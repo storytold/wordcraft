@@ -2360,6 +2360,29 @@ fn a_page_picture_is_rasterised_at_the_screens_own_scale_where_the_view_accounts
     assert!(!raster_scale(2256, 16, f32::NAN, Some(native)).1 && !raster_scale(2256, 16, 0.0, Some(native)).1);
 }
 
+/// A page a fraction of a pixel longer than the largest texture is made no larger than it: a picture one pixel over
+/// is halved on upload, and the page stays blurry at rest.
+#[test]
+fn a_page_picture_never_outgrows_the_largest_texture() {
+    use super::source::WordPages;
+    use craft::ui::primitives::textures::{MAX_TEXTURE, ThumbRequest};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let layout = a.session.layout();
+    let (w, h) = (layout.pages[0].w, layout.pages[0].h);
+    let longest = w.max(h);
+    for over in [-0.6, -0.1, 0.0, 0.1, 0.3, 0.5] {
+        for y in [0.0, 0.3, 0.49, 0.6] {
+            let scale = (MAX_TEXTURE as f32 + over) / longest;
+            a.canvas.settled_pages = vec![(0, Rect::from_min_size(egui::pos2(10.0, y), egui::vec2(w * scale, h * scale)))];
+            let pages = WordPages::new(&mut a, &layout, false, None, Some(scale));
+            let plan = pages.plan(0, &ThumbRequest::for_cell(longest * scale, 1.0)).unwrap();
+            let side = plan.pixels.map_or((longest * plan.scale).ceil() as u32, |(w, h)| w.max(h));
+            assert!(side <= MAX_TEXTURE, "{over} at {y}: {side}");
+            assert!(side + 2 >= MAX_TEXTURE, "not reduced either: {over} at {y}: {side}");
+        }
+    }
+}
+
 #[test]
 fn a_page_picture_is_made_as_many_pixels_as_its_place_on_screen() {
     use super::pages::picture_pixels;
@@ -2940,7 +2963,7 @@ fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edi
 
     app.run("text.insert", json!({"text": " world"})).unwrap();
     let layout2 = app.session.layout();
-    let third = super::source::WordPages::new(&mut app, &layout2, false, None);
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None, None);
     let doc3 = third.doc();
     app.canvas.page_keys = third.into_keys();
     assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
