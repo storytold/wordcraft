@@ -974,6 +974,24 @@ fn block_lines_keep_blank_code_lines_on_their_own_lines() {
     assert_eq!(lines, [2, 3, 5]);
 }
 
+/// The search for blank code lines reads each source line a bounded number of times, even when
+/// many blank code lines follow a long HTML comment and a block whose words are not in the source.
+#[test]
+fn block_lines_read_each_line_a_bounded_number_of_times() {
+    let n = 2_000;
+    let mut md = String::from("<!--\n");
+    md.push_str(&"c\n".repeat(n));
+    md.push_str("-->\n&amp;x\n```\n");
+    md.push_str(&"\n".repeat(n));
+    md.push_str("```\n");
+    let lines = md.lines().count();
+    crate::markdown::LINES_READ.with(|r| r.set(0));
+    let (_, at) = crate::markdown::import_on_with_lines(&md, &Default::default()).unwrap();
+    let read = crate::markdown::LINES_READ.with(|r| r.get());
+    assert!(!at.is_empty());
+    assert!(read <= 4 * lines, "read {read} lines for a {lines}-line source");
+}
+
 /// A document's hyperlink can be `javascript:` (WordCraft refuses to follow it); the exported
 /// HTML and Markdown must not hand it to a browser either. Web, mail, bookmark and relative links
 /// still export as links.

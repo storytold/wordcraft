@@ -38,6 +38,8 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
     // The first line from which no line has text outside a code fence.
     let mut no_text_from = usize::MAX;
     let (code_blank, comment) = code_blanks(&src_lines);
+    // Built on the first lookup of a blank code line.
+    let mut code_stops: Option<Vec<usize>> = None;
     for block in &doc.body {
         let needle = match block.as_ref() {
             Block::Para(p) => p.text.split_whitespace().next().unwrap_or(""),
@@ -76,7 +78,7 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
             }
         } else if cursor >= src_lines.len() {
             found = src_lines.len();
-        } else if let Some(at) = blank_code_line(block, needle, &src_lines, &code_blank, &comment, cursor) {
+        } else if let Some(at) = blank_code_line(block, needle, &src_lines, &code_blank, &comment, &mut code_stops, cursor) {
             found = at;
             cursor = (at + 1).min(src_lines.len());
         } else if cursor < no_text_from {
@@ -99,21 +101,55 @@ pub fn import_on_with_lines(text: &str, page: &SectionProps) -> Result<(Document
 /// The line of a blank code line: the first blank line of a code block (see [`code_blanks`]) at
 /// or after `cursor`, when only blank lines, fences and HTML comment lines come before it.
 /// `src_lines.len()` when the text ends first, and `None` when a line with other text comes first.
-fn blank_code_line(block: &Block, needle: &str, src_lines: &[&str], code_blank: &[bool], comment: &[bool], cursor: usize) -> Option<usize> {
+/// `stops` comes from [`code_line_stops`], so each call reads one line.
+fn blank_code_line(
+    block: &Block,
+    needle: &str,
+    src_lines: &[&str],
+    code_blank: &[bool],
+    comment: &[bool],
+    stops: &mut Option<Vec<usize>>,
+    cursor: usize,
+) -> Option<usize> {
     let Block::Para(p) = block else { return None };
     if !needle.is_empty() || p.props.style.as_deref() != Some(CODE_STYLE) {
         return None;
     }
-    for (i, l) in src_lines.iter().enumerate().skip(cursor) {
-        if l.trim().is_empty() {
-            if code_blank.get(i).copied().unwrap_or(false) {
-                return Some(i);
-            }
-        } else if !is_fence(l) && !comment.get(i).copied().unwrap_or(false) {
-            return None;
-        }
+    #[cfg(test)]
+    LINES_READ.with(|n| n.set(n.get() + 1));
+    let stops = stops.get_or_insert_with(|| code_line_stops(src_lines, code_blank, comment));
+    let at = stops.get(cursor).copied().unwrap_or(src_lines.len());
+    if at >= src_lines.len() {
+        Some(src_lines.len())
+    } else if code_blank.get(at).copied().unwrap_or(false) {
+        Some(at)
+    } else {
+        None
     }
-    Some(src_lines.len())
+}
+
+/// For each line, the first line at or after it that is a blank code line or a line with text that
+/// is neither a fence nor part of an HTML comment; the line count when there is none.
+fn code_line_stops(src_lines: &[&str], code_blank: &[bool], comment: &[bool]) -> Vec<usize> {
+    let mut stops = vec![src_lines.len(); src_lines.len()];
+    let mut next = src_lines.len();
+    for (i, l) in src_lines.iter().enumerate().rev() {
+        #[cfg(test)]
+        LINES_READ.with(|n| n.set(n.get() + 1));
+        let stop =
+            if l.trim().is_empty() { code_blank.get(i).copied().unwrap_or(false) } else { !is_fence(l) && !comment.get(i).copied().unwrap_or(false) };
+        if stop {
+            next = i;
+        }
+        stops[i] = next;
+    }
+    stops
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lines read while looking for blank code lines, for tests that bound that work.
+    pub(crate) static LINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The run of a code fence, as `craft-markdown` reads one: its character and length.
