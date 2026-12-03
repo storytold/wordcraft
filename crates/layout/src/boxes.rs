@@ -261,6 +261,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // Word has no frames in a text box: a framed paragraph there (its style's frame, usually)
     // runs with the box's text (#2357).
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
+    // Nor in a table cell for a frame placed on the page: Word keeps its text in the cell.
+    let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || fr.v_anchor == "text";
     // The bottom of the last paragraph's lines.
     let mut prev_end = 0.0f32;
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
@@ -274,7 +276,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             Block::Para(p) => {
                 // A paragraph after one whose mark is hidden goes on from that one's last line
                 // (Word, #3986; see `Joint`); one that shows nothing passes the place on.
-                let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table);
+                let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
@@ -282,7 +284,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 // A text frame (a footer's page number in a frame, say) is placed apart, like a
                 // floating object, and the text after it wraps around it; it takes no room in
                 // the flow.
-                if let Some(fr) = pl.rp.frame.clone().filter(|_| frames) {
+                if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
                     let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
                     let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], label) } else { pl };
                     let h = match fr.h {
@@ -475,7 +477,7 @@ fn natural_width(pl: &ParaLayout) -> f32 {
 }
 
 /// A text frame's placement as a floating object's (`w:framePr` → anchors, alignment, wrap).
-fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
+pub(crate) fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
     let anchor = |a: &str, text: Anchor| match a {
         "page" => Anchor::Page,
         "margin" => Anchor::Margin,
@@ -775,13 +777,14 @@ impl Joint {
         (i, p): (usize, &Paragraph),
         (width, frames): (f32, bool),
         table: Option<&para::CellText>,
+        cell_frame: impl Fn(&wordcraft_doc::props::TextFrame) -> bool,
     ) -> (bool, bool, Option<TakenUp>) {
         let chr = table.map(|t| &t.chr);
         let mark_hidden = ctx.mark_hidden(p, chr);
         let shows_nothing = mark_hidden && ctx.text_hidden(p, chr);
         let came = joint.take().filter(|j| j.next == i);
         *joint = came.filter(|_| shows_nothing).map(|j| Joint { next: i + 1, ..j });
-        let taken = came.filter(|_| !shows_nothing).and_then(|j| j.take_up(ctx, p, (width, frames), table));
+        let taken = came.filter(|_| !shows_nothing).and_then(|j| j.take_up(ctx, p, (width, frames), table, cell_frame));
         (mark_hidden, shows_nothing, taken)
     }
 
@@ -825,9 +828,16 @@ impl Joint {
     /// Paragraph `p` of a box `width` wide going on from here, unless a page break comes before
     /// it, it runs right to left or it is a text frame (`frames`: placed apart, sharing no line):
     /// without its space before, as [`Joint::fit`] lays it out.
-    fn take_up(self, ctx: &mut Ctx, p: &Paragraph, (width, frames): (f32, bool), table: Option<&para::CellText>) -> Option<TakenUp> {
+    fn take_up(
+        self,
+        ctx: &mut Ctx,
+        p: &Paragraph,
+        (width, frames): (f32, bool),
+        table: Option<&para::CellText>,
+        cell_frame: impl Fn(&wordcraft_doc::props::TextFrame) -> bool,
+    ) -> Option<TakenUp> {
         let own = ctx.doc.styles.resolve_para_in(&p.props, table.map(|t| &t.para));
-        if own.page_break_before || own.bidi || (frames && own.frame.is_some()) {
+        if own.page_break_before || own.bidi || own.frame.as_ref().is_some_and(|fr| frames && cell_frame(fr)) {
             return None;
         }
         let mut para = p.clone();

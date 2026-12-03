@@ -349,6 +349,41 @@ fn an_unrelated_keys_modifiers_do_not_steer_a_later_paste() {
     }
 }
 
+/// #5616: the browser paste event after a formatting paste is dropped before an open equation
+/// can type it (while the same paste without Mod+Shift+V first reaches the equation).
+#[test]
+fn the_ignored_paste_event_never_reaches_an_open_equation() {
+    // Control: without Mod+Shift+V first, the paste reaches the open equation.
+    let mut control = app_harness(copied_bold_app());
+    control.state_mut().canvas.paste_event_follows_chord = true;
+    offer(&control, vec![ClipItem::Text("zzz".into())]);
+    run(&mut control, "insert.equation", json!({"linear": "abc"}));
+    mods_frame(&mut control, mod_held(), vec![egui::Event::Paste("zzz".into())]);
+    assert_eq!(linear(&mut control), "abczzz", "control: Paste reaches an open equation without Mod+Shift+V first");
+
+    // Same-frame and delayed browser paste after Mod+Shift+V (Paste Formatting) are both ignored.
+    for same_frame in [false, true] {
+        let mut h = app_harness(copied_bold_app());
+        h.state_mut().canvas.paste_event_follows_chord = true;
+        offer(&h, vec![ClipItem::Text("zzz".into())]);
+        run(&mut h, "insert.equation", json!({"linear": "abc"}));
+        let chord = Modifiers { shift: true, ..mod_held() };
+        let before = h.state().session.math.clone();
+        assert!(before.is_some());
+        if same_frame {
+            batch_frame(&mut h, vec![key_event(Key::V, true, chord), egui::Event::Paste("zzz".into())]);
+            crate::test_harness::frame(&mut h);
+        } else {
+            mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+            mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+            mods_frame(&mut h, mod_held(), vec![egui::Event::Paste("zzz".into())]);
+        }
+        assert_eq!(h.state().session.math, before, "same_frame={same_frame}: Paste Formatting keeps the equation open");
+        assert_eq!(linear(&mut h), "abc", "same_frame={same_frame}: the ignored paste typed nothing into the equation");
+        assert_eq!(body(h.state()), "source abc", "same_frame={same_frame}: the ignored paste did not paste into the body");
+    }
+}
+
 /// Paste Formatting on a chord the user bound pastes the copied formatting once.
 #[test]
 fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
@@ -360,6 +395,41 @@ fn paste_formatting_on_another_key_pastes_the_copied_formatting() {
     mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::P, false, Modifiers::NONE)]);
     assert_eq!(body(h.state()), "source target", "the text stays");
     assert!(is_bold(&mut h), "the formatting was pasted onto the selection");
+}
+
+/// F4 bound alongside Mod+Shift+V neither falls back to plain-text paste nor arms browser paste
+/// suppression when its modifiers are released.
+#[test]
+fn paste_formatting_on_f4_alongside_mod_shift_v_leaves_later_paste_alone() {
+    let mut app = copied_bold_app();
+    app.session.keymap_mut().insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "F4".to_string()]);
+    let mut h = app_harness(app);
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F4, true, Modifiers::NONE)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F4, false, Modifiers::NONE)]);
+    assert!(is_bold(&mut h), "F4 pasted formatting");
+    assert!(!h.state().canvas.ignore_next_paste, "F4 does not arm browser paste suppression even while Mod+Shift+V is bound");
+    offer(&h, vec![ClipItem::Text("!".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("!".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source !", "a standalone paste right after F4 is not swallowed");
+}
+
+/// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
+/// still suppresses the paired paste before typing runs.
+#[test]
+fn delayed_ignored_paste_followed_by_typing_in_same_frame_drops_only_paste() {
+    let mut h = app_harness(copied_bold_app());
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert!(h.state().canvas.ignore_next_paste);
+
+    batch_frame(&mut h, vec![egui::Event::Paste("zzz".into()), key_event(Key::A, true, Modifiers::NONE), egui::Event::Text("a".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source a", "paired paste dropped, subsequent typing kept");
 }
 
 /// A press or release of `key` with `modifiers`.
