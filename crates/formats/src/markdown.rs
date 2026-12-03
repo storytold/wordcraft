@@ -157,10 +157,23 @@ fn code_blanks(src_lines: &[&str]) -> Vec<bool> {
     // Forward: whether a blank line is inside a fence, or follows an indented code line.
     let mut open: Option<(char, usize)> = None;
     let mut after_indented = false;
+    // Inside an HTML comment, which runs to the first line that contains `-->`. Only a comment that
+    // starts at the left margin counts: an indented one may belong to a list item, where it ends
+    // with the item.
+    let mut in_comment = false;
     let forward: Vec<(bool, bool)> = src_lines
         .iter()
         .map(|l| {
             let blank = l.trim().is_empty();
+            if in_comment {
+                in_comment = !l.contains("-->");
+                return (false, false);
+            }
+            if open.is_none() && l.starts_with("<!--") {
+                in_comment = !l.contains("-->");
+                after_indented = false;
+                return (false, false);
+            }
             match (open, fence_run(l)) {
                 (None, Some(run)) => {
                     open = Some(run);

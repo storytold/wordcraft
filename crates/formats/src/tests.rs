@@ -960,6 +960,14 @@ fn block_lines_keep_blank_code_lines_on_their_own_lines() {
     let (doc, lines) = crate::markdown::import_on_with_lines("```&amp;`\n\nNext\n", &Default::default()).unwrap();
     assert_eq!(doc.body.len(), 2);
     assert_eq!(lines, [0, 2]);
+    // A fence inside an HTML comment opens no code block.
+    let md = "Intro\n\n<!--\n```\n-->\n```\na\n\nb\n```\n\nNext\n";
+    let (_, lines) = crate::markdown::import_on_with_lines(md, &Default::default()).unwrap();
+    assert_eq!(lines, [0, 6, 7, 8, 11]);
+    // A comment left open in a list item ends with the item, so the fence after it opens code.
+    let md = "- item\n  <!--\n\n```\na\n\nb\n```\n";
+    let (_, lines) = crate::markdown::import_on_with_lines(md, &Default::default()).unwrap();
+    assert_eq!(lines[lines.len() - 3..], [4, 5, 6]);
 }
 
 /// A document's hyperlink can be `javascript:` (WordCraft refuses to follow it); the exported
