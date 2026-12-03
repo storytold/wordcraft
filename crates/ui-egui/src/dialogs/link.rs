@@ -94,11 +94,21 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     Settle::Keep
 }
 
+/// The text Text to display shows: the selected text, or a placeholder when the selection is not
+/// plain text in one line of one paragraph (#8286). `insert.link` keeps such a selection as it is,
+/// so the placeholder is never written. lean: still editable, craft-libs has no read-only field.
+fn display_text(app: &WordApp) -> String {
+    if wordcraft_engine::cmd::insert::selection_is_one_line(&app.session) {
+        app.session.selected_text()
+    } else {
+        tl!("<<Selection in document>>").to_string()
+    }
+}
+
 /// Opens Insert › Link on the selected text.
 pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     let (groups, _) = link_places(app)?;
-    let dialog =
-        HyperlinkDialog::new(CurrentLink::None, Some(app.session.selected_text())).place_groups(groups).parts(HyperlinkParts::NoScreenTip).held_ok();
+    let dialog = HyperlinkDialog::new(CurrentLink::None, Some(display_text(app))).place_groups(groups).parts(HyperlinkParts::NoScreenTip).held_ok();
     Some(open_with(app, parent, Keyed::new("link", dialog), DialogHooks { prepare: None, settle }))
 }
 
