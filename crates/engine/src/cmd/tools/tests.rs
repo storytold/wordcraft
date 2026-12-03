@@ -4947,6 +4947,7 @@ fn compare_gate_admits_just_inside_neighbours_exact() {
         let mut empty = Paragraph::new();
         empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
         let mut m = Paragraph::with_text("M", CharProps::default());
+        m.props = ParaProps { align: Some(Align::Center), ..Default::default() };
         m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
         orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
         orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
@@ -5188,6 +5189,7 @@ fn compare_gate_empty_to_text_rejects_mixed_formatting_tokens() {
         let mut empty = Paragraph::new();
         empty.props = ParaProps { align: Some(Align::Center), ..Default::default() };
         let mut m = Paragraph::with_text("M", CharProps::default());
+        m.props = ParaProps { align: Some(Align::Center), ..Default::default() };
         m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
         orig.body = vec![para_block(empty), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
         orig.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
@@ -5296,4 +5298,294 @@ fn compare_gate_empty_to_text_rejects_mixed_formatting_tokens() {
     let ab_plain = build_text_side("AB", None);
     assert_admitted_runs("empty -> AB (plain) word-level forward", &empty_doc, &ab_plain, json!({}), false, &[("AB", None)]);
     assert_admitted_runs("AB (plain) -> empty word-level reverse", &ab_plain, &empty_doc, json!({}), true, &[("AB", None)]);
+}
+
+/// #8146 gate predicate correction (Finding 1): the mixed-formatting-token check applies to BOTH
+/// earlier carrier paragraphs at the comparison's effective diff granularity (including when both
+/// earlier carriers are non-empty, and when `level: "character"` degrades to word level past
+/// `MAX_CHAR_DIFF`). Word-level edits that would flatten mid-token character formatting fall back
+/// to base output with `"sections"` in `notHonoured`, while character-level comparison (within the
+/// limit) and token-boundary formatting stay admitted with lossless per-run formatting at both
+/// Accept All and Reject All endpoints (in-memory and reopened DOCX).
+#[test]
+fn compare_gate_two_non_empty_carriers_mixed_formatting_tokens() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+
+    let build_orig = |text: &str, bold_range: Option<(usize, usize)>| -> Document {
+        let mut doc = Document::new();
+        let mut a = Paragraph::with_text(text, CharProps::default());
+        if let Some((start, end)) = bold_range {
+            a.format(start, end, &|c| c.bold = Some(true)).unwrap();
+        }
+        let mut m = Paragraph::with_text("M", CharProps::default());
+        m.section = Some(Box::new(SectionProps { margin_left: 54.0, ..Default::default() }));
+        doc.body = vec![para_block(a), para_block(m), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        doc.last_section = SectionProps { margin_left: 72.0, ..Default::default() };
+        doc
+    };
+
+    let build_rev = |text: &str, bold_range: Option<(usize, usize)>, italic_range: Option<(usize, usize)>| -> Document {
+        let mut doc = Document::new();
+        let mut a = Paragraph::with_text(text, CharProps::default());
+        if let Some((start, end)) = bold_range {
+            a.format(start, end, &|c| c.bold = Some(true)).unwrap();
+        }
+        if let Some((start, end)) = italic_range {
+            a.format(start, end, &|c| c.italic = Some(true)).unwrap();
+        }
+        a.section = Some(Box::new(SectionProps { margin_left: 90.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() }));
+        doc.body = vec![para_block(a), para_block(Paragraph::with_text("Z", CharProps::default()))];
+        doc.last_section = SectionProps { margin_left: 108.0, start: SectionStart::Continuous, gutter: 12.0, ..Default::default() };
+        doc
+    };
+
+    let assert_fallback = |label: &str, lhs: &Document, rhs: &Document, opts: Value, expect_level_flag: bool| {
+        let (res, marked, lhs_rt, _) = run_compare_docs(lhs, rhs, opts);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        if expect_level_flag {
+            assert!(nh.iter().any(|v| v == "level"), "{label}: must also flag `level` in notHonoured (got {nh:?})");
+        }
+        assert_eq!(marked.last_section.margin_left, lhs_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    let assert_admitted_both_runs = |label: &str,
+                                     lhs: &Document,
+                                     rhs: &Document,
+                                     opts: Value,
+                                     expected_accept_runs: &[(&str, Option<bool>, Option<bool>)],
+                                     expected_reject_runs: &[(&str, Option<bool>, Option<bool>)]| {
+        let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, opts);
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_rt, &lhs_rt);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let ap = acc.doc.body[0].as_para().unwrap();
+            let acc_runs: Vec<(&str, Option<bool>, Option<bool>)> = ap.run_ranges().map(|(r, c)| (&ap.text[r], c.bold, c.italic)).collect();
+            assert_eq!(acc_runs, expected_accept_runs, "{label} ({mode}): Accept All run formatting mismatch");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let rp = rej.doc.body[0].as_para().unwrap();
+            let rej_runs: Vec<(&str, Option<bool>, Option<bool>)> = rp.run_ranges().map(|(r, c)| (&rp.text[r], c.bold, c.italic)).collect();
+            assert_eq!(rej_runs, expected_reject_runs, "{label} ({mode}): Reject All run formatting mismatch");
+        }
+    };
+
+    // 1. Both carriers non-empty; mixed formatting on one side ("AB" plain A / bold B vs plain "AX").
+    let orig_ab_bold = build_orig("AB", Some((1, 2)));
+    let rev_ax_plain = build_rev("AX", None, None);
+    assert_fallback("AB(bold B) -> AX(plain) word-level forward", &orig_ab_bold, &rev_ax_plain, json!({}), false);
+    assert_fallback("AX(plain) -> AB(bold B) word-level reverse", &rev_ax_plain, &orig_ab_bold, json!({}), false);
+
+    // 2. Both carriers non-empty; mixed formatting on BOTH sides ("AB" bold B vs "AX" italic X).
+    let rev_ax_italic = build_rev("AX", None, Some((1, 2)));
+    assert_fallback("AB(bold B) -> AX(italic X) word-level forward", &orig_ab_bold, &rev_ax_italic, json!({}), false);
+    assert_fallback("AX(italic X) -> AB(bold B) word-level reverse", &rev_ax_italic, &orig_ab_bold, json!({}), false);
+
+    // 3. Mixed-formatting token in an unedited word of an edited paragraph ("AB foo" vs "AB bar").
+    let orig_ab_foo = build_orig("AB foo", Some((1, 2)));
+    let rev_ab_bar = build_rev("AB bar", Some((1, 2)), None);
+    assert_fallback("AB(bold B) foo -> AB(bold B) bar word-level forward", &orig_ab_foo, &rev_ab_bar, json!({}), false);
+    assert_fallback("AB(bold B) bar -> AB(bold B) foo word-level reverse", &rev_ab_bar, &orig_ab_foo, json!({}), false);
+
+    // 4. Effective granularity check: `level: "character"` degrades to word level past MAX_CHAR_DIFF
+    //    (2000 chars), so mixed-formatting token on a >2000-char earlier carrier (or paired with a
+    //    >2000-char opposite carrier) must fall back.
+    let long_tail = "x".repeat(2001);
+    let orig_long = build_orig(&format!("AB {long_tail}"), Some((1, 2)));
+    let rev_long = build_rev(&format!("AX {long_tail}"), None, None);
+    assert_fallback("over-limit char-level forward", &orig_long, &rev_long, json!({"level": "character"}), true);
+    assert_fallback("over-limit char-level reverse", &rev_long, &orig_long, json!({"level": "character"}), true);
+    assert_fallback("cross-side over-limit char-level forward", &orig_ab_bold, &rev_long, json!({"level": "character"}), true);
+    assert_fallback("cross-side over-limit char-level reverse", &rev_long, &orig_ab_bold, json!({"level": "character"}), true);
+
+    // Control 1: character-level compare on the exact same two-non-empty mixed-formatting docs
+    // stays admitted with lossless formatting at BOTH endpoints (both directions).
+    assert_admitted_both_runs(
+        "AB(bold B) -> AX(italic X) char-level forward",
+        &orig_ab_bold,
+        &rev_ax_italic,
+        json!({"level": "character"}),
+        &[("A", None, None), ("X", None, Some(true))],
+        &[("A", None, None), ("B", Some(true), None)],
+    );
+    assert_admitted_both_runs(
+        "AX(italic X) -> AB(bold B) char-level reverse",
+        &rev_ax_italic,
+        &orig_ab_bold,
+        json!({"level": "character"}),
+        &[("A", None, None), ("B", Some(true), None)],
+        &[("A", None, None), ("X", None, Some(true))],
+    );
+
+    // Control 2: word-level compare stays admitted and lossless when formatting changes lie on
+    // token boundaries ("A B" plain "A " + bold "B" vs "A X" plain "A " + italic "X").
+    let orig_a_space_b = build_orig("A B", Some((2, 3)));
+    let rev_a_space_x = build_rev("A X", None, Some((2, 3)));
+    assert_admitted_both_runs(
+        "A B(bold B) -> A X(italic X) word-level forward",
+        &orig_a_space_b,
+        &rev_a_space_x,
+        json!({}),
+        &[("A ", None, None), ("X", None, Some(true))],
+        &[("A ", None, None), ("B", Some(true), None)],
+    );
+    assert_admitted_both_runs(
+        "A X(italic X) -> A B(bold B) word-level reverse",
+        &rev_a_space_x,
+        &orig_a_space_b,
+        json!({}),
+        &[("A ", None, None), ("B", Some(true), None)],
+        &[("A ", None, None), ("X", None, Some(true))],
+    );
+}
+
+/// #8146 gate predicate correction (Finding 2): single-break relocation requires the original and
+/// revised break-carrier paragraphs to have matching paragraph formatting properties and no
+/// pre-existing paragraph-property or numbering revisions. Differing carrier properties (alignment,
+/// spacing, or pre-existing `pPrChange`) fall back to base output with `"sections"` in
+/// `notHonoured` in both directions (non-split, split-group, and empty-to-text), while matching
+/// non-default carrier paragraph properties stay admitted and exact at both endpoints.
+#[test]
+fn compare_gate_relocated_carrier_paragraph_properties() {
+    use section_compare_harness::{assert_endpoints, roundtrip_docx, run_compare_docs};
+    use wordcraft_doc::props::{Align, ParaProps, PropChange};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    let build_doc_props = |paras: &[(&str, ParaProps, Option<f32>)], tail_margin: f32| -> Document {
+        let mut doc = Document::new();
+        doc.body.clear();
+        for (text, props, sec_margin) in paras {
+            let mut p = if text.is_empty() { Paragraph::new() } else { Paragraph::with_text(text, CharProps::default()) };
+            p.props = props.clone();
+            if let Some(m) = *sec_margin {
+                let mut sp = SectionProps { margin_left: m, ..Default::default() };
+                if m >= 90.0 {
+                    sp.start = SectionStart::Continuous;
+                    sp.gutter = 12.0;
+                }
+                p.section = Some(Box::new(sp));
+            }
+            doc.body.push(para_block(p));
+        }
+        let mut tail = SectionProps { margin_left: tail_margin, ..Default::default() };
+        if tail_margin >= 90.0 {
+            tail.start = SectionStart::Continuous;
+            tail.gutter = 12.0;
+        }
+        doc.last_section = tail;
+        doc
+    };
+
+    let assert_fallback = |label: &str, lhs: &Document, rhs: &Document| {
+        let (res, marked, lhs_rt, _) = run_compare_docs(lhs, rhs, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(nh.iter().any(|v| v == "sections"), "{label}: must flag `sections` in notHonoured (got {nh:?})");
+        assert_eq!(marked.last_section.margin_left, lhs_rt.last_section.margin_left, "{label}: last_section untouched like base");
+        assert!(marked.last_section.fmt_change.is_none(), "{label}: no last_section fmt_change");
+    };
+
+    let assert_admitted_props = |label: &str, lhs: &Document, rhs: &Document| {
+        let (res, marked, lhs_rt, rhs_rt) = run_compare_docs(lhs, rhs, json!({}));
+        let nh = res["notHonoured"].as_array().expect("notHonoured array");
+        assert!(!nh.iter().any(|v| v == "sections"), "{label}: must be admitted without `sections` flag (got {nh:?})");
+        assert_endpoints(label, &marked, &rhs_rt, &lhs_rt);
+        let reopened = roundtrip_docx(&marked);
+        for (mode, base) in [("in-memory", marked), ("docx-roundtrip", reopened)] {
+            let mut acc = Session::new(base.clone());
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let acc_props: Vec<ParaProps> = acc.doc.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            let want_acc_props: Vec<ParaProps> = rhs_rt.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            assert_eq!(acc_props, want_acc_props, "{label} ({mode}): Accept All paragraph properties mismatch");
+
+            let mut rej = Session::new(base);
+            rej.run("review.rejectAll", &json!({})).unwrap();
+            let rej_props: Vec<ParaProps> = rej.doc.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            let want_rej_props: Vec<ParaProps> = lhs_rt.body.iter().map(|b| b.as_para().unwrap().props.formatting()).collect();
+            assert_eq!(rej_props, want_rej_props, "{label} ({mode}): Reject All paragraph properties mismatch");
+        }
+    };
+
+    let default_p = ParaProps::default();
+    let center_p = ParaProps { align: Some(Align::Center), ..Default::default() };
+    let right_p = ParaProps { align: Some(Align::Right), ..Default::default() };
+    let spaced_p = ParaProps { space_before: Some(12.0), ..Default::default() };
+
+    // 1. Non-split alignment mismatch between orig carrier ("M", default) and rev carrier ("A", center).
+    {
+        let orig = build_doc_props(&[("A", center_p.clone(), None), ("M", default_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("non-split alignment mismatch forward", &orig, &rev);
+        assert_fallback("non-split alignment mismatch reverse", &rev, &orig);
+    }
+
+    // 2. Split-group alignment mismatch ("B" survives; orig carrier "B" is right, rev carrier "A" is center).
+    {
+        let orig = build_doc_props(&[("A", default_p.clone(), None), ("B", right_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("B", right_p.clone(), None), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("split-group alignment mismatch forward", &orig, &rev);
+        assert_fallback("split-group alignment mismatch reverse", &rev, &orig);
+    }
+
+    // 3. Empty-to-text carrier alignment mismatch (moved from admitted to fallback by Finding 2):
+    //    ∅(Center) · M(Default)^54 · Z /72 <-> A(Center)^90 · Z /108.
+    {
+        let orig = build_doc_props(&[("", center_p.clone(), None), ("M", default_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("empty-to-text carrier alignment mismatch forward", &orig, &rev);
+        assert_fallback("empty-to-text carrier alignment mismatch reverse", &rev, &orig);
+    }
+
+    // 4. Non-alignment paragraph property mismatch (space_before on orig carrier only).
+    {
+        let orig = build_doc_props(&[("A", default_p.clone(), None), ("M", spaced_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", default_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("spacing mismatch forward", &orig, &rev);
+        assert_fallback("spacing mismatch reverse", &rev, &orig);
+    }
+
+    // 5. Pre-existing paragraph-property revision (`pPrChange`) on a break carrier falls back even
+    //    when both carriers' visible `formatting()` match.
+    {
+        let mut orig = build_doc_props(&[("A", center_p.clone(), None), ("M", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        orig.revisions.push(Revision::new(RevisionKind::Format, "Prior", "2026-01-01T00:00:00Z"));
+        if let Block::Para(m) = std::sync::Arc::make_mut(&mut orig.body[1]) {
+            m.props.fmt_change = PropChange::boxed(0, default_p.clone());
+        }
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_fallback("pre-existing pPrChange on orig carrier forward", &orig, &rev);
+        assert_fallback("pre-existing pPrChange on rev carrier reverse", &rev, &orig);
+    }
+
+    // Control 1: matching non-default paragraph properties on both break carriers stay admitted
+    // and exact on both endpoints (non-split and split-group, both directions).
+    {
+        let orig = build_doc_props(&[("A", center_p.clone(), None), ("M", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_admitted_props("matching non-split center carriers forward", &orig, &rev);
+        assert_admitted_props("matching non-split center carriers reverse", &rev, &orig);
+    }
+    {
+        let orig = build_doc_props(&[("A", center_p.clone(), None), ("B", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("B", right_p.clone(), None), ("Z", default_p.clone(), None)], 108.0);
+        assert_admitted_props("matching split-group center carriers forward", &orig, &rev);
+        assert_admitted_props("matching split-group center carriers reverse", &rev, &orig);
+    }
+
+    // Control 2: `lo_orig` has different alignment (default) from `lo_rev` (center) while the two
+    // break carriers ("M" in orig and "A" in rev) both have matching center alignment — stays
+    // admitted and exact on both endpoints.
+    {
+        let orig = build_doc_props(&[("A", default_p.clone(), None), ("M", center_p.clone(), Some(54.0)), ("Z", default_p.clone(), None)], 72.0);
+        let rev = build_doc_props(&[("A", center_p.clone(), Some(90.0)), ("Z", default_p.clone(), None)], 108.0);
+        assert_admitted_props("lo_orig differs while both break carriers match forward", &orig, &rev);
+        assert_admitted_props("lo_rev differs while both break carriers match reverse", &rev, &orig);
+    }
 }
