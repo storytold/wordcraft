@@ -1106,13 +1106,10 @@ fn a_page_reference_into_nested_text_boxes_stops_where_layout_does() {
 
 #[test]
 fn a_page_keeps_a_multiple_spaced_picture_line_while_the_picture_fits() {
-    // A paragraph holding only a picture, at 1.15 spacing, as the page's last line: Word keeps it
-    // on the page while the picture itself ends above the bottom margin; the font's descent and
-    // the spacing's leading below it may run into the margin (measured in Word, compatibility
-    // modes 11 and 15, Calibri 11 pt, A4: after one text line, a 698 pt picture stays on page
-    // one of a 714.35 pt body and a 699 pt one moves on). Only the picture's own extent counts.
-    // Word stops 0.4 pt (mode 11) to 0.7 pt (mode 15) short of the margin, a remainder not
-    // modelled here: the picture ending 1 pt above the margin stays in both.
+    // A paragraph holding only a picture, at 1.15 spacing, as the page's last line stays on the
+    // page while the picture itself ends above the bottom margin; the font's descent and the
+    // spacing's leading below it may run into the margin. Only the picture's own extent counts:
+    // ending 1 pt above the margin it stays, reaching past the margin it moves on.
     crate::test_fonts();
     use wordcraft_doc::props::LineSpacing;
     let make = |h: f32| {

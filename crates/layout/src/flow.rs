@@ -798,13 +798,11 @@ fn notes_limit(pb: &PageBuilder, new_notes: &[NoteBox], line_notes: &[NoteBox]) 
 }
 
 /// How much of the line has to fit. Multiple spacing above single puts its extra leading below
-/// the text (see `baseline_offset`), and Word lets that leading of a page's last line run into the
-/// bottom margin: only the text has to fit (observed: a double-spaced 12pt line stays on the page
-/// while its text ends above the margin, about half a line lower than when the whole line must
-/// fit). Only the bottom margin takes that leading: a footer taller than the margin, or
-/// footnotes (`free` is false), keep the whole line clear of them. A line of only pictures ends
-/// at the pictures (observed: at 1.15 spacing Word keeps a picture on the page while the picture
-/// itself fits, without the font's descent below it).
+/// the text (see `baseline_offset`), and that leading of a page's last line may run into the
+/// bottom margin: only the text, down to its descent, has to fit. Only the bottom margin takes
+/// that leading: a footer taller than the margin, or footnotes (`free` is false), keep the whole
+/// line clear of them. A line of only pictures ends at the pictures: the font's descent, which
+/// it doesn't have below them, need not fit (`Line::content_desc`).
 fn fit_height(pb: &PageBuilder, l: &para::Line, rp: &wordcraft_doc::resolve::ResolvedPara, free: bool) -> f32 {
     let at_margin = pb.bottom >= pb.sect.page_h - pb.sect.margin_bottom - 0.01;
     match rp.line_spacing {
