@@ -1565,6 +1565,70 @@ fn accept_all_preserves_shared_header_in_trailing_merge_group_and_on_mismatched_
     }
 }
 
+/// #6276 CR4 finding 1: direct `review.acceptAll` on a tracked document with sections A (live
+/// header), B (inherits, deleted break), and Final (explicit header whose content is deleted with
+/// the same revision as B's break) must NOT strip the final section's explicit header override;
+/// otherwise merging B into Final would make Final inherit A's header instead of keeping its own
+/// explicit empty override.
+#[test]
+fn accept_all_preserves_final_explicit_header_when_only_preceding_break_and_content_deleted() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-6276-final-override-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+    let h_a = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("A header", CharProps::default())))]);
+    let del_props = CharProps { del: Some(0), ..Default::default() };
+    let mut final_p = Paragraph::with_text("Final override", del_props.clone());
+    final_p.mark = del_props.clone();
+    let h_final = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(final_p))]);
+
+    let mut brk_a = Paragraph::new();
+    brk_a.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..SectionProps::default() }));
+    let mut brk_b = Paragraph::new();
+    brk_b.section = Some(Box::new(SectionProps::default()));
+    brk_b.mark = del_props;
+
+    doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Body A", CharProps::default()))),
+        Arc::new(Block::Para(brk_a)),
+        Arc::new(Block::Para(Paragraph::with_text("Body B", CharProps::default()))),
+        Arc::new(Block::Para(brk_b)),
+        Arc::new(Block::Para(Paragraph::with_text("Body Final", CharProps::default()))),
+    ];
+    doc.last_section.headers.default = Some(h_final);
+
+    let path = dir.join("final-override.docx");
+    crate::io::save_path(&path, &doc).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+
+    for (label, input) in [("in-memory", doc), ("reopened", reopened)] {
+        let mut s = Session::new(input);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.sections().len(), 2, "{label}: sections B and Final merge while A survives");
+        let s0_hdr = s.doc.sections()[0].1.headers.default.expect("section A keeps its live header");
+        let s1_hdr = s.doc.last_section.headers.default.expect("final section must keep its explicit header override");
+        assert_ne!(s0_hdr, s1_hdr, "{label}: final section must not inherit section A's header");
+        assert_eq!(s.doc.parts.get(&s0_hdr).unwrap().blocks[0].as_para().unwrap().plain_text(), "A header", "{label}: section A header text");
+        let f_para = s.doc.parts.get(&s1_hdr).unwrap().blocks[0].as_para().unwrap();
+        assert_eq!(f_para.plain_text(), "", "{label}: final explicit header resolves to empty");
+        assert!(f_para.mark.del.is_none(), "{label}: final header mark deletion resolved");
+        let hf_count = s.doc.parts.values().filter(|p| matches!(p.kind, PartKind::Header | PartKind::Footer)).count();
+        assert_eq!(hf_count, 2, "{label}: zero orphaned header/footer parts");
+    }
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {

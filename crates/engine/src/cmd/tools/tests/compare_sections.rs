@@ -2746,3 +2746,58 @@ fn replaced_leading_section_with_different_header_does_not_spuriously_reuse_dele
     assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "Old Deleted Header", "rep-rej-0");
     assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "End Header", "rep-rej-1");
 }
+
+/// #6276 CR4 finding 1 control: when Compare deletes the final section (C) in `[A (live H_A),
+/// B (inherits H_A), C (H_C)]` -> `[A (live H_A), B (inherits H_A)]`, Compare records explicit
+/// final-slot removal evidence so Accept All strips `H_C` and lets the surviving final section
+/// inherit `H_A` (matching revised), while Reject All restores all three sections and `H_C`.
+#[test]
+fn deleted_final_section_after_inheriting_middle_section_strips_final_header_on_accept() {
+    let tmp = TempTestDir::new("wc-cmp-6276-final-after-inherit");
+
+    let mut base = Document::new();
+    let h_a = add_hf(&mut base, false, "A Header");
+    let h_c = add_hf(&mut base, false, "Final Override Header");
+    base.body = vec![
+        text_para("Section A body text."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body text."),
+        break_para(SectionProps::default()),
+        text_para("Deleted final body text."),
+    ];
+    base.last_section.headers.default = Some(h_c);
+
+    let mut rev = Document::new();
+    let rh_a = add_hf(&mut rev, false, "A Header");
+    rev.body = vec![
+        text_para("Section A body text."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body text."),
+    ];
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "final-inherit", base, &rev);
+    for (label, doc) in [("cmp-mem", &compared), ("cmp-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let final_id = doc.last_section.headers.default.expect("deleted final header tracked on last_section");
+        assert_part_wholly_deleted(doc, final_id, label);
+    }
+
+    for (label, doc) in [("acc-mem", compared.clone()), ("acc-rt", reopened.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 2, "{label}: two sections survive");
+        let s0_hdr = acc.sections()[0].1.headers.default.expect("section A keeps header");
+        assert_part_live(&acc, s0_hdr, "A Header", label);
+        assert_eq!(acc.last_section.headers.default, None, "{label}: final section inherits A's header");
+        assert_eq!(stored_hf_ids(&acc).len(), 1, "{label}: deleted final header part stripped");
+        assert!(crate::cmd::insert::removed_final_hf_slots(&acc).is_none(), "{label}: marker cleaned up");
+    }
+
+    let rej = resolve_and_roundtrip(&tmp, "rej-rt", reopened, false);
+    assert_no_dangling_or_orphaned_hf(&rej, "rej-rt");
+    assert_eq!(rej.sections().len(), 3, "Reject All restores all three sections");
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.unwrap(), "A Header", "rej-a");
+    assert_eq!(rej.sections()[1].1.headers.default, None, "Reject All keeps section B inheriting");
+    assert_part_live(&rej, rej.last_section.headers.default.unwrap(), "Final Override Header", "rej-c");
+    assert!(crate::cmd::insert::removed_final_hf_slots(&rej).is_none(), "Reject All cleans up marker");
+}

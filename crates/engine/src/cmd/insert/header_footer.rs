@@ -237,3 +237,154 @@ pub(crate) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> b
     }
     any
 }
+
+/// Custom XML part storing which `doc.last_section` header/footer slots (`0..6`) Compare marked
+/// for removal on Accept All when the original final section was deleted (#6276). Stored via
+/// `Document::passthrough` (the same OPC customXml mechanism used by `fit_state`) so it survives
+/// DOCX round-trip without adding model fields or touching unrelated user metadata, and cleared
+/// when Accept All / Reject All resolves the document.
+const REMOVED_FINAL_HF_PART: &str = "customxml/wordcraft_compare_final_hf.xml";
+const REMOVED_FINAL_HF_EMBEDDED: &str = "wordcraft:embedded.parts";
+const REMOVED_FINAL_HF_ROOTS: &str = "wordcraft:customXml.roots";
+const REMOVED_FINAL_HF_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
+const REMOVED_FINAL_HF_KIND: &str = "wordcraft-compare-final-hf-v1";
+const REMOVED_FINAL_HF_TAG: &str = "wordcraftCompareFinalHf";
+const REMOVED_FINAL_HF_OPEN: &str =
+    r#"<?xml version="1.0" encoding="UTF-8"?><wordcraftCompareFinalHf xmlns="urn:wordcraft:compare" kind="wordcraft-compare-final-hf-v1">"#;
+const REMOVED_FINAL_HF_CLOSE: &str = "</wordcraftCompareFinalHf>";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RemovedFinalHfRecord {
+    author: String,
+    date: String,
+    slots: Vec<u8>,
+}
+
+fn xml_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp).unwrap_or_default());
+        let after = rest.get(amp..).unwrap_or_default();
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = after.get(1..).unwrap_or_default();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn append_manifest_line(doc: &mut wordcraft_doc::Document, key: &str, line: &str) {
+    let updated = match doc.passthrough.get(key) {
+        Some(existing) => {
+            let mut text = String::from_utf8_lossy(existing).into_owned();
+            if text.lines().any(|l| l.split('\t').any(|f| f.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART))) {
+                return;
+            }
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(line);
+            text
+        }
+        None => line.to_string(),
+    };
+    doc.passthrough.insert(key.into(), std::sync::Arc::new(updated.into_bytes()));
+}
+
+fn remove_manifest_lines(doc: &mut wordcraft_doc::Document, key: &str) {
+    let Some(existing) = doc.passthrough.get(key) else { return };
+    let text = String::from_utf8_lossy(existing);
+    let mut kept = String::new();
+    for line in text.lines() {
+        if !line.split('\t').any(|f| f.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART)) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if kept.is_empty() {
+        doc.passthrough.remove(key);
+    } else {
+        doc.passthrough.insert(key.into(), std::sync::Arc::new(kept.into_bytes()));
+    }
+}
+
+/// Clears any Compare final-section header/footer slot-removal record from `doc.passthrough`.
+pub(crate) fn clear_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
+    let keys: Vec<String> = doc.passthrough.keys().filter(|k| k.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART)).cloned().collect();
+    for key in keys {
+        doc.passthrough.remove(&key);
+    }
+    remove_manifest_lines(doc, REMOVED_FINAL_HF_EMBEDDED);
+    remove_manifest_lines(doc, REMOVED_FINAL_HF_ROOTS);
+}
+
+/// Records which `doc.last_section` header/footer slots (`0..6`) Compare marked for removal under
+/// revision key `(author, date)`. Replaces any prior record and clears it when no slots are set.
+pub(crate) fn set_removed_final_hf_slots(doc: &mut wordcraft_doc::Document, author: &str, date: &str, slots: [bool; 6]) {
+    clear_removed_final_hf_slots(doc);
+    let slot_indices: Vec<u8> = slots.iter().enumerate().filter_map(|(i, &on)| on.then_some(i as u8)).collect();
+    if slot_indices.is_empty() {
+        return;
+    }
+    let rec = RemovedFinalHfRecord { author: author.to_string(), date: date.to_string(), slots: slot_indices };
+    let Ok(json) = serde_json::to_string(&rec) else { return };
+    let xml = format!("{REMOVED_FINAL_HF_OPEN}{}{REMOVED_FINAL_HF_CLOSE}", xml_escape_text(&json));
+    doc.passthrough.insert(REMOVED_FINAL_HF_PART.into(), std::sync::Arc::new(xml.into_bytes()));
+    append_manifest_line(doc, REMOVED_FINAL_HF_EMBEDDED, &format!("P\t{REMOVED_FINAL_HF_PART}\tapplication/xml\n"));
+    append_manifest_line(doc, REMOVED_FINAL_HF_ROOTS, &format!("D\t{REMOVED_FINAL_HF_REL}\t{REMOVED_FINAL_HF_PART}\n"));
+}
+
+/// Reads the Compare final-section header/footer slot-removal record from `doc.passthrough`, if
+/// present and well-formed, returning `((author, date), slots_mask)`.
+pub(crate) fn removed_final_hf_slots(doc: &wordcraft_doc::Document) -> Option<((String, String), [bool; 6])> {
+    let bytes = doc.passthrough.iter().find(|(k, _)| k.eq_ignore_ascii_case(REMOVED_FINAL_HF_PART)).map(|(_, v)| v)?;
+    let xml = std::str::from_utf8(bytes).ok()?;
+    let open_start = xml.find(&format!("<{REMOVED_FINAL_HF_TAG}"))?;
+    let after_open = xml.get(open_start..)?;
+    let open_end = after_open.find('>')?;
+    let open_tag = after_open.get(..open_end)?;
+    if !open_tag.contains(REMOVED_FINAL_HF_KIND) {
+        return None;
+    }
+    let body = after_open.get(open_end + 1..)?;
+    let close_start = body.find(REMOVED_FINAL_HF_CLOSE)?;
+    let json = xml_unescape_text(body.get(..close_start)?);
+    let rec: RemovedFinalHfRecord = serde_json::from_str(&json).ok()?;
+    let mut slots = [false; 6];
+    for idx in rec.slots {
+        if let Some(flag) = slots.get_mut(idx as usize) {
+            *flag = true;
+        }
+    }
+    Some(((rec.author, rec.date), slots))
+}

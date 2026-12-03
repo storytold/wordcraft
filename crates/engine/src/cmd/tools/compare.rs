@@ -2089,7 +2089,7 @@ fn mark_deleted_section_parts(
     (orig_breaks, live_breaks): (&[Option<BreakPos>], &[usize]),
     del: u32,
     plain_revised: bool,
-) -> Vec<GainedSlot> {
+) -> (Vec<GainedSlot>, [bool; 6]) {
     let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
     let mut gained_slots: Vec<GainedSlot> = Vec::new();
     let mut matched_rev = vec![false; rev_secs.len()];
@@ -2169,12 +2169,27 @@ fn mark_deleted_section_parts(
         }
     }
 
+    let mut removed_final_slots = [false; 6];
+    let orig_last_u = orig_secs.len().saturating_sub(1);
+    if !is_surviving.get(orig_last_u).copied().unwrap_or(true)
+        && let Some(last_o) = orig_secs.get(orig_last_u)
+    {
+        for (slot, id) in last_o.own_slots().into_iter().enumerate() {
+            if let Some(id) = id
+                && deleted_parts.contains(&id)
+                && let Some(flag) = removed_final_slots.get_mut(slot)
+            {
+                *flag = true;
+            }
+        }
+    }
+
     for id in &deleted_parts {
         if let Some(part) = doc.parts.get_mut(id) {
             part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(del)))).collect();
         }
     }
-    gained_slots
+    (gained_slots, removed_final_slots)
 }
 
 /// Resolves the surviving carrier in `out` (or `doc.last_section`) for a gained slot, ensuring a
@@ -2286,6 +2301,7 @@ fn reconcile_deleted_sections(
     out: &mut [Arc<Block>],
     ctx: &mut DiffCtx<'_>,
 ) {
+    crate::cmd::insert::clear_removed_final_hf_slots(doc);
     // Fast path: when no original section break was marked deleted in the body trace, skip
     // section metadata collection and header/footer signature building completely.
     if !has_deleted_section_break(trace, out, ctx.del) {
@@ -2315,7 +2331,7 @@ fn reconcile_deleted_sections(
 
     reconcile_mismatched_empty_breaks(doc, (&orig_secs, &rev_secs), &surv_to_rev, (&trace.out_breaks, &topo), out, ctx);
     let live_breaks = live_break_out_indices(out);
-    let gained_slots = mark_deleted_section_parts(
+    let (gained_slots, removed_final_slots) = mark_deleted_section_parts(
         doc,
         (&orig_secs, &rev_secs),
         (&surviving, &is_surviving),
@@ -2323,6 +2339,12 @@ fn reconcile_deleted_sections(
         ctx.del,
         ctx.plain_revised,
     );
+    let (del_author, del_date) = doc
+        .revisions
+        .get(ctx.del as usize)
+        .map(|r| (r.author.clone(), r.date.clone()))
+        .unwrap_or_else(|| (ctx.author.to_string(), ctx.date.to_string()));
+    crate::cmd::insert::set_removed_final_hf_slots(doc, &del_author, &del_date, removed_final_slots);
     adopt_gained_section_parts(doc, revised, media, (&orig_secs, rev_secs.len(), &live_breaks, &trace.out_breaks), out, &gained_slots, ctx);
 
     // When the original final section itself was deleted, `doc.last_section` will become the

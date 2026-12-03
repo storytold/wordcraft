@@ -364,31 +364,22 @@ fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
                 }
                 end
             } else {
-                // Trailing merge group: one section in `start..total` always survives, though it
-                // may be an earlier section (`last_section` deleted) or `last_section` itself.
-                // Protect any part explicitly referenced by every section in the group (so
-                // whichever section survives still owns it), and for any slot where every section
-                // in the group has an explicit wholly-deleted part, protect `last_section`'s part
-                // (Compare never marks the surviving section's own explicit part deleted).
+                // Trailing merge group: `last_section` has no deleted section break of its own, so
+                // its explicit header/footer references are retained unless the document carries
+                // explicit Compare evidence that the final slot itself is being removed with a
+                // revision matching this merge group (and the part is not shared across every
+                // section in the group).
                 let group = sections.get(start..total).unwrap_or_default();
+                let removed_final = crate::cmd::insert::removed_final_hf_slots(doc)
+                    .filter(|(rev_key, _)| group_revs.contains(rev_key))
+                    .map(|(_, slots)| slots)
+                    .unwrap_or([false; 6]);
                 if let Some((last_sec, _)) = group.last() {
-                    let last_slots = section_hf_ids(last_sec);
-                    for id in last_slots.into_iter().flatten() {
-                        if group.iter().all(|(sec, _)| section_hf_ids(sec).contains(&Some(id))) {
-                            protected.insert(id);
-                        }
-                    }
-                    for (slot, last_id) in last_slots.into_iter().enumerate() {
-                        if let Some(id) = last_id
-                            && group.iter().all(|(sec, _)| {
-                                section_hf_ids(sec)
-                                    .get(slot)
-                                    .copied()
-                                    .flatten()
-                                    .and_then(|pid| doc.parts.get(&pid))
-                                    .is_some_and(|part| is_wholly_deleted_hf_by(doc, part, &group_revs))
-                            })
-                        {
+                    for (slot, last_id) in section_hf_ids(last_sec).into_iter().enumerate() {
+                        let Some(id) = last_id else { continue };
+                        let shared_by_all = group.iter().all(|(sec, _)| section_hf_ids(sec).contains(&Some(id)));
+                        let slot_marked_removed = removed_final.get(slot).copied().unwrap_or(false);
+                        if shared_by_all || !slot_marked_removed {
                             protected.insert(id);
                         }
                     }
@@ -485,6 +476,7 @@ fn inserted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let strip_hf = if accept { deleted_section_hf_parts(&s.doc) } else { inserted_section_hf_parts(&s.doc) };
     crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
+    crate::cmd::insert::clear_removed_final_hf_slots(&mut s.doc);
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
