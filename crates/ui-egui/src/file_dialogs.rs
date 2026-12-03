@@ -625,8 +625,12 @@ impl WordApp {
     pub fn quiesce_native_file_panels(&mut self) {
         self.owned_picks.quiescing = true;
         self.owned_picks.deferred.clear();
+        let ctx = self.ctx.clone().unwrap_or_default();
         for job in std::mem::take(&mut self.owned_picks.jobs) {
             if let Some(ticket) = job.ticket {
+                // An in-app chooser (asked for, or a system dialog's fallback) or Replace question
+                // would stay on screen with nothing to answer it.
+                self.close_pick_dialogs(&ctx, job.window, &ticket);
                 self.retire_ticket(job.window, ticket);
             }
         }
@@ -729,25 +733,7 @@ impl WordApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn cancel_owned_pick(&mut self, ctx: &egui::Context, job: OwnedPick, end: PickEnd) {
         if let Some(ticket) = job.ticket {
-            // If the logical window survived a rejection or document replacement, remove only dialogs
-            // this pick opened there. A closed window already lost its host.
-            if let Some(host) = self.window_dialog_host_mut(job.window) {
-                if let Some((id, serial)) = ticket.chooser
-                    && host.open_serial(id) == Some(serial)
-                {
-                    host.cancel_by_id(ctx, id);
-                    let _ = host.take_by_id::<FileChooser>(id);
-                }
-                if let Some((id, serial)) = ticket.replace
-                    && host.open_serial(id) == Some(serial)
-                    && host.open_dialogs().iter().filter(|dialog| dialog.id == id).count() == 1
-                {
-                    host.cancel_by_id(ctx, id);
-                }
-                if let Some((_, serial)) = ticket.replace {
-                    let _ = host.take_by_open_serial::<StandardPrompt>(serial);
-                }
-            }
+            self.close_pick_dialogs(ctx, job.window, &ticket);
             self.retire_ticket(job.window, ticket);
         }
         // What the pick left pending in its window, if that window is still there: nothing else's.
@@ -765,6 +751,30 @@ impl WordApp {
             // Its row let go of it; there is nothing to say.
             PickEnd::Forgotten => return,
         });
+    }
+
+    /// Remove from window `window`'s host the in-app chooser and Replace question `ticket` opened
+    /// there, exactly those instances (a later dialog with the same ID stays). Every place a
+    /// ticket is cancelled or retired calls this first, so no chooser or prompt is left showing for
+    /// a pick that no longer answers. A closed window already lost its host.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_pick_dialogs(&mut self, ctx: &egui::Context, window: u64, ticket: &Ticket) {
+        let Some(host) = self.window_dialog_host_mut(window) else { return };
+        if let Some((id, serial)) = ticket.chooser
+            && host.open_serial(id) == Some(serial)
+        {
+            host.cancel_by_id(ctx, id);
+            let _ = host.take_by_id::<FileChooser>(id);
+        }
+        if let Some((id, serial)) = ticket.replace
+            && host.open_serial(id) == Some(serial)
+            && host.open_dialogs().iter().filter(|dialog| dialog.id == id).count() == 1
+        {
+            host.cancel_by_id(ctx, id);
+        }
+        if let Some((_, serial)) = ticket.replace {
+            let _ = host.take_by_open_serial::<StandardPrompt>(serial);
+        }
     }
 
     /// Drop a ticket. A system dialog that launched and has not answered is left to finish and kept,
@@ -878,10 +888,11 @@ impl WordApp {
     pub(crate) fn give_up_file_dialog(&mut self) -> Option<String> {
         let shown = self.windows.shown();
         if let Some(at) = self.owned_picks.jobs.iter().position(|job| job.window == shown) {
-            // An in-app chooser already shows (asked for, or the native panel's fallback): do not
-            // replace it or an in-progress close with the browser recovery command.
+            // An in-app chooser or Replace question already shows (asked for, or the system
+            // dialog's fallback): do not replace it or an in-progress close with the browser
+            // recovery command, nor leave it showing for a pick that no longer answers.
             let job = &self.owned_picks.jobs[at];
-            if job.in_app || job.answer.is_some() || job.ticket.as_ref().is_some_and(|t| t.chooser.is_some()) {
+            if job.in_app || job.answer.is_some() || job.ticket.as_ref().is_some_and(|t| t.chooser.is_some() || t.replace.is_some()) {
                 return None;
             }
             if matches!(job.after, AfterPick::Row(_)) {

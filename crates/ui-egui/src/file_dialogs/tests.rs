@@ -1788,3 +1788,18 @@ fn the_updaters_quit_waits_for_a_pending_system_dialog_without_prompting() {
     assert_eq!(app.ask_before_quit(), json!({"quit": false, "deferred": true}));
     assert!(app.closing.is_none() && !app.quit_requested);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quiescing_leaves_no_chooser_showing_for_a_system_dialogs_fallback() {
+    let (mut app, _, _, _, peer, _, mut desk, ctx) = attached_drafts();
+    script_panels(vec![craft::dialogs::Answer::Unavailable("no file chooser portal".into())]);
+    app.save_as_dialog();
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.window_dialog_host_mut(peer).unwrap().is_open::<FileChooser>(), "the fallback shows on the owner");
+    app.quiesce_native_file_panels();
+    assert!(!app.window_dialog_host_mut(peer).unwrap().is_open::<FileChooser>(), "no chooser is left with nothing to answer it");
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(!app.native_file_panels_open(), "its retired pick settles on the cleanup host");
+    assert_eq!(desk.leases(vb()), 0);
+}
