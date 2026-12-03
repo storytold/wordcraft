@@ -9,6 +9,7 @@ mod balanced_tail;
 mod bidi;
 mod budget;
 mod cell_floats;
+mod combining_marks;
 mod complex;
 mod float_top;
 mod grid;
@@ -26,6 +27,7 @@ mod styleref;
 mod table_contact;
 mod table_first_line;
 mod textbox;
+mod times_twin_fallback;
 mod vertical;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
@@ -3246,6 +3248,145 @@ fn a_vertical_merge_lays_out_as_one_cell() {
     // The lower half of the merge hits the restart cell (row 0), not the continuation row.
     let hit = l.cell_at(0, r1.x + 5.0, r1.y + r1.h / 2.0).unwrap();
     assert_eq!((hit.2, hit.3), (0, 0));
+}
+
+#[test]
+fn a_vertical_merge_aligns_its_text_with_the_first_page() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    let mut d = Document::new();
+    let mut t = Table::new(60, 2, 468.0);
+    for (i, row) in t.rows.iter_mut().enumerate() {
+        row.props.height = Some(40.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("row", Default::default()))];
+        row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(if i == 0 { "MERGED LABEL" } else { "" }, Default::default()))];
+        row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+    }
+    t.rows[0].cells[0].props.valign = Some(VAlign::Center);
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let label = l.pages[0].items.iter().find_map(|item| match item {
+        Placed::Lines { path, para, l0, l1, y, .. } if path.0 == [0, 0, 0, 0] => Some((*y, para.lines[*l1 - 1].top + para.lines[*l1 - 1].height)),
+        _ => None,
+    });
+    assert!(label.is_some_and(|(y, _)| y >= l.pages[0].body.y && y <= l.pages[0].body.bottom()), "{label:?}, body {:?}", l.pages[0].body);
+}
+
+#[test]
+fn a_vertical_merge_that_starts_on_a_later_page_is_aligned_within_its_rows() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    for direction in [TextDirection::Horizontal, TextDirection::Up] {
+        let mut d = Document::from_text("before");
+        let mut t = Table::new(40, 2, 468.0);
+        for (i, row) in t.rows.iter_mut().enumerate() {
+            row.props.height = Some(40.0);
+            row.props.height_rule = HeightRule::Exact;
+            row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("row", Default::default()))];
+            let merged = (20..25).contains(&i);
+            row.cells[0].blocks =
+                vec![wordcraft_doc::para_block(Paragraph::with_text(if i == 20 { "MERGED LABEL" } else { "" }, Default::default()))];
+            row.cells[0].props.vmerge = match i {
+                20 => VMerge::Restart,
+                21..=24 => VMerge::Continue,
+                _ => VMerge::None,
+            };
+            if merged {
+                row.cells[0].props.valign = Some(VAlign::Center);
+                row.cells[0].props.text_direction = direction;
+            }
+        }
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let (page, rect) = l
+            .pages
+            .iter()
+            .enumerate()
+            .find_map(|(n, p)| {
+                p.items.iter().find_map(|item| match item {
+                    Placed::Cell { rect, row: 20, cell: 0, .. } => Some((n, *rect)),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert!(page > 0, "the merge starts on a later page");
+        let item = l.pages[page].items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 20, 0, 0])).unwrap();
+        if direction.is_turned() {
+            let bounds = item.turned_bounds().unwrap();
+            assert!(bounds.y >= rect.y - 0.01 && bounds.bottom() <= rect.bottom() + 0.01, "{direction:?}: {bounds:?} in {rect:?}");
+            assert!(bounds.h > 20.0, "{direction:?}: the turned text runs along the merge: {bounds:?}");
+        } else {
+            let Placed::Lines { para, l0, l1, y, .. } = item else {
+                panic!("{item:?} is not text");
+            };
+            let bottom = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height;
+            let height = para.lines[*l0].height;
+            let expected = rect.y + (rect.h - height) / 2.0;
+            assert!(*y >= rect.y - 0.01 && bottom <= rect.bottom() + 0.01, "{direction:?}: {y}..{bottom} in {rect:?}");
+            assert!((*y - expected).abs() < 1.0, "{direction:?}: centred at {y}, expected {expected}");
+        }
+    }
+}
+
+#[test]
+fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
+    crate::test_fonts();
+    use wordcraft_doc::props::{HeightRule, VAlign, VMerge};
+    for valign in [VAlign::Center, VAlign::Bottom] {
+        for direction in [TextDirection::Horizontal, TextDirection::Up] {
+            let mut d = Document::from_text("before");
+            let mut t = Table::new(60, 2, 468.0);
+            for (i, row) in t.rows.iter_mut().enumerate() {
+                row.props.height = Some(40.0);
+                row.props.height_rule = HeightRule::Exact;
+                row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("row", Default::default()))];
+                row.cells[0].blocks =
+                    vec![wordcraft_doc::para_block(Paragraph::with_text(if i == 0 { "MERGED LABEL" } else { "" }, Default::default()))];
+                row.cells[0].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+            }
+            t.rows[0].cells[0].props.valign = Some(valign);
+            t.rows[0].cells[0].props.text_direction = direction;
+            d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+            let l = lay(&d);
+            let body = l.pages[0].body;
+            let restart_top = l.pages[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    Placed::Cell { rect, row: 0, cell: 0, .. } => Some(rect.y),
+                    _ => None,
+                })
+                .unwrap();
+            let item = l.pages[0].items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0]));
+            assert!(
+                item.is_some(),
+                "{valign:?} {direction:?}: label is missing from the first page: {:?}",
+                l.pages[0]
+                    .items
+                    .iter()
+                    .filter_map(|i| if let Placed::Lines { path, .. } = i { Some(path.0.clone()) } else { None })
+                    .collect::<Vec<_>>()
+            );
+            if direction.is_turned() {
+                let bounds = item.and_then(Placed::turned_bounds).unwrap();
+                assert!(bounds.y >= restart_top && bounds.bottom() <= body.bottom(), "{valign:?} {direction:?}: {bounds:?}, body {body:?}");
+            } else {
+                let Some(Placed::Lines { para, l0, l1, y: top, .. }) = item else {
+                    continue;
+                };
+                let bottom = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height;
+                let height = para.lines[*l0].height;
+                assert!(*top >= body.y && bottom <= body.bottom(), "{valign:?} {direction:?}: {top}..{bottom}, body {body:?}");
+                let expected = match valign {
+                    VAlign::Center => restart_top + (body.bottom() - restart_top - height) / 2.0,
+                    VAlign::Bottom => body.bottom() - height,
+                    VAlign::Top => restart_top,
+                };
+                assert!((*top - expected).abs() < 1.0, "{valign:?} {direction:?}: top {top}, expected {expected}, body {body:?}");
+            }
+        }
+    }
 }
 
 /// A 1×3 table after "before" whose middle cell holds `text` running `dir`.
@@ -9647,6 +9788,34 @@ fn no_line_break_right_after_a_slash() {
         }
     }
     assert!(lines > 10, "{lines} lines");
+}
+
+#[test]
+fn multiple_spacing_adds_a_multiple_of_the_tallest_run_not_of_the_mixed_line() {
+    // A line mixing fonts is taller than either font's own line; Word adds (m - 1) x the tallest
+    // run's own height to it, not (m - 1) x the line's (Word for Mac and Windows: 10pt Times New
+    // Roman with 10pt Courier New, 18.09pt at 1.5 spacing where 1.5 x the 12.34pt line gives 18.51).
+    let font = |(f, size): (&str, f32)| wordcraft_doc::CharProps { font: Some(f.into()), size: Some(size), ..Default::default() };
+    let height = |fonts: &[(&str, f32)], m: f32| {
+        let mut p = wordcraft_doc::Paragraph::with_text("run ", font(fonts[0]));
+        for &f in &fonts[1..] {
+            p.append(wordcraft_doc::Paragraph::with_text("run ", font(f)));
+        }
+        p.props = ParaProps { line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(m)), ..Default::default() };
+        let mut d = Document::new();
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = lay(&d);
+        l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.lines[0].height) } else { None }).unwrap()
+    };
+    // The larger sans has the taller ascent, the serif the deeper descent.
+    let (sans, serif) = (("Inter", 12.0), ("Source Serif 4", 10.5));
+    let tallest = height(&[sans], 1.0).max(height(&[serif], 1.0));
+    let mixed = height(&[sans, serif], 1.0);
+    assert!(mixed > tallest + 0.1, "the fonts don't make a taller line together: {mixed} vs {tallest}");
+    for m in [1.5, 2.0] {
+        let got = height(&[sans, serif], m);
+        assert!((got - (mixed + (m - 1.0) * tallest)).abs() < 0.01, "{m}: {got}, line {mixed}, tallest run {tallest}");
+    }
 }
 
 #[test]
@@ -18615,6 +18784,46 @@ fn many_list_definitions_keep_the_list_numbering_in_order() {
     assert_eq!(labels.len(), 512);
     assert_eq!(labels.first().copied(), Some("1."));
     assert_eq!(labels.last().copied(), Some("512."));
+}
+
+/// Page-anchored body text frames use page coordinates; other anchors remain in body flow.
+#[test]
+fn a_body_text_frame_respects_its_anchors() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let mut d = Document::new();
+    for i in 0..5 {
+        d.insert_block(
+            StoryRef::Body,
+            &Path::top(i),
+            (*wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Body line", Default::default()))).clone(),
+        )
+        .unwrap();
+    }
+    let mut framed = wordcraft_doc::Paragraph::with_text("Framed line", Default::default());
+    framed.props.frame = Some(TextFrame {
+        w: Some(150.0),
+        x: 340.0,
+        y: 180.0,
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        wrap: "notBeside".into(),
+        ..Default::default()
+    });
+    d.insert_block(StoryRef::Body, &Path::top(5), (*wordcraft_doc::para_block(framed)).clone()).unwrap();
+    let l = lay(&d);
+    let at = l.caret(&Pos { story: StoryRef::Body, path: Path::top(5), off: 0 }).unwrap();
+    assert!((at.x - 340.0).abs() < 0.5, "page-anchored frame x: {}", at.x);
+    assert!((at.top - 180.0).abs() < 0.5, "page-anchored frame y: {}", at.top);
+
+    let mut flowing = wordcraft_doc::Paragraph::with_text("Margin-anchored line", Default::default());
+    flowing.props.frame =
+        Some(TextFrame { w: Some(150.0), h_anchor: "margin".into(), v_anchor: "page".into(), wrap: "notBeside".into(), ..Default::default() });
+    d.insert_block(StoryRef::Body, &Path::top(6), (*wordcraft_doc::para_block(flowing)).clone()).unwrap();
+    let l = lay(&d);
+    let at = l.caret(&Pos { story: StoryRef::Body, path: Path::top(6), off: 0 }).unwrap();
+    assert!((at.x - 72.0).abs() < 0.5, "margin-anchored frame x: {}", at.x);
+    assert!(at.top > 180.0, "margin-anchored frame should remain in body flow: {}", at.top);
 }
 
 #[test]

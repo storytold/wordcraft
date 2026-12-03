@@ -32,6 +32,12 @@ impl Rig {
         Rig { kit: Kit::new(), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
     }
 
+    fn with_clipboard() -> Rig {
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
+            .clipboard(craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::MemoryClipboard::default()));
+        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+    }
+
     fn ctx(&self) -> egui::Context {
         self.kit.ctx.clone()
     }
@@ -48,6 +54,11 @@ impl Rig {
 
     /// One frame of every window.
     fn frame(&mut self, a: &mut WordApp) {
+        self.frame_events(a, Vec::new(), Vec::new());
+    }
+
+    /// One frame of every window with explicit root and child input events.
+    fn frame_events(&mut self, a: &mut WordApp, root: Vec<egui::Event>, child: Vec<egui::Event>) {
         self.kit.root_info(self.info(false));
         self.kit.child_info(self.info(true));
         if let Some(focused) = self.focused {
@@ -58,7 +69,7 @@ impl Rig {
         }
         // PLAN: assumed `embed::before_input(ctx, |out| app.frame_input(out))` (sh.A2) from app-hub.
         craft::ui::shell::embed::before_input(&self.kit.ctx, |out| a.frame_input(out));
-        let out = self.kit.frame(Vec::new(), Vec::new(), |ui| {
+        let out = self.kit.frame(root, child, |ui| {
             a.logic(ui.ctx());
             // The root window's close request goes through the app's close decision, as the host's frame runs it.
             craft::ui::shell::embed::logic(ui.ctx(), || a.close_decision());
@@ -1053,4 +1064,39 @@ fn root_viewport_receives_promoted_windows_title_after_root_closes() {
     rig.frame(&mut a);
     let idle_titles = rig.commands.iter().filter(|(v, c)| *v == ViewportId::ROOT && matches!(c, ViewportCommand::Title(_))).count();
     assert_eq!(idle_titles, 0, "idle frame after promotion sends no duplicate title");
+}
+
+/// Mod+Shift+V with nothing copied pastes the clipboard as text in desktop windows other than
+/// the first, even when quickly tapped so modifiers release before `run_fired`.
+#[test]
+fn mod_shift_v_with_nothing_copied_pastes_text_in_second_window() {
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+
+    let mut rig = Rig::with_clipboard();
+    let mut a = app("First");
+    rig.frames(&mut a, 2);
+
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    assert_ne!(child, ViewportId::ROOT);
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+    assert_eq!(text(&a), "");
+
+    let _ = ClipboardHandle::of(&rig.ctx()).offer(&[ClipItem::Text("pasted".into())]).expect("clipboard takes offer");
+    let chord = if cfg!(target_os = "macos") {
+        egui::Modifiers { mac_cmd: true, command: true, shift: true, ..Default::default() }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() }
+    };
+    let press_and_release = vec![
+        egui::Event::ModifiersChanged(chord),
+        egui::Event::Key { key: egui::Key::V, physical_key: Some(egui::Key::V), pressed: true, repeat: false, modifiers: chord },
+        egui::Event::Key { key: egui::Key::V, physical_key: Some(egui::Key::V), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ];
+    rig.frame_events(&mut a, Vec::new(), press_and_release);
+    rig.frame(&mut a);
+    assert_eq!(text(&a), "pasted", "Mod+Shift+V with nothing copied pastes text in the second OS window");
 }
