@@ -1,6 +1,6 @@
 use super::{
     Block, CharProps, CmdError, CmdResult, Counters, FieldCode, InlineObject, LevelSuffix, NumFormat, OBJ, Paragraph, Path, Pos, Selection, Session,
-    StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, sel_result,
+    StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, page_at, page_formats, page_text, sel_result,
 };
 
 /// A table-of-contents title is a heading, not document body: longer titles are rejected
@@ -412,6 +412,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         // its paragraph ending the title's section, and the new entries follow in their columns.
         Some((start, _)) if title_above_break(s, start).is_some() => {
             replace_toc_above_break(s, v, start, &tabs)?;
+            caret_after_toc(s)?;
             return sel_result(s);
         }
         Some((start, end)) => {
@@ -444,8 +445,41 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
     s.doc.insert_block(StoryRef::Body, &Path::top(i), Block::Para(head))?;
     let leader = leader(p::str(v, "tabLeader").unwrap_or("dot"));
     regenerate_toc(s, Some(leader), &tabs)?;
-    s.clamp_selection();
+    caret_after_toc(s)?;
     sel_result(s)
+}
+
+/// Like Word, the caret lands in the paragraph right after the table, ready to keep typing — not
+/// inside the table's own title or entries, where typing (or Enter) would corrupt them. When a
+/// table (or nothing) follows, a paragraph is added there first, and the entries are rebuilt so
+/// their page numbers count it.
+fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
+    if let Some((_, end)) = toc_range(s) {
+        let after = end + 1;
+        if !s.doc.body.get(after).is_some_and(|b| b.as_para().is_some()) {
+            s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
+            // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
+            let tabs = cached_toc_tabs(s);
+            regenerate_toc(s, None, &tabs)?;
+        }
+        if let Some((_, end)) = toc_range(s) {
+            // Past the markers the paragraph starts with (a heading's `_Toc` bookmark, which its
+            // entry links to): Delete there takes the first character, not the bookmark.
+            let off = s.doc.body.get(end + 1).and_then(|b| b.as_para()).map_or(0, |p| {
+                let mut off = 0;
+                for (at, o) in p.objects_with_offsets() {
+                    if at != off || !o.is_marker() {
+                        break;
+                    }
+                    off += OBJ.len_utf8();
+                }
+                off
+            });
+            s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(end + 1), off });
+        }
+    }
+    s.clamp_selection();
+    Ok(())
 }
 
 /// Replaces a TOC whose title sits above the section break its field's paragraph ends
@@ -575,6 +609,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     };
     let no_pages = f.has('n').then(|| f.arg('n').and_then(level_range).unwrap_or((1, 9)));
     let sep = f.arg('p').map(str::to_string).unwrap_or_else(|| "\t".into());
+    let formats = page_formats(s);
     for pass in 0..2 {
         // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
         // blocks further down and their pages account for the TOC's own length.
@@ -594,8 +629,8 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             {
                 *top = top.saturating_add(u32::try_from(shift).unwrap_or(u32::MAX));
             }
-            let page =
-                l.caret(&Pos { story: StoryRef::Body, path: target, off: e.lead }).and_then(|c| l.pages.get(c.page)).map(|pg| pg.number).unwrap_or(1);
+            let page = page_at(&l, &formats, &Pos { story: StoryRef::Body, path: target, off: e.lead })
+                .map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt));
             let show_page = no_pages.is_none_or(|(a, b)| !(a..=b).contains(&(e.level + 1)));
             let link = links.get(k).cloned().flatten();
             // With a bookmark to point at, the page number is a `PAGEREF` field, as Word writes
@@ -609,7 +644,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             let props = CharProps { link, ..Default::default() };
             let mut para = Paragraph::with_text(&text, props.clone()).styled(&format!("TOC{}", e.level + 1));
             if let Some(instr) = pageref {
-                let field = InlineObject::Field { instr, result: page.to_string(), locked: false, dirty: false, code: false, form: String::new() };
+                let field = InlineObject::Field { instr, result: page.clone(), locked: false, dirty: false, code: false, form: String::new() };
                 para.insert_object(para.len(), field, &props)?;
             }
             para.mark = CharProps::default();
