@@ -576,7 +576,7 @@ mod tests {
     #[test]
     fn every_offered_math_symbol_has_a_glyph_in_the_bundled_faces() {
         // Only the faces the app bundles: the web build has these and nothing else.
-        let db = wordcraft_fonts::FontDb::with_font_dirs(Vec::new());
+        let db = wordcraft_fonts::FontDb::bundled_only();
         let offered = SYMBOL_SETS
             .iter()
             .flat_map(|(_, chars)| chars.chars())
