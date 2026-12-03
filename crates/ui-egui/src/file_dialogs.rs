@@ -711,7 +711,7 @@ impl WordApp {
     /// pinned pick, the desktop still has exactly the native window it was pinned to.
     #[cfg(not(target_arch = "wasm32"))]
     fn owned_answer_current(&self, job: &OwnedPick) -> bool {
-        self.window_shows(job.window, job.document) && job.pin.is_none_or(|pin| self.pin_is_live(job.window, pin))
+        self.window_shows_document(job.window, job.document) && job.pin.is_none_or(|pin| self.pin_is_live(job.window, pin))
     }
 
     /// Settle an owned pick's answer in its own window, then draw the window that was drawn.

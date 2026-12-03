@@ -1557,7 +1557,7 @@ fn a_home_window_open_ends_when_its_start_screen_placeholder_is_replaced() {
     app.open_dialog();
     assert_eq!((app.owned_picks.jobs[0].window, app.owned_picks.jobs[0].document), (home, placeholder), "Home's Open is owned by Home");
     app.run("file.new", json!({})).unwrap();
-    assert!(!app.window_shows(home, placeholder), "the placeholder was replaced");
+    assert!(!app.window_shows_document(home, placeholder), "the placeholder was replaced");
     app.pump_owned_picks(&ctx, &mut desk);
     assert!(app.owned_picks.jobs.is_empty(), "a replaced Home placeholder ends its Open");
     assert!(desk.parented.is_empty() && files.requests().is_empty());
@@ -1690,7 +1690,7 @@ fn closing_a_window_waits_for_its_own_pending_system_dialog_but_not_for_others()
     assert_eq!(desk.leases(vb()), 1);
 
     app.close_window(peer);
-    assert!(app.closing.is_none() && app.window_shows(peer, peer_doc), "the peer's close waits for its dialog");
+    assert!(app.closing.is_none() && app.window_shows_document(peer, peer_doc), "the peer's close waits for its dialog");
     assert_eq!(app.run("file.close", json!({})).unwrap()["deferred"], true, "File › Close in it waits too");
     app.close_window(first);
     assert!(app.closing.as_ref().is_some_and(|c| c.window == first), "an unrelated window closes as usual");

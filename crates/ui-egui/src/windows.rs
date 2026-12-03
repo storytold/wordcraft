@@ -337,7 +337,7 @@ impl WordApp {
 
     /// Where window `key`, owning a pick for `document`, stands (windowless trial).
     pub(crate) fn pick_owner_surface(&self, ctx: &egui::Context, key: u64, document: u64) -> OwnerSurface {
-        if !self.window_shows(key, document) {
+        if !self.window_shows_document(key, document) {
             return OwnerSurface::Gone;
         }
         let Some(w) = self.windows.get(key) else { return OwnerSurface::Gone };
@@ -350,7 +350,7 @@ impl WordApp {
 
     /// Whether window `key` shows open document `document` now. The drawn window's entry is updated
     /// only when another window is drawn, so its document is read from the drawn state.
-    pub(crate) fn window_shows(&self, key: u64, document: u64) -> bool {
+    pub(crate) fn window_shows_document(&self, key: u64, document: u64) -> bool {
         let shown = if key == self.windows.shown() { Some(self.shown_document) } else { self.windows.get(key).map(|w| w.doc) };
         shown == Some(document) && self.session.is_open(document)
     }
