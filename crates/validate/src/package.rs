@@ -251,8 +251,6 @@ pub(crate) struct Package {
     /// examined entry list is a prefix, so a part absent from
     /// `entries` is not proven absent from the archive.
     pub entries_truncated: bool,
-    /// The raw directory has unexamined records, including possible duplicates hidden by the reader.
-    directory_truncated: bool,
     /// An unreadable archive entry had no recoverable identity and could be any source.
     pub identity_incomplete: bool,
     /// The raw central directory held more records than the entry budget (or was unavailable),
@@ -494,7 +492,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         reachable,
         xml_parts,
         entries_truncated,
-        directory_truncated: cd.as_ref().is_some_and(|dir| dir.truncated),
         identity_incomplete: unknown_unreadable,
         directory_truncated,
     })
