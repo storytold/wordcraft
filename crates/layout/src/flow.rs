@@ -1040,8 +1040,10 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     let mut f = Flow::new(ctx, pb, p, (block, body_top));
     let spot = |pb: &PageBuilder| (pb.pages.len(), pb.col);
     let placed_at = spot(pb);
-    // A continuous section's top mid-page is not a page top, so the break still applies.
-    let broke_before = f.pl.rp.page_break_before && !f.fresh(pb) && !pb.web;
+    // A continuous section's top mid-page is not a page top, so the break still applies. A
+    // page-anchored frame is not content above the paragraph, so it does not make the break
+    // apply either: the frame's wrap area moves the text below or beside it (#8577).
+    let broke_before = f.pl.rp.page_break_before && !pb.at_page_top() && !pb.web;
     if broke_before {
         pb.new_page(block, body_top);
     }
