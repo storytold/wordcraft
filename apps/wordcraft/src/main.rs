@@ -1210,6 +1210,55 @@ mod smoke {
         assert!(run.app.app.dialog_host_mut().is_empty(), "Escape dismisses About");
         assert_eq!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), before);
     }
+
+    /// The real WordCraft runtime keymap keeps ⌘M on `para.indent` (moving Minimize to ⌃⌘M while
+    /// preserving the `Window` menu), and keymap changes re-sync the native menu bar.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_menu_syncs_keymap_changes_and_preserves_cmd_m() {
+        use craft::menu::{Backend, Builtin, Chord, Dispatch, Event, MenuBar, MenuRole, NativeMenu, Node, Standard};
+
+        struct Recording(Arc<Mutex<Option<MenuBar>>>);
+        impl Backend for Recording {
+            fn sync(&mut self, bar: &MenuBar) {
+                *self.0.lock().unwrap() = Some(bar.clone());
+            }
+            fn attach(&mut self, _: Dispatch) {}
+            fn drain(&mut self) -> Vec<Event> {
+                Vec::new()
+            }
+        }
+
+        let synced = Arc::new(Mutex::new(None));
+        let mut run = Run::new();
+        run.app.native_menu = Some(NativeMenu::new(Box::new(Recording(Arc::clone(&synced)))));
+        run.settle();
+
+        let bar = synced.lock().unwrap().clone().expect("native menu synced");
+        let window_menu = bar.menu(MenuRole::Window).expect("Window menu stays registered");
+        let ctrl_cmd_m = Chord::parse("Ctrl+Cmd+M").unwrap();
+        assert!(
+            window_menu
+                .children
+                .iter()
+                .any(|n| matches!(n, Node::Item(it) if Builtin::of(&it.command) == Some(Builtin::Minimize) && it.shortcut == Some(ctrl_cmd_m))),
+            "Minimize moves to Ctrl+Cmd+M when para.indent owns Cmd+M"
+        );
+        assert!(
+            !window_menu.children.iter().any(|n| matches!(n, Node::Standard { kind: Standard::Minimize, .. })),
+            "predefined Cmd+M Minimize is omitted while para.indent owns Cmd+M"
+        );
+
+        run.app.app.session.keymap_mut().insert("para.indent", vec![]);
+        run.settle();
+
+        let updated = synced.lock().unwrap().clone().expect("native menu re-synced after keymap update");
+        let updated_window = updated.menu(MenuRole::Window).expect("Window menu remains after keymap update");
+        assert!(
+            updated_window.children.iter().any(|n| matches!(n, Node::Standard { kind: Standard::Minimize, .. })),
+            "clearing para.indent restores Standard::Minimize"
+        );
+    }
 }
 
 #[cfg(test)]
