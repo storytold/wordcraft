@@ -3311,9 +3311,9 @@ fn the_autosave_switch_refuses_a_document_opened_from_bytes() {
 }
 
 /// AutoSave turned off in one document stays off there when another document turns it on: the
-/// preference is shared, but each document's go-ahead is its own.
+/// preference is shared, but a manual Save must keep the document's switch choice.
 #[test]
-fn autosave_turned_off_stays_off_when_another_document_turns_it_on() {
+fn manual_save_preserves_a_documents_autosave_opt_out() {
     let dir = scratch("autosave-two");
     let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
     let mut c = typed();
@@ -3321,8 +3321,7 @@ fn autosave_turned_off_stays_off_when_another_document_turns_it_on() {
     let mut a = typed();
     a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
     let first = a.session.document_id();
-    let saved = std::fs::read(&first_path).unwrap();
-    assert!(a.autosaves());
+    assert!(a.autosaves(), "saving normally enables the default");
     a.run("file.autosave", json!({"value": false})).unwrap();
     a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
     assert_ne!(a.session.document_id(), first, "the second file opens beside the first");
@@ -3330,13 +3329,22 @@ fn autosave_turned_off_stays_off_when_another_document_turns_it_on() {
     assert!(a.autosaves());
     a.show_document(first).unwrap();
     assert!(!a.autosaves(), "the first document's switch is still off");
-    a.run("text.insert", json!({"text": "Later "})).unwrap();
+    a.run("text.insert", json!({"text": "Manual save. "})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty, "manual Save still writes");
+    assert!(!a.autosaves(), "manual Save must not turn the switch back on");
+    let saved = std::fs::read(&first_path).unwrap();
+    a.run("text.insert", json!({"text": "Later edit. "})).unwrap();
     a.autosave_tick(monotonic_ms() + 10_000.0);
     assert!(a.session.dirty);
-    assert_eq!(std::fs::read(&first_path).unwrap(), saved, "the first file is untouched");
-    // Turned back on, it covers the file it was saved to without another save.
+    assert_eq!(std::fs::read(&first_path).unwrap(), saved, "the later edit must not reach the file");
+    // Turned back on, it covers the file it was saved to without another manual save.
     a.run("file.autosave", json!({"value": true})).unwrap();
     assert!(a.autosaves());
+    a.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!a.session.dirty);
+    let reloaded = wordcraft_engine::io::open_path(&first_path).unwrap();
+    assert!(reloaded.plain_text(wordcraft_doc::StoryRef::Body).contains("Later edit."));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
