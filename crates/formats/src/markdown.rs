@@ -731,6 +731,9 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
     let mut scan_budget = s.len().saturating_mul(8).saturating_add(8192);
     let ticks = Backticks::new(s);
     let mut known: HashMap<usize, Option<usize>> = HashMap::new();
+    // Closing tags (`</sub>`, ...) already searched for and not found in `s`. None can be found
+    // from a later position either, so each unclosed opener does not rescan the rest of the text.
+    let mut no_close: Vec<&'static str> = Vec::new();
     let b = s.as_bytes();
     let mut i = 0usize;
     let mut text_start = 0usize;
@@ -883,7 +886,7 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
                     text_start = i;
                 } else if (lower == "sub" || lower == "sup") && depth < MAX_NEST {
                     let close_tag = if lower == "sub" { "</sub>" } else { "</sup>" };
-                    if let Some(close_pos) = rest.get(inner.len() + 1..).and_then(|after| after.to_ascii_lowercase().find(close_tag)) {
+                    if let Some(close_pos) = find_close(rest, inner.len() + 1, close_tag, &mut no_close) {
                         let content = &rest[inner.len() + 1..inner.len() + 1 + close_pos];
                         flush!();
                         let mut f = base.clone();
@@ -902,7 +905,7 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
                     }
                 } else if (lower == "u" || lower == "ins") && depth < MAX_NEST {
                     let close_tag = if lower == "u" { "</u>" } else { "</ins>" };
-                    if let Some(close_pos) = rest.get(inner.len() + 1..).and_then(|after| after.to_ascii_lowercase().find(close_tag)) {
+                    if let Some(close_pos) = find_close(rest, inner.len() + 1, close_tag, &mut no_close) {
                         let content = &rest[inner.len() + 1..inner.len() + 1 + close_pos];
                         flush!();
                         let mut f = base.clone();
@@ -921,7 +924,7 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
                         "s" => "</s>",
                         _ => "</strike>",
                     };
-                    if let Some(close_pos) = rest.get(inner.len() + 1..).and_then(|after| after.to_ascii_lowercase().find(close_tag)) {
+                    if let Some(close_pos) = find_close(rest, inner.len() + 1, close_tag, &mut no_close) {
                         let content = &rest[inner.len() + 1..inner.len() + 1 + close_pos];
                         flush!();
                         let mut f = base.clone();
@@ -955,6 +958,20 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
     }
     flush!();
     nodes
+}
+
+/// The offset in `rest[from..]` of the first `close_tag` (ASCII, matched ignoring case), without
+/// copying the text. A miss is recorded in `missing`, and a recorded tag is not searched for again.
+fn find_close(rest: &str, from: usize, close_tag: &'static str, missing: &mut Vec<&'static str>) -> Option<usize> {
+    if missing.contains(&close_tag) {
+        return None;
+    }
+    let after = rest.get(from..)?;
+    let found = after.as_bytes().windows(close_tag.len()).position(|w| w.eq_ignore_ascii_case(close_tag.as_bytes()));
+    if found.is_none() {
+        missing.push(close_tag);
+    }
+    found
 }
 
 /// Longest `<...>` tag or autolink taken as inline HTML.
@@ -1847,5 +1864,19 @@ mod tests {
         assert!(p.inlines.iter().any(|i| matches!(i, Inline::Text(t, f) if t == "2" && f.sup)));
         assert!(p.inlines.iter().any(|i| matches!(i, Inline::Text(t, f) if t == "underlined" && f.underline)));
         assert!(p.inlines.iter().any(|i| matches!(i, Inline::Text(t, f) if t == "deleted" && f.strike)));
+    }
+
+    #[test]
+    fn unclosed_inline_html_tags_stay_text_on_hostile_input() {
+        for tag in ["sub", "sup", "u", "ins", "del", "s", "strike"] {
+            let src = format!("<{tag}>").repeat(40_000);
+            let flow = parse(&src);
+            let FBlock::Para(p) = &flow.blocks[0] else { panic!() };
+            assert_eq!(p.text(), src);
+        }
+        let flow = parse("<SUB>a</SUB> <sub>b");
+        let FBlock::Para(p) = &flow.blocks[0] else { panic!() };
+        assert!(p.inlines.iter().any(|i| matches!(i, Inline::Text(t, f) if t == "a" && f.sub)));
+        assert!(p.text().ends_with("<sub>b"));
     }
 }
