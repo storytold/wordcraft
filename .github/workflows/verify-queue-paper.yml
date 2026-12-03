@@ -1,0 +1,105 @@
+name: Verify WordCraft queue-specific paper
+on:
+  push:
+    branches: [verify/wordcraft-queue-paper-4859]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  WORDCRAFT_FRAMEWORK: d73e274a01408ef433a291a667e6014937d72165
+jobs:
+  paper:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        if: runner.os == 'Linux'
+        with:
+          packages: pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+      - name: Choose an isolated build directory on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $disk = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 -and $_.Root -match '^[A-Za-z]:\\$' } | Sort-Object -Descending Free | Select-Object -First 1
+          "CARGO_TARGET_DIR=$(Join-Path $disk.Root "wordcraft-paper-$env:GITHUB_RUN_ID")" >> $env:GITHUB_ENV
+      - name: Apply native window ownership and paper catalogs to the locked library revision
+        id: overlay
+        shell: python
+        run: |
+          import base64, json, os, pathlib, subprocess
+          host = next(line[6:] for line in subprocess.check_output(['rustc', '-vV'], text=True).splitlines() if line.startswith('host: '))
+          os.environ['CARGO_HOME'] = str(pathlib.Path(os.environ['RUNNER_TEMP']) / 'wordcraft-paper-cargo')
+          graph = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', host]))
+          package, = (p for p in graph['packages'] if p['name'] == 'craft-print')
+          crate = pathlib.Path(package['manifest_path']).parent
+          framework = pathlib.Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=crate, text=True).strip())
+          head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=framework, text=True).strip()
+          assert head == os.environ['WORDCRAFT_FRAMEWORK'], head
+          for file in sorted(pathlib.Path('.github/qa').glob('*.patch.b64')):
+              patch = base64.b64decode(file.read_bytes())
+              subprocess.run(['git', 'apply', '--check'], cwd=framework, input=patch, check=True)
+              subprocess.run(['git', 'apply'], cwd=framework, input=patch, check=True)
+          subprocess.run(['git', 'diff', '--exit-code', '--', 'Cargo.toml', 'Cargo.lock'], check=True)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              print('CARGO_HOME=' + os.environ['CARGO_HOME'], file=env)
+      - name: Capture the no-scaling and discovered A4 form jobs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked -p wordcraft-ui-egui --example queue_paper_qa
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./.github/print-probe/wordcraft-paper-capture.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && runner.os == 'Windows'
+        with:
+          name: wordcraft-queue-paper
+          path: queue-paper-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Run document geometry and native print integration tests
+        if: "!cancelled() && steps.overlay.outcome == 'success'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p wordcraft-engine --lib print::
+          cargo test --locked -p wordcraft-ui-egui --test it native_print::
+          cargo test --locked -p wordcraft-ui-egui --lib printer_properties_
+      - name: Compile the real host and native window ownership
+        if: "!cancelled() && steps.overlay.outcome == 'success' && runner.os == 'Windows'"
+        run: cargo check --locked -p wordcraft
+  inspect:
+    needs: paper
+    if: '!cancelled()'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: wordcraft-queue-paper
+          path: queue-paper-evidence
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: poppler-utils
+      - name: Inspect the PDF dimensions and identify the submitted sheet
+        run: |
+          set -euo pipefail
+          pdfinfo queue-paper-evidence/no-scaling.pdf | tee "$RUNNER_TEMP/no-scaling.info"
+          pdfinfo queue-paper-evidence/a4-form.pdf | tee "$RUNNER_TEMP/a4.info"
+          grep -Eq '^Page size: +612 x 792 pts' "$RUNNER_TEMP/no-scaling.info"
+          grep -Eq '^Page size: +595\.2[0-9]+ x 841\.8[0-9]+ pts' "$RUNNER_TEMP/a4.info"
+          for case in no-scaling a4-form; do
+            pdftoppm -r 72 -singlefile "queue-paper-evidence/$case.pdf" "$RUNNER_TEMP/$case"
+            python3 -c 'from pathlib import Path; import sys; raw=Path(sys.argv[1]).read_bytes().split(b"\n", 3); assert raw[0] == b"P6" and raw[-1].count(0) > 250, "page must contain visible ink"' "$RUNNER_TEMP/$case.ppm"
+          done
