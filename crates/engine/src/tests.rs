@@ -12675,10 +12675,12 @@ fn outline_level_changes_are_undoable() {
     assert!(s.run("outline.level", &json!({"level": 12})).is_err());
     assert!(s.run("outline.level", &json!({})).is_err());
     // Every outline command survives junk parameters in Outline view.
-    for spec in cmd::registry().all().iter().filter(|c| c.id.starts_with("outline.")) {
+    let reg = cmd::registry();
+    for spec in reg.all().iter().filter(|c| c.id.starts_with("outline.")) {
         for j in [json!(null), json!({"block": 99999, "level": "x", "value": 5}), json!({"block": -1, "level": 0})] {
             let mut s = outline_doc();
-            let _ = s.run(spec.id, &j);
+            let r = s.run(spec.id, &j);
+            assert!(!caught_panic(&reg, &r), "{} panicked on {j}: {r:?}", spec.id);
             let _ = s.layout();
         }
     }

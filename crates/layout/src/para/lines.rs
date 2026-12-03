@@ -268,13 +268,13 @@ impl<'e> Breaker<'e> {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
             // its first line) is a block the first line must start below, with that space before
-            // laid out again under it (#7143). Exclusions are relative to the first line, so look
-            // `space_before` above it too: the space the flow actually laid out, so an object
-            // above a gap that collapsing, contextual spacing or a page top removed takes no
-            // room, while the part of a merged gap that was laid out still does.
+            // laid out again under it (#7143). Exclusions are relative to the first line's
+            // original top (0), so keep the band anchored there (`[-before, est_h]`) even after
+            // `row_spans` or `skip_row` moves `self.top` down past a side-wrapping object (#8614):
+            // only the space the flow actually laid out above 0 holds a space-before obstruction.
             if self.first && self.space_before > 0.0 {
                 let before = self.space_before;
-                let row = (self.top - before, self.est_h + before, self.table_h);
+                let row = (-before, self.est_h + before, self.table_h);
                 if let Some(below) = self
                     .exclusions
                     .iter()
