@@ -2467,8 +2467,7 @@ fn a_frame_shape_in_a_note_separator_reads_as_a_rectangle() {
     let in_body = shapes(d.body[0].as_para().unwrap());
     assert_eq!(in_body.len(), 1, "{in_body:?}");
     assert_eq!(in_body[0].1, 40.0);
-    // Named by its debug text so the test reads the same wherever the kind is spelled.
-    assert_eq!(format!("{:?}", in_body[0].0), "Frame");
+    assert_eq!(in_body[0].0, ShapeKind::Frame);
     for separators in [&d.footnote_separators, &d.endnote_separators] {
         let sep = separators.separator.as_ref().unwrap()[0].as_para().unwrap();
         assert_eq!(shapes(sep), in_body);
