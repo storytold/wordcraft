@@ -951,11 +951,9 @@ impl Scan {
                 self.x += w;
             }
             _ => {
-                // A right tab's room grows from nothing with its text (a tab moved on from the
-                // line before may still hold the width it had there).
-                if stop.align == TabAlign::Right
-                    && let Some(c) = pl.clusters.get_mut(j)
-                {
+                // Its room grows from nothing with its text (a tab moved on from the line before
+                // may still hold the width it had there).
+                if let Some(c) = pl.clusters.get_mut(j) {
                     c.adv = 0.0;
                 }
                 self.pending_tab = Some((j, stop, self.x));
