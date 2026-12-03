@@ -346,13 +346,15 @@ impl<'a> Builder<'a> {
             (resolved.face, resolved.substituted || !family.eq_ignore_ascii_case(&r.font))
         });
         let primary_cs = resolved_cs.map(|(face, _)| face);
-        // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsia`) when
-        // it, or the font table alternate it is drawn in (#2702), is installed and has them.
-        let wanted_ea = rc.font_ea.as_deref().filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
-            let family = lookup_family(self.env.doc, f);
-            let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
-            (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
-        });
+        // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
+        // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
+        // installed and has them.
+        let wanted_ea =
+            super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
+                let family = lookup_family(self.env.doc, f);
+                let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+                (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
+            });
         let primary_ea = wanted_ea.filter(|(_, r, _)| !r.substituted).map(|(_, r, _)| r.face);
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {
