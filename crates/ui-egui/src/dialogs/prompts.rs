@@ -180,3 +180,64 @@ fn settle_discard(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Sett
     }
     Settle::Done
 }
+
+#[cfg(target_os = "linux")]
+struct SaveFormatLoss {
+    after: crate::file_dialogs::AfterSave,
+    document: u64,
+    revision: u64,
+    password: Option<wordcraft_engine::Password>,
+    output: wordcraft_engine::io::confirmed_output::CapturedOutput,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_save_format_loss(
+    app: &mut WordApp,
+    after: crate::file_dialogs::AfterSave,
+    output: wordcraft_engine::io::confirmed_output::CapturedOutput,
+    loses_password: bool,
+) -> DialogId {
+    let mut prompt = StandardPrompt::custom(tl!("Some formatting or document features may be lost in this format."))
+        .title(tl!("Confirm save format"))
+        .button(PromptChoice::Proceed, tl!("Continue"))
+        .button(PromptChoice::Cancel, tl!("Cancel"));
+    if loses_password {
+        prompt = prompt.paragraph(tl!("The saved file will not be password protected."));
+    }
+    let prompt = prompt.tag(SaveFormatLoss {
+        after,
+        document: app.session.document_id(),
+        revision: app.session.rev(),
+        password: app.session.password.clone(),
+        output,
+    });
+    open_with(app, None, Keyed::new("saveFormatLoss", prompt), DialogHooks { prepare: None, settle: settle_save_format_loss })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn settle_save_format_loss(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(mut answer) = result
+        && let Some(pending) = answer.take_tag::<SaveFormatLoss>()
+    {
+        let write = matches!(answer.choice, PromptChoice::Proceed)
+            && pending.document == app.session.document_id()
+            && pending.revision == app.session.rev()
+            && pending.password == app.session.password;
+        let result = if write {
+            let path = pending.output.path().to_string_lossy().into_owned();
+            app.session.confirmed_output = Some(pending.output);
+            let result = app.run("file.save", json!({"path": path}));
+            app.session.confirmed_output = None;
+            Some(result)
+        } else {
+            None
+        };
+        let _ = app.finish_save_as(pending.after, result);
+    } else {
+        let _ = app.continue_after_save(None, false);
+    }
+    Settle::Done
+}

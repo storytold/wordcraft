@@ -413,6 +413,8 @@ fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), C
 }
 
 fn save(s: &mut Session, v: &Value) -> CmdResult {
+    #[cfg(target_os = "linux")]
+    let confirmed = s.confirmed_output.take();
     // A copy (File › Export, #6131) is written and nothing else: the document keeps its own file,
     // its unsaved changes and its save stamps, so the next Save still goes to the original.
     // It never falls back to the document's own file or opens the Save As picker (whose answer is
@@ -473,10 +475,26 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // once it doesn't (an edit in the formatted view), the document is written out again.
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
-    let written = match &exact {
+    let write = || match &exact {
         Some(text) => crate::io::save_text_path(&path, text),
         None => crate::io::save_path_with(&path, copy.as_ref().unwrap_or(&s.doc), password, &opts),
     };
+    #[cfg(target_os = "linux")]
+    let written = match confirmed {
+        Some(output) if output.path() == path => (|| {
+            let name = path.to_string_lossy();
+            crate::file_access::check_write(&name)?;
+            let bytes = match &exact {
+                Some(text) => text.as_bytes().to_vec(),
+                None => crate::io::save_bytes_with(&name, copy.as_ref().unwrap_or(&s.doc), password, &opts)?,
+            };
+            crate::io::confirmed_output::write_captured(&output, &bytes)
+        })(),
+        Some(_) => Err("The save destination did not match the confirmed output".into()),
+        None => write(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let written = write();
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     if written.is_err() || as_copy {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
