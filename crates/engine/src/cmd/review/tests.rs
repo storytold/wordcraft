@@ -549,6 +549,135 @@ fn selected(s: &Session) -> (usize, usize) {
     (a.off, b.off)
 }
 
+/// Two edits an hour apart in the repeated hour as daylight saving time ends are two changes,
+/// though both were made at 01:30 local time: each keeps its UTC time (#6851). Rejecting one at
+/// the caret leaves the other pending. Saved as DOCX or Word XML, both are dated 01:30, as Word
+/// dates them, with their UTC times beside it (`w16du:dateUtc`), so they reopen as two changes,
+/// and a second save writes them as read.
+#[test]
+fn edits_in_the_repeated_hour_stay_separate_changes() {
+    use crate::cmd::{TEST_NOW, TEST_ZONE};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NOW.with(|c| c.set(None));
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    TEST_ZONE.with(|z| z.set(Some(crate::io_ext::tests::new_york)));
+
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "Draft."})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    // 1 November 2026, 01:30 EDT (05:30 UTC) and then 01:30 EST (06:30 UTC).
+    for (now, text) in [(1_793_511_000, " One"), (1_793_514_600, " Two")] {
+        TEST_NOW.with(|c| c.set(Some(now)));
+        s.run("text.insert", &json!({"text": text})).unwrap();
+    }
+    assert_eq!(change_spans(&mut s), [("insert".into(), 6, 10), ("insert".into(), 10, 14)]);
+    let utc = ["2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"];
+    let instants = |d: &Document| d.revisions.iter().map(|r| r.instant().to_string()).collect::<Vec<_>>();
+    assert_eq!(instants(&s.doc), utc);
+    let listed = s.run("review.changes", &json!({})).unwrap();
+    assert_eq!(listed.as_array().map(|l| l.iter().map(|c| c["date"].clone()).collect::<Vec<_>>()), Some(vec![json!(utc[0]), json!(utc[1])]));
+
+    let local = |d: &Document| d.revisions.iter().map(|r| r.date.clone()).collect::<Vec<_>>();
+    for name in ["repeated.docx", "repeated.xml"] {
+        let bytes = crate::io::save_bytes(name, &s.doc).unwrap();
+        let read = |bytes: &[u8]| if name.ends_with(".xml") { wordcraft_docx::read_xml(bytes) } else { wordcraft_docx::read(bytes) }.unwrap();
+        let written = read(&bytes);
+        assert_eq!(local(&written), ["2026-11-01T01:30:00Z"; 2], "{name}");
+        assert_eq!(instants(&written), utc, "{name}");
+
+        let mut opened = Session::new(crate::io::open_bytes(name, &bytes).unwrap());
+        opened.view.proofing = false;
+        assert_eq!(change_spans(&mut opened), [("insert".into(), 6, 10), ("insert".into(), 10, 14)], "{name}");
+        // Saved again, the changes are written as read: their local time doesn't move.
+        let again = read(&crate::io::save_bytes(name, &opened.doc).unwrap());
+        assert_eq!((local(&again), instants(&again)), (local(&written), instants(&written)), "{name}");
+
+        opened.run("caret.set", &json!({"pos": {"block": 0, "off": 12}})).unwrap();
+        opened.run("review.reject", &json!({})).unwrap();
+        assert_eq!(opened.doc.plain_text(wordcraft_doc::StoryRef::Body), "Draft. One", "{name}");
+        assert_eq!(change_spans(&mut opened), [("insert".into(), 6, 10)], "{name}: the earlier insertion is still pending");
+    }
+    assert_eq!(instants(&s.doc), utc, "saving leaves the session's changes as they were");
+
+    s.run("caret.set", &json!({"pos": {"block": 0, "off": 12}})).unwrap();
+    s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body), "Draft. One");
+    assert_eq!(change_spans(&mut s), [("insert".into(), 6, 10)], "the earlier insertion is still pending");
+}
+
+/// A change made at 08:33 UTC at UTC+8 is dated 16:33 in a Word file, as Word dates it, and 08:33
+/// UTC in an OpenDocument file, whose `dc:date` is an instant (#6851).
+#[test]
+fn a_new_change_is_dated_in_utc_in_opendocument() {
+    use crate::cmd::{TEST_NOW, TEST_ZONE};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NOW.with(|c| c.set(None));
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    TEST_ZONE.with(|z| z.set(Some(|_| 8 * 3600)));
+    TEST_NOW.with(|c| c.set(Some(1_794_818_004)));
+
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "Draft."})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " One"})).unwrap();
+    let utc = "2026-11-16T08:33:24Z";
+    let dates = |d: &Document| d.revisions.iter().map(|r| r.date.clone()).collect::<Vec<_>>();
+    for (name, date) in [("new.odt", utc), ("new.fodt", utc), ("new.docx", "2026-11-16T16:33:24Z"), ("new.xml", "2026-11-16T16:33:24Z")] {
+        let opened = crate::io::open_bytes(name, &crate::io::save_bytes(name, &s.doc).unwrap()).unwrap();
+        assert_eq!(dates(&opened), [date], "{name}");
+        assert!(opened.revisions.iter().all(|r| r.instant() == utc), "{name}: {:?}", opened.revisions);
+    }
+}
+
+/// A tracked change read from a file keeps its `w:date` and `w16du:dateUtc` as read through open
+/// and save in another zone (#6851): one without a UTC time (an older Word, another program), whose
+/// zone WordCraft doesn't guess, and one written in UTC, where the two are the same.
+#[test]
+fn a_file_date_is_written_as_read() {
+    use crate::cmd::TEST_ZONE;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    TEST_ZONE.with(|z| z.set(Some(|_| 8 * 3600)));
+
+    let date = "2026-11-16T08:33:24Z";
+    for utc in [None, Some(date)] {
+        let mut doc = Document::from_text("Draft.");
+        let mut rev = wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Ada", date);
+        rev.date_utc = utc.map(String::from);
+        doc.revisions.push(rev);
+        doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.ins = Some(0);
+        let dates = |d: &Document| d.revisions.iter().map(|r| (r.date.clone(), r.date_utc.clone())).collect::<Vec<_>>();
+        let want = vec![(date.to_string(), utc.map(String::from))];
+        for name in ["file.docx", "file.xml"] {
+            let bytes = crate::io::save_bytes(name, &doc).unwrap();
+            let opened = crate::io::open_bytes(name, &bytes).unwrap();
+            assert_eq!(dates(&opened), want, "{name} {utc:?}: opened");
+            let saved = crate::io::save_bytes(name, &opened).unwrap();
+            let again = if name.ends_with(".xml") { wordcraft_docx::read_xml(&saved) } else { wordcraft_docx::read(&saved) }.unwrap();
+            assert_eq!(dates(&again), want, "{name} {utc:?}: saved again");
+        }
+    }
+}
+
 /// Accept and Move to Next, Reject and Move to Next: the change at the caret is resolved and
 /// the next one is selected; without `next` the caret stays where the change was.
 #[test]
@@ -571,6 +700,20 @@ fn accept_and_reject_can_move_to_the_next_change() {
         s.run("caret.docStart", &json!({})).unwrap();
         s.run(cmd, &json!({})).unwrap();
         assert_eq!(selected(&s), (0, 0), "{cmd}");
+    }
+}
+
+#[test]
+fn review_shortcut_commands_resolve_and_select_the_next_change_without_parameters() {
+    for (command, accept) in [("review.acceptAndNext", true), ("review.rejectAndNext", false)] {
+        let mut s = three_changes();
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run(command, &serde_json::Value::Null).unwrap();
+        let remaining = change_spans(&mut s);
+        assert_eq!(remaining.iter().map(|change| change.0.as_str()).collect::<Vec<_>>(), ["delete", "insert"], "{command}");
+        let (_, start, end) = remaining[0];
+        assert_eq!(selected(&s), (start as usize, end as usize), "{command}: the deletion is selected next");
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).starts_with("new "), accept, "{command}");
     }
 }
 
@@ -796,9 +939,81 @@ fn deleting_a_comment_in_a_parent_cycle_ends() {
     assert!(s.doc.comments.is_empty());
 }
 
+/// Comments on "one", "two" and "three" with a reply on the first; the ids, in that order.
+fn three_commented_words(s: &mut Session) -> [u64; 4] {
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "one two three"})).unwrap();
+    let on = |s: &mut Session, word: &str| {
+        s.run("select.text", &json!({"text": word})).unwrap();
+        s.run("review.newComment", &json!({"text": word})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (one, two, three) = (on(s, "one"), on(s, "two"), on(s, "three"));
+    let reply = s.run("review.reply", &json!({"id": one, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+    [one, reply, two, three]
+}
+
+/// #7818: Review › Delete › Delete All Resolved Comments deletes each resolved comment with its
+/// replies and their text, and keeps the open ones with their anchors; Undo brings them back.
+#[test]
+fn delete_all_resolved_comments_keeps_the_open_ones() {
+    let mut s = Session::new(Document::new());
+    let [one, reply, two, three] = three_commented_words(&mut s);
+    for id in [one, three] {
+        s.run("review.resolveComment", &json!({"id": id, "value": true})).unwrap();
+    }
+    let part = |s: &Session, id: u64| s.doc.comments[&(id as u32)].part;
+    let kept_part = part(&s, two);
+    let gone_parts: Vec<u32> = [one, reply, three].iter().map(|id| part(&s, *id)).collect();
+    // The caret sits in the open comment, which Delete alone would take.
+    s.run("select.text", &json!({"text": "two"})).unwrap();
+    let depth = s.undo_depth();
+
+    let out = s.run("review.deleteComment", &json!({"resolved": true})).unwrap();
+
+    let mut deleted: Vec<u64> = out["deleted"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+    let mut want = vec![one, reply, three];
+    deleted.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(deleted, want, "the resolved comments and the reply below one of them");
+    assert_eq!(s.doc.comments.keys().map(|k| u64::from(*k)).collect::<Vec<_>>(), vec![two], "the open comment stays");
+    assert!(s.doc.parts.contains_key(&kept_part));
+    assert!(gone_parts.iter().all(|p| !s.doc.parts.contains_key(p)), "the deleted comments' text parts are gone");
+    assert_eq!(anchors(&s), vec![(wordcraft_doc::StoryRef::Body, two as u32); 2], "only the open comment's anchors are left");
+    assert_eq!(s.undo_depth(), depth + 1, "one undo step");
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.comments.len(), 4);
+    assert_eq!(anchors(&s).len(), 6);
+}
+
+/// #7818: with nothing resolved, Delete All Resolved Comments leaves every comment.
+#[test]
+fn delete_all_resolved_comments_without_resolved_ones_keeps_all() {
+    let mut s = Session::new(Document::new());
+    three_commented_words(&mut s);
+    let out = s.run("review.deleteComment", &json!({"resolved": true})).unwrap();
+    assert_eq!(out["deleted"], json!([]));
+    assert_eq!(s.doc.comments.len(), 4);
+    assert_eq!(anchors(&s).len(), 6);
+}
+
+/// #7818: Review › Delete › Delete All Comments in Document deletes every comment, reply and
+/// anchor, resolved or not.
+#[test]
+fn delete_all_comments_in_document_deletes_every_comment() {
+    let mut s = Session::new(Document::new());
+    let [one, ..] = three_commented_words(&mut s);
+    s.run("review.resolveComment", &json!({"id": one, "value": true})).unwrap();
+    s.run("review.deleteComment", &json!({"all": true})).unwrap();
+    assert!(s.doc.comments.is_empty());
+    assert!(s.doc.parts.is_empty(), "no comment text is left: {:?}", s.doc.parts.keys());
+    assert!(anchors(&s).is_empty());
+}
+
 /// A very long reply chain (as a hostile file could hold) is deleted in one pass over the
 /// comments, not one pass per reply: 50,000 replies would otherwise freeze the app.
 #[test]
+#[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
 fn deleting_a_long_reply_chain_stays_fast() {
     let mut s = Session::new(Document::new());
     s.view.proofing = false;
@@ -1047,7 +1262,7 @@ fn rtf_tracked_changes_accept_and_reject_after_opening_and_round_trip() {
     let rtf: &[u8] = br"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}}{\*\revtbl {Unknown;}{Alice;}{Bob;}}
 \pard Keep {\revised\revauth1\revdttm-1480361314 added }text{\deleted\revauthdel2\revdttmdel-2016341499  gone} end{\revised\revauth1\revdttm-1480361314\deleted\revauthdel2\revdttmdel-2016341499  both}.\par}";
     let opened = wordcraft_formats::rtf::import(rtf).unwrap();
-    let again = wordcraft_formats::rtf::import(wordcraft_formats::rtf::export(&opened).as_bytes()).unwrap();
+    let again = wordcraft_formats::rtf::import(wordcraft_formats::rtf::export(&opened).unwrap().as_bytes()).unwrap();
     for doc in [opened, again] {
         for (cmd, want) in [("review.acceptAll", "Keep added text end."), ("review.rejectAll", "Keep text gone end.")] {
             let mut s = Session::new(doc.clone());
@@ -1119,5 +1334,619 @@ mod spelling_navigation_tests {
             s.run("edit.undo", &json!({})).unwrap();
             assert_eq!(s.doc.plain_text(StoryRef::Body), "A sentense sentense.");
         }
+    }
+}
+
+/// #6086 review: A pre-existing table whose cell paragraphs and runs are all redlined (including an
+/// empty cell with a deleted/inserted paragraph mark) is not a structural table revision; Accept
+/// All / Reject All and whole-table selection resolution must preserve the table shell.
+#[test]
+fn preexisting_table_with_redlined_cell_content_preserves_table_shell() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef, table::Table};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-preexisting-tbl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let make_redlined_table = |del: bool| -> Document {
+        let mut d = Document::new();
+        let kind = if del { RevisionKind::Delete } else { RevisionKind::Insert };
+        d.revisions.push(Revision::new(kind, "Alice", "2026-11-24T00:00:00Z"));
+        let rev = Some(0);
+        let mark_props = if del { CharProps { del: rev, ..Default::default() } } else { CharProps { ins: rev, ..Default::default() } };
+
+        let mut p0 = Paragraph::with_text("Cell text", mark_props.clone());
+        p0.mark = mark_props.clone();
+        let mut p1 = Paragraph::new();
+        p1.mark = mark_props;
+
+        let mut t = Table::new(1, 2, 240.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(p0))];
+        t.rows[0].cells[1].blocks = vec![Arc::new(Block::Para(p1))];
+        d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
+        d
+    };
+
+    let assert_shell_preserved = |doc: &Document, label: &str| {
+        let tables: Vec<&Table> = doc.body.iter().filter_map(|b| b.as_table()).collect();
+        assert_eq!(tables.len(), 1, "{label}: pre-existing table shell must remain");
+        assert_eq!(tables[0].rows.len(), 1, "{label}: row count must remain 1");
+        assert_eq!(tables[0].rows[0].cells.len(), 2, "{label}: cell count must remain 2");
+        assert_eq!(tables[0].rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "", "{label}: cell 0 text cleared");
+        assert_eq!(tables[0].rows[0].cells[1].blocks[0].as_para().unwrap().plain_text(), "", "{label}: cell 1 stays empty");
+    };
+
+    for (del, all_cmd, sel_cmd, label) in [
+        (true, "review.acceptAll", "review.accept", "deleted cell content + Accept"),
+        (false, "review.rejectAll", "review.reject", "inserted cell content + Reject"),
+    ] {
+        let doc = make_redlined_table(del);
+
+        // Global Accept All / Reject All in memory.
+        let mut s_all = Session::new(doc.clone());
+        s_all.run(all_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_all.doc, &format!("{label} (in-memory all)"));
+        assert!(s_all.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+
+        // Whole-body selection Accept / Reject.
+        let mut s_body = Session::new(doc.clone());
+        s_body.run("select.all", &json!({})).unwrap();
+        s_body.run(sel_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_body.doc, &format!("{label} (whole-body sel)"));
+
+        // Whole-table selection Accept / Reject.
+        let mut s_tbl = Session::new(doc.clone());
+        s_tbl.sel = crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 0 },
+        };
+        s_tbl.run(sel_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_tbl.doc, &format!("{label} (whole-table sel)"));
+
+        // DOCX save/open round-trip followed by Accept All / Reject All.
+        let path = dir.join(format!("preexisting-{del}.docx"));
+        crate::io::save_path(&path, &doc).unwrap();
+        let reopened = crate::io::open_path(&path).unwrap();
+        let mut s_rt = Session::new(reopened);
+        s_rt.run(all_cmd, &json!({})).unwrap();
+        assert_shell_preserved(&s_rt.doc, &format!("{label} (DOCX round-trip all)"));
+        assert!(s_rt.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+    }
+}
+
+/// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
+/// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
+fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
+    use wordcraft_doc::{
+        Block, Blocks, CharProps, InlineObject, ParaProps, RevisionKind, SectionProps,
+        props::{CellProps, RowProps, TableProps},
+    };
+
+    fn check_idx(doc: &Document, label: &str, loc: &str, idx: u32, expected: RevisionKind, count: &mut usize) {
+        *count += 1;
+        let rev = doc.revisions.get(idx as usize).unwrap_or_else(|| {
+            panic!("{label}: dangling revision index {idx} at {loc} (revisions.len() == {})", doc.revisions.len());
+        });
+        assert_eq!(rev.kind, expected, "{label}: revision index {idx} at {loc} has kind {:?}, expected {expected:?}", rev.kind);
+    }
+
+    fn walk_char(doc: &Document, label: &str, loc: &str, c: &CharProps, count: &mut usize) {
+        if let Some(i) = c.ins {
+            check_idx(doc, label, &format!("{loc}.ins"), i, RevisionKind::Insert, count);
+        }
+        if let Some(i) = c.del {
+            check_idx(doc, label, &format!("{loc}.del"), i, RevisionKind::Delete, count);
+        }
+        if let Some(ch) = &c.fmt_change {
+            check_idx(doc, label, &format!("{loc}.fmt_change"), ch.rev, RevisionKind::Format, count);
+            walk_char(doc, label, &format!("{loc}.fmt_change.old"), &ch.old, count);
+        }
+    }
+
+    fn walk_para_props(doc: &Document, label: &str, loc: &str, p: &ParaProps, count: &mut usize) {
+        if let Some(nc) = &p.num_change {
+            check_idx(doc, label, &format!("{loc}.num_change"), nc.rev, RevisionKind::Format, count);
+        }
+        if let Some(ch) = &p.fmt_change {
+            check_idx(doc, label, &format!("{loc}.fmt_change"), ch.rev, RevisionKind::Format, count);
+            walk_para_props(doc, label, &format!("{loc}.fmt_change.old"), &ch.old, count);
+        }
+    }
+
+    fn walk_section(doc: &Document, label: &str, loc: &str, s: &SectionProps, count: &mut usize) {
+        if let Some(ch) = &s.fmt_change {
+            check_idx(doc, label, &format!("{loc}.fmt_change"), ch.rev, RevisionKind::Format, count);
+            walk_section(doc, label, &format!("{loc}.fmt_change.old"), &ch.old, count);
+        }
+    }
+
+    fn walk_table_props(doc: &Document, label: &str, loc: &str, t: &TableProps, count: &mut usize) {
+        if let Some(ch) = &t.fmt_change {
+            check_idx(doc, label, &format!("{loc}.fmt_change"), ch.rev, RevisionKind::Format, count);
+            walk_table_props(doc, label, &format!("{loc}.fmt_change.old"), &ch.old, count);
+        }
+    }
+
+    fn walk_row_props(doc: &Document, label: &str, loc: &str, r: &RowProps, count: &mut usize) {
+        if let Some(ex) = r.exceptions.as_deref() {
+            walk_table_props(doc, label, &format!("{loc}.exceptions"), ex, count);
+        }
+        if let Some(ch) = &r.fmt_change {
+            check_idx(doc, label, &format!("{loc}.fmt_change"), ch.rev, RevisionKind::Format, count);
+            walk_row_props(doc, label, &format!("{loc}.fmt_change.old"), &ch.old, count);
+        }
+    }
+
+    fn walk_cell_props(doc: &Document, label: &str, loc: &str, c: &CellProps, count: &mut usize) {
+        if let Some(ch) = &c.fmt_change {
+            check_idx(doc, label, &format!("{loc}.fmt_change"), ch.rev, RevisionKind::Format, count);
+            walk_cell_props(doc, label, &format!("{loc}.fmt_change.old"), &ch.old, count);
+        }
+    }
+
+    fn walk_object(doc: &Document, label: &str, loc: &str, obj: &InlineObject, count: &mut usize) {
+        match obj {
+            InlineObject::Ruby { props, .. } => walk_char(doc, label, &format!("{loc}.ruby.props"), props, count),
+            InlineObject::ControlStart { control } => {
+                if let Some(rp) = &control.run_props {
+                    walk_char(doc, label, &format!("{loc}.control.run_props"), rp, count);
+                }
+            }
+            InlineObject::Group { children, .. } => {
+                for (i, ch) in children.iter().enumerate() {
+                    walk_object(doc, label, &format!("{loc}.group[{i}]"), &ch.obj, count);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_blocks(doc: &Document, label: &str, loc: &str, blocks: &Blocks, count: &mut usize) {
+        for (bi, b) in blocks.iter().enumerate() {
+            match &**b {
+                Block::Para(p) => {
+                    let ploc = format!("{loc}[{bi}]");
+                    walk_para_props(doc, label, &format!("{ploc}.props"), &p.props, count);
+                    for (ri, r) in p.runs.iter().enumerate() {
+                        walk_char(doc, label, &format!("{ploc}.runs[{ri}]"), &r.props, count);
+                    }
+                    walk_char(doc, label, &format!("{ploc}.mark"), &p.mark, count);
+                    if let Some(sec) = p.section.as_deref() {
+                        walk_section(doc, label, &format!("{ploc}.section"), sec, count);
+                    }
+                    for (oi, obj) in p.objects.iter().enumerate() {
+                        walk_object(doc, label, &format!("{ploc}.objects[{oi}]"), obj, count);
+                    }
+                }
+                Block::Table(t) => {
+                    let tloc = format!("{loc}[{bi}]");
+                    walk_table_props(doc, label, &format!("{tloc}.props"), &t.props, count);
+                    for (ci, ctl) in t.controls.open.iter().enumerate() {
+                        if let Some(rp) = &ctl.run_props {
+                            walk_char(doc, label, &format!("{tloc}.controls[{ci}].run_props"), rp, count);
+                        }
+                    }
+                    for (ri, row) in t.rows.iter().enumerate() {
+                        walk_row_props(doc, label, &format!("{tloc}.rows[{ri}].props"), &row.props, count);
+                        for (ci, ctl) in row.controls.open.iter().enumerate() {
+                            if let Some(rp) = &ctl.run_props {
+                                walk_char(doc, label, &format!("{tloc}.rows[{ri}].controls[{ci}].run_props"), rp, count);
+                            }
+                        }
+                        for (ci, cell) in row.cells.iter().enumerate() {
+                            walk_cell_props(doc, label, &format!("{tloc}.rows[{ri}].cells[{ci}].props"), &cell.props, count);
+                            for (ki, ctl) in cell.controls.open.iter().enumerate() {
+                                if let Some(rp) = &ctl.run_props {
+                                    walk_char(doc, label, &format!("{tloc}.rows[{ri}].cells[{ci}].controls[{ki}].run_props"), rp, count);
+                                }
+                            }
+                            walk_blocks(doc, label, &format!("{tloc}.rows[{ri}].cells[{ci}].blocks"), &cell.blocks, count);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut count = 0;
+    walk_blocks(doc, label, "body", &doc.body, &mut count);
+    walk_section(doc, label, "last_section", &doc.last_section, &mut count);
+    for (id, part) in &doc.parts {
+        walk_blocks(doc, label, &format!("part({:?}#{id})", part.kind), &part.blocks, &mut count);
+    }
+    for (sname, sep) in [("footnote_separators", &doc.footnote_separators), ("endnote_separators", &doc.endnote_separators)] {
+        for (fname, blocks) in [
+            ("separator", &sep.separator),
+            ("continuation_separator", &sep.continuation_separator),
+            ("continuation_notice", &sep.continuation_notice),
+        ] {
+            if let Some(bl) = blocks {
+                walk_blocks(doc, label, &format!("{sname}.{fname}"), bl, &mut count);
+            }
+        }
+    }
+    for (gi, bb) in doc.glossary.iter().enumerate() {
+        walk_blocks(doc, label, &format!("glossary[{gi}]"), &bb.blocks, &mut count);
+    }
+    walk_char(doc, label, "styles.default_chr", &doc.styles.default_chr, &mut count);
+    walk_para_props(doc, label, "styles.default_para", &doc.styles.default_para, &mut count);
+    for st in &doc.styles.styles {
+        walk_para_props(doc, label, &format!("styles[{}].para", st.id), &st.para, &mut count);
+        walk_char(doc, label, &format!("styles[{}].chr", st.id), &st.chr, &mut count);
+        if let Some(ch) = &st.para_change {
+            check_idx(doc, label, &format!("styles[{}].para_change", st.id), ch.rev, RevisionKind::Format, &mut count);
+            walk_para_props(doc, label, &format!("styles[{}].para_change.old", st.id), &ch.old, &mut count);
+        }
+        if let Some(ch) = &st.chr_change {
+            check_idx(doc, label, &format!("styles[{}].chr_change", st.id), ch.rev, RevisionKind::Format, &mut count);
+            walk_char(doc, label, &format!("styles[{}].chr_change.old", st.id), &ch.old, &mut count);
+        }
+        if let Some(tbl) = &st.table {
+            for (k, c) in [
+                ("header_chr", &tbl.header_chr),
+                ("band_chr", &tbl.band_chr),
+                ("first_col_chr", &tbl.first_col_chr),
+                ("total_chr", &tbl.total_chr),
+                ("last_col_chr", &tbl.last_col_chr),
+                ("col_band_chr", &tbl.col_band_chr),
+            ] {
+                walk_char(doc, label, &format!("styles[{}].table.{k}", st.id), c, &mut count);
+            }
+            for (rk, pf) in &tbl.regions {
+                walk_char(doc, label, &format!("styles[{}].table.regions[{rk:?}].chr", st.id), &pf.chr, &mut count);
+            }
+        }
+    }
+    for (ai, abs) in doc.numbering.abstracts.iter().enumerate() {
+        for (li, lvl) in abs.levels.iter().enumerate() {
+            walk_char(doc, label, &format!("numbering.abstracts[{ai}].levels[{li}].chr"), &lvl.chr, &mut count);
+        }
+    }
+    for (ni, num) in doc.numbering.nums.iter().enumerate() {
+        for (li, (_, lvl)) in num.level_overrides.iter().enumerate() {
+            walk_char(doc, label, &format!("numbering.nums[{ni}].level_overrides[{li}].chr"), &lvl.chr, &mut count);
+        }
+    }
+    count
+}
+
+/// #8129: Accept All / Reject All must not invalidate revision references that survive in
+/// preserved annotation properties (e.g., a Ruby guide in a header story carrying a Format record
+/// into the document's own revision table).
+#[test]
+fn accept_and_reject_all_keep_surviving_header_ruby_revision_valid() {
+    use wordcraft_doc::{
+        CharProps, InlineObject, Paragraph, PartKind, Revision, RevisionKind, StoryRef, para::RubyAlign, para_block, props::PropChange,
+    };
+
+    let mut orig = Document::from_text("Original body text.");
+    // Populate indices 0..=4 so the header Ruby guide owns Format revision at index 4.
+    for i in 0..4 {
+        orig.revisions.push(Revision::new(RevisionKind::Insert, format!("Prior {i}"), "2026-11-28T00:00:00Z"));
+    }
+    orig.revisions.push(Revision::new(RevisionKind::Format, "HeaderOwner", "2026-11-29T00:00:00Z"));
+
+    let mut header_para = Paragraph::new();
+    let ruby = InlineObject::Ruby {
+        base: "漢字".into(),
+        ruby: "かんじ".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps { bold: Some(true), fmt_change: PropChange::boxed(4, CharProps::default()), ..Default::default() }),
+    };
+    header_para.insert_object(0, ruby, &CharProps::default()).unwrap();
+    let header_id = orig.add_part(PartKind::Header, vec![para_block(header_para)]);
+    orig.last_section.headers.default = Some(header_id);
+
+    // Body-only edit compared against `orig`: compare preserves the header and its index-4 record.
+    let mut compared = Session::new(orig);
+    compared.run("review.compare", &json!({"text": "Revised body text.", "author": "Reviewer"})).unwrap();
+    assert!(assert_all_revision_refs_valid(&compared.doc, "after compare") >= 3);
+
+    for (cmd, want_body) in [("review.acceptAll", "Revised body text."), ("review.rejectAll", "Original body text.")] {
+        let mut s = Session::new(compared.doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd}: body endpoint");
+        let surviving = assert_all_revision_refs_valid(&s.doc, cmd);
+        assert_eq!(surviving, 1, "{cmd}: header Ruby revision reference survives");
+        let header = s.doc.parts.get(&header_id).expect("header preserved");
+        let hp = header.blocks[0].as_para().expect("header paragraph");
+        let InlineObject::Ruby { props, .. } = &hp.objects[0] else { panic!("expected Ruby") };
+        let rev_idx = props.fmt_change.as_ref().expect("Ruby fmt_change preserved").rev;
+        let rev = &s.doc.revisions[rev_idx as usize];
+        assert_eq!(rev.kind, RevisionKind::Format);
+        assert_eq!(rev.author, "HeaderOwner");
+        assert_eq!(rev.date, "2026-11-29T00:00:00Z");
+    }
+}
+
+/// #8129: Surviving revision references across footer, footnote, comment, and text-box stories
+/// (including shared indices and ContentControl run_props) remain valid and compacted after both
+/// Accept All and Reject All, and repeated resolution is idempotent.
+#[test]
+fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
+    use wordcraft_doc::{
+        CharProps, Comment, ContentControl, ControlKind, InlineObject, Paragraph, PartKind, Revision, RevisionKind, StoryRef,
+        para::{NoteKind, RubyAlign, ShapeKind},
+        para_block,
+        props::PropChange,
+    };
+
+    let make_ruby = |rev: u32| InlineObject::Ruby {
+        base: "漢".into(),
+        ruby: "かん".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(CharProps { bold: Some(true), fmt_change: PropChange::boxed(rev, CharProps::default()), ..Default::default() }),
+    };
+
+    let mut doc = Document::from_text("");
+    // Indices 0..=7; only 2 (Footer/TextBox) and 5 (Footnote/Comment) survive resolution.
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Unused0", "2026-11-20T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Unused1", "2026-11-21T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Format, "FooterOwner", "2026-11-22T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Unused3", "2026-11-23T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Unused4", "2026-11-24T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Format, "FootnoteOwner", "2026-11-25T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+
+    let mut footer_para = Paragraph::new();
+    footer_para.insert_object(0, make_ruby(2), &CharProps::default()).unwrap();
+    let footer_id = doc.add_part(PartKind::Footer, vec![para_block(footer_para)]);
+    doc.last_section.footers.default = Some(footer_id);
+
+    let mut footnote_para = Paragraph::new();
+    let mut ctl = ContentControl::new(ControlKind::RichText);
+    ctl.run_props = Some(CharProps { italic: Some(true), fmt_change: PropChange::boxed(5, CharProps::default()), ..Default::default() });
+    footnote_para.insert_object(0, InlineObject::ControlStart { control: Box::new(ctl) }, &CharProps::default()).unwrap();
+    footnote_para.insert_object(footnote_para.len(), InlineObject::ControlEnd, &CharProps::default()).unwrap();
+    let footnote_id = doc.add_part(PartKind::Footnote, vec![para_block(footnote_para)]);
+
+    let mut textbox_para = Paragraph::new();
+    textbox_para.insert_object(0, make_ruby(2), &CharProps::default()).unwrap();
+    let textbox_id = doc.add_part(PartKind::TextBox, vec![para_block(textbox_para)]);
+
+    let mut comment_para = Paragraph::new();
+    comment_para.insert_object(0, make_ruby(5), &CharProps::default()).unwrap();
+    let comment_id = doc.add_part(PartKind::Comment, vec![para_block(comment_para)]);
+    doc.comments.insert(1, Comment { author: "Alice".into(), part: comment_id, ..Default::default() });
+
+    let body_p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_p.insert_text(body_p.len(), "Revised", &CharProps { ins: Some(6), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), "Original", &CharProps { del: Some(7), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), " body.", &CharProps::default()).unwrap();
+    body_p
+        .insert_object(
+            body_p.len(),
+            InlineObject::NoteRef { kind: NoteKind::Footnote, id: footnote_id, custom: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+    body_p
+        .insert_object(
+            body_p.len(),
+            InlineObject::Shape {
+                kind: ShapeKind::Rectangle,
+                w: 72.0,
+                h: 36.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Default::default(),
+                story: Some(textbox_id),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    body_p.insert_object(0, InlineObject::CommentStart { id: 1 }, &CharProps::default()).unwrap();
+    body_p.insert_object(body_p.len(), InlineObject::CommentEnd { id: 1 }, &CharProps::default()).unwrap();
+    assert_eq!(assert_all_revision_refs_valid(&doc, "before resolution"), 6);
+
+    for (cmd, want_body) in [("review.acceptAll", "Revised body."), ("review.rejectAll", "Original body.")] {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd}: body endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, cmd), 4, "{cmd}: 4 surviving references");
+        assert_eq!(s.doc.revisions.len(), 2, "{cmd}: compacted to 2 distinct referenced revisions");
+
+        let InlineObject::Ruby { props: footer_props, .. } = &s.doc.parts[&footer_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected footer Ruby");
+        };
+        let InlineObject::ControlStart { control: fn_ctl } = &s.doc.parts[&footnote_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected footnote ControlStart");
+        };
+        let InlineObject::Ruby { props: tb_props, .. } = &s.doc.parts[&textbox_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected textbox Ruby");
+        };
+        let InlineObject::Ruby { props: cm_props, .. } = &s.doc.parts[&comment_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected comment Ruby");
+        };
+
+        let footer_rev = footer_props.fmt_change.as_ref().unwrap().rev;
+        let tb_rev = tb_props.fmt_change.as_ref().unwrap().rev;
+        let fn_rev = fn_ctl.run_props.as_ref().unwrap().fmt_change.as_ref().unwrap().rev;
+        let cm_rev = cm_props.fmt_change.as_ref().unwrap().rev;
+
+        assert_eq!(footer_rev, tb_rev, "{cmd}: shared index preserved across footer and textbox");
+        assert_eq!(fn_rev, cm_rev, "{cmd}: shared index preserved across footnote and comment");
+        assert_eq!(s.doc.revisions[footer_rev as usize].author, "FooterOwner");
+        assert_eq!(s.doc.revisions[fn_rev as usize].author, "FootnoteOwner");
+
+        // Second pass must be idempotent.
+        let after_first = s.doc.clone();
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc, after_first, "{cmd}: second pass must be a no-op");
+    }
+}
+
+/// #8129: Common path — when Accept All or Reject All leaves no surviving revision references
+/// anywhere in the document, the revision table is cleared completely as before.
+#[test]
+fn accept_and_reject_all_clear_revision_table_when_no_refs_survive() {
+    use wordcraft_doc::{CharProps, Paragraph, PartKind, Revision, RevisionKind, StoryRef, para_block};
+
+    let mut doc = Document::from_text("Body ");
+    doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Bob", "2026-11-29T00:00:00Z"));
+    let body_p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_p.insert_text(body_p.len(), "new", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), "old", &CharProps { del: Some(1), ..Default::default() }).unwrap();
+
+    let mut header_p = Paragraph::with_text("Hdr ", CharProps::default());
+    header_p.insert_text(header_p.len(), "ins", &CharProps { ins: Some(0), ..Default::default() }).unwrap();
+    let header_id = doc.add_part(PartKind::Header, vec![para_block(header_p)]);
+    doc.last_section.headers.default = Some(header_id);
+
+    for (cmd, want_body, want_hdr) in [("review.acceptAll", "Body new", "Hdr ins"), ("review.rejectAll", "Body old", "Hdr ")] {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd}: body endpoint");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(header_id)), want_hdr, "{cmd}: header endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, cmd), 0);
+        assert!(s.doc.revisions.is_empty(), "{cmd}: revision table cleared when no references survive");
+    }
+}
+
+/// #8129: Malformed input — an out-of-bounds outer `PropChange` burying a valid inner revision
+/// index must reach its fixed point in a single Accept All / Reject All pass: the buried record
+/// is discarded along with its invalid outer change, the table contains only records still
+/// referenced, and a second resolution pass leaves the document identical.
+#[test]
+fn accept_and_reject_all_reach_fixed_point_with_buried_rev_in_invalid_outer_change() {
+    use wordcraft_doc::{
+        CharProps, InlineObject, Paragraph, PartKind, Revision, RevisionKind, StoryRef, para::RubyAlign, para_block, props::PropChange,
+    };
+
+    let make_ruby = |props: CharProps| InlineObject::Ruby {
+        base: "漢".into(),
+        ruby: "かん".into(),
+        align: RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::new(props),
+    };
+
+    // Case 1: Only surviving reference carrier is malformed (invalid outer rev 99 burying valid
+    // inner rev 0). One pass must clear both the malformed PropChange and the revision table.
+    let mut sole_doc = Document::from_text("");
+    sole_doc.revisions.push(Revision::new(RevisionKind::Format, "BuriedInner", "2026-11-28T00:00:00Z"));
+    sole_doc.revisions.push(Revision::new(RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
+    sole_doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+
+    let mut hdr_para = Paragraph::new();
+    let buried_props = CharProps {
+        bold: Some(true),
+        fmt_change: PropChange::boxed(99, CharProps { fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() }),
+        ..Default::default()
+    };
+    hdr_para.insert_object(0, make_ruby(buried_props), &CharProps::default()).unwrap();
+    let hdr_id = sole_doc.add_part(PartKind::Header, vec![para_block(hdr_para)]);
+    sole_doc.last_section.headers.default = Some(hdr_id);
+
+    let body_p = sole_doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_p.insert_text(body_p.len(), "New", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    body_p.insert_text(body_p.len(), "Old", &CharProps { del: Some(2), ..Default::default() }).unwrap();
+
+    for (cmd, want_body) in [("review.acceptAll", "New"), ("review.rejectAll", "Old")] {
+        let mut s = Session::new(sole_doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd} sole: body endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, &format!("{cmd} sole")), 0);
+        assert!(s.doc.revisions.is_empty(), "{cmd} sole: buried revision must not linger after pass 1");
+        let InlineObject::Ruby { props, .. } = &s.doc.parts[&hdr_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected Ruby");
+        };
+        assert!(props.fmt_change.is_none(), "{cmd} sole: invalid outer fmt_change discarded");
+
+        let after_first = s.doc.clone();
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc, after_first, "{cmd} sole: second pass must be a no-op");
+    }
+
+    // Case 2: Mixed malformed and valid surviving carriers, including a valid -> invalid -> valid
+    // chain. After one pass, only the genuinely surviving records remain and pass 2 is a no-op.
+    let mut mixed_doc = Document::from_text("");
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "BuriedInOuter", "2026-11-20T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "KeptOuter", "2026-11-21T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "BuriedInMid", "2026-11-22T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Format, "KeptOther", "2026-11-23T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
+    mixed_doc.revisions.push(Revision::new(RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+
+    let mut hdr_mixed = Paragraph::new();
+    // Ruby 0: invalid outer (99) burying valid rev 0.
+    let outer_invalid = CharProps {
+        fmt_change: PropChange::boxed(99, CharProps { ins: Some(0), fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() }),
+        ..Default::default()
+    };
+    // Ruby 1: valid outer (1) containing invalid middle (88) burying valid rev 2.
+    let nested_invalid = CharProps {
+        fmt_change: PropChange::boxed(
+            1,
+            CharProps {
+                fmt_change: PropChange::boxed(88, CharProps { fmt_change: PropChange::boxed(2, CharProps::default()), ..Default::default() }),
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    };
+    hdr_mixed.insert_object(0, make_ruby(outer_invalid), &CharProps::default()).unwrap();
+    hdr_mixed.insert_object(hdr_mixed.len(), make_ruby(nested_invalid), &CharProps::default()).unwrap();
+    let hdr_mixed_id = mixed_doc.add_part(PartKind::Header, vec![para_block(hdr_mixed)]);
+    mixed_doc.last_section.headers.default = Some(hdr_mixed_id);
+
+    let mut ftr_mixed = Paragraph::new();
+    let valid_other = CharProps { fmt_change: PropChange::boxed(3, CharProps::default()), ..Default::default() };
+    ftr_mixed.insert_object(0, make_ruby(valid_other), &CharProps::default()).unwrap();
+    let ftr_mixed_id = mixed_doc.add_part(PartKind::Footer, vec![para_block(ftr_mixed)]);
+    mixed_doc.last_section.footers.default = Some(ftr_mixed_id);
+
+    let body_m = mixed_doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    body_m.insert_text(body_m.len(), "New", &CharProps { ins: Some(4), ..Default::default() }).unwrap();
+    body_m.insert_text(body_m.len(), "Old", &CharProps { del: Some(5), ..Default::default() }).unwrap();
+
+    for (cmd, want_body) in [("review.acceptAll", "New"), ("review.rejectAll", "Old")] {
+        let mut s = Session::new(mixed_doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd} mixed: body endpoint");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, &format!("{cmd} mixed")), 2);
+        let authors: Vec<&str> = s.doc.revisions.iter().map(|r| r.author.as_str()).collect();
+        assert_eq!(authors, vec!["KeptOuter", "KeptOther"], "{cmd} mixed: only genuinely referenced records retained");
+
+        let hdr_objs = &s.doc.parts[&hdr_mixed_id].blocks[0].as_para().unwrap().objects;
+        let InlineObject::Ruby { props: p0, .. } = &hdr_objs[0] else { panic!("expected Ruby 0") };
+        let InlineObject::Ruby { props: p1, .. } = &hdr_objs[1] else { panic!("expected Ruby 1") };
+        let InlineObject::Ruby { props: pf, .. } = &s.doc.parts[&ftr_mixed_id].blocks[0].as_para().unwrap().objects[0] else {
+            panic!("expected footer Ruby");
+        };
+        assert!(p0.fmt_change.is_none(), "{cmd} mixed: invalid outer discarded");
+        let p1_outer = p1.fmt_change.as_ref().expect("valid outer retained");
+        assert_eq!(s.doc.revisions[p1_outer.rev as usize].author, "KeptOuter");
+        assert!(p1_outer.old.fmt_change.is_none(), "{cmd} mixed: invalid middle and buried inner discarded");
+        let pf_outer = pf.fmt_change.as_ref().expect("valid footer ref retained");
+        assert_eq!(s.doc.revisions[pf_outer.rev as usize].author, "KeptOther");
+
+        let after_first = s.doc.clone();
+        s.run(cmd, &json!({})).unwrap();
+        assert_eq!(s.doc, after_first, "{cmd} mixed: second pass must be a no-op");
     }
 }

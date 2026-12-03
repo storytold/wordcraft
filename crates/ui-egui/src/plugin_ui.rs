@@ -374,7 +374,7 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
         match wordcraft_plugin::dialog::parse_dialog(d) {
             // Not over a question the open asked (Save Changes): the open goes first.
             Ok(d) if app.dialog.is_none() => {
-                app.dialog = Some(crate::dialogs::Dialog::Plugin(Box::new(crate::plugin_dialog::PluginDialog::new(plugin, d))))
+                app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(Box::new(crate::plugin_dialog::PluginDialog::new(plugin, d))))
             }
             Ok(_) => log::info!("add-in {plugin}: its dialog waits for nothing; another dialog is open"),
             Err(e) => app.status(e),
