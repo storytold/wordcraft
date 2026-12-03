@@ -1164,3 +1164,36 @@ fn windowless_save_as_discards_its_late_answer_when_the_owner_closes() {
     assert!(files.requests().is_empty(), "no routed ticket leaked into the shared file service");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windowless_save_as_does_not_cancel_a_later_replace_prompt_with_the_same_id() {
+    let (mut app, _, first, first_doc, peer, peer_doc) = two_windowless_drafts();
+    let dir = scratch("windowless-reused-replace");
+    let destination = dir.join("existing.docx");
+    let sentinel = b"Existing file";
+    std::fs::write(&destination, sentinel).unwrap();
+    let ctx = egui::Context::default();
+
+    begin_trial_save(&mut app, first, peer);
+    pump_trial_save(&mut app, &ctx);
+    choose_trial_save_path(&mut app, &ctx, first, &destination.with_extension(""));
+    pump_trial_save(&mut app, &ctx);
+    let pending = app.file_dialog.as_ref().unwrap();
+    let ticket = pending.id.0;
+    let host = app.window_dialog_host_mut(first).unwrap();
+    let first_prompt = host.get::<StandardPrompt>().unwrap().id();
+    let first_serial = host.open_serial(first_prompt).unwrap();
+    // Another panel service can produce the same instance key from its own local ticket count.
+    let unrelated = host.open(StandardPrompt::replace_file("other.docx", None).instance(("craft-dialogs.replace", ticket)));
+    assert_eq!(unrelated, first_prompt, "the fixture must reuse the framework's Replace ID");
+    let unrelated_serial = host.open_serial(unrelated).unwrap();
+    assert_ne!(unrelated_serial, first_serial);
+
+    app.pump_windowless_save_as(&ctx, |_, _| panic!("a displaced job must not collect the later prompt's answer"));
+    assert!(!app.file_dialog_open() && app.closing.is_none());
+    assert_eq!(app.window_dialog_host_mut(first).unwrap().open_serial(unrelated), Some(unrelated_serial));
+    assert_eq!(std::fs::read(&destination).unwrap(), sentinel);
+    assert!(app.session.document_dirty(first_doc) && app.session.document_dirty(peer_doc));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -113,6 +113,8 @@ struct DocumentSaveChooser {
     panels: FilePanels,
     /// One chooser instance on the owner host; do not cancel a later one with the same ID.
     chooser: Option<(craft::ui::dialog::DialogId, u64)>,
+    /// Replace IDs can recur because each private file service starts its ticket count anew.
+    replace: Option<(craft::ui::dialog::DialogId, u64)>,
 }
 
 /// How asking for a file went.
@@ -159,7 +161,14 @@ impl WordApp {
             let (files, panels) = FileService::new(wake);
             let files = files.with_last_folders(self.windowless_save_folders.clone());
             let id = files.pick(req.fallback(true));
-            let windowless = Some(Box::new(DocumentSaveChooser { window: self.windows.shown(), document: *document, files, panels, chooser: None }));
+            let windowless = Some(Box::new(DocumentSaveChooser {
+                window: self.windows.shown(),
+                document: *document,
+                files,
+                panels,
+                chooser: None,
+                replace: None,
+            }));
             self.file_dialog = Some(PendingDialog { id, after, windowless });
             return Asked::Pending;
         }
@@ -184,9 +193,10 @@ impl WordApp {
             self.file_dialog = Some(pending);
             return;
         };
-        if self.save_chooser_owner_exists(job)
-            && let Some(host) = self.window_dialog_host_mut(job.window)
-        {
+        let host = if self.save_chooser_owner_exists(job) { self.window_dialog_host_mut(job.window) } else { None };
+        let replaced =
+            host.as_ref().is_some_and(|host| job.replace.is_some_and(|(id, serial)| host.open_serial(id).is_some_and(|open| open != serial)));
+        if let Some(host) = host.filter(|_| !replaced) {
             let had_chooser = host.is_open::<FileChooser>();
             let question = job.panels.open_questions().next();
             pump(&mut job.panels, host);
@@ -196,7 +206,9 @@ impl WordApp {
                 // The root pump can run after the owner was drawn; show the chooser next frame.
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
-            if question != job.panels.open_questions().next() {
+            let now = job.panels.open_questions().next();
+            if question != now {
+                job.replace = now.and_then(|id| host.open_serial_by_id::<StandardPrompt>(id).map(|serial| (id, serial)));
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
             self.file_dialog = Some(pending);
@@ -211,9 +223,14 @@ impl WordApp {
                 host.cancel_by_id(ctx, id);
                 let _ = host.take_by_id::<FileChooser>(id);
             }
-            for id in job.panels.open_questions() {
+            if let Some((id, serial)) = job.replace
+                && host.open_serial(id) == Some(serial)
+                && host.open_dialogs().iter().filter(|dialog| dialog.id == id).count() == 1
+            {
                 host.cancel_by_id(ctx, id);
-                let _ = host.take_by_id::<StandardPrompt>(id);
+            }
+            if let Some((_, serial)) = job.replace {
+                let _ = host.take_by_open_serial::<StandardPrompt>(serial);
             }
         }
         if matches!(pending.after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
@@ -221,7 +238,11 @@ impl WordApp {
         {
             self.cancel_closing();
         }
-        self.status(tl!("The document window for this Save As is no longer available."));
+        self.status(if replaced {
+            tl!("The Replace confirmation changed. Try saving again.")
+        } else {
+            tl!("The document window for this Save As is no longer available.")
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
