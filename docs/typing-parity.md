@@ -270,9 +270,9 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
 - Ctrl+K on a column (block) selection: the block holds a piece of each line it covers, so it
   isn't one line of text even when both its ends are in one paragraph. Text to display shows
   `<<Selection in Document>>` and the block keeps its text (#8581;
-  `a_column_selection_in_one_paragraph_is_not_one_line`). The link itself still lands at the
-  block's top-left corner: `insert.link` inserts the link text there instead of linking each
-  piece of the block (WordCraft's own rule; not compared live).
+  `a_column_selection_in_one_paragraph_is_not_one_line`). The link itself doesn't reach the
+  block: `insert.link` inserts the link text at the block's top-left corner and leaves the
+  block's own text unlinked (#8602; WordCraft's own rule; not compared live).
 - A field covers only its own result: text typed or pasted with the caret just after a field
   (a Zotero citation at the end of a paragraph, the caret put there with a click) goes after
   the field, not into its result (#898; `typing_after_a_citation_goes_outside_its_field`).
@@ -654,7 +654,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-03 | trivial | Ctrl+K on a column selection: the block holds a piece of each line it covers, so Text to display shows `<<Selection in Document>>` and the block keeps its text, even when both its ends are in one paragraph (#8581); the link still lands at the block's top-left corner, where the link text is inserted instead of each piece of the block being linked |
+| 2026-12-03 | trivial | Ctrl+K on a column selection: the block holds a piece of each line it covers, so Text to display shows `<<Selection in Document>>` and the block keeps its text, even when both its ends are in one paragraph (#8581); the link doesn't reach the block: `insert.link` inserts the link text at the block's top-left corner and leaves the block's own text unlinked (#8602) |
 | 2026-11-27 | trivial | Replace with: a typed `"` or `'` goes in curly by the typing rule when smart quotes are on; `^034`/`^039` stay straight; a match that already is a curly quote of that kind is left and not counted (#7307) |
 | 2026-11-17 | trivial | Backspace, then type: the carried formatting is dropped by a paste (whose text never takes it), Find, Go To or a click elsewhere (also one back to the same place), not only by the caret keys; an empty paste or a refused command keeps it; it follows typing and comes back with Undo; with Track Changes on it carries too, as in Word for Windows, and the typed text is a tracked insertion (#6518) |
 | 2026-11-16 | trivial | Toggles on a partly formatted selection follow its first character, as observed in Word for Windows (#6516) |
