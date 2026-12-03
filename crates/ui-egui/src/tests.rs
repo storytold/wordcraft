@@ -3218,10 +3218,8 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(why.contains("notes.md") && why.contains(".docx"), "{why}");
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert_eq!(err, why, "scripts are told why");
-    assert!(a.run("file.autosave", json!({"value": false})).is_ok(), "turning it off always works");
-    a.autosave = true;
 
-    // Save As .docx (what the greyed switch offers) lifts the block.
+    // Without an explicit opt-out, saving a supported copy makes it eligible for AutoSave.
     let docx = dir.join("notes.docx");
     a.run("file.saveAs", json!({"path": docx.to_string_lossy()})).unwrap();
     assert_eq!(a.autosave_block(), None);
@@ -3231,6 +3229,18 @@ fn autosave_is_blocked_with_a_reason_for_files_it_cannot_keep() {
     assert!(!a.session.dirty, "AutoSave wrote the .docx");
     assert_eq!(a.run("file.autosave", json!({})).unwrap(), json!({"value": false}), "toggling turns it off");
     assert!(!a.autosaves());
+
+    // Turning it off while blocked is also a user choice. Save As lifts the format block,
+    // but it takes the document switch to enable AutoSave again.
+    let mut opted_out = app();
+    opted_out.run("file.open", json!({"path": md.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.run("file.autosave", json!({"value": false})).unwrap(), json!({"value": false}));
+    let copy = dir.join("opted-out.docx");
+    opted_out.run("file.saveAs", json!({"path": copy.to_string_lossy()})).unwrap();
+    assert_eq!(opted_out.autosave_block(), None);
+    assert!(!opted_out.autosaves(), "Save As must preserve the explicit opt-out");
+    opted_out.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opted_out.autosaves(), "the document switch explicitly enables AutoSave");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
