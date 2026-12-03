@@ -858,3 +858,37 @@ fn a_right_click_keeps_selected_cells_only_on_them() {
     assert_menu(&h, &["Split Cells"], true);
     assert_menu(&h, &["Merge Cells"], false);
 }
+
+/// With just the caret in a cell, right-click › Insert › Insert Rows Below adds a row in one undo step (#694).
+#[test]
+fn a_right_click_in_a_cell_inserts_a_row_below() {
+    let mut h = table_window();
+    let click_cell = |h: &mut H, row: usize, col: usize, label: &str| {
+        let b = cell(h, row, col);
+        let at = screen(h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        for pressed in [true, false] {
+            h.event(button(at, egui::PointerButton::Primary, pressed));
+            h.app_frame();
+        }
+        steps(h, 2);
+        h.event(egui::Event::Text(label.to_string()));
+        steps(h, 2);
+    };
+    click_cell(&mut h, 0, 1, "row-0");
+    click_cell(&mut h, 1, 1, "row-1");
+
+    let b = cell(&mut h, 0, 1);
+    let at = screen(&mut h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+    right_click(&mut h, at);
+    let depth = h.state().session.undo_depth();
+    pick(&mut h, &["Insert", "Insert Rows Below"]);
+    let table = h.state().session.doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    assert_eq!(table.rows.len(), 3, "Insert Rows Below adds a row");
+    let cell_text = |r: usize| table.rows[r].cells[1].blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<String>();
+    assert!(cell_text(0).contains("row-0"), "clicked row stays first: {:?}", cell_text(0));
+    assert!(cell_text(1).is_empty(), "inserted empty row appears below clicked row: {:?}", cell_text(1));
+    assert!(cell_text(2).contains("row-1"), "following row shifts down: {:?}", cell_text(2));
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step");
+}
