@@ -753,9 +753,13 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             } else if turn.is_turned() {
                 collapsed = false;
                 // Turned text: its lines run along the cell's height. An exact row height sets
-                // their length, and a minimum height does when the lines fit across the column;
-                // otherwise they get the length the text needs unwrapped and the row grows to fit
-                // (the second pass lays them out again if the row ends up taller).
+                // their length, and a minimum height (`AtLeast`, or the combined minimum of a
+                // vertical merge) does when the lines fit across the column; otherwise they get
+                // the length the text needs unwrapped and the row grows to fit (the second pass
+                // lays them out again if the row ends up taller). Checked in Word (#6528): in an
+                // "At least" row, turned text wraps to the minimum height instead of growing the
+                // row, and a word longer than that minimum runs past the row (tested at 0.3 cm)
+                // without growing it.
                 let snap = (ctx.counters.clone(), ctx.eq_count);
                 let merged = merged_min_height(t, ri, g);
                 let preferred = merged.or(row.props.height.filter(|h| h.is_finite() && *h > 0.0)).map(|h| h.clamp(4.0, TURNED_LIMIT));
