@@ -636,7 +636,6 @@ mod tests {
     #[test]
     fn dictate_icon_geometry_and_rendering() {
         use craft::theme::{Contrast, Mode};
-        use craft::ui::primitives::{Draw, DrawEnv, PaintRecord};
         use craft::ui::testing::{Frames, style};
 
         let (_, bytes) = WORDCRAFT_ICONS.icons.iter().find(|(name, _)| *name == "dictate").expect("dictate is registered");
@@ -700,14 +699,12 @@ mod tests {
 
         register();
         let tokens = style::tokens(Mode::Light, Contrast::Standard);
-        let record = std::cell::RefCell::new(PaintRecord::default());
         let mut frames = Frames::new();
         for pt in [16.0_f32, 19.0, 20.0, 22.0] {
             let target = Rect::from_min_size(Pos2::ZERO, egui::vec2(pt, pt));
-            let shapes = frames.frame_shapes(|ui| {
-                let env = DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel };
-                let icon = IconSpec::svg(IconId::new("dictate"));
-                Draw::new(ui.painter(), &record, env).icon(target, &icon);
+            let icon = IconSpec::svg(IconId::new("dictate"));
+            let (shapes, _) = style::paint_frame(&mut frames, &tokens, craft::i18n::Direction::Ltr, craft::ui::style::Ink::OnPanel, |draw| {
+                draw.icon(target, &icon)
             });
             assert!(!shapes.is_empty(), "dictate icon must paint at {pt} pt");
             let bounds = shapes.iter().map(|s| s.visual_bounding_rect()).fold(Rect::NOTHING, |acc, r| acc.union(r));
