@@ -1118,6 +1118,58 @@ fn toggle_on_a_selection_from_an_empty_paragraph_follows_the_first_text() {
     assert_eq!(toggled(false, true), Some(false));
 }
 
+/// Toggling a format on a selected text box follows the first character of its text (#8589).
+#[test]
+fn toggle_on_a_selected_text_box_follows_first_character() {
+    let toggled = |first_bold: bool, second_bold: bool, leading_empty_bold: Option<bool>| -> String {
+        let mut s = s();
+        let id = run(&mut s, "insert.textBox", json!({}))["story"].as_u64().unwrap() as u32;
+        let boxed = StoryRef::Part(id);
+        if let Some(mark_bold) = leading_empty_bold {
+            s.doc.para_mut(boxed, &wordcraft_doc::Path::top(0)).unwrap().mark.bold = Some(mark_bold);
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        let text_block = usize::from(leading_empty_bold.is_some());
+        run(&mut s, "text.insert", json!({"text": "ab"}));
+        let box_pos = |off| Pos { story: boxed, path: wordcraft_doc::Path::top(text_block), off };
+        run(&mut s, "select.range", json!({"anchor": box_pos(0), "focus": box_pos(1)}));
+        run(&mut s, "format.bold", json!({"value": first_bold}));
+        run(&mut s, "select.range", json!({"anchor": box_pos(1), "focus": box_pos(2)}));
+        run(&mut s, "format.bold", json!({"value": second_bold}));
+        let anchor = s.doc.text_box_anchor(id).unwrap();
+        run(&mut s, "select.range", json!({"anchor": Pos { off: anchor.off - "\u{FFFC}".len(), ..anchor.clone() }, "focus": anchor}));
+        run(&mut s, "format.bold", json!({}));
+        let p = s.doc.para(boxed, &wordcraft_doc::Path::top(text_block)).unwrap();
+        (0..2).map(|i| if p.props_of_char(i).bold == Some(true) { 'B' } else { '.' }).collect()
+    };
+    // First character bold, second plain: Bold turns off across the box.
+    assert_eq!(toggled(true, false, None), "..");
+    // First character plain, second bold: Bold turns on across the box.
+    assert_eq!(toggled(false, true, None), "BB");
+    // A bold empty paragraph at the top of the box does not override plain text after it.
+    assert_eq!(toggled(false, true, Some(true)), "BB");
+}
+
+/// Toggling a format on a column block follows the first character in document order (#8589).
+#[test]
+fn toggle_on_a_column_block_follows_first_character() {
+    let toggled = |bold_row: usize, top_to_bottom: bool| -> Vec<bool> {
+        let mut s = column_doc();
+        run(&mut s, "select.range", json!({"anchor": {"block": bold_row, "off": 2}, "focus": {"block": bold_row, "off": 4}}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        let (a, f) = if top_to_bottom { (Pos::body(0, 2), Pos::body(2, 4)) } else { (Pos::body(2, 4), Pos::body(0, 2)) };
+        run(&mut s, "select.column", json!({"anchor": a, "focus": f}));
+        run(&mut s, "format.bold", json!({}));
+        (0..3).map(|i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props_of_char(2).bold == Some(true)).collect()
+    };
+    // Row 0 bold, rows 1-2 plain: Bold turns off across the block even when selected bottom-to-top.
+    assert_eq!(toggled(0, true), vec![false, false, false]);
+    assert_eq!(toggled(0, false), vec![false, false, false]);
+    // Row 0 plain, row 1 bold: Bold turns on across the block even when selected bottom-to-top.
+    assert_eq!(toggled(1, true), vec![true, true, true]);
+    assert_eq!(toggled(1, false), vec![true, true, true]);
+}
+
 #[test]
 fn bold_at_a_caret_takes_a_word_with_a_typographic_apostrophe() {
     // Word bolds `don’t` and `dogs’` whole: `’` is part of the word like `'` (#6517).
@@ -12623,10 +12675,12 @@ fn outline_level_changes_are_undoable() {
     assert!(s.run("outline.level", &json!({"level": 12})).is_err());
     assert!(s.run("outline.level", &json!({})).is_err());
     // Every outline command survives junk parameters in Outline view.
-    for spec in cmd::registry().all().iter().filter(|c| c.id.starts_with("outline.")) {
+    let reg = cmd::registry();
+    for spec in reg.all().iter().filter(|c| c.id.starts_with("outline.")) {
         for j in [json!(null), json!({"block": 99999, "level": "x", "value": 5}), json!({"block": -1, "level": 0})] {
             let mut s = outline_doc();
-            let _ = s.run(spec.id, &j);
+            let r = s.run(spec.id, &j);
+            assert!(!caught_panic(&reg, &r), "{} panicked on {j}: {r:?}", spec.id);
             let _ = s.layout();
         }
     }
