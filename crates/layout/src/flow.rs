@@ -1,9 +1,9 @@
-use super::boxes::{BoxInput, BoxLayout, Edges, Joint, joined, layout_box, push_para};
+use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layout_box, push_para};
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, late_floats, place_late,
-    place_objects,
+    FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect, late_floats,
+    place_late, place_objects,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
@@ -19,6 +19,9 @@ use crate::WRAP_RELAYS;
 /// A body paragraph. One after a paragraph whose mark is hidden goes on from that one's last line,
 /// as Word shows them, on one line (#3986): see [`Joint`].
 pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) {
+    if place_page_text_frame(ctx, pb, p, block) {
+        return;
+    }
     let joint = pb.joint.take().filter(|j| !pb.web && j.next == block && j.page == pb.pages.len() && j.col == pb.col);
     let mark_hidden = ctx.mark_hidden(p, None);
     // Nothing of it is shown: the place passes on to the paragraph after it.
@@ -94,6 +97,28 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
     if let Some(j) = ctx.joined.as_mut().filter(|j| j.rev == p.rev) {
         j.shares = false;
     }
+}
+
+fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize) -> bool {
+    if pb.web {
+        return false;
+    }
+    let Some(fr) = ctx.doc.styles.resolve_para_in(&p.props, None).frame else { return false };
+    if fr.h_anchor != "page" || fr.v_anchor != "page" {
+        return false;
+    }
+    let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
+    let label = ctx.next_label(p);
+    let pl = ctx.para_labelled(p, width, None, &[], label);
+    let height = fr.h.map_or(pl.height, |h| if fr.h_exact { h } else { h.max(pl.height) });
+    let float = frame_float(&fr);
+    let page = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+    let rect = float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, width, height, &float);
+    let path = [block as u32];
+    if let Some(page) = pb.page() {
+        push_para(&mut page.items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), (rect.x, rect.y), width, Edges::own(&pl, 0, pl.lines.len()));
+    }
+    true
 }
 
 /// A closing mark before a continuous section takes no room after content. An otherwise empty
@@ -890,10 +915,10 @@ fn notes_limit(pb: &PageBuilder, new_notes: &[NoteBox], line_notes: &[NoteBox]) 
 /// the text (see `baseline_offset`), and Word lets that leading of a page's last line run into the
 /// bottom margin: only the text has to fit (observed: a double-spaced 12pt line stays on the page
 /// while its text ends above the margin, about half a line lower than when the whole line must
-/// fit). Only the bottom margin takes that leading: a footer taller than the margin, or
-/// footnotes (`free` is false), keep the whole line clear of them.
+/// fit). Only the bottom margin takes that leading, or the top of a footer that reaches above it
+/// (see [`PageBuilder::at_margin`]): footnotes (`free` is false) keep the whole line clear of them.
 fn fit_height(pb: &PageBuilder, l: &para::Line, rp: &wordcraft_doc::resolve::ResolvedPara, free: bool) -> f32 {
-    let at_margin = pb.bottom >= pb.sect.page_h - pb.sect.margin_bottom - 0.01;
+    let at_margin = pb.at_margin();
     match rp.line_spacing {
         // The text (or a taller picture) ends `leading` above the line's bottom.
         wordcraft_doc::props::LineSpacing::Multiple(m) if m > 1.0 && at_margin && free => (l.height - l.leading).clamp(0.0, l.height),

@@ -89,6 +89,9 @@ pub(crate) struct PageBuilder<'a> {
     /// Top of the footer of the pages being started: a footer reaching above the bottom margin
     /// pushes the body up (`f32::MAX`: no footer).
     pub(crate) foot_top: f32,
+    /// How low the last line's leading may reach on the current page: the bottom margin, or the
+    /// top of a footer reaching above it (set as the page starts, from that page's footer).
+    pub(crate) leading_floor: f32,
     /// The wrap areas pages start with ([`EarlyFloats`]) ...
     pub(crate) early: &'a EarlyFloats,
     /// ... and how many of the current page's `excl` they are (its first ones).
@@ -359,6 +362,7 @@ impl PageBuilder<'_> {
         self.number = self.restart_at.take().unwrap_or_else(|| self.number.saturating_add(1));
         let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
         let bottom = self.body_bottom(body_top);
+        self.leading_floor = (s.page_h - s.margin_bottom).min(self.foot_top);
         let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
         let mut decor = Vec::new();
         if !self.web {
@@ -436,6 +440,13 @@ impl PageBuilder<'_> {
         {
             self.bottom = self.bottom.min(self.top + h);
         }
+    }
+    /// Whether the body ends at the bottom margin, or at the top of a footer that reaches above
+    /// it: the page's last multiple-spaced line may leave its leading there (see `fit_height`).
+    /// Word lets it run past the footer's top as into the margin, whatever the footer holds (a
+    /// page number, several lines of text, an empty paragraph): only the text has to end above it.
+    pub(crate) fn at_margin(&self) -> bool {
+        self.bottom >= self.leading_floor - 0.01
     }
     /// The bottom of the body on a page started with its body at `body_top`: a footer taller than
     /// the bottom margin pushes it up (Word: no gap), leaving it at least a little room.
