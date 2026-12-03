@@ -288,13 +288,22 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 .get(ri)
                 .is_some_and(|r| r.props.cant_split && !(r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
         let mut rest: Option<table::RowLayout> = None;
+        // The row laid out again for where it lands, when a merge starting in it runs past the
+        // end of that page (its text is drawn with this row, so it can't be aligned below it).
+        let mut aligned: Option<table::RowLayout> = None;
+        let merge_rows = table::merge_rows_after(t, ri);
+        let merge_h: f32 = tl.rows.iter().skip(ri).take(merge_rows + 1).map(|r| r.height).sum();
         // On a new page holding only the repeated header rows.
         let mut fresh = false;
         // Nothing but this table's header rows above it on a page it started at the top of.
         let under_top_headers = ri == first && table_at_top;
         // Each pass places the part of the row that fits, then breaks the page.
         for _ in 0..1000 {
-            let cur = rest.as_ref().unwrap_or(row);
+            if rest.is_none() && merge_rows > 0 {
+                let room = (pb.bottom - pb.y).max(0.0);
+                aligned = (merge_h > room + 0.01).then(|| table::layout_table_row_in(ctx, t, &[block as u32], width, ri, room)).flatten();
+            }
+            let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
             let defer_kept = pb.y + cur.height <= pb.bottom + 0.01
@@ -351,7 +360,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
             fresh = true;
         }
-        let last = rest.as_ref().unwrap_or(row);
+        let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
         place(pb, last);
         table_notes(ctx, pb, &last.items);
     }
