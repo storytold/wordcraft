@@ -18305,6 +18305,186 @@ fn continuous_section_first_paragraph_running_over_keeps_first_page_header_hidde
     assert!(l.pages[next..].iter().all(|p| p.hf_slot == crate::HfSlot::Default));
 }
 
+/// A continuous section starting mid-page has no first page of its own, so on its second page
+/// `header_table_areas` checks its default header rather than its first-page header.
+#[test]
+fn continuous_section_second_page_ignores_first_page_header_table() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::{HeightRule, LineSpacing, TableFloat};
+    use wordcraft_doc::section::SectionStart;
+    for start in [SectionStart::Continuous, SectionStart::NextPage] {
+        let mut paras: Vec<String> = (0..10).map(|i| format!("Section 1 {i}")).collect();
+        paras.extend((0..24).map(|i| format!("Section 2 {i}")));
+        let mut d = Document::from_text(&paras.join("\n"));
+        for block in &mut d.body {
+            let Block::Para(p) = Arc::make_mut(block) else { panic!("paragraph") };
+            p.props =
+                ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(20.0)), ..Default::default() };
+        }
+        d.settings.compat_mode = 15;
+        let make_table = |y, height| {
+            let mut t = Table::new(1, 2, 300.0);
+            t.props.cell_margins = Some([0.0; 4]);
+            t.props.float = Some(TableFloat { h_rel: Anchor::Page, v_rel: Anchor::Page, x: 72.0, y, overlap: false, ..Default::default() });
+            t.rows[0].props.height = Some(height);
+            t.rows[0].props.height_rule = HeightRule::Exact;
+            t
+        };
+        let first_hdr = d.add_part(wordcraft_doc::PartKind::Header, vec![Arc::new(Block::Table(make_table(60.0, 80.0)))]);
+        let s1 = d.last_section.clone();
+        d.para_mut(StoryRef::Body, &Path::top(9)).unwrap().section = Some(Box::new(s1));
+        d.last_section.start = start;
+        d.last_section.title_page = true;
+        d.last_section.headers.first = Some(first_hdr);
+        d.body.push(Arc::new(Block::Table(make_table(100.0, 48.0))));
+        let l = lay(&d);
+        let begins = l.caret(&Pos::body(10, 0)).unwrap().page;
+        let target = match start {
+            SectionStart::Continuous => {
+                assert_eq!(l.caret(&Pos::body(9, 0)).unwrap().page, begins, "section 2 starts mid-page");
+                begins + 1
+            }
+            _ => begins,
+        };
+        let cell_top = l.pages[target]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Cell { rect, .. } => Some(rect.y),
+                _ => None,
+            })
+            .fold(f32::MAX, f32::min);
+        let expected = if start == SectionStart::Continuous { 100.0 } else { 140.0 };
+        assert!((cell_top - expected).abs() < 0.01, "{start:?}: body floating table top {cell_top} on page {target}, expected {expected}");
+    }
+}
+
+/// The same for `footer_table_wraps`: body lines on a continuous section's second page do not wrap
+/// around a floating table in the section's first-page footer.
+#[test]
+fn continuous_section_second_page_ignores_first_page_footer_table_wrap() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::{HeightRule, LineSpacing, TableFloat};
+    use wordcraft_doc::section::SectionStart;
+    const FLOAT_TOP: f32 = 100.0;
+    const TABLE_HEIGHT: f32 = 80.0;
+    const TABLE_WIDTH: f32 = 468.0;
+    for start in [SectionStart::Continuous, SectionStart::NextPage] {
+        let mut paras: Vec<String> = (0..10).map(|i| format!("Section 1 {i}")).collect();
+        let long = "Body wrap word ".repeat(22);
+        paras.extend((0..14).map(|_| long.clone()));
+        let mut d = Document::from_text(&paras.join("\n"));
+        for block in &mut d.body[10..] {
+            let Block::Para(p) = Arc::make_mut(block) else { panic!("paragraph") };
+            p.props =
+                ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(24.0)), ..Default::default() };
+        }
+        let mut table = Table::new(1, 1, TABLE_WIDTH);
+        table.props.cell_margins = Some([0.0; 4]);
+        table.props.float = Some(TableFloat { y: FLOAT_TOP, h_rel: Anchor::Page, v_rel: Anchor::Page, ..Default::default() });
+        table.rows[0].props.height = Some(TABLE_HEIGHT);
+        table.rows[0].props.height_rule = HeightRule::Exact;
+        let first_ftr = d.add_part(wordcraft_doc::PartKind::Footer, vec![Arc::new(Block::Table(table))]);
+        let s1 = d.last_section.clone();
+        d.para_mut(StoryRef::Body, &Path::top(9)).unwrap().section = Some(Box::new(s1));
+        d.last_section.start = start;
+        d.last_section.title_page = true;
+        d.last_section.footers.first = Some(first_ftr);
+        let l = lay(&d);
+        let begins = l.caret(&Pos::body(10, 0)).unwrap().page;
+        let target = match start {
+            SectionStart::Continuous => {
+                assert_eq!(l.caret(&Pos::body(9, 0)).unwrap().page, begins, "section 2 starts mid-page");
+                begins + 1
+            }
+            _ => begins,
+        };
+        assert!(l.pages.len() > target, "{start:?}: expected page {target}");
+        let margin_left = d.last_section.margin_left;
+        let beside: Vec<_> = (10..d.body.len() as u32)
+            .flat_map(|b| line_boxes(&l, target, b, margin_left))
+            .filter(|(_, top, _, bottom)| *bottom > FLOAT_TOP + 0.01 && *top < FLOAT_TOP + TABLE_HEIGHT - 0.01)
+            .collect();
+        assert!(!beside.is_empty(), "{start:?}: no body lines beside footer table band on page {target}");
+        if start == SectionStart::Continuous {
+            assert!(
+                beside.iter().all(|(left, ..)| (*left - margin_left).abs() < 0.01),
+                "{start:?}: continuous second page wrapped around first-page footer table: {beside:?}"
+            );
+        } else {
+            assert!(
+                beside.iter().all(|(left, ..)| *left >= TABLE_WIDTH - 0.01),
+                "{start:?}: new-page section failed to wrap around first-page footer table: {beside:?}"
+            );
+        }
+    }
+}
+
+/// The same `begins_section` rule governs `footer_story` (first-page versus default footer), both
+/// when the continuous section starts mid-page with separate paragraphs and when its first
+/// paragraph runs over onto the next page.
+#[test]
+fn continuous_section_first_page_footer_is_not_shown_on_its_second_page() {
+    use wordcraft_doc::section::SectionStart;
+    for start in [SectionStart::Continuous, SectionStart::NextPage] {
+        let text = (0..140).map(|i| format!("Paragraph {i}")).collect::<Vec<_>>().join("\n");
+        let mut d = Document::from_text(&text);
+        let part = |d: &mut Document, t: &str| {
+            d.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(Paragraph::with_text(t, Default::default()))])
+        };
+        let (one, first, two) = (part(&mut d, "ONE"), part(&mut d, "FIRST"), part(&mut d, "TWO"));
+        let mut s1 = d.last_section.clone();
+        s1.footers.default = Some(one);
+        d.para_mut(StoryRef::Body, &Path::top(19)).unwrap().section = Some(Box::new(s1));
+        d.last_section.start = start;
+        d.last_section.title_page = true;
+        d.last_section.footers.first = Some(first);
+        d.last_section.footers.default = Some(two);
+        let l = lay(&d);
+        let begins = l.caret(&Pos::body(20, 0)).unwrap().page;
+        let shown: Vec<_> = l.pages.iter().map(|p| p.footer_story).collect();
+        assert!(l.pages.len() > begins + 2, "{start:?}: the second section runs over several pages");
+        match start {
+            SectionStart::Continuous => {
+                assert_eq!(l.caret(&Pos::body(19, 0)).unwrap().page, begins, "the second section starts part-way down a page");
+                assert_eq!(shown[begins], Some(one), "{start:?}: the page where it starts keeps the first section's footer");
+                assert!(
+                    shown[begins + 1..].iter().all(|f| *f == Some(two)),
+                    "{start:?}: then its default footer, never its first-page one: {shown:?}"
+                );
+            }
+            _ => {
+                assert_eq!(shown[begins], Some(first), "{start:?}: a section on a new page shows its first-page footer there");
+                assert!(shown[begins + 1..].iter().all(|f| *f == Some(two)), "{start:?}: {shown:?}");
+            }
+        }
+    }
+
+    let mut paras: Vec<String> = (0..44).map(|i| format!("Paragraph {i}")).collect();
+    paras.push("word ".repeat(1200));
+    paras.extend((0..60).map(|i| format!("After {i}")));
+    let mut d = Document::from_text(&paras.join("\n"));
+    let part = |d: &mut Document, t: &str| {
+        d.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(Paragraph::with_text(t, Default::default()))])
+    };
+    let (one, first, two) = (part(&mut d, "ONE"), part(&mut d, "FIRST"), part(&mut d, "TWO"));
+    let mut s1 = d.last_section.clone();
+    s1.footers.default = Some(one);
+    d.para_mut(StoryRef::Body, &Path::top(43)).unwrap().section = Some(Box::new(s1));
+    d.last_section.start = SectionStart::Continuous;
+    d.last_section.title_page = true;
+    d.last_section.footers.first = Some(first);
+    d.last_section.footers.default = Some(two);
+    let l = lay(&d);
+    let begins = l.caret(&Pos::body(44, 0)).unwrap().page;
+    assert_eq!(l.caret(&Pos::body(43, 0)).unwrap().page, begins, "the second section starts part-way down a page");
+    let next = begins + 1;
+    assert!(l.pages.get(next).is_some_and(|p| p.first_block == 44), "its first paragraph runs over onto the next page");
+    let shown: Vec<_> = l.pages.iter().map(|p| p.footer_story).collect();
+    assert_eq!(shown[begins], Some(one));
+    assert!(shown[next..].iter().all(|f| *f == Some(two)), "{shown:?}");
+}
+
 /// Sections starting continuously one after another still go onto new pages: a paragraph that
 /// doesn't fit below the text above it moves on rather than running off the page (#3907). A
 /// hundred one-line sections lay out like a hundred plain paragraphs.
