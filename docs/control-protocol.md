@@ -96,17 +96,17 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `engine.commands` | `search?` | every command: id, label, location, shortcut, params, enabled |
 | `document.inspect` | `text?`, `doc?` | blocks (text, style, runs, lists, tables), parts, sections, selection, pages |
 | `ui.inspect` | — | UI state, view, window size, page rects on screen, caret, the selected comment balloon (`balloon`), perf; `dialogs`: the open dialogs (`id`, `parent`, `key`, `fields`), the top one last; `windows`: the other windows as the drawn window sees them (`available`, `current`, `others`, `sideBySide`, `syncScroll`); `document`: the active document's id; `documents`: the open documents (`id`, `title`, `path`, `dirty`, `active`) |
-| `ui.click` | `x`, `y`, `button?` (`left`, `right`, `middle`), `count?`, `hold?`, modifiers; or the `id` or `label` of a `ui.accessTree` node | real pointer input at window coordinates; `hold: true` keeps the button down until `ui.release` |
+| `ui.click` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `button?` (`left`, `right`, `secondary`, `middle`), `count?`, `hold?`, modifiers; or the `id` or `label` of a `ui.accessTree` node (with optional `button?`: `left`, `right`, `secondary`) | real pointer input at the target point or node; `hold: true` keeps the button down until `ui.release` |
 | `ui.clickText` | `page` (0-based), `x`, `y` (points from the page's top-left), `count?` | click inside a page; replies at once with `screen`, the window point it clicks (`[x, y]`), before the click is processed |
-| `ui.move` | `x`, `y`, modifiers | pointer move; with a button held (`ui.click` with `hold`), a drag you can screenshot halfway |
+| `ui.move` | `x`, `y`, `coordinates?`, `page?`, `rest?` (0–10 s), modifiers; or the `id` or `label` of a `ui.accessTree` node, `rest?`, modifiers | pointer move (to the point, or to the centre of the node's rect); `rest` waits that many seconds before replying; with a button held (`ui.click` with `hold`), a drag you can screenshot halfway |
 | `ui.drag` | `from`, `to` (each `{x?, y?, coordinates?, page?, control?}`), `button?` (`left`, `right`, `middle`), `steps?` (1–200, default 12), modifiers | one-request drag: presses at `from`, moves in even `steps` to `to`, and releases |
-| `ui.release` | `button?` or `key?`, `x?`, `y?` | lets go of what `hold` keeps down (with neither `button` nor `key`, everything, modifiers too). A drag you can pause or screenshot halfway is `ui.click` with `"hold": true`, then `ui.move`, then `ui.release` |
-| `ui.wheel` | `x`, `y`, `dy`, `dx?`, `unit?` (`points`, the default, or `lines`), modifiers | mouse-wheel or trackpad scroll at window coordinates (`dy` < 0 scrolls down) |
+| `ui.release` | `button?` or `key?`, `x?`, `y?`, `coordinates?`, `page?`, `control?` | lets go of what `hold` keeps down (with neither `button` nor `key`, everything, modifiers too). A drag you can pause or screenshot halfway is `ui.click` with `"hold": true`, then `ui.move`, then `ui.release` |
+| `ui.wheel` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `dy?`, `dx?`, `unit?` (`points`, the default, or `lines`), modifiers | mouse-wheel or trackpad scroll at the target point (`dy` < 0 scrolls down) |
 | `ui.key` | `key` (`B`, `Enter`, `Left`…), `hold?`, modifiers | key press through egui (shortcuts apply); `hold: true` keeps the key down until `ui.release` |
 | `ui.type` | `text` | typed text through egui |
 | `ui.ime` | `preedit` with `cursor?` (`[start, end]` in its characters), or `commit` | input-method composition: the text being composed, or the text it commits |
 | `ui.capsLock` | `on` (`true` or `false`; `null` returns it to the keyboard's own state) | Caps Lock for the input that follows |
-| `ui.drop` | `paths`, `hover_only?`, `x?`, `y?` | files dropped on the window there (where the pointer is without `x` and `y`), as from a file manager; `hover_only` only holds them over it |
+| `ui.drop` | `paths`, `hover_only?`, `x?`, `y?`, `coordinates?`, `page?`, `control?` | files dropped on the window there (where the pointer is without `x`, `y` and `control`), as from a file manager; `hover_only` only holds them over it |
 | `ui.screenshot` | `path?`, `region?` (`[x0, y0, x1, y1]` in points) | PNG of the window (or of `region`) in the root viewport: written to `path` (a `.png` file), or without one returned in the reply as `base64`, with `mime`, `width`, `height` and `pixels_per_point`. Capturing a secondary document window is not supported by the viewport renderer; select the root window with `view.switchWindows {"window": root}` first |
 | `ui.render` | `path?`, `page?` (1-based), `scale?`, `doc?` | PNG of a page, rendered by the engine: written to `path`, or without one returned as base64 `png` in the reply (never a fixed name in the shared temporary folder) |
 | `ui.parity` | — | feature-catalog parity |
@@ -120,6 +120,13 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `ui.clipboard` | `text?`, `html?`, `rtf?`, `png?` (base64) | puts those flavours on the clipboard; the reply's `offered` lists them |
 | `ui.replayAt` | `at` (0–1) | holds Ink Replay at that fraction of its length, while Ink Replay is on |
 | `app.quit` | `force?` | quits (see [Closing the document](#closing-the-document)) |
+
+Pointer positions default to window points (`coordinates: "screen"`). `coordinates: "document"` maps
+page points through the canvas with `page?` (0-based, default `0`). `control` (`{name, role?,
+within?, index?}`) places the pointer at the centre of the matching `ui.accessTree` control plus an
+optional `x`, `y` offset (default `0`), and excludes `coordinates`; `ui.click`, `ui.release`,
+`ui.wheel` and `ui.drop` resolve `control`, whereas `ui.move` requires `x` and `y` when no `id` or
+`label` is given (it allows `control` as a field name, though `x` and `y` still set the point).
 
 Modifiers are `shift`, `alt`, `command` (⌘ on macOS, Ctrl elsewhere) and `ctrl` (the Control key on macOS), each `true` or `false`.
 
