@@ -1408,3 +1408,42 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// A 3 x 2 table in a body of one paragraph, with the first column's top two cells merged.
+fn merged_column() -> Document {
+    let mut d = doc(&["before"]);
+    let mut t = Table::new(3, 2, 200.0);
+    t.merge(0, 1, 0, 0);
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+    d
+}
+
+fn at_cell(row: u32, cell: u32) -> Pos {
+    Pos { story: StoryRef::Body, path: Path(vec![1, row, cell, 0]), off: 0 }
+}
+
+fn text_in(d: &Document, row: u32, cell: u32) -> String {
+    d.para(StoryRef::Body, &at_cell(row, cell).path).map(|p| p.text.clone()).unwrap_or_default()
+}
+
+#[test]
+fn text_typed_into_a_cell_a_merged_cell_covers_goes_to_the_merged_cell() {
+    let mut d = merged_column();
+    // The cell below the merged one is covered: row 1, cell 0.
+    let at = d.insert_text(&at_cell(1, 0), "typed", &Default::default()).unwrap();
+    assert_eq!(text_in(&d, 0, 0), "typed", "the merged cell shows what was typed");
+    assert_eq!(text_in(&d, 1, 0), "", "the covered cell holds nothing");
+    assert_eq!(at.path, at_cell(0, 0).path, "the caret follows the text");
+    // A cell that is not covered takes its own text.
+    d.insert_text(&at_cell(2, 0), "plain", &Default::default()).unwrap();
+    assert_eq!(text_in(&d, 2, 0), "plain");
+}
+
+#[test]
+fn a_paragraph_break_or_an_object_is_refused_in_a_covered_cell() {
+    let mut d = merged_column();
+    assert!(d.split_paragraph(&at_cell(1, 0)).is_err());
+    let object = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+    assert!(d.insert_object(&at_cell(1, 0), object, &Default::default()).is_err());
+    assert_eq!(text_in(&d, 1, 0), "");
+}
