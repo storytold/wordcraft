@@ -234,6 +234,17 @@ impl<'a> OptionsModel<'a> {
         self.run("file.options", params);
     }
 
+    /// Reset on the Proofing pane: clears both of the open document's proofing exceptions in one
+    /// `file.proofingExceptions` step. It runs only when a document is open and an exception is
+    /// on; in a protected document the command's refusal shows in the status bar.
+    fn clear_proofing_exceptions(&mut self) {
+        let settings = &self.app.session.doc.settings;
+        let on = settings.hide_spelling_errors || settings.hide_grammar_errors;
+        if on && self.app.has_document() {
+            self.run("file.proofingExceptions", json!({"hideSpellingErrors": false, "hideGrammarErrors": false}));
+        }
+    }
+
     /// The values `reset_page` restores, as (row key, value).
     fn defaults(&self, page: &str) -> Vec<(&'static str, PrefValue)> {
         use PrefValue::{Bool, Choice, Float, Int, Text};
@@ -769,6 +780,9 @@ impl PreferencesModel for OptionsModel<'_> {
     fn reset_page(&mut self, page: &str) {
         for (key, value) in self.defaults(page) {
             self.set(key, value);
+        }
+        if page == "proofing" {
+            self.clear_proofing_exceptions();
         }
     }
 }

@@ -3336,13 +3336,18 @@ fn proofing_exceptions_hide_the_marks_of_this_document() {
     let all = marks(&mut s);
     assert!(all.iter().any(|(w, g)| w == "Helo" && !g), "a spelling mark: {all:?}");
     assert!(all.iter().any(|(_, g)| *g), "a grammar mark: {all:?}");
-    let issues = run(&mut s, "review.issues", json!({})).as_array().map_or(0, Vec::len);
+    let found = run(&mut s, "review.issues", json!({}));
+    let list = found.as_array().expect("review.issues returns a list");
+    assert!(list.iter().any(|i| i["kind"] == "spelling" && i["text"] == "Helo"), "the spelling finding: {found}");
+    assert!(list.iter().any(|i| i["kind"] == "grammar"), "the grammar finding: {found}");
+    let issues = list.len();
 
     let on = run(&mut s, "file.proofingExceptions", json!({"hideSpellingErrors": true}));
     assert_eq!(on, json!({"hideSpellingErrors": true, "hideGrammarErrors": false}));
     let left = marks(&mut s);
     assert!(left.iter().all(|(_, g)| *g) && !left.is_empty(), "only grammar marks: {left:?}");
-    assert_eq!(run(&mut s, "review.issues", json!({})).as_array().map_or(0, Vec::len), issues, "the check still finds them");
+    let hidden = run(&mut s, "review.issues", json!({}));
+    assert_eq!(hidden.as_array().map(Vec::len), Some(issues), "the check still finds them: {hidden}");
 
     run(&mut s, "file.proofingExceptions", json!({"hideGrammarErrors": true}));
     assert_eq!(marks(&mut s), Vec::<(String, bool)>::new());

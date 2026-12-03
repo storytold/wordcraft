@@ -228,6 +228,32 @@ fn proofing_exception_checkboxes_hide_the_document_errors() {
     assert!(!a.session.doc.settings.hide_spelling_errors, "and off again");
 }
 
+/// Reset on the Proofing pane clears the document's proofing exceptions, as Reset on the Save
+/// pane clears its privacy options.
+#[test]
+fn proofing_reset_clears_the_proofing_exceptions() {
+    let mut a = app();
+    a.run("file.new", json!({})).unwrap();
+    with_model(&mut a, true, |m| m.set("proofing.hideSpellingErrors", PrefValue::Bool(true)));
+    with_model(&mut a, true, |m| m.set("proofing.hideGrammarErrors", PrefValue::Bool(true)));
+    with_model(&mut a, true, |m| m.reset_page("proofing"));
+    for key in ["proofing.hideSpellingErrors", "proofing.hideGrammarErrors"] {
+        assert!(!with_model(&mut a, true, move |m| row_checked(m, key)), "{key} is unchecked");
+    }
+    let proofing = a.session.run("file.proofing", &json!({})).unwrap();
+    assert_eq!(proofing, json!({"hideSpellingErrors": false, "hideGrammarErrors": false}), "the marks show again");
+    a.run("edit.undo", json!({})).unwrap();
+    let proofing = a.session.run("file.proofing", &json!({})).unwrap();
+    assert_eq!(proofing, json!({"hideSpellingErrors": true, "hideGrammarErrors": true}), "one undo step restores both");
+
+    // On the Start screen the command is off, so Reset leaves the blank document alone.
+    let mut a = app();
+    assert!(a.start_screen());
+    a.session.doc.settings.hide_spelling_errors = true;
+    with_model(&mut a, true, |m| m.reset_page("proofing"));
+    assert!(a.session.doc.settings.hide_spelling_errors, "no command ran");
+}
+
 /// The document's own checkboxes on the Proofing and Save panes.
 const DOCUMENT_CHECKBOXES: [&str; 4] =
     ["proofing.hideSpellingErrors", "proofing.hideGrammarErrors", "save.removePersonalInfo", "save.removeDateTime"];
