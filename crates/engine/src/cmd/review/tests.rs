@@ -1629,6 +1629,78 @@ fn accept_all_preserves_final_explicit_header_when_only_preceding_break_and_cont
     }
 }
 
+/// #6276 CR4 finding 4: merge-group revision-key sets must be stored once per merge group (with
+/// group indices per candidate part), not cloned per candidate header/footer reference; also
+/// verifies multi-group intersection semantics when one part is referenced across two merge groups.
+#[test]
+fn deleted_section_hf_parts_stores_revision_sets_once_per_merge_group() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    // One large merge group of 200 deleted breaks with distinct author/date pairs and 200
+    // distinct candidate headers: quadratic per-part cloning retains 40,000 entries; storing once
+    // per merge group retains only 200 entries.
+    const N: usize = 200;
+    let mut doc = Document::new();
+    doc.body.clear();
+    let mut expected_ids = Vec::with_capacity(N);
+    for i in 0..N {
+        doc.revisions.push(Revision::new(RevisionKind::Delete, format!("Author{i}"), format!("2026-11-29T00:{:02}:{:02}Z", i / 60, i % 60)));
+        let del = CharProps { del: Some(i as u32), ..Default::default() };
+        let mut hp = Paragraph::with_text(&format!("Hdr {i}"), del.clone());
+        hp.mark = del.clone();
+        let hid = doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp))]);
+        expected_ids.push(hid);
+
+        let mut brk = Paragraph::new();
+        brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(hid), ..Default::default() }, ..SectionProps::default() }));
+        brk.mark = del;
+        doc.body.push(Arc::new(Block::Para(brk)));
+    }
+    doc.body.push(Arc::new(Block::Para(Paragraph::with_text("Final body", CharProps::default()))));
+
+    let (strip_ids, retained_rev_keys) = super::changes::deleted_section_hf_parts_with_stats(&doc);
+    assert_eq!(strip_ids, expected_ids, "all wholly deleted candidate headers in the merge group are eligible");
+    assert_eq!(retained_rev_keys, N, "revision keys must be stored once per merge group, not cloned per part");
+
+    // Multi-group intersection control: a part referenced in two separate merge groups is only
+    // stripped if its deletion revision appears in BOTH groups' revision sets.
+    let mut multi = Document::new();
+    multi.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T01:00:00Z"));
+    multi.revisions.push(Revision::new(RevisionKind::Delete, "Bob", "2026-11-29T02:00:00Z"));
+    let del_a = CharProps { del: Some(0), ..Default::default() };
+    let del_b = CharProps { del: Some(1), ..Default::default() };
+    let mut hp_shared = Paragraph::with_text("Shared", del_a.clone());
+    hp_shared.mark = del_a.clone();
+    let h_shared = multi.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp_shared))]);
+    let mut hp_only_a = Paragraph::with_text("OnlyA", del_a.clone());
+    hp_only_a.mark = del_a.clone();
+    let h_only_a = multi.add_part(PartKind::Header, vec![Arc::new(Block::Para(hp_only_a))]);
+
+    let mut brk0 = Paragraph::new();
+    brk0.section = Some(Box::new(SectionProps {
+        headers: HeaderSet { default: Some(h_shared), first: Some(h_only_a), ..Default::default() },
+        ..SectionProps::default()
+    }));
+    brk0.mark = del_a;
+    let mut live_brk = Paragraph::new();
+    live_brk.section = Some(Box::new(SectionProps::default()));
+    let mut brk2 = Paragraph::new();
+    brk2.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_shared), ..Default::default() }, ..SectionProps::default() }));
+    brk2.mark = del_b;
+    multi.body = vec![
+        Arc::new(Block::Para(brk0)),
+        Arc::new(Block::Para(live_brk)),
+        Arc::new(Block::Para(brk2)),
+        Arc::new(Block::Para(Paragraph::with_text("End", CharProps::default()))),
+    ];
+
+    let (multi_ids, multi_keys) = super::changes::deleted_section_hf_parts_with_stats(&multi);
+    assert_eq!(multi_ids, vec![h_only_a], "shared part spanning groups with disjoint revisions must not be stripped");
+    assert_eq!(multi_keys, 2, "one revision key per merge group");
+}
+
 /// Collect every revision reference `(location, idx, expected_kind)` surviving anywhere in `doc`
 /// and assert that each resolves to an existing entry in `doc.revisions` of the expected kind.
 fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {

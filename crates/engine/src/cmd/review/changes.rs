@@ -326,6 +326,15 @@ fn is_wholly_deleted_hf_by(
 /// surviving section whose break is untouched) whose entire content is marked deleted by a
 /// revision matching a deleted section break in their merge group.
 fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
+    deleted_section_hf_parts_inner(doc).0
+}
+
+#[cfg(test)]
+pub(super) fn deleted_section_hf_parts_with_stats(doc: &wordcraft_doc::Document) -> (Vec<u32>, usize) {
+    deleted_section_hf_parts_inner(doc)
+}
+
+fn deleted_section_hf_parts_inner(doc: &wordcraft_doc::Document) -> (Vec<u32>, usize) {
     let mut sections: Vec<(&wordcraft_doc::section::SectionProps, Option<u32>)> = Vec::new();
     for b in &doc.body {
         if let wordcraft_doc::Block::Para(p) = &**b
@@ -335,13 +344,14 @@ fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
         }
     }
     if sections.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     sections.push((&doc.last_section, None));
 
     let total = sections.len();
     let mut protected: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    let mut candidate_revs: std::collections::BTreeMap<u32, Vec<std::collections::BTreeSet<(String, String)>>> = std::collections::BTreeMap::new();
+    let mut group_rev_sets: Vec<std::collections::BTreeSet<(String, String)>> = Vec::new();
+    let mut candidate_groups: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
 
     let mut start = 0usize;
     while start < total {
@@ -386,22 +396,37 @@ fn deleted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
                 }
                 total
             };
+            let group_idx = group_rev_sets.len();
+            let mut any_candidate = false;
             for (sec, _) in sections.get(start..last_deleted_idx).unwrap_or_default() {
                 for id in section_hf_ids(sec).into_iter().flatten() {
-                    candidate_revs.entry(id).or_default().push(group_revs.clone());
+                    let groups = candidate_groups.entry(id).or_default();
+                    if groups.last() != Some(&group_idx) {
+                        groups.push(group_idx);
+                    }
+                    any_candidate = true;
                 }
+            }
+            if any_candidate {
+                group_rev_sets.push(group_revs);
             }
         }
         start = end + 1;
     }
 
-    candidate_revs
+    let retained_rev_keys: usize = group_rev_sets.iter().map(std::collections::BTreeSet::len).sum();
+    let ids = candidate_groups
         .into_iter()
         .filter(|(id, groups)| {
-            !protected.contains(id) && doc.parts.get(id).is_some_and(|part| groups.iter().all(|revs| is_wholly_deleted_hf_by(doc, part, revs)))
+            !protected.contains(id)
+                && doc
+                    .parts
+                    .get(id)
+                    .is_some_and(|part| groups.iter().all(|&gi| group_rev_sets.get(gi).is_some_and(|revs| is_wholly_deleted_hf_by(doc, part, revs))))
         })
         .map(|(id, _)| id)
-        .collect()
+        .collect();
+    (ids, retained_rev_keys)
 }
 
 /// Whether `part` is a header or footer whose entire content (every paragraph's runs and
