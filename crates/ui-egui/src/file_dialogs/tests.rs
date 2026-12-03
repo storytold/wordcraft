@@ -1843,3 +1843,79 @@ fn a_waiting_quit_launches_no_queued_dialog_but_its_own_save_as() {
     assert_eq!(desk.parented.last().map(|p| p.0), Some(expected));
     assert_eq!(desk.leases(vc), 0, "the queued third is still not launched");
 }
+
+/// Three windows with their own clean documents, attached with live native windows; the third is drawn.
+#[cfg(not(target_arch = "wasm32"))]
+fn three_attached_windows() -> (WordApp, [u64; 3], [egui::ViewportId; 3], Desk, egui::Context) {
+    let (mut app, _) = async_app();
+    app.enable_windowless_trial(true);
+    let dir = scratch("windowless-three-windows");
+    let mut windows = Vec::new();
+    for n in 0..3 {
+        if n > 0 {
+            app.run("file.new", json!({})).unwrap();
+        }
+        // Saved, so nothing is unsaved until a test types.
+        app.run("text.insert", json!({"text": format!("Saved document {n}")})).unwrap();
+        app.run("file.save", json!({"path": dir.join(format!("saved-{n}.docx"))})).unwrap();
+        assert!(!app.session.document_dirty(app.session.document_id()));
+        windows.push(app.windows.shown());
+    }
+    let [one, two, three] = [windows[0], windows[1], windows[2]];
+    assert!(one != two && two != three && one != three);
+    let (desk, ctx) = connect_desk(&mut app);
+    let viewports = [va(), vb(), egui::ViewportId::from_hash_of("third")];
+    for (n, (window, viewport)) in [one, two, three].into_iter().zip(viewports).enumerate() {
+        app.attach_window_for_test(window, viewport);
+        desk.lookup.set(viewport, Some(n as u64 + 1));
+    }
+    (app, [one, two, three], viewports, desk, ctx)
+}
+
+/// Each window asks to open a file; two dialogs launch and the third queues; quit waits; both answer.
+#[cfg(not(target_arch = "wasm32"))]
+fn quit_after_two_dialogs_with_a_third_queued(app: &mut WordApp, windows: [u64; 3], desk: &mut Desk, ctx: &egui::Context) {
+    script_panels(vec![craft::dialogs::Answer::Cancelled]);
+    desk.pending = true;
+    for window in windows {
+        assert!(app.enter_window(window));
+        app.open_dialog();
+    }
+    app.pump_owned_picks(ctx, desk);
+    assert_eq!(desk.parented.len(), 2);
+    assert!(!app.quit());
+    desk.pending = false;
+    app.pump_owned_picks(ctx, desk);
+    while app.poll_file_dialog().is_some() {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_clean_quit_replayed_in_a_pump_launches_nothing_after_it() {
+    let (mut app, windows, viewports, mut desk, ctx) = three_attached_windows();
+    quit_after_two_dialogs_with_a_third_queued(&mut app, windows, &mut desk, &ctx);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.quit_requested, "nothing unsaved: the replayed quit is decided in this pump");
+    assert_eq!(desk.parented.len(), 2, "the queued third does not launch after it");
+    assert_eq!(desk.leases(viewports[2]), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_quit_prompts_save_as_takes_the_place_of_its_windows_queued_pick() {
+    let (mut app, windows, viewports, mut desk, ctx) = three_attached_windows();
+    assert!(app.enter_window(windows[2]));
+    app.run("text.insert", json!({"text": "Third unsaved draft"})).unwrap();
+    let third_doc = app.session.document_id();
+    quit_after_two_dialogs_with_a_third_queued(&mut app, windows, &mut desk, &ctx);
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert!(app.closing.as_ref().is_some_and(|c| c.window == windows[2] && c.document == third_doc), "the third window owns the quit's prompt");
+    assert_eq!(desk.parented.len(), 2);
+
+    assert_eq!(app.run("ui.saveChanges", json!({"answer": "save"})).unwrap()["pending"], "saveAs");
+    assert_eq!(app.owned_picks.jobs.len(), 1, "the queued Open gave way to the prompt's Save As");
+    assert!(matches!(app.owned_picks.jobs[0].after, AfterPick::SaveAs { after: AfterSave::Closing, .. }));
+    app.pump_owned_picks(&ctx, &mut desk);
+    assert_eq!(desk.parented.last(), Some(&(viewports[2], nz(3))), "the Save As opens on the prompt's window");
+    assert!(app.closing.is_some(), "the guard still waits for that Save As");
+}

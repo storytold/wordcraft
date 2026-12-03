@@ -301,6 +301,8 @@ enum PickEnd {
     Changed,
     /// Another prompt took the Replace confirmation's place.
     Replaced,
+    /// The window's close or quit prompt asked for its Save As in place of this unlaunched pick.
+    Superseded,
     /// The dialog opening a `PathRow` pick was filed from closed or was replaced.
     FormClosed,
     /// The `PathRow` that filed it forgot its ticket.
@@ -351,6 +353,10 @@ impl WordApp {
     /// user's gesture, since the browser's picker needs its activation. Ignored while another
     /// dialog is open.
     pub(crate) fn ask_file(&mut self, req: PickRequest, after: AfterPick) -> Asked {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.windows.windowless_trial() {
+            self.supersede_for_guard_save_as(&after);
+        }
         if self.file_dialog_open() {
             log::debug!("file dialog already open; ignoring {req:?}");
             self.status(tl!("A file dialog is already open."));
@@ -411,6 +417,31 @@ impl WordApp {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         Asked::Pending
+    }
+
+    /// The Save As that a close or quit prompt's Save asks for, in the prompt's own window for its
+    /// own document, takes the place of a pick that window has queued but not launched (a quit
+    /// paused it). Nothing else is superseded: a launched or answered pick, a retired dialog and
+    /// another window's pick all stay, and the Save As is then Busy as before.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn supersede_for_guard_save_as(&mut self, after: &AfterPick) {
+        let AfterPick::SaveAs { after: AfterSave::Closing, document } = after else { return };
+        let window = self.windows.shown();
+        if !self.closing.as_ref().is_some_and(|c| c.window == window && c.document == *document) {
+            return;
+        }
+        let Some(at) = self.owned_picks.jobs.iter().position(|job| {
+            job.window == window
+                && job.document == *document
+                && job.ticket.is_none()
+                && job.answer.is_none()
+                && !matches!(job.after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
+        }) else {
+            return;
+        };
+        let job = self.owned_picks.jobs.remove(at);
+        let ctx = self.ctx.clone().unwrap_or_default();
+        self.cancel_owned_pick(&ctx, job, PickEnd::Superseded);
     }
 
     /// The live native window of an attached owner at `viewport`, from the desktop's lookup.
@@ -603,6 +634,10 @@ impl WordApp {
     /// close or quit prompt's Save asks for.
     #[cfg(not(target_arch = "wasm32"))]
     fn quit_pauses_launch(&self, after: &AfterPick) -> bool {
+        // Quit decided (a replay in this pump may have just set it): nothing launches any more.
+        if self.quit_requested {
+            return true;
+        }
         let quitting = self.owned_picks.deferred.contains(&ExitIntent::Quit)
             || self.closing.as_ref().is_some_and(|c| c.params.get("quit").and_then(Value::as_bool) == Some(true));
         quitting && !matches!(after, AfterPick::SaveAs { after: AfterSave::Closing, .. })
@@ -755,10 +790,17 @@ impl WordApp {
         {
             self.cancel_closing();
         }
+        if end == PickEnd::Superseded {
+            // Its row still waits for the pick: it learns it did not open.
+            if let AfterPick::Row(row) = job.after {
+                self.cancel_row_pick(job.window, job.document, row);
+            }
+            return;
+        }
         self.status(match end {
             PickEnd::Replaced => tl!("The Replace confirmation changed. Try saving again."),
             PickEnd::Changed => tl!("The document window for this file dialog changed. Try again."),
-            PickEnd::Gone => tl!("The document window for this Save As is no longer available."),
+            PickEnd::Gone | PickEnd::Superseded => tl!("The document window for this Save As is no longer available."),
             PickEnd::FormClosed => tl!("The dialog that asked for this file has closed."),
             // Its row let go of it; there is nothing to say.
             PickEnd::Forgotten => return,
