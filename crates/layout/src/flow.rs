@@ -3,7 +3,7 @@ use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
     FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect, late_floats,
-    place_late, place_objects,
+    place_late, place_objects, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
@@ -117,6 +117,11 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let path = [block as u32];
     if let Some(page) = pb.page() {
         push_para(&mut page.items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), (rect.x, rect.y), width, Edges::own(&pl, 0, pl.lines.len()));
+    }
+    // The body text after the frame wraps around it as its wrap mode says.
+    if let Some(area) = wrap_area(rect, &float, None) {
+        pb.framed.push(area.0);
+        pb.excl.push(area);
     }
     true
 }

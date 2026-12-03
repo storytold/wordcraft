@@ -237,6 +237,7 @@ fn new_page_builder<'p>(
         leading_floor: 0.0,
         early,
         seeded: 0,
+        framed: Vec::new(),
         settle,
         column_lines: None,
     }

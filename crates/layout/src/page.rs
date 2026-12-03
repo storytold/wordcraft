@@ -96,6 +96,9 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) early: &'a EarlyFloats,
     /// ... and how many of the current page's `excl` they are (its first ones).
     pub(crate) seeded: usize,
+    /// The wrap areas of the page-anchored body text frames on the current page. Text at the top
+    /// of a column that one of them reaches into gains room by moving on.
+    pub(crate) framed: Vec<Rect>,
     /// No layout pass follows for floats found above their anchors: each is kept clear of the
     /// text laid out before it ([`settle_early`]).
     pub(crate) settle: bool,
@@ -354,6 +357,7 @@ impl PageBuilder<'_> {
         let early = self.early;
         self.excl.extend(early.get(&self.pages.len()).into_iter().flatten().map(|(_, _, a)| a.clone()));
         self.seeded = self.excl.len();
+        self.framed.clear();
         self.float_tables.clear();
         if self.sect.line_numbers.as_ref().is_some_and(|l| l.restart == wordcraft_doc::section::LineNumberRestart::Page) {
             self.line_no = 0;
@@ -488,7 +492,12 @@ impl PageBuilder<'_> {
     /// section starting mid-page is at its top but not fresh: what doesn't fit there goes to the
     /// next page (#3907).
     pub(crate) fn fresh(&self) -> bool {
-        self.at_top() && self.top <= self.page_top + 0.01
+        self.at_top() && self.top <= self.page_top + 0.01 && !self.framed_here()
+    }
+    /// A page-anchored body text frame's wrap area reaches into the current column's text.
+    fn framed_here(&self) -> bool {
+        let (x0, x1) = (self.col_x(), self.col_x() + self.col_w());
+        self.framed.iter().any(|r| r.x < x1 && r.right() > x0 && r.y < self.bottom && r.bottom() > self.y)
     }
     /// Move to the next column or page.
     pub(crate) fn advance(&mut self, block: usize, body_top: f32) {
