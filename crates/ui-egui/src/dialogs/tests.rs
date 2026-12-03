@@ -2364,9 +2364,12 @@ fn modal_dialog_with_open_popup_does_not_shake_on_inside_click_but_shakes_on_out
 #[test]
 fn bare_fields_and_groups_draw_their_captions() {
     use egui::accesskit::Role;
-    for (dialog, captions) in
-        [("envelopes", &["Delivery address", "Return address", "Envelope size"][..]), ("dropCap", &["Position", "Lines to drop"][..])]
-    {
+    for (dialog, captions) in [
+        ("envelopes", &["Delivery address", "Return address", "Envelope size"][..]),
+        ("dropCap", &["Position", "Lines to drop"][..]),
+        ("mergeRecords", &["To:"][..]),
+        ("printRecords", &["To:"][..]),
+    ] {
         let mut h = app_harness(app_with("Lanterns"));
         h.state_mut().run("ui.dialog", json!({"name": dialog})).unwrap();
         h.run_steps(6);
