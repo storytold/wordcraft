@@ -427,6 +427,7 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
         }
         if let Some(n) = &ea {
             c.font_ea = Some(n.clone());
+            c.font_ea_theme = None;
         }
     })
 }
