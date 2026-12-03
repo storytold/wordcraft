@@ -3950,6 +3950,47 @@ fn several_dropped_images_are_all_inserted() {
     assert_eq!(object_count(&mut a), 2);
 }
 
+#[test]
+fn picture_files_dropped_over_the_page_follow_the_drop_point() {
+    use wordcraft_doc::{Document, Pos};
+
+    let document = Document::from_text("First paragraph\nSecond paragraph\nThird paragraph");
+    let mut a = app_over(Session::new(document), Arc::new(ScriptedFiles::new()));
+    let start = Pos::body(0, 0);
+    let destination = Pos::body(2, "Third ".len());
+    a.run("caret.set", json!({"pos": start})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    let caret = h.state_mut().session.layout().caret_on(&destination, 0).unwrap();
+    let point = canvas::page_to_screen(h.state_mut(), caret.page, caret.x, caret.top + caret.height * 0.5).unwrap();
+    let caret_drawn = |h: &egui_kittest::Harness<'_, WordApp>| {
+        h.output().shapes.iter().any(|shape| {
+            let egui::Shape::LineSegment { points: [start, end], .. } = &shape.shape else { return false };
+            (start.x - point.x).abs() < 1.0 && (end.x - point.x).abs() < 1.0 && start.y < point.y && end.y > point.y
+        })
+    };
+    assert!(!caret_drawn(&h));
+    let picture = egui::HoveredFile { path: Some("picture.png".into()), ..Default::default() };
+    h.state_mut().preview_file_drop(Some(point), &[picture]);
+    h.run_steps(1);
+    assert_eq!(h.state().session.sel.focus, start, "hover leaves the editing caret in place");
+    assert!(caret_drawn(&h), "hover draws a drop caret at the destination");
+    h.state_mut().preview_file_drop(None, &[]);
+    h.run_steps(1);
+    assert!(!caret_drawn(&h), "a cancelled drag clears the drop caret");
+
+    h.state_mut().open_dropped_at(
+        &[dropped_bytes("first.png", png_bytes([200, 30, 30, 255])), dropped_bytes("second.png", png_bytes([30, 200, 30, 255]))],
+        Some(point),
+    );
+
+    let doc = &h.state().session.doc;
+    assert!(doc.para_at(&start).unwrap().objects.is_empty());
+    let paragraph = doc.para_at(&destination).unwrap();
+    assert_eq!(paragraph.objects.len(), 2);
+    assert!(paragraph.text.starts_with("Third \u{fffc}\u{fffc}paragraph"), "{}", paragraph.text);
+}
+
 /// With a Drawing Canvas selected, every image of the drop goes into it (#1592).
 #[test]
 fn several_dropped_images_all_join_a_selected_canvas() {

@@ -717,7 +717,7 @@ impl WordApp {
         let Some(intake) = self.services.intake.as_ref() else { return };
         for item in intake.take() {
             match item {
-                Intake::Dropped { files } => self.open_dropped(&files),
+                Intake::Dropped { files } => self.open_dropped_at(&files, None),
                 Intake::Open(paths) | Intake::OpenFor { paths, .. } => {
                     for p in paths {
                         // A path that is not Unicode cannot be passed on as text: skipped.
@@ -746,16 +746,31 @@ impl WordApp {
         }
     }
 
-    /// Route files dropped on the window, in drop order: the one place the drop rules live. A drop
-    /// behind a modal dialog does nothing, since it would insert a picture or open a document
-    /// under it. Every drop target routes by file kind, so `_target` does not change the routing.
-    pub(crate) fn open_dropped(&mut self, files: &[DroppedFile]) {
+    /// Show a transient insertion caret for native picture drags. Hover does not move the selection.
+    pub fn preview_file_drop(&mut self, point: Option<egui::Pos2>, files: &[egui::HoveredFile]) {
+        self.canvas.picture_drop_hover =
+            point.filter(|_| files.iter().any(|file| file.path.as_ref().is_some_and(|path| file_dialogs::is_picture_name(&path.to_string_lossy()))));
+    }
+
+    /// Route files dropped on the window, in drop order. A native drop on the page uses its
+    /// screen point for the first picture. Other drops keep their existing routing.
+    pub fn open_dropped_at(&mut self, files: &[DroppedFile], point: Option<egui::Pos2>) {
+        self.canvas.picture_drop_hover = None;
         if self.modal_open() {
             return;
         }
+        let document = self.session.document_id();
+        let mut target = point.and_then(|point| {
+            let layout = self.session.layout();
+            let shown = &self.canvas.shown;
+            crate::canvas::picture_drop_target(self, &layout, &shown.pages, shown.view, point)
+        });
         let mut placed_picture = false;
         for file in files {
-            if self.open_dropped_file(file, &mut placed_picture).is_ok() {
+            if self.session.document_id() != document {
+                target = None;
+            }
+            if self.open_dropped_file(file, &mut placed_picture, &mut target).is_ok() {
                 self.ui.backstage = false;
             }
         }
@@ -763,7 +778,12 @@ impl WordApp {
 
     /// Route one dropped file by its kind: picture, recipient list, spreadsheet, font, else a
     /// document. A file with bytes (the web) is passed as data; one with a path is read from it.
-    fn open_dropped_file(&mut self, file: &DroppedFile, placed_picture: &mut bool) -> Result<Value, String> {
+    fn open_dropped_file(
+        &mut self,
+        file: &DroppedFile,
+        placed_picture: &mut bool,
+        target: &mut Option<(wordcraft_doc::Pos, usize)>,
+    ) -> Result<Value, String> {
         let name = file.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| file.name.clone());
         let lower = name.to_ascii_lowercase();
         let data = file.bytes.as_ref().map(|b| wordcraft_engine::cmd::insert::base64_encode(b.as_ref()));
@@ -792,11 +812,30 @@ impl WordApp {
                 None => self.load_recipients(json!({"path": name})),
             }
         } else if img {
+            let previous = if let Some((pos, page)) = target.as_ref() {
+                let previous = (self.session.sel.clone(), self.session.page_hint);
+                if let Err(error) = self.run_keep_view("caret.set", json!({"pos": pos})) {
+                    self.report_open_failure(&name, &error);
+                    return Err(error);
+                }
+                self.session.page_hint = *page;
+                Some(previous)
+            } else {
+                None
+            };
             self.caret_after_placed_picture(*placed_picture);
             let r = match &data {
                 Some(d) => self.insert_or_change_picture(json!({"data": d})),
                 None => self.run("insert.picture", json!({"path": name})),
             };
+            match (&r, previous) {
+                (Ok(_), _) => *target = None,
+                (Err(_), Some((selection, page))) => {
+                    self.session.set_selection(selection);
+                    self.session.page_hint = page;
+                }
+                _ => {}
+            }
             *placed_picture = Self::placed_in_text(&r);
             r
         } else if data.is_some() {

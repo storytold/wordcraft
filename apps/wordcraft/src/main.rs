@@ -63,6 +63,8 @@ struct App {
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
     /// queue the OS's requests are read from.
     drops: IntakeSender,
+    /// The positioned drop gathered by the input hook for this frame, applied in logic.
+    positioned_drop: Option<(u64, egui::Pos2, Vec<DroppedFile>)>,
     /// The settings store the app saves through; flushed once the app is done.
     settings: SharedSettings<Prefs>,
     /// The print spool, a handle on the one in the app's services: jobs being sent finish first.
@@ -87,6 +89,10 @@ impl App {
     /// path. Without `frame` (a test over no window) the dialogs have no parent window.
     fn logic_pass(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.app.logic(ctx);
+        if let Some((document, point, files)) = self.positioned_drop.take() {
+            let point = (self.app.session.document_id() == document).then_some(point);
+            self.app.open_dropped_at(&files, point);
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
@@ -135,9 +141,14 @@ impl eframe::App for App {
     /// runtime the input the app gives back, before any pass of the frame runs.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Once per frame, before any pass; the files stay in `raw` for the runtime's own reading.
+        self.app.preview_file_drop(raw.file_drag_pos, &raw.hovered_files);
         let files = dropped_files(raw);
         if !files.is_empty() {
-            self.drops.dropped(files);
+            if let Some(point) = raw.file_drag_pos {
+                self.positioned_drop = Some((self.app.session.document_id(), point, files));
+            } else {
+                self.drops.dropped(files);
+            }
         }
         self.before_input(ctx);
     }
@@ -837,6 +848,7 @@ fn main() -> eframe::Result {
                 app,
                 panels,
                 drops,
+                positioned_drop: None,
                 settings,
                 spool,
                 control: control_server,
@@ -1057,6 +1069,7 @@ mod smoke {
                     app,
                     panels,
                     drops,
+                    positioned_drop: None,
                     settings,
                     spool,
                     control: None,
