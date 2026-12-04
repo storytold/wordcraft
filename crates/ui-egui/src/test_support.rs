@@ -26,7 +26,6 @@ pub(crate) fn install_with(ctx: &egui::Context, spec: InstallSpec) {
     if let Err(error) = craft::ui::shell::embed::install(ctx, spec, &crate::ui_fonts(crate::i18n::Lang::EN)) {
         panic!("the craft runtime installs on a fresh test context: {error}");
     }
-    crate::theme::install_legacy_fonts(ctx);
 }
 
 /// Hands the runtime the app's input before a pass, as eframe's raw-input hook does: the command catalog, each
@@ -69,4 +68,11 @@ pub(crate) fn cjk_stand_in(ctx: &egui::Context) {
             advance_px: req.font_size_px.max(1.0),
         })
     }));
+}
+
+/// Installs the old interface fonts (`medium`, `semibold` families) after [`install`], for the widgets that predate the
+/// framework's type roles (the chat panel and a live session's title bar). The craft fonts' fallbacks are replaced, so
+/// a test that draws scripts outside Inter should not use it.
+pub fn install_legacy_fonts(ctx: &egui::Context) {
+    crate::theme::install_legacy_fonts(ctx);
 }
