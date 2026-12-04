@@ -1199,6 +1199,8 @@ fn input_dialog_insert(id: &str, params: &Value) -> Option<&'static str> {
         "insert.bookmark" | "insert.deleteBookmark" if !has_value(params, "name") => Some("bookmark"),
         "format.enclose" if params.get("shape").is_none() => Some("enclose"),
         "insert.crossReference" if !has_value(params, "target") => Some("crossReference"),
+        // Signature Line from the ribbon asks for the signer's name and title (scripts give them or get a bare line).
+        "insert.signatureLine" if no_settings(params) => Some("signatureLine"),
         _ => None,
     }
 }

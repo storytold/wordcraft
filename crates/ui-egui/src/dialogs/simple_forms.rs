@@ -1,4 +1,5 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
+//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
+//! Signature Line.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
 
@@ -29,6 +30,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
             Some(open_field_code(app, &ctx, parent, Some(field.instr.clone())))
         }
         "tableCellMargins" => open_cell_margins(app, &ctx, parent),
+        "signatureLine" => Some(open_signature_line(app, &ctx, parent)),
         _ => None,
     }
 }
@@ -124,6 +126,31 @@ fn settle_watermark(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         let text = result.fields.text("text").unwrap_or_default().to_string();
         let diagonal = result.fields.text("layout") != Some("horizontal");
         app.run("design.watermark", json!({"text": text, "diagonal": diagonal})).map(|_| ())
+    })
+}
+
+/// Insert › Signature Line: the name and title printed under the line. `insert.signatureLine` takes nothing more, so
+/// the dialog asks for nothing more: WordCraft does not sign documents.
+fn open_signature_line(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> DialogId {
+    let fields = DialogFields::from_pairs([("signer", ""), ("title", "")]);
+    let dialog = HostedParamDialog::new(ctx, "signatureLine", fields, |fields| {
+        let params = vec![
+            Param::new("signer", tl!("Signer's name").to_string(), ParamKind::text("")).max_chars(200).field_chars(38),
+            Param::new("title", tl!("Signer's title").to_string(), ParamKind::text("")).max_chars(200).field_chars(38),
+        ];
+        ParamDialog::command("signatureLine", tl!("Signature Line").to_string(), params)
+            .ok_label(Label::from(tl!("Insert")))
+            .values(Bind::bound(fields))
+            .alt_resets(false)
+    });
+    open_hosted(app, parent, dialog, settle_signature_line)
+}
+
+fn settle_signature_line(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    settle_with(app, id, |app, result| {
+        let signer = result.fields.text("signer").unwrap_or_default().trim().to_string();
+        let title = result.fields.text("title").unwrap_or_default().trim().to_string();
+        app.run("insert.signatureLine", json!({"signer": signer, "title": title})).map(|_| ())
     })
 }
 
