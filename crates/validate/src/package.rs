@@ -793,14 +793,13 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
     // bounded by the entry budget, exactly as the entry loop is.
     let Some(dir) = dir else {
         // The selection helper has already distinguished unparsed from disputed bytes in
-        // its note. Neither path ran duplicate checking, so neither may claim a clean PASS.
+        // its note. Neither path ran version-needed or duplicate checking, so neither may
+        // claim a clean PASS.
         acc.set_incomplete();
         return (HashSet::new(), false);
     };
+    acc.ran("PKG-ZIP-VERSION-NEEDED");
     if let Some((index, header, version)) = dir.malformed_version {
-        // This positive-evidence check records execution when the malformed field is present,
-        // preserving existing serialized reports for archives without the defect.
-        acc.ran("PKG-ZIP-VERSION-NEEDED");
         let part = dir.decoded_names.get(index).cloned();
         if version == OBSERVED_BAD_ZIP_VERSION_NEEDED {
             acc.add_graded(

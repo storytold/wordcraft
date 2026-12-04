@@ -24,6 +24,7 @@ const DS_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custo
 /// `COMMENTEX-LINK` and `DML-COORDINATE` require their respective input markup.
 const ALL_CHECKS: &[&str] = &[
     "PKG-NOT-ZIP",
+    "PKG-ZIP-VERSION-NEEDED",
     "PKG-DUP-ENTRY",
     "PKG-CASE-COLLISION",
     "PKG-NO-CONTENT-TYPES",
@@ -247,9 +248,11 @@ fn pkg_zip_version_needed_cure_and_near_misses_preserve_the_report() {
     let original = Doc::minimal().build();
     let expected = validate_bytes(&original);
     assert_eq!(expected.verdict, Verdict::Pass);
+    assert!(expected.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"));
     let broken = zip_versions(original, |_| (0x0314, 0x0314, 0x0314));
     let broken_report = validate_bytes(&broken);
     assert_eq!(broken_report.verdict, Verdict::Fail);
+    assert!(broken_report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"));
     let finding = assert_finding(&broken_report, "PKG-ZIP-VERSION-NEEDED", Some("[Content_Types].xml"));
     assert_eq!(finding.severity, Severity::Error);
     assert_eq!(finding.evidence, Evidence::Observed);
@@ -519,6 +522,11 @@ fn unparseable_central_directory_is_incomplete() {
     bytes.extend_from_slice(&Doc::minimal().build());
     let report = validate_bytes(&bytes);
     assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
+    assert!(
+        !report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"),
+        "skipped version scan must not record PKG-ZIP-VERSION-NEEDED: {:?}",
+        report.checks_run
+    );
     assert!(
         report.coverage_notes.iter().any(|n| n.contains("central directory could not be parsed")),
         "the coverage note must say duplicate checking did not run: {:?}",

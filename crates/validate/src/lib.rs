@@ -188,8 +188,7 @@ pub struct Report {
     /// Informational notes about skipped checks and observations from completed checks,
     /// such as unattached custom XML schemas.
     pub coverage_notes: Vec<String>,
-    /// Rules recorded as executed, in the documented order. The ZIP version-needed
-    /// check is recorded only when it observes a malformed field.
+    /// Every rule id that executed, in the documented order.
     pub checks_run: Vec<&'static str>,
 }
 
