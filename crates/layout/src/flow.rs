@@ -10,8 +10,8 @@ use super::page::{PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
-    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
-    ViewMode, outline, para,
+    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
+    outline, para,
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
@@ -1312,6 +1312,7 @@ mod tests {
     use wordcraft_doc::Pos;
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
+    use wordcraft_geom::Rect;
 
     #[test]
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {
