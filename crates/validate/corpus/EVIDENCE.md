@@ -592,22 +592,26 @@ and unit-qualified coordinate measures are preserved.
 
 ## Nested structured document tags (`STRUCT-SDT-NESTED`, issue #8234)
 
-**Consumers:** Word for Windows (census and targeted MCE/story-part probe batches, 2026-12-04) and Word for Mac (recovery class / refusal).
+**Consumers & dates:**
+- **Word for Windows (primary `Observed` oracle, 2026-12-04):** targeted MCE and story-part probe batches `P0`–`P6`/`P5b` (09:54–10:05 UTC) and `Q0`–`Q4`/`Q1s`–`Q4s` (11:44–12:03 UTC) on the Azure Windows Word COM oracle (`OracleProbe` / `word-com-probe2.ps1`; binary open verdict: opened clean vs failed with HRESULT `0x800A16A0`, "The file appears to be corrupted"; sentinel `CONTROL.docx` opened clean in every session; every refusal reproduced across two fresh Word instances), plus the initial 2026-11-30 Windows census refusal on corpus document `ff29101e6e25`.
+- **Word for Mac (initial dissection only, 2026-11-30):** initial dissection of corpus document `ff29101e6e25` (prompted recovery — refusal side under the binary-open ruling; cured variants opened clean) and minimal synthetic run-level nested vs single SDT probes (refused nested, opened single). The exact Word for Mac build number, open-path harness details, and standalone synthetic fixture identifiers/hashes from the 2026-11-30 initial run were not preserved in the probe archive, and **Word for Mac and Word for the web were not run** on the 2026-12-04 P/Q probe batches.
 
-### Measured shapes (initial probes and controls)
+Under the `Observed` evidence contract (`crates/validate/src/lib.rs`, `Evidence::Observed`) and the union rule above, refusal on one named Word oracle with fixture, date, and open path recorded establishes `Error` / `Observed` without claiming another consumer's behaviour; `STRUCT-SDT-NESTED`'s `Observed` grade rests on the dated, fixture- and open-path-recorded Word for Windows runs (`2026-12-04`, plus the 2026-11-30 `ff29101e6e25` dissection), and no Mac or web outcome is claimed for the P/Q matrix.
+
+### Measured shapes (initial dissection probes and controls, 2026-11-30)
 
 | Probe | Shape | Outcome |
 | --- | --- | --- |
-| Corpus defect | Two plain-text placeholder `w:sdt` elements (run-level), inner `w:sdt` directly inside outer `w:sdt`'s `w:sdtContent` | Word for Windows refused; Word for Mac prompted recovery (refusal side under the binary-open ruling) |
-| Cured corpus variants | Both SDTs removed, or either SDT kept alone (including with negative `w:id`) | Opened clean |
-| Minimal synthetic nested SDT | One run-level `w:sdt` directly inside another run-level `w:sdt`'s `w:sdtContent` in the clean control | Word for Mac refused |
-| Minimal synthetic single SDT | One single run-level `w:sdt` in the clean control | Opened clean |
+| Corpus defect (`ff29101e6e25`) | Two plain-text placeholder `w:sdt` elements (run-level), inner `w:sdt` directly inside outer `w:sdt`'s `w:sdtContent` | Word for Windows refused (census); Word for Mac prompted recovery (refusal side under the binary-open ruling) |
+| Cured corpus variants (from `ff29101e6e25`) | Both SDTs removed, or either SDT kept alone (including with negative `w:id`) | Opened clean |
+| Minimal synthetic nested SDT (unarchived Mac build/open path) | One run-level `w:sdt` directly inside another run-level `w:sdt`'s `w:sdtContent` in the clean control | Word for Mac refused |
+| Minimal synthetic single SDT (unarchived Mac build/open path) | One single run-level `w:sdt` in the clean control | Opened clean |
 
 Negative `w:id` values were exonerated.
 
-### Windows Word probe batches (MCE branches and story parts, issue #8234)
+### Windows Word probe batches (MCE branches and story parts, 2026-12-04, issue #8234)
 
-Direct run-level nested SDT pair (each `w:sdt` with `w:alias` and `w:text` in `w:sdtPr`, inner `w:sdt` directly inside outer `w:sdtContent`). Every refusal was reproduced across two fresh Windows Word instances (HRESULT `0x800A16A0`, "The file appears to be corrupted"); every story part's single-SDT control opened clean on the identical package scaffolding.
+Run **2026-12-04** on the Azure Windows Word COM oracle (`OracleProbe` / `word-com-probe2.ps1`; P-batch 09:54–10:05 UTC, Q-batch 11:44–12:03 UTC; Word for Mac and Word for the web were not run). Shape under test: direct run-level nested SDT pair (each `w:sdt` with `w:alias` and `w:text` in `w:sdtPr`, inner `w:sdt` directly inside outer `w:sdtContent`). Every refusal was reproduced across two fresh Windows Word instances (HRESULT `0x800A16A0`, "The file appears to be corrupted") with sentinel `CONTROL.docx` opening clean in every session; every story part's single-SDT control opened clean on the identical package scaffolding.
 
 | Fixture | Context | Outcome (Word for Windows) |
 | --- | --- | --- |
@@ -629,17 +633,17 @@ Direct run-level nested SDT pair (each `w:sdt` with `w:alias` and `w:text` in `w
 | `Q4` | Direct run-level nested SDT pair in comments (`word/comments.xml`, comment range referenced from body with `comments` relationship) | Refused (2 fresh sessions) |
 | `Q4s` | Comments validity control (single run-level `w:sdt` in `word/comments.xml`) | Opened clean |
 
-### Story-part coverage summary (direct run-level pair)
+### Story-part coverage summary (direct run-level pair, Word for Windows)
 
-| Story part | Pair probe | Single-SDT control | Direct run-level pair outcome |
+| Story part | Pair probe | Single-SDT control | Direct run-level pair outcome (Word for Windows) |
 | --- | --- | --- | --- |
-| Main document (`word/document.xml`) | Corpus defect / minimal synthetic | Cured corpus / minimal synthetic / `P0` / `Q0` | **Refused** |
-| Header (`word/header1.xml`) | `P4` | Clean body + `P0` | **Refused** (2 fresh sessions) |
-| Glossary (`word/glossary/document.xml`) | `P5` | `P5b` (opened clean) | **Refused** (2 fresh sessions) |
-| Footer (`word/footer1.xml`) | `Q1` | `Q1s` (opened clean) | **Refused** (2 fresh sessions) |
-| Footnotes (`word/footnotes.xml`) | `Q2` | `Q2s` (opened clean) | **Refused** (2 fresh sessions) |
-| Endnotes (`word/endnotes.xml`) | `Q3` | `Q3s` (opened clean) | **Refused** (2 fresh sessions) |
-| Comments (`word/comments.xml`) | `Q4` | `Q4s` (opened clean) | **Refused** (2 fresh sessions) |
+| Main document (`word/document.xml`) | `ff29101e6e25` (2026-11-30 census; Mac recovery prompt); selected-MCE `P1`, `P2` (2026-12-04 COM oracle) | Cured `ff29101e6e25` / `P0` / `Q0` | **Refused** (2 fresh sessions on `P1`/`P2`) |
+| Header (`word/header1.xml`) | `P4` (2026-12-04) | Clean body + `P0` | **Refused** (2 fresh sessions) |
+| Glossary (`word/glossary/document.xml`) | `P5` (2026-12-04) | `P5b` (opened clean) | **Refused** (2 fresh sessions) |
+| Footer (`word/footer1.xml`) | `Q1` (2026-12-04) | `Q1s` (opened clean) | **Refused** (2 fresh sessions) |
+| Footnotes (`word/footnotes.xml`) | `Q2` (2026-12-04) | `Q2s` (opened clean) | **Refused** (2 fresh sessions) |
+| Endnotes (`word/endnotes.xml`) | `Q3` (2026-12-04) | `Q3s` (opened clean) | **Refused** (2 fresh sessions) |
+| Comments (`word/comments.xml`) | `Q4` (2026-12-04) | `Q4s` (opened clean) | **Refused** (2 fresh sessions) |
 
 ### Counter-case bounding the rule (#5811 parity record)
 
@@ -647,7 +651,7 @@ The in-repo #5811 repeating-section parity record (`crates/docx/tests/it/nested_
 
 ### Grading and scope
 
-- **Measured (`Error` / `Observed`):** direct run-level nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) where the outer `w:sdt` sits in run-level (inline, inside `w:p`) context, neither control is a repeating-section control, and any enclosing `mc:AlternateContent` branch is definitively selected — measured refused across all seven relationship-reachable story parts (main document corpus/synthetic probes with controls `P0`/`Q0`, header `P4`, glossary `P5` with control `P5b`, footer `Q1` with control `Q1s`, footnotes `Q2` with control `Q2s`, endnotes `Q3` with control `Q3s`, and comments `Q4` with control `Q4s`) and in selected MCE branches (selected `mc:Choice` `P1` and sole `mc:Fallback` `P2`).
+- **Measured (`Error` / `Observed`, Word for Windows):** direct run-level nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) where the outer `w:sdt` sits in run-level (inline, inside `w:p`) context, neither control is a repeating-section control, and any enclosing `mc:AlternateContent` branch is definitively selected — measured refused on Word for Windows across all seven relationship-reachable story parts (main document `ff29101e6e25` on 2026-11-30 plus 2026-12-04 COM oracle controls `P0`/`Q0` and selected-MCE probes `P1`/`P2`, header `P4`, glossary `P5` with control `P5b`, footer `Q1` with control `Q1s`, footnotes `Q2` with control `Q2s`, endnotes `Q3` with control `Q3s`, and comments `Q4` with control `Q4s`) and in selected MCE branches (selected `mc:Choice` `P1` and sole `mc:Fallback` `P2`). Word for Mac and Word for the web were not run on the 2026-12-04 P/Q matrix.
 - **Consumed-only scoping guard (local to `STRUCT-SDT-NESTED`):** `STRUCT-SDT-NESTED` only scans story parts that are relationship-reachable (`pkg.reachable`, targeted by a relationship from `_rels/.rels` or transitively from a consumed part's `.rels`), so an orphan header/story part declared only by a `[Content_Types].xml` override with no relationship targeting it produces no finding and no `Fail`. This reachability guard is local to `STRUCT-SDT-NESTED`; the shared story-role classifier's content-type-only fallback (`story_roles` in `crates/validate/src/lib.rs`) is filed separately so other checks are not disturbed in this change.
 - **EXPEDIENT INTERIM (`Warning` / `MsDocumented`, measurement owed):** direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element, non-repeating-section) in a relationship-reachable story part where the outer `w:sdt` is block-level (body, table row, table cell, text box, or glossary `w:docPartBody` shapes). Desktop Word behaviour on non-repeating direct block-level SDT nesting has not yet been measured; measurement is owed before promoting or removing this interim warning.
 - **No finding:** indirect ancestry reached through any intervening element (`w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.), repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, which explicitly break the chain), non-story parts (such as unreferenced `application/xml` payload members), relationship-unreachable orphan parts, and definitively unselected `mc:AlternateContent` branches (confirmed by `P6`).
