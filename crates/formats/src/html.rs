@@ -968,7 +968,8 @@ impl<'r> Builder<'r> {
             }
             "img" => {
                 let alt = attr(attrs, "alt").unwrap_or("").to_string();
-                let dim = |k: &str| attr(attrs, k).and_then(css_len_pt);
+                // A percentage attribute is relative to the container; keep the natural size.
+                let dim = |k: &str| attr(attrs, k).filter(|v| !v.trim().ends_with('%')).and_then(css_len_pt);
                 let mut w = dim("width");
                 let mut h = dim("height");
                 if let Some(st) = attr(attrs, "style") {
@@ -1819,5 +1820,16 @@ mod tests {
         } else {
             panic!("expected para");
         }
+    }
+
+    #[test]
+    fn img_percent_width_attribute_keeps_natural_size() {
+        // A 1x1 px picture: its natural size is 1 pt; `width="100%"` must not make it 12 pt wide.
+        let html = r#"<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNiAAAABgADNjd8qAAAAABJRU5ErkJggg==" width="100%">"#;
+        let flow = parse(html);
+        let FBlock::Para(p) = &flow.blocks[0] else { panic!("expected para") };
+        let Inline::Image(img) = &p.inlines[0] else { panic!("expected image") };
+        assert_ne!(img.w, 12.0);
+        assert_eq!((img.w, img.h), (1.0, 1.0));
     }
 }
