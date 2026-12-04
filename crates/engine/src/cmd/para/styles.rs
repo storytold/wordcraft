@@ -190,9 +190,8 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
-    let chr: Option<CharProps> = v.get("chr").map(|c| serde_json::from_value(c.clone())).transpose().map_err(|e| CmdError::Params(e.to_string()))?;
-    let para: Option<ParaProps> =
-        v.get("para").map(|c| serde_json::from_value(c.clone())).transpose().map_err(|e| CmdError::Params(e.to_string()))?;
+    let chr: Option<CharProps> = p::props(v, "chr")?;
+    let para: Option<ParaProps> = p::props(v, "para")?;
     let next = p::str(v, "next").map(str::to_string);
     let name = p::str(v, "name").map(str::to_string);
     let d = &s.doc.styles.default_chr;
