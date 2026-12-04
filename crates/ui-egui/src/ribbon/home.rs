@@ -19,6 +19,7 @@ use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
 
+use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
 
@@ -90,7 +91,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         .natural_height(true)
         .show_items(ui, &source, &mut |c, _| {
             let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c))
+            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
         });
     for event in &out.response.events {
         if let CollectionEvent::Activate(c) = event {

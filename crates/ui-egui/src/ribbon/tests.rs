@@ -1540,6 +1540,9 @@ fn a_combo_field_reached_with_tab_shows_its_hint_after_a_delay() {
 fn symbol_menu_cells_are_compact_and_the_tooltip_names_the_character() {
     let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
     let mut h = tab_harness(app, "Insert");
+    // Without the optional font pack the menu's check mark (✓) is a tofu glyph; this test is
+    // about the tooltip, not glyph coverage.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
     click_button(&mut h, "Symbol");
     let cell_y = |h: &Harness| h.get_by_label("\u{A9}").rect().min.y;
     let cell = h.get_by_label("\u{A9}").rect();
@@ -1552,6 +1555,37 @@ fn symbol_menu_cells_are_compact_and_the_tooltip_names_the_character() {
     // A screen reader gets the name without hovering: the tile's label is the glyph, its description the name.
     let desc = h.get_by_label("\u{A9}").accesskit_node().description().map(|d| d.to_string()).unwrap_or_default();
     assert!(desc.contains("COPYRIGHT SIGN"), "the tile's accessible description names the character, got {desc:?}");
+}
+
+/// #7999: the ➢ tile paints a shape, so its explicit tip must name the character in words, not
+/// ask an interface font for a glyph it may not have.
+#[test]
+fn bullet_tiles_name_the_character_in_the_tip() {
+    use egui::accesskit::Role;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    // #7997 still paints the other bullets as text; Tofu keeps this test on the ➢ tip.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+
+    // The split button has two button nodes: the command part and the arrow part.
+    h.query_all(By::new().role(Role::Button).label("Bullets options")).next().expect("Bullets split-button menu arrow").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.get_by_role_and_label(Role::ListBox, "Bullet Library");
+
+    let at = h.query_all(By::new().role(Role::ListItem).label("➢")).next().expect("the ➢ bullet tile").rect().center();
+    h.hover_at(at);
+    crate::test_harness::frames(&mut h, 40);
+
+    assert!(h.query_by_label_contains("U+27A2").is_some(), "the arrowhead's tip names its code point, not the bare character");
+    let desc = {
+        let tile = h.query_all(By::new().role(Role::ListItem).label("➢")).next().expect("the ➢ bullet tile");
+        tile.accesskit_node().description().map(|d| d.to_string()).unwrap_or_default()
+    };
+    assert!(desc.contains("U+27A2") && desc.contains("Dingbats"), "the tile's accessible description names the character: {desc:?}");
+
+    let tip = super::insert::symbol_tip("➢", "");
+    assert!(tip.contains("U+27A2") && tip.contains("Dingbats"), "{tip}");
 }
 
 /// Characters outside the common list still say what they are: code point and block.
