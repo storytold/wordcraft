@@ -107,14 +107,13 @@ async fn send(actions: Vec<Json>) -> Result<Json, OfficeError> {
     let reply = JsFuture::from(answer).await.map_err(|_| OfficeError::new("GeneralException", "the request was dropped"))?;
     let text = reply.as_string().unwrap_or_default();
     let reply: Json = serde_json::from_str(&text).map_err(|e| OfficeError::new("GeneralException", format!("the host's answer isn't JSON: {e}")))?;
-    if reply.get("timeout").and_then(Json::as_bool).unwrap_or(false) {
-        return Err(OfficeError::new("Timeout", "the document host didn't answer the add-in's sync"));
-    }
-    Ok(reply)
+    crate::core::sync_answer(reply)
 }
 
 /// Schedules the waiting sync to give up after [`SYNC_TIMEOUT_MS`]: it is resolved with
-/// `{"timeout": true}`, and a late answer finds nothing waiting and is ignored.
+/// `{"timeout": true}`, and a late answer finds nothing waiting and is ignored — the add-in's
+/// sync failed with an **unknown outcome** (see [`crate::core::sync_answer`]), which is not a
+/// refusal of the batch: the host may still have committed it after this timer fired.
 ///
 /// One shared callback listens (`setTimeout(fn, ms, id)` hands it the id), so a pane that syncs
 /// often doesn't create a Rust closure per sync.

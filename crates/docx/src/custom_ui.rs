@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use wordcraft_doc::ribbon::MAX_RIBBON_ITEMS;
 use wordcraft_doc::{Document, Ribbon, RibbonButton, RibbonGroup, RibbonTab};
 
-use craft_xml::{Canonical, El, Options, esc};
+use craft_xml::{Canonical, El, Options, esc_attr};
 
 /// The Office 2010 custom UI namespace (written), and the Office 2007 one (read).
 pub const NS_CUSTOM_UI14: &str = "http://schemas.microsoft.com/office/2009/07/customui";
@@ -27,7 +27,14 @@ pub fn is_ribbon_rel(kind: &str) -> bool {
 
 /// Whether the part is the Office 2010 flavour (preferred when a file holds both).
 pub fn is_v14(bytes: &[u8]) -> bool {
-    bytes.windows(b"2009/07/customui".len()).any(|w| w == b"2009/07/customui")
+    // The URI as the file's own bytes: the UTF-8 part, and the preference stays what it was.
+    if bytes.windows(b"2009/07/customui".len()).any(|w| w == b"2009/07/customui") {
+        return true;
+    }
+    // A part the reader has to decode (UTF-16 and the rest): ask the root's namespace, which the
+    // reader resolves whatever encoding the part is written in (#8297).
+    const NS: &[(&str, &str)] = &[("v14", NS_CUSTOM_UI14), ("v12", NS_CUSTOM_UI12)];
+    Options::canonical(&Canonical::new(NS)).parse(bytes).is_ok_and(|root| root.name == "v14:customUI")
 }
 
 fn parse(bytes: &[u8]) -> Option<El> {
@@ -192,29 +199,29 @@ pub fn write(r: &Ribbon) -> String {
     for t in &r.tabs {
         match &t.builtin {
             Some(mso) => {
-                let _ = write!(x, "<tab idMso=\"{}\"", esc(mso));
+                let _ = write!(x, "<tab idMso=\"{}\"", esc_attr(mso));
             }
             None => {
-                let _ = write!(x, "<tab id=\"{}\"", esc(&t.id));
+                let _ = write!(x, "<tab id=\"{}\"", esc_attr(&t.id));
             }
         }
         if !t.label.is_empty() {
-            let _ = write!(x, " label=\"{}\"", esc(&t.label));
+            let _ = write!(x, " label=\"{}\"", esc_attr(&t.label));
         }
         x.push('>');
         for g in &t.groups {
-            let _ = write!(x, "<group id=\"{}\" label=\"{}\">", esc(&g.id), esc(&g.label));
+            let _ = write!(x, "<group id=\"{}\" label=\"{}\">", esc_attr(&g.id), esc_attr(&g.label));
             for b in &g.buttons {
-                let _ = write!(x, "<button id=\"{}\" label=\"{}\"", esc(&b.id), esc(&b.label));
+                let _ = write!(x, "<button id=\"{}\" label=\"{}\"", esc_attr(&b.id), esc_attr(&b.label));
                 if b.large {
                     x.push_str(" size=\"large\"");
                 }
                 for (k, v) in [("imageMso", &b.image), ("screentip", &b.screentip), ("supertip", &b.supertip), ("tag", &b.tag)] {
                     if let Some(v) = v {
-                        let _ = write!(x, " {k}=\"{}\"", esc(v));
+                        let _ = write!(x, " {k}=\"{}\"", esc_attr(v));
                     }
                 }
-                let _ = write!(x, " onAction=\"{}\"/>", esc(&b.on_action));
+                let _ = write!(x, " onAction=\"{}\"/>", esc_attr(&b.on_action));
             }
             x.push_str("</group>");
         }

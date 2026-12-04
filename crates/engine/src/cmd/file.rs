@@ -427,7 +427,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // Whoever asked agreed to replace the name they gave, not the macro-enabled one: another
     // file already there under that name is left alone. This comes before the password is
     // taken, so a refused save leaves the password as it was.
-    if renamed.is_some() && s.path.as_deref() != Some(path.as_path()) && crate::io::is_regular_file(&path).is_some() {
+    // The current path is allowed only for an ordinary save that adopts it: a copy redirected
+    // onto the document's own file would overwrite the file it copies (#8297).
+    if renamed.is_some() && (as_copy || s.path.as_deref() != Some(path.as_path())) && crate::io::is_regular_file(&path).is_some() {
         return Err(CmdError::Failed(format!(
             "this document has macros, so it is saved as {}, and a file with that name already exists: choose another name",
             path.display()

@@ -125,7 +125,9 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
     }
     if close {
         app.canvas.focus_pending = true;
-    } else {
+    } else if app.dialog.is_none() {
+        // A command that opened its own dialog (Add-ins › Run, an add-in's follow-up) owns the
+        // slot now; putting AddIns back would discard it (#8297).
         app.dialog = Some(d);
     }
 }

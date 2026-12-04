@@ -484,6 +484,21 @@ fn version(v: &str) -> (u32, u32) {
     (parts.next().unwrap_or(1), parts.next().unwrap_or(0))
 }
 
+/// One sync's answer: the host's results, or the error the host reported for the batch. A reply
+/// that is only `{"timeout": true}` — the timer gave up before the host answered — is neither: the
+/// outcome is **unknown**, not a refusal. The host may still have committed the batch after the
+/// timer fired, so a timeout never means the edit was rejected or rolled back; a rejected edit is
+/// the host's own error, which comes back here as it stands.
+pub fn sync_answer(reply: Json) -> Result<Json, OfficeError> {
+    if reply.get("timeout").and_then(Json::as_bool).unwrap_or(false) {
+        return Err(OfficeError::new(
+            "Timeout",
+            "the document host didn't answer the add-in's sync in time: the outcome is unknown, not a refusal (nothing is rolled back, and the host may still have committed the batch)",
+        ));
+    }
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +649,20 @@ mod tests {
         c.apply(pending, &json!({"results": [{"items": [{"id": "r:p:0:4-p:0:7", "text": "fox"}]}, {"items": []}]})).unwrap();
         assert_eq!(c.get(&at, "items").and_then(Json::as_array).map(Vec::len), Some(1));
         assert_eq!(c.get(&Named::Range.path(json!("r:p:0:4-p:0:7")), "text"), Some(&json!("fox")));
+    }
+
+    #[test]
+    fn a_timeout_is_an_unknown_outcome_and_a_rejection_is_the_hosts_error() {
+        // The timer gave up: an unknown outcome, which says nothing about the batch the host may
+        // still have committed (#8297).
+        let unknown = sync_answer(json!({"id": 7, "timeout": true})).unwrap_err();
+        assert_eq!(unknown.code, "Timeout");
+        assert!(unknown.message.contains("unknown"));
+        // A host that answered with an error rejected the edit, in its own words and code.
+        let rejected = sync_answer(json!({"id": 8, "error": {"code": "InvalidArgument", "message": "no", "action": "0"}})).unwrap_err();
+        assert_eq!(rejected.code, "InvalidArgument");
+        // A host that committed answers with the batch's results.
+        assert!(sync_answer(json!({"id": 9, "results": [null]})).is_ok());
     }
 
     #[test]

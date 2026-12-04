@@ -240,6 +240,9 @@ impl Session {
         self.undo_evicted = evicted;
         self.autocap = None;
         let chat = self.doc.chat.clone();
+        // The chat stays (its changes may have been shared already): a message the snapshot
+        // doesn't hold is the document's unsaved change (#8297).
+        let chat_changed = doc.chat != chat;
         self.doc = doc;
         self.doc.chat = chat;
         self.sel = sel;
@@ -256,7 +259,7 @@ impl Session {
         self.ime_body_epoch = ime_body_epoch;
         self.join_anchor = join_anchor;
         self.touch();
-        self.dirty = dirty;
+        self.dirty = dirty || chat_changed;
     }
 
     /// Make the selection valid for the current document.

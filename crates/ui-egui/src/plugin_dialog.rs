@@ -8,10 +8,10 @@
 
 use std::collections::BTreeSet;
 
-use egui::{Color32, RichText, Sense, Ui, pos2, vec2};
-use serde_json::{Value, json};
 use craft::ui::contract::{Bind, Entry, Show as _};
 use craft::ui::pickers::ComboBox;
+use egui::{Color32, RichText, Sense, Ui, pos2, vec2};
+use serde_json::{Value, json};
 use wordcraft_plugin::dialog::{Dialog, DialogKind, FieldKind, with};
 
 use crate::WordApp;

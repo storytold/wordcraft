@@ -498,8 +498,9 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
             ui.label(RichText::new(crate::i18n::fmt(tl!("Install and run {repo}?"), &[("repo", &repo)])).strong());
             ui.horizontal(|ui| {
                 if ui.add(crate::widgets::primary_button(ui, tl!("Install"))).clicked() {
-                    let url = app.plugin_install.url.clone();
-                    start_install(app, &url);
+                    // The repository the confirmation named, not the field's text as it stands now:
+                    // an edit after the prompt must not install something else (#8297).
+                    start_install(app, &format!("https://{repo}"));
                 }
                 if ui.button(tl!("Cancel")).clicked() {
                     app.plugin_install.confirming = None;
