@@ -1776,6 +1776,43 @@ fn compare_lcs_window_move_past_cap_does_not_cascade_false_revisions() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), revised);
 }
 
+fn assert_whole_block_mark_compare(from: &str, to: &str, expected_mid: &str, is_del: bool, preserve_bold: bool) {
+    let expected_empty = |text: &str| text.split('\n').filter(|line| line.is_empty()).count();
+    let from_len = from.split('\n').count();
+    let to_len = to.split('\n').count();
+    let mut s = Session::new(Document::from_text(from));
+    if preserve_bold && let Some(Block::Para(p)) = s.doc.body.get_mut(1).map(Arc::make_mut) {
+        p.mark.bold = Some(true);
+    }
+    s.run("review.compare", &json!({"text": to})).unwrap();
+
+    assert_eq!(s.doc.body.len(), 3);
+    let mid = s.doc.body[1].as_para().expect("block 1 must be paragraph");
+    assert_eq!(mid.plain_text(), expected_mid);
+    if expected_mid.is_empty() {
+        assert_eq!(mid.len(), 0);
+    }
+    if is_del {
+        assert!(mid.mark.del.is_some(), "whole-block delete must record revision on paragraph mark");
+    } else {
+        assert!(mid.mark.ins.is_some(), "whole-block insert must record revision on paragraph mark");
+    }
+    if preserve_bold {
+        assert_eq!(mid.mark.bold, Some(true), "paragraph mark formatting must be preserved on deleted block");
+    }
+
+    let mut s_rej = Session::new(s.doc.clone());
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_rej.doc.plain_text(StoryRef::Body), from);
+    assert_eq!(s_rej.doc.body.len(), from_len);
+    assert_eq!(empty_paras(&s_rej), expected_empty(from), "rejecting a whole-block revision changed empty paragraph count");
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), to);
+    assert_eq!(s.doc.body.len(), to_len);
+    assert_eq!(empty_paras(&s), expected_empty(to), "accepting a whole-block revision changed empty paragraph count");
+}
+
 /// Verifies that `mark_block` records paragraph mark revisions on whole-block deletions,
 /// whole-block insertions, empty paragraphs, and ensures clean resolution via `review.acceptAll`
 /// and `review.rejectAll`.
@@ -1784,75 +1821,14 @@ fn compare_mark_block_records_paragraph_mark_revisions_on_whole_block_changes() 
     // Whole block delete/insert: test with differing paragraph count so whole-block paths trigger
     let orig_multi = "Keep start.\nDelete me.\nKeep end.";
     let rev_multi = "Keep start.\nKeep end.";
-    let mut s2 = Session::new(Document::from_text(orig_multi));
-    if let Some(Block::Para(p)) = s2.doc.body.get_mut(1).map(Arc::make_mut) {
-        p.mark.bold = Some(true);
-    }
-    s2.run("review.compare", &json!({"text": rev_multi})).unwrap();
-
-    // In s2.doc.body, block 1 was deleted whole.
-    // Verify that p.mark.del is recorded by mark_block and formatting is preserved.
-    let del_para = s2.doc.body[1].as_para().expect("block 1 must be paragraph");
-    assert!(del_para.mark.del.is_some(), "whole-block delete must record revision on paragraph mark");
-    assert_eq!(del_para.mark.bold, Some(true), "paragraph mark formatting must be preserved on deleted block");
-
-    let mut s2_rej = Session::new(s2.doc.clone());
-    s2_rej.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(s2_rej.doc.plain_text(StoryRef::Body), orig_multi);
-    assert_eq!(s2_rej.doc.body.len(), 3);
-    assert_eq!(empty_paras(&s2_rej), 0, "rejecting a deleted paragraph left an empty paragraph behind");
-
-    // Accept all changes: deleted paragraph is removed
-    s2.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s2.doc.plain_text(StoryRef::Body), rev_multi);
-    assert_eq!(s2.doc.body.len(), 2);
-    assert_eq!(empty_paras(&s2), 0, "accepting a deleted paragraph left an empty paragraph behind");
-
-    // Test whole-block insertion
-    let mut s3 = Session::new(Document::from_text(rev_multi));
-    s3.run("review.compare", &json!({"text": orig_multi})).unwrap();
-    let ins_para = s3.doc.body[1].as_para().expect("block 1 must be paragraph");
-    assert!(ins_para.mark.ins.is_some(), "whole-block insert must record revision on paragraph mark");
-
-    let mut s3_rej = Session::new(s3.doc.clone());
-    s3_rej.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(s3_rej.doc.plain_text(StoryRef::Body), rev_multi);
-    assert_eq!(s3_rej.doc.body.len(), 2);
-    assert_eq!(empty_paras(&s3_rej), 0, "rejecting an inserted paragraph left an empty paragraph behind");
-
-    s3.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s3.doc.plain_text(StoryRef::Body), orig_multi);
-    assert_eq!(s3.doc.body.len(), 3);
-    assert_eq!(empty_paras(&s3), 0, "accepting an inserted paragraph left an empty paragraph behind");
+    assert_whole_block_mark_compare(orig_multi, rev_multi, "Delete me.", true, true);
+    assert_whole_block_mark_compare(rev_multi, orig_multi, "Delete me.", false, false);
 
     // Test empty paragraph deletion and insertion (len == 0, where only mark carries the revision)
     let orig_empty = "Before.\n\nAfter.";
     let rev_empty = "Before.\nAfter.";
-    let mut s4 = Session::new(Document::from_text(orig_empty));
-    s4.run("review.compare", &json!({"text": rev_empty})).unwrap();
-    let empty_del = s4.doc.body[1].as_para().expect("empty paragraph block");
-    assert_eq!(empty_del.len(), 0);
-    assert!(empty_del.mark.del.is_some(), "empty paragraph deletion must set mark.del");
-    s4.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s4.doc.plain_text(StoryRef::Body), rev_empty);
-    assert_eq!(s4.doc.body.len(), 2);
-    assert_eq!(empty_paras(&s4), 0, "accepting an empty deleted paragraph left it behind");
-
-    let mut s5 = Session::new(Document::from_text(rev_empty));
-    s5.run("review.compare", &json!({"text": orig_empty})).unwrap();
-    let empty_ins = s5.doc.body[1].as_para().expect("empty paragraph block");
-    assert_eq!(empty_ins.len(), 0);
-    assert!(empty_ins.mark.ins.is_some(), "empty paragraph insertion must set mark.ins");
-
-    let mut s5_rej = Session::new(s5.doc.clone());
-    s5_rej.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(s5_rej.doc.plain_text(StoryRef::Body), rev_empty);
-    assert_eq!(s5_rej.doc.body.len(), 2);
-    assert_eq!(empty_paras(&s5_rej), 0, "rejecting an empty inserted paragraph left it behind");
-
-    s5.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s5.doc.plain_text(StoryRef::Body), orig_empty);
-    assert_eq!(s5.doc.body.len(), 3);
+    assert_whole_block_mark_compare(orig_empty, rev_empty, "", true, false);
+    assert_whole_block_mark_compare(rev_empty, orig_empty, "", false, false);
 }
 
 /// Issue #6899: when the revised document's paragraph mark already carries another author's
