@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 
 use egui::{Color32, RichText, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
+use craft::ui::contract::{Bind, Entry, Show as _};
+use craft::ui::pickers::ComboBox;
 use wordcraft_plugin::dialog::{Dialog, DialogKind, FieldKind, with};
 
 use crate::WordApp;
@@ -448,13 +450,11 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                 }
                 (FieldKind::Choice, Edit::Choice(c)) => {
                     let label = ui.label(&f.label);
-                    let shown = f.options.iter().find(|o| o.id == *c).map(|o| o.label.clone()).unwrap_or_default();
-                    let combo = egui::ComboBox::from_id_salt(("plugin-choice", i)).width(260.0).selected_text(shown).show_ui(ui, |ui| {
-                        for o in &f.options {
-                            ui.selectable_value(c, o.id.clone(), &o.label);
-                        }
-                    });
-                    combo.response.labelled_by(label.id);
+                    let options: Vec<Entry<String>> = f.options.iter().map(|o| Entry::new(o.id.clone(), o.label.clone())).collect();
+                    let mut picked = c.clone();
+                    let combo = ComboBox::new("", Bind::bound(&mut picked), &options).show(ui);
+                    combo.edit.response.labelled_by(label.id);
+                    *c = picked;
                 }
                 (FieldKind::Text, Edit::Text(text)) if f.multiline => {
                     // Protocol 2.2: several lines (Enter is a new line), monospace with Tab

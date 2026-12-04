@@ -77,9 +77,6 @@ pub(crate) enum AfterPick {
     Sources,
     /// Load the add-in whose `plugin.json` was picked (File › Options › Add-ins).
     AddIn,
-    /// Hand the picked path to the open dialog (`WordApp::dialog_pick`): Templates and Add-ins,
-    /// Organizer (#377).
-    ForDialog,
 }
 
 /// What to do once Save As has written the document.
@@ -305,12 +302,6 @@ impl WordApp {
                 let r = self.run("plugins.load", json!({"path": path}));
                 self.plugin_install.outcome = Some(r.clone().map(|info| crate::plugin_ui::loaded_message(&info)));
                 r
-            }
-            AfterPick::ForDialog => {
-                let picked = picked.filter(|p| !p.is_empty());
-                let r = json!({"picked": picked});
-                self.dialog_pick = picked;
-                Ok(r)
             }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
