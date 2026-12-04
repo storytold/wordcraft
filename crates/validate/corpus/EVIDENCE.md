@@ -608,15 +608,17 @@ fixed-payload control outcomes below: normalizing the field to the plain
 version (`20/10`) in both local and central headers opens the document, fixing
 only one header copy still refuses, a single entry (`[Content_Types].xml`
 alone) carrying `0x0314` suffices to refuse, and uniform version `45`
-(`0x002d`) opens. Details not recorded in `#8233` or repository artefacts
-(exact per-run probe dates, exact Word for Windows build number, and per-probe
-open-path detail beyond what `#8233` states) remain explicitly marked
-**unrecorded** below rather than invented.
+(`0x002d`) opens. Campaign artefacts date the census leg to 2026-11-23 and the Mac oracle
+capture of this document to 2026-11-30 (recovery-prompt text recorded in the
+table). Details not recorded in `#8233` or the campaign artefacts (exact Word
+for Windows build number, and per-probe dates/open-path detail for the
+follow-up control probes) remain explicitly marked **unrecorded** below
+rather than invented.
 
 | Probe (same package, fixed part bytes) | Consumer & open path | Build | Date | Outcome |
 |---|---|---|---|---|
-| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word on Windows (false-negative census leg, signature 8; open-path detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Failed |
-| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word for Mac (open-path detail beyond `#8233` unrecorded) | `16.114.4` | Unrecorded | Refused, recovery class (No/Yes "unreadable content") |
+| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word on Windows (false-negative census leg, signature 8) | Unrecorded | 2026-11-23 (census artefacts) | Failed |
+| Raw `0x0314` in both local and central header copies (29 of 31 entries) | Desktop Word for Mac — recovery prompt: "Word found unreadable content in sig8-ef8618d18c2b.docx. Do you want to recover the contents of this document? If you trust the source of this document, click Yes." (oracle capture, 2026-11-30) | `16.114.4` | 2026-11-30 | Refused, recovery class (No/Yes "unreadable content") |
 | Single affected entry (`[Content_Types].xml` alone) carrying `0x0314` | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Refused to open |
 | Normalized only the central copy to plain version (`20/10`; local copy left at `0x0314`) | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Still refused |
 | Normalized only the local copy to plain version (`20/10`; central copy left at `0x0314`) | Desktop Word (per-probe open-path/platform detail beyond `#8233` unrecorded) | Unrecorded | Unrecorded | Still refused |
@@ -636,7 +638,8 @@ open-path detail beyond what `#8233` states) remain explicitly marked
 
 **Unrecorded provenance metadata for the completed `#8233` `0x0314` probes (not in `#8233` or repository artefacts; not invented):**
 
-- Exact per-run probe execution dates.
+- Per-probe execution dates for the follow-up control probes (single-entry
+  and normalization controls).
 - Exact Word for Windows build number (Windows census leg).
 - Per-probe open-path detail (and per-platform/build detail for the follow-up
   controls) beyond what `#8233` states.
