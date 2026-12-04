@@ -2059,6 +2059,29 @@ fn right_tab_past_the_right_indent_takes_its_number_up_to_the_stop() {
     assert!(close > 0, "no entry whose text ends within a digit of the indent");
 }
 
+/// A centre tab moved onto the next line with its text starts with no room there, as a right
+/// tab does: it doesn't keep the width it had on the line before, so the text is centred on the
+/// stop (#8683).
+#[test]
+fn a_centre_tab_moved_to_the_next_line_centres_its_text_on_the_stop() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    crate::test_fonts();
+    for n in 74..=83 {
+        let text = format!("{}\tWXYZWXWXYZ1.5", "x".repeat(n));
+        let len = text.chars().count();
+        let mut d = Document::from_text(&text);
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| {
+            p.tabs = Some(vec![TabStop { pos: 460.0, align: TabAlign::Center, leader: TabLeader::None }]);
+        })
+        .unwrap();
+        let l = lay(&d);
+        let start = l.caret(&Pos::body(0, n + 1)).unwrap().x;
+        let end = l.caret(&Pos::body(0, len)).unwrap().x;
+        let mid = (start + end) / 2.0;
+        assert!((mid - (72.0 + 460.0)).abs() < 0.5, "n={n}: text after the centre tab is centred at {mid}, expected {}", 72.0 + 460.0);
+    }
+}
+
 /// A left tab whose only stop is past the right indent wraps; on the next line it still can't
 /// reach that stop, so it takes no room there and its text starts at the indent instead of
 /// going to a line of its own.
