@@ -227,6 +227,12 @@ impl PluginDialog {
 /// Runs what OK does in the open add-in dialog (tests and agents): false when nothing ran.
 pub fn press_ok(app: &mut WordApp) -> bool {
     let Some(crate::office_dialog::OfficeDialog::Plugin(mut d)) = app.dialog.take() else { return false };
+    // The same rule as `show`: the command runs against the active document, so a dialog whose
+    // document is no longer the shown one must not reach `finish` (#8297).
+    if d.document.is_some_and(|doc| doc != app.session.document_id()) {
+        app.status(tl!("The add-in's dialog closed: this window now shows another document.").to_string());
+        return false;
+    }
     let action = d.ok();
     finish(app, d, action)
 }
@@ -451,6 +457,8 @@ fn list(ui: &mut Ui, d: &mut PluginDialog, t: &Tokens) -> Option<Action> {
 /// field has the keyboard focus (Enter belongs to it).
 fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
     let mut in_multiline = false;
+    // Ctrl+Tab in a code field hands the focus to the field after it (#8297).
+    let mut focus_next: Option<usize> = None;
     egui::Grid::new("plugin-form").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
         for (i, f) in d.dialog.fields.iter().enumerate() {
             let Some(e) = d.edits.get_mut(i) else { continue };
@@ -487,8 +495,18 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                         .max_height(line_h * f32::from(rows) + 12.0)
                         .show(ui, |ui| ui.add(edit).labelled_by(label.id))
                         .inner;
+                    if focus_next == Some(i) {
+                        r.request_focus();
+                        focus_next = None;
+                    }
                     in_multiline |= r.has_focus();
-                    if i == 0 && !ui.ctx().memory(|m| m.focused().is_some()) {
+                    // Tab indents here (the field keeps focus), so Ctrl+Tab is the way out for a
+                    // keyboard user: it moves on instead of cancelling the dialog.
+                    if r.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Tab)) {
+                        r.surrender_focus();
+                        focus_next = Some(i + 1);
+                    }
+                    if i == 0 && !ui.ctx().memory(|m| m.focused().is_some()) && focus_next.is_none() {
                         r.request_focus();
                     }
                 }

@@ -784,6 +784,12 @@ impl WordApp {
                 self.autosave_path = None;
                 self.autosave_choice = None;
                 self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));
+            } else {
+                // The engine may have redirected a macro document to its macro-enabled sibling and
+                // adopted that path; follow it, or the next tick calls the document NotSavedHere
+                // and AutoSave stops with nothing said (#8297).
+                self.autosave_path = self.session.path.clone();
+                self.read_from = self.session.path.clone();
             }
         }
     }

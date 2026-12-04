@@ -658,8 +658,10 @@ mod tests {
         let unknown = sync_answer(json!({"id": 7, "timeout": true})).unwrap_err();
         assert_eq!(unknown.code, "Timeout");
         assert!(unknown.message.contains("unknown"));
-        // A host that answered with an error rejected the edit, in its own words and code.
-        let rejected = sync_answer(json!({"id": 8, "error": {"code": "InvalidArgument", "message": "no", "action": "0"}})).unwrap_err();
+        // A host that answered with an error rejected the edit: it is not a timeout, so it passes
+        // this check untouched and `results` decodes the host's own code and words.
+        let rejected = sync_answer(json!({"id": 8, "error": {"code": "InvalidArgument", "message": "no", "action": 0}})).unwrap();
+        let rejected = results(&rejected).unwrap_err();
         assert_eq!(rejected.code, "InvalidArgument");
         // A host that committed answers with the batch's results.
         assert!(sync_answer(json!({"id": 9, "results": [null]})).is_ok());

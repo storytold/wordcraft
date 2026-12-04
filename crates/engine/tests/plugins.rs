@@ -29,7 +29,18 @@ fn main() {
             document_events_reach_the_add_ins_that_declared_them_and_never_hold_up,
         ),
     ];
+    // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
+    let want = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    if std::env::args().any(|a| a == "--list") {
+        for (name, _) in tests {
+            println!("{name}: test");
+        }
+        return;
+    }
     for (name, t) in tests {
+        if want.as_deref().is_some_and(|w| w != name) {
+            continue;
+        }
         t();
         println!("test {name} ... ok");
     }
