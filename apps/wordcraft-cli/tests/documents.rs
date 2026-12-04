@@ -37,3 +37,20 @@ fn run_saves_the_document_opened_last() {
     let stdout = String::from_utf8_lossy(&listed.stdout);
     assert_eq!(stdout.matches("\"id\"").count(), 1, "{stdout}");
 }
+
+#[test]
+fn failed_run_commands_still_exit_with_an_error() {
+    let script = std::env::temp_dir().join(format!("wordcraft-cli-run-error-{}.json", std::process::id()));
+    std::fs::write(&script, r#"{"commands":["no.such.command"]}"#).unwrap();
+    let script_path = script.to_string_lossy();
+    let cases = [(["run", "--cmd", "no.such.command"], "no.such.command:"), (["run", "--script", &script_path], "command 1 (no.such.command):")];
+    for (args, expected) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli")).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with("wordcraft-cli: ") && stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("wordcraft-cli: warning:"), "{stderr}");
+    }
+    std::fs::remove_file(script).unwrap();
+}

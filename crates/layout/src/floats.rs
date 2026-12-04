@@ -349,7 +349,7 @@ pub(crate) fn anchor_floats(
     pb: &mut PageBuilder,
     anchor: FloatAnchor,
     force: &[usize],
-) -> (HashMap<usize, Rect>, Arc<ParaLayout>, Vec<para::Exclusion>, Vec<usize>) {
+) -> (HashMap<usize, AnchoredFloat>, Arc<ParaLayout>, Vec<para::Exclusion>, Vec<usize>) {
     let FloatAnchor { p, block, y0, place, .. } = anchor;
     ctx.fields.page = pb.number;
     // Each layout of it here counts its automatic equation numbers from the same place.
@@ -471,13 +471,26 @@ pub(crate) fn anchor_lines(p: &Paragraph, pl: &ParaLayout) -> Vec<Option<usize>>
     out
 }
 
+/// A float placed before its paragraph's objects are drawn.
+pub(crate) struct AnchoredFloat {
+    rect: Rect,
+    /// The origin used when the float was placed again from the pushed first line.
+    pushed_origin: Option<f32>,
+}
+
+impl AnchoredFloat {
+    pub(crate) fn new(rect: Rect) -> Self {
+        Self { rect, pushed_origin: None }
+    }
+}
+
 /// [`anchor_floats`], leaving out the floats in `late` (in order).
 fn anchor_floats_but(
     ctx: &mut Ctx,
     pb: &mut PageBuilder,
     anchor: FloatAnchor,
     late: &[usize],
-) -> (HashMap<usize, Rect>, Arc<ParaLayout>, Vec<para::Exclusion>) {
+) -> (HashMap<usize, AnchoredFloat>, Arc<ParaLayout>, Vec<para::Exclusion>) {
     let FloatAnchor { p, block, y0, before, excl_mark, label, place } = anchor;
     ctx.fields.page = pb.number;
     ctx.fields.page_format = pb.page_format;
@@ -515,7 +528,7 @@ fn anchor_floats_but(
                 let seed = early.and_then(|v| v.iter().find(|(b, k, _)| (*b, *k) == (block, oi))).map(|(_, _, a)| a);
                 (r, area) = settle_early(r, area, seed, top, |r| wrap_area(r, float, outline));
             }
-            rects.insert(oi, r);
+            rects.insert(oi, AnchoredFloat::new(r));
             // Above the paragraph, beside text laid out before it: the page is laid out again
             // with it known from the start (#2048).
             let above = area.as_ref().filter(|a| text_before && a.0.y < top - 0.5).map(|a| (page, a.clone()));
@@ -553,7 +566,8 @@ fn anchor_floats_but(
         for (oi, o) in p.objects.iter().enumerate() {
             let Some((_, _, float)) = floating(o) else { continue };
             let Some(&area) = areas.get(&oi) else { continue };
-            let Some(&r) = rects.get(&oi) else { continue };
+            let Some(placed) = rects.get_mut(&oi) else { continue };
+            let r = placed.rect;
             if float.y < 0.0 && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5 {
                 // Only down: across it stays where it was placed (`settle_early` may have moved it).
                 let moved = Rect { y: float_rect(Some(frame), (col_x, width), top + lead, r.w, r.h, float).y, ..r };
@@ -561,7 +575,11 @@ fn anchor_floats_but(
                 if area.is_some_and(|(_, b)| b + (moved.y - r.y) > y0 + lead - 0.5) {
                     continue;
                 }
-                rects.insert(oi, moved);
+                placed.rect = moved;
+                placed.pushed_origin = match float.v_rel {
+                    Anchor::Page | Anchor::Margin | Anchor::TopMargin | Anchor::BottomMargin | Anchor::InsideMargin | Anchor::OutsideMargin => None,
+                    _ => Some(top + lead),
+                };
                 if let Some((k, _)) = area
                     && let Some(slot) = pb.excl.get_mut(k)
                 {
@@ -738,7 +756,7 @@ pub(crate) struct ObjectPlacement<'a> {
     pub lines: (usize, usize),
     pub origin: (f32, f32),
     pub at: &'a ObjFrame<'a>,
-    pub floats: &'a HashMap<usize, Rect>,
+    pub floats: &'a HashMap<usize, AnchoredFloat>,
     pub depth: usize,
 }
 
@@ -798,22 +816,23 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 continue;
             }
             let pinned = at.pinned.and_then(|m| m.get(&oi)).copied().filter(|_| floating);
-            let rect = if let Some(r) = pinned {
-                r
+            let (rect, origin_y) = if let Some(r) = pinned {
+                (r, at.para_y)
             } else if let Some(l) = late_here {
-                l.rect
+                (l.rect, l.top)
             } else if floating {
                 match floats.get(&oi) {
-                    Some(r) => *r,
+                    Some(placed) => (placed.rect, placed.pushed_origin.unwrap_or(at.para_y)),
                     None => {
                         let h = ctx.float_height(obj, w, h);
-                        float_rect(at.page, at.col, at.para_y, w, h, float)
+                        (float_rect(at.page, at.col, at.para_y, w, h, float), at.para_y)
                     }
                 }
             } else {
                 let cx = x + line.cl_left(k).unwrap_or(0.0);
                 let modern = ctx.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT;
-                display::inline_rect(Some(obj), cx, y + (line.baseline - fl.top), c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern)
+                let r = display::inline_rect(Some(obj), cx, y + (line.baseline - fl.top), c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
+                (r, at.para_y)
             };
             let (mut behind, mut front) = (Vec::new(), Vec::new());
             let layer = if float.wrap == Wrap::BehindText { &mut behind } else { &mut front };
@@ -860,7 +879,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 off: c.start,
                 text_box: shown,
                 wrap: float.wrap,
-                origin: Point::new(at.col.0, late_here.map_or(at.para_y, |l| l.top)),
+                origin: Point::new(at.col.0, origin_y),
                 group_boxes,
             });
             for (id, rect) in boxes {

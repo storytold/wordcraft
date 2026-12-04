@@ -156,6 +156,8 @@ impl WordApp {
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
+            #[cfg(test)]
+                font_catalog: _,
             updates_rt: _,
             font_notice_seen: _,
             font_notices: _,

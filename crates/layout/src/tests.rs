@@ -3894,9 +3894,9 @@ fn a_text_box_skips_the_min_height_probe_for_turned_text() {
     assert!(b.h > 80.0, "and so it runs on past the minimum height: {b:?}");
 }
 
-/// A single word longer than an at-least row's minimum height (0.3 cm / ~8.5 pt) runs past
-/// the row along its length instead of growing the row, as long as the wrapped pieces fit across
-/// the column.
+/// A single word longer than an at-least row's minimum height (0.3 cm / ~8.5 pt) breaks across
+/// multiple lines instead of growing the row, and letters wider than that minimum overhang the
+/// row along its length, as long as the wrapped lines fit across the column.
 #[test]
 fn a_word_longer_than_min_height_does_not_grow_an_at_least_row() {
     use wordcraft_doc::props::HeightRule;
@@ -3922,17 +3922,20 @@ fn a_word_longer_than_min_height_does_not_grow_an_at_least_row() {
             .unwrap();
         assert!((rect.h - min_h).abs() < 0.01, "{turn:?}: cell grew past min height {min_h}: {rect:?}");
         assert!(!clip, "{turn:?}: an at-least row does not clip overflowing text");
-        let extent = l.pages[0]
+        let (lines, extent) = l.pages[0]
             .items
             .iter()
             .find_map(|it| match it {
                 Placed::Lines { para, l0, l1, path, .. } if path.0 == [0, 0, 0, 0] => {
-                    Some(para.lines.get(*l0..*l1).unwrap_or(&[]).iter().filter_map(|line| line.xs.last().copied()).fold(0.0f32, f32::max))
+                    let lines = l1 - l0;
+                    let extent = para.lines.get(*l0..*l1).unwrap_or(&[]).iter().filter_map(|line| line.xs.last().copied()).fold(0.0f32, f32::max);
+                    Some((lines, extent))
                 }
                 _ => None,
             })
             .unwrap();
-        assert!(extent > min_h, "{turn:?}: word should run past the min height {min_h}, got {extent}");
+        assert!(lines > 1, "{turn:?}: word should break across multiple lines, got {lines}");
+        assert!(extent > min_h, "{turn:?}: letters should overhang the min height {min_h}, got {extent}");
     }
 }
 
@@ -6903,6 +6906,30 @@ fn row_height(l: &DocLayout, row: usize) -> f32 {
     l.pages[0].items.iter().find_map(|i| if let Placed::Cell { rect, row: r, .. } = i { (*r == row).then_some(rect.h) } else { None }).unwrap()
 }
 
+#[test]
+fn exact_rows_below_four_points_keep_their_height() {
+    crate::test_fonts();
+    use wordcraft_doc::props::HeightRule;
+
+    let mut doc = Document::new();
+    let mut table = Table::new(40, 1, 200.0);
+    table.props.cell_margins = Some([0.0; 4]);
+    for row in &mut table.rows {
+        row.props.height = Some(2.85);
+        row.props.height_rule = HeightRule::Exact;
+    }
+    doc.body = vec![Arc::new(Block::Table(table))];
+
+    let layout = lay(&doc);
+    let height: f32 = layout
+        .pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| if let Placed::Cell { rect, table, .. } = item { (table == &Path::top(0)).then_some(rect.h) } else { None })
+        .sum();
+    assert!((height - 40.0 * 2.85).abs() < 0.1, "40 exact rows should total 114 pt, got {height}");
+}
+
 /// The laid-out paragraph in cell (row, col) of the table at body index 1.
 fn cell_para(l: &DocLayout, row: u32, col: u32) -> Arc<ParaLayout> {
     l.pages[0]
@@ -9026,6 +9053,121 @@ fn side_wrapping_push_does_not_shift_space_before_band_into_para_area() {
         (with_tb_top - plain_wrap_top).abs() < 0.01,
         "probe first line {with_tb_top} must stay at plain-wrap position {plain_wrap_top} without re-applying space_before"
     );
+}
+
+/// #8687: when a Top-and-Bottom object pushes the first line down into a second Top-and-Bottom
+/// object, the paragraph's space before is laid out again below the second object too.
+#[test]
+fn stacked_top_and_bottom_objects_reapply_space_before() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const BEFORE: f32 = 12.0;
+
+    let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+    for block in &mut d.body {
+        if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        }
+    }
+    if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+        p.props.space_before = Some(BEFORE);
+    }
+    let plain = lay(&d);
+    let top_of = |l: &DocLayout, block: u32| {
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some(*y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let anchor_y = top_of(&plain, 0);
+    let probe_y = top_of(&plain, 1);
+
+    // First Top-and-Bottom object ending 5 pt above the probe's original first line (inside its
+    // 12 pt space before), pushing the line down to -5 + 12 = 7..21 pt below probe_y.
+    let first =
+        Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y - 10.0 - anchor_y, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 5.0, first), &Default::default()).unwrap();
+
+    // Second Top-and-Bottom object from 17 to 27 pt below the probe's original first line,
+    // below the unpushed first line's `est_h` (~15 pt) but reaching into the moved line [7, 21+].
+    let second =
+        Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y + 17.0 - anchor_y, ..Default::default() };
+    d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 10.0, second), &Default::default()).unwrap();
+
+    let l = lay(&d);
+    let top = top_of(&l, 1);
+    let second_bottom = shapes(&l.pages[0].items).iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (top - (second_bottom + BEFORE)).abs() < 0.01,
+        "probe first line {top} must start at second object bottom {second_bottom} + {BEFORE} space before"
+    );
+}
+
+/// #8614 / #8687: when a side-wrapping object pushes the first line down into a Top-and-Bottom
+/// object (via either `row_spans` or `skip_row`), the line moves below it without re-applying
+/// `space_before`.
+#[test]
+fn side_wrapping_push_into_top_and_bottom_does_not_reapply_space_before() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+
+    const BEFORE: f32 = 12.0;
+
+    // 500 pt leaves no span (`row_spans` Err); 445 pt leaves a ~23 pt strip that `skip_row` skips.
+    for side_width in [500.0, 445.0] {
+        let mut d = Document::from_text("Anchor line.\nProbe line with several words in it.");
+        for block in &mut d.body {
+            if let wordcraft_doc::Block::Para(p) = Arc::make_mut(block) {
+                p.props.space_before = Some(0.0);
+                p.props.space_after = Some(0.0);
+                p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+            }
+        }
+        if let Some(wordcraft_doc::Block::Para(p)) = d.body.get_mut(1).map(Arc::make_mut) {
+            p.props.space_before = Some(BEFORE);
+        }
+        let plain = lay(&d);
+        let top_of = |l: &DocLayout, block: u32| {
+            l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { story: StoryRef::Body, path, y, .. } if path.0 == [block] => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let anchor_y = top_of(&plain, 0);
+        let probe_y = top_of(&plain, 1);
+
+        // Side-wrapping object from 0 to 30 pt below the probe's original first line, pushing the
+        // first line down to [30, 44] below probe_y.
+        let side = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y - anchor_y, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(side_width, 30.0, side), &Default::default()).unwrap();
+
+        // Top-and-Bottom object from 32 to 36 pt below probe_y: below the original first line
+        // [0, 14] and reaching into the side-wrapped line [30, 44].
+        let tb =
+            Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: probe_y + 32.0 - anchor_y, ..Default::default() };
+        d.insert_object(&Pos::body(0, 0), rect_shape(144.0, 4.0, tb), &Default::default()).unwrap();
+
+        let l = lay(&d);
+        let top = top_of(&l, 1);
+        let tb_bottom = shapes(&l.pages[0].items).iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (top - tb_bottom).abs() < 0.01,
+            "side_width={side_width}: probe first line {top} must start at Top-and-Bottom bottom {tb_bottom} without re-applying {BEFORE} space before"
+        );
+    }
 }
 
 #[test]
@@ -15149,6 +15291,30 @@ fn cell_widths_override_grid() {
     }
 }
 
+// Word sizes an autofit table whose width matches its rows from the rows, not a stale grid.
+#[test]
+fn ordinary_table_takes_row_widths() {
+    crate::test_fonts();
+    let mut t = Table::new(3, 2, 132.0);
+    t.grid = vec![70.0, 62.0];
+    t.props.width = Some(120.0);
+    for row in &mut t.rows {
+        for (cell, width) in row.cells.iter_mut().zip([40.0, 80.0]) {
+            cell.props.width = Some(width);
+            cell.blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("A", Default::default()))];
+        }
+    }
+    t.rows[0].cells.truncate(1);
+    t.rows[0].cells[0].props.span = 2;
+    t.rows[0].cells[0].props.width = Some(120.0);
+    let mut d = Document::from_text("After");
+    d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let [(x0, _, _)] = para_at(&l, &[0, 1, 0, 0])[..] else { panic!("cell missing") };
+    let [(x1, _, _)] = para_at(&l, &[0, 1, 1, 0])[..] else { panic!("cell missing") };
+    assert!((x1 - x0 - 40.0).abs() < 0.01, "{}", x1 - x0);
+}
+
 #[test]
 fn percentage_cell_widths_that_disagree_or_span_columns() {
     // Measured in Word (A4, 451.3 pt between the margins; 468 pt here), autofit tables 100% wide:
@@ -19209,6 +19375,10 @@ fn negative_offset_floats_in_a_paragraph_pushed_down_by_a_wrapping_float_stay_on
     assert!((title_rect.y - (line_top - 652.55)).abs() < 0.5, "title measured from displaced line {line_top}: {title_rect:?}");
     assert!((row_rect.y - (line_top - 460.75)).abs() < 0.5, "row measured from displaced line {line_top}: {row_rect:?}");
     assert!(title_rect.y > frame_rect.y && row_rect.bottom() < frame_rect.bottom(), "{placed:?}");
+    let frame = l.object(&Pos::body(0, 2 * wordcraft_doc::para::OBJ.len_utf8()), 0).unwrap();
+    let title = l.object(&Pos::body(0, 0), 0).unwrap();
+    assert!((title.origin.y - line_top).abs() < 0.5, "moved float's offset starts at the pushed line: {title:?}");
+    assert!((frame.rect.y - frame.origin.y + 43.11).abs() < 0.5, "unmoved wrapping float keeps its origin: {frame:?}");
 }
 
 /// #6567 review: a wrapping float above its paragraph that would land on the first line when
@@ -19604,6 +19774,54 @@ fn a_floating_table_placed_by_an_offset_takes_its_indent_before_word_2013_only()
     assert!((text_x(14, Some(-5.4)) - (margin - 5.4)).abs() < 0.01, "mode 14, indent: {}", text_x(14, Some(-5.4)));
     assert!((text_x(15, None) - (margin + 0.25 + 5.4)).abs() < 0.01, "mode 15: {}", text_x(15, None));
     assert!((text_x(15, Some(-5.4)) - (margin + 0.25 + 5.4)).abs() < 0.01, "mode 15, indent: {}", text_x(15, Some(-5.4)));
+}
+
+/// #8517: a floating right-to-left table placed by an offset has its left edge at the offset in
+/// every mode, whatever its first cell's margins, its indent or its left border (measured in
+/// Word for Windows: with `w:tblpX` 1 inch from the margin and cells of left 10 / right 2 pt,
+/// the leftmost cell's text is 10 pt in from 144 in modes 14 and 15, with or without a 36 pt
+/// indent or an 8 pt left border). A left-to-right one still moves out by its first cell's left
+/// margin before Word 2013.
+#[test]
+fn a_floating_right_to_left_table_has_its_edge_at_its_offset() {
+    crate::test_fonts();
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    let left_edge = |mode: u32, rtl: bool, indent: Option<f32>, border: bool| {
+        let mut t = Table::new(1, 2, 300.0);
+        t.props.fixed = true;
+        t.props.bidi_visual = rtl;
+        t.props.indent = indent;
+        t.props.cell_margins = Some([0.0, 10.0, 0.0, 2.0]);
+        if border {
+            t.props.borders = Some(Borders { left: Some(Border::single(8.0)), ..Default::default() });
+        }
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, x: 72.0, ..Default::default() });
+        for c in &mut t.rows[0].cells {
+            c.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell", Default::default()))];
+        }
+        let mut d = Document::from_text("Below");
+        d.settings.compat_mode = mode;
+        d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
+        lay(&d).pages[0]
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Cell { rect, .. } => Some(rect.x),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let offset = 72.0 + 72.0;
+    for mode in [14, 15] {
+        for indent in [None, Some(36.0)] {
+            for border in [false, true] {
+                let x = left_edge(mode, true, indent, border);
+                assert!((x - offset).abs() < 0.01, "mode {mode}, indent {indent:?}, border {border}: {x}");
+            }
+        }
+    }
+    assert!((left_edge(14, false, None, false) - (offset - 10.0)).abs() < 0.01, "left to right, mode 14");
 }
 
 /// From Word 2013 a table moves in by half its first cell's left border, and a first row's
