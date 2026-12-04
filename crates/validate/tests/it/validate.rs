@@ -2634,23 +2634,15 @@ fn struct_text_child_unresolved_namespace_is_withheld() {
     assert!(unresolved_ign.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", unresolved_ign.coverage_notes);
 }
 
-/// Closure N2, N3, and finding 4 (`mc:AlternateContent` branch selection reusing `DML-COORDINATE`'s
-/// `mc:Requires` allowlist incl. `drawing/2012/main` (`a15`)):
-/// - supported `Choice` (`w14`, `a15`) is selected and subsequent `Fallback` is definitively unselected;
-/// - choice-less `Fallback` is selected on block close;
-/// - unlisted `Requires`, Fallback-first (`Fallback` before `Choice`), or unresolved entity in a
-///   namespace declaration cannot be determined -> withhold and mark `Incomplete`, never guess.
-#[test]
-fn struct_text_child_alternate_content_selected_vs_unselected() {
+fn check_struct_text_child_alt_supported_choices(d: &mut Doc) {
     const A15_NS: &str = "http://schemas.microsoft.com/office/drawing/2012/main";
-    let mut d = Doc::minimal();
 
     // Direct mc:AlternateContent inside w:t: supported Choice (`w14`, text only) selected,
     // Fallback (with `<br/>`) definitively unselected -> Pass, zero findings.
     d.set_document(&format!(
         r#"<w:p><w:r><w:t><mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w14">ok</mc:Choice><mc:Fallback><br/></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
     ));
-    let report = validate(&d);
+    let report = validate(d);
     assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 
@@ -2658,7 +2650,7 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
     d.set_document(&format!(
         r#"<w:p><w:r><w:t><mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w14"><br/></mc:Choice><mc:Fallback>ok</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
     ));
-    let report = validate(&d);
+    let report = validate(d);
     assert_eq!(report.verdict, Verdict::Fail, "{:?}", report.findings);
     let finding = assert_finding(&report, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
     assert_eq!(finding.severity, Severity::Error);
@@ -2676,7 +2668,7 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
         ),
         A15_NS = A15_NS,
     ));
-    let a15_fail = validate(&d);
+    let a15_fail = validate(d);
     assert_eq!(a15_fail.verdict, Verdict::Fail, "a15 Choice defect: {:?}", a15_fail.findings);
     let a15_finding = assert_finding(&a15_fail, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
     assert_eq!(a15_finding.severity, Severity::Error);
@@ -2691,16 +2683,18 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
         ),
         A15_NS = A15_NS,
     ));
-    let a15_unselected = validate(&d);
+    let a15_unselected = validate(d);
     assert_eq!(a15_unselected.verdict, Verdict::Pass, "a15 unselected Fallback: {:?}", a15_unselected.findings);
     assert!(a15_unselected.findings.is_empty(), "{:?}", a15_unselected.findings);
+}
 
+fn check_struct_text_child_alt_unresolved_and_fallback(d: &mut Doc) {
     // Unlisted `Requires="x"` (`http://example.invalid/future`): selection cannot be determined,
     // so never guess — withhold and record Incomplete whether the defect is in Choice or Fallback.
     d.set_document(
         r#"<w:p><w:r><w:t><mc:AlternateContent xmlns:x="http://example.invalid/future"><mc:Choice Requires="x"><br/></mc:Choice><mc:Fallback>ok</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#,
     );
-    let unlisted_choice = validate(&d);
+    let unlisted_choice = validate(d);
     assert_eq!(unlisted_choice.verdict, Verdict::Incomplete, "{:?}", unlisted_choice);
     assert!(unlisted_choice.findings.is_empty(), "{:?}", unlisted_choice.findings);
     assert!(unlisted_choice.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", unlisted_choice.coverage_notes);
@@ -2708,14 +2702,14 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
     d.set_document(
         r#"<w:p><w:r><w:t><mc:AlternateContent xmlns:x="http://example.invalid/future"><mc:Choice Requires="x">ok</mc:Choice><mc:Fallback><br/></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#,
     );
-    let unlisted_fallback = validate(&d);
+    let unlisted_fallback = validate(d);
     assert_eq!(unlisted_fallback.verdict, Verdict::Incomplete, "{:?}", unlisted_fallback);
     assert!(unlisted_fallback.findings.is_empty(), "{:?}", unlisted_fallback.findings);
     assert!(unlisted_fallback.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", unlisted_fallback.coverage_notes);
 
     // Choice-less Fallback closes as Selected -> Fail (Error / Observed).
     d.set_document(r#"<w:p><mc:AlternateContent><mc:Fallback><w:r><w:t>a<br/>b</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#);
-    let choiceless = validate(&d);
+    let choiceless = validate(d);
     assert_eq!(choiceless.verdict, Verdict::Fail, "{:?}", choiceless.findings);
     let choiceless_finding = assert_finding(&choiceless, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
     assert_eq!(choiceless_finding.severity, Severity::Error);
@@ -2731,7 +2725,7 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
         ),
         W14_NS = W14_NS,
     ));
-    let fallback_first = validate(&d);
+    let fallback_first = validate(d);
     assert_eq!(fallback_first.verdict, Verdict::Incomplete, "{:?}", fallback_first);
     assert!(fallback_first.findings.is_empty(), "{:?}", fallback_first.findings);
     assert!(fallback_first.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", fallback_first.coverage_notes);
@@ -2741,7 +2735,7 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
     d.set_document(
         r#"<w:p><w:r><w:t><mc:AlternateContent xmlns:u="&ns;"><mc:Choice Requires="u"><br/></mc:Choice><mc:Fallback>ok</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#,
     );
-    let report = validate(&d);
+    let report = validate(d);
     assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}, notes: {:?}", report.findings, report.coverage_notes);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     assert!(report.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", report.coverage_notes);
@@ -2751,11 +2745,13 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
         r#"<w:r><w:instrText><mc:AlternateContent xmlns:u="&ns;"><mc:Choice Requires="u"><br/></mc:Choice><mc:Fallback>PAGE</mc:Fallback></mc:AlternateContent></w:instrText></w:r>"#,
         r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
     ));
-    let instr_unresolved = validate(&d);
+    let instr_unresolved = validate(d);
     assert_eq!(instr_unresolved.verdict, Verdict::Incomplete, "{:?}", instr_unresolved);
     assert!(instr_unresolved.findings.is_empty(), "{:?}", instr_unresolved.findings);
     assert!(instr_unresolved.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", instr_unresolved.coverage_notes);
+}
 
+fn check_struct_text_child_alt_wrapped_runs(d: &mut Doc) {
     // AlternateContent wrapping runs: defect in selected `w14` Choice fires; defect in unselected
     // Fallback stays clean.
     d.set_document(&format!(
@@ -2767,7 +2763,7 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
         ),
         W14_NS = W14_NS,
     ));
-    let report = validate(&d);
+    let report = validate(d);
     assert_eq!(report.verdict, Verdict::Fail, "{:?}", report.findings);
     let finding = assert_finding(&report, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
     assert_eq!(finding.severity, Severity::Error);
@@ -2782,18 +2778,28 @@ fn struct_text_child_alternate_content_selected_vs_unselected() {
         ),
         W14_NS = W14_NS,
     ));
-    let report = validate(&d);
+    let report = validate(d);
     assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
-/// Measured OPENS row V11 (`mc:Ignorable` discarded subtree), Closure N1 (`mc:ProcessContent`
-/// unwrapping), and Closure N4 (`mc:Ignorable` deduplication and cap).
+/// Closure N2, N3, and finding 4 (`mc:AlternateContent` branch selection reusing `DML-COORDINATE`'s
+/// `mc:Requires` allowlist incl. `drawing/2012/main` (`a15`)):
+/// - supported `Choice` (`w14`, `a15`) is selected and subsequent `Fallback` is definitively unselected;
+/// - choice-less `Fallback` is selected on block close;
+/// - unlisted `Requires`, Fallback-first (`Fallback` before `Choice`), or unresolved entity in a
+///   namespace declaration cannot be determined -> withhold and mark `Incomplete`, never guess.
 #[test]
-fn struct_text_child_ignorable_process_content_and_cap() {
+fn struct_text_child_alternate_content_selected_vs_unselected() {
+    let mut d = Doc::minimal();
+    check_struct_text_child_alt_supported_choices(&mut d);
+    check_struct_text_child_alt_unresolved_and_fallback(&mut d);
+    check_struct_text_child_alt_wrapped_runs(&mut d);
+}
+
+fn check_struct_text_child_ignorable_v11(d: &mut Doc) {
     // V11: ignorable direct child inside `w:t` and ignorable ancestor subtree wrapping a run with
     // a defect both stay clean (`Verdict::Pass`, zero findings).
-    let mut d = Doc::minimal();
     d.set(
         "word/document.xml",
         format!(
@@ -2812,7 +2818,7 @@ fn struct_text_child_ignorable_process_content_and_cap() {
             MC_NS = MC_NS,
         ),
     );
-    let report = validate(&d);
+    let report = validate(d);
     assert_eq!(report.verdict, Verdict::Pass, "V11: {:?}", report.findings);
     assert!(report.findings.is_empty(), "V11: {:?}", report.findings);
 
@@ -2841,12 +2847,14 @@ fn struct_text_child_ignorable_process_content_and_cap() {
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W_NS}" xmlns:ext="http://example.invalid/ext"><w:body><w:p><w:r><w:t>Hello<ext:hint/>world</w:t></w:r></w:p></w:body></w:document>"#
         ),
     );
-    let control = validate(&d);
+    let control = validate(d);
     assert_eq!(control.verdict, Verdict::Fail, "{:?}", control.findings);
     let finding = assert_finding(&control, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
     assert_eq!(finding.severity, Severity::Error);
     assert_eq!(finding.evidence, Evidence::Observed);
+}
 
+fn check_struct_text_child_process_content(d: &mut Doc) {
     // Closure N1 (`mc:ProcessContent`): an ignorable container named in `mc:ProcessContent` is
     // unwrapped instead of discarded, so a defect inside its subtree fails at Error / Observed.
     for (label, pc_attr, elem) in [
@@ -2867,7 +2875,7 @@ fn struct_text_child_ignorable_process_content_and_cap() {
                 elem = elem,
             ),
         );
-        let pc_fail = validate(&d);
+        let pc_fail = validate(d);
         assert_eq!(pc_fail.verdict, Verdict::Fail, "{label}: {:?}", pc_fail.findings);
         let pc_finding = assert_finding(&pc_fail, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
         assert_eq!(pc_finding.severity, Severity::Error, "{label}");
@@ -2889,7 +2897,7 @@ fn struct_text_child_ignorable_process_content_and_cap() {
                 elem = elem,
             ),
         );
-        let pc_clean = validate(&d);
+        let pc_clean = validate(d);
         assert_eq!(pc_clean.verdict, Verdict::Pass, "{label} cured: {:?}", pc_clean.findings);
         assert!(pc_clean.findings.is_empty(), "{label} cured: {:?}", pc_clean.findings);
     }
@@ -2910,7 +2918,7 @@ fn struct_text_child_ignorable_process_content_and_cap() {
             MC_NS = MC_NS,
         ),
     );
-    let pc_inner_clean = validate(&d);
+    let pc_inner_clean = validate(d);
     assert_eq!(pc_inner_clean.verdict, Verdict::Pass, "{:?}", pc_inner_clean.findings);
     assert!(pc_inner_clean.findings.is_empty(), "{:?}", pc_inner_clean.findings);
 
@@ -2926,7 +2934,7 @@ fn struct_text_child_ignorable_process_content_and_cap() {
             MC_NS = MC_NS,
         ),
     );
-    let pc_promoted = validate(&d);
+    let pc_promoted = validate(d);
     assert_eq!(pc_promoted.verdict, Verdict::Fail, "{:?}", pc_promoted.findings);
     let pc_promoted_finding = assert_finding(&pc_promoted, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
     assert_eq!(pc_promoted_finding.severity, Severity::Error);
@@ -2947,11 +2955,13 @@ fn struct_text_child_ignorable_process_content_and_cap() {
             MC_NS = MC_NS,
         ),
     );
-    let pc_unresolved = validate(&d);
+    let pc_unresolved = validate(d);
     assert_eq!(pc_unresolved.verdict, Verdict::Incomplete, "{:?}", pc_unresolved);
     assert!(pc_unresolved.findings.is_empty(), "{:?}", pc_unresolved.findings);
     assert!(pc_unresolved.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", pc_unresolved.coverage_notes);
+}
 
+fn check_struct_text_child_ignorable_dedup_and_cap(d: &mut Doc) {
     // Closure N4: repeated `mc:Ignorable="ext"` tokens are deduplicated and do not exhaust the
     // scope cap, so `<ext:box>` is still discarded cleanly (`Pass`).
     let repeated_ign = vec!["ext"; 400].join(" ");
@@ -2968,7 +2978,7 @@ fn struct_text_child_ignorable_process_content_and_cap() {
             repeated_ign = repeated_ign,
         ),
     );
-    let dedup_report = validate(&d);
+    let dedup_report = validate(d);
     assert_eq!(dedup_report.verdict, Verdict::Pass, "dedup ignorable: {:?}", dedup_report);
     assert!(dedup_report.findings.is_empty(), "{:?}", dedup_report.findings);
 
@@ -2999,10 +3009,20 @@ fn struct_text_child_ignorable_process_content_and_cap() {
     }
     cap_xml.push_str("</w:body></w:document>");
     d.set("word/document.xml", cap_xml);
-    let cap_report = validate(&d);
+    let cap_report = validate(d);
     assert_eq!(cap_report.verdict, Verdict::Incomplete, "ignorable cap: {:?}", cap_report);
     assert!(cap_report.findings.is_empty(), "{:?}", cap_report.findings);
     assert!(cap_report.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", cap_report.coverage_notes);
+}
+
+/// Measured OPENS row V11 (`mc:Ignorable` discarded subtree), Closure N1 (`mc:ProcessContent`
+/// unwrapping), and Closure N4 (`mc:Ignorable` deduplication and cap).
+#[test]
+fn struct_text_child_ignorable_process_content_and_cap() {
+    let mut d = Doc::minimal();
+    check_struct_text_child_ignorable_v11(&mut d);
+    check_struct_text_child_process_content(&mut d);
+    check_struct_text_child_ignorable_dedup_and_cap(&mut d);
 }
 
 /// The Office Math namespace, for the MATH-PLACEMENT fixtures.
