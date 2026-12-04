@@ -2654,7 +2654,8 @@ fn table(toks: &[Tok], spec: &str, depth: usize) -> FTable {
     if !row.is_empty() {
         rows.push(row);
     }
-    let has_hrule = toks.iter().any(|t| matches!(t, Tok::Cmd(c) if matches!(c.as_str(), "hline" | "toprule" | "midrule" | "bottomrule" | "cline" | "cmidrule")));
+    let has_hrule =
+        toks.iter().any(|t| matches!(t, Tok::Cmd(c) if matches!(c.as_str(), "hline" | "toprule" | "midrule" | "bottomrule" | "cline" | "cmidrule")));
     let borderless = !spec.contains('|') && !has_hrule;
     let mut out = FTable { rows: Vec::new(), widths: Vec::new(), borderless };
     // Rows still covered by a `\multirow` above, per grid column.
