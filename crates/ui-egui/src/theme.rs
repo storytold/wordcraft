@@ -262,5 +262,10 @@ impl From<Animations> for String {
 
 // owed by ribbon batch 2 (S-L348): the base items, until their readers port. Local items above shadow them.
 mod legacy;
+
+/// Installs the interface fonts old widgets draw with (`medium`, `semibold`); the tests' runtime needs them.
+pub(crate) fn install_legacy_fonts(ctx: &egui::Context) {
+    legacy::install_fonts(ctx);
+}
 #[allow(unused_imports)]
 pub use legacy::*;

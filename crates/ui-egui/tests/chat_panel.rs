@@ -10,12 +10,15 @@ use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 use wordcraft_engine::Session;
 use wordcraft_plugin::push::{Incoming, Pushed};
-use wordcraft_ui_egui::{Services, WordApp};
+use wordcraft_ui_egui::{Services, WordApp, test_support};
 
 const TRANSPORT: &str = "org.wordcraft.fake-chat-transport";
 
 fn harness(app: WordApp) -> Harness<'static, WordApp> {
-    Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+    // The craft runtime installs before the first frame, and every pass gets the app's input, as the desktop driver
+    // runs it: a bare context has no command registry, so a scoped command resolves to app scope and the canvas's
+    // publish of its view commands asserts.
+    Harness::builder().with_context_setup(test_support::install).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -23,6 +26,22 @@ fn harness(app: WordApp) -> Harness<'static, WordApp> {
         },
         app,
     )
+}
+
+/// The frames of a test: the runtime gets the app's input (`WordApp::frame_input`) before each pass, so a clicked
+/// control's command runs.
+trait AppSteps {
+    fn app_steps(&mut self, n: usize);
+}
+
+impl AppSteps for Harness<'_, WordApp> {
+    fn app_steps(&mut self, n: usize) {
+        for _ in 0..n {
+            let ctx = self.ctx.clone();
+            test_support::input(&ctx, self.state_mut());
+            self.step();
+        }
+    }
 }
 
 fn deliver(s: &mut Session, room: &str, msgs: Vec<Value>, now: u64) {
@@ -44,7 +63,7 @@ fn exchange(h: &mut Harness<'static, WordApp>, b: &mut Session, now: &mut u64) {
         deliver(b, "fake:b", from_a, *now);
         let from_b = b.collab_take_outgoing();
         deliver(&mut h.state_mut().session, "fake:a", from_b, *now);
-        h.run_steps(1);
+        h.app_steps(1);
     }
 }
 
@@ -54,44 +73,47 @@ fn chat_button_panel_and_unread_count() {
     a.session.author = "Ann Lee".into();
     a.session.run("text.insert", &json!({"text": "Shared words"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.query_by_label("Chat").is_none(), "no chat button for a document without a chat, outside a session");
 
     // A note left in the file: the button appears; it opens the panel.
     h.state_mut().run("chat.send", json!({"text": "A note in the file"})).unwrap();
-    h.run_steps(3);
+    h.app_steps(3);
     assert_eq!(h.state().collab.chat.unread, 0, "your own messages aren't unread");
     h.get_by_label("Chat").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.state().session.view.chat_pane, "the panel opened");
     assert!(h.query_by_label("A note in the file").is_some(), "the message is shown");
-    assert!(h.query_by_label("Ann Lee").is_some(), "with its author");
+    assert!(h.query_all_by_label("Ann Lee").next().is_some(), "with its author (the title bar names the account too)");
 
     // Typing in the box: Shift+Enter is a new line, Enter sends.
     h.get_by_label("Write a message").click();
-    h.run_steps(2);
+    h.app_steps(2);
+    // The page takes the keyboard back after a pass; the box needs it for Enter to send.
+    h.get_by_label("Write a message").focus();
+    h.app_steps(1);
     h.get_by_label("Write a message").type_text("Second");
-    h.run_steps(1);
+    h.app_steps(1);
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
-    h.run_steps(1);
+    h.app_steps(1);
     h.get_by_label("Write a message").type_text("line");
-    h.run_steps(1);
+    h.app_steps(1);
     h.key_press(egui::Key::Enter);
-    h.run_steps(3);
+    h.app_steps(3);
     let chat = h.state().session.doc.chat.clone();
     assert_eq!(chat.messages.len(), 2, "{chat:?}");
     assert_eq!(chat.messages[1].text(), "Second\nline");
     assert!(h.state().collab.chat.draft.is_empty(), "the box is empty again");
     // The menu: Export, Clear chat…, and the note about Office.
     h.get_by_label("Chat options").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.query_by_label("Export").is_some());
     assert!(h.query_by_label("Kept in the file; Office drops it when it saves").is_some());
     h.get_by_label("Clear chat…").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.query_by_label("Remove the whole chat from the document for everyone?").is_some(), "it asks first");
     h.get_by_label("Cancel").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert_eq!(h.state().session.doc.chat.messages.len(), 2, "cancelled: nothing removed");
 
     // Close the panel, start a session, and Bob joins.
@@ -116,7 +138,7 @@ fn chat_button_panel_and_unread_count() {
     b.run("chat.send", &json!({"text": "Hi there"})).unwrap();
     b.run("chat.send", &json!({"text": "@Ann Lee can you check page 2?"})).unwrap();
     exchange(&mut h, &mut b, &mut now);
-    h.run_steps(2);
+    h.app_steps(2);
     assert_eq!(h.state().collab.chat.unread, 2);
     assert!(h.state().collab.chat.flash_until > wordcraft_ui_egui::now_ms(), "a mention flashes the button");
     assert!(h.query_by_label("Chat, 2 unread").is_some(), "the button shows the count");
@@ -124,7 +146,7 @@ fn chat_button_panel_and_unread_count() {
     b.run("chat.typing", &json!({"typing": true})).unwrap();
     exchange(&mut h, &mut b, &mut now);
     h.get_by_label("Chat, 2 unread").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert_eq!(h.state().collab.chat.unread, 0, "opening the panel reads them");
     assert!(h.query_by_label("Chat, 2 unread").is_none(), "the count is gone");
     assert!(h.query_by_label("Bob is typing…").is_some(), "who's typing");

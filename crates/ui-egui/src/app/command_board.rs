@@ -379,6 +379,15 @@ impl WordApp {
                 self.edits = host;
                 self.edits_gesture = None;
             }
+            // Share: a live session's dialog or the Share dialog when a transport is loaded; otherwise the toolbar
+            // opens File › Export, as the old ribbon's Share did.
+            if id == "ui.backstage"
+                && params.get("page").and_then(Value::as_str) == Some("export")
+                && (self.session.active_room().is_some() || !wordcraft_plugin::transports().is_empty())
+            {
+                self.dialog = Some(crate::office_dialog::OfficeDialog::Share(crate::collab_ui::ShareDialog::new(self, false)));
+                continue;
+            }
             let result = if fired.source == FireSource::Automation { self.execute(id, params) } else { self.run(id, params) };
             if from_key && result.is_ok() {
                 crate::announce::after_shortcut(self, id, ctx);
