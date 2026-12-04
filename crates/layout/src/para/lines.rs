@@ -570,9 +570,10 @@ impl<'e> Breaker<'e> {
                     (st.ascent, st.descent)
                 }
             } else {
-                // `obj_h` is set on text clusters only under ruby text, which the line grows to fit.
+                // `obj_h` / `obj_d` are set on text clusters only under ruby text or merged atomic
+                // clusters whose components vary in height, which the line grows to fit.
                 let (a, d) = st.line_extent();
-                (a.max(c.obj_h + st.shift), d)
+                (a.max(c.obj_h + st.shift), d.max(c.obj_d))
             };
             ex.asc = ex.asc.max(a);
             ex.desc = ex.desc.max(d);
