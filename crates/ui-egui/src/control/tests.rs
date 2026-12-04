@@ -367,8 +367,8 @@ fn a_script_opens_the_dialog_a_launcher_command_asks_for() {
 }
 
 /// Every method the Methods table of `docs/control-protocol.md` lists is one the control channel answers: none falls
-/// through to the commands as an unknown id. The input methods moved to the framework's names in #7101, and the table
-/// kept `ui.press` and `ui.text` (while `ui.drag` moved to `{from, to}`).
+/// through to the commands as an unknown id. When input methods moved to the framework's names in #7101, the old table
+/// kept names that no longer existed; `ui.drag` is now a real one-request `{from, to}` method the channel answers.
 #[test]
 fn every_method_the_protocol_doc_lists_is_answered() {
     let doc = include_str!("../../../../docs/control-protocol.md");
