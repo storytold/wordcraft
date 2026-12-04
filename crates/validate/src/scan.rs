@@ -974,11 +974,15 @@ struct State {
     text_child_hits: Vec<TextChildHit>,
     /// Whether `text_child_hits` hit the per-rule finding cap.
     text_child_hits_capped: bool,
-    /// Qualifying `w:headerReference/@r:id` values collected from `MainDocument`.
+    /// Proven-active qualifying `w:headerReference/@r:id` values collected from `MainDocument`.
     active_header_refs: Vec<CarrierRef>,
-    /// Qualifying `c:chart/@r:id` values collected from `MainDocument`.
+    /// MCE-withheld (`LeadingFallback`/`Unresolved`) `w:headerReference/@r:id` values collected from `MainDocument`.
+    withheld_header_refs: Vec<CarrierRef>,
+    /// Proven-active qualifying `c:chart/@r:id` values collected from `MainDocument`.
     active_chart_refs: Vec<CarrierRef>,
-    /// Whether active carrier reference collection hit the fact budget.
+    /// MCE-withheld (`LeadingFallback`/`Unresolved`) `c:chart/@r:id` values collected from `MainDocument`.
+    withheld_chart_refs: Vec<CarrierRef>,
+    /// Whether active or withheld carrier reference collection hit the per-kind fact budget.
     active_carriers_capped: bool,
     /// Deduplicated, capped namespace URIs declared in `mc:Ignorable` on open ancestor elements.
     ignorable_uris: Vec<String>,
@@ -1583,7 +1587,7 @@ fn handle_end_event(state: &mut State, part: &str, role: PartRole, text_scope: T
 fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut state: State, mut out: PartScan, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*2,field.active_chart_refs*2,field.active_header_refs*2,field.frames*1,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.text_child_hits*2,field.unknown_prefixes*2";
+        collections: "access.invalidate*2,field.active_chart_refs*5,field.active_header_refs*5,field.frames*1,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.text_child_hits*2,field.unknown_prefixes*2,field.withheld_chart_refs*3,field.withheld_header_refs*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1645,8 +1649,20 @@ fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut stat
     out.unknown_prefixes.dedup();
     out.text_child_hits = state.text_child_hits;
     out.text_child_hits_capped = state.text_child_hits_capped;
-    out.active_header_refs = state.active_header_refs;
-    out.active_chart_refs = state.active_chart_refs;
+    out.active_header_refs = if state.active_header_refs.is_empty() {
+        state.withheld_header_refs
+    } else {
+        state.active_header_refs.reserve_exact(state.withheld_header_refs.len());
+        state.active_header_refs.extend(state.withheld_header_refs);
+        state.active_header_refs
+    };
+    out.active_chart_refs = if state.active_chart_refs.is_empty() {
+        state.withheld_chart_refs
+    } else {
+        state.active_chart_refs.reserve_exact(state.withheld_chart_refs.len());
+        state.active_chart_refs.extend(state.withheld_chart_refs);
+        state.active_chart_refs
+    };
     out.active_carriers_capped = state.active_carriers_capped;
     out
 }
@@ -1688,7 +1704,7 @@ fn note_text_withheld(state: &State, part: &str, acc: &mut Acc) {
     }
     if state.active_carriers_capped {
         acc.note(format!(
-            "{part} exceeded the {}-entry active carrier reference budget; STRUCT-TEXT-CHILD header/chart carrier resolution was incomplete",
+            "{part} exceeded the {}-entry carrier reference budget; STRUCT-TEXT-CHILD header/chart carrier resolution was incomplete",
             acc.limits.facts
         ));
         acc.set_incomplete();
@@ -3702,10 +3718,10 @@ fn carrier_ref_activation(alt_stack: &[AltCtx], uncertain: bool) -> Option<Carri
 fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, uncertain: bool, cap: usize) {
     observation_contract! {
         rules: "-";
-        collections: "field.active_chart_refs*2,field.active_header_refs*2,field.alt_stack*1,field.frames*2";
+        collections: "field.active_chart_refs*1,field.active_header_refs*1,field.alt_stack*1,field.frames*2,field.withheld_chart_refs*1,field.withheld_header_refs*1";
         scope: "qualifying headerReference and chart carrier references in the main document part";
         loss: "source unavailable or malformed; XML event/depth budget; fact budget";
-        fallback: "collect active references and MCE-withheld references (leading mc:Fallback or unresolved branch); record cap exhaustion as Incomplete";
+        fallback: "count only Active references against the per-kind cap and retain MCE-withheld references (leading mc:Fallback or unresolved branch) in a separately bounded bucket of the same cap so withheld references can never displace Active activation; record cap exhaustion as Incomplete";
         package_loss: "independent";
     }
 
@@ -3715,27 +3731,28 @@ fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribu
     let Some(activation) = carrier_ref_activation(&state.alt_stack, uncertain) else {
         return;
     };
-    if id.w()
+    let (bucket, rid) = if id.w()
         && id.local == "headerReference"
         && is_active_header_ref_placement(&state.frames)
         && is_valid_header_ref_type(attrs, res)
         && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
     {
-        if state.active_header_refs.len() >= cap {
-            state.active_carriers_capped = true;
-        } else {
-            state.active_header_refs.push(CarrierRef { id: RelId::from(rid), activation });
-        }
+        let bucket = if activation == CarrierRefActivation::Active { &mut state.active_header_refs } else { &mut state.withheld_header_refs };
+        (bucket, rid)
     } else if id.local_w(NS_C)
         && id.local == "chart"
         && transparent_frames_match_exact(&state.frames, MAIN_CHART_REF_CHAIN)
         && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
     {
-        if state.active_chart_refs.len() >= cap {
-            state.active_carriers_capped = true;
-        } else {
-            state.active_chart_refs.push(CarrierRef { id: RelId::from(rid), activation });
-        }
+        let bucket = if activation == CarrierRefActivation::Active { &mut state.active_chart_refs } else { &mut state.withheld_chart_refs };
+        (bucket, rid)
+    } else {
+        return;
+    };
+    if bucket.len() >= cap {
+        state.active_carriers_capped = true;
+    } else {
+        bucket.push(CarrierRef { id: RelId::from(rid), activation });
     }
 }
 

@@ -9889,6 +9889,112 @@ mod budget_tests {
             assert!(!report.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{report:?}");
         }
     }
+
+    fn header_carrier_budget_zip(withheld_count: usize, active_count: usize, header_defective: bool) -> Vec<u8> {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/header1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::HEADER_CONTENT_TYPE
+        );
+        let withheld_p = r#"<w:p><w:pPr><w:sectPr><mc:AlternateContent><mc:Fallback><w:headerReference w:type="default" r:id="rIdH1"/></mc:Fallback></mc:AlternateContent></w:sectPr></w:pPr></w:p>"#;
+        let active_p = r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/></w:sectPr></w:pPr></w:p>"#;
+        let mut body = String::new();
+        for _ in 0..withheld_count {
+            body.push_str(withheld_p);
+        }
+        for _ in 0..active_count {
+            body.push_str(active_p);
+        }
+        let doc =
+            format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:mc="{NS_MC}"><w:body>{body}</w:body></w:document>"#);
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/></Relationships>"#.to_vec();
+        let hdr_text = if header_defective { "hello<br/>world" } else { "clean" };
+        let hdr = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p><w:r><w:t>{hdr_text}</w:t></w:r></w:p></w:hdr>"#);
+        tiny_zip(&[
+            ("[Content_Types].xml", ct.into_bytes()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", doc.into_bytes()),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/header1.xml", hdr.into_bytes()),
+        ])
+    }
+
+    fn chart_carrier_budget_zip(withheld_count: usize, active_count: usize) -> Vec<u8> {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/charts/chart1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::CHART_CONTENT_TYPE
+        );
+        let withheld_p = r#"<w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><mc:AlternateContent><mc:Fallback><c:chart r:id="rIdC1"/></mc:Fallback></mc:AlternateContent></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+        let active_p = r#"<w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdC1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+        let mut body = String::new();
+        for _ in 0..withheld_count {
+            body.push_str(withheld_p);
+        }
+        for _ in 0..active_count {
+            body.push_str(active_p);
+        }
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:wp="{NS_WP}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:mc="{NS_MC}"><w:body>{body}</w:body></w:document>"#
+        );
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/></Relationships>"#.to_vec();
+        let chart = r#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>title<br/>bad</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>"#;
+        tiny_zip(&[
+            ("[Content_Types].xml", ct.into_bytes()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", doc.into_bytes()),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/charts/chart1.xml", chart.as_bytes().to_vec()),
+        ])
+    }
+
+    fn assert_measured_text_child_error(report: &Report, part: &str, label: &str) {
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| {
+                f.rule == "STRUCT-TEXT-CHILD" && f.severity == Severity::Error && f.evidence == Evidence::Observed && f.part.as_deref() == Some(part)
+            }),
+            "{label}: expected measured STRUCT-TEXT-CHILD Error on {part}: {report:?}"
+        );
+    }
+
+    /// Withheld (`LeadingFallback` / `Unresolved`) carrier references must not consume the active
+    /// carrier reference budget and crowd out a later `Active` reference to a defective header or
+    /// chart (#8232 round 5, N3).
+    #[test]
+    fn struct_text_child_withheld_carrier_refs_do_not_crowd_out_active_ref() {
+        let cap = 3;
+        let limits = Limits { facts: cap, ..Limits::default() };
+
+        // Cap boundary: N withheld header refs filling the budget, followed by an Active ref.
+        let boundary = validate_bytes_limited(&header_carrier_budget_zip(cap, 1, true), limits);
+        assert_measured_text_child_error(&boundary, "word/header1.xml", "Active header ref after N withheld refs");
+
+        // Overflowing withheld header refs (> N) must still not crowd out a later Active ref.
+        let overflow = validate_bytes_limited(&header_carrier_budget_zip(cap + 2, 1, true), limits);
+        assert_measured_text_child_error(&overflow, "word/header1.xml", "Active header ref after >N withheld refs");
+
+        // Same cap-boundary guarantee for chart carrier references.
+        let chart_boundary = validate_bytes_limited(&chart_carrier_budget_zip(cap, 1), limits);
+        assert_measured_text_child_error(&chart_boundary, "word/charts/chart1.xml", "Active chart ref after N withheld refs");
+
+        // Control: target with ONLY withheld references (up to cap) still withholds to Incomplete.
+        let withheld_only = validate_bytes_limited(&header_carrier_budget_zip(cap, 0, true), limits);
+        assert_eq!(withheld_only.verdict, Verdict::Incomplete, "withheld-only header must stay Incomplete: {withheld_only:?}");
+        assert!(
+            !withheld_only.findings.iter().any(|f| f.rule == "STRUCT-TEXT-CHILD"),
+            "withheld-only header must emit zero STRUCT-TEXT-CHILD findings: {withheld_only:?}"
+        );
+        assert!(withheld_only.coverage_notes.iter().any(|n| n.contains("#8848")), "expected #8848 withholding note: {withheld_only:?}");
+
+        // Control: withheld bucket itself remains bounded by cap and marks Incomplete on overflow.
+        let withheld_cap = validate_bytes_limited(&header_carrier_budget_zip(cap + 1, 0, false), limits);
+        assert_eq!(withheld_cap.verdict, Verdict::Incomplete, "overflowing withheld bucket must mark Incomplete: {withheld_cap:?}");
+        assert!(
+            withheld_cap.coverage_notes.iter().any(|n| n.contains("carrier reference budget")),
+            "expected carrier reference budget note: {withheld_cap:?}"
+        );
+    }
 }
 
 #[cfg(test)]
