@@ -418,6 +418,34 @@ fn odt_round_trip() {
     assert_eq!(back.core.creator, "Ada Writer");
 }
 
+#[test]
+fn open_document_import_on_reports_section_conversion_errors() {
+    // Original synthetic ODT, OTT and FODT without a page layout, so they use the supplied paper size.
+    let ns = concat!(
+        r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" "#,
+        r#"xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3""#,
+    );
+    let body = "<office:body><office:text><text:p>Page geometry</text:p></office:text></office:body>";
+    let packaged = |mime: &str| {
+        let content = format!("<office:document-content {ns}>{body}</office:document-content>");
+        let mut zip = craft_zip::Writer::new();
+        zip.add("mimetype", mime.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        zip.finish().unwrap()
+    };
+    let flat = format!(r#"<office:document {ns} office:mimetype="{}">{body}</office:document>"#, crate::odt::TEXT_MIME);
+    let cases = [("odt", packaged(crate::odt::TEXT_MIME)), ("ott", packaged(crate::odt::TEMPLATE_MIME)), ("fodt", flat.into_bytes())];
+    let page = wordcraft_doc::SectionProps { page_w: 505.0, page_h: 731.0, ..Default::default() };
+    let message = "OpenDocument page conversion failed";
+    for (ext, bytes) in cases {
+        let open = || crate::import_on(ext, &bytes, &page).unwrap();
+        let doc = open().unwrap();
+        assert_eq!((doc.last_section.page_w, doc.last_section.page_h), (page.page_w, page.page_h), "{ext}");
+        assert_eq!(doc.plain_text(wordcraft_doc::StoryRef::Body), "Page geometry", "{ext}");
+        assert_eq!(crate::with_shared_conversion_error(message, open).unwrap_err(), message, "{ext}");
+    }
+}
+
 /// A flat ODT on A4 with a header and a footer, their bands' minimum heights (`fo:min-height`)
 /// stated, and two body paragraphs.
 fn flat_odt_with_bands(header: &str, footer: &str) -> Vec<u8> {

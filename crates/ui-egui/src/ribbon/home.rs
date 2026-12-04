@@ -353,7 +353,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             Divider::horizontal().show(ui);
                             for lv in 0..9u64 {
                                 MenuItem::command(CommandRef::with_params("para.listLevel", json!({"level": lv})))
-                                    .label(format!("Change to Level {}", lv + 1))
+                                    .label(crate::i18n::fmt(tl!("Change to Level {n}"), &[("n", &(lv + 1).to_string())]))
                                     .show(ui);
                             }
                         })),
