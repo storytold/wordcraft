@@ -628,7 +628,7 @@ confounded `a:ext` row (`V9` / `F40`) is withheld (`Verdict::Incomplete`).
 | `F42` | `w:t` in main document part with DrawingML-namespace element child (e.g. `<a:br/>`) | Refuses | `Fail` — `Error / Observed` |
 | `V5` | `w:instrText` in main document part only, with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
 | `V6` | `w:delText` in main document part only, with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
-| `V7` | `a:t` with no-namespace element child (`<br/>`) in probed DrawingML table carrier (`w:drawing/wp:inline/a:graphic/a:graphicData/a:tbl/a:tr/a:tc/a:txBody/a:p/a:r/a:t`) or active chart title (`c:chart` -> `chart` rel -> exact `chart+xml` -> `c:chartSpace/c:chart/c:title/c:tx/c:rich/a:p/a:r/a:t`) | Refuses | `Fail` — `Error / Observed` |
+| `V7` | `a:t` with no-namespace element child (`<br/>`) in the exact root-to-`a:t` probed DrawingML table carrier (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/table"]/a:tbl/a:tr/a:tc/a:txBody/a:p/a:r/a:t`) or active chart title (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/chart"]/c:chart` -> `chart` rel -> exact `chart+xml` -> exact root-to-`a:t` `c:chartSpace/c:chart/c:title/c:tx/c:rich/a:p/a:r/a:t`) | Refuses | `Fail` — `Error / Observed` |
 | `F41` | `a:t` with `<a:br/>` child in the same probed DrawingML table or active chart-title carrier (`a:t` tolerates no `<a:br/>`, unlike `w:t` with `<w:br/>`) | Refuses | `Fail` — `Error / Observed` |
 | `V8` | `w:t` in a `w:hdr` part bound by an active `w:headerReference` in `document.xml` (`header` rel + exact `header+xml` CT), with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
 | `V9` | `w:t` inside an `a:ext` payload subtree (`wp:docPr/a:extLst/a:ext`) with an element child | Refuses (**confounded** — see `F40` below) | **Withheld** — `Incomplete` (no finding; never Errors) |
@@ -662,10 +662,11 @@ MsDocumented** (`EXPEDIENT INTERIM — measurement owed`; tracked under #8839 an
 - Unprobed placements: `w:instrText` / `w:delText` outside the main document
   part; `w:t` in footers, footnotes, endnotes, comments, glossary, or in a
   header part reached only via a private/unreferenced relationship (no active
-  `w:headerReference` in `document.xml`); `a:t` outside the probed DrawingML
-  table or active chart-title carrier (including uppercase `+XML` chart content
-  types, which reach the scanner via case-insensitive `+xml` XML
-  classification without widening the Error table).
+  `w:headerReference` in `document.xml`); `a:t` outside the exact root-to-`a:t`
+  probed DrawingML table or active chart-title carrier chains (including nested
+  `c:chartSpace` inside extension payloads, unmeasured `a:graphicData/@uri`
+  values, and uppercase `+XML` chart content types, which reach the scanner via
+  case-insensitive `+xml` XML classification without widening the Error table).
 
 ### Scope, part consumption, and Markup Compatibility
 
@@ -674,9 +675,11 @@ MsDocumented** (`EXPEDIENT INTERIM — measurement owed`; tracked under #8839 an
   `officeDocument` relationship (`pkg.main`); (2) `w:hdr` parts explicitly
   referenced by an active, in-scope `w:headerReference` in `document.xml` via a
   `header` relationship with exact `header+xml` content type; and (3) the exact
-  probed `a:t` carrier chains (main-part DrawingML table or active `<c:chart
-  r:id="..."/>` -> `chart` relationship -> exact `chart+xml` content type ->
-  chart title). Broader relationship reachability (`pkg.reachable`) is kept
+  single root-to-`a:t` probed carrier chains with their probed
+  `a:graphicData/@uri` values (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/table"]/a:tbl/a:tr/a:tc/a:txBody/a:p/a:r/a:t`,
+  or `w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/chart"]/c:chart[@r:id]`
+  -> `chart` relationship -> exact `chart+xml` content type -> exact
+  root-to-`a:t` `c:chartSpace/c:chart/c:title/c:tx/c:rich/a:p/a:r/a:t`). Broader relationship reachability (`pkg.reachable`) is kept
   only for interim `Warning` grading. The shared `PartRole` classifier is
   untouched (#8839 owns it). Orphan parts (`V10`) and opaque non-WML/DML parts
   skip `STRUCT-TEXT-CHILD` and its MCE bookkeeping completely.

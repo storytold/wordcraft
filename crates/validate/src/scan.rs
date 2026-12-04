@@ -222,12 +222,12 @@ pub(crate) enum TextCarrier {
     /// Main document part (`pkg.main` via package `officeDocument` relationship).
     MainDocument,
     /// Main document part DrawingML table carrier
-    /// (`w:drawing > wp:inline > a:graphic > a:graphicData > a:tbl > a:tr > a:tc > a:txBody > a:p > a:r > a:t`).
+    /// (`w:document > w:body > w:p > w:r > w:drawing > wp:inline > a:graphic > a:graphicData[@uri=".../table"] > a:tbl > a:tr > a:tc > a:txBody > a:p > a:r > a:t`).
     MainDrawingTable,
     /// Non-main part whose root element is `w:hdr`.
     HeaderPart,
-    /// Non-main part whose root element is `c:chartSpace` and whose `a:t` sits in the probed
-    /// chart-title carrier (`c:chartSpace > c:chart > c:title > c:tx > c:rich > a:p > a:r > a:t`).
+    /// Non-main part whose full ancestry from part root to `a:t` matches the probed chart-title
+    /// carrier (`c:chartSpace > c:chart > c:title > c:tx > c:rich > a:p > a:r > a:t`).
     ChartTitle,
     /// Any other consumed placement (footer, footnotes, endnotes, comments, glossary, non-title
     /// chart text, non-table drawing `a:t`, etc.).
@@ -247,11 +247,16 @@ pub(crate) struct TextChildHit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CarrierStep {
     Other,
+    WDocument,
+    WBody,
+    WP,
+    WR,
     WSectPr,
     WDrawing,
     WpInline,
     AGraphic,
-    AGraphicData,
+    AGraphicDataTable,
+    AGraphicDataChart,
     ATbl,
     ATr,
     ATc,
@@ -1396,7 +1401,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
                     suppressed: was_suppressed,
                     alt_branch_prev: branch_prev,
                     in_custom_geometry: in_custom_geometry(&state, &id),
-                    ..frame_for(&id)
+                    ..frame_for(&id, &attrs)
                 };
                 push_frame(&mut state, frame);
             }
@@ -1872,10 +1877,14 @@ fn text_container_kind(id: &ElemId) -> Option<TextContainer> {
 }
 
 /// Classify an element's structural carrier step for `STRUCT-TEXT-CHILD` literal placement checks.
-fn carrier_step_for(id: &ElemId) -> CarrierStep {
+fn carrier_step_for(id: &ElemId, attrs: &[Attribute]) -> CarrierStep {
     let local = id.local.as_str();
     if id.w() {
         match local {
+            "document" => CarrierStep::WDocument,
+            "body" => CarrierStep::WBody,
+            "p" => CarrierStep::WP,
+            "r" => CarrierStep::WR,
             "sectPr" => CarrierStep::WSectPr,
             "drawing" => CarrierStep::WDrawing,
             "hdr" => CarrierStep::WHdr,
@@ -1886,7 +1895,11 @@ fn carrier_step_for(id: &ElemId) -> CarrierStep {
     } else if id.local_w(NS_A) {
         match local {
             "graphic" => CarrierStep::AGraphic,
-            "graphicData" => CarrierStep::AGraphicData,
+            "graphicData" => match attr_plain(attrs, b"uri").as_deref() {
+                Some(GRAPHIC_DATA_URI_TABLE) => CarrierStep::AGraphicDataTable,
+                Some(GRAPHIC_DATA_URI_CHART) => CarrierStep::AGraphicDataChart,
+                _ => CarrierStep::Other,
+            },
             "tbl" => CarrierStep::ATbl,
             "tr" => CarrierStep::ATr,
             "tc" => CarrierStep::ATc,
@@ -1911,13 +1924,13 @@ fn carrier_step_for(id: &ElemId) -> CarrierStep {
 }
 
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
-fn frame_for(id: &ElemId) -> Frame {
+fn frame_for(id: &ElemId, attrs: &[Attribute]) -> Frame {
     let w = id.w();
     let local = id.local.as_str();
     Frame {
         unresolved: unresolved_roles(id),
         text_container: text_container_kind(id),
-        carrier_step: carrier_step_for(id),
+        carrier_step: carrier_step_for(id, attrs),
         is_a_ext: id.local_w(NS_A) && local == "ext",
         is_unresolved_ext: id.unresolved && local == "ext",
         text_mc: TextMcFrame::default(),
@@ -3573,12 +3586,21 @@ fn text_mc_leave(state: &mut State, text_mc: TextMcFrame) {
     }
 }
 
-/// Probed DrawingML table carrier chain in the main document part (`V7`, `F41`).
+/// Probed `a:graphicData/@uri` for the DrawingML table carrier (`V7`, `F41`).
+const GRAPHIC_DATA_URI_TABLE: &str = "http://schemas.openxmlformats.org/drawingml/2006/table";
+/// Probed `a:graphicData/@uri` for the DrawingML chart carrier (`V7`, `F41`).
+const GRAPHIC_DATA_URI_CHART: &str = NS_C;
+
+/// Probed DrawingML table carrier chain from the main document root to `a:t` (`V7`, `F41`).
 const MAIN_DRAWING_TABLE_CHAIN: &[CarrierStep] = &[
+    CarrierStep::WDocument,
+    CarrierStep::WBody,
+    CarrierStep::WP,
+    CarrierStep::WR,
     CarrierStep::WDrawing,
     CarrierStep::WpInline,
     CarrierStep::AGraphic,
-    CarrierStep::AGraphicData,
+    CarrierStep::AGraphicDataTable,
     CarrierStep::ATbl,
     CarrierStep::ATr,
     CarrierStep::ATc,
@@ -3588,10 +3610,19 @@ const MAIN_DRAWING_TABLE_CHAIN: &[CarrierStep] = &[
     CarrierStep::AT,
 ];
 
-/// Probed chart reference carrier chain in the main document part (`V7`, `F41`).
-const MAIN_CHART_REF_CHAIN: &[CarrierStep] = &[CarrierStep::WDrawing, CarrierStep::WpInline, CarrierStep::AGraphic, CarrierStep::AGraphicData];
+/// Probed chart reference carrier chain from the main document root to `a:graphicData` (`V7`, `F41`).
+const MAIN_CHART_REF_CHAIN: &[CarrierStep] = &[
+    CarrierStep::WDocument,
+    CarrierStep::WBody,
+    CarrierStep::WP,
+    CarrierStep::WR,
+    CarrierStep::WDrawing,
+    CarrierStep::WpInline,
+    CarrierStep::AGraphic,
+    CarrierStep::AGraphicDataChart,
+];
 
-/// Probed chart-title carrier chain in a referenced DrawingML chart part (`V7`, `F41`).
+/// Probed chart-title carrier chain from the chart part root to `a:t` (`V7`, `F41`).
 const CHART_TITLE_CHAIN: &[CarrierStep] = &[
     CarrierStep::CChartSpace,
     CarrierStep::CChart,
@@ -3606,6 +3637,11 @@ const CHART_TITLE_CHAIN: &[CarrierStep] = &[
 /// Whether the frame is an MCE wrapper transparent to structural parent/chain lookup.
 fn is_transparent_mce_frame(f: &Frame) -> bool {
     f.alt || f.alt_branch_prev.is_some() || f.text_mc.is_process_content
+}
+
+/// Whether the non-transparent open frames match `path` exactly from the part root to the current frame.
+fn transparent_frames_match_exact(frames: &[Frame], path: &[CarrierStep]) -> bool {
+    frames.iter().filter(|f| !is_transparent_mce_frame(f)).map(|f| f.carrier_step).eq(path.iter().copied())
 }
 
 /// Whether the non-transparent open frames end with `suffix` (in parent-to-child order).
@@ -3651,7 +3687,7 @@ fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribu
         }
     } else if id.local_w(NS_C)
         && id.local == "chart"
-        && transparent_frames_match_suffix(&state.frames, MAIN_CHART_REF_CHAIN)
+        && transparent_frames_match_exact(&state.frames, MAIN_CHART_REF_CHAIN)
         && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
     {
         if state.active_chart_refs.len() >= cap {
@@ -3679,8 +3715,8 @@ fn classify_text_child(id: &ElemId) -> TextChildClass {
 fn text_carrier(text_scope: TextPartScope, container: TextContainer, frames: &[Frame]) -> TextCarrier {
     match text_scope {
         TextPartScope::MainDocument => {
-            if container == TextContainer::AT && transparent_frames_match_suffix(frames, MAIN_DRAWING_TABLE_CHAIN) {
-                TextCarrier::MainDrawingTable
+            if container == TextContainer::AT {
+                if transparent_frames_match_exact(frames, MAIN_DRAWING_TABLE_CHAIN) { TextCarrier::MainDrawingTable } else { TextCarrier::Other }
             } else {
                 TextCarrier::MainDocument
             }
@@ -3688,10 +3724,7 @@ fn text_carrier(text_scope: TextPartScope, container: TextContainer, frames: &[F
         TextPartScope::ReachableNonMain => {
             if container == TextContainer::Wt && root_carrier_is(frames, CarrierStep::WHdr) {
                 TextCarrier::HeaderPart
-            } else if container == TextContainer::AT
-                && root_carrier_is(frames, CarrierStep::CChartSpace)
-                && transparent_frames_match_suffix(frames, CHART_TITLE_CHAIN)
-            {
+            } else if container == TextContainer::AT && transparent_frames_match_exact(frames, CHART_TITLE_CHAIN) {
                 TextCarrier::ChartTitle
             } else {
                 TextCarrier::Other
