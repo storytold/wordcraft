@@ -336,8 +336,12 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
-/// Windows).
+/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset in every
+/// mode: Word moves it by neither a cell margin nor the indent nor a border (#8517).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
+    if t.props.bidi_visual {
+        return 0.0;
+    }
     let style = table_style(ctx, t);
     if ctx.doc.settings.compat_mode < 15 {
         first_cell_left_margin_in(t, default_margins(t, style.as_ref())) - t.props.indent.unwrap_or(0.0)
@@ -602,6 +606,10 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, style: Option
         // by that half.
         indent + half_edge_border(t, &tborders)
     } else {
+        // A right-to-left table too, though its first cell's left margin is on the cell's far
+        // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
+        // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
+        // moved ([`float_offset_shift`]).
         indent - first_cell_left_margin_in(t, margins_def)
     };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
