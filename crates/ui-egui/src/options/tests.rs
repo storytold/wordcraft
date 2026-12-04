@@ -258,6 +258,25 @@ fn autosave_option_enables_saved_files_without_authorizing_open_only_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn autosave_option_retick_keeps_the_switch_approval_of_an_opened_file() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-retick-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("opened.docx");
+    let mut seed = app();
+    seed.run("text.insert", json!({"text": "Opened for the AutoSave test."})).unwrap();
+    seed.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch grants permission");
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(true)));
+    assert!(opened.autosaves(), "ticking the Options box again keeps the approval");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One table over the Choice rows and the document's privacy options.
 #[test]
 fn save_privacy_checkboxes_set_the_privacy_options() {

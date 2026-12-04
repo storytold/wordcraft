@@ -667,9 +667,9 @@ impl PreferencesModel for OptionsModel<'_> {
                 if self.app.autosave_block() != Some(crate::AutoSaveBlock::Browser) {
                     self.app.autosave = v;
                     self.app.session.autosave = v;
-                    // The Options row clears any document opt-out so ticking it re-enables saved
-                    // documents without authorizing an opened-only file.
-                    if v {
+                    // The Options row clears a document opt-out so ticking it re-enables saved
+                    // documents; an opened-only file's switch approval (`Some(true)`) is kept.
+                    if v && self.app.autosave_choice == Some(false) {
                         self.app.autosave_choice = None;
                     }
                 }
