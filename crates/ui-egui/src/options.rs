@@ -243,6 +243,8 @@ impl<'a> OptionsModel<'a> {
         let size = ui.interface_size.percent().map_or_else(|| "auto".to_string(), |p| p.to_string());
         match page {
             "general" => vec![
+                #[cfg(not(target_arch = "wasm32"))]
+                ("general.wingman", Bool(ui.show_wingman)),
                 ("general.theme", Choice(ui.theme.code().to_string())),
                 ("general.interfaceSize", Choice(size)),
                 ("general.paperColor", Choice(id_of(&prefs.paper_color))),
@@ -326,6 +328,8 @@ impl PreferencesModel for OptionsModel<'_> {
                 GroupSpec::new(
                     Some(tl!("Interface")),
                     vec![
+                        #[cfg(not(target_arch = "wasm32"))]
+                        b("general.wingman", tl!("Show Wingman pane"), app.ui.show_wingman),
                         RowSpec::new(
                             "general.theme",
                             tl!("Interface theme:"),
@@ -627,6 +631,8 @@ impl PreferencesModel for OptionsModel<'_> {
     fn set(&mut self, key: &str, value: PrefValue) {
         use PrefValue::{Bool, Choice, Float, Int, Text};
         match (key, value) {
+            #[cfg(not(target_arch = "wasm32"))]
+            ("general.wingman", Bool(on)) => self.app.ui.show_wingman = on,
             ("general.theme", Choice(c)) => self.run("ui.theme", json!({"value": c})),
             ("general.interfaceSize", Choice(c)) => match c.parse::<u16>() {
                 Ok(percent) => self.run("ui.interfaceSize", json!({"percent": percent})),

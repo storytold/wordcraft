@@ -648,6 +648,9 @@ fn main() -> eframe::Result {
     }
     let nightly = launch_profile::current().is_nightly();
     let settings_dir = wordcraft_control_key::settings_dir();
+    if let Some(dir) = settings_dir.as_ref().filter(|_| prefs::enabled()) {
+        wordcraft_ui_egui::set_wingman_config_dir(dir.clone());
+    }
     // The log file lives in the settings directory, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they

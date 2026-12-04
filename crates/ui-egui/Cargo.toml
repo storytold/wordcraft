@@ -50,6 +50,8 @@ zbus = "=5.19.0"
 
 # Comment times in the user's own time zone (`local_time.rs`); the web app asks the browser.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-wingman.workspace = true
+regex = { workspace = true }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # The native file dialogs (rfd) and the self-updater (ureq, ring) do not build for wasm32.
 craft = { workspace = true, features = ["dialogs", "update"] }

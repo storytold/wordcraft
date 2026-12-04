@@ -36,6 +36,10 @@ pub mod chrome;
 pub mod colors;
 pub mod content_controls;
 pub mod control;
+#[cfg(not(target_arch = "wasm32"))]
+mod wingman;
+#[cfg(not(target_arch = "wasm32"))]
+pub use craft_wingman::set_config_dir as set_wingman_config_dir;
 pub mod credits;
 pub mod crop;
 pub mod dialogs;
@@ -379,6 +383,12 @@ pub(crate) fn migrate_units(v: &mut Value) {
 
 /// The application.
 pub struct WordApp {
+    #[cfg(not(target_arch = "wasm32"))]
+    wingman: craft_wingman::Wingman,
+    #[cfg(not(target_arch = "wasm32"))]
+    wingman_open: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    writing: crate::wingman::Writing,
     pub session: Session,
     pub ui: prefs::Prefs,
     pub services: Services,

@@ -86,6 +86,26 @@ pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 17).arrow(10).row
 /// Outlining tabs and showing the available tab strip. The output carries the record of the ribbon's
 /// controls for the keytips.
 pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.ui.show_wingman && app.has_document() && ui.available_width() >= 128.0 {
+        let compact = app.ui.ribbon_collapsed || app.session.view.read_mode;
+        let band = ui.available_rect_before_wrap();
+        let tile_left = band.right() - if compact { 88.0 } else { 74.0 };
+        let content = egui::Rect::from_min_max(band.min, egui::pos2(tile_left - 6.0, band.bottom()));
+        let mut ribbon = ui.new_child(egui::UiBuilder::new().max_rect(content));
+        ribbon.set_clip_rect(ui.clip_rect().intersect(content));
+        let out = show_ribbon(app, &mut ribbon);
+        let used = ribbon.min_rect();
+        let top = if compact { used.top() } else { out.tabs.map_or(used.top(), |tabs| tabs.bottom()) };
+        let tile = egui::Rect::from_min_max(egui::pos2(tile_left, top), egui::pos2(band.right(), used.bottom()));
+        app.wingman_tile(ui, tile, compact);
+        ui.advance_cursor_after_rect(egui::Rect::from_min_max(used.min, egui::pos2(band.right(), used.bottom())));
+        return out;
+    }
+    show_ribbon(app, ui)
+}
+
+fn show_ribbon(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     if app.session.view.read_mode {
         reading_toolbar(app, ui);
         return no_ribbon();

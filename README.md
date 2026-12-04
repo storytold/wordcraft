@@ -203,6 +203,8 @@ Web: `cd apps/wordcraft-web && trunk serve`, then open <http://127.0.0.1:8771/?s
 
 ## For agents: CLI and MCP
 
+For the in-editor assistant, see [Wingman](docs/wingman.md).
+
 WordCraft was designed to be driven by people *and* by AI agents.
 
 ```sh

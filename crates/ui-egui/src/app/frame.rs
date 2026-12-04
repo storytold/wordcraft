@@ -76,6 +76,11 @@ impl WordApp {
     /// shell's regions; a window another command swapped in mid-draw returns none.
     pub(super) fn paint_window(&mut self, ui: &mut egui::Ui) -> ShellRegions {
         crate::announce::expose(self, ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.wingman_open && (!self.ui.show_wingman || !self.has_document()) {
+            self.wingman.close();
+            self.wingman_open = false;
+        }
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
@@ -126,6 +131,8 @@ impl WordApp {
                     crate::canvas::empty_state(app, ui);
                     return;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                app.wingman_pane(ui);
                 panes::show(app, ui, |ui, _cx, app| {
                     if app.session.md_source.is_some() {
                         crate::md_source::show(app, ui);
