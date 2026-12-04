@@ -53,7 +53,7 @@ pub fn is_word_package(ext: &str) -> bool {
 }
 
 /// How a copy in another format is written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
     /// Print Markup: PDFs show tracked changes marked up and, with `comments`, each page scaled
     /// down beside a markup area with the comments in balloons (page images get the area too);
@@ -66,6 +66,9 @@ pub struct ExportOptions {
     pub word2003: bool,
     /// How digits look in PDFs and page images (the Numeral setting, `System` resolved).
     pub numeral: wordcraft_layout::NumeralMode,
+    /// How tracked changes are marked in PDFs and page images (Track Changes Options): the
+    /// insertion and deletion marks and colours the screen shows (#5232).
+    pub revisions: wordcraft_layout::display::MarkupOptions,
     /// A PDF or page image is written only if nothing in it is silently missing (a character no
     /// face can draw, a picture that is missing or can't be decoded); else the save fails with
     /// `strict: …` (#6005). Ignored for other formats.
@@ -281,14 +284,17 @@ fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
         || matches!(ext.as_str(), "mht" | "mhtml")
         || mht::is_mht(b)
     {
-        mht::import(b)
+        mht::import(b).map_err(|e| log::warn!("altChunk {}: the MHT cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("rtf") || ext == "rtf" || b.starts_with(b"{\\rtf") {
-        rtf::import(b).ok()?
+        rtf::import(b).map_err(|e| log::warn!("altChunk {}: the RTF cannot be read: {e}", c.part)).ok()?
     } else if ct.contains("html") || matches!(ext.as_str(), "html" | "htm" | "xhtml") {
         html::import_page(&html::decode_as(b, charset), &|_| None)
+            .map_err(|e| log::warn!("altChunk {}: the HTML cannot be read: {e}", c.part))
+            .ok()?
     } else if ct == "text/plain" || ext == "txt" {
         txt::import(b)
     } else {
+        log::warn!("altChunk {}: its type ({ct}) is not one WordCraft reads", c.part);
         return None;
     };
     // shortcut: pictures fit the chunk's default page, not the section it lands in; fit them there if wide pictures in chunks overflow narrow sections.
@@ -493,7 +499,7 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
         // Pictures referenced by a relative path load from beside the HTML file.
         let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
         let html = wordcraft_formats::html::decode(&bytes);
-        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region));
+        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
         fit_pictures(&mut doc);
         opened(&mut doc);
         return Ok((doc, false));
@@ -727,6 +733,94 @@ pub fn read_file_head(path: &str, max: u64) -> Result<Vec<u8>, String> {
     let mut head = Vec::new();
     file.take(max).read_to_end(&mut head).map_err(|e| format!("{path}: {e}"))?;
     Ok(head)
+}
+
+/// Web fallback for [`read_file_capped`] and [`read_file_head`], returning an error explaining
+/// that files are opened through the browser on the web.
+pub fn wasm_read_file_fallback(path: &str) -> Result<Vec<u8>, String> {
+    Err(format!("{path}: files are opened through the browser on the web"))
+}
+
+/// Web fallback for [`read_file_capped`].
+#[cfg(target_arch = "wasm32")]
+pub fn read_file_capped(path: &str, _max: u64, _what: &str) -> Result<Vec<u8>, String> {
+    wasm_read_file_fallback(path)
+}
+
+/// Web fallback for [`read_file_head`].
+#[cfg(target_arch = "wasm32")]
+pub fn read_file_head(path: &str, _max: u64) -> Result<Vec<u8>, String> {
+    wasm_read_file_fallback(path)
+}
+
+/// Classification of file validation errors for configuration settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileCheckError {
+    /// Automation access violation or I/O error.
+    Access(String),
+    /// The target path is a directory instead of a regular file.
+    IsDirectory(String),
+    /// The target path is a symbolic link instead of a regular file.
+    IsSymlink(String),
+    /// The path does not exist or is not a regular file.
+    NotFound(String),
+    /// The file exceeds the permitted size limit.
+    TooLarge(String),
+}
+
+impl std::fmt::Display for FileCheckError {
+    /// Format the file check error message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Access(s) | Self::IsDirectory(s) | Self::IsSymlink(s) | Self::NotFound(s) | Self::TooLarge(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Check that `path` is an accessible regular file within `max` bytes.
+///
+/// Ensures the path is within automation read and write roots, exists, is not a symbolic link,
+/// is not a directory, is a regular writable file, and does not exceed `max` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_regular_file_setting(path: &std::path::Path, max: u64, key: &str) -> Result<(), FileCheckError> {
+    crate::file_access::check_read(&path.to_string_lossy()).map_err(FileCheckError::Access)?;
+    crate::file_access::check_write(&path.to_string_lossy()).map_err(FileCheckError::Access)?;
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err(FileCheckError::Access(format!("{}: {e}", path.display()))),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(FileCheckError::IsSymlink(format!("`{key}`: {} is a symbolic link, not a regular file", path.display())));
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err(FileCheckError::Access(format!("{}: {e}", path.display()))),
+    };
+    if meta.is_dir() {
+        return Err(FileCheckError::IsDirectory(format!("`{key}`: {} is a folder, not a file", path.display())));
+    }
+    if !meta.is_file() {
+        return Err(FileCheckError::NotFound(format!("no file at {}", path.display())));
+    }
+    if meta.len() > max {
+        return Err(FileCheckError::TooLarge(format!("{} is larger than the custom dictionary limit", path.display())));
+    }
+    if meta.permissions().readonly() {
+        return Err(FileCheckError::Access(format!("{}: file is read-only", path.display())));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true);
+    // A named pipe swapped in after the metadata check would block `open`; non-blocking fails it at once.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    open.open(path).map_err(|e| FileCheckError::Access(format!("{}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Web fallback for [`check_regular_file_setting`].
+#[cfg(target_arch = "wasm32")]
+pub fn check_regular_file_setting(path: &std::path::Path, _max: u64, _key: &str) -> Result<(), FileCheckError> {
+    Err(FileCheckError::Access(format!("{}: files are opened through the browser on the web", path.display())))
 }
 
 /// An entry of [`list_dir`]: a file or folder (links followed).

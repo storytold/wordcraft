@@ -157,6 +157,41 @@ fn font_commands_override_inherited_complex_script_properties_explicitly() {
 }
 
 #[test]
+fn bold_and_italic_buttons_follow_what_a_complex_script_run_shows() {
+    // Thai marked `w:cs` with `w:b`/`w:i` and no `w:bCs`/`w:iCs` is drawn plain, so the buttons
+    // are off and the first click makes it bold and italic.
+    let mut s = session("ทดสอบ", false);
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for r in &mut p.runs {
+        (r.props.cs, r.props.bold, r.props.italic) = (Some(true), Some(true), Some(true));
+    }
+    run(&mut s, "select.all", json!({}));
+    let state = run(&mut s, "format.state", json!({}));
+    assert_eq!((state["bold"].as_bool(), state["italic"].as_bool()), (Some(false), Some(false)));
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "format.italic", json!({}));
+    let c = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).clone();
+    assert_eq!((c.bold_cs, c.italic_cs), (Some(true), Some(true)));
+    let state = run(&mut s, "format.state", json!({}));
+    assert_eq!((state["bold"].as_bool(), state["italic"].as_bool()), (Some(true), Some(true)));
+
+    // A right-to-left run is drawn with its complex-script values too.
+    let mut s = session("שלום", true);
+    let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for r in &mut p.runs {
+        (r.props.rtl, r.props.bold, r.props.bold_cs, r.props.italic, r.props.italic_cs) =
+            (Some(true), Some(true), Some(false), Some(true), Some(false));
+    }
+    run(&mut s, "select.all", json!({}));
+    let state = run(&mut s, "format.state", json!({}));
+    assert_eq!((state["bold"].as_bool(), state["italic"].as_bool()), (Some(false), Some(false)));
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "format.italic", json!({}));
+    let c = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).clone();
+    assert_eq!((c.bold, c.bold_cs, c.italic, c.italic_cs), (Some(true), Some(true), Some(true), Some(true)));
+}
+
+#[test]
 fn arrow_keys_move_visually_in_rtl_text() {
     let fa = "سلام دنیا";
     let mut s = session(fa, true);
@@ -189,6 +224,27 @@ fn arrow_keys_move_visually_in_rtl_text() {
     // Left with a selection collapses to its left edge: the logical end.
     run(&mut s, "caret.left", json!({}));
     assert_eq!(s.sel.focus.off, b.off);
+}
+
+#[test]
+fn arrow_keys_skip_hidden_deletions_in_rtl_text() {
+    let text = "אבגדה";
+    let mut s = session(text, true);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "בגד"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    for (command, from, to, direction) in [("caret.left", 0, text.len(), -1.0), ("caret.right", text.len(), 0, 1.0)] {
+        s.sel = crate::Selection::caret(Pos::body(0, from));
+        for _ in 0..2 {
+            let before = caret_x(&mut s);
+            run(&mut s, command, json!({}));
+            assert!((caret_x(&mut s) - before) * direction > 0.01, "{command} moves to the next visual stop");
+            assert!(s.sel.focus.off <= "א".len() || s.sel.focus.off >= "אבגד".len());
+        }
+        assert_eq!(s.sel.focus.off, to);
+    }
 }
 
 #[test]
