@@ -437,6 +437,10 @@ pub struct WordApp {
     /// The font database's [`generation`](wordcraft_fonts::FontDb::generation) last seen: when
     /// fonts are added or removed (by any route) the font lists and the layout are refreshed.
     font_generation: u64,
+    /// Test-only catalog override so UI tests list only fixed `assets/fonts/` without scanning
+    /// the host's system fonts.
+    #[cfg(test)]
+    pub(crate) font_catalog: Option<std::sync::Arc<craft::font_manager::Catalog>>,
     /// Focus (#1678): the ribbon is dropped down from the Focus bar, over the page. The shell
     /// owns the flag while it draws; the app reads it back after each pass.
     pub(crate) ribbon_dropped: bool,

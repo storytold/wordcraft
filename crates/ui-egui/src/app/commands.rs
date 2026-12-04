@@ -8,7 +8,7 @@ use super::{
     MAX_RECENT, SaveInFlight, Value, WordApp, applied_font, chrome, crop, dialogs, file_dialogs, i18n, json, keeps_everything, panes, printing,
     push_recent_font, system_clipboard, table_pen, theme, zotero,
 };
-use crate::colors;
+use crate::{colors, paste_picture};
 
 /// The document's own save stamps: zoom, last-modified-by, created, modified and revision.
 type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
@@ -44,6 +44,10 @@ impl WordApp {
         {
             return Ok(result);
         }
+        if id == "ui.quit" {
+            self.clear_command_targets(id);
+            return Ok(json!({"quit": self.quit()}));
+        }
         // Undo and Redo act on whole steps: a SmartArt typing run still open is folded into its one step first,
         // or Undo would take back only the last keystroke of it.
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
@@ -73,12 +77,14 @@ impl WordApp {
         }
         // All ordinary Paste controls use the same system clipboard formats.
         let mut params = params;
-        if let Some(r) = system_clipboard::fill(self, id, &mut params) {
-            return r;
-        }
+        let bitmap_if_empty = match system_clipboard::fill(self, id, &mut params) {
+            system_clipboard::PasteFill::Continue => false,
+            system_clipboard::PasteFill::BitmapIfEmpty => true,
+            system_clipboard::PasteFill::Handled(result) => return result,
+        };
         let applied = applied_font(id, &params);
         let previous = std::mem::replace(&mut self.user_origin, true);
-        let r = self.execute_user(id, params);
+        let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
@@ -148,6 +154,10 @@ impl WordApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.execute_command(id, params, false)
+    }
+
+    fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
@@ -277,11 +287,17 @@ impl WordApp {
         let math_session = self.session.math.as_ref().map(|m| m.session);
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
-        let r = if self.ime_origin {
-            self.session.run_ime(id, &params).map_err(|e| e.to_string())
-        } else {
-            self.session.run(id, &params).map_err(|e| e.to_string())
-        };
+        let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
+        // Only the engine's no-content result can fall back. Protection and insertion failures
+        // still report their own error, and the empty paste did not create an undo step.
+        if bitmap_if_empty
+            && matches!(&r, Err(wordcraft_engine::CmdError::ClipboardEmpty))
+            && let Some(clip) = system_clipboard::handle(self)
+            && let Some(png) = paste_picture::bitmap_png(&clip).inspect_err(|e| self.status(e.clone()))?
+        {
+            return paste_picture::insert_bitmap(self, &png);
+        }
+        let r = r.map_err(|e| e.to_string());
         if self.session.ime_body_epoch() != body_epoch {
             self.canvas.ime_interrupted_preedit |= composing_before;
             // The body (or the whole document) was replaced under the same id — setText, a
@@ -859,8 +875,16 @@ impl WordApp {
                 };
                 return Some(self.answer_save_changes(answer));
             }
-            // The app menu's Quit (⌘Q): asks about each unsaved document, as the Dock's Quit does.
-            "ui.quit" => json!({"quit": self.quit()}),
+            // Programmatic calls (`execute`, control channel, MCP) never open the Save prompt:
+            // unsaved work needs `{"force": true}`, as `app.quit` does (#8709, #8793).
+            // The app menu's Quit (⌘Q) runs through `WordApp::run`, which calls `self.quit()`.
+            "ui.quit" => {
+                if let Some(e) = crate::control::quit_refused(self, p) {
+                    return Some(Err(e.into()));
+                }
+                self.quit_requested = true;
+                json!({"quit": true})
+            }
             "ui.openFileDialog" => {
                 self.open_dialog();
                 json!({})

@@ -61,6 +61,9 @@ struct Breaker<'e> {
     i: usize,
     top: f32,
     first: bool,
+    /// Whether `[top - space_before, top]` holds laid-out space before (initially and after a
+    /// Top-and-Bottom push), rather than a span cleared past a side-wrapping object (#8614, #8687).
+    space_band: bool,
     /// The rest of the current row: spans on the far side of floating objects, left to right.
     row_rest: VecDeque<(f32, f32)>,
     row_first: usize,
@@ -232,6 +235,7 @@ impl<'e> Breaker<'e> {
             i: 0,
             top: 0.0,
             first: true,
+            space_band: true,
             row_rest: VecDeque::new(),
             row_first: 0,
             skipped: 0,
@@ -268,13 +272,13 @@ impl<'e> Breaker<'e> {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
             // its first line) is a block the first line must start below, with that space before
-            // laid out again under it (#7143). Exclusions are relative to the first line's
-            // original top (0), so keep the band anchored there (`[-before, est_h]`) even after
-            // `row_spans` or `skip_row` moves `self.top` down past a side-wrapping object (#8614):
-            // only the space the flow actually laid out above 0 holds a space-before obstruction.
-            if self.first && self.space_before > 0.0 {
+            // laid out again under it (#7143). Look `space_before` above `self.top` initially and
+            // after a Top-and-Bottom push so stacked Top-and-Bottom objects re-apply `space_before`
+            // too (#8687), but not after a side-wrapping push (`row_spans` or `skip_row`), where
+            // the span above `self.top` was cleared past a side-wrapping object (#8614).
+            if self.first && self.space_band && self.space_before > 0.0 {
                 let before = self.space_before;
-                let row = (-before, self.est_h + before, self.table_h);
+                let row = (self.top - before, self.est_h + before, self.table_h + before);
                 if let Some(below) = self
                     .exclusions
                     .iter()
@@ -282,8 +286,12 @@ impl<'e> Breaker<'e> {
                     .filter(|e| e.intersects_row(row.0, row.1, row.2, lo, self.base_right))
                     .map(|e| e.bottom)
                     .reduce(f32::max)
+                    && below + before > self.top
+                    && guard < 50
                 {
-                    self.top = self.top.max(below + before);
+                    self.top = below + before;
+                    guard += 1;
+                    continue;
                 }
             }
             let row = (self.top, self.est_h, self.table_h);
@@ -298,6 +306,7 @@ impl<'e> Breaker<'e> {
                 }
                 Err(below) if below > self.top && guard < 50 => {
                     self.top = below;
+                    self.space_band = false;
                     guard += 1;
                 }
                 Ok((None, _)) | Err(_) => {
@@ -379,6 +388,7 @@ impl<'e> Breaker<'e> {
             self.top + even_row(self.lines.get_mut(self.row_first..).unwrap_or_default())
         } else {
             // Nothing on this row: go below the first object that ends, as when no span is wide enough.
+            self.space_band = false;
             self.exclusions
                 .iter()
                 .filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, sc.row_lo, self.base_right))
