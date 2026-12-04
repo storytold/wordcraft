@@ -379,7 +379,9 @@ impl WordApp {
                     }
                     AfterSave::AutoSave => {
                         if saved {
+                            self.autosave_choice = None;
                             self.autosave = true;
+                            self.session.autosave = true;
                         } else if let Some(Err(error)) = &result {
                             self.fail_save_as(error);
                         }

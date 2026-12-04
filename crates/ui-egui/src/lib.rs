@@ -505,10 +505,11 @@ pub struct WordApp {
     /// Read Aloud: the start of the sentence the caret was last moved to, and the last error shown.
     pub(crate) read_aloud_at: Option<wordcraft_engine::doc::Pos>,
     pub(crate) read_aloud_error: Option<String>,
-    /// The file the document was last explicitly saved to in this session; AutoSave writes only
-    /// there. A file that was merely opened isn't rewritten until the user saves it: saving drops
-    /// whatever WordCraft can't represent (content controls, charts, macros…).
+    /// The file the document was last explicitly saved to in this session.
     autosave_path: Option<std::path::PathBuf>,
+    /// The document's explicit AutoSave switch choice. None follows the shared preference
+    /// once the document has been saved here.
+    autosave_choice: Option<bool>,
     /// The file on disk the document was read from or saved to. A document opened from bytes
     /// (`file.open` with `data`) only names a file, so the AutoSave switch can't cover it.
     read_from: Option<std::path::PathBuf>,

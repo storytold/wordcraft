@@ -218,7 +218,8 @@ document: the tool works on that document and the active one stays active.
 
 An id that names no open document, or a value that isn't a whole number from 0 up, is a tool error.
 `execute` with `view.switchWindows {"id": n}` makes a document active, and `file.closeDocument
-{"id": n, "force"?: true}` closes one (unsaved changes need `force`). Through `--connect`, `doc`
+{"id": n, "force"?: true}` closes one (unsaved changes need `force`); `file.close {"save"?: true, "force"?: true}` closes the shown
+document, and unsaved changes need `save` (write, then close) or `force`. Through `--connect`, `doc`
 reaches the app's control channel (see [Open documents](control-protocol.md#open-documents)); the
 app's window keeps showing the document it showed. `screenshot`, `click` and `key` act on the
 window, so they work on the document on screen.
