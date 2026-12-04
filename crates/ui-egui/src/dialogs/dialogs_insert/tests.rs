@@ -176,7 +176,8 @@ fn insert_diagram_dialog_shows_every_layout() {
 }
 
 fn symbol_double_click_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
-    // Keep the two clicks inside egui's double-click window; `testing::harness` uses the default 0.1 s step.
+    // Its own harness rather than `testing::harness`: a double click needs `with_step_dt` to keep the
+    // two clicks inside egui's double-click window, and `testing::harness` steps the default 0.1 s.
     crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| a)
 }
 
@@ -219,13 +220,10 @@ fn double_clicking_a_recent_symbol_inserts_it() {
     assert!(h.state().dialog_host.get_dyn(id).is_some(), "insert mode keeps the Symbol dialog open");
 }
 
-/// Selecting and inserting a recent symbol whose saved font differs from the dialog's current
-/// font and lacks that glyph still inserts the clicked symbol (not the reloaded font's first
-/// character).
+/// Double-clicking a recent symbol whose saved font differs from the dialog's current font and
+/// lacks that glyph still inserts the clicked symbol (not the reloaded font's first character).
 #[test]
 fn cross_font_recent_symbol_inserts_clicked_character() {
-    use egui::{Event, Modifiers, PointerButton, accesskit::Role};
-
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     // Use a PUA code point absent from the resolved fallback font so `form.load()` swaps `selected`
     // to the font's first glyph unless `recent_row` restores it after loading.
@@ -235,14 +233,7 @@ fn cross_font_recent_symbol_inserts_clicked_character() {
     let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
     h.run_steps(3);
 
-    let at = recent_tile_center(&mut h, "\u{E999}");
-    h.event(Event::PointerMoved(at));
-    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(3);
-    h.get_by_role_and_label(Role::Button, "Insert").click();
-    h.run_steps(3);
+    double_click_recent_symbol(&mut h, "\u{E999}");
 
     let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
     assert!(text.starts_with('\u{E999}'), "cross-font recent symbol must insert U+E999 rather than a fallback glyph: {text:?}");
