@@ -254,11 +254,15 @@ impl WordApp {
 
     /// Quit the app (the app menu's Quit): ask about every document with unsaved work, each in
     /// its window, as [`WordApp::close_requested`] does. True when the app may quit now; the
-    /// host closes it once `quit_requested` is set.
+    /// host closes it once `quit_requested` is set. The text typed in a focused field commits
+    /// only on that close, so a quit that found nothing unsaved checks once more there and asks
+    /// then if the text left something unsaved: a true answer can still turn into a prompt.
     pub fn quit(&mut self) -> bool {
+        let answered = self.quit_requested;
         let go = self.close_requested();
         if go {
             self.quit_requested = true;
+            self.quit_recheck |= !answered;
         }
         go
     }

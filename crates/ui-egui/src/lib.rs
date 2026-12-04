@@ -481,6 +481,9 @@ pub struct WordApp {
     /// Escape may leave full screen. Read before anything handles the frame's keys.
     escape_free: bool,
     pub quit_requested: bool,
+    /// A quit ([`WordApp::quit`]) went ahead with nothing unsaved. The root close that ends it checks once more,
+    /// because a focused field's typed text commits to its document only on that close (#8790).
+    pub(crate) quit_recheck: bool,
     pub autosave: bool,
     /// The document's fonts that aren't installed, for the status bar and the font box, and the
     /// layout they were read from.
