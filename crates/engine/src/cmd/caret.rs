@@ -48,6 +48,24 @@ pub fn specs() -> Vec<CommandSpec> {
             .key("Mod+End")
             .params(EXTEND)
             .pure(),
+        // Word's table keys: the first or last cell of the caret's row or column (not on macOS, where Option+Home and
+        // Option+End scroll).
+        CommandSpec::new("caret.rowFirstCell", "First Cell in Row", "Navigation", |s, v| mv(s, v, |s, f| cell_end(s, f, Edge::RowFirst)))
+            .key(super::non_mac("Alt+Home"))
+            .params(EXTEND)
+            .pure(),
+        CommandSpec::new("caret.rowLastCell", "Last Cell in Row", "Navigation", |s, v| mv(s, v, |s, f| cell_end(s, f, Edge::RowLast)))
+            .key(super::non_mac("Alt+End"))
+            .params(EXTEND)
+            .pure(),
+        CommandSpec::new("caret.columnFirstCell", "First Cell in Column", "Navigation", |s, v| mv(s, v, |s, f| cell_end(s, f, Edge::ColumnFirst)))
+            .key(super::non_mac("Alt+PageUp"))
+            .params(EXTEND)
+            .pure(),
+        CommandSpec::new("caret.columnLastCell", "Last Cell in Column", "Navigation", |s, v| mv(s, v, |s, f| cell_end(s, f, Edge::ColumnLast)))
+            .key(super::non_mac("Alt+PageDown"))
+            .params(EXTEND)
+            .pure(),
         CommandSpec::new("caret.pageUp", "Page Up", "Navigation", |s, v| page(s, v, -1)).key("PageUp").params(EXTEND).pure(),
         CommandSpec::new("caret.pageDown", "Page Down", "Navigation", |s, v| page(s, v, 1)).key("PageDown").params(EXTEND).pure(),
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
@@ -95,6 +113,33 @@ fn mv(s: &mut Session, v: &Value, f: fn(&mut Session, &Pos) -> Pos) -> CmdResult
     let to = f(s, &from);
     apply(s, to, ext);
     sel_result(s)
+}
+
+/// Which end of the caret's table row or column a table key moves to.
+#[derive(Clone, Copy)]
+enum Edge {
+    RowFirst,
+    RowLast,
+    ColumnFirst,
+    ColumnLast,
+}
+
+/// The start of the cell at `edge` of the row or column holding `f`, in the innermost table around it. A row with fewer
+/// cells (merged across) takes its last cell for the column. Outside a table the caret stays where it is.
+fn cell_end(s: &mut Session, f: &Pos, edge: Edge) -> Pos {
+    let Some((tpath, r, c)) = f.path.cell() else { return f.clone() };
+    let Some(t) = s.doc.table(f.story, &tpath) else { return f.clone() };
+    let last_row = t.rows.len().saturating_sub(1);
+    let (nr, nc) = match edge {
+        Edge::RowFirst => (r, 0),
+        Edge::RowLast => (r, t.rows.get(r).map_or(0, |row| row.cells.len().saturating_sub(1))),
+        Edge::ColumnFirst => (0, c),
+        Edge::ColumnLast => (last_row, c),
+    };
+    let nc = nc.min(t.rows.get(nr).map_or(0, |row| row.cells.len().saturating_sub(1)));
+    let mut path = tpath.0.clone();
+    path.extend([nr as u32, nc as u32, 0]);
+    Pos { story: f.story, path: wordcraft_doc::Path(path), off: 0 }
 }
 
 /// Does the caret's paragraph read right to left?
