@@ -107,6 +107,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         at: (0, 0),
         links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
+        bookmark_dests: Default::default(),
     };
     if let Some(o) = ex.outline(pages) {
         pdf.set_outline(o);

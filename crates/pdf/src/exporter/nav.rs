@@ -9,7 +9,17 @@ impl Exporter<'_> {
     /// in a paragraph split across pages need not be the paragraph's first page. Bookmarks in
     /// footnotes, endnotes and text boxes count too (#7287, #7286); with two of one name, in any
     /// case, the body's wins. Headers, footers and comments are left out: they have no single place.
+    /// Each name is resolved once, however many links point at it.
     pub(crate) fn bookmark(&self, name: &str) -> Option<(usize, f32, f32)> {
+        if let Some(found) = self.bookmark_dests.borrow().get(name) {
+            return *found;
+        }
+        let found = self.find_bookmark(name);
+        self.bookmark_dests.borrow_mut().insert(name.to_owned(), found);
+        found
+    }
+
+    fn find_bookmark(&self, name: &str) -> Option<(usize, f32, f32)> {
         let stories = self.bookmarks.get_or_init(|| {
             let index = |list: Vec<(String, wordcraft_doc::Pos)>| {
                 let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
@@ -31,14 +41,23 @@ impl Exporter<'_> {
         // The body first, by exact then any-case name, then the notes and text boxes.
         let lower = name.to_ascii_lowercase();
         let pos = stories.iter().find_map(|(exact, folded)| exact.get(name).or_else(|| folded.get(&lower)))?.clone();
-        if let Some(c) = self.lay.caret(&pos)
+        // Search for the caret from each page the layout index has a piece of the paragraph on,
+        // not from page 1: a paragraph split between linked text boxes can be on pages that
+        // aren't next to each other. Without an index entry (a text box in a header), from page 1.
+        let places = self.lay.index.get(&(pos.story, pos.path.clone()));
+        // The body's lookup goes through the index whatever the hint: one search is enough.
+        let mut hints: Vec<usize> = places.into_iter().flatten().map(|(pi, _)| *pi).collect();
+        hints.dedup();
+        if hints.is_empty() || pos.story == StoryRef::Body {
+            hints = vec![0];
+        }
+        // A part shown in full on several pages (a text box in a repeated header row) jumps to
+        // the first copy on an exported page.
+        if let Some(c) = hints.iter().filter_map(|pi| self.lay.caret_on(&pos, *pi)).find(|c| self.out_index.contains_key(&c.page))
             && let Some((out, fit)) = self.out_index.get(&c.page)
         {
             // The left edge of the paragraph's piece on that page, at the top of the line.
-            let x = self
-                .lay
-                .index
-                .get(&(pos.story, pos.path.clone()))
+            let x = places
                 .into_iter()
                 .flatten()
                 .filter(|(pi, _)| *pi == c.page)
@@ -49,6 +68,11 @@ impl Exporter<'_> {
                 .unwrap_or(c.x);
             let (x, y) = fit.point(x, c.top);
             return Some((*out, x, y));
+        }
+        // A note's or text box's bookmark whose own line isn't exported (cut off by a
+        // fixed-height box, or on a page left out) gets no link, not one to its paragraph's start.
+        if pos.story != StoryRef::Body {
+            return None;
         }
         self.locate(pos.story, &pos.path)
     }

@@ -1946,6 +1946,7 @@ fn bookmark_destination_is_the_page_of_its_start() {
         at: (0, 0),
         links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
+        bookmark_dests: Default::default(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
     assert_eq!(page, 1, "the bookmark is on the second page");
@@ -2132,6 +2133,168 @@ fn a_body_bookmark_wins_over_a_part_bookmark_in_another_case() {
         let jumps = link_to_part_bookmark("target", kind, Some("Target"));
         assert_eq!(jumps.len(), 1, "{kind:?}: the link has an annotation");
         assert_eq!(jumps[0], Some(0), "{kind:?}: the link stays on the first page, at the body bookmark");
+    }
+}
+
+/// Each link annotation on the first page of `bytes`: its target (the annotation's text), the
+/// index of the page it jumps to, and the top of its destination (PDF units, from the bottom).
+fn first_page_link_dests(bytes: Vec<u8>) -> Vec<(String, Option<usize>, f32)> {
+    use hayro_syntax::object::{Array, Dict, Object};
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let pages: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
+    pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .into_iter()
+        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .filter_map(|a| {
+            let dest = a.get::<Array>(b"Dest")?;
+            let target =
+                a.get::<hayro_syntax::object::String>(b"Contents").map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned()).unwrap_or_default();
+            // The raw reference: a destination on the first page refers to the page being read.
+            let page = dest.raw_iter().next().and_then(|o| o.as_obj_ref()).map(Into::into).and_then(|t| pages.iter().position(|p| *p == Some(t)));
+            let top = match dest.iter::<Object>().nth(3) {
+                Some(Object::Number(n)) => n.as_f32(),
+                _ => f32::NAN,
+            };
+            Some((target, page, top))
+        })
+        .collect()
+}
+
+/// A bookmark in a fixed-height text box whose line is cut off below the box isn't in the PDF,
+/// so a link to it gets no annotation, rather than one to the start of its paragraph; a
+/// bookmark on a line the box shows keeps its link.
+#[test]
+fn a_link_to_a_bookmark_cut_off_in_a_text_box_has_no_annotation() {
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::{Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let link = |name: &str| CharProps { link: Some(format!("#{name}")), ..Default::default() };
+    d.body = vec![
+        para_block(Paragraph::with_text("Go to the shown line", link("Shown"))),
+        para_block(Paragraph::with_text("Go to the cut line", link("Cut"))),
+    ];
+    let mut boxed = Paragraph::with_text(&format!("Shown {}Hiddenword", "filler ".repeat(80)), CharProps::default());
+    let cut_at = boxed.text.find("Hiddenword").unwrap();
+    boxed.insert_object(cut_at, InlineObject::BookmarkStart { name: "Cut".into() }, &CharProps::default()).unwrap();
+    boxed.insert_object(0, InlineObject::BookmarkStart { name: "Shown".into() }, &CharProps::default()).unwrap();
+    let id = d.add_part(PartKind::TextBox, vec![para_block(boxed)]);
+    assert!(!d.parts[&id].body.auto_fit, "the box keeps its height");
+    let mut anchor = Paragraph::with_text("Second page ", CharProps::default());
+    anchor.props.page_break_before = Some(true);
+    let shape = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 120.0,
+        h: 40.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::Inline, ..Default::default() },
+        story: Some(id),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    anchor.insert_object(anchor.len(), shape, &CharProps::default()).unwrap();
+    d.body.push(para_block(anchor));
+
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let text = extract_text(&bytes);
+    assert!(squash(&text[1]).contains("Shown"), "the box shows its first line");
+    assert!(!squash(&text[1]).contains("Hiddenword"), "the bookmarked line is cut off below the box");
+    let dests = first_page_link_dests(bytes);
+    let targets: Vec<_> = dests.iter().map(|(t, ..)| t.as_str()).collect();
+    assert_eq!(targets, ["#Shown"], "only the link to the shown line has an annotation");
+    assert_eq!(dests[0].1, Some(1), "it jumps to the box's page");
+}
+
+/// A paragraph that flows from a text box on page 2 into its linked box on page 5 keeps a link
+/// to a bookmark in the part page 5 shows: the pages between show none of it.
+#[test]
+fn a_link_to_a_bookmark_in_a_linked_text_box_on_a_later_page_exports() {
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::{Float, ShapeKind, Wrap};
+
+    let mut d = Document::new();
+    let link = CharProps { link: Some("#Far".into()), ..Default::default() };
+    d.body = vec![para_block(Paragraph::with_text("Go far", link))];
+    let mut text = Paragraph::with_text(&format!("Near {}Farword", "filler ".repeat(16)), CharProps::default());
+    let far = text.text.find("Farword").unwrap();
+    text.insert_object(far, InlineObject::BookmarkStart { name: "Far".into() }, &CharProps::default()).unwrap();
+    let first = d.add_part(PartKind::TextBox, vec![para_block(text)]);
+    let second = d.add_part(PartKind::TextBox, Vec::new());
+    d.parts.get_mut(&first).unwrap().body.next = Some(second);
+    let boxed = |story: u32| InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 120.0,
+        h: 60.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap: Wrap::Inline, ..Default::default() },
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    for (k, story) in [(1, Some(first)), (2, None), (3, None), (4, Some(second))] {
+        let mut p = Paragraph::with_text(&format!("Page {k} "), CharProps::default());
+        p.props.page_break_before = Some(true);
+        if let Some(story) = story {
+            p.insert_object(p.len(), boxed(story), &CharProps::default()).unwrap();
+        }
+        d.body.push(para_block(p));
+    }
+
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let text = extract_text(&bytes);
+    assert!(squash(&text[1]).contains("Near"), "the first box starts the paragraph");
+    assert!(!squash(&text[1]).contains("Farword") && squash(&text[4]).contains("Farword"), "the bookmarked line is in the linked box");
+    assert!(!squash(&text[2]).contains("filler") && !squash(&text[3]).contains("filler"), "the pages between show none of it");
+    let dests = first_page_link_dests(bytes);
+    assert_eq!(dests.len(), 1, "the link has an annotation");
+    assert_eq!(dests[0].1, Some(4), "it jumps to the linked box's page");
+}
+
+/// Links to bookmarks in footnotes spread over many pages each jump to their own note's page,
+/// to the bookmarked line: a bookmark late in a long note paragraph lands below one at its start.
+#[test]
+fn links_to_note_bookmarks_on_many_pages_jump_to_their_lines() {
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::NoteKind;
+
+    const PAGES: usize = 12;
+    let mut d = Document::new();
+    let mut links = Paragraph::new();
+    for k in 0..PAGES {
+        for name in [format!("start{k}"), format!("late{k}")] {
+            let link = CharProps { link: Some(format!("#{name}")), ..CharProps::default() };
+            links.insert_text(links.len(), &format!("{name} "), &link).unwrap();
+        }
+    }
+    d.body = vec![para_block(links)];
+    for k in 0..PAGES {
+        let mut note = Paragraph::with_text(&format!("Note {k} {}Late", "words that wrap the note ".repeat(12)), CharProps::default());
+        let late = note.text.find("Late").unwrap();
+        note.insert_object(late, InlineObject::BookmarkStart { name: format!("late{k}") }, &CharProps::default()).unwrap();
+        note.insert_object(0, InlineObject::BookmarkStart { name: format!("start{k}") }, &CharProps::default()).unwrap();
+        let id = d.add_part(PartKind::Footnote, vec![para_block(note)]);
+        let mut p = Paragraph::with_text(&format!("Body of page {k} "), CharProps::default());
+        p.props.page_break_before = Some(true);
+        p.insert_object(p.len(), InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: String::new() }, &CharProps::default()).unwrap();
+        d.body.push(para_block(p));
+    }
+
+    let dests = first_page_link_dests(export(&d, &PdfOptions::default()).unwrap());
+    assert_eq!(dests.len(), 2 * PAGES, "every link has an annotation");
+    let dest = |name: String| dests.iter().find(|(t, ..)| *t == format!("#{name}")).map(|(_, page, top)| (*page, *top)).unwrap();
+    for k in 0..PAGES {
+        let (start, late) = (dest(format!("start{k}")), dest(format!("late{k}")));
+        assert_eq!(start.0, Some(k + 1), "note {k}'s start is on its page");
+        assert_eq!(late.0, start.0, "note {k}'s late bookmark is on the same page");
+        assert!(late.1 < start.1, "note {k}: the late bookmark's line is below the note's first line");
     }
 }
 
