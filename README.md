@@ -386,6 +386,8 @@ emerge --ask app-office/wordcraft-bin
 
 ### FreeBSD
 
+Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
+
 | Build | File |
 |---|---|
 | x86_64 | `wordcraft-<ver>-freebsd-x86_64.tar.gz` |
