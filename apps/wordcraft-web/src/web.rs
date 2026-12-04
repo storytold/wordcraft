@@ -209,6 +209,7 @@ fn query_param(key: &str) -> Option<String> {
 fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
     let ctx = ctx.clone();
     move || ctx.request_repaint()
+}
 
 /// craft-live mode: the fragment's configuration (or why it can't be used: the shell's
 /// `craft-live:config` may still bring one), with `craft-live:hello` sent and the shell listened
@@ -319,10 +320,10 @@ impl eframe::App for WebShell {
         self.app.logic(ctx);
         if let Some(author) = &self.author {
             author.keep_own_author(&self.settings);
+        }
         if let Some(l) = self.live.as_mut() {
             l.step(&mut self.app, Vec::new());
         }
-        // Store changed preferences straight away: a reload or closed tab runs no exit code (#2132).        }
         self.settings.lock().tick(web_time::Instant::now());
     }
 

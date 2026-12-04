@@ -1092,7 +1092,8 @@ fn main() -> ExitCode {
     }
     if launcher_profile_flag(&args) {
         eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
-        return ExitCode::from(2);    }
+        return ExitCode::from(2);
+    }
     // Language packs installed in the suite's font store are used; `proof.installPack` installs
     // only while the person has turned downloading on in the app.
     wordcraft_engine::packs::use_font_store(false);

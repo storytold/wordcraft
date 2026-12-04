@@ -136,7 +136,6 @@ pub(crate) fn undo_list_rows(app: &WordApp) -> Vec<String> {
     app.session.undo_history().into_iter().map(|l| tl!(l).to_string()).collect()
 }
 
-
 /// What fills the screen (#1678): the usual window, Focus (the document on black, a slim bar to
 /// drop the ribbon down) or Full Screen (the pages alone, a slim bar with Search). Both of the
 /// latter take the whole screen and hide the title bar, ribbon, status bar, panes and rulers.
@@ -180,7 +179,6 @@ impl Screen {
         } else {
             ScreenMode::Standard
         }
-
     }
 }
 

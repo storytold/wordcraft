@@ -20,10 +20,12 @@ pub use buttons::{
     label_line, menu_button, menu_enabled, small, split,
 };
 pub use combo::{DrawnState, drawn_state};
-pub use groups::{command_icon, command_menu, customize_menu_items, group, group_titled, row};
-pub use icon_buttons::{dialog_tabs, icon_button, icon_menu_item, icon_only_button, icon_text_button, icon_text_button_width, icon_text_menu_button, primary_button};
 pub(crate) use font_box::{font_box, font_picker};
+pub use groups::{command_icon, command_menu, customize_menu_items, group, group_titled, row};
 pub(crate) use hint::command_hint;
+pub use icon_buttons::{
+    dialog_tabs, icon_button, icon_menu_item, icon_only_button, icon_text_button, icon_text_button_width, icon_text_menu_button, primary_button,
+};
 pub use tooltip::{key_text, shortcut_text};
 // #653: a two-line label ends inside the content, above the group title row.
 const _: () = assert!(BIG_LABEL_Y + LABEL_PITCH + LABEL_LINE_H <= CONTENT_H);

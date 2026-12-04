@@ -5,8 +5,8 @@
 
 use egui::{Context, Id};
 
-use crate::dialogs::dialogs_developer::DevDialog;
 use crate::WordApp;
+use crate::dialogs::dialogs_developer::DevDialog;
 
 /// The dialog open in its own window (see [`WordApp::dialog`]). Serialized the way the UI state
 /// a script reads has always been: tagged by a `dialog` key, the variant in camel case.

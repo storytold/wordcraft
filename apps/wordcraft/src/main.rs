@@ -19,10 +19,11 @@ mod build_flavor;
 mod control_server;
 mod default_apps;
 mod launch_profile;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-mod office_web;#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
 mod native_menu;
 mod nightly_session;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod office_web;
 mod prefs;
 mod process_identity;
 mod profile_root;
@@ -78,7 +79,8 @@ impl App {
     fn before_input(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
-            menu.poll(ctx);        }
+            menu.poll(ctx);
+        }
         embed::before_input(ctx, |out| self.app.frame_input(out));
     }
 
@@ -88,7 +90,8 @@ impl App {
         self.app.logic(ctx);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
-            native_menu::update(menu, &mut self.app, ctx);        }
+            native_menu::update(menu, &mut self.app, ctx);
+        }
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
         // A quit that waits for nothing (the documents are answered for) closes the root window.
         if self.app.quit_requested && !self.app.printing.busy() {
@@ -264,7 +267,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         make_default_app,
         intake: Some(intake),
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        office: Some(office_web::service()),        ..Default::default()
+        office: Some(office_web::service()),
+        ..Default::default()
     }
 }
 
@@ -356,7 +360,7 @@ fn split_args(
         match a.into_string() {
             Ok(a) => args.push(a),
             Err(a) if args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
-                return Err((i + 1, a.to_string_lossy().into_owned()))
+                return Err((i + 1, a.to_string_lossy().into_owned()));
             }
             // The folder `--plugin` names: kept as one, and the flag goes too, so it doesn't
             // take the next argument instead.

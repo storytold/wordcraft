@@ -93,7 +93,7 @@ impl Session {
         {
             crate::cmd::md_source::before_command(self, id, mutates)?;
         }
-// Formatting Backspace carried over is for typing where the character was deleted: a
+        // Formatting Backspace carried over is for typing where the character was deleted: a
         // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
         self.drop_stale_carried();
         let carried_before = self.pending_at.clone().map(|at| (self.pending.clone(), at));
