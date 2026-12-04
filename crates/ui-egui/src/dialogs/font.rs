@@ -67,6 +67,10 @@ pub(crate) struct FontForm {
     /// The properties the fields stood for at opening: OK sends only what the user changed.
     #[serde(skip)]
     start: serde_json::Map<String, Value>,
+    /// Each box's font at opening, as shown and as stored (the Latin box, then the Asian one): a box left as it
+    /// opened stands for the font it opened with, whatever fonts are added or removed while the dialog is open.
+    #[serde(skip)]
+    opened_as: [(String, String); 2],
     /// Shown name to stored (English) name, for the fonts whose two differ.
     #[serde(skip)]
     names: Vec<(String, String)>,
@@ -117,7 +121,7 @@ impl FontRequest {
             form.italic = bullet.italic;
             form.color = bullet.color;
             form.for_bullet = true;
-            form.start = form.props();
+            form.opened();
             form.sync_notes(app);
         }
         form
@@ -218,8 +222,14 @@ impl FontForm {
             ..FontForm::default()
         };
         form.sync_notes(app);
-        form.start = form.props();
+        form.opened();
         form
+    }
+
+    /// Takes the fields as the dialog opens on them: OK sends only what the user changes from here.
+    fn opened(&mut self) {
+        self.opened_as = [self.font.trim(), self.font_ea.trim()].map(|shown| (shown.to_string(), self.stored(shown)));
+        self.start = self.props();
     }
 
     fn read_names(app: &mut WordApp) -> (Vec<String>, Vec<(String, String)>) {
@@ -275,6 +285,25 @@ impl FontForm {
         self.names.iter().find(|(s, _)| s == shown).map_or_else(|| shown.to_string(), |(_, stored)| stored.clone())
     }
 
+    /// The stored name of `shown` in a font box (`slot` 0 the Latin box, 1 the Asian one): the font the box opened
+    /// with while it still shows it, so a font added or removed meanwhile never changes a font the user left alone.
+    fn box_stored(&self, slot: usize, shown: &str) -> String {
+        match &self.opened_as[slot] {
+            (was, stored) if was == shown => stored.clone(),
+            _ => self.stored(shown),
+        }
+    }
+
+    /// Shows the Latin font box on a font by its name in the interface language (宋体 for SimSun), as the dialog
+    /// opens.
+    #[cfg(test)]
+    pub(super) fn open_on_localized(&mut self, shown: &str, stored: &str) {
+        self.names.push((shown.to_string(), stored.to_string()));
+        self.font = shown.to_string();
+        self.font_was = self.font.clone();
+        self.opened();
+    }
+
     /// The font to hand back to Define New Bullet: its stored name, and only when the user changed the box,
     /// so a bullet in the text's font keeps following the text.
     pub(crate) fn bullet_font(&self) -> Option<String> {
@@ -310,10 +339,10 @@ impl FontForm {
             None => {}
         }
         if !self.font.trim().is_empty() {
-            props.insert("font".into(), json!(self.stored(self.font.trim())));
+            props.insert("font".into(), json!(self.box_stored(0, self.font.trim())));
         }
         if !self.font_ea.trim().is_empty() {
-            props.insert("fontEa".into(), json!(self.stored(self.font_ea.trim())));
+            props.insert("fontEa".into(), json!(self.box_stored(1, self.font_ea.trim())));
         }
         if let Some(s) = self.size {
             props.insert("size".into(), json!(s));

@@ -976,6 +976,49 @@ fn font_dialog_missing_font_note_updates_when_font_changes() {
     }
 }
 
+/// A font added or removed while the Font dialog is open (Add Font…, the control channel, another window) leaves
+/// the font the user left alone: OK sent the name the box shows (宋体 for SimSun) once the font list changed under it.
+#[test]
+fn font_dialog_ok_keeps_the_font_when_fonts_change_while_it_is_open() {
+    // A font named as the box shows the selection's font, so the box's name now goes to a font of its own.
+    const SHOWN: &str = "Wcsong Shown 4";
+    let mut font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/JetBrainsMono-Regular.ttf")).unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(utf16("JetBrains Mono"), utf16(SHOWN)), (b"JetBrains Mono".to_vec(), SHOWN.as_bytes().to_vec())] {
+        let mut i = 0;
+        while let Some(at) = font[i..].windows(from.len()).position(|w| w == from) {
+            font[i + at..i + at + to.len()].copy_from_slice(&to);
+            i += at + to.len();
+        }
+    }
+    let data = wordcraft_engine::cmd::insert::base64_encode(&font);
+    let mut app = app_with("Hello");
+    let _ = app.run("select.all", json!({}));
+    let _ = app.run("format.set", json!({"props": {"font": "SimSun", "fontCs": "SimSun"}}));
+    let fonts = |app: &WordApp| {
+        let c = char_props_at_start(app);
+        (c.font, c.font_cs)
+    };
+    let before = fonts(&app);
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let listed = |h: &mut egui_kittest::Harness<'_, WordApp>| h.state_mut().previews.families().iter().any(|f| f == SHOWN);
+    assert!(!listed(&mut h), "{SHOWN} is not installed yet");
+
+    // Added while the dialog is open, then removed while it is open again: OK sends no font either time.
+    for (change, params) in [("font.add", json!({"data": data, "name": "WcsongShown4-Regular.ttf"})), ("font.remove", json!({"family": SHOWN}))] {
+        let id = open_named(&mut h, "font", json!({}));
+        h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id).expect("font dialog open").form_mut().open_on_localized(SHOWN, "SimSun");
+        h.run_steps(2);
+        h.state_mut().run(change, params).unwrap_or_else(|e| panic!("{change}: {e}"));
+        h.run_steps(2);
+        assert_eq!(listed(&mut h), change == "font.add", "{change} changed the font list while the dialog is open");
+        confirm(&mut h, id);
+        assert!(!is_open(h.state(), "font"), "OK closes the dialog");
+        assert_eq!(fonts(h.state()), before, "OK after {change} keeps the font the user left alone");
+    }
+}
+
 // ---------------------------------------------------------------- Find and Replace
 
 /// #4177: Replace All in the Find and Replace dialog, with Regular expressions on, expands
