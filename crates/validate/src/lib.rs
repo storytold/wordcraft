@@ -646,6 +646,8 @@ pub(crate) struct Acc {
     dml_coordinate_checked: bool,
     /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
     dml_coordinate_errors: usize,
+    /// Document-wide count of measured `STRUCT-SDT-NESTED` run-level Error findings seen across all XML parts.
+    sdt_nesting_errors: usize,
     sdt_nesting_ran: bool,
     incomplete: bool,
     limits: Limits,
@@ -714,6 +716,24 @@ impl Acc {
         if !self.sdt_nesting_ran {
             self.ran(STRUCT_SDT_NESTED.id);
             self.sdt_nesting_ran = true;
+        }
+    }
+
+    /// Count a measured `STRUCT-SDT-NESTED` run-level Error across the whole document and emit it
+    /// via [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
+    /// append duplicate truncation coverage notes.
+    pub(crate) fn add_sdt_nesting_error(&mut self, part: String, message: String) {
+        observation_contract! {
+            rules: "STRUCT-SDT-NESTED";
+            collections: "-";
+            scope: "document-wide measured STRUCT-SDT-NESTED error count and capped emission";
+            loss: "per-rule finding cap";
+            fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
+            package_loss: "independent";
+        }
+        self.sdt_nesting_errors = self.sdt_nesting_errors.saturating_add(1);
+        if self.sdt_nesting_errors <= self.limits.findings_per_rule.saturating_add(1) {
+            self.add(STRUCT_SDT_NESTED.id, Some(part), message);
         }
     }
 
@@ -1588,7 +1608,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.reachable*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.reachable*1,field.refs*5,field.sdt_nesting_warnings*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1631,6 +1651,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
+    let mut sdt_nesting_warnings: Vec<DeferredSdtWarning> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
@@ -1664,6 +1685,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let mut scanned = scan::scan_part(&e.name, text, role, pkg.reachable.contains(&l), acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
+        append_sdt_nesting_warnings(&mut sdt_nesting_warnings, &e.name, scanned.sdt_nesting_warnings, acc.limits.findings_per_rule);
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
         if append_note_items(&mut note_listings, &mut special_notes, &e.name, scanned.note_listings, scanned.special_notes, acc.limits.facts) {
@@ -1758,6 +1780,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
     }
     flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
+    flush_sdt_nesting_warnings(sdt_nesting_warnings, acc);
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
         acc.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", acc.limits.facts));
@@ -1828,6 +1851,45 @@ fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Ac
             scan::DmlWarnEvidence::Unmeasured => Evidence::MsDocumented,
         };
         acc.add_graded(DML_COORDINATE.id, Severity::Warning, evidence, Some(part), message);
+    }
+}
+
+type DeferredSdtWarning = (String, String);
+
+/// Buffer deferred `STRUCT-SDT-NESTED` block-level Warnings across XML parts up to one past the
+/// finding cap so Warnings can be emitted after all parts have been scanned without crowding out
+/// measured run-level Errors.
+fn append_sdt_nesting_warnings(out: &mut Vec<DeferredSdtWarning>, part: &str, part_warnings: Vec<String>, cap: usize) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*2";
+        scope: "bounded deferred STRUCT-SDT-NESTED block warnings across XML parts";
+        loss: "per-rule finding cap";
+        fallback: "retain up to one warning past the cap to exercise truncation after measured errors";
+        package_loss: "independent";
+    }
+
+    let budget = cap.saturating_add(1).saturating_sub(out.len());
+    out.extend(part_warnings.into_iter().take(budget).map(|message| (part.to_string(), message)));
+}
+
+/// Emit deferred `STRUCT-SDT-NESTED` block-level Warnings after all XML parts have been scanned,
+/// keeping at most one overflow Warning when measured run-level Errors have not already exceeded
+/// the cap.
+fn flush_sdt_nesting_warnings(deferred: Vec<DeferredSdtWarning>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "type.Vec*1";
+        scope: "deferred STRUCT-SDT-NESTED block warnings emitted after all XML parts";
+        loss: "per-rule finding cap";
+        fallback: "emit measured run-level errors ahead of interim block warnings and trigger truncation at most once";
+        package_loss: "independent";
+    }
+
+    let errors_seen = acc.sdt_nesting_errors;
+    let remaining = if errors_seen > acc.limits.findings_per_rule { 0 } else { (acc.limits.findings_per_rule - errors_seen).saturating_add(1) };
+    for (part, message) in deferred.into_iter().take(remaining) {
+        acc.add_graded(STRUCT_SDT_NESTED.id, Severity::Warning, Evidence::MsDocumented, Some(part), message);
     }
 }
 
@@ -7264,6 +7326,99 @@ mod budget_tests {
         let exact_dml: Vec<_> = exact.findings.iter().filter(|f| f.rule == "DML-COORDINATE").collect();
         assert_eq!(exact_dml.len(), 4, "{exact_dml:?}");
         assert!(exact.coverage_notes.is_empty(), "{:?}", exact.coverage_notes);
+    }
+
+    #[test]
+    fn nested_sdt_budget_keeps_run_errors_ahead_of_block_warnings_across_orderings_and_parts() {
+        let wrap_doc = |body: &str| format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#).into_bytes();
+        let wrap_hdr = |body: &str| format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}">{body}</w:hdr>"#).into_bytes();
+        let zip_doc = |body: &str| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", wrap_doc(body)),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let block_warn = "<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt>";
+        let inline_err = "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>";
+        let limits = Limits { findings_per_rule: 3, ..Limits::default() };
+
+        // Warnings-first, Errors-first, and interleaved orderings all keep measured run-level
+        // Errors ahead of block-level Warnings and bound total STRUCT-SDT-NESTED findings to cap.
+        for (label, body) in [
+            ("warnings then error", format!("{block_warn}{block_warn}{block_warn}{block_warn}{inline_err}")),
+            ("error then warnings", format!("{inline_err}{block_warn}{block_warn}{block_warn}{block_warn}")),
+            ("interleaved", format!("{block_warn}{block_warn}{inline_err}{block_warn}{block_warn}")),
+        ] {
+            let report = validate_bytes_limited(&zip_doc(&body), limits);
+            assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+            let sdt: Vec<_> = report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+            assert_eq!(sdt.len(), 3, "{label}: {sdt:?}");
+            assert_eq!(sdt.iter().filter(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed).count(), 1, "{label}: {sdt:?}");
+            assert_eq!(sdt.iter().filter(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented).count(), 2, "{label}: {sdt:?}");
+            assert_eq!(
+                report.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(),
+                1,
+                "{label}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Cross-part: block Warnings in word/document.xml exhaust the cap before a run-level Error
+        // in a referenced header part; the Error must still be reported and Fail.
+        let cross_part = tiny_zip(&[
+            (
+                "[Content_Types].xml",
+                content_types_with_override("word/header1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"),
+            ),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", wrap_doc(&format!("{block_warn}{block_warn}{block_warn}{block_warn}"))),
+            (
+                "word/_rels/document.xml.rels",
+                rels(
+                    r#"<Relationship Id="rHdr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+                ),
+            ),
+            ("word/header1.xml", wrap_hdr(inline_err)),
+        ]);
+        let cross_report = validate_bytes_limited(&cross_part, limits);
+        assert_eq!(cross_report.verdict, Verdict::Fail, "{cross_report:?}");
+        let cross_sdt: Vec<_> = cross_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(cross_sdt.len(), 3, "{cross_sdt:?}");
+        assert_eq!(
+            cross_sdt
+                .iter()
+                .filter(|f| f.part.as_deref() == Some("word/header1.xml") && f.severity == Severity::Error && f.evidence == Evidence::Observed)
+                .count(),
+            1,
+            "{cross_sdt:?}"
+        );
+        assert_eq!(cross_report.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
+
+        // Block-only documents retain their Warning diagnostics (Pass within cap, Incomplete at overflow).
+        let block_within_cap = validate_bytes_limited(&zip_doc(&format!("{block_warn}{block_warn}")), limits);
+        assert_eq!(block_within_cap.verdict, Verdict::Pass, "{block_within_cap:?}");
+        let block_within_sdt: Vec<_> = block_within_cap.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(block_within_sdt.len(), 2, "{block_within_sdt:?}");
+        assert!(block_within_sdt.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented));
+
+        let block_overflow = validate_bytes_limited(&zip_doc(&format!("{block_warn}{block_warn}{block_warn}{block_warn}")), limits);
+        assert_eq!(block_overflow.verdict, Verdict::Incomplete, "{block_overflow:?}");
+        let block_overflow_sdt: Vec<_> = block_overflow.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(block_overflow_sdt.len(), 3, "{block_overflow_sdt:?}");
+        assert!(block_overflow_sdt.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented));
+        assert_eq!(block_overflow.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
+
+        // Run-level Error overflow with extra block Warnings retains only Errors up to the cap
+        // and emits the truncation coverage note once.
+        let err_overflow =
+            validate_bytes_limited(&zip_doc(&format!("{block_warn}{inline_err}{inline_err}{inline_err}{inline_err}{block_warn}")), limits);
+        assert_eq!(err_overflow.verdict, Verdict::Fail, "{err_overflow:?}");
+        let err_sdt: Vec<_> = err_overflow.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(err_sdt.len(), 3, "{err_sdt:?}");
+        assert!(err_sdt.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed));
+        assert_eq!(err_overflow.coverage_notes.iter().filter(|n| n.starts_with("more than 3 STRUCT-SDT-NESTED")).count(), 1);
     }
 
     #[test]

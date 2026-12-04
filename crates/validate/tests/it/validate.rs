@@ -8122,3 +8122,28 @@ fn nested_sdt_mce_branch_state_does_not_alter_other_checks() {
     let report = validate(&d);
     assert_finding(&report, "MATH-PLACEMENT", Some("word/document.xml"));
 }
+
+#[test]
+fn nested_sdt_block_warnings_at_cap_do_not_crowd_out_run_errors() {
+    // 5,000 block-level direct nested SDT pairs exhaust the default per-rule finding cap,
+    // followed by one measured run-level direct nested SDT pair. The run-level Error must
+    // survive at the cap and Fail the document while keeping findings bounded.
+    let block_pair = "<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt>";
+    let run_pair = format!("<w:p>{}</w:p>", text_sdt(-8, &text_sdt(-7, "<w:r><w:t>x</w:t></w:r>")));
+    let mut body = String::with_capacity(5_000 * block_pair.len() + run_pair.len());
+    for _ in 0..5_000 {
+        body.push_str(block_pair);
+    }
+    body.push_str(&run_pair);
+
+    let mut d = Doc::minimal();
+    d.set_document(&body);
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Fail, "run-level Error after cap must Fail: notes={:?}", report.coverage_notes);
+    let sdt: Vec<_> = report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+    assert_eq!(sdt.len(), 5_000, "STRUCT-SDT-NESTED findings must stay bounded at the per-rule cap");
+    assert_eq!(sdt.iter().filter(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed).count(), 1);
+    assert_eq!(sdt.iter().filter(|f| f.severity == Severity::Warning && f.evidence == Evidence::MsDocumented).count(), 4_999);
+    let cap_notes = report.coverage_notes.iter().filter(|n| n.starts_with("more than 5000 STRUCT-SDT-NESTED")).count();
+    assert_eq!(cap_notes, 1, "truncation note should be emitted once: {:?}", report.coverage_notes);
+}

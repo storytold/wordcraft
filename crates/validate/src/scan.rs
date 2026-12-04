@@ -440,6 +440,10 @@ pub(crate) struct PartScan {
     /// scan, bounded so Warnings can be flushed after all XML parts without crowding out measured
     /// Errors.
     pub dml_coordinate_warnings: Vec<(DmlWarnEvidence, String)>,
+    /// Deferred `STRUCT-SDT-NESTED` block-level warning messages collected during this part scan,
+    /// bounded so interim block Warnings can be flushed after all XML parts without crowding out
+    /// measured run-level Errors.
+    pub sdt_nesting_warnings: Vec<String>,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -821,6 +825,9 @@ struct State {
     /// A direct nested SDT pair was encountered under an `mc:AlternateContent` block whose branch
     /// selection is unresolved: withhold `STRUCT-SDT-NESTED` Error/Warning and mark the run Incomplete.
     sdt_nesting_alt_unresolved: bool,
+    /// Deferred `STRUCT-SDT-NESTED` block-level warning messages collected in this part, bounded
+    /// to one entry past the per-rule finding cap so Warnings cannot crowd out run-level Errors.
+    sdt_nesting_warnings: Vec<String>,
     /// Total deferred `STRUCT-SDT-NESTED` findings currently buffered across open leading-`mc:Fallback`
     /// frames in `alt_stack`, capped at `findings_per_rule + 1`.
     pending_sdt_total: usize,
@@ -1114,7 +1121,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.sdt_nesting_warnings*2,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*11";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1150,6 +1157,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool,
         fact_capped: false,
         refs_capped: false,
         dml_coordinate_warnings: Vec::new(),
+        sdt_nesting_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
     };
@@ -1397,6 +1405,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool,
     out.content_part_unresolved = state.content_part_unresolved;
     out.fact_capped = state.fact_capped;
     out.refs_capped = state.refs_capped;
+    out.sdt_nesting_warnings = std::mem::take(&mut state.sdt_nesting_warnings);
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
     out
@@ -2222,36 +2231,30 @@ fn sdt_context(frames: &[Frame], outer_idx: usize) -> SdtContext {
     SdtContext::Block
 }
 
-/// Emit or withhold one `STRUCT-SDT-NESTED` finding according to its resolved [`SdtNestingKind`].
+/// Emit, buffer, or withhold one `STRUCT-SDT-NESTED` finding according to its resolved [`SdtNestingKind`].
 fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.withheld*1";
+        collections: "field.sdt_nesting_warnings*2,field.withheld*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "emit measured run-level errors ahead of buffered interim block warnings; withhold and mark Incomplete on unresolved namespaces";
         package_loss: "independent";
     }
 
     match kind {
         SdtNestingKind::InlineError => {
-            acc.add(
-                "STRUCT-SDT-NESTED",
-                Some(part.to_string()),
-                format!("w:sdt in {part} is directly nested inside another run-level w:sdt's w:sdtContent"),
-            );
+            acc.add_sdt_nesting_error(part.to_string(), format!("w:sdt in {part} is directly nested inside another run-level w:sdt's w:sdtContent"));
         }
         SdtNestingKind::BlockWarning => {
             // EXPEDIENT INTERIM (measurement owed): direct nesting where the outer w:sdt is
             // block-level (body, row, cell, text box, or glossary w:docPartBody) is unmeasured
-            // in desktop Word; emit Warning / MsDocumented until measured (issue #8234).
-            acc.add_graded(
-                "STRUCT-SDT-NESTED",
-                crate::Severity::Warning,
-                crate::Evidence::MsDocumented,
-                Some(part.to_string()),
-                format!("w:sdt in {part} is directly nested inside another block-level w:sdt's w:sdtContent"),
-            );
+            // in desktop Word; buffer Warning / MsDocumented until all XML parts have been
+            // scanned so block Warnings cannot crowd out measured run-level Errors at the cap
+            // (issue #8234).
+            if state.sdt_nesting_warnings.len() <= acc.limits.findings_per_rule {
+                state.sdt_nesting_warnings.push(format!("w:sdt in {part} is directly nested inside another block-level w:sdt's w:sdtContent"));
+            }
         }
         SdtNestingKind::UnresolvedNamespace => {
             state.withheld.insert("STRUCT-SDT-NESTED");
