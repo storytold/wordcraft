@@ -24,7 +24,18 @@ fn main() {
         ("missing_add_ins_install_from_releases_in_range", missing_add_ins_install_from_releases_in_range),
         ("installing_out_of_a_dependents_range_needs_force", installing_out_of_a_dependents_range_needs_force),
     ];
+    // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
+    let want = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    if std::env::args().any(|a| a == "--list") {
+        for (name, _) in tests {
+            println!("{name}: test");
+        }
+        return;
+    }
     for (name, t) in tests {
+        if want.as_deref().is_some_and(|w| w != name) {
+            continue;
+        }
         t();
         println!("test {name} ... ok");
     }

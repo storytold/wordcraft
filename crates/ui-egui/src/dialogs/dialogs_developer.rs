@@ -50,6 +50,9 @@ pub struct MacrosForm {
     pub selected: usize,
     pub new_name: String,
     pub error: Option<String>,
+    /// The document the list was read from; another one gets its own list (#8297).
+    #[serde(skip)]
+    pub document: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -104,6 +107,7 @@ pub fn open(name: &str, app: &mut WordApp) -> Option<DevDialog> {
                 Ok(r) => f.list = r.get("macros").and_then(Value::as_array).cloned().unwrap_or_default(),
                 Err(e) => f.error = Some(e.to_string()),
             }
+            f.document = Some(app.session.document_id());
             Some(DevDialog::Macros(f))
         }
         "visualBasic" => Some(DevDialog::VisualBasic(editor(app, None))),
@@ -403,6 +407,20 @@ fn error(ui: &mut Ui, e: &Option<String>) {
 
 /// The Macros dialog: (close, the module to open in the editor, the macro to put on the ribbon).
 fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<String>, Option<String>) {
+    // The list is one document's: another one now gets its own, so Run never sends a name from a
+    // document that is no longer open to whichever is (#8297).
+    if f.document.is_some_and(|d| d != app.session.document_id()) {
+        f.document = Some(app.session.document_id());
+        f.selected = 0;
+        f.new_name = String::new();
+        f.list = match app.session.run("developer.macros", &json!({})) {
+            Ok(r) => r.get("macros").and_then(Value::as_array).cloned().unwrap_or_default(),
+            Err(e) => {
+                f.error = Some(e.to_string());
+                Vec::new()
+            }
+        };
+    }
     let enabled = wordcraft_engine::cmd::developer_vba::macros_allowed(&app.session);
     let mut close = false;
     let mut edit = None;

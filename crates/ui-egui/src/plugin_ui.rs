@@ -240,6 +240,11 @@ impl Install {
 /// Runs `job` on a thread; its outcome is picked up by [`poll_install`].
 fn spawn(app: &mut WordApp, job: impl FnOnce() -> Result<Done, String> + Send + 'static) {
     let st = &mut app.plugin_install;
+    // One worker at a time: a second would take the first's receiver, and its outcome would never
+    // reach the UI (#8297).
+    if st.pending.is_some() {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -525,6 +530,7 @@ pub fn install_row(app: &mut WordApp, ui: &mut Ui) {
             ui.label(RichText::new(tl!("The add-ins that need the installed version are blocked until it suits them again.")).weak());
             ui.horizontal(|ui| {
                 if ui.button(tl!("Install Anyway")).clicked()
+                    && !app.plugin_install.busy()
                     && let Some((fetched, _)) = app.plugin_install.confirm_update.take()
                     && let Some(root) = install_root(app)
                 {

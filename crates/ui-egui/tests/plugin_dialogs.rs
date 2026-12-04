@@ -26,7 +26,18 @@ fn main() {
         ("forms_send_their_fields_and_failures_keep_the_dialog", forms_send_their_fields_and_failures_keep_the_dialog),
         ("a_multiline_code_field_keeps_its_lines", a_multiline_code_field_keeps_its_lines),
     ];
+    // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
+    let want = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    if std::env::args().any(|a| a == "--list") {
+        for (name, _) in tests {
+            println!("{name}: test");
+        }
+        return;
+    }
     for (name, t) in tests {
+        if want.as_deref().is_some_and(|w| w != name) {
+            continue;
+        }
         t();
         println!("test {name} ... ok");
     }

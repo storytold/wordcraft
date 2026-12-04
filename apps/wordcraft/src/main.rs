@@ -109,6 +109,11 @@ impl App {
         }
         self.app.ui(ui);
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
+        // Office add-ins' task panes: their web views follow the panes drawn this frame.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(frame) = frame {
+            office_web::flush(frame);
+        }
     }
 
     /// Everything that must happen before the process ends, whichever way the window closes.
@@ -371,15 +376,21 @@ fn split_args(
     raw: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(Vec<String>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), (usize, String)> {
     let (mut args, mut files, mut plugins) = (Vec::new(), Vec::new(), Vec::new());
+    // After `--` nothing is an option's operand: a non-Unicode name there is a document to open,
+    // not a folder for `--plugin` (#8297).
+    let mut ended = false;
     for (i, a) in raw.enumerate() {
         match a.into_string() {
-            Ok(a) => args.push(a),
-            Err(a) if args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
+            Ok(a) => {
+                ended |= a == "--";
+                args.push(a);
+            }
+            Err(a) if !ended && args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
                 return Err((i + 1, a.to_string_lossy().into_owned()));
             }
             // The folder `--plugin` names: kept as one, and the flag goes too, so it doesn't
             // take the next argument instead.
-            Err(a) if args.last().is_some_and(|p| p == "--plugin") => {
+            Err(a) if !ended && args.last().is_some_and(|p| p == "--plugin") => {
                 args.pop();
                 plugins.push(a.into());
             }
@@ -981,6 +992,17 @@ mod tests {
         assert_eq!(files, [std::path::PathBuf::from(os(b"n\xe9.txt"))]);
         assert_eq!(plugins, [std::path::PathBuf::from(os(b"/opt/caf\xe9"))]);
         assert_eq!(split_args(vec![os(b"--control"), os(b"\xff")].into_iter()).map_err(|e| e.0), Err(2));
+    }
+
+    /// `--` ends the options: what follows is a document, even when its name isn't Unicode.
+    #[test]
+    fn a_non_unicode_document_after_the_separator_is_a_document() {
+        let os = |b: &[u8]| std::ffi::OsString::from_vec(b.to_vec());
+        let raw = vec![os(b"--"), os(b"--plugin"), os(b"R\xe9port.docx")];
+        let (args, files, plugins) = split_args(raw.into_iter()).unwrap();
+        assert_eq!(plugins, Vec::<std::path::PathBuf>::new());
+        assert_eq!(files, [std::path::PathBuf::from(os(b"R\xe9port.docx"))]);
+        assert_eq!(args, ["--", "--plugin"]);
     }
 
     #[test]

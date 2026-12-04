@@ -318,7 +318,9 @@ impl WordApp {
     /// clicks, keys or shortcuts until it closes (#3859). Another window's dialog does not block
     /// this one.
     pub(crate) fn modal_open(&self) -> bool {
-        self.dialog_host.shows_modal()
+        // The app's own dialogs (Add-ins, the developer dialogs, an add-in's) never reach the
+        // framework's host, and dropped files must not land behind them either (#8297).
+        self.dialog_host.shows_modal() || self.dialog.is_some()
     }
 
     /// The drawn window's dialog host.

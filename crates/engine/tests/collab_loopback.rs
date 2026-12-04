@@ -15,6 +15,10 @@ const PLUGIN: &str = "org.craft.collab.loopback";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if std::env::args().any(|a| a == "--list") {
+        println!("loopback_end_to_end: test");
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--peer") {
         let role = args.get(i + 1).cloned().unwrap_or_default();
         let dir = args.get(i + 2).cloned().unwrap_or_default();

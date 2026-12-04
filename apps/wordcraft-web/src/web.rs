@@ -267,6 +267,11 @@ impl LiveShell {
                         self.started = true;
                         log::warn!("{e}; waiting for craft-live:config");
                     }
+                    // Close still means close: the shell hears it without a configuration, which
+                    // the rest of this pass cannot reach (#8297).
+                    if events.iter().any(|e| matches!(e, Event::Close)) {
+                        self.io.run(vec![wordcraft_web::live::Action::Shell(serde_json::json!({"type": "craft-live:close"}))], app);
+                    }
                     return;
                 }
             }
