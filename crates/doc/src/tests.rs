@@ -457,3 +457,34 @@ fn custom_props_set_get_remove() {
     assert!(!d.remove_custom_prop("other"));
     assert_eq!(d.custom_props.len(), 1);
 }
+
+#[test]
+fn comment_order_is_total_with_mixed_dates() {
+    // An order that skips the dates whenever one side has none is not transitive here:
+    // 1 < 2 and 2 < 3 by id, but 3 < 1 by date.
+    let mut d = Document::new();
+    for (id, date) in [(1, "2026-10-17T09:00:00Z"), (2, ""), (3, "2026-10-15T09:00:00Z")] {
+        d.comments.insert(id, Comment { date: date.into(), ..Default::default() });
+    }
+    let perms = [[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]];
+    let sorted: Vec<[u32; 3]> = perms
+        .iter()
+        .map(|p| {
+            let mut v = *p;
+            v.sort_by(|&a, &b| d.comment_order(a, b));
+            v
+        })
+        .collect();
+    assert!(sorted.iter().all(|s| *s == sorted[0]), "{sorted:?}");
+    let s = sorted[0];
+    let at = |id| s.iter().position(|&x| x == id);
+    // Dated comments by date; the undated one before or after both, not between them.
+    assert!(at(3) < at(1));
+    assert!(at(2) < at(3) || at(2) > at(1));
+    // Consistent in every pair: a before b exactly when b is not before a.
+    for a in 1..=3 {
+        for b in 1..=3 {
+            assert_eq!(d.comment_order(a, b), d.comment_order(b, a).reverse());
+        }
+    }
+}

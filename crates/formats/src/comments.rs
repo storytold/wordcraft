@@ -84,16 +84,7 @@ pub fn notes(doc: &Document) -> Vec<Note> {
         }
     }
     let mut ids: Vec<u32> = doc.comments.keys().copied().collect();
-    ids.sort_by(|&a, &b| {
-        let ca = doc.comments.get(&a);
-        let cb = doc.comments.get(&b);
-        let da = ca.map(|c| c.date.as_str()).unwrap_or("");
-        let db = cb.map(|c| c.date.as_str()).unwrap_or("");
-        match (!da.is_empty() && !db.is_empty(), da.cmp(db)) {
-            (true, std::cmp::Ordering::Equal) | (false, _) => a.cmp(&b),
-            (true, ord) => ord,
-        }
-    });
+    ids.sort_by(|&a, &b| doc.comment_order(a, b));
     for id in &ids {
         if seen.insert(*id) {
             order.push(*id);
@@ -241,5 +232,59 @@ mod tests {
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].author, "Alice");
         assert_eq!(n[0].replies, vec![("Bob".to_string(), "First reply".to_string()), ("Charlie".to_string(), "Second reply".to_string()),]);
+    }
+
+    /// The reply ids, by their author names, of the one note a document with a top-level comment
+    /// (id 0) and these (id, date) replies, inserted in the order given, gets.
+    fn reply_ids(list: &[(u32, String)]) -> Vec<u32> {
+        let mut doc = Document::new();
+        doc.comments.insert(0, Comment { author: "Root".into(), date: "2026-10-01T09:00:00Z".into(), ..Default::default() });
+        for (id, date) in list {
+            doc.comments.insert(*id, Comment { author: id.to_string(), date: date.clone(), parent: Some(0), ..Default::default() });
+        }
+        let n = notes(&doc);
+        assert_eq!(n.len(), 1);
+        n[0].replies.iter().filter_map(|(a, _)| a.parse().ok()).collect()
+    }
+
+    #[test]
+    fn replies_with_mixed_dates_have_one_order() {
+        // 1 < 2 and 2 < 3 by id, but 3 < 1 by date: an order that ignores dates whenever one side
+        // has none is not transitive here.
+        let list = vec![(1, "2026-10-17T09:00:00Z".to_string()), (2, String::new()), (3, "2026-10-15T09:00:00Z".to_string())];
+        let mut rev = list.clone();
+        rev.reverse();
+        let got = reply_ids(&list);
+        assert_eq!(got.len(), 3);
+        assert_eq!(reply_ids(&rev), got);
+        let at = |id| got.iter().position(|&x| x == id);
+        // Dated replies by date; the undated one before or after both, not between them.
+        assert!(at(3) < at(1));
+        assert!(at(2) < at(3) || at(2) > at(1));
+    }
+
+    #[test]
+    fn replies_kept_under_the_cap_do_not_depend_on_input_order() {
+        // More replies than the cap, a third undated, and dates running against the ids.
+        let list: Vec<(u32, String)> = (1..=MAX_REPLIES as u32 + 50)
+            .map(|id| {
+                let m = 300 - id;
+                (id, if id % 3 == 0 { String::new() } else { format!("2026-10-15T{:02}:{:02}:00Z", m / 60, m % 60) })
+            })
+            .collect();
+        let mut rev = list.clone();
+        rev.reverse();
+        let kept = reply_ids(&list);
+        assert_eq!(kept.len(), MAX_REPLIES);
+        assert_eq!(reply_ids(&rev), kept);
+        // The ones kept are the first in the order, listed in it.
+        let mut doc = Document::new();
+        for (id, date) in &list {
+            doc.comments.insert(*id, Comment { date: date.clone(), ..Default::default() });
+        }
+        assert!(kept.windows(2).all(|w| doc.comment_order(w[0], w[1]).is_lt()));
+        let dropped: Vec<u32> = list.iter().map(|(id, _)| *id).filter(|id| !kept.contains(id)).collect();
+        assert_eq!(dropped.len(), 50);
+        assert!(kept.iter().all(|&k| dropped.iter().all(|&x| doc.comment_order(k, x).is_lt())));
     }
 }

@@ -720,6 +720,17 @@ impl Document {
         d
     }
 
+    /// The order comments are listed in (reply threads, author colours): comments without a date
+    /// first, then dated ones by date, the id breaking ties. A total order, so sorting with it
+    /// gives the same result whatever order the ids come in. Ids with no comment count as undated.
+    pub fn comment_order(&self, a: u32, b: u32) -> std::cmp::Ordering {
+        let key = |id: u32| {
+            let date = self.comments.get(&id).map_or("", |c| c.date.as_str());
+            (!date.is_empty(), date, id)
+        };
+        key(a).cmp(&key(b))
+    }
+
     /// Every story must hold at least one paragraph, and every cell too.
     pub fn ensure_nonempty(&mut self) {
         fn fix(bl: &mut Blocks) {

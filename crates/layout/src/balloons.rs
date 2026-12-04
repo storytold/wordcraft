@@ -88,22 +88,12 @@ pub fn anchors(doc: &Document) -> Vec<(u32, Pos)> {
     out
 }
 
-fn comment_order(doc: &Document, a: u32, b: u32) -> std::cmp::Ordering {
-    let ca = doc.comments.get(&a);
-    let cb = doc.comments.get(&b);
-    let da = ca.map(|c| c.date.as_str()).unwrap_or("");
-    let db = cb.map(|c| c.date.as_str()).unwrap_or("");
-    match (!da.is_empty() && !db.is_empty(), da.cmp(db)) {
-        (true, std::cmp::Ordering::Equal) | (false, _) => a.cmp(&b),
-        (true, ord) => ord,
-    }
-}
-
-/// Replies by the top-level comment they belong to, oldest (lowest id) first.
+/// Replies by the top-level comment they belong to, in [`Document::comment_order`]: undated
+/// replies first, then the dated ones oldest first, the id breaking ties.
 pub fn replies(doc: &Document) -> BTreeMap<u32, Vec<u32>> {
     let mut m: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut ids: Vec<u32> = doc.comments.keys().copied().collect();
-    ids.sort_by(|&a, &b| comment_order(doc, a, b));
+    ids.sort_by(|&a, &b| doc.comment_order(a, b));
     for id in ids {
         let r = root(doc, id);
         if r != id {
@@ -120,7 +110,7 @@ pub fn replies(doc: &Document) -> BTreeMap<u32, Vec<u32>> {
 fn author_index(doc: &Document, author: &str) -> u32 {
     let mut seen: Vec<&str> = Vec::new();
     let mut ids: Vec<u32> = doc.comments.keys().copied().collect();
-    ids.sort_by(|&a, &b| comment_order(doc, a, b));
+    ids.sort_by(|&a, &b| doc.comment_order(a, b));
     for id in &ids {
         if let Some(c) = doc.comments.get(id).filter(|c| !seen.contains(&c.author.as_str())) {
             seen.push(&c.author);
@@ -263,5 +253,53 @@ mod tests {
 
         let rep = replies(&doc);
         assert_eq!(rep.get(&1), Some(&vec![2, 3]));
+    }
+
+    /// A top-level comment (id 0) with these (id, date) replies, inserted in the order given.
+    fn thread(list: &[(u32, String)]) -> Document {
+        let mut doc = Document::new();
+        doc.comments.insert(0, Comment { date: "2026-10-01T09:00:00Z".into(), ..Default::default() });
+        for (id, date) in list {
+            doc.comments.insert(*id, Comment { date: date.clone(), parent: Some(0), ..Default::default() });
+        }
+        doc
+    }
+
+    #[test]
+    fn replies_with_mixed_dates_have_one_order() {
+        // 1 < 2 and 2 < 3 by id, but 3 < 1 by date: an order that ignores dates whenever one side
+        // has none is not transitive here.
+        let list = vec![(1, "2026-10-17T09:00:00Z".to_string()), (2, String::new()), (3, "2026-10-15T09:00:00Z".to_string())];
+        let mut rev = list.clone();
+        rev.reverse();
+        let got = replies(&thread(&list)).remove(&0).unwrap_or_default();
+        assert_eq!(got.len(), 3);
+        assert_eq!(replies(&thread(&rev)).get(&0), Some(&got));
+        let at = |id| got.iter().position(|&x| x == id);
+        // Dated replies by date; the undated one before or after both, not between them.
+        assert!(at(3) < at(1));
+        assert!(at(2) < at(3) || at(2) > at(1));
+    }
+
+    #[test]
+    fn replies_kept_under_the_cap_do_not_depend_on_input_order() {
+        // More replies than the cap, a third undated, and dates running against the ids.
+        let list: Vec<(u32, String)> = (1..=MAX_REPLIES as u32 + 50)
+            .map(|id| {
+                let m = 300 - id;
+                (id, if id % 3 == 0 { String::new() } else { format!("2026-10-15T{:02}:{:02}:00Z", m / 60, m % 60) })
+            })
+            .collect();
+        let mut rev = list.clone();
+        rev.reverse();
+        let doc = thread(&list);
+        let kept = replies(&doc).remove(&0).unwrap_or_default();
+        assert_eq!(kept.len(), MAX_REPLIES);
+        assert_eq!(replies(&thread(&rev)).get(&0), Some(&kept));
+        // The ones kept are the first in the order, listed in it.
+        assert!(kept.windows(2).all(|w| doc.comment_order(w[0], w[1]).is_lt()));
+        let dropped: Vec<u32> = list.iter().map(|(id, _)| *id).filter(|id| !kept.contains(id)).collect();
+        assert_eq!(dropped.len(), 50);
+        assert!(kept.iter().all(|&k| dropped.iter().all(|&x| doc.comment_order(k, x).is_lt())));
     }
 }
