@@ -18,20 +18,14 @@ fn harness(app: WordApp) -> Harness<'static, WordApp> {
     // The craft runtime installs before the first frame, and every pass gets the app's input, as the desktop driver
     // runs it: a bare context has no command registry, so a scoped command resolves to app scope and the canvas's
     // publish of its view commands asserts.
-    Harness::builder()
-        .with_context_setup(|ctx| {
-            test_support::install(ctx);
-            test_support::install_legacy_fonts(ctx);
-        })
-        .with_size(egui::vec2(1600.0, 1000.0))
-        .build_ui_state(
-            |ui, app: &mut WordApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        )
+    Harness::builder().with_context_setup(test_support::install).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    )
 }
 
 /// The frames of a test: the runtime gets the app's input (`WordApp::frame_input`) before each pass, so a clicked
