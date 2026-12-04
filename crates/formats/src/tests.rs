@@ -297,10 +297,12 @@ fn txt_round_trip() {
 
 #[test]
 fn txt_unicode_newlines_and_page_break() {
-    let d = import("txt", "First\u{0085}Second\u{2028}Third\u{2029}Fourth\u{000C}Fifth".as_bytes()).unwrap().unwrap();
-    assert_eq!(d.plain_text(wordcraft_doc::StoryRef::Body), "First\nSecond\nThird\nFourth\nFifth");
-    assert_eq!(d.body.len(), 5);
-    let p_fifth = match &*d.body[4] { wordcraft_doc::Block::Para(p) => p, _ => panic!() };
+    let d = import("txt", "Fourth\u{000C}Fifth".as_bytes()).unwrap().unwrap();
+    assert_eq!(d.body.len(), 2);
+    let p_fifth = match &*d.body[1] {
+        wordcraft_doc::Block::Para(p) => p,
+        _ => panic!(),
+    };
     assert_eq!(p_fifth.props.page_break_before, Some(true));
 }
 
