@@ -246,6 +246,76 @@ fn undo_list_cancel_closes_without_undoing() {
     assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "Cancel closes the list");
 }
 
+/// #7847: the arrow beside Redo lists the undone steps, the next one first; clicking the third row redoes three
+/// steps at once and returns focus to the document.
+#[test]
+fn redo_list_matches_the_session_and_redoes_up_to_the_clicked_row() {
+    use egui::accesskit::Role;
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Hello"})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.bold", json!({})).unwrap();
+    a.run("format.italic", json!({})).unwrap();
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("text.insert", json!({"text": " world"})).unwrap();
+    a.run("edit.undoTo", json!({"count": 4})).unwrap();
+    let session: Vec<String> = a.session.redo_history().into_iter().map(str::to_string).collect();
+    assert_eq!(session, ["Typing", "Bold", "Italic", "Typing"]);
+    assert_eq!(redo_list_rows(&a), session);
+
+    let mut h = harness(a);
+    let arrow = h.get_by_label("Redo History").rect().center();
+    click_at(&mut h, arrow, egui::PointerButton::Primary);
+    assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 4, "one row per undone step");
+    let row = h.get_by_role_and_label(Role::ListBoxOption, "Italic").rect().center();
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.state().session.redo_history(), ["Typing"], "three steps redone in one go");
+    assert_eq!(h.state().session.undo_history(), ["Italic", "Bold", "Typing"]);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello");
+    assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "the list closes");
+    assert!(h.state().canvas.focused(&h.ctx), "the row click returns focus to the document");
+    assert!(h.state().status_message().is_none(), "a redo that went the whole way needs no word");
+}
+
+/// #7847: a step that would lift the document's protection stops a Redo pick partway (as Redo stops there); the
+/// status line, which the status bar announces, says how many actions were redone and why the rest weren't.
+#[test]
+fn redo_list_says_when_protection_stops_it_partway() {
+    use egui::accesskit::Role;
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Hello"})).unwrap();
+    a.run("review.restrict", json!({"mode": "trackedChanges"})).unwrap();
+    a.run("text.insert", json!({"text": " world"})).unwrap();
+    a.run("review.restrict", json!({"stop": true})).unwrap();
+    a.run("edit.undoTo", json!({"count": 2})).unwrap();
+    let rows = redo_list_rows(&a);
+    assert_eq!(rows.len(), 2, "the typing, then Stop Protection");
+
+    let mut h = harness(a);
+    let arrow = h.get_by_label("Redo History").rect().center();
+    click_at(&mut h, arrow, egui::PointerButton::Primary);
+    let row = h.get_by_role_and_label(Role::ListBoxOption, &rows[1]).rect().center();
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.state().session.redo_depth(), 1, "the typing is redone; Stop Protection isn't");
+    assert!(h.state().session.doc.settings.protection.is_some(), "the protection stays");
+    let status = h.state().status_message().map(|m| m.text.as_str().to_string()).unwrap_or_default();
+    assert!(status.contains('1') && status.contains('2') && status.contains("Stop Protection"), "{status:?}");
+}
+
+/// #7847: with nothing undone the Redo list's arrow is disabled, as Redo is.
+#[test]
+fn redo_list_is_disabled_with_nothing_to_redo() {
+    use egui::accesskit::Role;
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Hello"})).unwrap();
+    assert!(!a.session.can_redo());
+    let mut h = harness(a);
+    let arrow = h.get_by_label("Redo History").rect().center();
+    click_at(&mut h, arrow, egui::PointerButton::Primary);
+    assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "a disabled arrow opens no list");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello");
+}
+
 /// #1975: the zoom percentage gains and loses digits (9% → 100% → 500%); the controls to its
 /// left must not shift with it.
 #[test]
@@ -568,6 +638,58 @@ fn title_bar_controls_never_overlap_in_a_narrow_window() {
             }
         }
     }
+}
+
+/// #7847: at the 600 pt minimum width and 150 % the bar has no room for the Undo and Redo History arrows, so the lists
+/// open from the Quick Access Toolbar's … menu, and a pick there still redoes up to its row. A wide window keeps the
+/// arrows on the bar.
+#[test]
+fn history_lists_open_from_the_toolbar_menu_when_the_bar_has_no_room() {
+    use egui::accesskit::Role;
+    let setup = |width: f32| {
+        let mut a = new_app();
+        a.ui.show_discord = true;
+        a.run("ui.interfaceSize", json!({"percent": 150})).unwrap();
+        a.run("text.insert", json!({"text": "Hello"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("format.italic", json!({})).unwrap();
+        a.run("edit.undoTo", json!({"count": 3})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(width, 700.0)).build_ui_state(app_frame, a);
+        crate::test_harness::frames(&mut h, 6);
+        h
+    };
+    let wide = setup(1440.0);
+    assert!(wide.query_by_role_and_label(Role::Button, "Redo History").is_some(), "a wide bar keeps the arrow");
+
+    let mut h = setup(crate::window_geometry::MIN_SIZE.x);
+    assert!(h.query_by_role_and_label(Role::Button, "Redo History").is_none(), "the arrow leaves the narrow bar");
+    let more = h.get_by_label("Customize Quick Access Toolbar").rect().center();
+    click_at(&mut h, more, egui::PointerButton::Primary);
+    let item = h.get_by_role_and_label(Role::MenuItem, "Redo History").rect().center();
+    click_at(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 3, "the Redo list opens with one row per undone step");
+    let row = h.get_by_role_and_label(Role::ListBoxOption, "Bold").rect().center();
+    click_at(&mut h, row, egui::PointerButton::Primary);
+    assert_eq!(h.state().session.redo_history(), ["Italic"], "two steps redone in one go");
+    assert!(h.state().canvas.focused(&h.ctx), "the row click returns focus to the document");
+
+    // By keyboard: the menu's first row opens the Undo list with focus inside it, and Escape gives focus back to …
+    h.get_by_label("Customize Quick Access Toolbar").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 6);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 6);
+    assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 2, "the Undo list opens from the keyboard");
+    let more_focused = |h: &egui_kittest::Harness<'static, WordApp>| {
+        h.get_by_role_and_label(Role::Button, "Customize Quick Access Toolbar").accesskit_node().is_focused()
+    };
+    assert!(!more_focused(&h) && !h.state().canvas.focused(&h.ctx), "focus moves into the list");
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 6);
+    assert_eq!(h.query_all_by_role(Role::ListBoxOption).count(), 0, "Escape closes the list");
+    assert!(more_focused(&h), "focus goes back to the … button");
 }
 
 /// The texts the last frame painted on the row of `anchor` (its vertical middle inside theirs), each with the part of

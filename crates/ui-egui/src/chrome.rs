@@ -21,10 +21,19 @@ pub(crate) struct ChromeOpen {
     /// The rows and mark the Undo drop-down had when it closed, drawn through its exit fade: a pick has already
     /// undone those steps, so the live history would empty the list as it fades (#8141).
     pub(crate) undo_closing: Option<(Vec<String>, craft::ui::list::UndoMark)>,
+    /// The Redo drop-down (#7847).
+    pub(crate) redo: bool,
+    /// The actions marked in the open Redo drop-down; back to none whenever the drop-down is closed.
+    pub(crate) redo_mark: craft::ui::list::UndoMark,
+    /// The rows and mark the Redo drop-down had when it closed, drawn through its exit fade, as for Undo.
+    pub(crate) redo_closing: Option<(Vec<String>, craft::ui::list::UndoMark)>,
     /// The command search.
     pub(crate) search: bool,
     /// How the title bar's controls at the end fit the room the leading controls leave them.
     pub(crate) title_fit: Fit,
+    /// How the Quick Access Toolbar fits the room the controls at the end leave it at their most compact: from step 1
+    /// the Undo and Redo History lists open from its … menu instead of arrows on the bar (#7847).
+    pub(crate) qat_fit: Fit,
     /// How the status bar's controls fit the room the page leaves them.
     pub(crate) status_fit: Fit,
     /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
@@ -59,6 +68,11 @@ impl Fit {
             }
         }
         FIT_STEPS - 1
+    }
+
+    /// The width the most compact step took when last shown, if it has been measured.
+    pub(crate) fn most_compact(&self) -> Option<f32> {
+        self.widths.last().copied().flatten()
     }
 
     /// Notes the width `step` took and the room the group had in this pass; true when either changed, so the next pass
@@ -134,6 +148,11 @@ pub(crate) fn qat_enabled(ctx: &egui::Context, app: &WordApp, id: &str) -> bool 
 /// The Undo list's rows, newest first: each step named as the Undo button's tooltip names it.
 pub(crate) fn undo_list_rows(app: &WordApp) -> Vec<String> {
     app.session.undo_history().into_iter().map(|l| tl!(l).to_string()).collect()
+}
+
+/// The Redo list's rows (#7847), the step Redo brings back next first, named as the Undo list names them.
+pub(crate) fn redo_list_rows(app: &WordApp) -> Vec<String> {
+    app.session.redo_history().into_iter().map(|l| tl!(l).to_string()).collect()
 }
 
 /// What fills the screen (#1678): the usual window, Focus (the document on black, a slim bar to
