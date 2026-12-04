@@ -940,4 +940,3 @@ mod tests {
         assert_eq!(lin, "𝔤");
     }
 }
-
