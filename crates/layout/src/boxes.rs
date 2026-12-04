@@ -1,6 +1,6 @@
 use super::ctx::{Ctx, Joining, page_anchored};
 use super::floats::{
-    ObjFrame, ObjectPlacement, WrapArea, align_in, float_rect, floating, left_out_objects, place_objects, rel_exclusions, wrap_area,
+    AnchoredFloat, ObjFrame, ObjectPlacement, WrapArea, align_in, float_rect, floating, left_out_objects, place_objects, rel_exclusions, wrap_area,
 };
 use super::flow::again;
 use super::page::PageFrame;
@@ -361,7 +361,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         let outline = ctx.wrap_outline(o);
                         excl.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
                     }
-                    floats.insert(oi, r);
+                    floats.insert(oi, AnchoredFloat::new(r));
                 }
                 let rel = rel_exclusions(&excl, 0.0, y, applied);
                 if !rel.is_empty() {
