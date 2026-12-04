@@ -444,6 +444,18 @@ fn latex_export_carries_no_commands_from_the_document() {
     // Symbols, functions and font switches are still commands.
     assert_eq!(crate::latex::linear_to_latex("\\alpha+\\sin x+\\mathbb R"), "\\alpha+\\sin x+\\mathbb R");
     assert_eq!(crate::latex::linear_to_latex("x^2^3"), "x^2^3");
+    // A combining accent wraps the whole atom the export wrote, so an escaped special stays
+    // escaped, braces stay balanced and no command is cut into a different one (`\iff` → `\if`).
+    for (linear, tex) in [
+        ("50%\u{302} x", r"50\hat{\%} x"),
+        ("a$\u{302}b", r"a\hat{\$}b"),
+        ("a#\u{302}&\u{302}", r"a\hat{\#}\hat{\&}"),
+        ("{a}\u{302}", r"\{a\hat{\}}"),
+        ("\\iff\u{302}", r"\hat{\iff}"),
+        ("\\input\u{302}", r"\hat{\backslash input}"),
+    ] {
+        assert_eq!(crate::latex::linear_to_latex(linear), tex, "{linear}");
+    }
     // The same through a whole file, and for a bookmark name.
     let d = crate::latex::import("Text $\\input secret.txt $ and \\hypertarget{^^5cinput secret.txt ^^5c}{here}.".as_bytes());
     let out = String::from_utf8(export("tex", &d).unwrap().unwrap()).unwrap();

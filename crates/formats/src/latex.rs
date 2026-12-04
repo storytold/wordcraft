@@ -747,92 +747,26 @@ pub fn linear_to_latex(linear: &str) -> String {
     linear_to_latex_at(linear, 0)
 }
 
-/// Puts the atom that ends `o` in `\cmd{…}`, for a combining accent after it. Sub- and
-/// superscripts after the atom stay outside: `x_{i}` gives `\cmd{x}_{i}`.
-fn wrap_last_atom(o: &mut String, cmd: &str) {
-    let (start, end) = last_atom(o);
+/// Puts the atom that ends `o` (the byte range `last`) in `\cmd{…}`, for a combining accent after
+/// it. Sub- and superscripts written after the atom stay outside: `x_{i}` gives `\cmd{x}_{i}`.
+/// The atom is one the export wrote whole (a control word, an escape like `\%`, a complete
+/// group), so the braces stay balanced and nothing written as text becomes syntax.
+fn wrap_last_atom(o: &mut String, last: &mut (usize, usize), cmd: &str) {
+    let (start, end) = *last;
     let atom = o.get(start..end).unwrap_or_default().to_string();
     let scripts = o.get(end..).unwrap_or_default().to_string();
     o.truncate(start);
-    o.push_str(&format!("\\{cmd}{{{atom}}}{scripts}"));
-}
-
-/// The byte range of the atom that ends `o`, before any `^{…}`/`_{…}` groups after it: a control
-/// word (`\alpha`, with the space that may end it), a command with its arguments
-/// (`\frac{a}{b}`, `\sqrt[3]{x}`), a braced group, or else the last character.
-fn last_atom(o: &str) -> (usize, usize) {
-    let mut end = o.len();
-    loop {
-        let s = o.get(..end).unwrap_or_default();
-        if let Some(word) = control_word_start(s.strip_suffix(' ').unwrap_or(s)) {
-            return (word, end);
-        }
-        let Some(open) = group_open(s) else {
-            return (s.char_indices().next_back().map_or(end, |(i, _)| i), end);
-        };
-        let before = s.get(..open).unwrap_or_default();
-        if before.ends_with('^') || before.ends_with('_') {
-            // A script: the accent goes on its base.
-            end = open - 1;
-            continue;
-        }
-        // The arguments of a command: back over its earlier groups and options to its name.
-        let mut first = open;
-        loop {
-            let b = s.get(..first).unwrap_or_default();
-            if let Some(g) = group_open(b) {
-                first = g;
-            } else if b.ends_with(']')
-                && let Some(g) = b.rfind('[')
-            {
-                first = g;
-            } else {
-                break;
-            }
-        }
-        return match control_word_start(s.get(..first).unwrap_or_default()) {
-            Some(word) => (word, end),
-            None => (open, end),
-        };
-    }
-}
-
-/// Where the control word that ends `s` (a `\` and letters) starts, if it ends in one.
-fn control_word_start(s: &str) -> Option<usize> {
-    let bs = s.rfind('\\')?;
-    let name = s.get(bs + 1..)?;
-    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())).then_some(bs)
-}
-
-/// Where the `{` that matches the `}` ending `s` is, if `s` ends in a braced group. Escaped
-/// braces (`\{`, `\}`) are text, not groups.
-fn group_open(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let escaped = |p: usize| p > 0 && bytes.get(p - 1) == Some(&b'\\');
-    let last = bytes.len().checked_sub(1)?;
-    if bytes.get(last) != Some(&b'}') || escaped(last) {
-        return None;
-    }
-    let mut depth = 0usize;
-    for p in (0..=last).rev() {
-        match bytes.get(p) {
-            Some(b'}') if !escaped(p) => depth += 1,
-            Some(b'{') if !escaped(p) => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(p);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    o.push_str(&format!("\\{cmd}{{{atom}}}"));
+    *last = (start, o.len());
+    o.push_str(&scripts);
 }
 
 fn linear_to_latex_at(linear: &str, depth: usize) -> String {
     let chars: Vec<char> = linear.chars().collect();
     let parens = closers(&chars, '(', ')');
     let mut o = String::new();
+    // The byte range in `o` of the atom written last, which a combining accent wraps.
+    let mut last = (0, 0);
     let mut i = 0;
     let sub = |s: &str| if depth < MAX_NEST { linear_to_latex_at(s, depth + 1) } else { escape_math_text(s) };
     while let Some(&c) = chars.get(i) {
@@ -845,7 +779,9 @@ fn linear_to_latex_at(linear: &str, depth: usize) -> String {
             && let Some((num, after)) = balanced(&chars, &parens, i)
             && let Some((den, end)) = balanced(&chars, &parens, after + 1)
         {
+            let start = o.len();
             o.push_str(&format!("\\frac{{{}}}{{{}}}", sub(&num), sub(&den)));
+            last = (start, o.len());
             i = end;
             continue;
         }
@@ -868,14 +804,18 @@ fn linear_to_latex_at(linear: &str, depth: usize) -> String {
             '√' => {
                 match balanced(&chars, &parens, i + 1) {
                     Some((inner, end)) => {
+                        let start = o.len();
                         match inner.split_once('&') {
                             Some((n, x)) => o.push_str(&format!("\\sqrt[{}]{{{}}}", sub(n), sub(x))),
                             None => o.push_str(&format!("\\sqrt{{{}}}", sub(&inner))),
                         }
+                        last = (start, o.len());
                         i = end;
                     }
                     None => {
+                        let start = o.len();
                         o.push_str("\\surd ");
+                        last = (start, o.len());
                         i += 1;
                     }
                 }
@@ -884,6 +824,7 @@ fn linear_to_latex_at(linear: &str, depth: usize) -> String {
             '\\' => {
                 // Linear format control words (`\alpha`) are LaTeX's too.
                 let name: String = chars.iter().skip(i + 1).take_while(|c| c.is_ascii_alphabetic()).collect();
+                let start = o.len();
                 if name.is_empty() {
                     o.push_str("\\backslash ");
                     i += 1;
@@ -900,96 +841,112 @@ fn linear_to_latex_at(linear: &str, depth: usize) -> String {
                         o.push(' ');
                     }
                 }
+                last = (start, o.len());
                 continue;
             }
             '%' | '#' | '&' | '$' => {
+                let start = o.len();
                 o.push('\\');
                 o.push(c);
+                last = (start, o.len());
             }
-            '{' => o.push_str("\\{"),
-            '}' => o.push_str("\\}"),
-            '~' => o.push_str("\\sim "),
+            '{' | '}' => {
+                let start = o.len();
+                o.push('\\');
+                o.push(c);
+                last = (start, o.len());
+            }
+            '~' => {
+                let start = o.len();
+                o.push_str("\\sim ");
+                last = (start, o.len());
+            }
             '\u{20D7}' => {
-                wrap_last_atom(&mut o, "vec");
+                wrap_last_atom(&mut o, &mut last, "vec");
                 i += 1;
                 continue;
             }
             '\u{0302}' => {
-                wrap_last_atom(&mut o, "hat");
+                wrap_last_atom(&mut o, &mut last, "hat");
                 i += 1;
                 continue;
             }
             '\u{0303}' => {
-                wrap_last_atom(&mut o, "tilde");
+                wrap_last_atom(&mut o, &mut last, "tilde");
                 i += 1;
                 continue;
             }
             '\u{0304}' | '\u{0305}' | '¯' => {
-                wrap_last_atom(&mut o, "bar");
+                wrap_last_atom(&mut o, &mut last, "bar");
                 i += 1;
                 continue;
             }
             '\u{0307}' => {
-                wrap_last_atom(&mut o, "dot");
+                wrap_last_atom(&mut o, &mut last, "dot");
                 i += 1;
                 continue;
             }
             '\u{0308}' => {
-                wrap_last_atom(&mut o, "ddot");
+                wrap_last_atom(&mut o, &mut last, "ddot");
                 i += 1;
                 continue;
             }
             '\u{20DB}' => {
-                wrap_last_atom(&mut o, "dddot");
+                wrap_last_atom(&mut o, &mut last, "dddot");
                 i += 1;
                 continue;
             }
             '\u{030C}' => {
-                wrap_last_atom(&mut o, "check");
+                wrap_last_atom(&mut o, &mut last, "check");
                 i += 1;
                 continue;
             }
             '\u{0306}' => {
-                wrap_last_atom(&mut o, "breve");
+                wrap_last_atom(&mut o, &mut last, "breve");
                 i += 1;
                 continue;
             }
             '\u{0301}' => {
-                wrap_last_atom(&mut o, "acute");
+                wrap_last_atom(&mut o, &mut last, "acute");
                 i += 1;
                 continue;
             }
             '\u{0300}' => {
-                wrap_last_atom(&mut o, "grave");
+                wrap_last_atom(&mut o, &mut last, "grave");
                 i += 1;
                 continue;
             }
             '\u{030A}' => {
-                wrap_last_atom(&mut o, "mathring");
+                wrap_last_atom(&mut o, &mut last, "mathring");
                 i += 1;
                 continue;
             }
             '\u{20D6}' => {
-                wrap_last_atom(&mut o, "overleftarrow");
+                wrap_last_atom(&mut o, &mut last, "overleftarrow");
                 i += 1;
                 continue;
             }
             '\u{20E1}' => {
-                wrap_last_atom(&mut o, "overleftrightarrow");
+                wrap_last_atom(&mut o, &mut last, "overleftrightarrow");
                 i += 1;
                 continue;
             }
             c => match MATH_SYMBOLS.iter().find(|(s, _)| *s == c) {
                 Some((_, name)) => {
+                    let start = o.len();
                     o.push('\\');
                     o.push_str(name);
                     // A control word needs a space only before a letter.
                     if chars.get(i + 1).is_some_and(|n| n.is_ascii_alphabetic()) {
                         o.push(' ');
                     }
+                    last = (start, o.len());
                 }
                 None if c.is_control() => {}
-                None => o.push(c),
+                None => {
+                    last = (o.len(), o.len() + c.len_utf8());
+                    o.push(c);
+                }
             },
         }
         i += 1;
