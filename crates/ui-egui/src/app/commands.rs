@@ -44,6 +44,10 @@ impl WordApp {
         {
             return Ok(result);
         }
+        if id == "ui.quit" {
+            self.clear_command_targets(id);
+            return Ok(json!({"quit": self.quit()}));
+        }
         // Undo and Redo act on whole steps: a SmartArt typing run still open is folded into its one step first,
         // or Undo would take back only the last keystroke of it.
         if matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo") {
@@ -871,8 +875,16 @@ impl WordApp {
                 };
                 return Some(self.answer_save_changes(answer));
             }
-            // The app menu's Quit (⌘Q): asks about each unsaved document, as the Dock's Quit does.
-            "ui.quit" => json!({"quit": self.quit()}),
+            // Programmatic calls (`execute`, control channel, MCP) never open the Save prompt:
+            // unsaved work needs `{"force": true}`, as `app.quit` does (#8709, #8793).
+            // The app menu's Quit (⌘Q) runs through `WordApp::run`, which calls `self.quit()`.
+            "ui.quit" => {
+                if let Some(e) = crate::control::quit_refused(self, p) {
+                    return Some(Err(e.into()));
+                }
+                self.quit_requested = true;
+                json!({"quit": true})
+            }
             "ui.openFileDialog" => {
                 self.open_dialog();
                 json!({})

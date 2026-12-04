@@ -1271,6 +1271,54 @@ mod smoke {
         assert!(run.app.app.dialog_host_mut().is_empty(), "Escape dismisses About");
         assert_eq!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), before);
     }
+
+    /// With a modal dialog open, Quit stays enabled and ⌘Q / menu Quit still run `ui.quit`:
+    /// a clean document quits and a modified one opens Save Changes (#8792).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_quit_works_while_a_modal_dialog_is_open() {
+        use craft::menu::{ItemRole, NativeMenu};
+
+        let mut clean = Run::new();
+        let fake = native_menu::FakeBackend::default();
+        let synced = fake.synced.clone();
+        let events = fake.events.clone();
+        let dispatch_cell = fake.dispatch.clone();
+        clean.app.native_menu = Some(NativeMenu::new(Box::new(fake)));
+        clean.app.app.run("ui.dialog", json!({"name": "about"})).unwrap();
+        clean.settle();
+        assert!(clean.app.app.dialog_host_mut().shows_modal());
+        let quit = {
+            let bars = synced.borrow();
+            let bar = bars.last().unwrap();
+            let about = bar.items().into_iter().find(|item| item.role == Some(ItemRole::About)).unwrap();
+            let quit = bar.items().into_iter().find(|item| item.role == Some(ItemRole::Quit)).unwrap();
+            assert!(!about.enabled, "About is greyed while About is open");
+            assert!(quit.enabled, "Quit stays enabled while About is open");
+            quit.clone()
+        };
+        let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+        let cmd_q = quit.shortcut.unwrap();
+        events.borrow_mut().push(dispatch.chosen(&quit.command, Some(&cmd_q), quit.layout_shortcut, true, cmd_q.mods, None));
+        clean.settle();
+        assert!(clean.app.app.quit_requested, "Cmd+Q quits a clean document while About is open");
+
+        let mut dirty = Run::new();
+        let fake = native_menu::FakeBackend::default();
+        let events = fake.events.clone();
+        let dispatch_cell = fake.dispatch.clone();
+        dirty.app.native_menu = Some(NativeMenu::new(Box::new(fake)));
+        dirty.app.app.run("text.insert", json!({"text": "unsaved"})).unwrap();
+        dirty.app.app.run("ui.dialog", json!({"name": "paragraph"})).unwrap();
+        dirty.settle();
+        assert!(dirty.app.app.dialog_host_mut().shows_modal());
+        let dispatch = dispatch_cell.borrow().as_ref().unwrap().clone();
+        events.borrow_mut().push(dispatch.chosen(&quit.command, Some(&cmd_q), quit.layout_shortcut, false, Default::default(), None));
+        dirty.settle();
+        assert!(!dirty.app.app.quit_requested, "Quit asks Save Changes first for a modified document");
+        dirty.app.app.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+        assert!(dirty.app.app.quit_requested, "Don't Save completes the quit");
+    }
 }
 
 #[cfg(test)]
