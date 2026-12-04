@@ -30,7 +30,7 @@ struct BalloonItems {
 }
 
 /// Comment balloons in the markup area right of each page, joined to their anchors, with each comment's replies in
-/// its card. Clicking a card selects it, like Word: its text becomes editable in place, with Reply, Resolve and
+/// its card. Clicking a card selects it, like Word: a double click makes its text editable in place, with Reply, Resolve and
 /// Delete (the same commands as the Comments pane).
 pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::PageViewOutput, layout: &DocLayout) {
     app.canvas.balloon_rects.clear();
@@ -63,6 +63,26 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     for edit in shown.edits {
         apply(app, &cards, edit);
     }
+    open_edit_on_double_click(app, ui);
+}
+
+/// A double click on the selected card's own text opens its comment for editing, as craft's comments pane does. A click
+/// that lands in a field or on a button (Reply, Resolve, the menu) is not one.
+// lean: mouse only; a keyboard path (Enter/F2 on the selected card) is a follow-up.
+fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
+    let Some(id) = app.canvas.selected_balloon() else { return };
+    if app.canvas.comments.editing.is_some() || ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let at = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary).then(|| i.pointer.interact_pos())).flatten();
+    let Some(at) = at else { return };
+    let on_card = app.canvas.balloon_rects.iter().any(|(i, r)| *i == id && r.contains(at));
+    if !on_card || !crate::app::command_board::command_enabled(app, "review.editComment") {
+        return;
+    }
+    let Some(c) = app.session.doc.comments.get(&id) else { return };
+    let text = app.session.doc.plain_text(StoryRef::Part(c.part));
+    app.canvas.comments.edit(thread_id(id), 0, text);
 }
 
 /// Applies what a card reported through the commands the Comments pane uses.
@@ -243,25 +263,17 @@ fn write_back(app: &mut WordApp, id: u32) {
     let _ = crate::panes::commit_reply(app, id);
 }
 
-/// Makes comment `id` the selected card with its own text open for editing, writing back the draft of the one edited
-/// before. The card selects itself on a click; this opens its edit so the field has the keyboard.
+/// Makes comment `id` the selected card, writing back the draft of the one edited before. As in Word, selecting a card
+/// puts no message into edit (that hides its Reply); an edit starts on a double click on the selected card.
 fn focus_balloon(app: &mut WordApp, id: u32) {
     let before = app.canvas.comments.editing.as_ref().and_then(|(t, ..)| app_id(*t)).filter(|b| *b != id);
     if let Some(before) = before {
         write_back(app, before);
     }
-    // Where comments can't change (a read-only document) the card is selected with no edit open: nothing is typed.
-    let editable = crate::app::command_board::command_enabled(app, "review.editComment");
-    let text = app.session.doc.comments.get(&id).filter(|_| editable).map(|c| app.session.doc.plain_text(StoryRef::Part(c.part)));
-    let thread = thread_id(id);
-    let comments = &mut app.canvas.comments;
-    comments.selected = craft::behavior::Selection::single(thread);
-    if comments.editing.as_ref().is_none_or(|(t, ..)| *t != thread) {
-        comments.editing = text.map(|t| (thread, 0, t));
-    }
+    app.canvas.comments.selected = craft::behavior::Selection::single(thread_id(id));
 }
 
-/// Select a comment's balloon (its text gets the keyboard), writing back any edit in the one selected before.
+/// Select a comment's balloon (no edit opens), writing back any edit in the one selected before.
 pub fn select_balloon(app: &mut WordApp, id: u32) {
     if app.canvas.selected_balloon() == Some(id) {
         return;

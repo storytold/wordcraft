@@ -208,29 +208,28 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         None if a == b => return Ok(json!({"text": ""})),
         None => s.doc.copy_range(&a, &b),
     };
-    s.clipboard_text = f.clipboard_text();
-    s.clip_history.push(&f, &s.clipboard_text);
-    s.clipboard = Some(f);
-    Ok(copy_result(s))
+    let text = f.clipboard_text();
+    let r = copy_result(s, &f, &text)?;
+    s.clip_history.push(&f, &text);
+    Ok(r)
 }
 
 /// What Copy and Cut return: the clipboard's text, and the copy as HTML (equations as MathML,
 /// #816) and as RTF for the host to put on the system clipboard too, so other programs keep the
 /// formatting; and for a copy of one equation alone, its MathML (#1297).
-pub(crate) fn copy_result(s: &mut Session) -> Value {
-    (s.clipboard_html, s.clipboard_rtf) = match &s.clipboard {
-        Some(f) => {
-            let mut d = f.to_document();
-            d.styles = s.doc.styles.clone();
-            if d.media.is_empty() {
-                d.media = s.doc.media.clone();
-            }
-            (wordcraft_formats::html::export_fragment(&d), wordcraft_formats::rtf::export(&d))
-        }
-        None => (String::new(), String::new()),
-    };
-    let mut r = json!({"text": s.clipboard_text});
-    for (k, v) in [("html", &s.clipboard_html), ("rtf", &s.clipboard_rtf)] {
+///
+/// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
+/// is refused, and the clipboard keeps what it held.
+pub(crate) fn copy_result(s: &mut Session, f: &Fragment, text: &str) -> CmdResult {
+    let mut d = f.to_document();
+    d.styles = s.doc.styles.clone();
+    if d.media.is_empty() {
+        d.media = s.doc.media.clone();
+    }
+    let html = wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
+    let rtf = wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
+    let mut r = json!({"text": text});
+    for (k, v) in [("html", &html), ("rtf", &rtf)] {
         if !v.is_empty() {
             r[k] = json!(v);
         }
@@ -239,10 +238,16 @@ pub(crate) fn copy_result(s: &mut Session) -> Value {
     // ("MathML" on Windows, `public.mathml.presentation` on macOS; #1297). Word looks for them
     // before anything else when it pastes; a copy with text around the equation doesn't offer
     // them, so pasting it keeps the text.
-    if let Some((linear, display)) = s.clipboard.as_ref().and_then(|f| f.sole_equation()) {
+    if let Some((linear, display)) = f.sole_equation() {
         r["mathml"] = json!(wordcraft_formats::mathml::linear_to_mathml(linear, display));
     }
-    r
+    // The copy is on the clipboard now: its text, its fragment and its HTML and RTF flavours,
+    // all at once.
+    s.clipboard_text = text.to_string();
+    s.clipboard = Some(f.clone());
+    s.clipboard_html = html;
+    s.clipboard_rtf = rtf;
+    Ok(r)
 }
 
 /// Cut the selection, selected object, or whole table cells to the clipboard and remove it from the document.

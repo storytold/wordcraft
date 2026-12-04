@@ -10,6 +10,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
+use craft::automation::AutomationError;
 use craft::automation::args::ControlOptions;
 use craft::automation::control::ControlRequest;
 use craft::automation::server::{Listening, serve};
@@ -38,6 +39,22 @@ fn remove(path: Option<&Path>) {
     }
 }
 
+/// Why starting the control server did not succeed.
+enum StartError {
+    /// Windows external-tool timeout while creating or checking the owner-only token file.
+    TokenTimeout(String),
+    /// Any other bind, token, or accept-thread error.
+    Other(String),
+}
+
+impl StartError {
+    fn message(&self) -> &str {
+        match self {
+            Self::TokenTimeout(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 /// Bind `127.0.0.1:port`, settle the token and serve. `None` when the port cannot be bound or
 /// the token cannot be set up (the control channel is off); a taken port leaves no token file.
 ///
@@ -45,35 +62,49 @@ fn remove(path: Option<&Path>) {
 /// `port` in `settings`; a file left by a run that did not exit cleanly is replaced. Without a
 /// settings folder a fresh token is generated and reported by the log.
 pub fn start(options: &ControlOptions, port: u16, host: WindowHost, settings: Option<&Path>) -> Option<(Receiver<ControlRequest>, Control)> {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
-        Err(e) => {
-            log::error!("control server failed to bind 127.0.0.1:{port}: {e}");
-            return None;
+    match start_with(options, port, host, settings, ControlOptions::server_token) {
+        Ok(started) => Some(started),
+        Err(err) => {
+            log::error!("{}", err.message());
+            None
         }
-    };
+    }
+}
+
+fn start_with(
+    options: &ControlOptions,
+    port: u16,
+    host: WindowHost,
+    settings: Option<&Path>,
+    token_for: impl FnOnce(&ControlOptions) -> Result<String, AutomationError>,
+) -> Result<(Receiver<ControlRequest>, Control), StartError> {
+    let listener =
+        TcpListener::bind(("127.0.0.1", port)).map_err(|e| StartError::Other(format!("control server failed to bind 127.0.0.1:{port}: {e}")))?;
     let created = settings.filter(|_| options.token.is_none() && options.token_file.is_none()).map(|dir| wordcraft_control_key::key_path(dir, port));
     // The port was free, so no other run owns a file left here.
     remove(created.as_deref());
     let effective = ControlOptions { token_file: created.clone().or_else(|| options.token_file.clone()), ..options.clone() };
-    let token = match effective.server_token() {
+    let token = match token_for(&effective) {
         Ok(t) => t,
         Err(e) => {
             remove(created.as_deref());
-            log::error!("control server off: {e}");
-            return None;
+            let msg = format!("control server off: {e}");
+            return Err(if matches!(&e, AutomationError::Io(text) if text.contains("did not finish within ")) {
+                StartError::TokenTimeout(msg)
+            } else {
+                StartError::Other(msg)
+            });
         }
     };
     let notice = effective.token_notice(&token);
     match serve(listener, token, host) {
         Ok((rx, listening)) => {
             log::info!("control server listening on {}, {notice}", listening.addr);
-            Some((rx, Control { listening, created }))
+            Ok((rx, Control { listening, created }))
         }
         Err(e) => {
             remove(created.as_deref());
-            log::error!("control server off: cannot start the accept thread ({e})");
-            None
+            Err(StartError::Other(format!("control server off: cannot start the accept thread ({e})")))
         }
     }
 }
@@ -85,6 +116,41 @@ mod tests {
 
     fn host() -> WindowHost {
         WindowHost::of(&egui::Context::default())
+    }
+
+    /// Attempts for `start_with` when Windows `owner_only` hits its 10 s external-tool limit on
+    /// a busy CI runner (#8556). Non-timeout failures stop on the first attempt.
+    const TOKEN_TIMEOUT_ATTEMPTS: usize = 3;
+
+    fn try_start_retrying_token_timeout(
+        options: &ControlOptions,
+        port: u16,
+        host: WindowHost,
+        settings: Option<&Path>,
+        mut token_for: impl FnMut(&ControlOptions) -> Result<String, AutomationError>,
+    ) -> Result<(Receiver<ControlRequest>, Control), (usize, StartError)> {
+        let mut attempt = 1;
+        loop {
+            match start_with(options, port, host.clone(), settings, &mut token_for) {
+                Ok(started) => return Ok(started),
+                Err(StartError::TokenTimeout(msg)) if attempt < TOKEN_TIMEOUT_ATTEMPTS => {
+                    log::warn!("retrying control server start after Windows token-file timeout ({attempt}/{TOKEN_TIMEOUT_ATTEMPTS}): {msg}");
+                    attempt += 1;
+                }
+                Err(err) => return Err((attempt, err)),
+            }
+        }
+    }
+
+    fn start_retrying_token_timeout(
+        options: &ControlOptions,
+        port: u16,
+        host: WindowHost,
+        settings: Option<&Path>,
+        token_for: impl FnMut(&ControlOptions) -> Result<String, AutomationError>,
+    ) -> (Receiver<ControlRequest>, Control) {
+        try_start_retrying_token_timeout(options, port, host, settings, token_for)
+            .unwrap_or_else(|(attempt, err)| panic!("control server start failed on attempt {attempt}: {}", err.message()))
     }
 
     #[test]
@@ -101,7 +167,7 @@ mod tests {
         drop(taken);
 
         // Bound: the default file holds the token that opens the port.
-        let (_rx, control) = start(&options, 0, host(), Some(&dir)).unwrap();
+        let (_rx, control) = start_retrying_token_timeout(&options, 0, host(), Some(&dir), ControlOptions::server_token);
         let path = control.created.clone().unwrap();
         assert_eq!(path, wordcraft_control_key::key_path(&dir, 0));
         let token = std::fs::read_to_string(&path).unwrap();
@@ -117,10 +183,58 @@ mod tests {
         // A token file the user supplied stays.
         let supplied = dir.join("supplied-token");
         let options = ControlOptions { token_file: Some(supplied.clone()), ..ControlOptions::default() };
-        let (_rx, control) = start(&options, 0, host(), Some(&dir)).unwrap();
+        let (_rx, control) = start_retrying_token_timeout(&options, 0, host(), Some(&dir), ControlOptions::server_token);
         assert!(control.created.is_none());
         control.shut_down();
         assert!(supplied.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_transient_token_file_timeout_retries_while_other_errors_stop() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-control-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = ControlOptions::default();
+
+        // A Windows `owner_only` external-tool timeout retries and recovers on a later attempt.
+        let mut timeout_then_ok = 0usize;
+        let (_rx, control) = start_retrying_token_timeout(&options, 0, host(), Some(&dir), |effective| {
+            timeout_then_ok += 1;
+            if timeout_then_ok == 1 {
+                let path = effective.token_file.as_ref().unwrap();
+                Err(AutomationError::Io(format!(
+                    "{}: cannot create the control token file for its owner only: powershell.exe did not finish within 10 s and was ended",
+                    path.display()
+                )))
+            } else {
+                Ok(TOKEN.to_string())
+            }
+        });
+        assert_eq!(timeout_then_ok, 2);
+        control.shut_down();
+
+        // Repeated timeouts stop after `TOKEN_TIMEOUT_ATTEMPTS` instead of looping forever.
+        let mut exhausted = 0usize;
+        let Err((attempt, err)) = try_start_retrying_token_timeout(&options, 0, host(), Some(&dir), |_| {
+            exhausted += 1;
+            Err(AutomationError::Io("powershell.exe did not finish within 10 s and was ended".into()))
+        }) else {
+            panic!("exhausted timeouts must fail");
+        };
+        assert_eq!((attempt, exhausted), (TOKEN_TIMEOUT_ATTEMPTS, TOKEN_TIMEOUT_ATTEMPTS));
+        assert!(matches!(err, StartError::TokenTimeout(_)));
+
+        // Non-timeout failures stop on the first attempt.
+        let mut other = 0usize;
+        let Err((attempt, err)) = try_start_retrying_token_timeout(&options, 0, host(), Some(&dir), |_| {
+            other += 1;
+            Err(AutomationError::Io("permission denied".into()))
+        }) else {
+            panic!("non-timeout error must fail");
+        };
+        assert_eq!((attempt, other), (1, 1));
+        assert!(matches!(err, StartError::Other(msg) if msg.contains("permission denied")));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

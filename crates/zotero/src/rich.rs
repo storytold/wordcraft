@@ -97,7 +97,13 @@ pub fn fragment(text: &str, rich: bool, base: &CharProps) -> Fragment {
             }
         }
     } else if rich && t.contains('<') {
-        from_doc(&wordcraft_formats::html::import(text), base)
+        match wordcraft_formats::html::import(text) {
+            Ok(d) => from_doc(&d, base),
+            Err(e) => {
+                log::warn!("Zotero sent HTML we could not read ({e}); inserting it as text");
+                plain(text, base)
+            }
+        }
     } else {
         plain(text, base)
     };

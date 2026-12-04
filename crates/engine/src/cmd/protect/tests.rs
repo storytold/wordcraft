@@ -213,7 +213,15 @@ fn tracked_changes_protection_keeps_revisions() {
     select(&mut s, "text");
     s.run("text.insert", &json!({"text": "words"})).unwrap();
     let before = s.doc.clone();
-    for id in ["review.acceptAll", "review.rejectAll", "review.accept", "review.reject", "review.trackChanges"] {
+    for id in [
+        "review.acceptAll",
+        "review.rejectAll",
+        "review.accept",
+        "review.reject",
+        "review.acceptAndNext",
+        "review.rejectAndNext",
+        "review.trackChanges",
+    ] {
         assert!(s.run(id, &json!({})).is_err(), "{id}");
     }
     assert_eq!(s.doc, before);

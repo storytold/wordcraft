@@ -54,7 +54,7 @@ struct Sec<'p> {
 
 /// Forget cached layouts made for another environment, and what the last pass used.
 fn reset_cache(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) {
-    let env = env_hash(doc, opts);
+    let env = env_hash(doc, cache, opts);
     if env != cache.env {
         cache.paras.clear();
         cache.measures.clear();
@@ -234,8 +234,10 @@ fn new_page_builder<'p>(
         sect_beneath: false,
         beneath: false,
         foot_top: f32::MAX,
+        leading_floor: 0.0,
         early,
         seeded: 0,
+        framed: Vec::new(),
         settle,
         column_lines: None,
     }
@@ -445,9 +447,10 @@ fn section_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, endnotes: &mut VecDeque
 /// the turned pages of vertical sections.
 fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionProps)], web: bool) -> Vec<Page> {
     let mut pb = pb;
-    pb.close_column_lines();
-    pb.apply_valign();
-    pb.flush_notes();
+    // Each page is aligned once, before its notes go on it: `finish_page` leaves the page
+    // top-aligned after, so a page of continued notes isn't moved down again past the bottom
+    // margin when the next one starts.
+    pb.finish_page();
     let last_block = doc.body.len().saturating_sub(1);
     for _ in 0..MAX_NOTE_PAGES {
         if pb.carry.is_empty() {
@@ -455,7 +458,7 @@ fn finish_pages(pb: PageBuilder, doc: &Document, sections: &[(usize, &SectionPro
         }
         let top = pb.top;
         pb.new_page(last_block, top);
-        pb.flush_notes();
+        pb.finish_page();
     }
     pb.carry.clear();
     pb.raise_front();
@@ -521,12 +524,18 @@ fn fill_headers_footers(
     None
 }
 
-/// Evict paragraph layouts that weren't used this pass if the cache grew large.
+/// Evict paragraph layouts that weren't used this pass if the cache accumulated too many stale entries.
 fn evict_unused(cache: &mut LayoutCache) {
-    if cache.paras.len() + cache.measures.len() > 4 * cache.used.len().max(1024) {
+    if cache.paras.len() + cache.measures.len() > cache.used.len() + cache.used.len().clamp(512, 1024) {
         let used = std::mem::take(&mut cache.used);
         cache.paras.retain(|k, _| used.contains(k));
         cache.measures.retain(|k, _| used.contains(k));
+        if cache.paras.capacity() > cache.paras.len().max(512) * 4 {
+            cache.paras.shrink_to(cache.paras.len() * 2);
+        }
+        if cache.measures.capacity() > cache.measures.len().max(256) * 4 {
+            cache.measures.shrink_to(cache.measures.len() * 2);
+        }
         cache.used = used;
     }
 }

@@ -55,7 +55,8 @@ pub(super) fn caps_expands(c: char) -> bool {
 }
 
 /// Combining marks and joiners (bidi classes NSM, BN: harakat, ZWNJ, ZWJ) belong to the
-/// character before them: same font, same shaping run, so Arabic joining isn't broken.
+/// character before them: same font, same shaping run, so Arabic joining isn't broken. A mark
+/// that font can't draw takes its character to a face that draws both (`segment_keys`, #7865).
 pub(super) fn is_mark(c: char) -> bool {
     use unicode_bidi::BidiClass::{BN, NSM};
     // No ASCII character is a mark (its BN characters are controls).
@@ -210,6 +211,35 @@ pub fn substitute_face(doc: &Document, font: &str) -> Option<FaceRef> {
     let family = lookup_family(doc, font);
     let r = wordcraft_fonts::word::resolve(family, false, false);
     (r.substituted || family != font).then_some(r.face)
+}
+
+const THEME_FONTS_PASSTHROUGH: &str = "wordcraft:theme.fonts";
+
+/// The East Asian font (`a:ea`) stored for the theme's major or minor font scheme, when the
+/// document's theme names a non-empty one (`craft-docx` keeps them in `wordcraft:theme.fonts`).
+fn theme_ea_face(doc: &Document, major: bool) -> Option<&str> {
+    let text = std::str::from_utf8(doc.passthrough.get(THEME_FONTS_PASSTHROUGH)?).ok()?;
+    let key = if major { "major" } else { "minor" };
+    text.lines().find_map(|line| {
+        let mut parts = line.splitn(4, '\t');
+        let (k, kind, which, face) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        (k == key && kind == "face" && which == "ea" && !face.trim().is_empty()).then_some(face)
+    })
+}
+
+/// The East Asian font effective for a run (`w:eastAsiaTheme` takes precedence over `w:eastAsia`,
+/// including an inherited `w:eastAsia`). Returns `None` when none is named or the theme slot
+/// points to an East Asian theme font with no single named `a:ea` face.
+pub(super) fn east_asian_font<'a>(doc: &'a Document, rc: &'a ResolvedChar) -> Option<&'a str> {
+    use wordcraft_doc::props::ThemeFont;
+    match rc.font_ea_theme {
+        Some(ThemeFont::MajorEastAsia) => theme_ea_face(doc, true),
+        Some(ThemeFont::MinorEastAsia) => theme_ea_face(doc, false),
+        Some(ThemeFont::MajorAscii | ThemeFont::MajorHAnsi) => Some(doc.settings.major_font.as_str()).filter(|f| !f.trim().is_empty()),
+        Some(ThemeFont::MinorAscii | ThemeFont::MinorHAnsi) => Some(doc.settings.minor_font.as_str()).filter(|f| !f.trim().is_empty()),
+        Some(ThemeFont::MajorBidi | ThemeFont::MinorBidi) => None,
+        None => rc.font_ea.as_deref().filter(|f| !f.trim().is_empty()),
+    }
 }
 
 /// The face Chinese, Japanese and Korean text is drawn in when its East Asian font (`w:eastAsia`)

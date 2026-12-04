@@ -1946,6 +1946,7 @@ fn bookmark_destination_is_the_page_of_its_start() {
         objects: crate::exporter::ObjectLookup::new(&d),
         at: (0, 0),
         links: Vec::new(),
+        last_link: None,
         bookmarks: std::cell::OnceCell::new(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
@@ -3708,4 +3709,298 @@ fn chart_and_equation_text_keep_their_pdf_bytes() {
     let expected: std::collections::BTreeSet<String> =
         ["B", "o", "d", "y", " ", "t", "e", "x", "R", "v", "n", "u", "2", "0", "4", "+", "1", equation_x].into_iter().map(String::from).collect();
     assert_eq!(shown, expected, "math face: {}", math_face.family);
+}
+
+#[test]
+fn tables_are_tagged_with_table_tr_th_and_td() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Head"), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text("Cell10"), Cell::with_text("Cell11")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert!(raw.contains("/S/Table") || raw.contains("/S /Table"), "missing /S /Table in:\n{raw}");
+    assert!(raw.contains("/S/TR") || raw.contains("/S /TR"), "missing /S /TR in:\n{raw}");
+    assert!(raw.contains("/S/TH") || raw.contains("/S /TH"), "missing /S /TH in:\n{raw}");
+    assert!(raw.contains("/S/TD") || raw.contains("/S /TD"), "missing /S /TD in:\n{raw}");
+    assert!(raw.contains("/Scope/Column") || raw.contains("/Scope /Column"), "missing /Scope /Column on TH");
+}
+
+/// Only the run of header rows at the top of the table are headers, as layout counts them: a
+/// header-flagged row further down is a body row, so its cells are TD and not TH.
+#[test]
+fn a_header_row_below_the_top_of_the_table_is_tagged_td() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Head"), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text("Cell10"), Cell::with_text("Cell11")], ..Default::default() };
+    let later_header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Mid"), Cell::with_text("Mid2")],
+        ..Default::default()
+    };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body, later_header], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TH"), 2, "only the top header row's cells are TH");
+    assert_eq!(count("TD"), 4, "the body row and the later header row are TD");
+}
+
+/// A blank cell still gets its TD or TH, so a filled cell after it keeps its column.
+#[test]
+fn blank_table_cells_keep_their_td_and_th() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text(""), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text(""), Cell::with_text("Cell11")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TH"), 2, "both header cells, including the blank one");
+    assert_eq!(count("TD"), 2, "both body cells, including the blank one");
+}
+
+/// A row whose cells are all blank is still a row: its TR and its cells are in the tree.
+#[test]
+fn an_all_blank_row_keeps_its_cells() {
+    use wordcraft_doc::{Cell, Row, Table};
+    let mut d = Document::from_text("A table.");
+    let blank = Row { cells: vec![Cell::with_text(""), Cell::with_text("")], ..Default::default() };
+    let filled = Row { cells: vec![Cell::with_text("A"), Cell::with_text("B")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![blank, filled], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TR"), 2, "both rows, including the all-blank one");
+    assert_eq!(count("TD"), 4, "every body cell");
+}
+
+#[test]
+fn link_annotations_are_tagged_with_link_and_objr() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut p = Paragraph::with_text("Visit ", CharProps::default());
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    p.insert_text(p.len(), "Example", &link_props).unwrap();
+    p.insert_text(p.len(), " now", &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.core.title = "Link test".into();
+    d.body = vec![para_block(p)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page = &pdf.pages()[0];
+    let annots = page.raw().get::<Array>(b"Annots").expect("page Annots");
+    let annot = annots.iter::<Dict>().next().expect("link annotation");
+    assert!(annot.get::<i32>(b"StructParent").is_some(), "link annotation missing /StructParent");
+    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn find_links(dict: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let mut has_mcid = false;
+            let mut objr = None;
+            if let Some(k) = dict.get::<Array>(b"K") {
+                for item in k.iter::<Object>() {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push((has_mcid, objr));
+        }
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(child) = item {
+                    find_links(&child, out);
+                }
+            }
+        } else if let Some(child) = dict.get::<Dict>(b"K") {
+            find_links(&child, out);
+        }
+    }
+
+    let mut links = Vec::new();
+    find_links(&struct_tree, &mut links);
+    assert!(!links.is_empty(), "StructTreeRoot has no /Link structure element (annot {annot_id})");
+    assert!(
+        links.iter().any(|(mcid, objr)| *mcid && objr.as_deref() == Some(&annot_id)),
+        "Link element missing MCID or OBJR for {annot_id}: {links:?}"
+    );
+}
+
+/// Linked text split by unlinked text keeps reading order: two Link elements, not one that
+/// swallows the later run ahead of the text between.
+#[test]
+fn separated_link_runs_are_separate_link_elements() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    let mut p = Paragraph::with_text("A", link_props.clone());
+    p.insert_text(p.len(), ".", &CharProps::default()).unwrap();
+    p.insert_text(p.len(), "B", &link_props).unwrap();
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn count(dict: &Dict) -> usize {
+        let mut n = usize::from(dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link"));
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(c) = item {
+                    n += count(&c);
+                }
+            }
+        } else if let Some(c) = dict.get::<Dict>(b"K") {
+            n += count(&c);
+        }
+        n
+    }
+    assert_eq!(count(&tree), 2, "each separated link run needs its own Link element");
+}
+
+#[test]
+fn header_and_footer_link_annotations_are_tagged_on_every_page() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let header_props = CharProps { link: Some("https://header.example.com".into()), ..Default::default() };
+    let footer_props = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let body_props = CharProps { link: Some("https://body.example.com".into()), ..Default::default() };
+
+    let mut d = Document::new();
+    d.core.title = "Header and footer links".into();
+    let header_id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Header site", header_props))]);
+    let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", footer_props))]);
+    d.last_section.headers.default = Some(header_id);
+    d.last_section.footers.default = Some(footer_id);
+
+    let mut p1 = Paragraph::with_text("Visit ", CharProps::default());
+    p1.insert_text(p1.len(), "Body", &body_props).unwrap();
+    let mut p2 = Paragraph::with_text("Second page", CharProps::default());
+    p2.props.page_break_before = Some(true);
+    d.body = vec![para_block(p1), para_block(p2)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "expected two pages");
+
+    // Collect every link annotation across both pages and check /StructParent on each.
+    let mut expected_annots: Vec<(usize, String, i32)> = Vec::new();
+    for (page_idx, page) in pdf.pages().iter().enumerate() {
+        let annots = page.raw().get::<Array>(b"Annots").expect("page Annots");
+        for annot in annots.iter::<Dict>() {
+            let sp = annot.get::<i32>(b"StructParent").expect("link annotation missing /StructParent");
+            let id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+            expected_annots.push((page_idx, id, sp));
+        }
+    }
+    assert_eq!(expected_annots.len(), 5, "page 1 has header+body+footer links, page 2 has header+footer links");
+
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn find_links(dict: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let mut has_mcid = false;
+            let mut objr = None;
+            if let Some(k) = dict.get::<Array>(b"K") {
+                for item in k.iter::<Object>() {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push((has_mcid, objr));
+        }
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(child) = item {
+                    find_links(&child, out);
+                }
+            }
+        } else if let Some(child) = dict.get::<Dict>(b"K") {
+            find_links(&child, out);
+        }
+    }
+
+    let mut links = Vec::new();
+    find_links(&struct_tree, &mut links);
+    assert_eq!(links.len(), expected_annots.len(), "every link annotation needs a /Link structure element: {links:?}");
+    for (page_idx, annot_id, _) in &expected_annots {
+        assert!(
+            links.iter().any(|(_, objr)| objr.as_deref() == Some(annot_id.as_str())),
+            "page {page_idx} annotation {annot_id} has no /Link OBJR in StructTreeRoot: {links:?}"
+        );
+    }
+    // The 4 header/footer links stay outside artifact content (OBJR only); the body link also holds its MCID.
+    assert_eq!(links.iter().filter(|(mcid, _)| !*mcid).count(), 4, "header/footer links hold only OBJR: {links:?}");
+    assert_eq!(links.iter().filter(|(mcid, _)| *mcid).count(), 1, "body link holds MCID and OBJR: {links:?}");
+
+    // Verify /ParentTree maps every annotation's /StructParent to a /Link structure element.
+    let parent_tree = struct_tree.get::<Dict>(b"ParentTree").expect("ParentTree");
+    let nums = parent_tree.get::<Array>(b"Nums").expect("ParentTree Nums");
+    let num_items: Vec<Object> = nums.iter::<Object>().collect();
+    for (page_idx, annot_id, sp) in &expected_annots {
+        let mut parent_role = None;
+        for pair in num_items.as_chunks::<2>().0 {
+            if let [Object::Number(k), Object::Dict(elem)] = pair
+                && k.as_i64() == i64::from(*sp)
+            {
+                parent_role = elem.get::<Name>(b"S").map(|s| s.as_str().to_string());
+                break;
+            }
+        }
+        assert_eq!(
+            parent_role.as_deref(),
+            Some("Link"),
+            "page {page_idx} annotation {annot_id} /StructParent {sp} must point to /Link in /ParentTree"
+        );
+    }
+
+    // Verify reading order under Document: page 1 header link -> body P -> page 1 footer link -> page 2 header link -> body P -> page 2 footer link.
+    let mut tops: Vec<Dict> = match struct_tree.get::<Object>(b"K") {
+        Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+        Some(Object::Dict(d)) => vec![d],
+        _ => Vec::new(),
+    };
+    while let [only] = tops.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        tops = match only.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        };
+    }
+    let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
+    assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }

@@ -188,10 +188,14 @@ fn range_index_after_text(s: &Session) -> bool {
 fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
     let instr = index_instr(v);
     check_index_reachable(s)?;
-    // An index Word wrote as a range field is rebuilt by Update Index; Insert Index would add a
-    // second one beside it (#8034).
+    // An index Word wrote as a range field is first made a plain field in its own paragraph, as
+    // Update Index makes it, so it takes the new settings rather than a second index being added
+    // beside it (#8034).
     if index_field(s).is_none() && has_index(s, true) {
-        return Err(CmdError::Failed("the document already has an index; use Update Index to rebuild it".into()));
+        super::citations::update_generated(s)?;
+        if index_field(s).is_none() {
+            return Err(CmdError::Failed("the document already has an index; use Update Index to rebuild it".into()));
+        }
     }
     match index_field(s) {
         Some((i, _)) => {
@@ -640,10 +644,10 @@ End.",
         assert!(!body_has_index(&s));
     }
 
-    /// An index Word wrote as a range field in the main text is rebuilt by Update Index; Insert
-    /// Index says so instead of adding a second one (#8034).
+    /// An index Word wrote as a range field in the main text takes Insert Index's settings and is
+    /// rebuilt, rather than a second index being added at the caret (#8034).
     #[test]
-    fn insert_index_leaves_a_range_field_index_in_the_main_text_to_update_index() {
+    fn insert_index_gives_a_range_field_index_in_the_main_text_its_settings() {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
         s.run("select.text", &json!({"text": "Kilns"})).unwrap();
         s.run("references.markEntry", &json!({})).unwrap();
@@ -654,10 +658,23 @@ End.",
         para.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
             .unwrap();
         s.doc.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Para(para)).unwrap();
-        let before = s.doc.body.len();
-        assert!(s.run("references.index", &json!({})).is_err());
-        assert_eq!(s.doc.body.len(), before, "no second index was added");
-        s.run("references.updateIndex", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({"columns": 2})).unwrap();
+        let instrs: Vec<String> = s
+            .doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .flat_map(|p| p.objects.iter())
+            .filter_map(|o| match o {
+                InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } if FieldCode::parse(instr).name == "INDEX" => {
+                    Some(instr.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(instrs.len(), 1, "one index, not a second beside it: {instrs:?}");
+        assert!(FieldCode::parse(&instrs[0]).arg('c').is_some(), "the index took the new columns setting: {instrs:?}");
         let text: String =
             s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.replace(wordcraft_doc::para::OBJ, "")).collect::<Vec<_>>().join(
                 "

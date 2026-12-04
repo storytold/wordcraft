@@ -54,7 +54,13 @@ type Reset = (fn(&CharProps) -> bool, fn(&mut CharProps));
 const RESETS: [Reset; 24] = [
     (|c| c.font.is_some(), |c| c.font = None),
     (|c| c.font_cs.is_some(), |c| c.font_cs = None),
-    (|c| c.font_ea.is_some(), |c| c.font_ea = None),
+    (
+        |c| c.font_ea.is_some() || c.font_ea_theme.is_some(),
+        |c| {
+            c.font_ea = None;
+            c.font_ea_theme = None;
+        },
+    ),
     (|c| c.size.is_some(), |c| c.size = None),
     (|c| c.size_cs.is_some(), |c| c.size_cs = None),
     (|c| c.color.is_some(), |c| c.color = None),

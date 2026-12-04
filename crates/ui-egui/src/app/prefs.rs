@@ -23,6 +23,7 @@ impl WordApp {
         ui.keyboard = Shortcuts(self.session.keymap().clone());
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
+        ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
         ui
     }
 
@@ -35,6 +36,8 @@ impl WordApp {
         self.ui.tab = DEFAULT_TAB.into();
         let recent_fonts = recent_fonts_from(self.ui.font_picker.recent.iter().map(String::as_str));
         self.ui.font_picker.recent = recent_fonts;
+        let mut seen_recent = std::collections::HashSet::with_capacity(self.ui.recent.len());
+        self.ui.recent = self.ui.recent.iter().map(|p| crate::prefs::expand_recent_path(p)).filter(|p| seen_recent.insert(p.clone())).collect();
         // Settings from before the theme setting: their dark-mode switch picks Dark or Light.
         if let Some(dark) = self.ui.legacy_dark.take() {
             self.ui.theme = if dark { theme::Appearance::Dark } else { theme::Appearance::Light };

@@ -73,8 +73,9 @@ PDF in one run without a window:
 `file` (a document to open) and `template` are optional, and `--file` / `--template` on the command
 line win. A command is `{"command": id, "params": {…}}` or just the id. `save` is a path or a list;
 each output's format follows its extension. Relative `file` and `save` paths resolve against the
-script's folder (the working folder for stdin). `--cmd` flags run after the script's commands and
-`--save` after its outputs. The run starts with one open document. `file.new` and `file.open`
+script's folder (the working folder for stdin). `--cmd` flags run after the script's commands.
+Repeat `--save OUT` to write additional outputs in command-line order, after the script's outputs.
+Each `--save` requires a path. The run starts with one open document. `file.new` and `file.open`
 open another one and make it active; later commands and the saves work on the active document.
 `view.switchWindows` lists the open documents (with `--print` their ids show), and
 `view.switchWindows={"id": n}` makes one active. A failing command stops the run with `command N (id): …` and exit
@@ -217,7 +218,8 @@ document: the tool works on that document and the active one stays active.
 
 An id that names no open document, or a value that isn't a whole number from 0 up, is a tool error.
 `execute` with `view.switchWindows {"id": n}` makes a document active, and `file.closeDocument
-{"id": n, "force"?: true}` closes one (unsaved changes need `force`). Through `--connect`, `doc`
+{"id": n, "force"?: true}` closes one (unsaved changes need `force`); `file.close {"save"?: true, "force"?: true}` closes the shown
+document, and unsaved changes need `save` (write, then close) or `force`. Through `--connect`, `doc`
 reaches the app's control channel (see [Open documents](control-protocol.md#open-documents)); the
 app's window keeps showing the document it showed. `screenshot`, `click` and `key` act on the
 window, so they work on the document on screen.

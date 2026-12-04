@@ -980,3 +980,25 @@ fn automatic_and_no_color_preview_on_hover() {
         assert_eq!(h.state().canvas.command_previewed, None, "{button} {item_label}: Escape clears the preview");
     }
 }
+
+/// A size typed into the bar's size box applies when Enter is pressed. The box's
+/// text was rebuilt from the selection on every pass, so what was typed was gone by then.
+#[test]
+fn a_size_typed_into_the_bar_size_box_applies_on_enter() {
+    let mut h = bar_over("brown fox");
+    for typed in ["20", "16.5"] {
+        h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+        steps(&mut h);
+        let selection = h.state().session.sel.clone();
+        let before = format_state(&mut h).get("size").and_then(Value::as_f64);
+        let at = size_box(&h).center();
+        click_at(&mut h, at);
+        press_key(&mut h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+        h.event(egui::Event::Text(typed.into()));
+        steps(&mut h);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), before, "typing {typed} alone changes nothing");
+        press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
+        assert_eq!(h.state().session.sel, selection, "the selection stays");
+    }
+}

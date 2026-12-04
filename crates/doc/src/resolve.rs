@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::props::{
-    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, Underline, VertAlign,
+    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont, Underline, VertAlign,
 };
 use crate::styles::{StyleKind, StyleSheet};
 
@@ -71,6 +71,10 @@ pub struct ResolvedChar {
     /// East Asian font (Chinese, Japanese and Korean text), when one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea: Option<String>,
+    /// Theme font slot for the East Asian font (`w:eastAsiaTheme`), taking precedence over
+    /// `font_ea` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_ea_theme: Option<ThemeFont>,
     pub size_cs: f32,
     pub bold_cs: bool,
     pub italic_cs: bool,
@@ -117,6 +121,7 @@ impl ResolvedChar {
             cs: c.cs.unwrap_or(false),
             font_cs: c.font_cs.clone().or_else(|| c.font.clone()).unwrap_or_else(|| crate::styles::BODY_FONT.to_string()),
             font_ea: c.font_ea.clone(),
+            font_ea_theme: c.font_ea_theme,
             size_cs: c.size_cs.or(c.size).unwrap_or(crate::props::DEFAULT_FONT_SIZE).clamp(1.0, 1638.0),
             // A run marked complex script (`w:cs`) is bold and italic only by `w:bCs` and `w:iCs`:
             // Word draws Thai with `<w:b/><w:cs/>` and no `w:bCs` upright and plain (measured in

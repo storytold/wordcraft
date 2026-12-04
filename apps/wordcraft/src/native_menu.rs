@@ -6,13 +6,22 @@ use wordcraft_ui_egui::{WordApp, i18n};
 
 const APP_NAME: &str = "WordCraft";
 const ABOUT: &str = "About WordCraft";
+const QUIT: &str = "Quit WordCraft";
 
 /// The application menu, with `tr` the translation of an English string.
 pub(super) fn layout(tr: &dyn Fn(&'static str) -> String) -> Layout {
     let about = Item::new(CommandRef::with_params("ui.dialog", json!({"name": "about"})), tr(ABOUT)).role(ItemRole::About);
-    let bar = MenuBar::new(vec![Menu::new(APP_NAME, vec![about.into()]).role(MenuRole::App)]);
+    // Without its own Quit `mac_layout` adds one whose click only closes the root window: it must ask about every document.
+    let quit = Item::new(CommandRef::new("ui.quit"), tr(QUIT)).role(ItemRole::Quit);
+    let bar = MenuBar::new(vec![Menu::new(APP_NAME, vec![about.into(), quit.into()]).role(MenuRole::App)]);
     // `mac_layout` words About as the template; WordCraft's catalogs translate the whole label.
-    let label = |s: &'static str| tr(if s == "About {app}" { ABOUT } else { s });
+    let label = |s: &'static str| {
+        tr(match s {
+            "About {app}" => ABOUT,
+            "Quit {app}" => QUIT,
+            s => s,
+        })
+    };
     let mut layout = mac_layout(&bar, &LayoutOptions::new(APP_NAME).label(&label));
     // WordCraft's document menus live in its ribbon; keep only the application menu.
     layout.bar.menus.retain(|menu| menu.role == MenuRole::App);
@@ -60,5 +69,13 @@ mod tests {
         let layout = layout(&translate);
         let about = layout.bar.items().into_iter().find(|item| item.role == Some(ItemRole::About)).unwrap();
         assert_eq!(about.label, "Über WordCraft");
+    }
+
+    /// ⌘Q and the menu's Quit run `ui.quit`, which asks about unsaved documents; craft's built-in Quit only closes the root window (#8709).
+    #[test]
+    fn quit_runs_the_command_that_asks_about_documents() {
+        let layout = layout(&|s| s.to_owned());
+        let quit = layout.bar.items().into_iter().find(|item| item.role == Some(ItemRole::Quit)).unwrap();
+        assert_eq!(quit.command.id, "ui.quit");
     }
 }

@@ -117,6 +117,10 @@ echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
 cp "$WORK/bin/wordcraft" "$APP/Contents/MacOS/WordCraft"
+# The CLI rides in the bundle too: ArtCraft Launcher offers WordCraft to AI agents only when it
+# finds `wordcraft-cli` beside the app's executable, and `wordcraft-cli mcp` opens the app from
+# there (`open -a`). The CLI zip below still ships it on its own.
+cp "$WORK/bin/wordcraft-cli" "$APP/Contents/MacOS/wordcraft-cli"
 cp "$ROOT/assets/app-icon/wordcraft.icns" "$APP/Contents/Resources/WordCraft.icns"
 # Licences of the embedded craft-fonts fonts (only when built with CRAFT_FONTS_DIR).
 copy_docs "$APP/Contents/Resources"
@@ -131,7 +135,8 @@ printf 'APPL????' >"$APP/Contents/PkgInfo"
 # Clear them before signing; nothing after this point may write xattrs onto the bundle (#525).
 xattr -cr "$APP"
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
-# Today the only nested code is the main executable; frameworks/helpers would be signed here too.
+# The nested code is the CLI and the main executable; frameworks/helpers would be signed here too.
+sign --options runtime "$APP/Contents/MacOS/wordcraft-cli"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/WordCraft"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
