@@ -55,7 +55,16 @@ pub(super) fn body_field(app: &WordApp, name: &str) -> Option<FieldCode> {
 impl IndexForm {
     /// The index in the document, or Word's defaults for a new one (two columns).
     pub fn read(app: &WordApp) -> IndexForm {
-        match body_field(app, "INDEX") {
+        // Insert Index updates an inline index first. Otherwise it rebuilds the range field
+        // before writing the settings, so the dialog needs to read those switches too.
+        let index = body_field(app, "INDEX").or_else(|| {
+            app.session.doc.body.iter().filter_map(|b| b.as_para()).flat_map(|p| p.objects.iter()).find_map(|o| {
+                let wordcraft_doc::InlineObject::FieldStart { instr, .. } = o else { return None };
+                let field = FieldCode::parse(instr);
+                (field.name == "INDEX").then_some(field)
+            })
+        });
+        match index {
             Some(f) => IndexForm {
                 kind: if f.has('r') { "runIn" } else { "indented" }.into(),
                 columns: f.arg('c').and_then(|c| c.trim().parse().ok()).unwrap_or(1).clamp(1, 4),
