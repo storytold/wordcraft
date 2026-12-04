@@ -133,6 +133,7 @@ impl WordApp {
             user_origin: false,
             read_aloud_error: None,
             autosave_path: None,
+            autosave_choice: None,
             read_from: None,
             saves_in_flight: Vec::new(),
             fallback_chooser: false,

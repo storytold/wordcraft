@@ -438,7 +438,7 @@ impl WordApp {
 
     /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.
     fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
-        // An explicit save to the document's own file lets AutoSave keep writing there.
+        // A save makes the file eligible for AutoSave without changing the document's switch choice.
         if matches!(id, "file.save" | "file.saveAs")
             && v.get("saved").and_then(Value::as_bool) == Some(true)
             && v.get("path").and_then(Value::as_str).map(std::path::Path::new) == self.session.path.as_deref()
@@ -869,6 +869,8 @@ impl WordApp {
                 };
                 return Some(self.answer_save_changes(answer));
             }
+            // The app menu's Quit (⌘Q): asks about each unsaved document, as the Dock's Quit does.
+            "ui.quit" => json!({"quit": self.quit()}),
             "ui.openFileDialog" => {
                 self.open_dialog();
                 json!({})
@@ -1319,6 +1321,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.animations"
             | "ui.language"
             | "ui.saveChanges"
+            | "ui.quit"
             | "ui.openFileDialog"
             | "ui.printCancel"
             | "ui.fileBrowser"
