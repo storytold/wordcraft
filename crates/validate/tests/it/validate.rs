@@ -639,6 +639,74 @@ fn pkg_zip_version_needed_unresolved_zip64_sentinels_withhold_local_attribution(
     assert_withheld_local_attribution(&disagreeing_report, "word/document.xml", "ambiguous or unresolved ZIP64 local offset");
 }
 
+/// Append a copy of `want`'s local record immediately before the central directory with
+/// `version_needed = 0x0314` and filename `local_name`, then point `want`'s central record at it.
+/// Returns `(bytes, new_central)`.
+fn repoint_entry_to_bad_local_named(base: &[u8], want: &[u8], local_name: &[u8]) -> (Vec<u8>, usize) {
+    let (central, local, cd_off, _) = zip32_entry_offsets(base, want);
+    assert_eq!(&base[local..local + 4], b"PK\x03\x04");
+    let orig_name_len = usize::from(u16::from_le_bytes(base[local + 26..local + 28].try_into().unwrap()));
+    let local_extra_len = usize::from(u16::from_le_bytes(base[local + 28..local + 30].try_into().unwrap()));
+    let comp_size = usize::try_from(u32::from_le_bytes(base[central + 20..central + 24].try_into().unwrap())).unwrap();
+    let tail_start = local + 30 + orig_name_len;
+    let tail_end = tail_start + local_extra_len + comp_size;
+    assert!(tail_end <= cd_off);
+
+    let mut copy = Vec::with_capacity(30 + local_name.len() + local_extra_len + comp_size);
+    copy.extend_from_slice(&base[local..local + 30]);
+    copy[4..6].copy_from_slice(&0x0314u16.to_le_bytes());
+    copy[26..28].copy_from_slice(&u16::try_from(local_name.len()).unwrap().to_le_bytes());
+    copy.extend_from_slice(local_name);
+    copy.extend_from_slice(&base[tail_start..tail_end]);
+
+    let record_len = copy.len();
+    let mut out = Vec::with_capacity(base.len() + record_len);
+    out.extend_from_slice(&base[..cd_off]);
+    let replacement_local = out.len();
+    out.extend_from_slice(&copy);
+    let new_cd_off = out.len();
+    out.extend_from_slice(&base[cd_off..]);
+    let new_central = central + record_len;
+    out[new_central + 42..new_central + 46].copy_from_slice(&u32::try_from(replacement_local).unwrap().to_le_bytes());
+    let new_footer = out.len() - 22;
+    out[new_footer + 16..new_footer + 20].copy_from_slice(&u32::try_from(new_cd_off).unwrap().to_le_bytes());
+    (out, new_central)
+}
+
+#[test]
+fn pkg_zip_version_needed_local_header_name_mismatch_withholds_attribution() {
+    let base = Doc::minimal().build();
+
+    // Control: pointing at a local header with the matching name and version 0x0314 still Errors.
+    let (matching, _) = repoint_entry_to_bad_local_named(&base, b"word/document.xml", b"word/document.xml");
+    let matching_report = validate_bytes(&matching);
+    assert_version_needed_error(&matching_report, "word/document.xml", "local");
+
+    // Same-length and different-length local-header name mismatches carrying 0x0314 must withhold
+    // local attribution (Incomplete + coverage note, never an Error under the central entry's name).
+    for other_name in [b"word/otherdoc.xml".as_slice(), b"word/other.xml".as_slice()] {
+        let (mismatched, _) = repoint_entry_to_bad_local_named(&base, b"word/document.xml", other_name);
+        let report = validate_bytes(&mismatched);
+        assert_withheld_local_attribution(&report, "word/document.xml", "local header filename differs from central directory");
+        assert_eq!(report.coverage_notes.len(), 1, "{:?}", report.coverage_notes);
+        assert!(report.checks_run.contains(&"PKG-ZIP-VERSION-NEEDED"));
+    }
+
+    // Central-directory 0x0314 still fires on its own even when local attribution is withheld.
+    let (mut central_bad, central) = repoint_entry_to_bad_local_named(&base, b"word/document.xml", b"word/otherdoc.xml");
+    central_bad[central + 6..central + 8].copy_from_slice(&0x0314u16.to_le_bytes());
+    let central_report = validate_bytes(&central_bad);
+    assert_version_needed_error(&central_report, "word/document.xml", "central");
+    assert!(
+        central_report
+            .coverage_notes
+            .iter()
+            .any(|n| n.contains("local header filename differs from central directory") && n.contains("word/document.xml")),
+        "{:?}",
+        central_report.coverage_notes
+    );
+}
+
 #[test]
 fn pkg_dup_entry() {
     let mut d = Doc::minimal();
