@@ -2286,7 +2286,7 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
 fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
+        collections: "field.content_types*1,field.entries*1,field.reachable*2,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2319,6 +2319,15 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
 
 /// Do not silently skip candidate stories when their relationship paths may be unread.
 fn report_unknown_story_reachability(pkg: &Package, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.entries*1,field.reachable*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
     if ownership_discovery_complete(pkg) {
         return;
     }
