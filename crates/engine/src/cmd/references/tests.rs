@@ -707,7 +707,7 @@ fn a_toc_inserted_in_the_middle_of_a_document_leaves_the_caret_after_it() {
     s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(1), off: 0 });
     s.run("references.toc", &json!({"levels": 2})).unwrap();
     let (start, end) = toc_range(&s).unwrap();
-    assert!(start > 0, "the TOC is inserted after the intro paragraph");
+    assert_eq!(start, 1, "the TOC must immediately follow Intro without an extra blank paragraph");
     assert_eq!(s.doc.body[0].as_para().map(|p| p.plain_text()).as_deref(), Some("Intro"));
     assert_eq!(
         s.sel.focus,

@@ -2407,6 +2407,57 @@ fn arrow(s: &mut Session, key: &str) {
     run(s, id, if extend { json!({"extend": true}) } else { json!({}) });
 }
 
+#[test]
+fn arrow_keys_skip_wholly_deleted_paragraphs_in_no_markup() {
+    for (text, last) in [("AB\nCD\nEF", 2), ("AB\nCD\nDE\nEF", 3)] {
+        let mut s = typed(text);
+        let after_a = Pos::body(0, 1);
+        let before_f = Pos::body(last, 1);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.range", json!({"anchor": after_a, "focus": before_f}));
+        run(&mut s, "text.delete", json!({}));
+        for i in 1..last {
+            let middle = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+            assert!(middle.mark.del.is_some() && middle.runs.iter().all(|r| r.props.del.is_some()));
+        }
+
+        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+        for (from, key, shift, across, next) in [
+            (after_a.clone(), "Right", "Shift+Right", Pos::body(last, 0), Pos::body(last, 2)),
+            (before_f.clone(), "Left", "Shift+Left", Pos::body(0, 2), Pos::body(0, 0)),
+        ] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, shift);
+            assert_eq!((&s.sel.anchor, &s.sel.focus), (&from, &across));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert!(s.sel.is_collapsed());
+            assert_eq!(s.sel.focus, across);
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, next);
+        }
+
+        run(&mut s, "review.markup", json!({"value": "allMarkup"}));
+        run(&mut s, "review.trackingOptions", json!({"balloons": "inline"}));
+        for (from, key, expected) in [(Pos::body(0, 2), "Right", Pos::body(1, 0)), (Pos::body(last, 0), "Left", Pos::body(last - 1, 2))] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, expected);
+        }
+    }
+}
+
+#[test]
+fn arrow_keys_stop_in_a_visible_empty_paragraph_in_no_markup() {
+    let mut s = typed("AB\n\nEF");
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for (from, key) in [(Pos::body(0, 2), "Right"), (Pos::body(2, 0), "Left")] {
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+    }
+}
+
 /// The equation being edited and the caret in it.
 fn editing(s: &Session) -> Option<(Pos, wordcraft_doc::math_edit::MathPos)> {
     s.math.as_ref().map(|m| (m.at.clone(), m.pos.clone()))
@@ -2498,28 +2549,33 @@ fn arrow_keys_enter_a_visible_equation_across_a_hidden_deletion() {
     let before = "a".len();
     let after = "aé".len();
     let end = MathPos::new(Vec::new(), units(&wordcraft_doc::math::parse_linear("x+y")));
-    for (key, shift_key, equation, from, across, math_pos) in [
-        ("Right", "Shift+Right", after, before, after + equation_width, MathPos::default()),
-        ("Left", "Shift+Left", before, after + equation_width, before, end),
-    ] {
-        let mut s = typed("aéb");
-        let from = Pos::body(0, from);
-        let equation = Pos::body(0, equation);
-        run(&mut s, "caret.set", json!({"pos": equation}));
-        run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
-        run(&mut s, "review.trackChanges", json!({"value": true}));
-        run(&mut s, "select.text", json!({"text": "é"}));
-        run(&mut s, "text.delete", json!({}));
-        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for markup in ["noMarkup", "allMarkup"] {
+        for (key, shift_key, equation, from, across, math_pos) in [
+            ("Right", "Shift+Right", after, before, after + equation_width, MathPos::default()),
+            ("Left", "Shift+Left", before, after + equation_width, before, end.clone()),
+        ] {
+            let mut s = typed("aéb");
+            let from = Pos::body(0, from);
+            let equation = Pos::body(0, equation);
+            run(&mut s, "caret.set", json!({"pos": equation}));
+            run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "select.text", json!({"text": "é"}));
+            run(&mut s, "text.delete", json!({}));
+            run(&mut s, "review.markup", json!({"value": markup}));
+            if markup == "allMarkup" {
+                run(&mut s, "review.trackingOptions", json!({"balloons": "inline", "deleteMark": "hidden"}));
+            }
 
-        run(&mut s, "caret.set", json!({"pos": from}));
-        arrow(&mut s, shift_key);
-        assert!(editing(&s).is_none(), "{shift_key} extends the selection");
-        assert_eq!((s.sel.anchor.clone(), s.sel.focus.clone()), (from.clone(), Pos::body(0, across)));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, shift_key);
+            assert!(editing(&s).is_none(), "{shift_key} extends the selection");
+            assert_eq!((s.sel.anchor.clone(), s.sel.focus.clone()), (from.clone(), Pos::body(0, across)));
 
-        run(&mut s, "caret.set", json!({"pos": from}));
-        arrow(&mut s, key);
-        assert_eq!(editing(&s), Some((equation, math_pos)));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert_eq!(editing(&s), Some((equation, math_pos)), "{key} with {markup}");
+        }
     }
 }
 
@@ -3517,11 +3573,11 @@ fn autocorrect_capitalisation_follows_turkic_case_mapping() {
 fn change_case_follows_turkic_case_mapping() {
     for tag in ["tr-TR", "az-AZ", "crh"] {
         for (mode, input, want) in [
-            ("upper", "istanbul", "İSTANBUL"),
-            ("lower", "IŞIK", "ışık"),
-            ("title", "istanbul güzel", "İstanbul Güzel"),
-            ("sentence", "istanbul. izmir", "İstanbul. İzmir"),
-            ("toggle", "iI", "İı"),
+            ("upper", "istanbul ışık", "İSTANBUL IŞIK"),
+            ("lower", "İSTANBUL IŞIK", "istanbul ışık"),
+            ("title", "istanbul ışık", "İstanbul Işık"),
+            ("sentence", "istanbul. izmir. ışık.", "İstanbul. İzmir. Işık."),
+            ("toggle", "iIİı", "İıiI"),
         ] {
             let mut s = s();
             run(&mut s, "review.language", json!({"lang": tag, "default": true}));
@@ -3538,17 +3594,20 @@ fn change_case_follows_turkic_case_mapping() {
     run(&mut s, "format.changeCase", json!({"mode": "title"}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Istanbul", "en-US");
     // Mixed runs: each run's own language decides.
-    let mut s = self::s();
-    run(&mut s, "text.insert", json!({"text": "IŞIK IŞIK", "raw": true}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 5), "extend": true}));
-    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 11), "extend": true}));
-    run(&mut s, "review.language", json!({"lang": "en-US"}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "ışık işik", "mixed runs");
+    for (mode, first, second, want) in [
+        ("lower", "IŞIK ", "IŞIK", "ışık işik"),
+        ("title", "istanbul ", "istanbul", "İstanbul Istanbul"),
+        ("upper", "istanbul ", "istanbul", "İSTANBUL ISTANBUL"),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+        run(&mut s, "text.insert", json!({"text": first, "raw": true}));
+        run(&mut s, "review.language", json!({"lang": "en-US"}));
+        run(&mut s, "text.insert", json!({"text": second, "raw": true}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "format.changeCase", json!({"mode": mode}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want, "mixed runs {mode}");
+    }
 }
 
 // Spelling as you type (#1552): the word being typed gets no red squiggle until the caret leaves
@@ -4578,6 +4637,95 @@ fn issues_1281_1045_english_dialects_proof_typed_text() {
     let issues = s.run("review.issues", &json!({})).unwrap();
     let words: Vec<&str> = issues.as_array().unwrap().iter().filter(|i| i["kind"] == "spelling").filter_map(|i| i["text"].as_str()).collect();
     assert_eq!(words, ["21th"]);
+}
+
+/// Where the first paragraph's list label starts (points from the page's text edge), and where its text starts.
+fn label_and_text_x(s: &mut Session) -> (f32, f32) {
+    let l = s.layout();
+    l.pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .find_map(|i| {
+            if let wordcraft_layout::Placed::Lines { para, l0: 0, .. } = i {
+                // The text starts where the first cluster is placed, after the label's suffix or tab stop.
+                para.label.as_ref().and_then(|lb| para.lines.first().and_then(|line| line.xs.first().map(|&x| (lb.x, x))))
+            } else {
+                None
+            }
+        })
+        .expect("a list label")
+}
+
+/// #4287: changing a list item's level (Change List Level, Tab, Shift+Tab) puts it at the new level's
+/// indent, also when it carried a direct indent (a ruler drag, a pasted block, a Word file's `w:ind`).
+#[test]
+fn changing_a_list_level_drops_a_direct_indent() {
+    // The reference: a fresh list item moved to level 2 with no direct indent in the way.
+    let fresh = |command: &str, params: serde_json::Value| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        run(&mut s, command, params);
+        label_and_text_x(&mut s)
+    };
+    let dragged = |command: &str, params: serde_json::Value| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        // The ruler's left-indent marker dragged to a custom place.
+        run(&mut s, "para.indents", json!({"left": 120.0, "firstLine": -6.0}));
+        run(&mut s, command, params);
+        label_and_text_x(&mut s)
+    };
+    for (command, params) in [("para.listLevel", json!({"level": 1})), ("para.indent", json!({}))] {
+        assert_eq!(dragged(command, params.clone()), fresh(command, params), "{command}");
+    }
+    // Tab at the start of the item takes it down a level the same way.
+    let tabbed = |drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 120.0, "firstLine": -6.0}));
+        }
+        run(&mut s, "caret.home", json!({}));
+        run(&mut s, "text.tab", json!({}));
+        label_and_text_x(&mut s)
+    };
+    assert_eq!(tabbed(true), tabbed(false), "text.tab");
+    // Shift+Tab takes it back up.
+    let backtabbed = |drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        run(&mut s, "para.listLevel", json!({"level": 1}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 200.0, "firstLine": -30.0}));
+        }
+        run(&mut s, "text.backTab", json!({}));
+        label_and_text_x(&mut s)
+    };
+    assert_eq!(backtabbed(true), backtabbed(false), "text.backTab");
+    // Back out (Shift+Tab) from level 2 to 1 as well.
+    let back = |drag: bool| {
+        let mut s = s();
+        typ(&mut s, "Item");
+        run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+        run(&mut s, "para.listLevel", json!({"level": 1}));
+        if drag {
+            run(&mut s, "para.indents", json!({"left": 200.0, "firstLine": -30.0}));
+        }
+        run(&mut s, "para.outdent", json!({}));
+        label_and_text_x(&mut s)
+    };
+    assert_eq!(back(true), back(false), "para.outdent");
+    // A ruler drag with no level change sticks.
+    let mut s = s();
+    typ(&mut s, "Item");
+    run(&mut s, "para.numbering", json!({"kind": "upperLetter"}));
+    let before = label_and_text_x(&mut s);
+    run(&mut s, "para.indents", json!({"left": 120.0, "firstLine": -6.0}));
+    assert_ne!(label_and_text_x(&mut s), before, "the drag moves the item");
 }
 
 /// #6788: Enter in a paragraph with a drop cap makes a normal paragraph; only the first keeps
