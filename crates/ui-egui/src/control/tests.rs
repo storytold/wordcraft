@@ -126,17 +126,28 @@ fn closing(form: &str, force: Option<&Value>, target: u64, background: bool) -> 
             ("file.closeDocument", Value::Object(params))
         }
         "app.quit" => ("app.quit", Value::Object(params)),
+        "ui.quit" => ("ui.quit", Value::Object(params)),
+        "engine.execute:ui.quit" => ("engine.execute", json!({"command": "ui.quit", "params": Value::Object(params)})),
         _ => ("file.close", Value::Object(params)),
     }
 }
 
 /// Every way to close or quit over the control channel keeps unsaved work unless `force` is the
-/// boolean true, for the active document and for one in the background (#1268, #3274).
+/// boolean true, for the active document and for one in the background (#1268, #3274, #8793).
 #[test]
 fn programmatic_close_guard_covers_every_form() {
     let ctx = crate::test_harness::context();
     let forces: [(Option<Value>, bool); 4] = [(None, false), (Some(json!("yes")), false), (Some(json!(1)), false), (Some(json!(true)), true)];
-    let forms = ["engine.execute", "command", "file.close", "engine.execute:closeDocument", "file.closeDocument", "app.quit"];
+    let forms = [
+        "engine.execute",
+        "command",
+        "file.close",
+        "engine.execute:closeDocument",
+        "file.closeDocument",
+        "app.quit",
+        "ui.quit",
+        "engine.execute:ui.quit",
+    ];
     for form in forms {
         for background in [false, true] {
             // A direct `file.close` method has no `doc`.
@@ -154,13 +165,14 @@ fn programmatic_close_guard_covers_every_form() {
                 let what = format!("{form} background={background} {params}: {r}");
                 assert_eq!(r["ok"], json!(*accepted), "{what}");
                 if *accepted {
-                    if form == "app.quit" {
+                    if matches!(form, "app.quit" | "ui.quit" | "engine.execute:ui.quit") {
                         assert!(a.quit_requested, "{what}");
                     } else {
                         assert!(!a.session.is_open(first), "{what}");
                     }
                 } else {
                     assert!(!a.quit_requested && a.session.is_open(first), "{what}");
+                    assert!(prompt(&a).is_none() && a.closing.is_none(), "{what}");
                 }
             }
         }
@@ -172,7 +184,13 @@ fn programmatic_close_guard_covers_every_form() {
 #[test]
 fn programmatic_close_keeps_a_save_the_picker_hasnt_finished() {
     let ctx = crate::test_harness::context();
-    for (method, params) in [("engine.execute", json!({"command": "file.close"})), ("file.close", json!({})), ("app.quit", json!({}))] {
+    for (method, params) in [
+        ("engine.execute", json!({"command": "file.close"})),
+        ("file.close", json!({})),
+        ("app.quit", json!({})),
+        ("ui.quit", json!({})),
+        ("engine.execute", json!({"command": "ui.quit"})),
+    ] {
         let (mut a, saves) = web_picker_app();
         a.run("file.close", json!({})).unwrap();
         let r = a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
