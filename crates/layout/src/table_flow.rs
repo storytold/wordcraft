@@ -111,9 +111,10 @@ fn fits_floating(tl: &table::TableLayout, room: f32) -> bool {
 /// every table is in the flow). A look ahead, as [`table_start_need`].
 pub(crate) fn placed_off_flow(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, room: Option<f32>) -> bool {
     let (Some(room), Some(_)) = (room, t.props.float) else { return false };
-    let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+    let (counters, eq_count, flowed) = (ctx.counters.clone(), ctx.eq_count, ctx.chains.flowed());
     let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
     (ctx.counters, ctx.eq_count) = (counters, eq_count);
+    ctx.chains.forget_since(&flowed);
     fits_floating(&tl, room)
 }
 

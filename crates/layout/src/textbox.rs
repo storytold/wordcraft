@@ -43,6 +43,17 @@ impl Chains {
             }
         }
     }
+
+    /// The chains whose text is split over their boxes so far, for [`Chains::forget_since`].
+    pub(crate) fn flowed(&self) -> Vec<usize> {
+        self.flows.keys().copied().collect()
+    }
+
+    /// Forget the chains split since `flowed` was taken, so a look ahead that rolls back the
+    /// counters also lays those chains out (and counts them) again.
+    pub(crate) fn forget_since(&mut self, flowed: &[usize]) {
+        self.flows.retain(|ci, _| flowed.contains(ci));
+    }
 }
 
 /// The story text box `id` shows: the first box's, for a box linked from another.
