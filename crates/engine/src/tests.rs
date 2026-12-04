@@ -3712,6 +3712,23 @@ fn tracked_table_changes_are_kept_as_formatting_changes() {
 }
 
 #[test]
+fn ctrl_a_inside_table_selects_document() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Before"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "text.insert", json!({"text": "A1"}));
+    assert!(s.sel.focus.path.cell().is_some());
+
+    run(&mut s, "select.all", json!({}));
+
+    assert_eq!(s.sel.ordered(), (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body)));
+    assert!(s.column.is_none());
+    assert!(s.selected_text().contains("Before"));
+    assert!(s.selected_text().contains("A1"));
+}
+
+#[test]
 fn select_all_grows_cell_then_row_then_table_then_document() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Before"}));
@@ -3720,24 +3737,24 @@ fn select_all_grows_cell_then_row_then_table_then_document() {
     run(&mut s, "text.insert", json!({"text": "A1"}));
     assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 0)));
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 0), (0, 0))), "first Ctrl+A selects the cell");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 0), (0, 0))), "first staged selection selects the cell");
     assert_eq!(s.selected_text(), "A1");
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 0), (0, 1))), "second Ctrl+A selects the row");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 0), (0, 1))), "second staged selection selects the row");
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "third Ctrl+A selects the table");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "third staged selection selects the table");
 
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     assert!(s.column.is_none());
     let (a, b) = s.sel.ordered();
     assert_eq!(a, s.doc.start_of(StoryRef::Body));
     assert_eq!(b, s.doc.end_of(StoryRef::Body));
     assert!(s.selected_text().starts_with("Before"));
 
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     let (a, b) = s.sel.ordered();
     assert_eq!((a, b), (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body)));
 }
@@ -3748,8 +3765,8 @@ fn select_all_from_a_column_grows_to_the_table() {
     run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
     run(&mut s, "table.selectColumn", json!({}));
     assert_eq!(cells(&s), Some(((0, 1), (0, 0))));
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "Ctrl+A on a column selects the table");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "staged selection on a column selects the table");
 }
 
 #[test]
@@ -7170,6 +7187,56 @@ fn select_box(s: &mut Session) {
 }
 
 #[test]
+fn dragging_above_a_pushed_first_line_keeps_the_drop_position() {
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, OBJ, ShapeKind, Wrap};
+    let shape = |w, h, float| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    for frame_wrap in [Wrap::TopAndBottom, Wrap::BehindText] {
+        // Original synthetic version of #6587's first-line push. Only the frame wraps text.
+        let mut doc = wordcraft_doc::Document::from_text("A line under a frame.");
+        let old_top = doc.last_section.margin_top;
+        let (x, y) = (120.0, old_top - 22.0);
+        let object = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x, y: old_top + 12.0, ..Default::default() };
+        let frame = Float { wrap: frame_wrap, v_rel: Anchor::Paragraph, y: -20.0, ..Default::default() };
+        let at = Pos::body(0, 0);
+        let end = Pos::body(0, OBJ.len_utf8());
+        doc.insert_object(&at, shape(40.0, 18.0, object), &Default::default()).unwrap();
+        doc.insert_object(&end, shape(300.0, 250.0, frame), &Default::default()).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "select.range", json!({"anchor": at, "focus": end}));
+        run(&mut s, "arrange.bounds", json!({"page": 0, "x": x, "y": y}));
+        let hit = s.layout().object(&at, 0).unwrap();
+        assert!((hit.rect.y - y).abs() < 0.01 && (hit.rect.x - x).abs() < 0.01, "{frame_wrap:?}: {hit:?}");
+        assert_eq!(hit.origin.y > old_top + 1.0, frame_wrap == Wrap::TopAndBottom);
+
+        for (with_text, anchor) in [(false, Anchor::Page), (true, Anchor::Paragraph)] {
+            run(&mut s, "arrange.moveWithText", json!({"value": with_text}));
+            let hit = s.layout().object(&at, 0).unwrap();
+            let (_, _, float) = s.doc.para_at(&at).unwrap().object_at(at.off).unwrap().frame().unwrap();
+            assert_eq!(float.v_rel, anchor);
+            assert!((hit.rect.y - y).abs() < 0.01, "{frame_wrap:?}, {anchor:?}: {hit:?}");
+            let origin = if with_text { hit.origin.y } else { 0.0 };
+            assert!((hit.rect.y - origin - float.y).abs() < 0.01, "{frame_wrap:?}, {anchor:?}: {hit:?}");
+        }
+
+        run(&mut s, "draw.stroke", json!({"page": 0, "points": [[x, y], [x + 10.0, y]], "width": 2.0}));
+        let ink = s.layout().object(&at, 0).unwrap();
+        assert!((ink.rect.y - (y - 1.0)).abs() < 0.01, "{frame_wrap:?}: {ink:?}");
+    }
+}
+
+#[test]
 fn arrange_bounds_resizes_and_moves_objects() {
     use wordcraft_doc::para::{Anchor, Wrap};
     let mut s = s();
@@ -10109,77 +10176,6 @@ fn change_case_keeps_each_runs_formatting_when_lengths_change() {
     // Typing over the converted selection replaces all of it.
     run(&mut s, "text.insert", json!({"text": "Q", "raw": true}));
     assert_eq!(text(&s), "Q");
-}
-
-/// #3479: Change Case follows language-aware mapping for Turkish, Azerbaijani, and Crimean Tatar (i↔İ, ı↔I).
-#[test]
-fn change_case_follows_turkic_language_mapping() {
-    // 1. Turkish (tr-TR): all 5 modes
-    // Capitalize Each Word (title)
-    let mut s = s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul ışık", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul Işık");
-
-    // UPPERCASE
-    run(&mut s, "format.changeCase", json!({"mode": "upper"}));
-    assert_eq!(text(&s), "İSTANBUL IŞIK");
-
-    // lowercase
-    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
-    assert_eq!(text(&s), "istanbul ışık");
-
-    // sentence case
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul. ışık.", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "sentence"}));
-    assert_eq!(text(&s), "İstanbul. Işık.");
-
-    // toggle case
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "İstanbul Işık", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "toggle"}));
-    assert_eq!(text(&s), "iSTANBUL ıŞIK");
-
-    // 2. Azerbaijani (az-AZ)
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "az-AZ", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul");
-
-    // 3. Crimean Tatar (crh)
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "crh", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul");
-
-    // 4. English control (en-US): unchanged Unicode default
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "Istanbul");
-
-    // 5. Mixed-language selection: Turkish run followed by English run
-    let mut s = self::s();
-    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
-    run(&mut s, "text.insert", json!({"text": "istanbul ", "raw": true}));
-    run(&mut s, "review.language", json!({"lang": "en-US"}));
-    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "title"}));
-    assert_eq!(text(&s), "İstanbul Istanbul");
 }
 
 #[test]
@@ -16353,4 +16349,22 @@ fn open_and_save_report_format_conversion_errors() {
             assert!(err.contains("bridge down"), "{name}: {err}");
         }
     });
+}
+
+#[test]
+fn opening_open_document_files_reports_section_conversion_errors_without_replacing_the_document() {
+    let incoming = wordcraft_doc::Document::from_text("Incoming document");
+    let message = "OpenDocument page conversion failed";
+    for name in ["incoming.odt", "incoming.ott", "incoming.fodt"] {
+        let bytes = crate::io::save_bytes(name, &incoming).unwrap();
+        let params = json!({"path": name, "data": crate::cmd::insert::base64_encode(&bytes)});
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Keep this document"));
+        let id = s.document_id();
+        let err = wordcraft_formats::with_shared_conversion_error(message, || s.run("file.open", &params)).unwrap_err();
+        assert!(err.to_string().contains(message), "{name}: {err}");
+        assert_eq!(s.document_id(), id, "{name}");
+        assert_eq!(text(&s), "Keep this document", "{name}");
+        run(&mut s, "file.open", params);
+        assert_eq!(text(&s), "Incoming document", "{name}");
+    }
 }

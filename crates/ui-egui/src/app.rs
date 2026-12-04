@@ -138,6 +138,8 @@ impl WordApp {
             saves_in_flight: Vec::new(),
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
+            #[cfg(test)]
+            font_catalog: None,
             recovery_seen: false,
             no_document: None,
             parked: Default::default(),

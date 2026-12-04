@@ -764,6 +764,39 @@ fn paragraph_dialog_changes_direction() {
 // ---------------------------------------------------------------- Font
 
 #[test]
+fn font_dialog_shows_the_east_asian_theme_face_and_only_replaces_it_when_edited() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Path, StoryRef};
+
+    let mut app = app_with("Example");
+    let doc = &mut app.session.doc;
+    Arc::make_mut(&mut doc.styles).default_chr.font_ea = Some("Times New Roman".into());
+    doc.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\tExample CJK Face\n".to_vec()));
+    let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    para.format(0, para.len(), &|props| props.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    app.session.touch();
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+
+    apply_font(&mut h, |form| {
+        assert!(form.asian);
+        assert_eq!(form.font_ea, "Example CJK Face");
+    });
+    let props = char_props_at_start(h.state());
+    assert_eq!(props.font_ea_theme, Some(ThemeFont::MinorEastAsia), "unchanged OK keeps the theme slot");
+    assert!(props.font_ea.is_none(), "the inherited name stays inherited");
+
+    apply_font(&mut h, |form| {
+        form.font_ea = "Times New Roman".into();
+    });
+    let props = char_props_at_start(h.state());
+    assert_eq!(props.font_ea.as_deref(), Some("Times New Roman"));
+    assert!(props.font_ea_theme.is_none(), "choosing the inherited name makes it an explicit replacement");
+}
+
+#[test]
 fn font_dialog_sets_the_asian_and_latin_fonts_separately() {
     // #505: the Asian text font box and the Latin text font box each set their own font, and
     // OK leaves the one not changed as it was.

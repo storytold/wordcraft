@@ -3,7 +3,7 @@
 use serde_json::Value;
 use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::OBJ;
-use wordcraft_doc::{InlineObject, Paragraph, Pos, StoryRef};
+use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
 use wordcraft_layout::ViewMode;
 
 use super::{parse_pos, sel_result};
@@ -53,7 +53,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
             .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
             .pure(),
-        CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all).key("Mod+A").pure(),
+        CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all)
+            .key("Mod+A")
+            .params(r#"{"whole"?: bool (default true: select the whole story; false: grow through the cell, row and table first)}"#)
+            .pure(),
         CommandSpec::new("select.range", "Select Range", "Navigation", select_range).params(r#"{"anchor": Pos, "focus": Pos}"#).pure(),
         CommandSpec::new("select.word", "Select Word", "Navigation", select_word).pure(),
         CommandSpec::new("select.sentence", "Select Sentence", "Navigation", select_sentence).pure(),
@@ -124,10 +127,11 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     }
     let from = s.sel.focus.clone();
     // Equation entry and the grapheme step start at the same visible edge.
-    let edge = logical_edge(s, &from, is_left);
+    let hidden = s.layout_hides_deleted(from.story);
+    let edge = logical_edge(s, &from, is_left, hidden);
     if !ext
         && !s.math_left
-        && let Some(r) = into_equation(s, &from, edge, is_left)
+        && let Some(r) = into_equation(s, &from, edge, is_left, hidden)
     {
         return r;
     }
@@ -141,10 +145,10 @@ fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
 /// left, as in Word (#4138). Leaving it puts the caret on the far side, so the same arrow then
 /// moves on instead of going back in. A caret.left/right that itself left an equation (sent
 /// while editing one) moves on too.
-fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool) -> Option<CmdResult> {
+fn into_equation(s: &mut Session, from: &Pos, edge: usize, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> Option<CmdResult> {
     let off = if is_left { edge.checked_sub(OBJ.len_utf8())? } else { edge };
     let para = s.doc.para_at(from)?;
-    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (!s.view.show_markup && para.props_of_char(off).del.is_some()) {
+    if !matches!(para.object_at(off), Some(InlineObject::Equation { .. })) || (hidden.any() && hidden.hides(&s.doc, para.props_of_char(off).del)) {
         return None;
     }
     s.sel = Selection::caret(Pos { off, ..from.clone() });
@@ -182,7 +186,7 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
 
 /// The two ends of a hidden deletion share a caret position. Cross the hidden
 /// span before taking the normal grapheme step, including adjacent deletions.
-fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool) -> usize {
+fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool, hides: impl Fn(Option<u32>) -> bool) -> usize {
     // At a run boundary, inspect the byte on the side the caret is moving toward.
     let Some(byte) = off.checked_sub(usize::from(is_left)).filter(|&byte| byte < para.len()) else { return off };
     // Runs store lengths, so find the containing run from the nearer end of the paragraph.
@@ -197,27 +201,28 @@ fn hidden_deletion_edge(para: &Paragraph, off: usize, is_left: bool) -> usize {
         })
     };
     let Some((i, range)) = found else { return off };
-    if para.runs[i].props.del.is_none() {
+    if !hides(para.runs[i].props.del) {
         return off;
     }
     if is_left {
-        range.start - para.runs[..i].iter().rev().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
+        range.start - para.runs[..i].iter().rev().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
     } else {
-        range.end + para.runs[i + 1..].iter().take_while(|run| run.props.del.is_some()).map(|run| run.len).sum::<usize>()
+        range.end + para.runs[i + 1..].iter().take_while(|run| hides(run.props.del)).map(|run| run.len).sum::<usize>()
     }
 }
 
-fn logical_edge(s: &Session, from: &Pos, is_left: bool) -> usize {
-    if !s.view.show_markup
+fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout::HideDeleted) -> usize {
+    if hidden.any()
         && let Some(para) = s.doc.para_at(from)
     {
-        return hidden_deletion_edge(para, from.off, is_left);
+        return hidden_deletion_edge(para, from.off, is_left, |del| hidden.hides(&s.doc, del));
     }
     from.off
 }
 
 fn logical_step(s: &Session, from: &Pos, is_left: bool) -> Pos {
-    step_from_edge(s, from, logical_edge(s, from, is_left), is_left)
+    let edge = logical_edge(s, from, is_left, s.layout_hides_deleted(from.story));
+    step_from_edge(s, from, edge, is_left)
 }
 
 fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
@@ -229,23 +234,39 @@ fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
             return Pos { off: para.next_boundary(edge), ..from.clone() };
         }
     }
-    let neighbor = if is_left { s.doc.prev_para(from.story, &from.path) } else { s.doc.next_para(from.story, &from.path) };
-    let Some(path) = neighbor else { return from.clone() };
-    let off = if is_left { s.doc.para(from.story, &path).map_or(0, Paragraph::len) } else { 0 };
-    Pos { story: from.story, path, off }
+    step_to_neighbor(s, from, is_left, !s.view.show_markup)
+}
+
+fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
+    let story = from.story;
+    let neighbor = if is_left { s.doc.prev_para(story, &from.path) } else { s.doc.next_para(story, &from.path) };
+    let Some(mut path) = neighbor else { return from.clone() };
+    // Layout collapses a wholly deleted paragraph in No Markup. A surviving mark still gives
+    // even a paragraph without visible text a caret stop.
+    let deleted = |path: &Path| s.doc.para(story, path).is_some_and(|p| p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()));
+    if skip_deleted && deleted(&path) {
+        // Get the story's paths once for the rest of the walk, even across many deleted paragraphs.
+        let paths = s.doc.para_paths(story);
+        let Ok(i) = paths.binary_search(&path) else { return from.clone() };
+        let stop = if is_left { paths[..i].iter().rev().find(|p| !deleted(p)) } else { paths[i + 1..].iter().find(|p| !deleted(p)) };
+        let Some(stop) = stop else { return from.clone() };
+        path = stop.clone();
+    }
+    let off = if is_left { s.doc.para(story, &path).map_or(0, Paragraph::len) } else { 0 };
+    Pos { story, path, off }
 }
 
 fn word_left(s: &mut Session, p: &Pos) -> Pos {
     match s.doc.para_at(p) {
         Some(para) if p.off > 0 => Pos { off: para.word_start(p.off), ..p.clone() },
-        _ => logical_step(s, p, true),
+        _ => step_to_neighbor(s, p, true, false),
     }
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
     match s.doc.para_at(p) {
         Some(para) if p.off < para.len() => Pos { off: para.word_end(p.off), ..p.clone() },
-        _ => logical_step(s, p, false),
+        _ => step_to_neighbor(s, p, false, false),
     }
 }
 
@@ -376,7 +397,7 @@ fn select_all(s: &mut Session, v: &Value) -> CmdResult {
         s.column_mode = false;
         return sel_result(s);
     }
-    if !p::bool(v, "whole").unwrap_or(false)
+    if !p::bool(v, "whole").unwrap_or(true)
         && let Some(r) = super::table::grow_select_all(s)
     {
         return r;

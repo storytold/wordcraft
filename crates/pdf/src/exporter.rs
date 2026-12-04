@@ -304,6 +304,9 @@ impl Exporter<'_> {
     /// Draws the content of a single page (background, watermark, headers, footers, body items, and comments) onto the surface.
     pub(crate) fn page(&mut self, s: &mut Surface, page: &Page, w: f32, h: f32) {
         self.at = (self.at.0.saturating_add(1), 0);
+        // A paragraph's continuation gets its own entry so this page's header links and the
+        // previous page's footer links are read before the continued text.
+        self.tag_index.clear();
         if let Some(c) = self.doc.settings.page_color
             && let Some(p) = rect_path(&Rect::new(0.0, 0.0, w, h))
         {
@@ -409,7 +412,7 @@ impl Exporter<'_> {
         p.text_without(&dropped)
     }
 
-    /// The structure entry for a paragraph (created on first sight, in reading order).
+    /// The structure entry for a paragraph on this page (created on first sight, in reading order).
     fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout) -> usize {
         if let Some(i) = self.tag_index.get(&(story, path.clone())) {
             return *i;
