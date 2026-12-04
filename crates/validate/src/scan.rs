@@ -1114,7 +1114,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.alt_stack*1,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1237,11 +1237,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool,
                     pending_sdt_nesting: pending_sdt,
                     ..frame_for(&id)
                 };
-                if frame.is_sdt || frame.unresolved & U_SDT != 0 {
-                    state.sdt_seq += 1;
-                    frame.sdt_seq = state.sdt_seq;
-                    frame.sdt_alt_depth = state.alt_stack.len();
-                }
+                init_sdt_frame(&mut state, &mut frame);
                 state.frames.push(frame);
             }
             Ok(Event::Empty(e)) => {
@@ -2152,6 +2148,24 @@ fn sdt_owner_for_pr_alt(frames: &[Frame]) -> Option<usize> {
         direct = false;
     }
     None
+}
+
+/// Stamp an opening `w:sdt` (or unresolved `sdt`) frame with its monotonic sequence id and the
+/// enclosing `mc:AlternateContent` stack depth so inner MCE blocks can be distinguished from outer ones.
+fn init_sdt_frame(state: &mut State, frame: &mut Frame) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    if frame.is_sdt || frame.unresolved & U_SDT != 0 {
+        state.sdt_seq += 1;
+        frame.sdt_seq = state.sdt_seq;
+        frame.sdt_alt_depth = state.alt_stack.len();
+    }
 }
 
 /// Apply a definitively selected repeating-section marker to its owning `w:sdt` frame.
