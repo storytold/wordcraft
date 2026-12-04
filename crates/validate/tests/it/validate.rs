@@ -8147,3 +8147,56 @@ fn nested_sdt_block_warnings_at_cap_do_not_crowd_out_run_errors() {
     let cap_notes = report.coverage_notes.iter().filter(|n| n.starts_with("more than 5000 STRUCT-SDT-NESTED")).count();
     assert_eq!(cap_notes, 1, "truncation note should be emitted once: {:?}", report.coverage_notes);
 }
+
+#[test]
+fn nested_sdt_withholds_when_sdt_pr_contains_unexpanded_entity() {
+    let markup_dt = r#"<!DOCTYPE w:document [<!ENTITY rep "<w15:repeatingSection/>">]>"#;
+    let ext_dt = r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#;
+    let plain_dt = r#"<!DOCTYPE w:document [<!ENTITY plain "text">]>"#;
+    let mut d = Doc::minimal();
+
+    // Unexpanded entity references inside outer or inner w:sdtPr may expand to a repeating-section
+    // marker, so STRUCT-SDT-NESTED must withhold instead of emitting an Error.
+    for (label, doctype, body) in [
+        (
+            "outer sdtPr markup entity",
+            markup_dt,
+            "<w:p><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+        (
+            "inner sdtPr markup entity",
+            markup_dt,
+            "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+        (
+            "outer sdtPr external subset entity",
+            ext_dt,
+            "<w:p><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+    ] {
+        d.set("word/document.xml", with_doctype(document_xml(body), doctype));
+        let report = validate(&d);
+        assert!(!has(&report, "STRUCT-SDT-NESTED"), "{label}: {report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")), "{label}: {:?}", report.coverage_notes);
+    }
+
+    // Contrast: a plain-text entity (cannot carry element markup) or an unexpanded entity inside
+    // w:sdtContent (outside w:sdtPr) still reports STRUCT-SDT-NESTED Error / Observed.
+    for (label, doctype, body) in [
+        (
+            "plain-text entity in outer sdtPr",
+            plain_dt,
+            "<w:p><w:sdt><w:sdtPr>&plain;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+        (
+            "markup entity in sdtContent",
+            markup_dt,
+            "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>&rep;</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+    ] {
+        d.set("word/document.xml", with_doctype(document_xml(body), doctype));
+        let report = validate(&d);
+        let f = assert_finding(&report, "STRUCT-SDT-NESTED", Some("word/document.xml"));
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}: {f:?}");
+    }
+}

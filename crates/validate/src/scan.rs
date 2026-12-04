@@ -825,6 +825,8 @@ struct State {
     part_profile: PartProfile,
     /// Monotonic sequence number source for `w:sdt` (and unresolved `sdt`) frames.
     sdt_seq: u64,
+    /// Whether this part is in `STRUCT-SDT-NESTED` scope (relationship-reachable story part).
+    sdt_scoped: bool,
     /// A direct nested SDT pair was encountered under an `mc:AlternateContent` block whose branch
     /// selection is unresolved: withhold `STRUCT-SDT-NESTED` Error/Warning and mark the run Incomplete.
     sdt_nesting_alt_unresolved: bool,
@@ -1143,11 +1145,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, reachable: bool,
 
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
-    let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     // Consumed-only scoping local to STRUCT-SDT-NESTED: only story parts reachable by
     // relationships from package rels or a consumed part's rels are checked. The shared
     // story_roles classifier grants roles from content type alone for other checks.
     let sdt_scoped = role.is_story() && reachable;
+    let mut state = State { fact_cap: acc.limits.facts, sdt_scoped, ..State::default() };
     let mut out = PartScan {
         malformed: None,
         unknown_prefixes: Vec::new(),
@@ -1453,6 +1455,7 @@ fn handle_general_ref_event(
                 entity_notes.0 = true;
             }
             mark_alt_selection_unresolved_for_entity(state);
+            mark_sdt_pr_unresolved_for_entity(state);
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
@@ -1463,6 +1466,7 @@ fn handle_general_ref_event(
             }
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
+            mark_sdt_pr_unresolved_for_entity(state);
             false
         }
     }
@@ -1487,6 +1491,47 @@ fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
         && !ctx.selected_seen
     {
         ctx.selection_unresolved = true;
+    }
+}
+
+/// Mark an owning `w:sdt` frame's repeating-section state unresolved when an unexpanded named
+/// entity reference appears inside its `w:sdtPr` (or directly inside `w:sdt` before
+/// `w:sdtContent`): the entity could expand to `w15:repeatingSection` / `w15:repeatingSectionItem`
+/// and exempt a nested SDT pair, so the candidate must withhold (`Incomplete`) rather than
+/// committing an Error.
+fn mark_sdt_pr_unresolved_for_entity(state: &mut State) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*2,field.frames*7";
+        scope: "unexpanded named entity reference inside w:sdtPr (or directly inside w:sdt before w:sdtContent)";
+        loss: "XML event/depth budget; fact budget";
+        fallback: "mark the owning w:sdt frame's repeating-section state unresolved (or defer onto a nested leading mc:Fallback) so any nested SDT candidate withholds as Incomplete instead of emitting an Error";
+        package_loss: "independent";
+    }
+    if !state.sdt_scoped || alt_branch_selection(state) == AltBranchSelection::Unselected {
+        return;
+    }
+    let Some(sdt_idx) = sdt_owner_for_pr_alt(&state.frames) else {
+        return;
+    };
+    let d_sdt = state.frames[sdt_idx].sdt_alt_depth;
+    let sdt_seq = state.frames[sdt_idx].sdt_seq;
+    match alt_branch_selection_slice(state.alt_stack.get(d_sdt..).unwrap_or(&[])) {
+        AltBranchSelection::Selected => {
+            state.frames[sdt_idx].unresolved_repeating_sdt = true;
+        }
+        AltBranchSelection::Unselected => {}
+        AltBranchSelection::Unresolved => {
+            state.frames[sdt_idx].alt_unresolved_pr = true;
+        }
+        AltBranchSelection::PendingLeadingFallback => {
+            if let Some(ctx) = state.alt_stack.get_mut(d_sdt..).and_then(|s| s.iter_mut().rev().find(|ctx| ctx.in_pending_fallback)) {
+                let marker = PendingRepeatingMarker { sdt_idx, sdt_seq, ns_resolved: false };
+                push_pending_repeating_marker(ctx, marker, &mut state.pending_repeating_total, state.fact_cap, &mut state.frames[sdt_idx]);
+            } else {
+                state.frames[sdt_idx].alt_unresolved_pr = true;
+            }
+        }
     }
 }
 
@@ -6597,5 +6642,88 @@ mod tests {
             !pairing_note.contains("across skipped") && !pairing_note.contains("open "),
             "note must not claim a range was open across skipped mc:AlternateContent: {pairing_note}"
         );
+    }
+
+    #[test]
+    fn unexpanded_entity_in_sdt_pr_withholds_nested_sdt_as_incomplete() {
+        let wrap = |doctype: &str, body: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w:body>{body}</w:body></w:document>"#
+            )
+        };
+        let markup_dt = r#"<!DOCTYPE w:document [<!ENTITY rep "<w15:repeatingSection/>">]>"#;
+        let ext_dt = r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#;
+        let plain_dt = r#"<!DOCTYPE w:document [<!ENTITY plain "text">]>"#;
+
+        // Outer sdtPr, inner sdtPr, leading Fallback inside outer sdtPr, and external-subset entity
+        // in outer sdtPr must all withhold STRUCT-SDT-NESTED and return Incomplete (never Error).
+        for (label, xml) in [
+            (
+                "outer sdtPr markup entity",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "inner sdtPr markup entity",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "outer sdtPr sole leading Fallback markup entity",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt><w:sdtPr><mc:AlternateContent><mc:Fallback>&rep;</mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "outer sdtPr unresolved external subset entity",
+                wrap(
+                    ext_dt,
+                    "<w:p><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+        ] {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, true, &mut acc);
+            let report = acc.finish();
+            assert_eq!(report.verdict, crate::Verdict::Incomplete, "{label}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{label}: {report:?}");
+        }
+
+        // Contrasts: plain-text entity in sdtPr, unexpanded entity in sdtContent (not sdtPr), and
+        // unexpanded entity in an UNSELECTED Fallback inside sdtPr still emit STRUCT-SDT-NESTED.
+        for (label, xml) in [
+            (
+                "plain-text entity in outer sdtPr",
+                wrap(
+                    plain_dt,
+                    "<w:p><w:sdt><w:sdtPr>&plain;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "markup entity in sdtContent",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>&rep;</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "markup entity in unselected Fallback inside outer sdtPr",
+                wrap(
+                    markup_dt,
+                    r#"<w:p><w:sdt><w:sdtPr><mc:AlternateContent><mc:Choice Requires="w"><w:text/></mc:Choice><mc:Fallback>&rep;</mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#,
+                ),
+            ),
+        ] {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let _ = scan_part("word/document.xml", &xml, PartRole::Main, true, &mut acc);
+            let report = acc.finish();
+            assert_eq!(report.verdict, crate::Verdict::Fail, "{label}: {report:?}");
+            assert!(report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED" && f.severity == crate::Severity::Error), "{label}: {report:?}");
+        }
     }
 }
