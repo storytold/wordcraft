@@ -1833,8 +1833,8 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         assert!(super::open(&mut a, name, &json!({})).is_some(), "{name}");
         assert!(is_open(&a, "find"), "{name} opens the one Find and Replace dialog");
     }
-    // Needs a selected chart: nothing opens without one.
-    for name in ["changeChartType", "chartData", "nonsense"] {
+    // Needs a selected chart, or for Save as Quick Part a selection: nothing opens without one.
+    for name in ["changeChartType", "chartData", "saveQuickPart", "nonsense"] {
         let mut a = app_with("x");
         assert!(super::open(&mut a, name, &json!({})).is_none(), "{name}: no dialog");
         assert!(open_keys(&a).is_empty(), "{name}: nothing is open");
@@ -2620,4 +2620,38 @@ fn manage_styles_opens_on_caret_style() {
 
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
+}
+
+/// Insert › Quick Parts › Save Selection as a Quick Part: the dialog offers the selection's first words as the name and
+/// saves the selection into the document's file, or for this session only; with nothing selected it doesn't open.
+#[test]
+fn save_selection_as_a_quick_part_keeps_it_where_the_user_chose() {
+    let mut collapsed = app_with("Kind regards, Ann");
+    assert!(super::open(&mut collapsed, "saveQuickPart", &json!({})).is_none(), "nothing selected, nothing to save");
+
+    let mut app = app_with("Kind regards, Ann\nMore text");
+    app.run("select.text", json!({"text": "Kind regards, Ann"})).unwrap();
+    let mut h = app_harness(app);
+    open_named(&mut h, "saveQuickPart", json!({}));
+    assert!(is_open(h.state(), "saveQuickPart"));
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Name").value().as_deref(),
+        Some("Kind regards, Ann"),
+        "the name starts as the selection's first words"
+    );
+    set_text_field(&mut h, "Name", "Closing");
+    press(&mut h, "Save");
+    assert!(!is_open(h.state(), "saveQuickPart"));
+    let doc = &h.state().session.doc;
+    let saved = doc.glossary.iter().find(|e| e.name == "Closing").expect("saved into the document");
+    assert_eq!(saved.gallery, wordcraft_doc::QUICK_PARTS_GALLERY);
+    assert!(h.state().session.building_blocks.is_empty(), "not in the session's store");
+
+    open_named(&mut h, "saveQuickPart", json!({}));
+    set_text_field(&mut h, "Name", "Scratch");
+    h.get_by_label("This session only (gone when WordCraft closes)").click();
+    h.run_steps(2);
+    press(&mut h, "Save");
+    assert!(h.state().session.building_blocks.contains_key("Scratch"), "kept for this session");
+    assert!(!h.state().session.doc.glossary.iter().any(|e| e.name == "Scratch"), "and not in the file");
 }
