@@ -1169,6 +1169,8 @@ fn no_settings(params: &Value) -> bool {
 
 fn input_dialog_mailings(id: &str, params: &Value) -> Option<&'static str> {
     match id {
+        // Greeting Line from the ribbon asks how to greet (scripts give the settings or get Dear and the full name).
+        "mailings.greetingLine" if no_settings(params) => Some("greetingLine"),
         "mailings.rules" if !has_value(params, "field") => match params.get("rule").and_then(Value::as_str).map(str::to_ascii_uppercase).as_deref() {
             None | Some("IF") => Some("ruleIf"),
             Some("SKIPIF") => Some("ruleSkipIf"),

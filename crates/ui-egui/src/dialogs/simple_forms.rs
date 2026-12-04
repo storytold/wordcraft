@@ -1,4 +1,5 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
+//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
+//! Greeting Line.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
 
@@ -29,6 +30,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
             Some(open_field_code(app, &ctx, parent, Some(field.instr.clone())))
         }
         "tableCellMargins" => open_cell_margins(app, &ctx, parent),
+        "greetingLine" => Some(open_greeting_line(app, &ctx, parent)),
         _ => None,
     }
 }
@@ -124,6 +126,54 @@ fn settle_watermark(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         let text = result.fields.text("text").unwrap_or_default().to_string();
         let diagonal = result.fields.text("layout") != Some("horizontal");
         app.run("design.watermark", json!({"text": text, "diagonal": diagonal})).map(|_| ())
+    })
+}
+
+/// Mailings › Greeting Line: the salutation, how the name is written, the punctuation after it and the line for a
+/// record without a name. OK inserts the field with them (`mailings.greetingLine`).
+fn open_greeting_line(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> DialogId {
+    // The greeting's own words start in the interface language: they go into the letter as typed.
+    let fields = DialogFields::from_pairs([
+        ("salutation", tl!("Dear").to_string()),
+        ("name", "full".to_string()),
+        ("punctuation", ",".to_string()),
+        ("fallback", tl!("Dear Sir or Madam,").to_string()),
+    ]);
+    let dialog = HostedParamDialog::new(ctx, "greetingLine", fields, |fields| {
+        let names = vec![
+            ("first".to_string(), Label::from(tl!("First name (Ann)").to_string())),
+            ("full".to_string(), Label::from(tl!("First and last name (Ann Lee)").to_string())),
+            ("titleLast".to_string(), Label::from(tl!("Title and last name (Ms. Lee)").to_string())),
+            ("titleFull".to_string(), Label::from(tl!("Title and full name (Ms. Ann Lee)").to_string())),
+        ];
+        let marks = vec![
+            (",".to_string(), Label::from(tl!("Comma").to_string())),
+            (":".to_string(), Label::from(tl!("Colon").to_string())),
+            (String::new(), Label::from(tl!("None").to_string())),
+        ];
+        let params = vec![
+            Param::new("salutation", tl!("Salutation").to_string(), ParamKind::text(tl!("Dear").to_string())).max_chars(60).field_chars(20),
+            Param::new("name", tl!("Name format").to_string(), ParamKind::radio(names, Some("full".into()))),
+            Param::new("punctuation", tl!("After the name").to_string(), ParamKind::radio(marks, Some(",".into()))).options_in_row(),
+            Param::new("fallback", tl!("For a recipient without a name").to_string(), ParamKind::text(tl!("Dear Sir or Madam,").to_string()))
+                .max_chars(200)
+                .field_chars(38),
+        ];
+        ParamDialog::command("greetingLine", tl!("Greeting Line").to_string(), params).values(Bind::bound(fields)).alt_resets(false)
+    });
+    open_hosted(app, parent, dialog, settle_greeting_line)
+}
+
+fn settle_greeting_line(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    settle_with(app, id, |app, result| {
+        let text = |key: &str| result.fields.text(key).unwrap_or_default().to_string();
+        let params = json!({
+            "salutation": text("salutation").trim(),
+            "name": text("name"),
+            "punctuation": text("punctuation"),
+            "fallback": text("fallback").trim(),
+        });
+        app.run("mailings.greetingLine", params).map(|_| ())
     })
 }
 

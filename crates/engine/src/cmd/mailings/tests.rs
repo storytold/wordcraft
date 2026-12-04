@@ -870,3 +870,35 @@ fn merge_uses_only_filtered_records_in_sort_order() {
     assert!(s.run("mailings.finish", &json!({})).is_err());
     assert!(s.run("mailings.editRecipients", &json!({})).is_ok());
 }
+
+/// Greeting Line's settings (salutation, name format, punctuation and the line for a record without a name) are kept
+/// in the field as Word's `\f` and `\e` switches and shown per record; a field Word wrote with them reads the same way.
+#[test]
+fn greeting_line_settings_shape_each_records_greeting() {
+    // The greeting each of the two records gets, after `command` with `params` inserted the field.
+    let greeting_for = |command: &str, params: Value| {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"csv": "Title,First Name,Last Name,City\nDr.,Ada,Lovelace,London\n,,,Paris"})).unwrap();
+        s.run(command, &params).unwrap();
+        s.run("mailings.preview", &json!({"value": true})).unwrap();
+        let first = s.doc.plain_text(StoryRef::Body);
+        s.run("mailings.next", &json!({})).unwrap();
+        (first, s.doc.plain_text(StoryRef::Body))
+    };
+    let settings = json!({"salutation": "Hello", "name": "titleLast", "punctuation": ":", "fallback": "To whom it may concern:"});
+    let (named, nameless) = greeting_for("mailings.greetingLine", settings);
+    assert_eq!(named.trim(), "Hello Dr. Lovelace:");
+    assert_eq!(nameless.trim(), "To whom it may concern:", "a record without a name takes the fallback");
+
+    let (named, _) = greeting_for("mailings.greetingLine", json!({"salutation": "", "name": "first", "punctuation": ""}));
+    assert_eq!(named.trim(), "Ada", "no salutation and no punctuation leave the name alone");
+
+    let word = r#"GREETINGLINE \f "<<_BEFORE_ Dear >><<_TITLE0_ >><<_FIRST0_>><< _LAST0_>><<_AFTER_ ,>>" \e "Dear Sir or Madam,""#;
+    let (named, nameless) = greeting_for("insert.field", json!({"instr": word}));
+    assert_eq!(named.trim(), "Dear Dr. Ada Lovelace,");
+    assert_eq!(nameless.trim(), "Dear Sir or Madam,");
+
+    let mut s = Session::new(Document::new());
+    assert!(s.run("mailings.greetingLine", &json!({"name": "nickname"})).is_err(), "an unknown name format is refused");
+    assert!(s.run("mailings.greetingLine", &json!({"salutation": "Hi >> there"})).is_err(), "text that would break the format is refused");
+}

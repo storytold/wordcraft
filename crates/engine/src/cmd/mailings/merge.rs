@@ -77,11 +77,48 @@ pub(super) fn address_block(s: &Session, row: usize) -> String {
     [name, g("company"), g("address"), city_line, g("country")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-fn greeting(s: &Session, row: usize) -> String {
+/// GREETINGLINE for a record. Without `\f`, Dear and the full name; with it, each `<<…>>` group of the format shows
+/// its text when its part (`_TITLE0_`, `_FIRST0_`, `_LAST0_`…) has a value, and `_BEFORE_` / `_AFTER_` groups always
+/// show. A record with no name part takes the `\e` text (Dear Sir or Madam, without one). Parts this list can't
+/// match to a column (`_MIDDLE0_`, `_SUFFIX0_`, `_NICK0_`, the second person's `…1_`) are empty.
+fn greeting(s: &Session, instr: &str, row: usize) -> String {
     let m = address_map(&s.merge.headers);
     let g = |k: &str| m.get(k).and_then(Value::as_str).map(|f| value(s, row, f)).unwrap_or_default();
-    let name = [g("firstName"), g("lastName")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
-    if name.is_empty() { "Dear Sir or Madam,".into() } else { format!("Dear {name},") }
+    let words = field_words(instr);
+    let switch = |name: &str| words.windows(2).find(|w| w[0].0.eq_ignore_ascii_case(name) && !w[0].1).map(|w| w[1].0.clone());
+    let fallback = switch("\\e").unwrap_or_else(|| "Dear Sir or Madam,".into());
+    let Some(format) = switch("\\f") else {
+        let name = [g("firstName"), g("lastName")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+        return if name.is_empty() { fallback } else { format!("Dear {name},") };
+    };
+    let part = |token: &str| match token {
+        "_TITLE0_" => g("title"),
+        "_FIRST0_" => g("firstName"),
+        "_LAST0_" => g("lastName"),
+        _ => String::new(),
+    };
+    let (mut out, mut named) = (String::new(), false);
+    for group in format.split("<<").filter_map(|g| g.split(">>").next()).filter(|g| !g.is_empty()) {
+        let Some((head, rest)) = group.split_once('_').and_then(|(head, r)| r.split_once('_').map(|(t, tail)| (head, (format!("_{t}_"), tail))))
+        else {
+            out.push_str(group);
+            continue;
+        };
+        let (token, tail) = rest;
+        match token.as_str() {
+            "_BEFORE_" | "_AFTER_" => out.push_str(tail.strip_prefix(' ').unwrap_or(tail)),
+            _ => {
+                let v = part(&token);
+                if !v.is_empty() {
+                    named = true;
+                    out.push_str(head);
+                    out.push_str(&v);
+                    out.push_str(tail);
+                }
+            }
+        }
+    }
+    if named { out } else { fallback }
 }
 
 /// What a merge-related field does for the current record.
@@ -139,7 +176,7 @@ fn act(s: &Session, instr: &str, row: usize) -> Option<Act> {
     }
     Some(match keyword(t).as_str() {
         "ADDRESSBLOCK" => Act::Text(address_block(s, row)),
-        "GREETINGLINE" => Act::Text(greeting(s, row)),
+        "GREETINGLINE" => Act::Text(greeting(s, t, row)),
         "MERGEREC" => Act::Text(row.saturating_add(1).to_string()),
         "NEXT" => Act::Next,
         "NEXTIF" if condition(s, t, row).0 => Act::Next,
