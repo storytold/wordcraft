@@ -51,6 +51,8 @@ pub enum Pane {
     RestrictEditing,
     Proofing,
     Comments,
+    /// The document chat (`view.chat`).
+    Chat,
 }
 
 impl Pane {
@@ -67,6 +69,7 @@ impl Pane {
             Self::RestrictEditing => "Restrict Editing",
             Self::Proofing => "Proofing",
             Self::Comments => "Comments",
+            Self::Chat => "Chat",
         }
     }
 
@@ -85,6 +88,7 @@ impl Pane {
             Self::RestrictEditing => (PaneEdge::End, 270.0),
             Self::Proofing => (PaneEdge::End, 400.0),
             Self::Comments => (PaneEdge::End, 290.0),
+            Self::Chat => (PaneEdge::End, 300.0),
         }
     }
 
@@ -118,10 +122,11 @@ impl Pane {
             Self::RestrictEditing => "restrictEditing",
             Self::Proofing => "proofing",
             Self::Comments => "comments",
+            Self::Chat => "chat",
         }
     }
 
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::SmartArtText,
         Self::Navigation,
         Self::Clipboard,
@@ -133,6 +138,7 @@ impl Pane {
         Self::RestrictEditing,
         Self::Proofing,
         Self::Comments,
+        Self::Chat,
     ];
 
     fn from_key(key: &str) -> Option<Self> {
@@ -151,6 +157,7 @@ impl Pane {
             Self::AltText => Some("view.altTextPane"),
             Self::FormatShape => Some("view.formatShapePane"),
             Self::Comments => Some("view.commentsPane"),
+            Self::Chat => Some("view.chat"),
             Self::RestrictEditing | Self::Proofing => None,
         }
     }
@@ -168,6 +175,7 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
         Pane::AltText => crate::a11y_pane::alt_text(app, ui),
         Pane::FormatShape => crate::format_shape::pane(app, ui),
         Pane::RestrictEditing => crate::restrict_pane::show(app, ui),
+        Pane::Chat => crate::chat_ui::pane(app, ui),
         Pane::Proofing => crate::proofing_pane::show(app, ui),
         Pane::Comments => comments(app, ui),
     }

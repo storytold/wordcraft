@@ -19,9 +19,9 @@ use craft::window::system::NoWindows;
 use wasm_bindgen::JsCast as _;
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::prefs::Prefs;
-use wordcraft_ui_egui::{Services, WordApp};
-
+use wordcraft_ui_egui::{HostRequest, Services, WordApp};
 mod font_store;
+mod live_io;
 const CANVAS_ID: &str = "wordcraft_canvas";
 const LOADING_ID: &str = "wordcraft_loading";
 
@@ -43,7 +43,23 @@ pub fn start() {
         // on the canvas (`host`). The host guards leaving the page, so this one doesn't.
         let bridge = crate::host::Bridge::detect(&canvas);
         let app_bridge = bridge.clone();
+        // craft-live mode (a `#craft-live=1&…` fragment): tell the shell at once that this build
+        // speaks the embed contract, and listen for it.
+        let live = if bridge.is_none() { live_mode() } else { None };
         let dirty = Rc::new(Cell::new(false));
+        // Inside craft-live the room keeps every edit it has: while the document is in the room,
+        // the page asks before closing only while edits wait for the connection. Outside the room
+        // (before it starts, after it ends) unsaved changes count as usual. [`LiveShell::step`]
+        // sets both flags.
+        let unsent = Rc::new(Cell::new(false));
+        let in_room = Rc::new(Cell::new(false));
+        let guarded: Box<dyn Fn() -> bool> = if live.is_some() {
+            let (unsent, in_room, dirty) = (unsent.clone(), in_room.clone(), dirty.clone());
+            Box::new(move || unsent.get() || (dirty.get() && !in_room.get()))
+        } else {
+            let dirty = dirty.clone();
+            Box::new(move || dirty.get())
+        };
         let mut options = eframe::WebOptions::default();
         if query().contains("webgl")
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
@@ -95,7 +111,7 @@ pub fn start() {
                     // Files: the browser's pickers and downloads; a host page stores what is saved instead.
                     let browser = Arc::new(BrowserFiles::new(waker(&ctx)));
                     if app_bridge.is_none()
-                        && let Err(e) = guard_unload(dirty.clone(), browser.clone())
+                        && let Err(e) = guard_unload(guarded, browser.clone())
                     {
                         log::error!("no unsaved-changes guard: {e}");
                     }
@@ -126,6 +142,19 @@ pub fn start() {
                     let requests = crate::api::install(ctx.clone());
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
+                    let live = live.map(|(events, config)| {
+                        events.set_context(cc.egui_ctx.clone());
+                        let ev = events.clone();
+                        // Save and Close belong to Nextcloud's file.
+                        app.services.host = Some(Box::new(move |r| {
+                            ev.push(match r {
+                                HostRequest::Save => wordcraft_web::live::Event::Save,
+                                HostRequest::Close => wordcraft_web::live::Event::Close,
+                            })
+                        }));
+                        LiveShell { io: live_io::LiveIo::new(events), live: None, config, started: false, unsent, in_room }
+                    });
+                    // Pasted pictures wait apart from dropped files; the app inserts one only when the page is the edit target (#1349).
                     app.autosave = false;
                     app.tell_about_font_downloads();
                     // A region chosen in File › Options replaces the browser's for the first blank
@@ -134,8 +163,9 @@ pub fn start() {
                         let doc = app.session.blank_document();
                         app.session.set_document(doc);
                     }
-                    // No document to show: start on File › Home, as the desktop app does (#766).
-                    if !sample {
+                    // No document to show: start on File › Home, as the desktop app does (#766). A
+                    // live document arrives from the room instead.
+                    if !sample && live.is_none() {
                         app.start_screen();
                     }
                     // The host's name for the user signs this visit's work, but isn't stored as the
@@ -148,7 +178,7 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, live }))
                 }),
             )
             .await;
@@ -182,6 +212,84 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
     move || ctx.request_repaint()
 }
 
+/// craft-live mode: the fragment's configuration (or why it can't be used: the shell's
+/// `craft-live:config` may still bring one), with `craft-live:hello` sent and the shell listened
+/// to. `None`: an ordinary page.
+fn live_mode() -> Option<(live_io::Events, Result<wordcraft_web::live::Config, String>)> {
+    let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
+    let config = wordcraft_web::live::Config::from_fragment(&hash)?;
+    let events = live_io::Events::default();
+    if let Err(e) = live_io::listen_to_shell(events.clone()) {
+        log::error!("craft-live: can't hear the shell: {e}");
+    }
+    live_io::post_to_shell(&wordcraft_web::live::Live::hello());
+    Some((events, config))
+}
+
+/// craft-live mode's state in the shell.
+struct LiveShell {
+    io: live_io::LiveIo,
+    live: Option<wordcraft_web::live::Live>,
+    /// The fragment's configuration, until the session starts.
+    config: Result<wordcraft_web::live::Config, String>,
+    /// Said once that the configuration is awaited.
+    started: bool,
+    /// Edits wait for the connection: the leave-page guard asks.
+    unsent: Rc<Cell<bool>>,
+    /// The document is in a live room: its unsaved changes are the room's, not the guard's.
+    in_room: Rc<Cell<bool>>,
+}
+
+impl LiveShell {
+    /// Feeds what happened to the session and carries out what it asks.
+    fn step(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
+        self.run(app, events);
+        self.in_room.set(app.session.active_room().is_some());
+    }
+
+    fn run(&mut self, app: &mut WordApp, events: Vec<wordcraft_web::live::Event>) {
+        use wordcraft_web::live::{Config, Event, Live, Phase};
+        let now = js_sys::Date::now().max(0.0) as u64;
+        if self.live.is_none() {
+            // Without a usable fragment, the shell's `craft-live:config` brings the configuration.
+            for e in &events {
+                if let Event::Shell(m) = e
+                    && m.get("type").and_then(serde_json::Value::as_str) == Some("craft-live:config")
+                    && self.config.is_err()
+                {
+                    self.config = Config::from_json(m.get("config").unwrap_or(&serde_json::Value::Null));
+                }
+            }
+            match &self.config {
+                Ok(c) => self.live = Some(Live::new(c.clone())),
+                Err(e) => {
+                    if !self.started {
+                        self.started = true;
+                        log::warn!("{e}; waiting for craft-live:config");
+                    }
+                    // Close still means close: the shell hears it without a configuration, which
+                    // the rest of this pass cannot reach (#8297).
+                    if events.iter().any(|e| matches!(e, Event::Close)) {
+                        self.io.run(vec![wordcraft_web::live::Action::Shell(serde_json::json!({"type": "craft-live:close"}))], app);
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(live) = self.live.as_mut() else { return };
+        if live.phase == Phase::Idle {
+            live.start(&mut app.session, now);
+        }
+        live.handle_all(&mut app.session, events, now);
+        live.tick(&mut app.session, now);
+        let actions = live.take_actions();
+        self.io.run(actions, app);
+        // Queued in the session, refused by the socket and waiting for the next frame, or sent
+        // but still in the browser's buffer.
+        self.unsent.set(live.has_unsent() || self.io.events.has_unsent() || self.io.buffered());
+    }
+}
+
 /// The clipboard's copy path: eframe's own text copy is the browser's only write.
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
     let (index, text) = flavors.iter().enumerate().find(|(_, f)| f.mime == TEXT).ok_or(ClipboardError::NoFormat)?;
@@ -193,6 +301,8 @@ fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardE
 /// and feed them through the intake.
 struct WebShell {
     app: WordApp,
+    /// craft-live mode's state, when the page opened in one.
+    live: Option<LiveShell>,
     sender: IntakeSender,
     messages: Rc<RefCell<Vec<String>>>,
     settings: SharedSettings<Prefs>,
@@ -209,9 +319,18 @@ impl eframe::App for WebShell {
         for msg in msgs {
             self.app.status(msg);
         }
+        if let Some(l) = self.live.as_mut() {
+            let events = l.io.events.take();
+            l.step(&mut self.app, events);
+            // Reconnection timers: look again soon.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         self.app.logic(ctx);
         if let Some(author) = &self.author {
             author.keep_own_author(&self.settings);
+        }
+        if let Some(l) = self.live.as_mut() {
+            l.step(&mut self.app, Vec::new());
         }
         self.settings.lock().tick(web_time::Instant::now());
     }
@@ -240,6 +359,10 @@ impl eframe::App for WebShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // No `embed::before_ui`: it fits and routes a native window, and the page's canvas is neither.
         self.app.ui(ui);
+        // Edits made in this pass go to the room now (one update per command).
+        if let Some(l) = self.live.as_mut() {
+            l.step(&mut self.app, Vec::new());
+        }
     }
 }
 
@@ -408,11 +531,11 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
 
 /// Closing, reloading or leaving the tab with unsaved changes asks first. Browsers show their own
 /// confirmation (a page can only ask for it), so there is no Save button: Cancel, then File › Save.
-fn guard_unload(dirty: Rc<Cell<bool>>, files: Arc<BrowserFiles>) -> Result<(), String> {
+fn guard_unload(dirty: Box<dyn Fn() -> bool>, files: Arc<BrowserFiles>) -> Result<(), String> {
     let window = web_sys::window().ok_or("no window")?;
     let on_unload = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(move |e: web_sys::BeforeUnloadEvent| {
         // A save still in the browser's picker hasn't written anything yet.
-        if dirty.get() || files.pending_pick().is_some() {
+        if dirty() || files.pending_pick().is_some() {
             e.prevent_default();
             // Older browsers ask only when `returnValue` is set.
             e.set_return_value("unsaved changes");

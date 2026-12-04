@@ -72,6 +72,8 @@ USAGE:
   wordcraft-cli [<command>] -h | --help       this help
   wordcraft-cli --version
 
+Any command: --plugin DIR (repeatable) loads the add-in(s) in DIR; so does WORDCRAFT_PLUGIN_PATH.
+
 A password-protected Word file is opened with --password PASS, --password-file PATH or the
 WORDCRAFT_PASSWORD environment variable; a password given on the command line is readable by
 every other process, so the other two are better. A file opened with a password is written with
@@ -1056,9 +1058,38 @@ fn launcher_profile_flag(args: &[OsString]) -> bool {
     })
 }
 
+/// Takes the global `--plugin DIR` options (any number, anywhere) out of `args`: the add-in
+/// folders to load.
+fn take_plugins(args: Vec<OsString>) -> Result<(Vec<OsString>, Vec<PathBuf>), String> {
+    let mut left = Vec::new();
+    let mut dirs = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--plugin" {
+            dirs.push(it.next().filter(|d| !d.to_string_lossy().starts_with("--")).ok_or("--plugin needs a folder")?.into());
+        } else if let Some(d) = a.to_str().and_then(|a| a.strip_prefix("--plugin=")) {
+            dirs.push(d.into());
+        } else {
+            left.push(a);
+        }
+    }
+    Ok((left, dirs))
+}
 fn main() -> ExitCode {
     wordcraft_engine::malloc_tuning::apply();
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (args, plugin_dirs) = match take_plugins(std::env::args_os().skip(1).collect()) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("wordcraft-cli: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Add-ins named with --plugin, then those in WORDCRAFT_PLUGIN_PATH. Each starts on first use.
+    for (dir, r) in wordcraft_plugin::autoload(&plugin_dirs) {
+        if let Err(e) = r {
+            eprintln!("wordcraft-cli: add-in {}: {e}", dir.display());
+        }
+    }
     if launcher_profile_flag(&args) {
         eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
         return ExitCode::from(2);

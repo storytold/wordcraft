@@ -1,8 +1,7 @@
 //! WordCraft desktop app.
 //!
 //! Usage: `wordcraft [--control <port>] [--control-token <hex>] [--control-token-file <path>]
-//! [--sample] [files…]`; `--help` prints `USAGE`.
-//!
+//! [--sample] [--plugin <dir>…] [files…]`; `--help` prints `USAGE`.//!
 //! `--control <port>` (or `WORDCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server.
 //! A client authenticates once, with its first line, using the control token: the one given by
 //! `--control-token` / `--control-token-file` (or `WORDCRAFT_CONTROL_TOKEN` /
@@ -23,6 +22,8 @@ mod launch_profile;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod nightly_session;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod office_web;
 mod prefs;
 mod process_identity;
 mod profile_root;
@@ -108,10 +109,18 @@ impl App {
         }
         self.app.ui(ui);
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
+        // Office add-ins' task panes: their web views follow the panes drawn this frame.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(frame) = frame {
+            office_web::flush(frame);
+        }
     }
 
     /// Everything that must happen before the process ends, whichever way the window closes.
     fn finish(&mut self) {
+        // Add-ins that listen hear the open documents close (protocol 1.2) while the app still
+        // has its five seconds to wait for them (#8297).
+        self.app.closing();
         // Jobs being sent finish first, so the spooler has them before the process exits.
         self.spool.shutdown();
         self.app.session.finish_recovery();
@@ -180,6 +189,25 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
             DroppedFile { path, name, bytes }
         })
         .collect()
+}
+
+/// Add-ins: those named with `--plugin`, in `WORDCRAFT_PLUGIN_PATH` and in `plugins` in
+/// the settings folder, where File › Options › Add-ins installs them too. The ones the user
+/// turned off stay off. Runs without preferences don't read the settings folder's.
+fn load_plugins(app: &WordApp, extra: &[std::path::PathBuf]) {
+    let mut dirs = extra.to_vec();
+    if prefs::enabled()
+        && let Some(dir) = wordcraft_control_key::settings_dir().map(|d| d.join("plugins"))
+    {
+        wordcraft_plugin::install::set_install_dir(Some(dir.clone()));
+        dirs.push(dir);
+    }
+    for (dir, r) in wordcraft_plugin::autoload(&dirs) {
+        if let Err(e) = r {
+            log::warn!("add-in {}: {e}", dir.display());
+        }
+    }
+    wordcraft_engine::cmd::plugins::apply_prefs(&app.session.prefs);
 }
 
 /// Whether the window runs through XWayland (X11) rather than native Wayland, and the log line
@@ -261,6 +289,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        office: Some(office_web::service()),
         ..Default::default()
     }
 }
@@ -295,9 +325,9 @@ OPTIONS:
                                (or set WORDCRAFT_CONTROL_TOKEN); without one a token is generated
   --control-token-file PATH    read the token from a file instead
                                (or set WORDCRAFT_CONTROL_TOKEN_FILE)
+  --plugin DIR        load the add-in(s) in DIR (repeatable; or WORDCRAFT_PLUGIN_PATH)
   --version                    print the version
-  -h, --help                   print this help
-";
+  -h, --help                   print this help";
 
 /// The commit the build came from (short), or `dev`.
 fn build_sha() -> &'static str {
@@ -329,22 +359,48 @@ fn documents_to_open(before: Vec<String>, after: Vec<String>) -> Vec<String> {
 }
 
 /// The arguments as text, and apart the files whose names aren't valid Unicode, such as a Latin-1
-/// one (#1440). A `--control` port, a token or a token file that isn't is an error.
-fn text_args(arguments: Vec<std::ffi::OsString>) -> (Vec<String>, Vec<std::path::PathBuf>) {
-    let (mut args, mut files) = (Vec::new(), Vec::new());
-    for (i, a) in arguments.into_iter().enumerate() {
+/// one (#1440). A `--control` port, a token or a token file that isn't text is an error, and so
+/// is a `--plugin` folder whose name isn't text.
+fn text_args(arguments: Vec<std::ffi::OsString>) -> (Vec<String>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    match split_args(arguments.into_iter()) {
+        Ok(split) => split,
+        Err((n, lossy)) => {
+            // Unlike `eprintln!`, never panics.
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("wordcraft: argument {n} is not valid Unicode: {lossy}\n"));
+            std::process::exit(2);
+        }
+    }
+}
+
+/// [`text_args`] for any arguments: the text ones, the files, the add-in folders whose names
+/// aren't text, or the 1-based position (and lossy text) of a `--control`, `--control-token` or
+/// `--control-token-file` value that isn't text.
+fn split_args(
+    raw: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(Vec<String>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), (usize, String)> {
+    let (mut args, mut files, mut plugins) = (Vec::new(), Vec::new(), Vec::new());
+    // After `--` nothing is an option's operand: a non-Unicode name there is a document to open,
+    // not a folder for `--plugin` (#8297).
+    let mut ended = false;
+    for (i, a) in raw.enumerate() {
         match a.into_string() {
-            Ok(a) => args.push(a),
-            Err(a) if args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
-                // Unlike `eprintln!`, never panics.
-                let (n, lossy) = (i + 1, a.to_string_lossy());
-                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("wordcraft: argument {n} is not valid Unicode: {lossy}\n"));
-                std::process::exit(2);
+            Ok(a) => {
+                ended |= a == "--";
+                args.push(a);
+            }
+            Err(a) if !ended && args.last().is_some_and(|p| matches!(p.as_str(), "--control" | "--control-token" | "--control-token-file")) => {
+                return Err((i + 1, a.to_string_lossy().into_owned()));
+            }
+            // The folder `--plugin` names: kept as one, and the flag goes too, so it doesn't
+            // take the next argument instead.
+            Err(a) if !ended && args.last().is_some_and(|p| p == "--plugin") => {
+                args.pop();
+                plugins.push(a.into());
             }
             Err(a) => files.push(a.into()),
         }
     }
-    (args, files)
+    Ok((args, files, plugins))
 }
 
 /// The arguments without the ones macOS adds when it launches an app (#1103): `-psn_0_12345`, and
@@ -560,7 +616,9 @@ fn main() -> eframe::Result {
     }
     let mut flags = ControlOptions::default();
     let mut sample = false;
-    let (args, other_files) = text_args(arguments);
+    let mut plugin_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let (args, other_files, other_plugins) = text_args(arguments);
+    plugin_dirs.extend(other_plugins);
     // The Launcher's own hand-off: `--` ends the options, so nothing after it is read as one and
     // the separator itself never becomes a document.
     let (args, after_separator) = split_at_delimiter(args);
@@ -600,6 +658,7 @@ fn main() -> eframe::Result {
                 }
                 None => missing_value = Some("--control-token-file"),
             },
+            "--plugin" => plugin_dirs.extend(args.next().map(std::path::PathBuf::from)),
             "--sample" => sample = true,
             "--version" => {
                 // A nightly build reported its channel line before this parser ran.
@@ -834,6 +893,7 @@ fn main() -> eframe::Result {
                 app.disable_self_update();
             }
         }
+        load_plugins(&app, &plugin_dirs);
         // Language packs from the suite's font store; an Install click is the person's own.
         // Nightly keeps its own store in the profile, so a pack installed there is not a
         // change to the stable apps' shared fonts.
@@ -857,6 +917,8 @@ fn main() -> eframe::Result {
             if let Err(e) = app.session.enable_recovery(dir.join("recovery"), Arc::new(move || ctx.request_repaint())) {
                 log::warn!("local recovery unavailable: {e}");
             }
+            // Live sessions keep their room's state here, so a crash and rejoin merges.
+            app.session.collab.recovery_dir = Some(dir.join("live-sessions"));
         }
         let mut control_server = None;
         if !nightly
@@ -921,6 +983,30 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
+
+    /// An add-in folder whose name isn't Unicode is still an add-in folder, not a document, and
+    /// `--plugin` doesn't take the argument after it instead.
+    #[test]
+    fn a_plugin_folder_whose_name_isnt_unicode_stays_a_plugin_folder() {
+        let os = |b: &[u8]| std::ffi::OsString::from_vec(b.to_vec());
+        let raw = vec![os(b"--plugin"), os(b"/opt/caf\xe9"), os(b"Report.docx"), os(b"n\xe9.txt")];
+        let (args, files, plugins) = split_args(raw.into_iter()).unwrap();
+        assert_eq!(args, ["Report.docx"]);
+        assert_eq!(files, [std::path::PathBuf::from(os(b"n\xe9.txt"))]);
+        assert_eq!(plugins, [std::path::PathBuf::from(os(b"/opt/caf\xe9"))]);
+        assert_eq!(split_args(vec![os(b"--control"), os(b"\xff")].into_iter()).map_err(|e| e.0), Err(2));
+    }
+
+    /// `--` ends the options: what follows is a document, even when its name isn't Unicode.
+    #[test]
+    fn a_non_unicode_document_after_the_separator_is_a_document() {
+        let os = |b: &[u8]| std::ffi::OsString::from_vec(b.to_vec());
+        let raw = vec![os(b"--"), os(b"--plugin"), os(b"R\xe9port.docx")];
+        let (args, files, plugins) = split_args(raw.into_iter()).unwrap();
+        assert_eq!(plugins, Vec::<std::path::PathBuf>::new());
+        assert_eq!(files, [std::path::PathBuf::from(os(b"R\xe9port.docx"))]);
+        assert_eq!(args, ["--", "--plugin"]);
+    }
 
     #[test]
     fn a_file_whose_name_isnt_unicode_opens_and_saves_back_to_itself() {

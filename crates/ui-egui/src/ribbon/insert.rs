@@ -143,6 +143,14 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             }
         });
     });
+    row.group(RibbonGroup::new("Add-ins", crate::tl!("Add-ins"), crate::icons::spec("addins")), |ui| {
+        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+            Button::command(CommandRef::with_params("ui.dialog", json!({"name": "addIns"})))
+                .label(crate::tl!("Get\nAdd-ins"))
+                .icon(crate::icons::spec("addins"))
+                .show(ui);
+        });
+    });
     row.group(RibbonGroup::new("Links", crate::tl!("Links"), IconId::new("wordcraft.link").into()), |ui| {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             Button::command(CommandRef::with_params("ui.dialog", json!({"name": "link"})))

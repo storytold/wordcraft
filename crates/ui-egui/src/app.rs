@@ -13,7 +13,7 @@ use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::windows::WindowHost;
 
 pub(crate) mod command_board;
-mod commands;
+pub(crate) mod commands;
 mod control;
 mod files;
 pub(crate) use files::Closing;
@@ -113,6 +113,11 @@ impl WordApp {
             printing: Default::default(),
             print_feedback_seen: None,
             print_gen: 0,
+            plugin_install: Default::default(),
+            collab: Default::default(),
+            office: crate::office_pane::Panes::default(),
+            macro_bar_done: None,
+            dialog: None,
             updates_rt: updates_ui::Runtime::default(),
             font_notice_seen: Vec::new(),
             font_notices: false,
@@ -126,6 +131,7 @@ impl WordApp {
             applied_editing: None,
             frame_ms: 0.0,
             quit_requested: false,
+            closing_told: false,
             autosave: true,
             zotero: zotero::ZoteroLink::default(),
             ctx: None,
@@ -312,7 +318,9 @@ impl WordApp {
     /// clicks, keys or shortcuts until it closes (#3859). Another window's dialog does not block
     /// this one.
     pub(crate) fn modal_open(&self) -> bool {
-        self.dialog_host.shows_modal()
+        // The app's own dialogs (Add-ins, the developer dialogs, an add-in's) never reach the
+        // framework's host, and dropped files must not land behind them either (#8297).
+        self.dialog_host.shows_modal() || self.dialog.is_some()
     }
 
     /// The drawn window's dialog host.
@@ -353,8 +361,14 @@ impl WordApp {
         if self.applied_editing.as_ref().is_none_or(|(l, e)| *l != lang || *e != editing) {
             self.session.set_editing_language(editing.as_deref());
             self.applied_editing = Some((lang, editing));
+            // Add-ins started from now on are told the interface language (`host.language`).
+            wordcraft_plugin::set_host_language(lang.code());
         }
         self.settle_saves();
+        crate::plugin_ui::poll_install(self, ctx);
+        crate::plugin_ui::poll_events(self, ctx);
+        // Live sessions: remote changes into the document, the selection out (protocol 2).
+        crate::collab_ui::pump(self, ctx);
         let native = self.windows.native();
         if native {
             self.printing.poll(ctx);
@@ -437,10 +451,13 @@ impl WordApp {
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
         self.escape_free = self.dialog_host.is_empty()
+            && self.dialog.is_none()
             && !self.ui.backstage
             && !self.keytips_active
             && !craft::ui::runtime::overlay::any_open(&ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
             && !crate::chrome::search::is_open(self);
+        // Office add-ins' task panes: their web views follow the panes drawn this frame.
+        crate::office_pane::pump(self, ctx.input(|i| i.time));
         // A failed Recent open, or a failed Save As, is news only until File closes (#2938).
         if !self.ui.backstage {
             self.backstage_state.clear_errors();

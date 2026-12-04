@@ -182,7 +182,10 @@ fn statistics(ui: &mut Ui, info: &serde_json::Value) {
     // A path reads left to right whatever its folders are called, so it is set apart from the words
     // around it; a left-to-right interface gets it unchanged.
     let direction = if crate::i18n::current().rtl() { Direction::Rtl } else { Direction::Ltr };
-    let shown = craft::i18n::path(path, direction);
+    let file = craft::i18n::path(path, direction);
+    // An add-in's words for where the document came from (Nextcloud…), the file path on hover.
+    let label = info.get("location").and_then(|v| v.as_str()).filter(|l| !l.is_empty());
+    let shown = label.map_or(file, str::to_string);
     let _ = Text::new(tl!("Location: {path}").replace("{path}", &shown)).show(ui);
 }
 

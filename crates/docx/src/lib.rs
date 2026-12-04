@@ -4,6 +4,7 @@
 //! between the shared `craft-wordmodel` and WordCraft's application document model.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod custom_ui;
 mod fit;
 mod model_bridge;
 
@@ -77,6 +78,27 @@ pub fn read_xml(bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
 pub fn write(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, DocxError> {
     let shared = to_shared_model(doc)?;
     craft_docx::write(&shared)
+}
+
+/// `Document::passthrough` key for a macro project, kept as opaque bytes (never parsed or run):
+/// the name `craft-docx` keeps it under.
+pub const VBA_PROJECT_PART: &str = "word/vbaProject.bin";
+/// `Document::passthrough` key listing the parts a macro project relates to (VBA data,
+/// signatures…), as `craft-docx` writes them.
+pub const VBA_RELATED: &str = "wordcraft:vbaProject.related";
+
+/// The macro-enabled flavour of the same kind (a document stays a document, a template a
+/// template), and its extension.
+pub fn with_macros(flavor: Flavor) -> (Flavor, &'static str) {
+    match flavor {
+        Flavor::Document | Flavor::MacroDocument => (Flavor::MacroDocument, "docm"),
+        Flavor::Template | Flavor::MacroTemplate => (Flavor::MacroTemplate, "dotm"),
+    }
+}
+
+/// Whether the document holds a macro project (kept from the file it was read from).
+pub fn has_macros(doc: &wordcraft_doc::Document) -> bool {
+    doc.passthrough.get(VBA_PROJECT_PART).is_some_and(|b| !b.is_empty())
 }
 
 /// Write a document with a specific package flavor.

@@ -100,6 +100,20 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         "recipientList" | "newRecipientList" => mailings::open(app, name, params, parent),
         "insertMergeField" | "selectTable" | "findRecipient" | "mergeRecords" | "printRecords" | "ruleIf" | "ruleSkipIf" | "matchFields"
         | "checkErrors" => merge_dialogs::open(app, name, params, parent),
+        // The dialogs that keep their own window: the framework's host doesn't carry their titles
+        // (an add-in's is the add-in's). [`crate::office_dialog::show`] draws the open one.
+        "addIns" => {
+            app.dialog = Some(crate::office_dialog::OfficeDialog::AddIns);
+            Some(crate::office_dialog::id(name))
+        }
+        "vbaMacros" | "visualBasic" | "macroSecurity" | "ribbonButtons" => dialogs_developer::open(name, app).map(|d| {
+            app.dialog = Some(crate::office_dialog::OfficeDialog::Developer(d));
+            crate::office_dialog::id(name)
+        }),
+        "collabShare" => {
+            app.dialog = Some(crate::office_dialog::OfficeDialog::Share(crate::collab_ui::ShareDialog::new(app, false)));
+            Some(crate::office_dialog::id(name))
+        }
         _ => None,
     }
 }
@@ -107,6 +121,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
 pub mod dialogs_bullet;
 pub mod dialogs_chart;
 pub mod dialogs_controls;
+pub mod dialogs_developer;
 pub mod dialogs_insert;
 pub mod dialogs_layout;
 pub mod dialogs_lists;

@@ -130,6 +130,11 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .radio_mark(app.ui.theme == a)
                     .show(ui);
             }
+            // The document chat's panel (also from the title bar's chat button).
+            let mut c = v.chat_pane;
+            if ui.checkbox(&mut c, tl!("Chat")).changed() {
+                let _ = app.run("view.chat", json!({"value": c}));
+            }
         });
     });
     row.group(RibbonGroup::new("view.window", tl!("Window").to_string(), IconId::new("wordcraft.more").into()), |ui| {
