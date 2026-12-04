@@ -16,8 +16,8 @@ mod objects;
 pub(crate) use header_footer::{clear_removed_final_hf_slots, removed_final_hf_slots, saved_copy, set_removed_final_hf_slots, strip_headers};
 use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers};
 pub use items::{
-    DropCapState, default_date_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in, format_date_parts,
-    format_date_parts_in,
+    DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
+    format_date_parts, format_date_parts_in,
 };
 use items::{cover_page, date_time, drop_cap, drop_cap_off, field, page_number, symbol};
 use links::{bookmark, delete_bookmark, link, link_targets};

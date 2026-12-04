@@ -155,8 +155,9 @@ impl<'a> Builder<'a> {
                 _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
             };
             // A mark is set like the character it belongs to, as for `complex`: in small capitals at
-            // that character's size, so the two stay in one shaping run and its cluster is matched
-            // whole.
+            // that character's size, even when the run's font already draws the mark, so the two
+            // stay in one shaping run, can compose or position together, and match their cluster
+            // whole (#7865, #8571).
             let small = match cur {
                 Some(k) if mark => k.small,
                 _ => rc.small_caps && !rc.caps && c.is_lowercase(),

@@ -215,21 +215,48 @@ pub fn substitute_face(doc: &Document, font: &str) -> Option<FaceRef> {
 
 const THEME_FONTS_PASSTHROUGH: &str = "wordcraft:theme.fonts";
 
-/// The East Asian font (`a:ea`) stored for the theme's major or minor font scheme, when the
-/// document's theme names a non-empty one (`craft-docx` keeps them in `wordcraft:theme.fonts`).
+/// The theme's East Asian face, falling back to its per-script font for the settings'
+/// East Asian theme language when the main `a:ea` face is empty.
 fn theme_ea_face(doc: &Document, major: bool) -> Option<&str> {
     let text = std::str::from_utf8(doc.passthrough.get(THEME_FONTS_PASSTHROUGH)?).ok()?;
     let key = if major { "major" } else { "minor" };
-    text.lines().find_map(|line| {
-        let mut parts = line.splitn(4, '\t');
-        let (k, kind, which, face) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        (k == key && kind == "face" && which == "ea" && !face.trim().is_empty()).then_some(face)
+    let find = |kind: &str, which: &str| {
+        text.lines().find_map(|line| {
+            let mut parts = line.splitn(4, '\t');
+            let (k, t, w, face) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            (k == key && t == kind && w == which && !face.trim().is_empty()).then_some(face)
+        })
+    };
+    find("face", "ea").or_else(|| {
+        let settings = craft_xml::parse(doc.passthrough.get("wordcraft:settings.orig")?).ok()?;
+        let lang = settings.child(craft_xml::Local("themeFontLang"))?.attr_local("eastAsia")?;
+        find("script", theme_ea_script(lang)?)
     })
+}
+
+/// The East Asian scripts used by theme font entries. An explicit script takes precedence
+/// over the language's usual script, including Traditional Chinese outside Taiwan/Hong Kong.
+fn theme_ea_script(lang: &str) -> Option<&'static str> {
+    let mut parts = lang.trim().split(['-', '_']);
+    let language = parts.next()?;
+    let rest: Vec<_> = parts.collect();
+    if let Some(script) = rest.iter().find_map(|p| ["Hans", "Hant", "Jpan", "Hang"].into_iter().find(|s| s.eq_ignore_ascii_case(p))) {
+        return Some(script);
+    }
+    if language.eq_ignore_ascii_case("ja") {
+        Some("Jpan")
+    } else if language.eq_ignore_ascii_case("ko") {
+        Some("Hang")
+    } else if language.eq_ignore_ascii_case("zh") {
+        Some(if rest.iter().any(|p| ["TW", "HK", "MO"].iter().any(|r| r.eq_ignore_ascii_case(p))) { "Hant" } else { "Hans" })
+    } else {
+        None
+    }
 }
 
 /// The East Asian font effective for a run (`w:eastAsiaTheme` takes precedence over `w:eastAsia`,
 /// including an inherited `w:eastAsia`). Returns `None` when none is named or the theme slot
-/// points to an East Asian theme font with no single named `a:ea` face.
+/// points to an East Asian theme font with neither a main face nor a matching per-script face.
 pub(super) fn east_asian_font<'a>(doc: &'a Document, rc: &'a ResolvedChar) -> Option<&'a str> {
     use wordcraft_doc::props::ThemeFont;
     match rc.font_ea_theme {

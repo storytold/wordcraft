@@ -67,6 +67,10 @@ impl Rig {
     /// One frame of every window with explicit root and child input events.
     fn frame_events(&mut self, a: &mut WordApp, root: Vec<egui::Event>, child: Vec<egui::Event>) {
         self.kit.root_info(self.info(false));
+        self.frame_after_root_report(a, root, child);
+    }
+
+    fn frame_after_root_report(&mut self, a: &mut WordApp, root: Vec<egui::Event>, child: Vec<egui::Event>) {
         self.kit.child_info(self.info(true));
         if let Some(focused) = self.focused {
             self.kit.focus(focused);
@@ -1023,6 +1027,46 @@ fn every_open_replaces_an_untouched_blank_document_in_its_window() {
         assert_eq!(text(&a), "Second", "{how}: it shows the opened file");
     }
     std::fs::remove_dir_all(second.parent().unwrap()).ok();
+}
+
+/// Open a new document after the focused root reports its geometry. Return the actual opening
+/// request recorded by the simulated native viewport and the configured cascade step.
+fn new_document_builder(inner_rect: Option<egui::Rect>, outer_rect: Option<egui::Rect>) -> (egui::ViewportBuilder, f32) {
+    let mut rig = Rig::new();
+    let mut a = app("First draft");
+    rig.kit.root_info(ViewportInfo { inner_rect, outer_rect, focused: Some(true), ..Default::default() });
+    for _ in 0..3 {
+        rig.frame_after_root_report(&mut a, Vec::new(), Vec::new());
+    }
+    let step = super::StyleCx::with_root(&rig.ctx(), |cx| cx.tokens.size.window.cascade);
+    a.run("file.new", json!({})).unwrap();
+    assert_eq!(a.window_count(), 2);
+    let title = a.window_title();
+    rig.frame_after_root_report(&mut a, Vec::new(), Vec::new());
+    let builder = rig.builders.into_iter().find(|b| b.title.as_ref() == Some(&title)).expect("the new document opened a native window");
+    (builder, step)
+}
+
+#[test]
+fn new_document_cascade_keeps_the_predecessors_client_size_and_outer_origin() {
+    let origin = egui::pos2(50.0, 70.0);
+    let client = egui::vec2(800.0, 600.0);
+    for (inset, frame) in [(egui::Vec2::ZERO, egui::Vec2::ZERO), (egui::vec2(8.0, 30.0), egui::vec2(16.0, 38.0))] {
+        let outer = egui::Rect::from_min_size(origin, client + frame);
+        let inner = egui::Rect::from_min_size(origin + inset, client);
+        let (builder, step) = new_document_builder(Some(inner), Some(outer));
+        assert_eq!(builder.inner_size, Some(client), "client size with frame {frame:?}");
+        assert_eq!(builder.position, Some(origin + egui::Vec2::splat(step)), "cascade uses the outer origin");
+    }
+}
+
+#[test]
+fn new_document_cascade_without_predecessor_geometry_uses_default_placement() {
+    let rect = egui::Rect::from_min_size(egui::pos2(50.0, 70.0), egui::vec2(800.0, 600.0));
+    for (inner, outer) in [(Some(rect), None), (None, Some(rect))] {
+        let (builder, _) = new_document_builder(inner, outer);
+        assert_eq!(builder.position, None, "the platform picks the initial position without a usable predecessor");
+    }
 }
 
 /// #3634: a NUL in the document title never reaches an OS window title (X11 and Wayland panic on

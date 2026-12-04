@@ -311,7 +311,7 @@ fn comment_range_at_caret_needs_the_caret_inside_the_range() {
     assert_eq!(super::comment_range_at_caret(&s), Some(id), "inside the commented text");
     s.run("select.text", &json!({"text": "three"})).unwrap();
     assert_eq!(super::comment_range_at_caret(&s), None, "elsewhere in the paragraph");
-    assert_eq!(super::comment_at_caret(&s), Some(id), "the older lookup still falls back to the paragraph's comment");
+    assert_eq!(super::comments::comment_at_caret(&s), Some(id), "the older lookup still falls back to the paragraph's comment");
 }
 
 fn glyph_text(d: &[Draw]) -> String {
@@ -489,6 +489,81 @@ fn deletions_outside_the_body_stay_inline_when_revisions_go_in_balloons() {
     // Its balloon is the only one: the notes' and text box's objects sit before "zeta".
     let at = s.doc.para(StoryRef::Body, &Path::top(0)).and_then(|p| p.text.find("zeta")).unwrap();
     assert_eq!(deletion_balloons(&s), vec![DeletionBalloon { at: Pos::body(0, at), author: "Ana".into(), text: "zeta".into() }]);
+}
+
+fn assert_revision_arrow_stops(s: &mut Session, story: wordcraft_doc::StoryRef, from: [usize; 2], to: [usize; 2]) {
+    use wordcraft_doc::{Path, Pos};
+
+    let pos = |off| Pos::new(story, Path::top(0), off);
+    for (key, start, end) in [("Right", from[0], to[0]), ("Left", from[1], to[1])] {
+        let cmd = s.registry.by_shortcut(key).unwrap().id;
+        for extend in [false, true] {
+            s.run("caret.set", &json!({"pos": pos(start)})).unwrap();
+            s.run(cmd, &json!({"extend": extend})).unwrap();
+            assert_eq!(s.sel.focus, pos(end), "{key}, Shift {extend}, from {start}");
+            assert_eq!(s.sel.anchor, pos(if extend { start } else { end }));
+        }
+    }
+}
+
+#[test]
+fn horizontal_arrows_follow_revision_balloon_visibility_by_story() {
+    use wordcraft_doc::{Path, Pos, StoryRef};
+
+    let mut s = Session::new(Document::from_text("AQRSZ"));
+    let id = s.run("insert.header", &json!({"text": "ABCDZ"})).unwrap()["story"].as_u64().unwrap() as u32;
+    let header = StoryRef::Part(id);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    for story in [StoryRef::Body, header] {
+        let at = |off| Pos::new(story, Path::top(0), off);
+        s.run("select.range", &json!({"anchor": at(1), "focus": at(4)})).unwrap();
+        s.run("text.delete", &json!({})).unwrap();
+        assert!(s.doc.para_at(&at(1)).unwrap().props_of_char(1).del.is_some());
+    }
+
+    s.run("review.trackingOptions", &json!({"balloons": "revisions"})).unwrap();
+    assert!(s.revisions_in_balloons());
+    assert_revision_arrow_stops(&mut s, StoryRef::Body, [1, 4], [5, 0]);
+    assert_revision_arrow_stops(&mut s, header, [1, 4], [2, 3]);
+
+    s.run("view.commentsPane", &json!({"value": true})).unwrap();
+    assert!(!s.revisions_in_balloons());
+    assert_revision_arrow_stops(&mut s, StoryRef::Body, [1, 4], [2, 3]);
+
+    s.run("review.trackingOptions", &json!({"balloons": "inline"})).unwrap();
+    s.run("view.commentsPane", &json!({"value": false})).unwrap();
+    assert_revision_arrow_stops(&mut s, StoryRef::Body, [1, 4], [2, 3]);
+
+    s.run("review.markup", &json!({"value": "noMarkup"})).unwrap();
+    for story in [StoryRef::Body, header] {
+        assert_revision_arrow_stops(&mut s, story, [1, 4], [5, 0]);
+    }
+}
+
+#[test]
+fn horizontal_arrows_distinguish_hidden_deletions_from_hidden_move_sources() {
+    use wordcraft_doc::{Pos, Revision, RevisionKind, StoryRef};
+
+    let mut doc = Document::from_text("AxyuvZuv");
+    let deletion = Revision::new(RevisionKind::Delete, "Author", "");
+    let source = Revision { move_name: Some("Move1".into()), ..deletion.clone() };
+    let destination = Revision { kind: RevisionKind::Insert, ..source.clone() };
+    doc.revisions.extend([deletion, source, destination]);
+    doc.format_range(&Pos::body(0, 1), &Pos::body(0, 3), &|c| c.del = Some(0)).unwrap();
+    doc.format_range(&Pos::body(0, 3), &Pos::body(0, 5), &|c| c.del = Some(1)).unwrap();
+    doc.format_range(&Pos::body(0, 6), &Pos::body(0, 8), &|c| c.ins = Some(2)).unwrap();
+    let mut s = Session::new(doc);
+
+    for (delete_mark, move_from_mark, expected) in [
+        ("strikethrough", "strikethrough", [2, 4]),
+        ("hidden", "strikethrough", [4, 4]),
+        ("strikethrough", "hidden", [2, 2]),
+        ("hidden", "hidden", [6, 0]),
+    ] {
+        s.run("review.trackingOptions", &json!({"balloons": "inline", "deleteMark": delete_mark, "moveFromMark": move_from_mark})).unwrap();
+        assert_revision_arrow_stops(&mut s, StoryRef::Body, [1, 5], expected);
+    }
 }
 
 fn body_para(s: &Session) -> &wordcraft_doc::Paragraph {
@@ -923,6 +998,71 @@ fn deleting_a_comment_deletes_replies_to_replies() {
     assert_eq!(s.doc.comments.keys().map(|k| u64::from(*k)).collect::<Vec<_>>(), vec![root, reply, nested]);
     assert_eq!(parts(&s), before);
     assert_eq!(anchors(&s).len(), 2);
+}
+
+/// Resolving from the root, the caret or a nested reply changes the whole discussion in one
+/// undo step. Reopening is also thread-wide, and unrelated discussions stay untouched.
+#[test]
+fn resolving_a_comment_changes_its_whole_thread() {
+    let mut s = Session::new(Document::from_text("first second"));
+    s.run("select.text", &json!({"text": "first"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+    let nested = s.run("review.reply", &json!({"id": reply, "text": "nested"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.reply", &json!({"id": root, "text": "sibling"})).unwrap();
+    s.run("select.text", &json!({"text": "second"})).unwrap();
+    let other = s.run("review.newComment", &json!({"text": "other"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.run("select.text", &json!({"text": "first"})).unwrap();
+    let before = s.doc.comments.clone();
+    let body = s.doc.body.clone();
+    let parts = s.doc.parts.clone();
+    let depth = s.undo_depth();
+    let mut resolved = before.clone();
+    for (id, c) in &mut resolved {
+        c.resolved = *id != other;
+    }
+
+    for params in [json!({"id": root, "value": true}), json!({}), json!({"id": nested})] {
+        s.run("review.resolveComment", &params).unwrap();
+        assert_eq!(s.doc.comments, resolved, "{params}: all replies resolve, not the other discussion");
+        assert_eq!(s.undo_depth(), depth + 1, "one undo step for the whole thread");
+        s.run("review.resolveComment", &json!({"id": reply, "value": true})).unwrap();
+        assert_eq!(s.undo_depth(), depth + 1, "resolving an already resolved thread adds no step");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.comments, before, "one undo restores every comment");
+        s.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc.comments, resolved);
+        s.run("review.resolveComment", &json!({"id": nested})).unwrap();
+        assert_eq!(s.doc.comments, before, "toggling a reply reopens the whole thread");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.comments, resolved);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.comments, before);
+    }
+    assert_eq!(s.doc.body, body, "resolution leaves the body and anchors alone");
+    assert_eq!(s.doc.parts, parts, "resolution leaves the comments' text alone");
+}
+
+/// Imported comments can have mixed resolved flags, missing parents or a parent cycle. A
+/// thread operation reconciles the connected comments without following a missing parent.
+#[test]
+fn resolving_a_comment_handles_mixed_state_and_broken_parent_links() {
+    use wordcraft_doc::Comment;
+    for parent in [None, Some(99), Some(2)] {
+        let mut doc = Document::new();
+        doc.comments.insert(0, Comment { resolved: true, parent, ..Default::default() });
+        doc.comments.insert(1, Comment { parent: Some(0), ..Default::default() });
+        doc.comments.insert(2, Comment { parent: Some(1), ..Default::default() });
+        doc.comments.insert(3, Comment { parent: Some(99), ..Default::default() });
+        let mut s = Session::new(doc);
+        s.run("review.resolveComment", &json!({"id": 2})).unwrap();
+        assert!(
+            s.doc.comments.iter().all(|(id, c)| c.resolved == (*id != 3)),
+            "a reply's Resolve action must not reopen its resolved parent: {parent:?}"
+        );
+        s.run("review.resolveComment", &json!({"id": 1, "value": false})).unwrap();
+        assert!(s.doc.comments.values().all(|c| !c.resolved), "{parent:?}");
+    }
 }
 
 /// A parent cycle (possible in a hostile file) doesn't hang Delete; both comments go.

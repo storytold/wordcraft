@@ -1563,6 +1563,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    report_unknown_story_reachability(pkg, acc);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
         acc.note(
@@ -2280,12 +2281,12 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
 }
 
 /// Classify the story parts from their effective content type and the relationships that reach
-/// them, never from their file names or folder. A comments part stored under an unusual name is
-/// still found when a comments relationship or the comments content type names it.
+/// them, never from their file names or folder. Only parts reachable from the package root
+/// receive roles; declarations in orphan relationship sources cannot establish consumption.
 fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
+        collections: "field.content_types*1,field.entries*1,field.reachable*2,field.rels*2,lookup.canonical_entry*1,type.HashMap*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2296,12 +2297,15 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     if let Resolution::One(main) = &pkg.main {
         roles.insert(main.to_ascii_lowercase(), scan::PartRole::Main);
     }
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in pkg.entries.iter().filter(|e| !e.is_dir && pkg.reachable.contains(&e.name.to_ascii_lowercase())) {
         if let Some(role) = content_type_role(pkg.content_types.of(&e.name)) {
             roles.entry(e.name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
         }
     }
     for rp in &pkg.rels {
+        if rels_owner_name(&rp.name).is_some_and(|owner| !pkg.reachable.contains(&owner)) {
+            continue;
+        }
         for r in &rp.rels {
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
@@ -2311,6 +2315,28 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
         }
     }
     roles
+}
+
+/// Do not silently skip candidate stories when their relationship paths may be unread.
+fn report_unknown_story_reachability(pkg: &Package, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*1,field.entries*1,field.reachable*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if ownership_discovery_complete(pkg) {
+        return;
+    }
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        if !pkg.reachable.contains(&e.name.to_ascii_lowercase()) && content_type_role(pkg.content_types.of(&e.name)).is_some() {
+            acc.note(format!("story reachability for {} is unknown; story-scoped checks were not performed for this part", e.name));
+            acc.set_incomplete();
+        }
+    }
 }
 
 /// Classify a part role from its declared content type.
@@ -3975,7 +4001,7 @@ fn report_dups_values(acc: &mut Acc, values: &[DecimalId], part: &str, what: &st
 fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.entries*4,type.HashSet*3,type.Observed*3";
+        collections: "access.into_complete_set*3,access.missing*4,access.prefix*1,field.comment_para_ids*2,field.content_types*1,field.entries*4,type.HashSet*3,type.Observed*3";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -4020,11 +4046,17 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 && if selected {
                     contributes(&e.name)
                 } else {
-                    roles.get(&e.name.to_ascii_lowercase()).is_some_and(|r| r.is_comments())
-                        && (contributes(&e.name) || unresolved_fallback_contributor(owner_map, i, &e.name))
+                    // A comments part without a story role is unreachable: its paragraphs were never read,
+                    // so it cannot supply or rule out a paragraph.
+                    (match roles.get(&e.name.to_ascii_lowercase()) {
+                        Some(role) => role.is_comments(),
+                        None => content_type_role(pkg.content_types.of(&e.name)).is_some_and(|r| r.is_comments()),
+                    }) && (contributes(&e.name) || unresolved_fallback_contributor(owner_map, i, &e.name))
                 }
         }) {
+            let entry_role = roles.get(&entry.name.to_ascii_lowercase()).copied();
             if (!selected && unresolved_fallback_contributor(owner_map, i, &entry.name))
+                || (!selected && entry_role.is_none())
                 || !xml.category_complete(&entry.name, |f| &f.comment_para_ids)
             {
                 comments_complete = false;
@@ -8467,7 +8499,7 @@ mod budget_tests {
             ("[Content_Types].xml", ct.into_bytes()),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", doc),
-            ("word/_rels/document.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rsettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings3.xml"/></Relationships>"#.to_vec()),
+            ("word/_rels/document.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rsettings1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/><Relationship Id="rsettings2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings2.xml"/><Relationship Id="rsettings3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings3.xml"/></Relationships>"#.to_vec()),
             ("word/settings.xml", listing(1, 2)),
             ("word/settings2.xml", listing(3, 4)),
             ("word/settings3.xml", listing(5, 6)),
@@ -9209,7 +9241,7 @@ mod budget_tests {
             ("[Content_Types].xml", content_types_with_override("word/comments.xml", package::COMMENTS_CONTENT_TYPE)),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
-            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/>"#))),
             ("word/comments.xml", comments),
         ]);
         let report = validate_bytes_limited(&zip, Limits { notes: 1, ..Limits::default() });
@@ -9250,7 +9282,12 @@ mod budget_tests {
             ),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
-            ("word/_rels/document.xml.rels", doc_rels()),
+            (
+                "word/_rels/document.xml.rels",
+                rels(&format!(
+                    r#"<Relationship Id="rA" Type="{NS_R}/comments" Target="commentsA.xml"/><Relationship Id="rB" Type="{NS_R}/comments" Target="commentsB.xml"/>"#
+                )),
+            ),
             ("word/commentsA.xml", comments_a),
             ("word/commentsB.xml", comments_b),
         ]);
@@ -9797,7 +9834,9 @@ mod round5_completeness_tests {
         } else {
             &[1, 2, 4, 3]
         };
-        let gloss_rels = rel("comments", "comments.xml") + &rel("commentsExtended", "gloss-ext.xml");
+        // gloss-comments.xml is reached through a generic relationship, so it is reachable and keeps
+        // its content-type role without becoming the glossary's selected comments target.
+        let gloss_rels = rel("comments", "comments.xml") + &rel("commentsExtended", "gloss-ext.xml") + &rel("aFChunk", "gloss-comments.xml");
         package(
             vec![
                 (
