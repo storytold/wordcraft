@@ -36,9 +36,11 @@ USAGE:
                                               page can't be drawn or a picture is missing or undecodable
                                               (report on stderr, as for convert --strict)
   wordcraft-cli run [--file F | --template T] [--script FILE|-] [--cmd 'id={json}' …]
-                    [--save OUT] [--page N] [--scale S] [--print] [--author NAME]
+                    [--save OUT …] [--page N] [--scale S] [--print] [--author NAME]
                                               run commands headlessly, then save (--author names
                                               who tracked changes and comments are by).
+                                              Repeat --save OUT to write multiple outputs in order,
+                                              after any outputs from --script.
                                               PNG saves use --page (1-based, default 1) and --scale (default 2).
                                               --script runs a JSON file (- is stdin) first:
                                               {\"file\"?, \"template\"?, \"commands\": [{\"command\": id,
@@ -561,6 +563,17 @@ fn run_source_paths(rest: &[String], script: Option<&script::Script>) -> (Option
     (from_file, from_template)
 }
 
+/// Show a successful command's result, or its warning when results aren't printed.
+fn report_run_result(id: &str, result: &Value, print: bool) -> Result<(), Failure> {
+    if print {
+        return write_stdout(|o| writeln!(o, "{id}: {result}"));
+    }
+    if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+        let _ = writeln!(std::io::stderr().lock(), "wordcraft-cli: warning: {}", escape_text(warning, false));
+    }
+    Ok(())
+}
+
 /// Run the subcommand named by `args` (the command line after the program name). Files named
 /// there are opened by their real names, which may not be valid Unicode.
 fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
@@ -632,6 +645,13 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 }
             }
             validate_options("run", &rest, RUN_OPTIONS)?;
+            let mut cli_outputs = Vec::new();
+            for (i, arg) in rest.iter().enumerate() {
+                if arg == "--save" {
+                    let path = rest.get(i + 1).filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or("run: --save requires a path")?;
+                    cli_outputs.push(path.clone());
+                }
+            }
             let page = parse_page_arg("run", &rest)?;
             let scale = parse_scale_arg("run", &rest)?;
             let password = password_from(&rest)?;
@@ -657,9 +677,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             let print = rest.iter().any(|a| a == "--print");
             for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
                 let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
-                if print {
-                    write_stdout(|o| writeln!(o, "{id}: {r}"))?;
-                }
+                report_run_result(id, &r, print)?;
             }
             let mut i = 0;
             while i < rest.len() {
@@ -672,15 +690,13 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                         None => (spec.clone(), json!({})),
                     };
                     let r = s.run(&id, &params).map_err(|e| engine_error(format!("{id}: {e}")))?;
-                    if print {
-                        write_stdout(|o| writeln!(o, "{id}: {r}"))?;
-                    }
+                    report_run_result(&id, &r, print)?;
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
-            let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(arg_value(&rest, "--save")).collect();
+            let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(cli_outputs).collect();
             // Check every output can be made before writing any, so a bad one leaves no half-done job.
             for out in &outputs {
                 let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
@@ -1048,10 +1064,16 @@ fn launcher_profile_flag(args: &[OsString]) -> bool {
 }
 
 fn main() -> ExitCode {
+    wordcraft_engine::malloc_tuning::apply();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if launcher_profile_flag(&args) {
         eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
         return ExitCode::from(2);
+    }
+    // The engine logs this, but the command line installs no logger, and it is where a
+    // reproducible build runs.
+    if let Some(problem) = wordcraft_engine::cmd::source_date_epoch_problem() {
+        eprintln!("wordcraft-cli: warning: {problem}");
     }
     // Language packs installed in the suite's font store are used; `proof.installPack` installs
     // only while the person has turned downloading on in the app.
