@@ -48,6 +48,13 @@ fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::
         return Ok(false);
     }
     s.doc.remove_block(story, path)?;
+    // Selection ends in the removed paragraph go to the end of the one before it;
+    // clamping later would keep their offsets in that paragraph's text (#8500).
+    for end in [&mut s.sel.anchor, &mut s.sel.focus] {
+        if end.story == story && end.path == *path {
+            *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
+        }
+    }
     Ok(true)
 }
 

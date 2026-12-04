@@ -306,6 +306,7 @@ impl<'a> Shaped<'a> {
             big.font = f.clone();
             big.font_cs = f.clone();
             big.font_ea = Some(f.clone());
+            big.font_ea_theme = None;
         }
         let before = self.b.clusters.len();
         self.b.shape(first, 0, &Arc::new(big), None);
@@ -663,6 +664,22 @@ fn shown_text(cx: &Cx) -> Option<String> {
     Some(shown)
 }
 
+/// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
+/// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
+/// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
+fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
+    if !wanted || cx.p.text.is_ascii() {
+        return Vec::new();
+    }
+    cx.p.run_ranges()
+        .map(|(range, props)| {
+            let rc = cx.res.char(props);
+            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
+            (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
+        })
+        .collect()
+}
+
 /// Lay out one paragraph.
 pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     #[cfg(test)]
@@ -698,7 +715,12 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
         Vec::new()
     } else {
-        auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn)
+        let ea = installed_east_asian_fonts(&cx, rp.auto_space_de || rp.auto_space_dn);
+        // Runs come in order, so their ends rise: the run holding `at` is a binary search away.
+        let ea_lacks = |at: usize, c: char| {
+            ea.get(ea.partition_point(|(end, _)| *end <= at)).and_then(|(_, face)| *face).is_some_and(|f: wordcraft_fonts::FaceRef| !f.covers(c))
+        };
+        auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn, ea_lacks)
     };
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());

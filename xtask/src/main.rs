@@ -21,7 +21,7 @@ usage: cargo xtask <command>
 commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
   layers          enforce the crate dependency layering (docs/architecture.md, Layers)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (one call)
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and their wasm-safe test targets
   test            workspace tests (cargo nextest when installed, else cargo test), the interface
                   audit with its missing-translation report, then doctests
   i18n-report     the interface audit: fails on text that skips the catalog, and prints the
@@ -155,9 +155,18 @@ fn wasm_set() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// One `cargo check` for the whole set: each crate is checked once, and
-/// `--keep-going` still reports every failing crate. Features unify across the
-/// set, so each crate is checked with the union of the features the set enables.
+/// Crates in `wasm_set()` whose test targets still rely on native-only APIs or
+/// dev-dependencies (`proptest` -> `wait-timeout`, `rayon`, `egui_kittest`, `load_system_fonts`).
+const WASM_TEST_EXCLUDED: &[&str] = &["doc", "docx", "fonts", "formats", "ui-egui", "validate", "zotero"];
+
+fn wasm_test_set(set: &[String]) -> Vec<String> {
+    set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
+}
+
+/// Checks the wasm-safe crates for `wasm32-unknown-unknown` (first all library
+/// targets together so features unify across the set, then `--tests` for the
+/// subset whose test targets compile on wasm32). `--keep-going` still reports
+/// every failing crate.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
     if set.is_empty() {
@@ -169,7 +178,16 @@ fn cmd_wasm() -> Result<(), String> {
         c.args(["-p", pkg]);
     }
     run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going -p {}", set.join(" -p ")))?;
-    println!("\nwasm32-unknown-unknown check: ok ({} crates: {})", set.len(), set.join(", "));
+    let test_set = wasm_test_set(&set);
+    if !test_set.is_empty() {
+        let mut t = cargo();
+        t.args(["check", "--target", "wasm32-unknown-unknown", "--tests", "--keep-going"]);
+        for pkg in &test_set {
+            t.args(["-p", pkg]);
+        }
+        run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
+    }
+    println!("\nwasm32-unknown-unknown check: ok ({} crates, {} test targets: {})", set.len(), test_set.len(), set.join(", "));
     Ok(())
 }
 
