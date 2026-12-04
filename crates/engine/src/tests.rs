@@ -16354,3 +16354,41 @@ fn open_and_save_report_format_conversion_errors() {
         }
     });
 }
+
+/// Word's Alt+Home, Alt+End, Alt+PageUp and Alt+PageDown: the caret goes to the first or last cell of its row or column
+/// and stays in that row or column; outside a table it stays put.
+#[test]
+fn table_keys_reach_the_ends_of_the_row_and_column() {
+    let mut plain = s();
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 3, "cols": 4}));
+    let (tpath, _, _) = s.sel.focus.path.cell().expect("the caret is in the new table");
+    let at = |s: &mut Session, r: u32, c: u32| {
+        let mut path = tpath.0.clone();
+        path.extend([r, c, 0]);
+        run(s, "caret.set", json!({"pos": {"story": "body", "path": path, "off": 0}}));
+    };
+    let cell = |s: &Session| s.sel.focus.path.cell().map(|(_, r, c)| (r, c)).expect("still in the table");
+    for (id, check) in [
+        ("caret.rowFirstCell", (|(r, c)| r == 1 && c == 0) as fn((usize, usize)) -> bool),
+        ("caret.rowLastCell", |(r, c)| r == 1 && c == 3),
+        ("caret.columnFirstCell", |(r, c)| r == 0 && c == 2),
+        ("caret.columnLastCell", |(r, c)| r == 2 && c == 2),
+    ] {
+        at(&mut s, 1, 2);
+        run(&mut s, id, json!({}));
+        assert!(check(cell(&s)), "{id} from row 1, column 2 went to {:?}", cell(&s));
+        assert!(s.sel.is_collapsed(), "{id} moves the caret");
+    }
+    at(&mut s, 1, 2);
+    run(&mut s, "caret.rowLastCell", json!({"extend": true}));
+    assert!(!s.sel.is_collapsed(), "with extend the move selects");
+
+    let before = plain.sel.clone();
+    run(&mut plain, "caret.rowLastCell", json!({}));
+    assert_eq!(plain.sel, before, "outside a table nothing moves");
+    if !cfg!(target_os = "macos") {
+        assert_eq!(id("Alt+Home"), Some("caret.rowFirstCell"));
+        assert_eq!(id("Alt+PageDown"), Some("caret.columnLastCell"));
+    }
+}

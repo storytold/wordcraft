@@ -511,6 +511,10 @@ Editing|Navigation|Document Start|caret.docStart
 Editing|Navigation|Document End|caret.docEnd
 Editing|Navigation|Page Up|caret.pageUp
 Editing|Navigation|Page Down|caret.pageDown
+Editing|Navigation|First Cell in Row|caret.rowFirstCell
+Editing|Navigation|Last Cell in Row|caret.rowLastCell
+Editing|Navigation|First Cell in Column|caret.columnFirstCell
+Editing|Navigation|Last Cell in Column|caret.columnLastCell
 Editing|Navigation|Go Back|edit.goBack
 Editing|Selection|Select Word|select.word
 Editing|Selection|Select Sentence|select.sentence
