@@ -61,17 +61,17 @@ fn add_ins_bring_ribbon_tabs_groups_and_menu_items() {
     let mut a = app();
     a.run("ui.tab", json!({"tab": "Tidy"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(h.state().ui.tab, "Tidy", "the add-in's own tab is a tab");
     assert!(h.query_by_label("Tidy Up").is_some(), "its large button");
     assert!(h.query_by_label("Count").is_some(), "its small button");
     h.state_mut().run("ui.tab", json!({"tab": "Review"})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.query_by_label("Count Here").is_some(), "a group at the end of a built-in tab");
     // A tab of the user's own with the add-in's tab name is one tab: its groups, then the add-in's.
     h.state_mut().run("tools.customizeRibbon", json!({"newTab": {"name": "Tidy"}})).unwrap();
     h.state_mut().run("ui.tab", json!({"tab": "Tidy"})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.state().session.ribbon.tabs().iter().any(|t| t.name == "Tidy" && t.custom));
     assert!(h.query_by_label("Tidy Up").is_some(), "the add-in's buttons on the user's tab");
     h.state_mut().run("tools.customizeRibbon", json!({"reset": "ribbon"})).unwrap();
@@ -82,7 +82,7 @@ fn add_ins_bring_ribbon_tabs_groups_and_menu_items() {
     assert_eq!(labels(true, false), ["Tidy Up", "Count Cells"]);
     // Turned off, all of it goes.
     wordcraft_plugin::set_enabled(ID, false).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.query_by_label("Count Here").is_none());
     assert!(labels(true, true).is_empty());
     assert!(wordcraft_ui_egui::plugin_ui::extra_tabs().is_empty());
@@ -100,28 +100,28 @@ fn options_lists_add_ins_turns_them_off_and_on_and_asks_before_installing() {
     assert!(h.query_by_label("UI Test Add-in 1.0").is_some(), "the add-in's card");
     assert!(h.query_by_label("Documentation").is_some(), "a link to its web page");
     h.get_by_label("Deactivate").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(!wordcraft_plugin::get(ID).unwrap().enabled());
     assert_eq!(h.state().session.prefs.disabled_plugins, [ID.to_string()], "remembered for the next start");
     h.get_by_label("Activate").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(wordcraft_plugin::get(ID).unwrap().enabled());
     assert!(h.state().session.prefs.disabled_plugins.is_empty());
 
     // Installing: a bad address is an error; a good one asks first and Cancel stops there.
     h.state_mut().plugin_install.url = "https://gitlab.com/acme/tools".into();
-    h.run_steps(2);
+    h.app_steps(2);
     h.get_by_label("Install").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(matches!(h.state().plugin_install.outcome, Some(Err(_))));
     h.state_mut().plugin_install.url = "acme/tools".into();
-    h.run_steps(2);
+    h.app_steps(2);
     h.get_by_label("Install").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert_eq!(h.state().plugin_install.confirming.as_deref(), Some("github.com/acme/tools"));
     assert!(h.query_by_label("Install and run github.com/acme/tools?").is_some());
     h.get_by_label("Cancel").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.state().plugin_install.confirming.is_none());
     assert!(!h.state().plugin_install.busy(), "nothing was downloaded");
     wordcraft_plugin::unload(ID);
@@ -135,7 +135,7 @@ fn the_add_ins_dialog_lists_commands_and_unloads() {
     // What Insert › Add-ins › Get Add-ins and Developer › Add-ins run.
     a.run("ui.dialog", json!({"name": "addIns"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(h.state().dialog.as_ref().map(|d| d.name()), Some("addIns"));
     assert!(h.query_by_label("UI Test Add-in 1.0").is_some());
     assert!(h.query_by_label("Tidy Up").is_some(), "a button per command");
@@ -165,24 +165,24 @@ fn a_macro_add_in_brings_the_code_group_and_the_macros_bar() {
     let mut a = WordApp::new(Session::new(doc), Services::default());
     a.run("ui.tab", json!({"tab": "Developer"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.app_steps(4);
     // A document with macros opens with them off, and the bar says so until Enable Content.
     assert!(h.query_by_label("Enable Content").is_some(), "the macros bar");
     h.get_by_label("Enable Content").click();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.state().session.macros_enabled);
     assert!(h.query_by_label("Enable Content").is_none());
     // Developer › Code (its buttons open these dialogs: ribbon buttons are painted, not labelled).
     assert!(wordcraft_ui_egui::dialogs_developer::visible());
     h.state_mut().run("ui.dialog", json!({"name": "macroSecurity"})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     h.get_by_label("Disable all macros").click();
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(h.state().session.prefs.macro_security, "disable");
     // The Macros dialog says why the add-in can't start instead of hanging.
     h.state_mut().dialog = None;
     h.state_mut().run("ui.dialog", json!({"name": "vbaMacros"})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.query_by_label("Macro name:").is_some());
     assert!(h.query_by_label("Add to Ribbon…").is_some(), "a macro goes on the ribbon from here");
     wordcraft_plugin::unload("t.ui-vba");
@@ -249,9 +249,9 @@ fn an_office_add_ins_task_pane_reads_and_writes_the_document() {
     let web = FakeWeb::default();
     let services = Services { office: Some(Box::new(web.clone())), ..Default::default() };
     let mut h = harness(WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello")), services));
-    h.run_steps(2);
+    h.app_steps(2);
     h.state_mut().run("plugins.run", json!({"plugin": id, "command": "taskpane"})).unwrap();
-    h.run_steps(3);
+    h.app_steps(3);
     let key = web.0.lock().unwrap().shown.first().cloned().map(|(k, url)| {
         assert_eq!(url, "https://tests.example/pane.html");
         k
@@ -263,7 +263,7 @@ fn an_office_add_ins_task_pane_reads_and_writes_the_document() {
         {"op": "load", "path": [{"p": "document"}, {"p": "body"}], "props": ["text"]}
     ]});
     web.0.lock().unwrap().inbox.push((key.clone(), msg.to_string()));
-    h.run_steps(2);
+    h.app_steps(2);
     let (to, reply) = web.0.lock().unwrap().replies.last().cloned().unwrap();
     assert_eq!(to, key);
     let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
@@ -272,13 +272,13 @@ fn an_office_add_ins_task_pane_reads_and_writes_the_document() {
     // A failing sync answers its error and changes nothing.
     let bad = json!({"id": 8, "actions": [{"op": "load", "path": [{"p": "nowhere"}], "props": ["text"]}]});
     web.0.lock().unwrap().inbox.push((key.clone(), bad.to_string()));
-    h.run_steps(2);
+    h.app_steps(2);
     let (_, reply) = web.0.lock().unwrap().replies.last().cloned().unwrap();
     let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!((reply["id"].clone(), reply["error"]["code"].clone()), (json!(8), json!("InvalidArgument")), "{reply}");
     // The File tab hides the page (a native web view would cover it).
     h.state_mut().ui.backstage = true;
-    h.run_steps(2);
+    h.app_steps(2);
     assert!(web.0.lock().unwrap().hidden.contains(&key));
     wordcraft_plugin::unload(&id);
 }
@@ -306,37 +306,37 @@ fn a_documents_ribbon_buttons_show_on_their_tabs_and_run_their_macros() {
     let mut a = WordApp::new(Session::new(doc), Services::default());
     a.run("ui.tab", json!({"tab": "References"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.app_steps(4);
     // On References, after its own groups.
     assert!(h.query_by_label("Hello").is_some(), "the document's button on References");
     assert!(h.query_by_label("Go").is_none());
     // Its own tab joins the tab row.
     h.state_mut().run("ui.tab", json!({"tab": "Tools"})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(h.state().ui.tab, "Tools");
     h.get_by_label("Go").click();
-    h.run_steps(4);
+    h.app_steps(4);
     // Macros start disabled: the click says so instead of running.
     let said = h.state().status_text().unwrap_or_default();
     assert!(said.contains("disabled"), "{said}");
     // Developer › Ribbon Buttons (as the Macros window's Add to Ribbon opens it) adds one more,
     // saved in the document.
     h.state_mut().run("ui.dialog", json!({"name": "ribbonButtons", "macro": "Module1.Report"})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(h.state().dialog.as_ref().map(|d| d.name()), Some("ribbonButtons"));
     assert!(h.query_by_label("Tools › Letters › Go").is_some(), "the document's buttons are listed");
     h.get_by_label("Add").click();
-    h.run_steps(4);
+    h.app_steps(4);
     let ribbon = h.state().session.doc.ribbon.clone().unwrap();
     let added = ribbon.tabs.iter().find(|t| t.label == "Macros").and_then(|t| t.groups.first()).and_then(|g| g.buttons.first()).cloned();
     assert_eq!(added.map(|b| (b.label, b.on_action, b.image)), Some(("Report".into(), "Module1.Report".into(), Some("MacroPlay".into()))));
     // Its tab joins the tab row: open it and the button is there; undo takes it away.
     h.state_mut().dialog = None;
     h.state_mut().run("ui.tab", json!({"tab": "Macros"})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.query_by_label("Report").is_some());
     h.state_mut().run("edit.undo", json!({})).unwrap();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.query_by_label("Report").is_none());
 }
 
@@ -363,7 +363,7 @@ fn blocked_add_ins_say_why_and_offer_to_install_what_they_need() {
     assert!(h.query_by_label("Blocked · t.ui-reports").is_some());
     assert!(h.query_by_label("Needs craft-vba, which isn't installed").is_some());
     h.get_by_label("Install Missing").click();
-    h.run_steps(3);
+    h.app_steps(3);
     let offer = h.state().plugin_install.offer.as_ref().expect("Install Missing offers the missing add-ins");
     assert_eq!(offer.plugin, "t.ui-reports");
     let ticked: Vec<(&str, bool)> = offer.items.iter().map(|(m, on)| (m.id.as_str(), *on)).collect();
@@ -371,7 +371,7 @@ fn blocked_add_ins_say_why_and_offer_to_install_what_they_need() {
     assert!(h.query_by_label("Reports needs craft-vba ^0.1.4 (Runs the report macros). Install it too?").is_some());
     assert!(h.query_by_label("Reports can use craft-collab *. Install it too?").is_some());
     h.get_by_label("Not Now").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.state().plugin_install.offer.is_none());
 
     // Once the required add-in is there, the add-in unblocks; turning that one off asks first.
@@ -379,16 +379,16 @@ fn blocked_add_ins_say_why_and_offer_to_install_what_they_need() {
         wordcraft_plugin::Manifest::parse(r#"{"id": "t.ui-vba", "name": "craft-vba", "version": "0.1.5", "run": {"command": "./not-started"}}"#)
             .unwrap();
     wordcraft_plugin::add(vba, std::env::temp_dir());
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.query_by_label("Install Missing").is_none());
     assert_eq!(wordcraft_ui_egui::plugin_ui::groups("Review").len(), 1, "unblocked without a restart");
     let deactivate = h.query_all_by_label("Deactivate").last().expect("the second card's button");
     deactivate.click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.query_by_label("Reports needs craft-vba. Turn both off?").is_some());
     assert!(wordcraft_plugin::get("t.ui-vba").unwrap().enabled(), "nothing is turned off before the answer");
     h.get_by_label("Turn Both Off").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(!wordcraft_plugin::get("t.ui-vba").unwrap().enabled());
     assert!(!wordcraft_plugin::get("t.ui-reports").unwrap().enabled());
     wordcraft_plugin::unload("t.ui-reports");
@@ -423,10 +423,10 @@ fn function_commands_run_in_their_page_and_are_given_up_on_if_they_never_complet
     let web = FakeWeb::default();
     let services = Services { office: Some(Box::new(web.clone())), ..Default::default() };
     let mut h = harness(WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello")), services));
-    h.run_steps(2);
+    h.app_steps(2);
     let run = |h: &mut Harness<'_, WordApp>| {
         h.state_mut().run("plugins.run", json!({"plugin": id, "command": "T.Run"})).unwrap();
-        h.run_steps(2);
+        h.app_steps(2);
     };
     run(&mut h);
     let (key, url) = web.0.lock().unwrap().hidden_pages.last().cloned().expect("the function file was loaded");
@@ -443,7 +443,7 @@ fn function_commands_run_in_their_page_and_are_given_up_on_if_they_never_complet
     };
     // The page's library says it's ready: the call goes in, with the control's id.
     web.0.lock().unwrap().inbox.push((key.clone(), json!({"event": "ready"}).to_string()));
-    h.run_steps(2);
+    h.app_steps(2);
     let calls = sent(&web);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, key);
@@ -451,22 +451,22 @@ fn function_commands_run_in_their_page_and_are_given_up_on_if_they_never_complet
     assert_eq!(h.state().office.calls.len(), 1, "waiting for event.completed()");
     // The page says the function completed: nothing waits any more.
     web.0.lock().unwrap().inbox.push((key.clone(), json!({"event": "functionDone", "call": 1}).to_string()));
-    h.run_steps(2);
+    h.app_steps(2);
     assert!(h.state().office.calls.is_empty());
     assert!(web.0.lock().unwrap().replies.is_empty(), "a page's events aren't answered");
     // One that failed says why in the status bar; a ready page gets the call at once.
     run(&mut h);
     assert_eq!(sent(&web).len(), 2);
     web.0.lock().unwrap().inbox.push((key.clone(), json!({"event": "functionDone", "call": 2, "error": "no function `writeValue`"}).to_string()));
-    h.run_steps(2);
+    h.app_steps(2);
     assert!(h.state().office.calls.is_empty());
     assert!(h.state().status_text().is_some_and(|m| m.contains("no function `writeValue`")), "{:?}", h.state().status_text());
     // Ready pages hear of selection changes, once per change.
     let heard = |w: &FakeWeb| w.0.lock().unwrap().calls.iter().filter(|(k, e, _)| *k == key && e == "__craftOfficeEvent").count();
     h.state_mut().run("select.all", json!({})).unwrap();
-    h.run_steps(2);
+    h.app_steps(2);
     assert_eq!(heard(&web), 1);
-    h.run_steps(2);
+    h.app_steps(2);
     assert_eq!(heard(&web), 1, "once per change");
     // One that never completes is given up on, and its page closed.
     run(&mut h);

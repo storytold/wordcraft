@@ -36,7 +36,7 @@ pub struct Item {
 
 impl Item {
     /// The `plugins.run` params that run it.
-    fn run_params(&self) -> Value {
+    pub(crate) fn run_params(&self) -> Value {
         let params = if self.params.is_object() { self.params.clone() } else { json!({}) };
         json!({"plugin": self.plugin, "command": self.command, "params": params})
     }
