@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
     para_block,
 };
+use wordcraft_doc::PartKind;
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
@@ -93,6 +94,14 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let date = crate::cmd::now_iso();
     let mut budget = MAX_COMPARE_CELLS;
     let mut revised = revised;
+    // The comments the original shows: those the result no longer does go with it.
+    let shown_before = comment_refs(&s.doc);
+    let original_comments: BTreeSet<u32> = s.doc.comments.keys().copied().collect();
+    // The revised body's and text boxes' styles, lists, comments and tracked changes are
+    // relinked to the result before anything is adopted or compared (media and notes are
+    // adopted below), so the comparison sees one document's ids and the marks below index
+    // the result's revisions only.
+    s.doc.relink_compared(&mut revised);
     let mut raw_media = std::mem::take(&mut revised.media);
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
@@ -142,6 +151,8 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         (out, ctx.changes)
     };
     s.doc.body = out;
+    unique_deleted_bookmarks(&mut s.doc, del);
+    drop_unshown(&mut s.doc, &shown_before, &original_comments);
     s.doc.ensure_nonempty();
     s.note_body_replaced();
     s.math = None;
@@ -260,7 +271,7 @@ fn diff_notes(
     }
     for &new_id in &notes.inserted {
         if let Some(part) = doc.parts.get_mut(&new_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = c.ins.or(Some(ctx.ins))))).collect();
         }
     }
     for &orig_id in &notes.deleted {
@@ -406,7 +417,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 let (a, b) = (old.get(i), new.get(j));
                 // The revised block, with its formatting and object changes tracked.
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
-                    if !same_objects(&doc.parts, ctx.opts, pa, pb) {
+                    if !same_objects(doc, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         out.push(para_block(word_diff(doc, pa, pb, ctx)));
@@ -450,7 +461,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 })));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins))));
+                                out.push(Arc::new(mark_block(x, &|c| c.ins = c.ins.or(Some(ctx.ins)))));
                             }
                         }
                     }
@@ -600,6 +611,11 @@ fn note_reference_map(doc: &Document, kind: wordcraft_doc::PartKind, opts: &Comp
         true
     });
     map
+}
+
+/// Returns the plain text of a part's blocks.
+fn part_text(p: &wordcraft_doc::Part) -> String {
+    p.blocks.iter().map(|b| block_text(b, 0)).collect::<Vec<_>>().join("\n")
 }
 
 /// Extracts [`NoteInfo`] for a list of note IDs in reading order.
@@ -1542,11 +1558,6 @@ fn remap_block_media(b: &mut Block, map: &mut dyn FnMut(&str) -> Option<String>)
     }
 }
 
-/// Returns the plain text of a part's blocks.
-fn part_text(p: &wordcraft_doc::Part) -> String {
-    p.blocks.iter().map(|b| block_text(b, 0)).collect::<Vec<_>>().join("\n")
-}
-
 /// Collects media keys referenced by `root` and any nested graphic/group children iteratively.
 fn collect_object_media<'a>(root: &'a InlineObject, out: &mut Vec<&'a str>) {
     let mut todo = vec![root];
@@ -1646,6 +1657,212 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
         }
     }
     out
+}
+
+/// The comments shown anywhere in `doc` (its body and every story part).
+fn comment_refs(doc: &Document) -> BTreeSet<u32> {
+    let mut comments = BTreeSet::new();
+    let stories = std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|id| StoryRef::Part(*id)));
+    for story in stories {
+        for path in doc.para_paths(story) {
+            for o in doc.para(story, &path).map(|p| p.objects.as_slice()).unwrap_or_default() {
+                if let InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } = o {
+                    comments.insert(*id);
+                }
+            }
+        }
+    }
+    comments
+}
+
+/// Drop the original's comments the result no longer shows: where both documents have the
+/// same comment the result shows the revised one's (adopted), and the original's would be left
+/// over, listed but anchored nowhere. `before` is what the original showed ([`comment_refs`])
+/// and `original` the ids of its comments, both taken before the revised document was relinked.
+///
+/// What happens to the replies under a dropped comment depends on why it was dropped:
+/// - **Deduplicated**: the result shows a twin of it, an adopted comment that compares as the
+///   same (author, text and pictures, as [`obj_key`] sees them; for a reply, under the twin of
+///   its parent). Its replies stay with that thread: a reply the twin's thread also has (a reply
+///   of the twin's that compares as the same) is a duplicate and is dropped in turn, and any
+///   other reply is moved under the twin, its own replies coming along. A reply with no anchor
+///   of its own is not a duplicate because of that: replies usually have no range of their own,
+///   so only the revised thread holding the same reply makes it one, and dropping a reply the
+///   revised file lacks would lose it from the result and from what Save writes.
+/// - **Not shown at all** (no twin, for instance the revised paragraph has no comment): its
+///   replies go with it; left behind, the parent clearing below would surface them as
+///   unrelated top-level comments.
+///
+/// Either way, a reply the result still anchors (one read from a file can carry its own range,
+/// a deleted one included) stays: dropping it would leave its anchor naming a comment the
+/// result lacks, and the parent clearing detaches it instead.
+fn drop_unshown(doc: &mut Document, before: &BTreeSet<u32>, original: &BTreeSet<u32>) {
+    let comments = comment_refs(doc);
+    let mut gone: BTreeSet<u32> = before.difference(&comments).copied().collect();
+    let view: &Document = doc;
+    let reads = |id: u32| view.comments.get(&id).map(|c| (c.author.clone(), view.plain_text(StoryRef::Part(c.part))));
+    let same = |a: u32, b: u32| obj_key(view, &InlineObject::CommentStart { id: a }) == obj_key(view, &InlineObject::CommentStart { id: b });
+    // The result's adopted comments (those the original didn't have; roots only if shown) by
+    // parent and by what they read, so each is found without a scan and taken as a twin once.
+    let mut adopted: BTreeMap<(Option<u32>, String, String), Vec<u32>> = BTreeMap::new();
+    // The original's replies the result doesn't anchor, by parent.
+    let mut replies_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&id, c) in &view.comments {
+        if original.contains(&id) {
+            if let Some(p) = c.parent
+                && !comments.contains(&id)
+            {
+                replies_of.entry(p).or_default().push(id);
+            }
+        } else if (c.parent.is_some() || comments.contains(&id))
+            && let Some((author, text)) = reads(id)
+        {
+            adopted.entry((c.parent, author, text)).or_default().push(id);
+        }
+    }
+    // The twin of `id` under `parent` (`None` for a root): an adopted comment that compares as
+    // the same, no longer available to another.
+    let mut take_twin = |id: u32, parent: Option<u32>| -> Option<u32> {
+        let (author, text) = reads(id)?;
+        let candidates = adopted.get_mut(&(parent, author, text))?;
+        let at = candidates.iter().position(|&t| same(id, t))?;
+        Some(candidates.remove(at))
+    };
+    let mut twin: BTreeMap<u32, u32> = BTreeMap::new();
+    for &id in &gone {
+        if view.comments.get(&id).is_some_and(|c| c.parent.is_none())
+            && let Some(t) = take_twin(id, None)
+        {
+            twin.insert(id, t);
+        }
+    }
+    // Down each dropped comment's thread: a reply under a twin is a duplicate or moves there;
+    // a reply under a comment with none goes too. Each comment is dropped (and walked) once,
+    // so a parent cycle in a hostile file ends.
+    let mut moved: Vec<(u32, u32)> = Vec::new();
+    let mut frontier: Vec<u32> = gone.iter().copied().collect();
+    while let Some(parent) = frontier.pop() {
+        let t = twin.get(&parent).copied();
+        for &r in replies_of.get(&parent).map(Vec::as_slice).unwrap_or_default() {
+            if gone.contains(&r) {
+                continue;
+            }
+            match t.map(|t| (t, take_twin(r, Some(t)))) {
+                Some((t, None)) => moved.push((r, t)),
+                Some((_, Some(d))) => {
+                    twin.insert(r, d);
+                    gone.insert(r);
+                    frontier.push(r);
+                }
+                None => {
+                    gone.insert(r);
+                    frontier.push(r);
+                }
+            }
+        }
+    }
+    for (r, t) in moved {
+        if let Some(c) = doc.comments.get_mut(&r) {
+            c.parent = Some(t);
+        }
+    }
+    for id in &gone {
+        if let Some(c) = doc.comments.remove(id) {
+            doc.parts.remove(&c.part);
+        }
+    }
+    let ids: BTreeSet<u32> = doc.comments.keys().copied().collect();
+    for c in doc.comments.values_mut() {
+        if c.parent.is_some_and(|p| !ids.contains(&p)) {
+            c.parent = None;
+        }
+    }
+}
+
+/// Word limits bookmark names to 40 characters.
+const MAX_BOOKMARK_NAME: usize = 40;
+
+/// The original's bookmarks the result keeps only as deleted text (marked with compare's
+/// deletion `del`) whose names the result's other text also has (the revised document's) get
+/// names of their own, so no name is bookmarked twice. The revised one keeps the name: fields
+/// and links naming it go to the text the comparison accepts.
+fn unique_deleted_bookmarks(doc: &mut Document, del: u32) {
+    // Body and text-box stories share one bookmark namespace in the saved output, so a
+    // fresh name must avoid the bookmarks of both, and a rename must reach both.
+    let mut stories = vec![StoryRef::Body];
+    stories.extend(doc.parts.iter().filter(|(_, part)| part.kind == PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)));
+    let mut live = BTreeSet::new();
+    let mut taken = BTreeSet::new();
+    let mut deleted = false;
+    for story in &stories {
+        for path in doc.para_paths(*story) {
+            let Some(p) = doc.para(*story, &path) else { continue };
+            for (off, o) in p.objects_with_offsets() {
+                if let InlineObject::BookmarkStart { name } | InlineObject::BookmarkEnd { name } = o {
+                    taken.insert(name.clone());
+                    if p.props_of_char(off).del == Some(del) {
+                        deleted = true;
+                    } else if matches!(o, InlineObject::BookmarkStart { .. }) {
+                        live.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    if !deleted || live.is_empty() {
+        return;
+    }
+    // A fresh name per deleted bookmark, not per name: a document can carry one name
+    // twice (Word's `_GoBack` in a merged file), and two deleted copies renamed to one
+    // fresh name would bookmark that name twice — under one id, too, since the writer
+    // keys bookmark ids by name. A deleted start takes the next fresh name; its end,
+    // paired in document order, takes the same one.
+    let mut open: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for story in &stories {
+        for path in doc.para_paths(*story) {
+            let Ok(p) = doc.para_mut(*story, &path) else { continue };
+            let dels: Vec<bool> = p.object_offsets().into_iter().map(|off| p.props_of_char(off).del == Some(del)).collect();
+            let mut changed = false;
+            for (o, deleted) in p.objects.iter_mut().zip(dels) {
+                let is_start = matches!(o, InlineObject::BookmarkStart { .. });
+                let (InlineObject::BookmarkStart { name } | InlineObject::BookmarkEnd { name }) = o else { continue };
+                if !deleted || !live.contains(name.as_str()) {
+                    continue;
+                }
+                let fresh = if is_start {
+                    let Some(f) = fresh_bookmark_name(name, &taken) else { continue };
+                    taken.insert(f.clone());
+                    open.entry(name.clone()).or_default().push(f.clone());
+                    f
+                } else {
+                    match open.get_mut(name.as_str()).and_then(Vec::pop) {
+                        Some(f) => f,
+                        None => {
+                            let Some(f) = fresh_bookmark_name(name, &taken) else { continue };
+                            taken.insert(f.clone());
+                            f
+                        }
+                    }
+                };
+                *name = fresh;
+                changed = true;
+            }
+            if changed {
+                p.touch();
+            }
+        }
+    }
+}
+
+/// `name` with a number after it (shortened to fit Word's limit) that no bookmark in `taken` has.
+fn fresh_bookmark_name(name: &str, taken: &BTreeSet<String>) -> Option<String> {
+    (1..=taken.len().saturating_add(1)).find_map(|n| {
+        let suffix = format!("_{n}");
+        let keep = MAX_BOOKMARK_NAME.saturating_sub(suffix.len());
+        let base: String = name.chars().take(keep).collect();
+        let f = format!("{base}{suffix}");
+        (!taken.contains(&f)).then_some(f)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1829,17 +2046,76 @@ enum Tok<'a> {
 #[derive(PartialEq)]
 enum Key {
     Text(String),
-    Obj(Box<InlineObject>, Vec<String>),
+    Obj(Box<InlineObject>, Vec<String>, Vec<Vec<u8>>),
 }
 
-/// Computes a comparison key for an inline object, taking text box content from `parts` into account.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
-    let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
+/// Computes a comparison key for an inline object. Both documents' objects are in the result by
+/// the time they're compared (the revised one's relinked, with ids of their own), so the ids of
+/// the stories, comments and editable ranges they refer to differ even when they're the same:
+/// they compare by what those show (text, and the pictures in them).
+fn obj_key(doc: &Document, o: &InlineObject) -> Key {
+    let mut texts: Vec<String> = Vec::new();
+    let mut media: Vec<Vec<u8>> = Vec::new();
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    for id in o.text_boxes() {
+        texts.push(doc.plain_text(StoryRef::Part(id)));
+        story_media(doc, id, &mut seen, &mut media);
+    }
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
     }
-    Key::Obj(Box::new(o), texts)
+    match &mut o {
+        InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => {
+            if let Some(c) = doc.comments.get(id) {
+                texts.push(c.author.clone());
+                texts.push(doc.plain_text(StoryRef::Part(c.part)));
+                story_media(doc, c.part, &mut seen, &mut media);
+            }
+            *id = 0;
+        }
+        InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id } => *id = 0,
+        _ => {}
+    }
+    Key::Obj(Box::new(o), texts, media)
+}
+
+/// The bytes of the pictures a story shows, in the order they appear. Plain text cannot
+/// see them, so two stories that read alike but show different pictures would compare as
+/// the same and the original's picture would be lost. A story's paragraph paths already
+/// walk its nested tables; group members and text boxes nested in the story are followed
+/// too, each story once (a story cannot contain itself, but a hostile file could cycle).
+fn story_media(doc: &Document, part: u32, seen: &mut BTreeSet<u32>, out: &mut Vec<Vec<u8>>) {
+    if !seen.insert(part) {
+        return;
+    }
+    for path in doc.para_paths(StoryRef::Part(part)) {
+        let Some(p) = doc.para(StoryRef::Part(part), &path) else { continue };
+        for (_, o) in p.objects_with_offsets() {
+            object_media(doc, o, seen, out);
+        }
+    }
+}
+
+/// One object's contribution to [`story_media`]: a picture's bytes, a group's members,
+/// and the pictures of any text box the object anchors.
+fn object_media(doc: &Document, o: &InlineObject, seen: &mut BTreeSet<u32>, out: &mut Vec<Vec<u8>>) {
+    match o {
+        InlineObject::Image { media, .. } => {
+            if let Some(bytes) = doc.media.get(media) {
+                out.push(bytes.as_ref().clone());
+            }
+        }
+        InlineObject::Group { children, .. } => {
+            for c in children {
+                object_media(doc, &c.obj, seen, out);
+            }
+        }
+        _ => {}
+    }
+    for id in o.text_boxes() {
+        story_media(doc, id, seen, out);
+    }
 }
 
 /// Normalized plain-text prefixes immediately preceding each `NoteRef` in `p`.
@@ -1865,8 +2141,8 @@ fn note_ref_positions(p: &Paragraph, opts: &CompareOptions) -> Vec<String> {
 
 /// Whether two paragraphs hold the same objects, as compared, with note references at the same
 /// normalized text positions.
-fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
-    if a.objects.len() != b.objects.len() || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(parts, x) == obj_key(parts, y)) {
+fn same_objects(doc: &Document, opts: &CompareOptions, a: &Paragraph, b: &Paragraph) -> bool {
+    if a.objects.len() != b.objects.len() || !a.objects.iter().zip(&b.objects).all(|(x, y)| x == y || obj_key(doc, x) == obj_key(doc, y)) {
         return false;
     }
     if a.text != b.text && a.objects.iter().any(|o| matches!(o, InlineObject::NoteRef { .. })) {
@@ -2040,7 +2316,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let (ka, kb): (Vec<_>, Vec<_>) = {
         let key = |t: &Tok<'_>| match t {
             Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
+            Tok::Obj(o, _) => obj_key(doc, o),
         };
         (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
     };
