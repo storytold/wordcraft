@@ -592,8 +592,13 @@ and unit-qualified coordinate measures are preserved.
 
 ## Element content in text-only containers (`STRUCT-TEXT-CHILD`, #8232)
 
-**Inclusion criterion:** Measured consumer refusals only; unmeasured sibling
-containers stay out of the Error set and are recorded below as measurement owed.
+**Inclusion criterion (critic disposition (a)):** Emit `Error / Observed` ONLY
+when `(container, child_class, placement)` matches an exact, unconfounded
+REFUSES cell on record below. Unmeasured sibling containers stay out of the rule
+set; confounded rows (`V9` / `F40`) withhold to `Incomplete`; every other
+candidate combination in the four checked containers (`w:t`, `w:instrText`,
+`w:delText`, `a:t`) grades `Warning / MsDocumented` (`EXPEDIENT INTERIM —
+measurement owed`, tracked under #8839 and #8848).
 
 **Provenance:**
 - Falseneg census signature 8, isolated 2026-11-30 / 2026-12-01 (Word for Mac
@@ -607,71 +612,112 @@ containers stay out of the Error set and are recorded below as measurement owed.
   element and consistent relationship ids). Corpus files never enter the
   repository.
 
-### Measured verdict table
+### Measured verdict table (literal Error set)
 
-Every refusing row below is graded `Error / Observed` (`Verdict::Fail`); every
-opening row produces no finding (`Verdict::Pass`). All interim `Warning /
-MsDocumented` gradings from round 1 are superseded and removed.
+Every unconfounded refusing row below is graded `Error / Observed`
+(`Verdict::Fail`) for its exact probed `(container, child_class, placement)`
+cell only. Every opening row produces no finding (`Verdict::Pass`). The
+confounded `a:ext` row (`V9` / `F40`) is withheld (`Verdict::Incomplete`).
 
-| Fixture | Shape | Word for Windows | Validator verdict & grade |
+| Fixture | Shape (exact probed cell) | Word for Windows | Validator verdict & grade |
 | --- | --- | --- | --- |
 | `C0` | Clean minimal control document | Opens | `Pass` (no finding) |
-| `C1` | `w:t` in main part with no-namespace `<br/>` child (mixed content with escaped `&lt;br /&gt;` and trailing text) | Refuses (also Word for Mac 16.114.4) | `Fail` — `Error / Observed` |
-| `V3` | `w:t` in main part with no-namespace `<span>` child | Refuses | `Fail` — `Error / Observed` |
-| `V4` | `w:t` with foreign-namespace element child | Refuses | `Fail` — `Error / Observed` |
-| `F42` | `w:t` with DrawingML-namespace element child (e.g. `<a:br/>`) | Refuses | `Fail` — `Error / Observed` |
-| `V5` | `w:instrText` with an element child | Refuses | `Fail` — `Error / Observed` |
-| `V6` | `w:delText` with an element child | Refuses | `Fail` — `Error / Observed` |
-| `V7` | `a:t` with an element child (DrawingML table and chart title) | Refuses | `Fail` — `Error / Observed` |
-| `F41` | `a:t` with in-vocabulary `<a:br/>` child (`a:t` tolerates no element children, unlike `w:t`) | Refuses | `Fail` — `Error / Observed` |
-| `V8` | `w:t` in a referenced header part with an element child | Refuses | `Fail` — `Error / Observed` |
-| `V9` | `w:t` inside an `a:ext` payload subtree (`wp:docPr/a:extLst/a:ext`) with an element child — not exempt | Refuses (confounded — see `F40` below) | `Fail` — `Error / Observed` |
-| `F40` | Benign `a:ext` inside `wp:docPr/a:extLst` (no text-container child defect) | Refuses on its own | Confound control for `V9` (see note below) |
-| `V1` | `w:t` with WML-vocabulary `<w:br/>` child | Opens | `Pass` (no finding; WML-namespace children of `w:t` exempt) |
-| `V2` | `w:t` with WML-vocabulary `<w:tab/>` child | Opens | `Pass` (no finding; WML-namespace children of `w:t` exempt) |
-| `V10` | Element child in a text container in an orphan (never-referenced) part, even with a header content-type override | Opens | `Pass` (no finding) |
+| `C1` | `w:t` in main document part (via package `officeDocument` rel) with no-namespace `<br/>` child (mixed content with escaped `&lt;br /&gt;` and trailing text) | Refuses (also Word for Mac 16.114.4) | `Fail` — `Error / Observed` |
+| `V3` | `w:t` in main document part with no-namespace `<span>` child | Refuses | `Fail` — `Error / Observed` |
+| `V4` | `w:t` in main document part with foreign-namespace element child (non-WML, non-ignorable) | Refuses | `Fail` — `Error / Observed` |
+| `F42` | `w:t` in main document part with DrawingML-namespace element child (e.g. `<a:br/>`) | Refuses | `Fail` — `Error / Observed` |
+| `V5` | `w:instrText` in main document part only, with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
+| `V6` | `w:delText` in main document part only, with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
+| `V7` | `a:t` with no-namespace element child (`<br/>`) in probed DrawingML table carrier (`w:drawing/wp:inline/a:graphic/a:graphicData/a:tbl/a:tr/a:tc/a:txBody/a:p/a:r/a:t`) or active chart title (`c:chart` -> `chart` rel -> exact `chart+xml` -> `c:chartSpace/c:chart/c:title/c:tx/c:rich/a:p/a:r/a:t`) | Refuses | `Fail` — `Error / Observed` |
+| `F41` | `a:t` with `<a:br/>` child in the same probed DrawingML table or active chart-title carrier (`a:t` tolerates no `<a:br/>`, unlike `w:t` with `<w:br/>`) | Refuses | `Fail` — `Error / Observed` |
+| `V8` | `w:t` in a `w:hdr` part bound by an active `w:headerReference` in `document.xml` (`header` rel + exact `header+xml` CT), with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
+| `V9` | `w:t` inside an `a:ext` payload subtree (`wp:docPr/a:extLst/a:ext`) with an element child | Refuses (**confounded** — see `F40` below) | **Withheld** — `Incomplete` (no finding; never Errors) |
+| `F40` | Benign `a:ext` inside `wp:docPr/a:extLst` (no text-container child defect) | Refuses on its own | Confound negative control for `V9` (paired-control design owed under #8848) |
+| `V1` | `w:t` with WML-vocabulary `<w:br/>` child | Opens | `Pass` (no finding) |
+| `V2` | `w:t` with WML-vocabulary `<w:tab/>` child | Opens | `Pass` (no finding) |
+| `V10` | Element child in a text container in an unreferenced/orphan part, even with a header or chart content-type override | Opens | `Pass` (no finding) |
 | `V11` | Run wrapped in `mc:Ignorable` content that Word discards | Opens | `Pass` (no finding) |
 
-**Honesty note (`a:ext` confound, `V9` / `F40`):** Batch 2 (`F40`) shows that a
-benign `a:ext` inside `wp:docPr/a:extLst` refuses on its own, so the `w:t`
-child's individual contribution inside `a:ext` in `V9` is confounded. The
-document refuses either way and the verdict agrees (`Fail`), so `a:ext` payload
-subtrees are not exempted from `STRUCT-TEXT-CHILD`.
+**Confound note (`a:ext`, `V9` / `F40`):** Batch 2 (`F40`) shows that the
+negative control — a benign `a:ext` inside `wp:docPr/a:extLst` with no
+text-container child defect — refuses on its own, so `V9` is confounded and
+does not establish that the `w:t` child caused refusal. Any text container
+inside an `a:ext` payload subtree is therefore **withheld to `Incomplete`**
+(never graded `Error`). A paired-control measurement design for `a:ext`
+payloads is owed under #8848.
 
-### Scope and Markup Compatibility
+### Expedient interim scope (`Warning / MsDocumented` — measurement owed)
 
-- **Consumed-part gate:** Consumption is determined by relationship reachability
-  from the package (`pkg.reachable`), not by content type alone. An orphan part
-  never referenced by any package relationship earns no finding even when
-  `[Content_Types].xml` declares a header or chart content-type override (`V10`).
-  Among reachable parts, OPC manifests/relationships and opaque non-WML/DML
-  payloads (such as `customXml` data items) are excluded. Non-consumed parts
-  skip `STRUCT-TEXT-CHILD` and its MCE bookkeeping entirely.
-- **Container child rules:** For `w:t`, any element child whose namespace is not
-  the WordprocessingML main namespace (`NS_W`) fires `Error / Observed`; WML
-  children (`V1`, `V2`) are exempt, and unresolved-namespace children withhold
-  (`Incomplete`). For `a:t`, `w:instrText`, and `w:delText`, any element child
-  fires `Error / Observed` (`V5`, `V6`, `V7`, `F41`).
-- **Markup Compatibility:**
+Everything else in the `(container, child_class, placement)` candidate space
+outside the literal Error table and known OPENS grades **Warning /
+MsDocumented** (`EXPEDIENT INTERIM — measurement owed`; tracked under #8839 and
+#8848):
+
+- Other containers' WML-vocabulary children (`w:instrText`, `w:delText`, `a:t`
+  with `<w:br/>` or other `NS_W` children) and `w:t` with non-`br`/non-`tab`
+  WML children.
+- Unprobed cross-cells (e.g. `w:instrText` or `w:delText` with foreign or
+  DrawingML children; `a:t` with non-`a:br` DrawingML or foreign children;
+  `w:t` in an active `w:hdr` with foreign or DrawingML children).
+- Unprobed placements: `w:instrText` / `w:delText` outside the main document
+  part; `w:t` in footers, footnotes, endnotes, comments, glossary, or in a
+  header part reached only via a private/unreferenced relationship (no active
+  `w:headerReference` in `document.xml`); `a:t` outside the probed DrawingML
+  table or active chart-title carrier (including uppercase `+XML` chart content
+  types, which reach the scanner via case-insensitive `+xml` XML
+  classification without widening the Error table).
+
+### Scope, part consumption, and Markup Compatibility
+
+- **Error part consumption (no general reachability):** Error gating is
+  restricted to: (1) the main document part established by the package
+  `officeDocument` relationship (`pkg.main`); (2) `w:hdr` parts explicitly
+  referenced by an active, in-scope `w:headerReference` in `document.xml` via a
+  `header` relationship with exact `header+xml` content type; and (3) the exact
+  probed `a:t` carrier chains (main-part DrawingML table or active `<c:chart
+  r:id="..."/>` -> `chart` relationship -> exact `chart+xml` content type ->
+  chart title). Broader relationship reachability (`pkg.reachable`) is kept
+  only for interim `Warning` grading. The shared `PartRole` classifier is
+  untouched (#8839 owns it). Orphan parts (`V10`) and opaque non-WML/DML parts
+  skip `STRUCT-TEXT-CHILD` and its MCE bookkeeping completely.
+- **Uniform entity withholding:** Entity-obscured child namespaces withhold to
+  `Incomplete` uniformly across all four containers (`w:t`, `w:instrText`,
+  `w:delText`, `a:t`).
+- **Markup Compatibility (local handling replaced when #8848 lands):**
   - `mc:ProcessContent` unwraps containers it names (making them transparent so
     their children are evaluated against the enclosing container) instead of
     suppressing their subtrees.
   - `mc:Choice` / `mc:Fallback` selection uses the shared `DML-COORDINATE`
     three-state `mc:Choice/@Requires` capability evaluation (exact Word
-    capability URI allowlist including `drawing/2012/main` / `a15`, valid XML
-    NCName prefixes, and deferred leading-`Fallback` resolution).
+    capability URI allowlist including `drawing/2012/main` / `a15` and valid
+    XML NCName prefixes).
+  - **Leading-`mc:Fallback` bail-out:** If an `mc:AlternateContent` block has
+    a leading `mc:Fallback` (the placement where this branch diverges from
+    shipped #8231), affected `STRUCT-TEXT-CHILD` scope bails out to
+    `Incomplete` instead of resolving; local handling is replaced when #8848
+    lands.
+  - **Accepted safe false negative (ignorable chart namespace, #8848):** Because
+    `http://schemas.openxmlformats.org/drawingml/2006/chart` is not in the local
+    `is_ignorable_understood` set, declaring `mc:Ignorable="c"` on a chart
+    hides its `a:t` subtree from `STRUCT-TEXT-CHILD`. This silent miss is
+    accepted as a safe false negative for this cycle and attached to the #8848
+    namespace census.
   - Active `mc:Ignorable` URI sets and `mc:ProcessContent` entry sets are
     deduplicated and capped. Whenever branch selection, `mc:Ignorable`,
     `mc:ProcessContent`, or a relevant element's namespace cannot be determined
     (including an unresolved entity in a namespace declaration or exceeding the
     MCE scope cap), `STRUCT-TEXT-CHILD` is withheld and the verdict is marked
     `Incomplete`, never guessed.
+- **Shared XML classifier (`+xml` casing):** `is_xml_content_type` matches the
+  `+xml` suffix ASCII case-insensitively so uppercase `+XML` parts (such as
+  `...chart+XML`) reach XML scanning; Condition 1's literal gating ensures this
+  never widens the Error table (such parts grade Warning or clean, never Error).
 
 ### Owed content-model candidates (not added)
 
 Under the inclusion criterion (measured first), the following text-only sibling
 containers from the OOXML content models have no consumer measurement yet and
-stay out of the Error set (no findings emitted):
+stay out of the rule set (no findings emitted):
 
 - `w:delInstrText` (deleted field instruction text, `CT_Text`)
 - `w:fldData` (legacy field data, `CT_Text`)
