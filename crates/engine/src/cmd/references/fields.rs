@@ -607,7 +607,7 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
 
 /// Word's default date or time picture when a field instruction carries no `\@` picture switch.
 fn default_picture(name: &str, lang: Option<&str>) -> String {
-    if name == "TIME" { "h:mm am/pm".into() } else { crate::cmd::insert::default_date_picture(lang).into() }
+    if name == "TIME" { crate::cmd::insert::default_time_picture(lang).into() } else { crate::cmd::insert::default_date_picture(lang).into() }
 }
 /// Most names SET fields give values.
 const MAX_SET: usize = 10_000;
