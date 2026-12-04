@@ -618,5 +618,7 @@ pub(crate) fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 mod file_browser;
 #[cfg(test)]
 mod test_harness;
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod tests;
