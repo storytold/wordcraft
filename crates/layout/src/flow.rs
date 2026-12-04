@@ -1227,14 +1227,6 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
     after
 }
 
-/// The room the paragraphs after `block` need on the page for keep with next: enough of the
-/// next one to start there — its first line, two of its lines with widow/orphan control (it
-/// doesn't leave a single line at the bottom of a page; it moves over whole instead), all three
-/// of a three-line one under that control (two would leave a widow), or all
-/// of it under keep lines together — or all of it and what it keeps with in turn when it is
-/// kept with the next too (a chain moves together in Word). Word carries a kept heading over
-/// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
-/// on a new page, so the chain ends at the paragraph closing this one.
 /// The space after of paragraph `block` (`space_after`) above the table that follows it, when one
 /// does: an in-flow table starts below it; one `place_table` places at its own position takes no
 /// room in the text flow (#8394). `room`: the page body's height, as for [`placed_off_flow`].
@@ -1245,6 +1237,15 @@ fn table_gap(ctx: &mut Ctx, block: usize, space_after: f32, width: f32, room: Op
     }
 }
 
+/// The room the paragraphs after `block` need on the page for keep with next: enough of the
+/// next one to start there — its first line, two of its lines with widow/orphan control (it
+/// doesn't leave a single line at the bottom of a page; it moves over whole instead), all three
+/// of a three-line one under that control (two would leave a widow), or all
+/// of it under keep lines together — or all of it and what it keeps with in turn when it is
+/// kept with the next too (a chain moves together in Word). Word carries a kept heading over
+/// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
+/// on a new page, so the chain ends at the paragraph closing this one. `room`: the page body's
+/// height, as for [`placed_off_flow`].
 fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, room: Option<f32>, depth: usize, new_page: bool, counters: &mut Counters) -> f32 {
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(p)) => {
