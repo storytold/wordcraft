@@ -1598,11 +1598,20 @@ fn a_new_selection_drops_the_formatting_left_after_a_link() {
 #[test]
 fn a_link_over_two_paragraphs_keeps_their_text() {
     // Word shows <<Selection in Document>> for such a selection: the text to display is ignored.
+    // The caller is told the text was not applied, not left to think it was (#8541).
     let mut s = typed("one\ntwo");
     run(&mut s, "select.all", json!({}));
-    run(&mut s, "insert.link", json!({"url": "https://example.org/", "text": "both"}));
+    let r = s.run("insert.link", &json!({"url": "https://example.org/", "text": "both"})).unwrap();
     assert_eq!(texts(&s), ["one", "two"]);
     assert_eq!(links(&s), [("One".into(), false), ("two".into(), false)]);
+    let warning = r.get("warning").and_then(|w| w.as_str()).unwrap_or_default();
+    assert!(!warning.is_empty(), "the result says the text was kept: {r}");
+    assert_eq!(s.status, warning, "the status line says the same");
+    // Text to display left as the selection shows it is no change, so there is nothing to report.
+    let mut s = typed("go see kiln now");
+    run(&mut s, "select.text", json!({"text": "see"}));
+    let r = s.run("insert.link", &json!({"url": "https://example.org/", "text": "see"})).unwrap();
+    assert!(r.get("warning").is_none(), "{r}");
 }
 
 #[test]
