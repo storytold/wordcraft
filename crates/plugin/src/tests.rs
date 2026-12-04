@@ -225,7 +225,15 @@ mod install {
         let again = unpack(&zip(&[("plugin.json", &m, 0o644), ("run.sh", b"new", 0o755)]), &root).unwrap();
         assert_eq!(again, dir);
         assert!(!dir.join("stale.txt").exists() && !dir.join("lib").exists());
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "no staging folders left behind");
+        // No staging folder is left behind; the copy it replaced is kept beside it until the new
+        // one loads, so a load that fails can put it back (#8297).
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "the new copy and the one it replaced: {names:?}");
+        assert!(names.iter().any(|n| n.starts_with(".replaced-acme.fin-")), "{names:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
