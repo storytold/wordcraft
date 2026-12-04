@@ -1,5 +1,5 @@
 use super::{
-    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, Outline, OutlineNode, Placed, Point, StoryRef, Target,
+    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef, Target,
     XyzDestination, krilla, write,
 };
 
@@ -62,13 +62,17 @@ impl Exporter<'_> {
         }
     }
 
-    pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, Option<(usize, usize)>)> {
+    pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, LinkTag)> {
         let mut v = Vec::new();
         for link in &self.links {
             let ((x0, y0), (x1, y1)) = (fit.point(link.x0, link.y0), fit.point(link.x1, link.y1));
             let Some(rect) = krilla::geom::Rect::from_ltrb(x0, y0, x1, y1) else { continue };
             let Some(t) = self.link_target(&link.target) else { continue };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), link.tag));
+            let tag = match link.tag {
+                Some((para, child)) => LinkTag::Group { para, child, at: link.at },
+                None => LinkTag::Standalone(link.at),
+            };
+            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(link.target.clone())), tag));
         }
         v
     }

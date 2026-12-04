@@ -137,12 +137,10 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             }
         }
         surface.finish();
-        for (annotation, tag_slot) in annotations {
-            if opts.tagged
-                && let Some((para_idx, child_idx)) = tag_slot
-            {
+        for (annotation, tag) in annotations {
+            if opts.tagged {
                 let annot_id = kp.add_tagged_annotation(annotation);
-                ex.attach_link_annotation(para_idx, child_idx, annot_id);
+                ex.attach_link_annotation(tag, annot_id);
             } else {
                 kp.add_annotation(annotation);
             }
