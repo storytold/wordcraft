@@ -452,9 +452,6 @@ pub struct WordApp {
     /// Focus (#1678): the ribbon is dropped down from the Focus bar, over the page. The shell
     /// owns the flag while it draws; the app reads it back after each pass.
     pub(crate) ribbon_dropped: bool,
-    /// A file picked for the open dialog (Templates and Add-ins › Attach…, Organizer ›
-    /// Browse…); the dialog takes it on its next frame.
-    pub(crate) dialog_pick: Option<String>,
     /// Installing an add-in from GitHub (File › Options › Add-ins, Insert › Add-ins).
     pub plugin_install: plugin_ui::Install,
     /// Office add-ins' task panes.

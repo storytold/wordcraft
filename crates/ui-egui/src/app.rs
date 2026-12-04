@@ -118,7 +118,6 @@ impl WordApp {
             office: crate::office_pane::Panes::default(),
             macro_bar_done: None,
             dialog: None,
-            dialog_pick: None,
             updates_rt: updates_ui::Runtime::default(),
             font_notice_seen: Vec::new(),
             font_notices: false,

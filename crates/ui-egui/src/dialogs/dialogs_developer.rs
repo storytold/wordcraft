@@ -15,6 +15,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use wordcraft_doc::{Ribbon, RibbonGroup};
 
+use craft::ui::contract::{Bind, Entry, Show as _};
+use craft::ui::pickers::ComboBox;
+
 use crate::WordApp;
 use crate::widgets::{big, group_titled, small};
 
@@ -326,11 +329,8 @@ fn buttons(app: &mut WordApp, ui: &mut Ui, f: &mut ButtonsForm) -> bool {
     ui.strong(tl!("New button"));
     egui::Grid::new("dev_button_form").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
         ui.label(tl!("Macro:"));
-        egui::ComboBox::from_id_salt("dev_button_macro").selected_text(f.macro_name.clone()).width(260.0).show_ui(ui, |ui| {
-            for m in &f.macros {
-                ui.selectable_value(&mut f.macro_name, m.clone(), m);
-            }
-        });
+        let macros: Vec<Entry<String>> = f.macros.iter().map(|m| Entry::new(m.clone(), m.clone())).collect();
+        ComboBox::new("", Bind::bound(&mut f.macro_name), &macros).show(ui);
         ui.end_row();
         ui.label("");
         ui.add(egui::TextEdit::singleline(&mut f.macro_name).hint_text(tl!("or type a name: Module1.Go")).desired_width(260.0));
@@ -339,11 +339,8 @@ fn buttons(app: &mut WordApp, ui: &mut Ui, f: &mut ButtonsForm) -> bool {
         ui.add(egui::TextEdit::singleline(&mut f.label).hint_text(tl!("the macro's name")).desired_width(260.0));
         ui.end_row();
         ui.label(tl!("Tab:"));
-        egui::ComboBox::from_id_salt("dev_button_tab").selected_text(tl!(f.tab.as_str()).to_string()).width(260.0).show_ui(ui, |ui| {
-            for t in BUTTON_TABS {
-                ui.selectable_value(&mut f.tab, t.to_string(), tl!(t));
-            }
-        });
+        let tabs: Vec<Entry<String>> = BUTTON_TABS.iter().map(|t| Entry::new(t.to_string(), tl!(t))).collect();
+        ComboBox::new("", Bind::bound(&mut f.tab), &tabs).show(ui);
         ui.end_row();
         ui.label("");
         ui.add(egui::TextEdit::singleline(&mut f.tab).hint_text(tl!("or a new tab's name")).desired_width(260.0));

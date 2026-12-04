@@ -343,6 +343,11 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// The tokens for the interface's current appearance: dark where egui's style is dark.
+    pub fn get(ctx: &egui::Context) -> Tokens {
+        if ctx.global_style().visuals.dark_mode { Tokens::dark() } else { Tokens::light() }
+    }
+
     pub fn light() -> Self {
         Tokens {
             dark: false,
@@ -1059,12 +1064,5 @@ mod tests {
             symbols.iter().filter(|(c, _)| !f.has_glyph(&font, *c)).map(|(c, file)| format!("{c} U+{:04X} in {file}", *c as u32)).collect()
         });
         assert!(missing.is_empty(), "symbols without a glyph: {missing:#?}");
-    }
-}
-
-impl Tokens {
-    /// The tokens for the interface's current appearance: dark where egui's style is dark.
-    pub fn get(ctx: &egui::Context) -> Tokens {
-        if ctx.global_style().visuals.dark_mode { Tokens::dark() } else { Tokens::light() }
     }
 }
