@@ -1604,8 +1604,9 @@ fn a_link_over_two_paragraphs_keeps_their_text() {
     let r = s.run("insert.link", &json!({"url": "https://example.org/", "text": "both"})).unwrap();
     assert_eq!(texts(&s), ["one", "two"]);
     assert_eq!(links(&s), [("One".into(), false), ("two".into(), false)]);
-    assert!(r.get("warning").is_some_and(|w| w.is_string()), "the result says the text was kept: {r}");
-    assert!(!s.status.is_empty(), "the status line says the text was kept");
+    let warning = r.get("warning").and_then(|w| w.as_str()).unwrap_or_default();
+    assert!(!warning.is_empty(), "the result says the text was kept: {r}");
+    assert_eq!(s.status, warning, "the status line says the same");
     // Text to display left as the selection shows it is no change, so there is nothing to report.
     let mut s = typed("go see kiln now");
     run(&mut s, "select.text", json!({"text": "see"}));
