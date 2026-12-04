@@ -3829,6 +3829,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "harfrust"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "865dcc4105d51c323d8fedbb2d75b5e9c8ecddf5613f74c82f851d0afbc97114"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "read-fonts 0.46.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9255,7 +9268,7 @@ name = "wordcraft-fonts"
 version = "0.20.0"
 dependencies = [
  "brotli-decompressor 5.0.3",
- "harfrust 0.13.3",
+ "harfrust 0.15.0",
  "kurbo",
  "log",
  "serde_json",
