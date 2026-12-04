@@ -563,6 +563,17 @@ fn run_source_paths(rest: &[String], script: Option<&script::Script>) -> (Option
     (from_file, from_template)
 }
 
+/// Show a successful command's result, or its warning when results aren't printed.
+fn report_run_result(id: &str, result: &Value, print: bool) -> Result<(), Failure> {
+    if print {
+        return write_stdout(|o| writeln!(o, "{id}: {result}"));
+    }
+    if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+        let _ = writeln!(std::io::stderr().lock(), "wordcraft-cli: warning: {}", escape_text(warning, false));
+    }
+    Ok(())
+}
+
 /// Run the subcommand named by `args` (the command line after the program name). Files named
 /// there are opened by their real names, which may not be valid Unicode.
 fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
@@ -666,9 +677,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             let print = rest.iter().any(|a| a == "--print");
             for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
                 let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
-                if print {
-                    write_stdout(|o| writeln!(o, "{id}: {r}"))?;
-                }
+                report_run_result(id, &r, print)?;
             }
             let mut i = 0;
             while i < rest.len() {
@@ -681,9 +690,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                         None => (spec.clone(), json!({})),
                     };
                     let r = s.run(&id, &params).map_err(|e| engine_error(format!("{id}: {e}")))?;
-                    if print {
-                        write_stdout(|o| writeln!(o, "{id}: {r}"))?;
-                    }
+                    report_run_result(&id, &r, print)?;
                     i += 2;
                 } else {
                     i += 1;
