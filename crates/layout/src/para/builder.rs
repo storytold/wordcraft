@@ -5,7 +5,8 @@ use super::chars::{
 };
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
-use super::{Arc, Document, FaceRef, NumeralMode, ResolvedChar, RubyAlign, SOFT_HYPHEN};
+use super::{Arc, Document, FaceRef, NumeralMode, OBJ, ResolvedChar, RubyAlign, SOFT_HYPHEN};
+use wordcraft_fonts::ShapeContext;
 
 pub(super) struct Builder<'a> {
     pub(super) env: &'a ParaEnv<'a>,
@@ -51,6 +52,25 @@ struct SegmentInput<'a> {
     context: &'a [bool],
 }
 
+/// Whether `face` draws `cluster`, a character and its combining marks, with no missing glyph.
+/// The shaper composes a pair the face has a precomposed glyph for (`=` and U+0338 as `≠`), so a
+/// face without the mark itself can still draw the pair.
+fn draws_all(face: FaceRef, cluster: &str) -> bool {
+    let glyphs = wordcraft_fonts::shape_in(&face, cluster, &[], |c| c, ShapeContext::default());
+    !glyphs.is_empty() && glyphs.iter().all(|g| g.gid != 0)
+}
+
+/// A face other than `current` that draws all of `cluster` (CSS Fonts 4 §5.3, cluster matching):
+/// the run's Thai face or its own font when one does, else the first face in fallback order with
+/// every character of it that draws something.
+fn cluster_face(cluster: &str, current: FaceRef, run_face: Option<FaceRef>, primary: FaceRef, bold: bool, italic: bool) -> Option<FaceRef> {
+    if let Some(f) = run_face.into_iter().chain([primary]).filter(|f| f.id() != current.id()).find(|f| draws_all(*f, cluster)) {
+        return Some(f);
+    }
+    let chars: Vec<char> = cluster.chars().filter(|c| draws_something(*c)).collect();
+    wordcraft_fonts::FontDb::global().fallback_for_run(&chars, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
+}
+
 impl<'a> Builder<'a> {
     /// Displayed form of `c` at run-relative byte `at` (Word › Numeral): one char in, one
     /// char out. `rtl` is the shaping direction; in Context mode `context` (from
@@ -67,6 +87,10 @@ impl<'a> Builder<'a> {
         let mut seg_start = 0;
         let mut cur: Option<SegKey> = None;
         let mut segs = Vec::new();
+        // The character the marks after it belong to: where it starts, and as drawn.
+        let mut base: Option<(usize, char)> = None;
+        // The character whose cluster was matched, and whether its marks stay with it.
+        let mut matched: Option<(usize, bool)> = None;
         for (i, c) in text.char_indices() {
             let rtl = use_levels && levels.get(lbase + i).is_some_and(|l| l % 2 == 1);
             let c = show(c);
@@ -77,19 +101,67 @@ impl<'a> Builder<'a> {
                 _ => rc_cs.is_some() && rc.uses_complex(dc),
             };
             let primary = if complex { primary_cs.unwrap_or(primary) } else { primary };
-            let face = match cur {
-                Some(k) if mark => k.face,
+            let (bold, italic) = if complex { (rc.bold_cs, rc.italic_cs) } else { (rc.bold, rc.italic) };
+            // A mark stays in the face of the character it belongs to (Arabic harakat with their
+            // letter, so the letters join) while that face draws it. When it doesn't, the
+            // character and its marks go together to a face that draws them all (CSS Fonts 4
+            // §5.3, cluster matching). With no such face, a mark in left-to-right text that isn't
+            // complex script is matched on its own like any other character; in right-to-left or
+            // complex-script text it stays with its letter (#7865). A cluster is matched once, at
+            // its first mark the face lacks: matching it again at every later mark would make a
+            // long run of marks quadratic.
+            let mut with_base = false;
+            let mut moved = None;
+            if let Some(k) = cur.filter(|_| mark) {
+                let current = k.face.unwrap_or(primary);
+                with_base = !draws_something(c) || current.covers(dc);
+                if !with_base {
+                    match (base.filter(|(at, _)| *at >= seg_start), matched) {
+                        (Some((at, _)), Some((done, stays))) if done == at => with_base = stays,
+                        (Some((at, b)), _) => {
+                            let marks = text.get(at..).unwrap_or("").chars().skip(1).map(show).take_while(|m| is_mark(*m));
+                            let all: String = std::iter::once(b).chain(marks).inspect(|_| crate::work::steps(1)).collect();
+                            if draws_all(current, &all) {
+                                with_base = true;
+                            } else if let Some(f) = cluster_face(&all, current, run_face, primary, bold, italic) {
+                                // The character goes to that face with its marks.
+                                if at > seg_start {
+                                    segs.push((seg_start, at, k));
+                                    seg_start = at;
+                                }
+                                let face = (f.id() != primary.id()).then_some(f);
+                                cur = Some(SegKey { face, ..k });
+                                moved = Some(face);
+                            } else {
+                                with_base = k.complex || k.rtl;
+                            }
+                            matched = Some((at, with_base || moved.is_some()));
+                        }
+                        (None, _) => with_base = k.complex || k.rtl,
+                    }
+                }
+            }
+            if !mark {
+                base = (!c.is_control() && c != OBJ).then_some((i, dc));
+            }
+            let face = match (moved, cur) {
+                (Some(face), _) => face,
+                (None, Some(k)) if with_base => k.face,
                 _ if !complex && east_asian(c) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
                 _ if !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => run_face,
                 _ if primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
-                Some(SegKey { face: Some(face), .. }) if face.covers(dc) => Some(face),
+                (None, Some(SegKey { face: Some(face), .. })) if face.covers(dc) => Some(face),
                 _ if !complex && ea_face.is_some() && crate::kinsoku::is_east_asian(c) => ea_face,
-                _ => {
-                    let (bold, italic) = if complex { (rc.bold_cs, rc.italic_cs) } else { (rc.bold, rc.italic) };
-                    wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
-                }
+                _ => wordcraft_fonts::FontDb::global().fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
             };
-            let key = SegKey { face, small: rc.small_caps && !rc.caps && c.is_lowercase(), complex, rtl };
+            // A mark is set like the character it belongs to, as for `complex`: in small capitals at
+            // that character's size, so the two stay in one shaping run and its cluster is matched
+            // whole.
+            let small = match cur {
+                Some(k) if mark => k.small,
+                _ => rc.small_caps && !rc.caps && c.is_lowercase(),
+            };
+            let key = SegKey { face, small, complex, rtl };
             match cur {
                 Some(previous) if previous.same(&key) => {}
                 Some(previous) => {
@@ -138,6 +210,15 @@ impl<'a> Builder<'a> {
         // the height Word gives it.
         let (a, d) = match wordcraft_fonts::word::symbol_line(&rc.font, &r) {
             Some((a, d)) => (a * face.upem, d * face.upem),
+            // A character Times New Roman or its metric twin lacks: the twin lacks more than
+            // Times New Roman ("‒", "₽" in Liberation Serif), so the line is as tall as the run's
+            // font, as with Times New Roman in Word, not as the taller fallback. East Asian text
+            // keeps its face's height.
+            None if face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian() => {
+                let (a, d) = wordcraft_fonts::word::line_metrics(&r.face);
+                let k = face.upem / r.face.upem.max(1.0);
+                (a * k, d * k)
+            }
             None => wordcraft_fonts::word::line_metrics(&face),
         };
         let k = size as f64 / face.upem.max(1.0);
@@ -149,6 +230,7 @@ impl<'a> Builder<'a> {
         };
         let st = StyleRun {
             face,
+            requested_face: r.face,
             size,
             synth_bold,
             synth_italic,
@@ -213,7 +295,9 @@ impl<'a> Builder<'a> {
             if let Some(f) = missing.latin.filter(|_| asks_latin) {
                 self.note_substituted(f, drawn);
             }
-            if let Some(f) = missing.east_asian.filter(|_| !in_ea_font && sub.chars().any(east_asian)) {
+            // A missing East Asian font has no face of its own: CJK text drawn in the East Asian
+            // face is in its font table alternate (#2702) and still asks for it.
+            if let Some(f) = missing.east_asian.filter(|_| sub.chars().any(east_asian)) {
                 self.note_substituted(f, drawn);
             }
         }
@@ -226,6 +310,19 @@ impl<'a> Builder<'a> {
 
     /// `dir`: the bidi levels `text` is shaped by (see [`Dir`]).
     pub(super) fn shape_with(&mut self, text: &str, base: usize, rc: &Arc<ResolvedChar>, kind_override: Option<ClKind>, dir: Dir<'_>) {
+        self.shape_around(text, base, rc, kind_override, dir, ShapeContext::default());
+    }
+
+    /// `around`: the text shown beside `text`, which its first and last letters may join.
+    pub(super) fn shape_around(
+        &mut self,
+        text: &str,
+        base: usize,
+        rc: &Arc<ResolvedChar>,
+        kind_override: Option<ClKind>,
+        dir: Dir<'_>,
+        around: ShapeContext<'_>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -234,25 +331,31 @@ impl<'a> Builder<'a> {
         let rc_cs: Option<Arc<ResolvedChar>> = text.chars().any(|c| rc.uses_complex(c)).then(|| Arc::new(rc.complex()));
         let family = lookup_family(self.env.doc, &rc.font);
         let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+        // The requested font is missing when it was substituted, or when another family stands in
+        // for it: its font table alternate (#2702), which may itself be installed.
+        let requested_missing = resolved.substituted || !family.eq_ignore_ascii_case(&rc.font);
         let primary = resolved.face;
         // Symbol-font characters are laid out as their Unicode equivalents.
         let sym = SymbolRun::of(&rc.font, &resolved);
         let show = |c: char| sym.map_or(c, |m| m.show(c));
-        // A font isn't installed when it was substituted, or looked up as a missing roman font.
+        // A font isn't installed when it was substituted, or looked up as a missing roman font or
+        // its font table alternate (#2702).
         let resolved_cs = rc_cs.as_ref().map(|r| {
             let family = lookup_family(self.env.doc, &r.font);
             let resolved = wordcraft_fonts::word::resolve(family, r.bold, r.italic);
-            (resolved.face, resolved.substituted || family != r.font)
+            (resolved.face, resolved.substituted || !family.eq_ignore_ascii_case(&r.font))
         });
         let primary_cs = resolved_cs.map(|(face, _)| face);
-        // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsia`) when
-        // it is installed and has them.
-        let wanted_ea = rc
-            .font_ea
-            .as_deref()
-            .filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian))
-            .map(|f| (f, wordcraft_fonts::word::resolve(f, rc.bold, rc.italic)));
-        let primary_ea = wanted_ea.filter(|(_, r)| !r.substituted).map(|(_, r)| r.face);
+        // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
+        // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
+        // installed and has them.
+        let wanted_ea =
+            super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
+                let family = lookup_family(self.env.doc, f);
+                let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
+                (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
+            });
+        let primary_ea = wanted_ea.filter(|(_, r, _)| !r.substituted).map(|(_, r, _)| r.face);
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {
             Dir::Para => (&self.levels, base),
@@ -264,7 +367,7 @@ impl<'a> Builder<'a> {
         // A missing Thai font: one face for the run's Thai and Latin text (#1549). A run with its
         // own complex-script font keeps that font for the Thai letters.
         let run_face: Option<FaceRef> = if primary_cs.is_none_or(|f| f.id() == primary.id()) {
-            thai_run_face(&rc.font, resolved.substituted, primary, text, rc.bold, rc.italic)
+            thai_run_face(&rc.font, requested_missing, primary, text, rc.bold, rc.italic)
         } else {
             None
         };
@@ -300,9 +403,9 @@ impl<'a> Builder<'a> {
             context: &context,
         });
         let missing = MissingFonts {
-            latin: (resolved.substituted || family != rc.font).then_some(rc.font.as_str()),
+            latin: requested_missing.then_some(rc.font.as_str()),
             complex: rc_cs.as_ref().filter(|_| resolved_cs.is_some_and(|(_, missing)| missing)).map(|r| r.font.as_str()),
-            east_asian: wanted_ea.filter(|(_, r)| r.substituted).map(|(f, _)| f),
+            east_asian: wanted_ea.filter(|(_, _, missing)| *missing).map(|(f, _, _)| f),
             names_east_asian: wanted_ea.is_some(),
         };
         self.note_missing_fonts(text, &segs, (primary, primary_cs, primary_ea), &missing);
@@ -374,10 +477,15 @@ impl<'a> Builder<'a> {
             let from = usize::from(rc.kerned());
             let to = if ligatures.is_some() { all.len() } else { 1 };
             let features: &[wordcraft_fonts::Feature] = all.get(from..to).unwrap_or_default();
+            // Letters join across a change of font or direction inside the run too.
+            let around = ShapeContext {
+                before: if a == 0 { around.before } else { text.get(..a).unwrap_or("") },
+                after: if b == text.len() { around.after } else { text.get(b..).unwrap_or("") },
+            };
             let shaped = if use_levels {
-                wordcraft_fonts::shape_run(&st.face, shape_text, features, map, key.rtl)
+                wordcraft_fonts::shape_run_in(&st.face, shape_text, features, map, key.rtl, around)
             } else {
-                wordcraft_fonts::shape(&st.face, shape_text, features, map)
+                wordcraft_fonts::shape_in(&st.face, shape_text, features, map, around)
             };
             let k = st.size / st.face.upem.max(1.0) as f32;
             let hscale = rc.scale / 100.0;
@@ -396,12 +504,15 @@ impl<'a> Builder<'a> {
                 let ge = bounds.get(bi + 1).copied().unwrap_or(shape_text.len());
                 let g0 = self.glyphs.len() as u32;
                 let mut adv = 0.0f32;
+                // What kerning added to the last glyph's advance: its pair with the next glyph.
+                let mut kern = 0.0f32;
                 while let Some(g) = shaped.get(gi) {
                     if g.cluster >= ge {
                         break;
                     }
                     self.glyphs.push(Glyph { gid: g.gid, dx: adv + g.x_offset as f32 * k * hscale, dy: g.y_offset as f32 * k });
                     adv += g.x_advance as f32 * k * hscale;
+                    kern = if rc.kerned() && !key.rtl { pair_with_next(g, st.face.advance(g.gid)) * k * hscale } else { 0.0 };
                     gi += 1;
                 }
                 let g1 = self.glyphs.len() as u32;
@@ -429,6 +540,7 @@ impl<'a> Builder<'a> {
                     obj_h: 0.0,
                     obj_d: 0.0,
                     dot: s == "." || s == ",",
+                    kern: if kind == ClKind::Text && g1 == g0 + 1 { kern } else { 0.0 },
                 });
             }
             if matches!(dir, Dir::Para) {
@@ -471,6 +583,13 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            // The ligature glyph's kerning pair with the following glyph belongs after its last
+            // letter, not on the head inside the ligature (#8618).
+            if let Some((head, rest)) = self.clusters.get_mut(i..=i + n).and_then(|cs| cs.split_first_mut())
+                && let Some(last) = rest.last_mut()
+            {
+                last.kern = std::mem::take(&mut head.kern);
+            }
             i += n + 1;
         }
     }
@@ -501,6 +620,7 @@ impl<'a> Builder<'a> {
                 obj_h: 0.0,
                 obj_d: 0.0,
                 dot: false,
+                kern: 0.0,
             });
             return;
         };
@@ -534,7 +654,20 @@ impl<'a> Builder<'a> {
         let style = first.style;
         let g1 = added.last().map(|c| c.g1).unwrap_or(g0);
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
-        self.clusters.push(Cluster { start, end, adv: x, kind: ClKind::Text, style, g0, g1, break_after: false, obj_h: 0.0, obj_d: 0.0, dot: false });
+        self.clusters.push(Cluster {
+            start,
+            end,
+            adv: x,
+            kind: ClKind::Text,
+            style,
+            g0,
+            g1,
+            break_after: false,
+            obj_h: 0.0,
+            obj_d: 0.0,
+            dot: false,
+            kern: 0.0,
+        });
     }
 
     /// Shape `texts` on top of one another as one cluster for `start..end`: each aligned within
@@ -584,9 +717,36 @@ impl<'a> Builder<'a> {
         if !text.is_empty() {
             self.shown.push((k, text, ranges));
         }
-        self.clusters.push(Cluster { start, end, adv, kind: ClKind::Text, style, g0, g1, break_after: false, obj_h: 0.0, obj_d: 0.0, dot: false });
+        self.clusters.push(Cluster {
+            start,
+            end,
+            adv,
+            kind: ClKind::Text,
+            style,
+            g0,
+            g1,
+            break_after: false,
+            obj_h: 0.0,
+            obj_d: 0.0,
+            dot: false,
+            kern: 0.0,
+        });
         Some(k)
     }
+}
+
+/// What kerning added to a glyph's advance (in font units) for its pair with the next glyph. An
+/// old-style `kern` table's pair is split between its two glyphs, the second's half in its advance
+/// and its offset alike: that half is the pair with the glyph before, which stays on the line.
+fn pair_with_next(g: &wordcraft_fonts::ShapedGlyph, plain_advance: f64) -> f32 {
+    let added = g.x_advance as f32 - plain_advance as f32;
+    let before = if added != 0.0 { g.x_offset as f32 } else { 0.0 };
+    added - before
+}
+
+/// Times New Roman or one of its metric twins.
+fn is_times_twin(family: &str) -> bool {
+    ["Times New Roman", "Liberation Serif", "Tinos"].iter().any(|f| family.eq_ignore_ascii_case(f))
 }
 
 /// Lay out an `EQ \o` field (ECMA-376 Part 1 §17.16.5.20): its arguments drawn on top of one

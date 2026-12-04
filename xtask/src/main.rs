@@ -4,6 +4,7 @@
 //! invoked through `std::process::Command`.
 
 mod assets;
+mod docx_corpus;
 mod ico;
 mod layers;
 mod parity;
@@ -19,8 +20,8 @@ usage: cargo xtask <command>
 
 commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
-  layers          enforce the crate dependency layering (plan/architecture.md §3)
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (one call)
+  layers          enforce the crate dependency layering (docs/architecture.md, Layers)
+  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and their wasm-safe test targets
   test            workspace tests (cargo nextest when installed, else cargo test), the interface
                   audit with its missing-translation report, then doctests
   i18n-report     the interface audit: fails on text that skips the catalog, and prints the
@@ -32,8 +33,14 @@ commands:
                   (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
+  docx-corpus --dir <path> [--out <report.json>] [--all-pages] [--timeout <secs>] [--cli <path>]
+                  open, render and round-trip every .docx under a local corpus; writes JSON + Markdown
+                  (--all-pages renders every page; --cli uses an existing wordcraft-cli;
+                  `docx-corpus --help` lists all options)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   parity          recompute the Word feature-parity summary in docs/parity-checklist.md
+  version [set X.Y.Z[-pre]]
+                  show the workspace version, or set it and update Cargo.lock
   visual-diff <ref.pdf> <test.pdf> <outdir> [--private] [--dpi N]
                   compare two PDFs of a document page by page (SSIM, line breaks, offsets);
                   needs poppler (pdftoppm, pdftotext)
@@ -53,6 +60,7 @@ fn main() -> ExitCode {
         Some("language") => cmd_language(),
         Some("ci") => cmd_ci(),
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("docx-corpus") => docx_corpus::run(&rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("parity") => parity::run(&root()),
         Some("ico") => ico::run(&rest),
@@ -100,7 +108,7 @@ pub fn metadata() -> Result<serde_json::Value, String> {
 
 fn cmd_layers() -> Result<(), String> {
     let crates = layers::from_metadata(&metadata()?)?;
-    println!("Dependency layering (plan/architecture.md §3)\n");
+    println!("Dependency layering (docs/architecture.md, Layers)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
         let ws: Vec<String> = c
@@ -147,9 +155,18 @@ fn wasm_set() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// One `cargo check` for the whole set: each crate is checked once, and
-/// `--keep-going` still reports every failing crate. Features unify across the
-/// set, so each crate is checked with the union of the features the set enables.
+/// Crates in `wasm_set()` whose test targets still rely on native-only APIs or
+/// dev-dependencies (`proptest` -> `wait-timeout`, `rayon`, `egui_kittest`, `load_system_fonts`).
+const WASM_TEST_EXCLUDED: &[&str] = &["doc", "docx", "fonts", "formats", "ui-egui", "validate", "zotero"];
+
+fn wasm_test_set(set: &[String]) -> Vec<String> {
+    set.iter().filter(|pkg| !WASM_TEST_EXCLUDED.contains(&layers::short_name(pkg))).cloned().collect()
+}
+
+/// Checks the wasm-safe crates for `wasm32-unknown-unknown` (first all library
+/// targets together so features unify across the set, then `--tests` for the
+/// subset whose test targets compile on wasm32). `--keep-going` still reports
+/// every failing crate.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
     if set.is_empty() {
@@ -161,7 +178,16 @@ fn cmd_wasm() -> Result<(), String> {
         c.args(["-p", pkg]);
     }
     run(c, &format!("cargo check --target wasm32-unknown-unknown --keep-going -p {}", set.join(" -p ")))?;
-    println!("\nwasm32-unknown-unknown check: ok ({} crates: {})", set.len(), set.join(", "));
+    let test_set = wasm_test_set(&set);
+    if !test_set.is_empty() {
+        let mut t = cargo();
+        t.args(["check", "--target", "wasm32-unknown-unknown", "--tests", "--keep-going"]);
+        for pkg in &test_set {
+            t.args(["-p", pkg]);
+        }
+        run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
+    }
+    println!("\nwasm32-unknown-unknown check: ok ({} crates, {} test targets: {})", set.len(), test_set.len(), set.join(", "));
     Ok(())
 }
 
