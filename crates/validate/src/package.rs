@@ -1151,7 +1151,6 @@ fn withheld_local_cause(reason: WithheldLocalAttribution) -> String {
         WithheldLocalAttribution::UnresolvedDisk => "unresolved ZIP64 starting disk".to_string(),
         WithheldLocalAttribution::UnresolvedLocalOffset => "ambiguous or unresolved ZIP64 local offset".to_string(),
         WithheldLocalAttribution::MalformedExtra => "unreadable central extra fields".to_string(),
-        WithheldLocalAttribution::LocalNameMismatch => "local header filename differs from central directory".to_string(),
     }
 }
 
@@ -1195,8 +1194,6 @@ enum WithheldLocalAttribution {
     UnresolvedLocalOffset,
     /// The entry's central-directory extra fields could not be scanned completely for ZIP64 blocks.
     MalformedExtra,
-    /// The local file header at the resolved offset names a different entry than the central record.
-    LocalNameMismatch,
 }
 
 /// The parsed zip central directory: the raw records examined within the entry budget, and
@@ -1326,7 +1323,9 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let mut names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut decoded_names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut i = usize::try_from(cd_off).ok()?;
-    let mut versions = VersionScanState::default();
+    let mut malformed_version = None;
+    let mut unreadable_local_headers = None;
+    let mut withheld_local_attribution = None;
     for _ in 0..examined {
         if u32_at(bytes, i)? != 0x0201_4B50 {
             return None;
@@ -1339,7 +1338,24 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
         reader_accepts_central_record(header, extra, comment, cd_off)?;
-        versions.record_entry(bytes, header, extra, name, directory, names.len());
+        let central_version = u16_at(bytes, i + 6)?;
+        record_malformed_version(&mut malformed_version, names.len(), "central", central_version);
+        match attributed_local_offset(header, extra, directory.disk) {
+            Ok(local) => {
+                if let Some(local_version) = local_version_needed(bytes, local, cd_off) {
+                    record_malformed_version(&mut malformed_version, names.len(), "local", local_version);
+                } else {
+                    match &mut unreadable_local_headers {
+                        Some((_, count)) => *count += 1,
+                        None => unreadable_local_headers = Some((names.len(), 1)),
+                    }
+                }
+            }
+            Err(reason) => match &mut withheld_local_attribution {
+                Some((_, _, count)) => *count += 1,
+                None => withheld_local_attribution = Some((names.len(), reason, 1)),
+            },
+        }
         // Validate the name metadata against the reader before trusting this directory record.
         decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
         names.push(name);
@@ -1354,62 +1370,18 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         consistent,
         names,
         decoded_names,
-        malformed_version: versions.malformed_version,
-        unreadable_local_headers: versions.unreadable_local_headers,
-        withheld_local_attribution: versions.withheld_local_attribution,
+        malformed_version,
+        unreadable_local_headers,
+        withheld_local_attribution,
         total: count,
         truncated,
     })
 }
 
-/// Result of probing a local file header for its raw version-needed field.
-enum LocalVersionNeeded {
-    Version(u16),
-    Unreadable,
-    NameMismatch,
-}
-
-/// Accumulated raw version-needed findings and local-header coverage gaps from the central directory scan.
-#[derive(Default)]
-struct VersionScanState {
-    malformed_version: Option<(usize, &'static str, u16)>,
-    unreadable_local_headers: Option<(usize, usize)>,
-    withheld_local_attribution: Option<(usize, WithheldLocalAttribution, usize)>,
-}
-
-impl VersionScanState {
-    /// Record central and local version-needed observations for one examined central record.
-    fn record_entry(&mut self, bytes: &[u8], header: &[u8], extra: &[u8], name: &[u8], directory: &DirectoryView, index: usize) {
-        if let Some(central_version) = u16_at(header, 6) {
-            record_malformed_version(&mut self.malformed_version, index, "central", central_version);
-        }
-        match attributed_local_offset(header, extra, directory.disk) {
-            Ok(local) => match local_version_needed(bytes, local, directory.start, name) {
-                LocalVersionNeeded::Version(local_version) => record_malformed_version(&mut self.malformed_version, index, "local", local_version),
-                LocalVersionNeeded::Unreadable => match &mut self.unreadable_local_headers {
-                    Some((_, count)) => *count += 1,
-                    None => self.unreadable_local_headers = Some((index, 1)),
-                },
-                LocalVersionNeeded::NameMismatch => {
-                    record_withheld_local(&mut self.withheld_local_attribution, index, WithheldLocalAttribution::LocalNameMismatch);
-                }
-            },
-            Err(reason) => record_withheld_local(&mut self.withheld_local_attribution, index, reason),
-        }
-    }
-}
-
-/// Record the first withheld local-header attribution and count subsequent withheld entries.
-fn record_withheld_local(slot: &mut Option<(usize, WithheldLocalAttribution, usize)>, index: usize, reason: WithheldLocalAttribution) {
-    match slot {
-        Some((_, _, count)) => *count += 1,
-        None => *slot = Some((index, reason, 1)),
-    }
-}
-
-/// Validate a local file header's 30-byte fixed prefix, signature, and declared filename +
-/// extra-field lengths strictly before `directory_start`, returning `(fixed_header, local_name)`.
-fn local_header_prefix(bytes: &[u8], offset: u64, directory_start: u64) -> Option<(&[u8], &[u8])> {
+/// Read a local file header's version-needed field before the reader masks its high byte.
+/// Validates the 30-byte fixed prefix, signature, and declared filename + extra-field lengths
+/// against the bytes available before `directory_start` before trusting the version field.
+fn local_version_needed(bytes: &[u8], offset: u64, directory_start: u64) -> Option<u16> {
     let start = usize::try_from(offset).ok()?;
     let dir_start = usize::try_from(directory_start).ok()?;
     let fixed_end = start.checked_add(30)?;
@@ -1422,26 +1394,11 @@ fn local_header_prefix(bytes: &[u8], offset: u64, directory_start: u64) -> Optio
     }
     let name_len = usize::from(u16_at(header, 26)?);
     let extra_len = usize::from(u16_at(header, 28)?);
-    let name_end = fixed_end.checked_add(name_len)?;
-    let header_end = name_end.checked_add(extra_len)?;
+    let header_end = fixed_end.checked_add(name_len)?.checked_add(extra_len)?;
     if header_end > dir_start || bytes.get(start..header_end).is_none() {
         return None;
     }
-    Some((header, bytes.get(fixed_end..name_end)?))
-}
-
-/// Read a local file header's version-needed field before the reader masks its high byte.
-/// Validates the 30-byte fixed prefix, signature, and declared filename + extra-field lengths
-/// against the bytes available before `directory_start`, and confirms the local header's raw
-/// filename matches `central_name` before trusting the version field.
-fn local_version_needed(bytes: &[u8], offset: u64, directory_start: u64, central_name: &[u8]) -> LocalVersionNeeded {
-    let Some((header, local_name)) = local_header_prefix(bytes, offset, directory_start) else {
-        return LocalVersionNeeded::Unreadable;
-    };
-    if local_name != central_name {
-        return LocalVersionNeeded::NameMismatch;
-    }
-    u16_at(header, 4).map_or(LocalVersionNeeded::Unreadable, LocalVersionNeeded::Version)
+    u16_at(header, 4)
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.
