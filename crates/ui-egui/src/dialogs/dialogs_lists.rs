@@ -117,6 +117,12 @@ pub struct LevelForm {
     pub bold: bool,
     pub italic: bool,
     pub legal: bool,
+    /// A Word 2010 custom number pattern (`w:format`) as read; carried back to `list.define`
+    /// unless the format combo changes, so opening the dialog and pressing OK keeps it.
+    pub custom_format: String,
+    /// The format string as read, to tell an untouched combo from a chosen standard format.
+    #[serde(skip)]
+    format0: String,
 }
 
 impl LevelForm {
@@ -141,13 +147,30 @@ impl LevelForm {
             bold: v.get("bold").and_then(Value::as_bool).unwrap_or(false),
             italic: v.get("italic").and_then(Value::as_bool).unwrap_or(false),
             legal: v.get("legal").and_then(Value::as_bool).unwrap_or(false),
+            custom_format: s("customFormat"),
+            format0: s("format"),
         }
+    }
+
+    /// A number-style selection updates the format and its number text.
+    fn select_format(&mut self, k: &str, i: usize) {
+        if self.format == k {
+            return;
+        }
+        self.custom_format.clear();
+        if k == "bullet" {
+            self.text = "•".into();
+        } else if self.format == "bullet" || !self.text.contains('%') {
+            self.text = format!("%{}.", i + 1);
+        }
+        self.format = k.to_string();
     }
 
     /// The level as `list.define` takes it.
     pub fn params(&self, i: usize) -> Value {
         json!({
             "format": self.format,
+            "customFormat": if self.format == self.format0 && !self.custom_format.is_empty() { json!(self.custom_format) } else { Value::Null },
             "text": self.text,
             "start": self.start,
             "restartAfter": if !self.restart { json!(0) } else if i > 0 && (self.restart_after as usize) < i { json!(self.restart_after) } else { Value::Null },
@@ -379,13 +402,7 @@ fn number_format(ui: &mut Ui, l: &mut LevelForm, i: usize, styles: &[(String, St
         .collect();
     let current = STYLES.iter().position(|(k, _)| *k == l.format);
     if let Some((k, _)) = pick(ui, "number-style", word(tl!("Number style for this level:")), &names, current, true).and_then(|at| STYLES.get(at)) {
-        // A new style puts this level's number in the text if it had none (a bullet its character).
-        if *k == "bullet" {
-            l.text = "•".into();
-        } else if l.format == "bullet" || !l.text.contains('%') {
-            l.text = format!("%{}.", i + 1);
-        }
-        l.format = k.to_string();
+        l.select_format(k, i);
     }
     let level_name = |n: usize| word(crate::i18n::fmt(tl!("Level {n}"), &[("n", &n.to_string())]));
     if i > 0 {
@@ -692,6 +709,23 @@ mod tests {
     /// handled its request, so the dialog is already open and a second `open` would stack another on it).
     fn opened(app: &WordApp, key: &str) -> craft::ui::dialog::DialogId {
         app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some(key)).map(|d| d.id).expect("the command opened the dialog")
+    }
+
+    #[test]
+    fn changing_number_style_back_does_not_restore_custom_format() {
+        let mut bullet = super::LevelForm::read(0, &json!({"format":"bullet", "text":"★"}));
+        bullet.select_format("bullet", 0);
+        assert_eq!(bullet.text, "★", "reselecting bullet preserves the chosen glyph");
+        let mut l = super::LevelForm::read(0, &json!({"format":"decimal", "text":"[%1]", "customFormat":"0001, 0002, 0003, ..."}));
+        assert_eq!(l.params(0)["customFormat"], "0001, 0002, 0003, ...");
+        l.start = 2;
+        assert_eq!(l.params(0)["customFormat"], "0001, 0002, 0003, ...", "unrelated edits keep the pattern");
+        l.select_format("decimal", 0);
+        assert_eq!(l.params(0)["customFormat"], "0001, 0002, 0003, ...", "same selection keeps the pattern");
+        l.select_format("lowerLetter", 0);
+        assert!(l.params(0)["customFormat"].is_null());
+        l.select_format("decimal", 0);
+        assert!(l.params(0)["customFormat"].is_null(), "returning to the original format must not restore the pattern");
     }
 
     /// #328: the ribbon opens Define New Multilevel List; OK defines the list and numbers the
