@@ -735,6 +735,26 @@ stay out of the rule set (no findings emitted):
 - `m:t` (Office Math text run, `CT_Text`)
 - `c:v` (DrawingML chart cached string/numeric value, `ST_Xstring`)
 
+### Known cap interactions
+
+- **Narrower carrier reference collection and the reference cap (accepted):**
+  Because carrier reference collection now rejects invalid placements (non-exact
+  paths, unprobed `a:graphicData/@uri`, inactive `w:sectPr`, or invalid
+  `w:type`), it no longer spends the per-kind carrier reference budget on them,
+  so in a cap-saturated document a later active reference to a defective header
+  or chart can now be retained instead of truncated away. The grading predicate
+  is unchanged and only exact measured `Error` cells can be promoted this way,
+  so the behaviour is accepted as correct. (Active and MCE-withheld carrier
+  references also use independent per-kind budgets so withheld references can
+  never crowd out a later active reference.)
+- **Withholding and the finding cap (accepted):** Withholding an affected
+  leading-`mc:Fallback` or unresolved-branch candidate emits zero findings, so a
+  withheld header's interim `Warning`s (up to the 5,000-entry finding cap) no
+  longer exhaust the finding budget and drop a later part's defect to
+  `Incomplete`. The grading predicate is unchanged and only exact measured
+  `Error` cells can be promoted from cap-dropped `Incomplete` to `Error` this
+  way; this behaviour is accepted as correct.
+
 ### Known inherited limitation
 
 - **Depth check Start-only mismatch:** `STRUCT-TEXT-CHILD` runs inside the
