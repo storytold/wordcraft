@@ -812,32 +812,38 @@ impl Document {
 
     /// Where text typed at `pos` goes when `pos` is in a cell that a merged cell above covers: the
     /// start of the merged cell, since a covered cell shows nothing and a file has no place for
-    /// what it holds. `None` when the cell is not covered.
-    fn covered_target(&self, pos: &Pos) -> Option<Pos> {
-        let mut blocks = self.story(pos.story)?;
+    /// what it holds. `Ok(None)` when no cell on the way to `pos` is covered (a continuation with no
+    /// merged cell above it is not), an error when the merged cell has no paragraph to start with.
+    fn covered_target(&self, pos: &Pos) -> Result<Option<Pos>> {
+        let Some(mut blocks) = self.story(pos.story) else { return Ok(None) };
         let path: &[u32] = &pos.path.0;
         for (depth, step) in pos.path.parent().chunks(3).enumerate() {
-            let [block, row, cell] = step else { return None };
-            let Some(Block::Table(t)) = blocks.get(*block as usize).map(|b| &**b) else { return None };
+            let [block, row, cell] = step else { return Ok(None) };
+            let Some(Block::Table(t)) = blocks.get(*block as usize).map(|b| &**b) else { return Ok(None) };
             let (row, cell) = (*row as usize, *cell as usize);
-            let here = t.rows.get(row)?.cells.get(cell)?;
-            if here.props.vmerge == VMerge::Continue {
-                let (top, _) = t.vertical_extent(row, cell)?;
-                let merged = t.cell_at_grid(top, t.grid_col(row, cell))?;
-                let first = t.rows.get(top)?.cells.get(merged)?.blocks.first()?;
-                let Block::Para(_) = &**first else { return None };
+            let Some(here) = t.rows.get(row).and_then(|r| r.cells.get(cell)) else { return Ok(None) };
+            if here.props.vmerge == VMerge::Continue
+                && let Some((top, _)) = t.vertical_extent(row, cell)
+                && top != row
+            {
+                let Some(merged) = t.cell_at_grid(top, t.grid_col(row, cell)) else { return Ok(None) };
                 let mut target: Vec<u32> = path[..depth * 3].to_vec();
                 target.extend([*block, top as u32, merged as u32, 0]);
-                return Some(Pos { story: pos.story, path: Path(target), off: 0 });
+                let starts_with_para =
+                    t.rows.get(top).and_then(|r| r.cells.get(merged)).and_then(|c| c.blocks.first()).is_some_and(|b| matches!(**b, Block::Para(_)));
+                if !starts_with_para {
+                    return Err(DocError::Invalid("this cell is under a merged cell that does not start with a paragraph".into()));
+                }
+                return Ok(Some(Pos { story: pos.story, path: Path(target), off: 0 }));
             }
             blocks = &here.blocks;
         }
-        None
+        Ok(None)
     }
 
     /// An object or a paragraph break can't be put in a covered cell, and isn't moved: an error.
     fn refuse_covered(&self, pos: &Pos) -> Result<()> {
-        match self.covered_target(pos) {
+        match self.covered_target(pos)? {
             Some(_) => Err(DocError::Invalid("this cell is under a merged cell, which holds paragraph breaks and objects".into())),
             None => Ok(()),
         }
@@ -846,7 +852,8 @@ impl Document {
     /// Insert plain text at `pos` (`\n` inside `s` is a manual line break; use
     /// [`Document::split_paragraph`] for paragraph breaks). Returns the position after it.
     pub fn insert_text(&mut self, pos: &Pos, s: &str, props: &CharProps) -> Result<Pos> {
-        if let Some(target) = self.covered_target(pos) {
+        // The target is in a cell no merged cell covers, so this does not loop.
+        if let Some(target) = self.covered_target(pos)? {
             return self.insert_text(&target, s, props);
         }
         let p = self.para_mut(pos.story, &pos.path)?;
