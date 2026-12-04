@@ -192,10 +192,7 @@ impl WordApp {
         crate::office_dialog::show(self, ctx);
         // The add-in's task panes hide while the Backstage, an empty window or a screen mode
         // (Focus, Full Screen) covers the page: their web views would sit over it.
-        if self.ui.backstage
-            || !self.has_document()
-            || self.screen_mode() != craft::ui::shell::ScreenMode::Standard
-        {
+        if self.ui.backstage || !self.has_document() || self.screen_mode() != craft::ui::shell::ScreenMode::Standard {
             crate::office_pane::covered(self);
         }
         if had_dialogs && self.dialog_host.is_empty() && !self.file_dialog_open() && !self.ui.backstage {

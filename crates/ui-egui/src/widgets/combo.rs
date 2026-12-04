@@ -5,7 +5,6 @@ use egui::{Color32, Response, Stroke, Ui};
 
 use crate::theme::Tokens;
 
-
 /// How a drawn button looks this frame. Hover fades in over egui's animation time and the
 /// pressed state blends in while the pointer is down, as on egui's own buttons. Framed buttons
 /// take egui's widget visuals (fill, stroke, text colour, expansion) so they match `ui.button`;

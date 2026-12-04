@@ -1115,7 +1115,6 @@ fn only_hyperlinked_reference_fields_make_links() {
     for plain in [r"REF Spot", r"REF \h", "REF", "", r"PAGE \h", r"TOC \h", r"SEQ Figure \h"] {
         assert_eq!(field_link(&field(plain)), None, "{plain:?}");
     }
-
 }
 
 /// #2945: a cross-reference (`REF … \h`) is a link to its target: Ctrl+click on it goes there,

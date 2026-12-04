@@ -519,14 +519,11 @@ fn take_modelled_parts(doc: &mut wordcraft_doc::Document) {
     // (pictures) isn't only tabs, groups and buttons.
     let manifest = doc.passthrough.get(EMBEDDED_PARTS).cloned();
     let own_rels = |part: &str| {
-        manifest.as_deref().is_some_and(|m| {
-            String::from_utf8_lossy(m).lines().any(|l| l.strip_prefix("R\t").and_then(|r| r.split('\t').next()) == Some(part))
-        })
+        manifest
+            .as_deref()
+            .is_some_and(|m| String::from_utf8_lossy(m).lines().any(|l| l.strip_prefix("R\t").and_then(|r| r.split('\t').next()) == Some(part)))
     };
-    let chosen = ribbons
-        .iter()
-        .find(|t| doc.passthrough.get(t.as_str()).is_some_and(|b| crate::custom_ui::is_v14(b)))
-        .or_else(|| ribbons.first());
+    let chosen = ribbons.iter().find(|t| doc.passthrough.get(t.as_str()).is_some_and(|b| crate::custom_ui::is_v14(b))).or_else(|| ribbons.first());
     let Some(chosen) = chosen else { return };
     if own_rels(chosen) {
         return;
@@ -581,13 +578,7 @@ fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wo
         if part_taken(document, part) {
             log::warn!("docx: {part} is taken by a kept part; the document's ribbon is left out");
         } else {
-            keep_modelled_part(
-                document,
-                part,
-                crate::custom_ui::write(r).into_bytes(),
-                "application/xml",
-                crate::custom_ui::REL_CUSTOM_UI14,
-            );
+            keep_modelled_part(document, part, crate::custom_ui::write(r).into_bytes(), "application/xml", crate::custom_ui::REL_CUSTOM_UI14);
         }
     }
     // The document chat (craft-collab `docs/chat.md`); an empty chat writes no part.
@@ -596,13 +587,7 @@ fn push_modelled_parts(source: &wordcraft_doc::Document, document: &mut craft_wo
         if part_taken(document, part) {
             log::warn!("docx: {part} is taken by a kept part; the chat is left out");
         } else {
-            keep_modelled_part(
-                document,
-                part,
-                source.chat.to_part_bytes(),
-                wordcraft_doc::chat::CONTENT_TYPE,
-                wordcraft_doc::chat::RELATIONSHIP,
-            );
+            keep_modelled_part(document, part, source.chat.to_part_bytes(), wordcraft_doc::chat::CONTENT_TYPE, wordcraft_doc::chat::RELATIONSHIP);
         }
     }
 }

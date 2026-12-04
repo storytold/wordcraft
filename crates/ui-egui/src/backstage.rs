@@ -418,6 +418,5 @@ pub(crate) fn open_recent(app: &mut WordApp, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests;
