@@ -445,12 +445,15 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
     }
     egui::Grid::new("share_grid").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         ui.label(tl!("Connection:"));
-        let current = d.transports.get(d.transport).map(|(_, l)| l.clone()).unwrap_or_default();
-        let options: Vec<Entry<String>> = d.transports.iter().map(|(_, l)| Entry::new(l.clone(), l.clone())).collect();
+        // The id, not the label, is the value: two add-ins may share a label, and the picked one
+        // must be the one whose row was chosen. The closed field shows the label.
+        let current = d.transports.get(d.transport).map(|(id, _)| id.clone()).unwrap_or_default();
+        let options: Vec<Entry<String>> =
+            d.transports.iter().map(|(id, label)| Entry::new(id.clone(), label.clone()).closed_label(label.clone())).collect();
         let mut picked = current.clone();
         ComboBox::new("", Bind::bound(&mut picked), &options).show(ui);
         if picked != current
-            && let Some(i) = d.transports.iter().position(|(_, l)| *l == picked)
+            && let Some(i) = d.transports.iter().position(|(id, _)| *id == picked)
         {
             d.transport = i;
         }

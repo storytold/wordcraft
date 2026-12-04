@@ -20,7 +20,6 @@ use wasm_bindgen::JsCast as _;
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::prefs::Prefs;
 use wordcraft_ui_egui::{HostRequest, Services, WordApp};
-use wordcraft_ui_egui::{Services, WordApp};
 mod font_store;
 mod live_io;
 const CANVAS_ID: &str = "wordcraft_canvas";
@@ -143,8 +142,6 @@ pub fn start() {
                     let requests = crate::api::install(ctx.clone());
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
-                    let control = crate::api::install(cc.egui_ctx.clone());
-                    let mut app = WordApp::new(session, services).with_control(control);
                     let live = live.map(|(events, config)| {
                         events.set_context(cc.egui_ctx.clone());
                         let ev = events.clone();
@@ -157,7 +154,8 @@ pub fn start() {
                         }));
                         LiveShell { io: live_io::LiveIo::new(events), live: None, config, started: false, unsent, in_room }
                     });
-                    // Pasted pictures wait apart from dropped files: the app inserts one only when the page is the edit target (#1349).                    app.autosave = false;
+                    // Pasted pictures wait apart from dropped files; the app inserts one only when the page is the edit target (#1349).
+                    app.autosave = false;
                     app.tell_about_font_downloads();
                     // A region chosen in File › Options replaces the browser's for the first blank
                     // document too (#838).
@@ -298,6 +296,8 @@ fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardE
 /// and feed them through the intake.
 struct WebShell {
     app: WordApp,
+    /// craft-live mode's state, when the page opened in one.
+    live: Option<LiveShell>,
     sender: IntakeSender,
     messages: Rc<RefCell<Vec<String>>>,
     settings: SharedSettings<Prefs>,

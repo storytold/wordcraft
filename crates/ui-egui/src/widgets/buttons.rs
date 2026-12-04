@@ -126,6 +126,16 @@ fn big_button(ui: &mut Ui, app: &mut WordApp, icon: &str, label: &str, id: &str,
     if resp.clicked() && on && !menu {
         run_from_ribbon(app, id, params);
     }
+    // The drawn label is the button's name for a screen reader: raw allocation gives neither the
+    // role nor the name (#8297).
+    let name = label.replace('\n', " ");
+    resp.widget_info(|| {
+        if checked {
+            egui::WidgetInfo::selected(egui::Role::Button, on, checked, &name)
+        } else {
+            egui::WidgetInfo::labeled(egui::Role::Button, on, &name)
+        }
+    });
     resp
 }
 

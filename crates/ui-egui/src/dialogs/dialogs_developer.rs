@@ -59,6 +59,11 @@ pub struct Editor {
     pub current: usize,
     pub text: String,
     pub dirty: bool,
+    /// Unsaved text parked by module name while another module is edited: each module keeps its
+    /// own draft, so saving one never clears another's (#8297).
+    pub parked: Vec<(String, String)>,
+    /// The document the modules were read from; writing them into another would cross the two.
+    pub document: Option<u64>,
     pub error: Option<String>,
     pub new_module: String,
 }
@@ -258,6 +263,7 @@ fn editor(app: &mut WordApp, module: Option<&str>) -> Editor {
         e.current = e.modules.iter().position(|(n, _, _)| n == m).unwrap_or(0);
     }
     e.text = e.modules.get(e.current).map(|(_, _, s)| s.clone()).unwrap_or_default();
+    e.document = Some(app.session.document_id());
     e
 }
 
@@ -463,11 +469,19 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
 /// Adds `Sub name()` to Module1 (made when missing); the module's name.
 fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> String {
     let module = "Module1".to_string();
-    let existing = app
-        .session
-        .run("developer.modules", &json!({}))
-        .ok()
-        .and_then(|r| r.get("modules").and_then(Value::as_array).cloned())
+    // A failed read is not "no Module1": saving on it would replace the module's procedures with
+    // only this one (#8297).
+    let read = match app.session.run("developer.modules", &json!({})) {
+        Ok(r) => r,
+        Err(e) => {
+            *err = Some(e.to_string());
+            return module;
+        }
+    };
+    let existing = read
+        .get("modules")
+        .and_then(Value::as_array)
+        .cloned()
         .and_then(|m| m.into_iter().find(|x| x.get("name").and_then(Value::as_str) == Some("Module1")))
         .and_then(|m| m.get("source").and_then(Value::as_str).map(str::to_string))
         .map(|t| format!("{}\r\n\r\n", t.trim_end()))
@@ -481,6 +495,16 @@ fn create_macro(app: &mut WordApp, name: &str, err: &mut Option<String>) -> Stri
 
 fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
     let mut close = false;
+    // The editor holds one document's modules: writing them into whichever document is active now
+    // would put them in the wrong file (#8297).
+    let elsewhere = e.document.is_some_and(|d| d != app.session.document_id());
+    let crossed =
+        |e: &mut Editor| {
+            e.error = Some(
+            tl!("The editor read another document's modules, which is no longer the active one: close the editor and open it again on that document.")
+                .to_string(),
+        );
+        };
     ui.set_min_width(760.0);
     ui.horizontal(|ui| {
         if ui
@@ -489,15 +513,20 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             .clicked()
         {
             let name = e.modules.get(e.current).map(|(n, _, _)| n.clone()).unwrap_or_else(|| "Module1".into());
-            match app.run("developer.saveModule", json!({"name": name, "source": e.text})) {
-                Ok(_) => {
-                    if let Some(m) = e.modules.get_mut(e.current) {
-                        m.2 = e.text.clone();
+            if elsewhere {
+                crossed(e);
+            } else {
+                match app.run("developer.saveModule", json!({"name": name, "source": e.text})) {
+                    Ok(_) => {
+                        if let Some(m) = e.modules.get_mut(e.current) {
+                            m.2 = e.text.clone();
+                        }
+                        e.parked.retain(|(n, _)| *n != name);
+                        e.dirty = false;
+                        e.error = None;
                     }
-                    e.dirty = false;
-                    e.error = None;
+                    Err(err) => e.error = Some(err),
                 }
-                Err(err) => e.error = Some(err),
             }
         }
         ui.separator();
@@ -506,29 +535,53 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
         if ui.add_enabled(valid, egui::Button::new(tl!("Insert Module"))).clicked() {
             let name = e.new_module.trim().to_string();
             let source = format!("Attribute VB_Name = \"{name}\"\r\n");
-            match app.run("developer.saveModule", json!({"name": name, "source": source})) {
-                Ok(_) => {
-                    e.modules.push((name, "standard".into(), source.clone()));
-                    e.current = e.modules.len() - 1;
-                    e.text = source;
-                    e.dirty = false;
-                    e.new_module.clear();
+            if elsewhere {
+                crossed(e);
+            } else {
+                match app.run("developer.saveModule", json!({"name": name, "source": source})) {
+                    Ok(_) => {
+                        // The open module's unsaved text stays with it, as switching does (#8297).
+                        if e.dirty
+                            && let Some(m) = e.modules.get(e.current)
+                        {
+                            let open = m.0.clone();
+                            e.parked.retain(|(n, _)| *n != open);
+                            e.parked.push((open, e.text.clone()));
+                        }
+                        e.modules.push((name, "standard".into(), source.clone()));
+                        e.current = e.modules.len() - 1;
+                        e.text = source;
+                        e.dirty = false;
+                        e.new_module.clear();
+                    }
+                    Err(err) => e.error = Some(err),
                 }
-                Err(err) => e.error = Some(err),
             }
         }
         let standard = e.modules.get(e.current).is_some_and(|(_, k, _)| k == "standard");
         if ui.add_enabled(standard, egui::Button::new(tl!("Remove Module"))).clicked()
             && let Some((name, _, _)) = e.modules.get(e.current).cloned()
         {
-            match app.run("developer.deleteModule", json!({"name": name})) {
-                Ok(_) => {
-                    e.modules.remove(e.current);
-                    e.current = 0;
-                    e.text = e.modules.first().map(|(_, _, s)| s.clone()).unwrap_or_default();
-                    e.dirty = false;
+            if elsewhere {
+                crossed(e);
+            } else {
+                match app.run("developer.deleteModule", json!({"name": name})) {
+                    Ok(_) => {
+                        e.parked.retain(|(n, _)| *n != name);
+                        e.modules.remove(e.current);
+                        e.current = 0;
+                        let first = e.modules.first().map(|(n, _, _)| n.clone()).unwrap_or_default();
+                        e.text = e
+                            .parked
+                            .iter()
+                            .find(|(n, _)| *n == first)
+                            .map(|(_, t)| t.clone())
+                            .or_else(|| e.modules.first().map(|(_, _, s)| s.clone()))
+                            .unwrap_or_default();
+                        e.dirty = e.parked.iter().any(|(n, _)| *n == first);
+                    }
+                    Err(err) => e.error = Some(err),
                 }
-                Err(err) => e.error = Some(err),
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -557,14 +610,25 @@ fn visual_basic(app: &mut WordApp, ui: &mut Ui, e: &mut Editor) -> bool {
             if let Some(i) = pick
                 && i != e.current
             {
-                if let Some(m) = e.modules.get_mut(e.current)
-                    && e.dirty
+                if e.dirty
+                    && let Some(m) = e.modules.get(e.current)
                 {
-                    // Unsaved text stays with its module until saved or closed.
-                    m.2 = e.text.clone();
+                    // Unsaved text stays with its module until saved or closed: parked, not
+                    // written into the source the document holds for it (#8297).
+                    let open = m.0.clone();
+                    e.parked.retain(|(n, _)| *n != open);
+                    e.parked.push((open, e.text.clone()));
                 }
                 e.current = i;
-                e.text = e.modules.get(i).map(|(_, _, s)| s.clone()).unwrap_or_default();
+                let picked = e.modules.get(i).map(|(n, _, _)| n.clone()).unwrap_or_default();
+                e.text = e
+                    .parked
+                    .iter()
+                    .find(|(n, _)| *n == picked)
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| e.modules.get(i).map(|(_, _, s)| s.clone()))
+                    .unwrap_or_default();
+                e.dirty = e.parked.iter().any(|(n, _)| *n == picked);
             }
         });
         ui.separator();

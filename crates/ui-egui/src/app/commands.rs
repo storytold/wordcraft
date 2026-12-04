@@ -55,7 +55,7 @@ impl WordApp {
         // line), and replacing the document asks Save / Don't Save / Cancel about it.
         let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
         // The host saves or closes the document as it stands, so after the draft is in it.
-        if let Some(r) = self.host_command(id) {
+        if let Some(r) = self.host_command(id, &params) {
             return r;
         }
         // An add-in command run from the interface: its dialog or file comes after it (below).
@@ -171,7 +171,7 @@ impl WordApp {
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
         }
-        if let Some(r) = self.host_command(id) {
+        if let Some(r) = self.host_command(id, &params) {
             return r;
         }
         if let Some(r) = self.ui_command(id, &params) {
@@ -658,9 +658,12 @@ impl WordApp {
     /// Commands that live in the UI layer.
     /// Save and Close when the page embedding the app owns the document ([`crate::Services::host`]):
     /// handed to it, never asking about unsaved changes (the live room keeps every edit).
-    fn host_command(&mut self, id: &str) -> Option<Result<Value, String>> {
+    fn host_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let request = match id {
-            "file.save" => crate::HostRequest::Save,
+            // The host's Save carries no arguments: a save with a path, a copy, a password or a
+            // document of its own is the document's own save path, which checks them and can
+            // refuse (#8297).
+            "file.save" if p.as_object().is_none_or(|o| o.is_empty()) => crate::HostRequest::Save,
             "file.close" => crate::HostRequest::Close,
             _ => return None,
         };

@@ -75,8 +75,10 @@ impl Session {
                 }
             }
             Err(_) => {
-                // The chat isn't rolled back (its changes may have been shared already).
+                // The chat isn't rolled back (its changes may have been shared already), so a
+                // message the command kept is the document's unsaved change too (#8297).
                 let chat = self.doc.chat.clone();
+                let chat_changed = doc.chat != chat;
                 self.doc = doc;
                 self.doc.chat = chat;
                 self.sel = sel;
@@ -86,7 +88,7 @@ impl Session {
                 self.undo_evicted = evicted;
                 // Caches follow the document back; it's as saved as it was.
                 self.rev = self.rev.wrapping_add(1);
-                self.dirty = dirty;
+                self.dirty = dirty || chat_changed;
             }
         }
         r
