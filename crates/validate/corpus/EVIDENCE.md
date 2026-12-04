@@ -630,7 +630,7 @@ confounded `a:ext` row (`V9` / `F40`) is withheld (`Verdict::Incomplete`).
 | `V6` | `w:delText` in main document part only, with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
 | `V7` | `a:t` with no-namespace element child (`<br/>`) in the exact root-to-`a:t` probed DrawingML table carrier (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/table"]/a:tbl/a:tr/a:tc/a:txBody/a:p/a:r/a:t`) or active chart title (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/chart"]/c:chart` -> `chart` rel -> exact `chart+xml` -> exact root-to-`a:t` `c:chartSpace/c:chart/c:title/c:tx/c:rich/a:p/a:r/a:t`) | Refuses | `Fail` — `Error / Observed` |
 | `F41` | `a:t` with `<a:br/>` child in the same probed DrawingML table or active chart-title carrier (`a:t` tolerates no `<a:br/>`, unlike `w:t` with `<w:br/>`) | Refuses | `Fail` — `Error / Observed` |
-| `V8` | `w:t` in a `w:hdr` part bound by an active `w:headerReference` in `document.xml` (`header` rel + exact `header+xml` CT), with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
+| `V8` | `w:t` in a `w:hdr` part bound by an active `w:headerReference` (`w:type` in `default`/`first`/`even`) under an active `w:sectPr` (`w:document/w:body/w:sectPr` or `w:document/w:body/w:p/w:pPr/w:sectPr`) in `document.xml` (`header` rel + exact `header+xml` CT), with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
 | `V9` | `w:t` inside an `a:ext` payload subtree (`wp:docPr/a:extLst/a:ext`) with an element child | Refuses (**confounded** — see `F40` below) | **Withheld** — `Incomplete` (no finding; never Errors) |
 | `F40` | Benign `a:ext` inside `wp:docPr/a:extLst` (no text-container child defect) | Refuses on its own | Confound negative control for `V9` (paired-control design owed under #8848) |
 | `V1` | `w:t` with WML-vocabulary `<w:br/>` child | Opens | `Pass` (no finding) |
@@ -661,8 +661,10 @@ MsDocumented** (`EXPEDIENT INTERIM — measurement owed`; tracked under #8839 an
   `w:t` in an active `w:hdr` with foreign or DrawingML children).
 - Unprobed placements: `w:instrText` / `w:delText` outside the main document
   part; `w:t` in footers, footnotes, endnotes, comments, glossary, or in a
-  header part reached only via a private/unreferenced relationship (no active
-  `w:headerReference` in `document.xml`); `a:t` outside the exact root-to-`a:t`
+  header part reached only via a private/unreferenced relationship, an inactive
+  `w:sectPr` placement (outside `w:body/w:sectPr` and
+  `w:body/w:p/w:pPr/w:sectPr`), or a `w:headerReference` with an invalid/missing
+  `w:type` (outside `default`/`first`/`even`); `a:t` outside the exact root-to-`a:t`
   probed DrawingML table or active chart-title carrier chains (including nested
   `c:chartSpace` inside extension payloads, unmeasured `a:graphicData/@uri`
   values, and uppercase `+XML` chart content types, which reach the scanner via
@@ -673,7 +675,9 @@ MsDocumented** (`EXPEDIENT INTERIM — measurement owed`; tracked under #8839 an
 - **Error part consumption (no general reachability):** Error gating is
   restricted to: (1) the main document part established by the package
   `officeDocument` relationship (`pkg.main`); (2) `w:hdr` parts explicitly
-  referenced by an active, in-scope `w:headerReference` in `document.xml` via a
+  referenced by an active, in-scope `w:headerReference` (`w:type` in
+  `default`/`first`/`even`) inside an active `w:sectPr` (`w:document/w:body/w:sectPr`
+  or `w:document/w:body/w:p/w:pPr/w:sectPr`) in `document.xml` via a
   `header` relationship with exact `header+xml` content type; and (3) the exact
   single root-to-`a:t` probed carrier chains with their probed
   `a:graphicData/@uri` values (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/table"]/a:tbl/a:tr/a:tc/a:txBody/a:p/a:r/a:t`,

@@ -250,6 +250,7 @@ enum CarrierStep {
     WDocument,
     WBody,
     WP,
+    WPPr,
     WR,
     WSectPr,
     WDrawing,
@@ -1884,6 +1885,7 @@ fn carrier_step_for(id: &ElemId, attrs: &[Attribute]) -> CarrierStep {
             "document" => CarrierStep::WDocument,
             "body" => CarrierStep::WBody,
             "p" => CarrierStep::WP,
+            "pPr" => CarrierStep::WPPr,
             "r" => CarrierStep::WR,
             "sectPr" => CarrierStep::WSectPr,
             "drawing" => CarrierStep::WDrawing,
@@ -3634,6 +3636,13 @@ const CHART_TITLE_CHAIN: &[CarrierStep] = &[
     CarrierStep::AT,
 ];
 
+/// Probed body-level section properties path from the main document root (`V8`).
+const MAIN_BODY_SECTPR_CHAIN: &[CarrierStep] = &[CarrierStep::WDocument, CarrierStep::WBody, CarrierStep::WSectPr];
+
+/// Probed paragraph-level section properties path from the main document root (`V8`).
+const MAIN_PARA_SECTPR_CHAIN: &[CarrierStep] =
+    &[CarrierStep::WDocument, CarrierStep::WBody, CarrierStep::WP, CarrierStep::WPPr, CarrierStep::WSectPr];
+
 /// Whether the frame is an MCE wrapper transparent to structural parent/chain lookup.
 fn is_transparent_mce_frame(f: &Frame) -> bool {
     f.alt || f.alt_branch_prev.is_some() || f.text_mc.is_process_content
@@ -3644,15 +3653,15 @@ fn transparent_frames_match_exact(frames: &[Frame], path: &[CarrierStep]) -> boo
     frames.iter().filter(|f| !is_transparent_mce_frame(f)).map(|f| f.carrier_step).eq(path.iter().copied())
 }
 
-/// Whether the non-transparent open frames end with `suffix` (in parent-to-child order).
-fn transparent_frames_match_suffix(frames: &[Frame], suffix: &[CarrierStep]) -> bool {
-    let mut iter = frames.iter().rev().filter(|f| !is_transparent_mce_frame(f));
-    for &want in suffix.iter().rev() {
-        if iter.next().is_none_or(|f| f.carrier_step != want) {
-            return false;
-        }
-    }
-    true
+/// Whether the open frames represent an active `w:sectPr` position (`w:body/w:sectPr` or
+/// `w:body/w:p/w:pPr/w:sectPr`).
+fn is_active_header_ref_placement(frames: &[Frame]) -> bool {
+    transparent_frames_match_exact(frames, MAIN_BODY_SECTPR_CHAIN) || transparent_frames_match_exact(frames, MAIN_PARA_SECTPR_CHAIN)
+}
+
+/// Whether `w:headerReference/@w:type` is one of the valid header-slot values (`default`, `first`, `even`).
+fn is_valid_header_ref_type(attrs: &[Attribute], res: &NamespaceResolver) -> bool {
+    attr_ns(attrs, res, NS_W, b"type").as_deref().is_some_and(|t| matches!(t, "default" | "first" | "even"))
 }
 
 /// Whether the document root frame (first non-transparent open frame) matches `want`.
@@ -3677,7 +3686,8 @@ fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribu
     }
     if id.w()
         && id.local == "headerReference"
-        && transparent_frames_match_suffix(&state.frames, &[CarrierStep::WSectPr])
+        && is_active_header_ref_placement(&state.frames)
+        && is_valid_header_ref_type(attrs, res)
         && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
     {
         if state.active_header_refs.len() >= cap {
