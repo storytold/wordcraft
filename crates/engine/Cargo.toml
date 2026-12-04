@@ -67,6 +67,7 @@ rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
+zip = { workspace = true }
 wordcraft-formats = { workspace = true, features = ["test-support"] }
 encoding_rs = { workspace = true }
 craft-zip = { workspace = true }

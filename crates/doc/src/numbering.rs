@@ -865,6 +865,7 @@ mod tests {
                 Num { id: 2, abstract_id: 99, level_overrides: vec![(0, override_level.clone())], ..Default::default() },
                 Num { id: 3, abstract_id: 8, level_overrides: vec![(0, override_level), (0, Level::default())], ..Default::default() },
             ],
+            id_space: Default::default(),
         };
         let index = NumberingIndex::new(&n);
         for id in [0, 1, 2, 3, 7, 99, u32::MAX] {

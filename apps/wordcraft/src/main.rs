@@ -163,13 +163,14 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
             DroppedFile { path, name, bytes }
         })
         .collect()
+}
 
 /// Add-ins: those named with `--plugin`, in `WORDCRAFT_PLUGIN_PATH` and in `plugins` in
 /// the settings folder, where File › Options › Add-ins installs them too. The ones the user
 /// turned off stay off. Runs without preferences don't read the settings folder's.
 fn load_plugins(app: &WordApp, extra: &[std::path::PathBuf]) {
     let mut dirs = extra.to_vec();
-    if prefs_enabled()
+    if prefs::enabled()
         && let Some(dir) = wordcraft_control_key::settings_dir().map(|d| d.join("plugins"))
     {
         wordcraft_plugin::install::set_install_dir(Some(dir.clone()));
@@ -181,7 +182,7 @@ fn load_plugins(app: &WordApp, extra: &[std::path::PathBuf]) {
         }
     }
     wordcraft_engine::cmd::plugins::apply_prefs(&app.session.prefs);
-}}
+}
 
 /// Whether the window runs through XWayland (X11) rather than native Wayland, and the log line
 /// saying why. `WORDCRAFT_WAYLAND` wins (`0`, `false`, `no` or `off` asks for X11, any other value
@@ -367,11 +368,6 @@ fn split_args(
         }
     }
     Ok((args, files, plugins))
-}            }
-            Err(a) => files.push(a.into()),
-        }
-    }
-    Ok((args, files, plugins))
 }
 
 /// The arguments without the ones macOS adds when it launches an app (#1103): `-psn_0_12345`, and
@@ -547,13 +543,6 @@ fn main() -> eframe::Result {
     }
     let mut flags = ControlOptions::default();
     let mut sample = false;
-    let (args, other_files) = text_args(arguments);
-    // The Launcher's own hand-off: `--` ends the options, so nothing after it is read as one and
-    // the separator itself never becomes a document.
-    let (args, after_separator) = split_at_delimiter(args);
-    // Only macOS (Finder / LaunchServices) adds these, and only to the options: a Finder launch carries
-    // no separator for them to sit after, and the Launcher starts the app itself, so a document whose
-    // name merely looks like one of these (`-NSNotes.docx`) is still opened (#7849 review).
     let mut plugin_dirs: Vec<std::path::PathBuf> = Vec::new();
     let (args, other_files, other_plugins) = text_args(arguments);
     plugin_dirs.extend(other_plugins);
