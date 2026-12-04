@@ -786,7 +786,15 @@ fn word_run(a: JsValue, b: JsValue) -> Promise {
     let rc = if a.is_function() {
         RequestContext::new()
     } else {
-        Reflect::get(&a, &"context".into()).ok().and_then(|c| c.dyn_into::<RequestContext>().ok()).unwrap_or_else(RequestContext::new)
+        // A page's `RequestContext` is a JS object only in the wasm build; elsewhere the object overload starts fresh.
+        #[cfg(target_arch = "wasm32")]
+        {
+            Reflect::get(&a, &"context".into()).ok().and_then(|c| c.dyn_into::<RequestContext>().ok()).unwrap_or_else(RequestContext::new)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            RequestContext::new()
+        }
     };
     future_to_promise(async move {
         let batch = batch.map_err(|_| js_error(&OfficeError::invalid("Word.run needs a function")))?;
