@@ -1,88 +1,65 @@
-//! File › Options › General › Use system title bar (#78): where the desktop leaves the window frame
-//! to the app (GNOME on Wayland), the framework's title bar carries the window buttons, in the
-//! order of GNOME's `button-layout`; the setting gives the window the desktop's frame instead, at
-//! once. craft-window decides the frame (`policy::decide_for`); the root window's frame is the one
-//! further windows open with.
+//! File › Options › General › Use system title bar (#78): the window's frame follows the setting at
+//! once. craft-window decides the frame (`policy::decide_for`, as at start-up); the root window's
+//! frame is the one further windows open with.
 
-use craft::host::target::Backend;
 use craft::ui::runtime::windows::WindowHost;
+use craft::ui::shell::Frame;
 use craft::window::Prefix;
-use craft::window::policy::{self, Decision, TitleBarPref};
+use craft::window::policy::{self, TitleBarPref};
 
 use super::WordApp;
 
-/// The prefix of the override variable, `WORDCRAFT_TITLEBAR` (`app`, or `system`).
-pub(crate) const PREFIX: &str = "WORDCRAFT";
+/// The override variable's prefix, `WORDCRAFT_TITLEBAR`, as at start-up.
+const PREFIX: &str = "WORDCRAFT";
 
-/// The window's frame for each value of Use system title bar, both decided at start-up from the
-/// desktop as it was then, so the app's buttons come back in the desktop's `button-layout` order.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TitleBar {
-    /// The frame with the setting off: the app's buttons.
-    app: Decision,
-    /// The frame with the setting on: the desktop's.
-    system: Decision,
-    /// The setting the window's frame follows now.
-    applied: bool,
-}
-
-impl TitleBar {
-    /// The frames for both values of the setting, or `None` to leave the frame to the desktop, as
-    /// before #78. Only where the desktop draws no frame (a Wayland compositor without server-side
-    /// decorations: GNOME) or `WORDCRAFT_TITLEBAR` asks: the policy would also draw the app's
-    /// buttons on desktops that frame their windows (Windows, KDE), which is a decision for the
-    /// whole suite rather than this setting.
-    #[must_use]
-    pub fn new(app: Decision, system: Decision, system_title_bar: bool) -> Option<Self> {
-        let leaves_frame_to_app = app.desktop.ssd == Some(false);
-        (leaves_frame_to_app || app.overridden.is_some()).then_some(Self { app, system, applied: system_title_bar })
-    }
-
-    /// The frame the window opens with.
-    #[must_use]
-    pub fn decision(&self) -> &Decision {
-        if self.applied { &self.system } else { &self.app }
-    }
-
-    /// `Some(true)` when `WORDCRAFT_TITLEBAR` forced the app's buttons, `Some(false)` the desktop's
-    /// frame; the setting then changes nothing.
-    fn forced(&self) -> Option<bool> {
-        self.app.overridden
-    }
-}
-
-/// [`TitleBar::new`] for this desktop and `backend`.
+/// The framework's title-bar choice for Use system title bar's value.
 #[must_use]
-pub fn decide(backend: Backend, system_title_bar: bool) -> Option<TitleBar> {
-    let decide = |pref| policy::decide_for(Prefix::new(PREFIX), backend, pref);
-    TitleBar::new(decide(TitleBarPref::Integrated), decide(TitleBarPref::System), system_title_bar)
+pub fn title_bar_pref(system_title_bar: bool) -> TitleBarPref {
+    if system_title_bar { TitleBarPref::System } else { TitleBarPref::Integrated }
 }
 
 impl WordApp {
-    /// The window opened with `title_bar`'s frame ([`decide`]): Use system title bar now changes it.
-    #[must_use]
-    pub fn with_title_bar(mut self, title_bar: TitleBar) -> Self {
-        self.title_bar = Some(title_bar);
-        self
-    }
-
-    /// Whether Use system title bar changes anything here: the framework decides the frame and
-    /// `WORDCRAFT_TITLEBAR` doesn't.
-    pub(crate) fn system_title_bar_applies(&self) -> bool {
-        self.title_bar.as_ref().is_some_and(|t| t.forced().is_none())
-    }
-
-    /// Whether the app draws the window buttons (the result's `appDrawsFrame`).
-    pub(crate) fn draws_window_frame(&self) -> bool {
-        self.title_bar.as_ref().is_some_and(|t| t.forced().unwrap_or(!self.ui.system_title_bar))
-    }
-
-    /// Follow Use system title bar at once, from the window being drawn: the root window gets the
-    /// setting's frame, and the other windows follow it.
+    /// Follow Use system title bar at once, from the window being drawn. The window opened with the
+    /// saved setting's frame, so the first pass only notes it; a later change gets the frame the
+    /// policy decides for it, read from the desktop as at start-up (its button layout included).
     pub(crate) fn follow_title_bar(&mut self, ctx: &egui::Context) {
         let system = self.ui.system_title_bar;
-        let Some(t) = self.title_bar.as_mut().filter(|t| t.forced().is_none() && t.applied != system) else { return };
-        t.applied = system;
-        WindowHost::of(ctx).set_root_frame(t.decision().clone());
+        if self.title_bar_applied.replace(system).is_none_or(|was| was == system) {
+            return;
+        }
+        let host = WindowHost::of(ctx);
+        host.set_root_frame(policy::decide_for(Prefix::new(PREFIX), host.shell().backend, title_bar_pref(system)));
+    }
+
+    /// Whether Use system title bar changes anything here: the policy gives the desktop the window
+    /// was framed for another frame for each setting. It doesn't on the web, on a tiling window
+    /// manager, or where `WORDCRAFT_TITLEBAR` decides; nor before the window's frame is known.
+    pub(crate) fn system_title_bar_applies(&self) -> bool {
+        let Some(ctx) = &self.ctx else { return false };
+        let host = WindowHost::of(ctx);
+        let Some(desktop) = host.desktop() else { return false };
+        let env = std::env::var(Prefix::new(PREFIX).var_name()).or_else(|_| std::env::var(Prefix::default().var_name())).ok();
+        let frame = |pref| {
+            policy::decide(
+                policy::Os::current(),
+                policy::Runtime::current(),
+                host.shell().backend,
+                &desktop,
+                policy::WindowKind::Main,
+                pref,
+                env.as_deref(),
+            )
+            .frame
+        };
+        frame(TitleBarPref::Integrated) != frame(TitleBarPref::System)
+    }
+
+    /// Whether the app draws the window buttons (the command's `appDrawsFrame`): what the setting
+    /// asks for where it applies, otherwise the frame the window has.
+    pub(crate) fn draws_window_frame(&self) -> bool {
+        if self.system_title_bar_applies() {
+            return !self.ui.system_title_bar;
+        }
+        self.ctx.as_ref().is_some_and(|ctx| matches!(WindowHost::of(ctx).frame(), Frame::Integrated(_)))
     }
 }

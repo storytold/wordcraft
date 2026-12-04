@@ -945,8 +945,9 @@ impl WordApp {
             "ui.systemTitleBar" => {
                 // File › Options › General › Use system title bar: `value` true gives the window
                 // the desktop's frame, false the app's own window buttons; no value reads it. It
-                // changes the window only where the desktop leaves the frame to the app (GNOME on
-                // Wayland); `appDrawsFrame` says whether the app draws the buttons now.
+                // changes nothing where the desktop always frames the window (tiling window
+                // managers, the web) or `WORDCRAFT_TITLEBAR` decides; `appDrawsFrame` says
+                // whether the app draws the buttons.
                 match p.get("value") {
                     None => {}
                     Some(Value::Bool(on)) => self.ui.system_title_bar = *on,

@@ -47,7 +47,7 @@ use craft::ui::InstallSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::embed;
 use craft::window::Prefix;
-use craft::window::policy::{TitleBarPref, apply, decide_for};
+use craft::window::policy::{apply, decide_for};
 use craft::window::restore::{self, Store};
 use craft::window::system::SystemWindows;
 use wordcraft_engine::Session;
@@ -720,8 +720,10 @@ fn main() -> eframe::Result {
     let backend = if x11 { Backend::X11 } else { Backend::from_env() };
     // Who draws the title bar (#4311): WordCraft's own bar with the desktop's caption buttons on Windows and floating
     // Linux desktops, the traffic lights over it on macOS, the window manager's on tiling ones.
-    // `WORDCRAFT_TITLEBAR=system` (or `CRAFT_TITLEBAR`) keeps the system's.
-    let frame = decide_for(Prefix::new("WORDCRAFT"), backend, TitleBarPref::default());
+    // `WORDCRAFT_TITLEBAR=system` (or `CRAFT_TITLEBAR`) keeps the system's, as does File › Options ›
+    // General › Use system title bar (#78), read here so the window opens with that frame.
+    let pref = wordcraft_ui_egui::title_bar_pref(settings.lock().get().system_title_bar);
+    let frame = decide_for(Prefix::new("WORDCRAFT"), backend, pref);
     log::info!("title bar: {:?}", frame.frame);
     options.viewport = apply(options.viewport, &frame.frame);
     // What the OS asks of a running app arrives here; its wake repaints once the window exists.

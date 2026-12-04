@@ -163,7 +163,7 @@ impl WordApp {
             font_notices: _,
             packs_rt: _,
             // Use system title bar applies to the root window, whose frame the others take.
-            title_bar: _,
+            title_bar_applied: _,
             // The control channel's screenshots and input go to the active window, whichever it is.
             control: _,
             capture_token: _,
