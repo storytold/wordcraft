@@ -1654,6 +1654,38 @@ fn a_link_keeps_a_selection_it_cannot_retype() {
 }
 
 #[test]
+fn a_column_selection_in_one_paragraph_is_not_one_line() {
+    // A column (block) selection over the wrapped lines of one paragraph: both its ends are in
+    // that paragraph, but it holds a piece of each line, so Word shows <<Selection in Document>>
+    // for it and the text to display can't retype it (#8581).
+    let mut s = typed("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau");
+    let (first, second) = {
+        let l = s.layout();
+        let len = s.doc.para_at(&Pos::body(0, 0)).unwrap().text.len();
+        let mut top = None;
+        let mut first = None;
+        let mut second = None;
+        for off in 0..=len {
+            let Some(c) = l.caret_on(&Pos::body(0, off), 0) else { continue };
+            if top.is_some_and(|t| t != c.top) && second.is_none() {
+                second = Some(off + 10);
+                break;
+            }
+            if top.is_none() {
+                top = Some(c.top);
+                first = Some(off);
+            }
+        }
+        (first.expect("the paragraph is laid out"), second.expect("the paragraph wraps"))
+    };
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, first), "focus": Pos::body(0, second)}));
+    let segs = s.column_segments().expect("the block is one paragraph's lines").to_vec();
+    assert_eq!(segs.len(), 2, "the block holds a piece of each of the paragraph's two lines");
+    assert!(segs.iter().all(|(a, b)| a.path == segs[0].0.path && b.path == segs[0].0.path), "both pieces are in one paragraph");
+    assert!(!crate::cmd::insert::selection_is_one_line(&s), "a column selection is not one line of text");
+}
+
+#[test]
 fn typing_then_selecting_then_typing_are_two_undo_steps() {
     // #419: a selection that moves the insertion point ends the typing group, like a caret move.
     let mut s = typed("alpha");
@@ -2437,6 +2469,58 @@ fn left_and_right_keys_step_into_and_out_of_an_equation() {
     arrow(&mut s, "Shift+Right");
     arrow(&mut s, "Right");
     assert_eq!((editing(&s), s.sel.anchor.clone(), s.sel.focus.clone()), (None, Pos::body(0, 1), Pos::body(0, 1)));
+}
+
+#[test]
+fn arrow_keys_skip_a_deleted_equation_in_no_markup() {
+    let mut s = equations_between_a_and_b(1);
+    let before = Pos::body(0, 1);
+    let after = Pos::body(0, 1 + wordcraft_doc::para::OBJ.len_utf8());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": before, "focus": after}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let end = Pos::body(0, after.off + 1);
+    for (from, key, expected) in [(before, "Right", end), (after, "Left", Pos::body(0, 0))] {
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert!(editing(&s).is_none(), "{key} must not open a hidden equation");
+        assert_eq!(s.sel.focus, expected);
+    }
+}
+
+#[test]
+fn arrow_keys_enter_a_visible_equation_across_a_hidden_deletion() {
+    use wordcraft_doc::math_edit::{MathPos, units};
+
+    let equation_width = wordcraft_doc::para::OBJ.len_utf8();
+    let before = "a".len();
+    let after = "aé".len();
+    let end = MathPos::new(Vec::new(), units(&wordcraft_doc::math::parse_linear("x+y")));
+    for (key, shift_key, equation, from, across, math_pos) in [
+        ("Right", "Shift+Right", after, before, after + equation_width, MathPos::default()),
+        ("Left", "Shift+Left", before, after + equation_width, before, end),
+    ] {
+        let mut s = typed("aéb");
+        let from = Pos::body(0, from);
+        let equation = Pos::body(0, equation);
+        run(&mut s, "caret.set", json!({"pos": equation}));
+        run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.text", json!({"text": "é"}));
+        run(&mut s, "text.delete", json!({}));
+        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, shift_key);
+        assert!(editing(&s).is_none(), "{shift_key} extends the selection");
+        assert_eq!((s.sel.anchor.clone(), s.sel.focus.clone()), (from.clone(), Pos::body(0, across)));
+
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert_eq!(editing(&s), Some((equation, math_pos)));
+    }
 }
 
 #[test]

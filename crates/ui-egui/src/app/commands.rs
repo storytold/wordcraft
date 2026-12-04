@@ -14,7 +14,9 @@ use crate::colors;
 type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
 
 impl WordApp {
-    /// `run` for a command a mouse drag on a table sends: the view stays where it is.
+    /// Runs a command from a pointer gesture without automatically scrolling to the caret.
+    /// Table and ruler gestures and picture or shape selection use this when the pointer
+    /// already identifies the target.
     pub(crate) fn run_keep_view(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.canvas.keep_view = true;
         let r = self.run(id, params);
@@ -174,7 +176,11 @@ impl WordApp {
             return Err(e.into());
         }
         if id == "file.autosave" {
-            return self.set_autosave(&params);
+            let r = self.set_autosave(&params);
+            if let Err(e) = &r {
+                self.status(e.clone());
+            }
+            return r;
         }
         if let Some(r) = table_pen::toggle(self, id, &params) {
             return r;
@@ -324,13 +330,8 @@ impl WordApp {
             self.recovery_seen = true;
             self.sync_document();
         }
-        // An explicit save to the document's own file lets AutoSave keep writing there.
-        if let Ok(v) = &r
-            && matches!(id, "file.save" | "file.saveAs")
-            && v.get("saved").and_then(Value::as_bool) == Some(true)
-            && v.get("path").and_then(Value::as_str).map(std::path::Path::new) == self.session.path.as_deref()
-        {
-            self.autosave_path = self.session.path.clone();
+        if let Ok(v) = &r {
+            self.note_file_on_disk(id, &params, v);
         }
         // A Markdown file edited in the formatted view was written out again, not kept as it was.
         if let Ok(v) = &r
@@ -346,6 +347,9 @@ impl WordApp {
         {
             if self.autosave_path.as_ref() == Some(&old) {
                 self.autosave_path = self.session.path.clone();
+            }
+            if self.read_from.as_ref() == Some(&old) {
+                self.read_from = self.session.path.clone();
             }
             let old = old.to_string_lossy();
             self.ui.recent.retain(|r| *r != old);
@@ -432,6 +436,25 @@ impl WordApp {
         r
     }
 
+    /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.
+    fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
+        // A save makes the file eligible for AutoSave without changing the document's switch choice.
+        if matches!(id, "file.save" | "file.saveAs")
+            && v.get("saved").and_then(Value::as_bool) == Some(true)
+            && v.get("path").and_then(Value::as_str).map(std::path::Path::new) == self.session.path.as_deref()
+        {
+            self.autosave_path = self.session.path.clone();
+            self.read_from = self.session.path.clone();
+        }
+        // A file read from disk may have AutoSave turned on for it; one opened from bytes only
+        // names a file it never read.
+        // `file.open` without a path only asks for the picker, and `data` that isn't a string is
+        // ignored (the file is read from disk).
+        if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
+            self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+        }
+    }
+
     fn after_command(&mut self, id: &str) {
         self.canvas.glide.restart(craft::platform::clock::monotonic_ms());
         if id == "view.outline" {
@@ -444,7 +467,7 @@ impl WordApp {
             self.canvas.read_first_visible = None;
         }
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
-        // A mouse drag on a table (`run_keep_view`) does the same (#1738). A caret in an empty
+        // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
         // story (a footer just made) also spans the whole story: it isn't a selection of it, and
         // the view follows it. Saving, exporting, printing, the document's properties and File ›
         // Options move neither the caret nor the text, so the view stays where the user is
@@ -846,6 +869,8 @@ impl WordApp {
                 };
                 return Some(self.answer_save_changes(answer));
             }
+            // The app menu's Quit (⌘Q): asks about each unsaved document, as the Dock's Quit does.
+            "ui.quit" => json!({"quit": self.quit()}),
             "ui.openFileDialog" => {
                 self.open_dialog();
                 json!({})
@@ -1296,6 +1321,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.animations"
             | "ui.language"
             | "ui.saveChanges"
+            | "ui.quit"
             | "ui.openFileDialog"
             | "ui.printCancel"
             | "ui.fileBrowser"

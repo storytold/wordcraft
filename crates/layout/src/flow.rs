@@ -3,7 +3,7 @@ use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
     FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect, late_floats,
-    place_late, place_objects,
+    place_late, place_objects, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
@@ -109,7 +109,13 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
-    let pl = ctx.para_labelled(p, width, None, &[], label);
+    let pl = ctx.para_labelled(p, width, None, &[], 0.0, label);
+    let notes = para_notes(ctx.doc, p, &pl);
+    let mut new_notes = Vec::new();
+    for line in &pl.lines {
+        new_notes.extend(notes_on_line(ctx, pb, line, &notes, &new_notes));
+    }
+    add_notes(pb, new_notes, &notes, pl.lines.last().map_or(0, |line| line.c1));
     let height = fr.h.map_or(pl.height, |h| if fr.h_exact { h } else { h.max(pl.height) });
     let float = frame_float(&fr);
     let page = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
@@ -117,6 +123,11 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     let path = [block as u32];
     if let Some(page) = pb.page() {
         push_para(&mut page.items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), (rect.x, rect.y), width, Edges::own(&pl, 0, pl.lines.len()));
+    }
+    // The body text after the frame wraps around it as its wrap mode says.
+    if let Some(area) = wrap_area(rect, &float, None) {
+        pb.framed.push(area.0);
+        pb.excl.push(area);
     }
     true
 }
@@ -261,6 +272,10 @@ struct Flow<'a> {
     label: Option<(String, Level)>,
     /// Where it was expected to start; floats anchored here are placed again if it starts elsewhere.
     guess: f32,
+    /// The space before it that its layout (`pl`) was broken with: the declared space before
+    /// until the flow settles what it really lays out, then that, so a later relay keeps a
+    /// Top-and-Bottom object in it pushing the first line to the same place.
+    space_applied: f32,
     excl_mark: usize,
     /// Where its automatic equation numbers start: each layout of it again counts from here.
     eq_start: u32,
@@ -294,6 +309,21 @@ struct Flow<'a> {
 }
 
 impl<'a> Flow<'a> {
+    /// [`PageBuilder::fresh`] for this paragraph's text, which its negative indents take past the
+    /// column's edges: the first line's indent while it is still to place, the other lines'
+    /// indent while lines after the first are, on the physical sides the paragraph's direction
+    /// puts them.
+    fn fresh(&self, pb: &PageBuilder) -> bool {
+        let rp = &self.pl.rp;
+        let first = rp.indent_left + rp.indent_first;
+        let leading = match (self.l0 == 0, self.pl.lines.len() > 1) {
+            (true, true) => rp.indent_left.min(first),
+            (true, false) => first,
+            (false, _) => rp.indent_left,
+        };
+        let (leading, trailing) = ((-leading).max(0.0), (-rp.indent_right).max(0.0));
+        pb.fresh(if rp.bidi { (trailing, leading) } else { (leading, trailing) })
+    }
     fn new(ctx: &mut Ctx, pb: &mut PageBuilder, p: &'a Paragraph, (block, body_top): (usize, f32)) -> Self {
         let width = pb.col_w();
         // Floating objects anchored here join the page's wrap areas before the text is laid out; if
@@ -313,6 +343,7 @@ impl<'a> Flow<'a> {
             width,
             label,
             guess,
+            space_applied: space_before,
             excl_mark,
             eq_start,
             float_rects,
@@ -349,13 +380,14 @@ impl<'a> Flow<'a> {
         });
         (self.float_rects, self.pl, self.rel) = (rects, pl, rel);
         self.late = LateFloats::new(&late);
+        self.space_applied = before;
         (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
     }
 
     /// Lay the paragraph out again around the wrap areas `rel`, with its fields on their pages.
     fn relay(&mut self, ctx: &mut Ctx, rel: &[para::Exclusion]) -> Arc<ParaLayout> {
-        let (p, width, eq_start, label) = (self.p, self.laid_width, self.eq_start, &self.label);
-        with_page_map(ctx, &mut self.page_map, |ctx| again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, rel, label.clone())))
+        let (p, width, eq_start, label, space_before) = (self.p, self.laid_width, self.eq_start, &self.label, self.space_applied);
+        with_page_map(ctx, &mut self.page_map, |ctx| again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, rel, space_before, label.clone())))
     }
 
     /// The space before the paragraph, after the one between it and the previous paragraph is
@@ -392,7 +424,7 @@ impl<'a> Flow<'a> {
         // space before (Word's PDFs: 0 pt and 12 pt before put the text after it at the same place).
         // Only that shape is observed: later pages and columns keep theirs.
         if self.block == 1
-            && pb.fresh()
+            && self.fresh(pb)
             && !pb.web
             && pb.pages.last().is_some_and(|pg| pg.float_tables.contains(&Path::top(0)))
             && only_markers(self.p, 0..self.p.text.len())
@@ -469,7 +501,7 @@ impl<'a> Flow<'a> {
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
-        if pb.y + need > pb.bottom + 0.01 && (!pb.fresh() || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) {
+        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) {
             pb.advance(self.block, self.body_top);
             unjoin(ctx, self.p);
             pb.y += rp.space_before.min(0.0);
@@ -483,7 +515,7 @@ impl<'a> Flow<'a> {
     /// paragraph, together there too: asks again, and places the paragraph's floats again where it
     /// ends up (#6821).
     fn keep_again(&mut self, ctx: &mut Ctx, pb: &mut PageBuilder, rooms: Rooms) {
-        while self.l0 == 0 && (self.pl.rp.keep_lines || self.pl.rp.keep_next) && pb.fresh() && Self::strict_widow_control(ctx, pb) {
+        while self.l0 == 0 && (self.pl.rp.keep_lines || self.pl.rp.keep_next) && self.fresh(pb) && Self::strict_widow_control(ctx, pb) {
             let (col, pages) = (pb.col, pb.pages.len());
             let before = self.keep_together(ctx, pb, rooms, 0.0);
             if (pb.col, pb.pages.len()) == (col, pages) {
@@ -575,7 +607,7 @@ impl<'a> Flow<'a> {
             if over && fit.l1 > l0 && !split {
                 break;
             }
-            if over && fit.l1 == l0 && !pb.fresh() && !split && !self.stays_at_bottom(pb, l) {
+            if over && fit.l1 == l0 && !self.fresh(pb) && !split && !self.stays_at_bottom(pb, l) {
                 break;
             }
             fit.notes.extend(line_notes);
@@ -633,11 +665,11 @@ impl<'a> Flow<'a> {
         // one (#6821).
         let strict = Self::strict_widow_control(ctx, pb);
         if fit.forced.is_none() && l1 < n && self.pl.rp.widow_control && n >= 2 {
-            if l1 - l0 == 1 && l0 == 0 && (!pb.fresh() || strict) {
+            if l1 - l0 == 1 && l0 == 0 && (!self.fresh(pb) || strict) {
                 l1 = l0; // orphan: move the first line to the next page
             } else if n - l1 == 1 && (l1 - l0 >= 3 || (l0 > 0 && l1 - l0 >= 2)) {
                 l1 -= 1; // widow: take one more line along
-            } else if n - l1 == 1 && l0 == 0 && l1 - l0 == 2 && (!pb.fresh() || strict) {
+            } else if n - l1 == 1 && l0 == 0 && l1 - l0 == 2 && (!self.fresh(pb) || strict) {
                 // Neither split of a three-line paragraph is allowed (two and a widow, or an
                 // orphan and two): it moves whole, as in Word.
                 l1 = l0;
@@ -801,6 +833,7 @@ impl<'a> Flow<'a> {
             (self.float_rects, self.pl, self.rel) = (rects, relaid, relaid_rel);
             (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
             self.anchor_y = y0;
+            self.space_applied = 0.0;
             self.l0 = k;
         }
     }
@@ -1014,8 +1047,10 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     let mut f = Flow::new(ctx, pb, p, (block, body_top));
     let spot = |pb: &PageBuilder| (pb.pages.len(), pb.col);
     let placed_at = spot(pb);
-    // A continuous section's top mid-page is not a page top, so the break still applies.
-    let broke_before = f.pl.rp.page_break_before && !pb.fresh() && !pb.web;
+    // A continuous section's top mid-page is not a page top, so the break still applies. A
+    // page-anchored frame is not content above the paragraph, so it does not make the break
+    // apply either: the frame's wrap area moves the text below or beside it (#8577).
+    let broke_before = f.pl.rp.page_break_before && !pb.at_page_top() && !pb.web;
     if broke_before {
         pb.new_page(block, body_top);
     }
@@ -1048,7 +1083,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         fit.l1 = end;
         // On a fresh column an unfitting line can overflow. Strict widow control instead moves
         // the lines on without emitting anything and must release their late floats as well.
-        let overflow = end == f.l0 && pb.fresh() && !widowed;
+        let overflow = end == f.l0 && f.fresh(pb) && !widowed;
         if f.settle_late(pb, end, overflow) {
             continue;
         }
@@ -1110,7 +1145,7 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
     let width = (pb.col_w() - indent - outline::SYMBOL_W).max(72.0);
     let q = outline::outline_para(ctx.doc, p, o.view.plain);
     ctx.fields.page = pb.number;
-    let pl = ctx.para_labelled(&q, width, None, &[], label);
+    let pl = ctx.para_labelled(&q, width, None, &[], 0.0, label);
     pb.y += pl.rp.space_before.max(0.0);
     let n = pl.lines.len();
     let l1 = if o.view.first_line_only && level >= outline::BODY { n.min(1) } else { n };
@@ -1222,6 +1257,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                         typing_word: None,
                         numeral: ctx.opts.numeral,
                         exclusions: &[],
+                        space_before: 0.0,
                         eq_number: ctx.eq_count,
                         read_line_spacing: if ctx.opts.view == ViewMode::Read { ctx.opts.read_line_spacing } else { None },
                         grid: ctx.grid,
@@ -1336,7 +1372,7 @@ mod tests {
             // Continue after the first line. The balance attempt can fit only one of the two lines left.
             flow.l0 = 1;
             pb.advance(0, top);
-            assert!(pb.fresh());
+            assert!(flow.fresh(pb));
             assert!((pb.bottom - pb.top - height).abs() < 0.01);
             flow.place_due_late(ctx, pb);
             assert_eq!(pb.excl.len(), 1, "the anchor line fits before widow control");
@@ -1345,7 +1381,7 @@ mod tests {
             assert_eq!(fit.l1, 2);
             let (end, widowed) = flow.settled_end(ctx, pb, &fit);
             assert_eq!((end, widowed), (1, true));
-            let overflow = end == flow.l0 && pb.fresh() && !widowed;
+            let overflow = end == flow.l0 && flow.fresh(pb) && !widowed;
             assert!(!flow.settle_late(pb, end, overflow));
             assert!(pb.excl.is_empty(), "no text is emitted here, so no wrap area may remain here");
         });
