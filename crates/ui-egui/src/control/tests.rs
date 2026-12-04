@@ -411,3 +411,17 @@ fn every_method_the_protocol_doc_lists_is_answered() {
     let (req, _rx) = ControlRequest::new("ui.drag", json!({"from": {"x": 10.0, "y": 10.0}, "to": {"x": 20.0, "y": 20.0}}));
     assert!(matches!(control::handle(&mut app(), &ctx, &req), Reply::AfterInput));
 }
+
+/// #8421: `ui.inspect` lists recent documents as full paths that `file.open` can open, not the
+/// `~/...` form the preferences file keeps.
+#[test]
+fn inspect_lists_recent_documents_as_full_paths() {
+    let full = crate::prefs::expand_recent_path("~/Documents/report.docx");
+    assert!(!full.starts_with('~'), "the test needs a home folder");
+    assert_eq!(crate::prefs::contract_recent_path(&full), "~/Documents/report.docx", "the stored form is contracted");
+    let mut a = app();
+    a.ui.recent = vec![full.clone()];
+    let (req, _rx) = ControlRequest::new("ui.inspect", json!({}));
+    let Reply::Done(r) = control::handle(&mut a, &installed(), &req) else { panic!("ui.inspect answers at once") };
+    assert_eq!(r["result"]["ui"]["recent"], json!([full]), "{r}");
+}
