@@ -691,10 +691,23 @@ struct Frame {
     /// are listed at block, cell, and row level only, so they are judged by
     /// context instead (see `wrapper_is_block_level`).
     block_parent_name: Option<&'static str>,
+    /// A `w:sdt` frame.
+    is_sdt: bool,
+    /// A `w:sdtPr` frame: may carry `w15:repeatingSection` / `w15:repeatingSectionItem`.
+    is_sdt_pr: bool,
     /// A `w:sdtContent` frame: a prohibited direct parent only at block, cell, or
     /// row level — a run-level `sdtContent` inside a paragraph is not listed.
-    is_sdt: bool,
     is_sdt_content: bool,
+    /// This `w:sdt` carries `w15:repeatingSection` or `w15:repeatingSectionItem` in its
+    /// `w:sdtPr`, explicitly breaking the direct SDT nesting chain (#5811 / #8234).
+    is_repeating_sdt: bool,
+    /// An unresolved repeating-section marker (or unresolved `sdtPr` carrying one) was seen on
+    /// this `w:sdt`.
+    unresolved_repeating_sdt: bool,
+    /// Deferred `STRUCT-SDT-NESTED` judgement held until this `w:sdt`'s `w:sdtPr` closes (or a
+    /// non-`w:sdtPr` child opens, or the `w:sdt` closes), so an inner `w15:repeatingSectionItem`
+    /// can explicitly break the chain.
+    pending_sdt_nesting: Option<SdtNestingKind>,
     /// A `w:customXml` frame: likewise a prohibited direct parent only at block,
     /// cell, or row level — a run-level `customXml` inside a paragraph is not.
     is_custom_xml: bool,
@@ -1173,10 +1186,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
+                let mut pending_sdt = None;
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_open(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    let is_mce_elem = is_alt || branch_prev.is_some();
+                    flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
+                    record_repeating_sdt_marker(&mut state, &id, role);
+                    pending_sdt = check_sdt_nesting(&mut state, &id, role, part, false, acc);
                 } else {
                     // Only exemption ids and the branch-aware paraId family are collected in skipped content.
                     // Consumption still exempts the pairing, but skipped content must not gain type findings.
@@ -1195,6 +1213,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     suppressed: was_suppressed,
                     alt_branch_prev: branch_prev,
                     in_custom_geometry: in_custom_geometry(&state, &id),
+                    pending_sdt_nesting: pending_sdt,
                     ..frame_for(&id)
                 };
                 state.frames.push(frame);
@@ -1228,6 +1247,15 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_empty(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    let is_mce_elem = is_alt || branch_prev.is_some();
+                    flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
+                    record_repeating_sdt_marker(&mut state, &id, role);
+                    if role.is_story() && id.local == "sdtPr" && (id.w() || id.unresolved)
+                        && let Some(owner_idx) = effective_parent_idx(&state.frames)
+                    {
+                        flush_sdt_at(&mut state, owner_idx, part, acc);
+                    }
+                    let _ = check_sdt_nesting(&mut state, &id, role, part, true, acc);
                 } else {
                     // Consumption still exempts the pairing, but skipped content must not gain type findings.
                     collect_content_part(
@@ -1251,6 +1279,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             Ok(Event::End(_)) => {
                 state.declared.pop();
                 if let Some(f) = state.frames.pop() {
+                    if !f.suppressed {
+                        on_close_sdt(&mut state, &f, role, part, acc);
+                    }
                     if f.alt {
                         state.alt_depth = state.alt_depth.saturating_sub(1);
                         state.alt_stack.pop();
@@ -1551,7 +1582,11 @@ fn frame_for(id: &ElemId) -> Frame {
             None
         },
         is_sdt: w && local == "sdt",
+        is_sdt_pr: w && local == "sdtPr",
         is_sdt_content: w && local == "sdtContent",
+        is_repeating_sdt: false,
+        unresolved_repeating_sdt: false,
+        pending_sdt_nesting: None,
         is_custom_xml: w && local == "customXml",
         in_custom_geometry: false,
         is_path_lst: id.a() && local == "pathLst",
@@ -1825,37 +1860,255 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     }
 }
 
-/// `STRUCT-SDT-NESTED`: a `w:sdt` nested inside another `w:sdt`'s `w:sdtContent`.
-/// Applies at every level the scanner walks SDTs (run, block, row, cell, and across
-/// story parts). Runs before the element's own frame is pushed.
-fn check_sdt_nesting(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) {
+/// Placement context of an outer `w:sdt` frame: run-level (inline inside `w:p`), block-level
+/// (body, table, row, cell, text box, glossary, etc.), or undecided due to an unresolved ancestor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SdtContext {
+    Inline,
+    Block,
+    Undecided,
+}
+
+/// Classification of a direct `sdt -> sdtContent -> sdt` nesting pair before emission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SdtNestingKind {
+    /// Measured direct run-level nesting (`Error` / `Observed`, issue #8234).
+    InlineError,
+    /// EXPEDIENT INTERIM (measurement owed): direct block-level nesting (`Warning` / `MsDocumented`).
+    BlockWarning,
+    /// A required namespace on the pair, enclosing placement, or repeating-section marker was unresolved.
+    UnresolvedNamespace,
+}
+
+/// Whether `f` is a Markup Compatibility wrapper (`mc:AlternateContent`, `mc:Choice`, or `mc:Fallback`).
+fn is_mce_frame(f: &Frame) -> bool {
+    f.alt || f.alt_branch_prev.is_some()
+}
+
+/// Index of the innermost open non-MCE frame.
+fn effective_parent_idx(frames: &[Frame]) -> Option<usize> {
+    frames.iter().enumerate().rev().find(|(_, f)| !is_mce_frame(f)).map(|(i, _)| i)
+}
+
+/// Indices `(outer_idx, parent_idx)` of the two innermost open non-MCE frames.
+fn effective_parent_pair(frames: &[Frame]) -> Option<(usize, usize)> {
+    let mut iter = frames.iter().enumerate().rev().filter(|(_, f)| !is_mce_frame(f)).map(|(i, _)| i);
+    let parent = iter.next()?;
+    let outer = iter.next()?;
+    Some((outer, parent))
+}
+
+/// Determine whether the outer `w:sdt` at `outer_idx` sits in inline (run-level) context,
+/// block-level context (body, table, row, cell, text box, glossary, etc.), or undecided due to an
+/// unresolved `p`/block ancestor. Follows the same `w:p` vs `block_parent_name` distinction as
+/// [`wrapper_is_block_level`].
+fn sdt_context(frames: &[Frame], outer_idx: usize) -> SdtContext {
+    for f in frames[..outer_idx].iter().rev() {
+        if f.is_p {
+            return SdtContext::Inline;
+        }
+        if f.block_parent_name.is_some() {
+            return SdtContext::Block;
+        }
+        if f.unresolved & (U_P | U_BLOCK) != 0 {
+            return SdtContext::Undecided;
+        }
+    }
+    SdtContext::Block
+}
+
+/// Emit or withhold one `STRUCT-SDT-NESTED` finding according to its resolved [`SdtNestingKind`].
+fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.frames*1,field.withheld*1";
+        collections: "field.withheld*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    if id.local != "sdt" || !(id.w() || id.unresolved) {
+    match kind {
+        SdtNestingKind::InlineError => {
+            acc.add(
+                "STRUCT-SDT-NESTED",
+                Some(part.to_string()),
+                format!("w:sdt in {part} is directly nested inside another run-level w:sdt's w:sdtContent"),
+            );
+        }
+        SdtNestingKind::BlockWarning => {
+            // EXPEDIENT INTERIM (measurement owed): direct nesting where the outer w:sdt is
+            // block-level (body, row, cell, text box, or glossary w:docPartBody) is unmeasured
+            // in desktop Word; emit Warning / MsDocumented until measured (issue #8234).
+            acc.add_graded(
+                "STRUCT-SDT-NESTED",
+                crate::Severity::Warning,
+                crate::Evidence::MsDocumented,
+                Some(part.to_string()),
+                format!("w:sdt in {part} is directly nested inside another block-level w:sdt's w:sdtContent"),
+            );
+        }
+        SdtNestingKind::UnresolvedNamespace => {
+            state.withheld.insert("STRUCT-SDT-NESTED");
+        }
+    }
+}
+
+/// Flush any deferred `STRUCT-SDT-NESTED` judgement on `state.frames[idx]`.
+fn flush_sdt_at(state: &mut State, idx: usize, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let (pending, repeating, unresolved_repeating) = {
+        let f = &mut state.frames[idx];
+        (f.pending_sdt_nesting.take(), f.is_repeating_sdt, f.unresolved_repeating_sdt)
+    };
+    if let Some(kind) = pending
+        && !repeating
+    {
+        let kind = if unresolved_repeating { SdtNestingKind::UnresolvedNamespace } else { kind };
+        emit_sdt_nesting(state, kind, part, acc);
+    }
+}
+
+/// Flush an enclosing `w:sdt`'s pending nesting judgement as soon as a non-`w:sdtPr` child opens.
+fn flush_parent_sdt_if_past_pr(state: &mut State, id: &ElemId, is_mce_elem: bool, role: PartRole, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !role.is_story() || is_mce_elem {
         return;
+    }
+    if id.local == "sdtPr" && (id.w() || id.unresolved) {
+        return;
+    }
+    if let Some(parent_idx) = effective_parent_idx(&state.frames) {
+        flush_sdt_at(state, parent_idx, part, acc);
+    }
+}
+
+/// Mark an owning `w:sdt` frame when its `w:sdtPr` contains `w15:repeatingSection` or
+/// `w15:repeatingSectionItem`, which explicitly break the direct SDT nesting chain (#5811).
+fn record_repeating_sdt_marker(state: &mut State, id: &ElemId, role: PartRole) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.frames*5";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !role.is_story() {
+        return;
+    }
+    if !matches!(id.local.as_str(), "repeatingSection" | "repeatingSectionItem") || !(id.local_w(NS_W15) || id.unresolved) {
+        return;
+    }
+    let Some((sdt_idx, pr_idx)) = effective_parent_pair(&state.frames) else {
+        return;
+    };
+    let pr = &state.frames[pr_idx];
+    let sdt = &state.frames[sdt_idx];
+    if !(pr.is_sdt_pr || pr.unresolved & U_SDT_PR != 0) || !(sdt.is_sdt || sdt.unresolved & U_SDT != 0) {
+        return;
+    }
+    if id.local_w(NS_W15) && pr.is_sdt_pr && sdt.is_sdt {
+        state.frames[sdt_idx].is_repeating_sdt = true;
+        state.frames[sdt_idx].pending_sdt_nesting = None;
+    } else {
+        state.frames[sdt_idx].unresolved_repeating_sdt = true;
+    }
+}
+
+/// Resolve any deferred `STRUCT-SDT-NESTED` judgement when an `sdt` or `sdtPr` frame closes.
+fn on_close_sdt(state: &mut State, f: &Frame, role: PartRole, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !role.is_story() {
+        return;
+    }
+    if let Some(kind) = f.pending_sdt_nesting
+        && !f.is_repeating_sdt
+    {
+        let kind = if f.unresolved_repeating_sdt { SdtNestingKind::UnresolvedNamespace } else { kind };
+        emit_sdt_nesting(state, kind, part, acc);
+    }
+    if (f.is_sdt_pr || f.unresolved & U_SDT_PR != 0)
+        && let Some(owner_idx) = effective_parent_idx(&state.frames)
+    {
+        flush_sdt_at(state, owner_idx, part, acc);
+    }
+}
+
+/// `STRUCT-SDT-NESTED`: direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening
+/// non-MCE element) in story parts only (matching `MATH-PLACEMENT`'s part scoping).
+/// - Direct run-level (inline) nesting: `Error` / `Observed` (issue #8234).
+/// - Direct block-level nesting (body, row, cell, text box, glossary): `Warning` / `MsDocumented`,
+///   EXPEDIENT INTERIM (measurement owed).
+/// - Indirect ancestry (through `w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.) and
+///   repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, #5811):
+///   no finding.
+/// Runs before the element's own frame is pushed.
+fn check_sdt_nesting(state: &mut State, id: &ElemId, role: PartRole, part: &str, empty: bool, acc: &mut Acc) -> Option<SdtNestingKind> {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.frames*4";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if !role.is_story() || id.local != "sdt" || !(id.w() || id.unresolved) {
+        return None;
     }
     if id.w() {
         acc.ran_sdt_nesting();
     }
-
-    let mut possible = false;
-    for pair in state.frames.windows(2) {
-        let [outer, content] = pair else { continue };
-        if id.w() && outer.is_sdt && content.is_sdt_content {
-            acc.add("STRUCT-SDT-NESTED", Some(part.to_string()), format!("w:sdt in {part} is nested inside another w:sdt's w:sdtContent"));
-            return;
-        }
-        possible |= (outer.is_sdt || outer.unresolved & U_SDT != 0) && (content.is_sdt_content || content.unresolved & U_SDT_CONTENT != 0);
+    let Some((outer_idx, content_idx)) = effective_parent_pair(&state.frames) else {
+        return None;
+    };
+    let outer = &state.frames[outer_idx];
+    let content = &state.frames[content_idx];
+    let outer_match = outer.is_sdt || outer.unresolved & U_SDT != 0;
+    let content_match = content.is_sdt_content || content.unresolved & U_SDT_CONTENT != 0;
+    if !outer_match || !content_match || outer.is_repeating_sdt {
+        return None;
     }
-    if possible {
-        state.withheld.insert("STRUCT-SDT-NESTED");
+    let kind = if !id.w() || !outer.is_sdt || !content.is_sdt_content || outer.unresolved_repeating_sdt {
+        SdtNestingKind::UnresolvedNamespace
+    } else {
+        match sdt_context(&state.frames, outer_idx) {
+            SdtContext::Inline => SdtNestingKind::InlineError,
+            SdtContext::Block => SdtNestingKind::BlockWarning,
+            SdtContext::Undecided => SdtNestingKind::UnresolvedNamespace,
+        }
+    };
+    if empty {
+        emit_sdt_nesting(state, kind, part, acc);
+        None
+    } else {
+        Some(kind)
     }
 }
 
@@ -2741,7 +2994,6 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
 fn on_open(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str, acc: &mut Acc) {
     mark_block_content(state, id);
     check_math_placement(state, id, role, part, acc);
-    check_sdt_nesting(state, id, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
     check_para_ids(state, id, attrs, res, role, part, acc);
@@ -2767,7 +3019,6 @@ fn on_empty(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespace
 
     mark_block_content(state, id);
     check_math_placement(state, id, role, part, acc);
-    check_sdt_nesting(state, id, part, acc);
     check_protection(id, attrs, res, role, part, acc);
     check_header_source(state, id, role, part, acc);
     check_para_ids(state, id, attrs, res, role, part, acc);
@@ -3544,6 +3795,8 @@ const U_ENDNOTEPR: u16 = 128;
 const U_SDT_CONTENT: u16 = 256;
 /// An unresolved `sdt`: it may own an immediately following SDT content frame.
 const U_SDT: u16 = 512;
+/// An unresolved `sdtPr`: a `w15:repeatingSection` / `w15:repeatingSectionItem` inside it may break the nesting chain.
+const U_SDT_PR: u16 = 1024;
 
 /// Note collections left unestablished (`PartScan::note_loss`): the footnote listing, the endnote listing, and the
 /// special note definitions of the part.
@@ -3728,6 +3981,7 @@ fn unresolved_roles(id: &ElemId) -> u16 {
         "endnotePr" => U_ENDNOTEPR,
         "txbxContent" => U_BLOCK | U_TXBX,
         "sdt" => U_SDT,
+        "sdtPr" => U_SDT_PR,
         "sdtContent" => U_BLOCK | U_SDT_CONTENT,
         "body" | "comment" | "docPartBody" | "endnote" | "footnote" | "ftr" | "hdr" | "tbl" | "tc" | "tr" | "customXml" => U_BLOCK,
         _ => 0,
