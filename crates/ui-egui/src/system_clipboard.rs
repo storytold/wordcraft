@@ -47,6 +47,31 @@ fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&flavor.data).into_owned()).filter(|t| !t.trim().is_empty())
 }
 
+/// The image URLs in a srcset, following its candidate URL and descriptor syntax.
+fn srcset_urls(srcset: &str) -> impl Iterator<Item = &str> {
+    let mut rest = srcset;
+    std::iter::from_fn(move || {
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+            if rest.is_empty() {
+                return None;
+            }
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (raw_url, tail) = rest.split_at(end);
+            let url = raw_url.trim_end_matches(',');
+            rest = tail;
+            if url.is_empty() {
+                continue;
+            }
+            if !raw_url.ends_with(',') {
+                let descriptor_end = rest.find(',').unwrap_or(rest.len());
+                rest = if descriptor_end < rest.len() { &rest[descriptor_end + 1..] } else { "" };
+            }
+            return Some(url);
+        }
+    })
+}
+
 /// A browser image copy can carry a source address or the image's alt text alongside the bitmap.
 fn single_image_offer(html: &str, text: Option<&str>) -> bool {
     use craft_html::{Lexer, Token, unescape};
@@ -61,7 +86,12 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
     for token in Lexer::new(fragment) {
         match token {
             Token::Start(tag) if tag.name == "img" && image.is_none() => {
-                image = Some((tag.attr("src").unwrap_or_default(), tag.attr("alt").unwrap_or_default()));
+                image = Some((
+                    tag.attr("src").unwrap_or_default(),
+                    tag.attr("alt").unwrap_or_default(),
+                    tag.attr("title").unwrap_or_default(),
+                    tag.attr("srcset").unwrap_or_default(),
+                ));
             }
             Token::Start(tag) if wrapper(&tag.name) && tag.attrs.is_empty() => {}
             Token::Start(tag) if tag.name == "meta" && tag.attrs.len() == 1 && tag.has("charset") => {}
@@ -75,13 +105,17 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
             _ => return false,
         }
     }
-    let Some((src, alt)) = image else { return false };
+    let Some((src, alt, title, srcset)) = image else { return false };
     let text = text.unwrap_or_default().trim();
     let alt = alt.trim();
     let src = src.trim();
+    let title = title.trim();
+    let srcset = srcset.trim();
     text.is_empty()
         || text == alt
+        || text == title
         || text == src
+        || srcset_urls(srcset).any(|url| url == text)
         || text.split_once('\n').is_some_and(|(address, description)| address.trim() == src && description.trim() == alt)
 }
 
