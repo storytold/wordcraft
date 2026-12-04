@@ -836,15 +836,19 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
         }
         acc.set_incomplete();
     }
-    if let Some((index, disk, count)) = dir.withheld_local_disks {
+    if let Some((index, reason, count)) = dir.withheld_local_disks {
         let name = dir.decoded_names.get(index).map_or("an entry", String::as_str);
+        let cause = match reason {
+            WithheldLocalDisk::EntryStart(disk) => format!("starting disk {disk}"),
+            WithheldLocalDisk::ArchiveFooter(disk) => format!("archive footer disk {disk}"),
+        };
         if count == 1 {
             acc.note(format!(
-                "local ZIP header for {name} was not attributed from the supplied archive bytes (starting disk {disk}); its local version needed to extract was not checked"
+                "local ZIP header for {name} was not attributed from the supplied archive bytes ({cause}); its local version needed to extract was not checked"
             ));
         } else {
             acc.note(format!(
-                "local ZIP headers for {count} entries (starting with {name}, starting disk {disk}) were not attributed from the supplied archive bytes; their local version needed to extract was not checked"
+                "local ZIP headers for {count} entries (starting with {name}, {cause}) were not attributed from the supplied archive bytes; their local version needed to extract was not checked"
             ));
         }
         acc.set_incomplete();
@@ -1046,6 +1050,15 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?))
 }
 
+/// Why local-header attribution was withheld for an examined entry.
+#[derive(Clone, Copy)]
+enum WithheldLocalDisk {
+    /// The entry's resolved central-directory starting disk number is nonzero.
+    EntryStart(u32),
+    /// The archive's central-directory footer disk number is nonzero.
+    ArchiveFooter(u32),
+}
+
 /// The parsed zip central directory: the raw records examined within the entry budget, and
 /// whether the budget stopped the parse before the last raw record.
 struct CentralDirectory<'a> {
@@ -1062,9 +1075,9 @@ struct CentralDirectory<'a> {
     /// First entry index and total count of examined entries whose local header could not be read
     /// completely before the central directory.
     unreadable_local_headers: Option<(usize, usize)>,
-    /// First entry index, starting disk number, and total count of examined entries whose local
+    /// First entry index, withholding disk cause, and total count of examined entries whose local
     /// attribution was withheld because the entry or archive footer has a nonzero disk number.
-    withheld_local_disks: Option<(usize, u32, usize)>,
+    withheld_local_disks: Option<(usize, WithheldLocalDisk, usize)>,
     /// The total raw record count the directory declares.
     total: u64,
     /// True when fewer than `total` records were examined because the entry budget stopped the
@@ -1199,10 +1212,11 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
                 }
             }
         } else {
-            let reported_disk = if disk_start != 0 { disk_start } else { directory.disk };
+            let reason =
+                if directory.disk != 0 { WithheldLocalDisk::ArchiveFooter(directory.disk) } else { WithheldLocalDisk::EntryStart(disk_start) };
             match &mut withheld_local_disks {
                 Some((_, _, count)) => *count += 1,
-                None => withheld_local_disks = Some((names.len(), reported_disk, 1)),
+                None => withheld_local_disks = Some((names.len(), reason, 1)),
             }
         }
         // Validate the name metadata against the reader before trusting this directory record.

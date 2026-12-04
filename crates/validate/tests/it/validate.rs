@@ -518,6 +518,24 @@ fn pkg_zip_version_needed_nonzero_starting_disk_withholds_local_attribution() {
 }
 
 #[test]
+fn pkg_zip_version_needed_nonzero_footer_disk_labels_archive_footer_disk() {
+    let base = Doc::minimal().build();
+    let (_, local, _, footer) = zip32_entry_offsets(&base, b"word/document.xml");
+
+    // Footer disk number = 1 (with matching CD disk = 1), while every entry's starting disk is 0,
+    // and word/document.xml's local header carries 0x0314. Local attribution is withheld, and the
+    // coverage note must attribute the withholding to archive footer disk 1, not starting disk 1.
+    let mut footer_disk1 = base;
+    footer_disk1[local + 4..local + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+    footer_disk1[footer + 4..footer + 6].copy_from_slice(&1u16.to_le_bytes());
+    footer_disk1[footer + 6..footer + 8].copy_from_slice(&1u16.to_le_bytes());
+    let report = validate_bytes(&footer_disk1);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("archive footer disk 1") && !n.contains("starting disk")), "{:?}", report.coverage_notes);
+}
+
+#[test]
 fn pkg_dup_entry() {
     let mut d = Doc::minimal();
     d.set("word/dA.xml", b"<a/>".to_vec());
