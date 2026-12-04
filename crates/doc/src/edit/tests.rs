@@ -1473,3 +1473,16 @@ fn typing_in_a_covered_cell_whose_merged_cell_starts_with_a_table_is_refused() {
     assert!(d.insert_text(&at_cell(1, 0), "typed", &Default::default()).is_err());
     assert_eq!(text_in(&d, 1, 0), "", "the covered cell holds nothing");
 }
+
+#[test]
+fn each_of_two_continuation_cells_with_no_merged_cell_above_takes_its_own_text() {
+    let mut d = merged_column();
+    let mut t = Table::new(2, 1, 100.0);
+    for row in &mut t.rows {
+        row.cells[0].props.vmerge = crate::props::VMerge::Continue;
+    }
+    d.insert_block(StoryRef::Body, &Path::top(2), Block::Table(t)).unwrap();
+    let pos = Pos { story: StoryRef::Body, path: Path(vec![2, 1, 0, 0]), off: 0 };
+    let at = d.insert_text(&pos, "typed", &Default::default()).unwrap();
+    assert_eq!(at.path, pos.path, "the text stays in the cell it was typed in");
+}

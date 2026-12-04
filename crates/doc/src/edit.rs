@@ -824,9 +824,10 @@ impl Document {
             let Some(here) = t.rows.get(row).and_then(|r| r.cells.get(cell)) else { return Ok(None) };
             if here.props.vmerge == VMerge::Continue
                 && let Some((top, _)) = t.vertical_extent(row, cell)
-                && top != row
+                && let Some(merged) = t.cell_at_grid(top, t.grid_col(row, cell))
+                // Continuations with no merged cell above them have no cell to send text to.
+                && t.rows.get(top).and_then(|r| r.cells.get(merged)).is_some_and(|c| c.props.vmerge == VMerge::Restart)
             {
-                let Some(merged) = t.cell_at_grid(top, t.grid_col(row, cell)) else { return Ok(None) };
                 let mut target: Vec<u32> = path[..depth * 3].to_vec();
                 target.extend([*block, top as u32, merged as u32, 0]);
                 let starts_with_para =
