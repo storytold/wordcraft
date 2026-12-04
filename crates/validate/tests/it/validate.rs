@@ -357,6 +357,108 @@ fn pkg_zip_version_needed_unbounded_local_header_is_incomplete_not_error() {
     );
 }
 
+/// Append a raw extra field to a named entry's central directory record in a synthetic ZIP32 fixture.
+fn append_central_extra(mut bytes: Vec<u8>, want: &[u8], tag: u16, payload: &[u8]) -> Vec<u8> {
+    let (central, _, _, footer) = zip32_entry_offsets(&bytes, want);
+    let name_len = usize::from(u16::from_le_bytes(bytes[central + 28..central + 30].try_into().unwrap()));
+    let old_extra_len = u16::from_le_bytes(bytes[central + 30..central + 32].try_into().unwrap());
+    let insert_at = central + 46 + name_len + usize::from(old_extra_len);
+    let mut field = Vec::with_capacity(4 + payload.len());
+    field.extend_from_slice(&tag.to_le_bytes());
+    field.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_le_bytes());
+    field.extend_from_slice(payload);
+    let added = field.len();
+    bytes[central + 30..central + 32].copy_from_slice(&(old_extra_len + u16::try_from(added).unwrap()).to_le_bytes());
+    let old_cd_size = u32::from_le_bytes(bytes[footer + 12..footer + 16].try_into().unwrap());
+    bytes[footer + 12..footer + 16].copy_from_slice(&(old_cd_size + u32::try_from(added).unwrap()).to_le_bytes());
+    bytes.splice(insert_at..insert_at, field);
+    bytes
+}
+
+#[test]
+fn pkg_zip_version_needed_nonzero_starting_disk_withholds_local_attribution() {
+    let base = Doc::minimal().build();
+    let (central, local, _, _) = zip32_entry_offsets(&base, b"word/document.xml");
+
+    // Control: disk-start 0 with 0x0314 in the local header Errors on word/document.xml.
+    let mut local_bad = base;
+    local_bad[local + 4..local + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+    let control = validate_bytes(&local_bad);
+    assert_eq!(control.verdict, Verdict::Fail);
+    let finding = assert_finding(&control, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(finding.evidence, Evidence::Observed);
+    assert!(finding.message.contains("local"));
+
+    // ZIP32 nonzero disk-start: local header at the entry's offset carries 0x0314,
+    // but starting disk is 1 -> do NOT attribute that local header to word/document.xml.
+    let mut disk1 = local_bad.clone();
+    disk1[central + 34..central + 36].copy_from_slice(&1u16.to_le_bytes());
+    let disk1_report = validate_bytes(&disk1);
+    assert_eq!(disk1_report.verdict, Verdict::Incomplete, "{disk1_report:?}");
+    assert!(disk1_report.findings.is_empty(), "{:?}", disk1_report.findings);
+    assert!(
+        disk1_report.coverage_notes.iter().any(|n| n.contains("starting disk 1") && n.contains("word/document.xml")),
+        "{:?}",
+        disk1_report.coverage_notes
+    );
+
+    // Central copy is still checked on its own even when local attribution is withheld.
+    let mut disk1_central_bad = disk1;
+    disk1_central_bad[central + 6..central + 8].copy_from_slice(&0x0314u16.to_le_bytes());
+    let central_report = validate_bytes(&disk1_central_bad);
+    assert_eq!(central_report.verdict, Verdict::Fail, "{central_report:?}");
+    let finding = assert_finding(&central_report, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(finding.evidence, Evidence::Observed);
+    assert!(finding.message.contains("central"));
+    assert!(
+        central_report.coverage_notes.iter().any(|n| n.contains("starting disk 1") && n.contains("word/document.xml")),
+        "{:?}",
+        central_report.coverage_notes
+    );
+
+    // ZIP64 sentinel disk-start (0xFFFF) resolved via ZIP64 extra field (tag 0x0001) to disk 2 -> withheld.
+    let mut zip64_sentinel = local_bad.clone();
+    zip64_sentinel[central + 34..central + 36].copy_from_slice(&u16::MAX.to_le_bytes());
+    let zip64_disk2 = append_central_extra(zip64_sentinel.clone(), b"word/document.xml", 0x0001, &2u32.to_le_bytes());
+    let zip64_disk2_report = validate_bytes(&zip64_disk2);
+    assert_eq!(zip64_disk2_report.verdict, Verdict::Incomplete, "{zip64_disk2_report:?}");
+    assert!(zip64_disk2_report.findings.is_empty(), "{:?}", zip64_disk2_report.findings);
+    assert!(
+        zip64_disk2_report.coverage_notes.iter().any(|n| n.contains("starting disk 2") && n.contains("word/document.xml")),
+        "{:?}",
+        zip64_disk2_report.coverage_notes
+    );
+
+    // ZIP64 sentinel disk-start (0xFFFF) resolved via ZIP64 extra field to disk 0 -> local attribution runs.
+    let zip64_disk0 = append_central_extra(zip64_sentinel, b"word/document.xml", 0x0001, &0u32.to_le_bytes());
+    let zip64_disk0_report = validate_bytes(&zip64_disk0);
+    assert_eq!(zip64_disk0_report.verdict, Verdict::Fail, "{zip64_disk0_report:?}");
+    let finding = assert_finding(&zip64_disk0_report, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(finding.evidence, Evidence::Observed);
+    assert!(finding.message.contains("local"));
+
+    // Full 28-byte ZIP64 extra field carrying disk-start 3 (even when header disk-start is 0) -> withheld.
+    let compressed = u64::from(u32::from_le_bytes(local_bad[central + 20..central + 24].try_into().unwrap()));
+    let uncompressed = u64::from(u32::from_le_bytes(local_bad[central + 24..central + 28].try_into().unwrap()));
+    let mut full_zip64 = Vec::with_capacity(28);
+    full_zip64.extend_from_slice(&uncompressed.to_le_bytes());
+    full_zip64.extend_from_slice(&compressed.to_le_bytes());
+    full_zip64.extend_from_slice(&u64::try_from(local).unwrap().to_le_bytes());
+    full_zip64.extend_from_slice(&3u32.to_le_bytes());
+    let zip64_disk3 = append_central_extra(local_bad, b"word/document.xml", 0x0001, &full_zip64);
+    let zip64_disk3_report = validate_bytes(&zip64_disk3);
+    assert_eq!(zip64_disk3_report.verdict, Verdict::Incomplete, "{zip64_disk3_report:?}");
+    assert!(zip64_disk3_report.findings.is_empty(), "{:?}", zip64_disk3_report.findings);
+    assert!(
+        zip64_disk3_report.coverage_notes.iter().any(|n| n.contains("starting disk 3") && n.contains("word/document.xml")),
+        "{:?}",
+        zip64_disk3_report.coverage_notes
+    );
+}
+
 #[test]
 fn pkg_dup_entry() {
     let mut d = Doc::minimal();

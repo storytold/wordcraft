@@ -781,7 +781,7 @@ fn record_malformed_version(slot: &mut Option<(usize, &'static str, u16)>, index
 fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY,PKG-ZIP-VERSION-NEEDED";
-        collections: "field.decoded_names*3,field.entries*1,type.HashMap*2,type.HashSet*3,type.Observed*1,type.Vec*1";
+        collections: "field.decoded_names*4,field.entries*1,type.HashMap*2,type.HashSet*3,type.Observed*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -833,6 +833,19 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
         } else {
             acc.note(format!(
                 "local ZIP headers for {count} entries (starting with {name}) could not be read before the central directory; their version needed to extract was not checked"
+            ));
+        }
+        acc.set_incomplete();
+    }
+    if let Some((index, disk, count)) = dir.withheld_local_disks {
+        let name = dir.decoded_names.get(index).map_or("an entry", String::as_str);
+        if count == 1 {
+            acc.note(format!(
+                "local ZIP header for {name} was not attributed from the supplied archive bytes (starting disk {disk}); its local version needed to extract was not checked"
+            ));
+        } else {
+            acc.note(format!(
+                "local ZIP headers for {count} entries (starting with {name}, starting disk {disk}) were not attributed from the supplied archive bytes; their local version needed to extract was not checked"
             ));
         }
         acc.set_incomplete();
@@ -925,15 +938,16 @@ fn decode_zip_name<'a>(mut raw: &'a [u8], utf8: bool, extra: &'a [u8]) -> Option
 }
 
 /// Reject records the reader cannot include in its central table, returning the resolved
-/// `(local_header_offset, compressed_size)` pair on acceptance. `by_index_raw` would parse local
-/// headers, initialize data-start caches and seek the archive; do not make directory identity
-/// depend on opening a part a second time. The walk already bounds these fields to their 16-bit
-/// lengths. Reader-rejected metadata leaves identity unknown rather than allowing a retry to
-/// invent duplicates.
-fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<(u64, u64)> {
+/// `(local_header_offset, compressed_size, disk_number_start)` tuple on acceptance. `by_index_raw`
+/// would parse local headers, initialize data-start caches and seek the archive; do not make
+/// directory identity depend on opening a part a second time. The walk already bounds these fields
+/// to their 16-bit lengths. Reader-rejected metadata leaves identity unknown rather than allowing
+/// a retry to invent duplicates.
+fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<(u64, u64, u32)> {
     let mut local = u64::from(u32_at(header, 42)?);
     let mut compressed = u64::from(u32_at(header, 20)?);
     let mut uncompressed = u64::from(u32_at(header, 24)?);
+    let mut disk_start = u32::from(u16_at(header, 34)?);
     let mut method = u16_at(header, 10)?;
     let mut aes = false;
     let mut decoded_comment = None;
@@ -958,6 +972,11 @@ fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], di
                     }
                 }
                 field.get(at..)?;
+                if (len >= 28 || disk_start == u32::from(u16::MAX))
+                    && let Some(next_disk) = u32_at(field, at)
+                {
+                    disk_start = next_disk;
+                }
             }
             0x000a => match zip::extra_fields::Ntfs::try_from_reader(&mut Cursor::new(extra.get(offset..)?), len) {
                 Ok(_) => {}
@@ -999,7 +1018,7 @@ fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], di
     }
     // The reader checks the final method after applying AES extra fields and the
     // final ZIP64 local offset before accepting this record into its table.
-    if (method == 99 && !aes) || local >= directory_start { None } else { Some((local, compressed)) }
+    if (method == 99 && !aes) || local >= directory_start { None } else { Some((local, compressed, disk_start)) }
 }
 
 /// CP437's upper half; ASCII/control bytes in the lower half keep their byte values.
@@ -1042,6 +1061,9 @@ struct CentralDirectory<'a> {
     /// First entry index and total count of examined entries whose local header could not be read
     /// completely before the central directory.
     unreadable_local_headers: Option<(usize, usize)>,
+    /// First entry index, starting disk number, and total count of examined entries whose local
+    /// attribution was withheld because the entry or archive footer has a nonzero disk number.
+    withheld_local_disks: Option<(usize, u32, usize)>,
     /// The total raw record count the directory declares.
     total: u64,
     /// True when fewer than `total` records were examined because the entry budget stopped the
@@ -1152,6 +1174,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let mut i = usize::try_from(cd_off).ok()?;
     let mut malformed_version = None;
     let mut unreadable_local_headers = None;
+    let mut withheld_local_disks = None;
     for _ in 0..examined {
         if u32_at(bytes, i)? != 0x0201_4B50 {
             return None;
@@ -1162,15 +1185,23 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         let name = bytes.get(i + 46..i + 46 + name_len)?;
         let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        let (local, _) = reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
+        let (local, _, disk_start) = reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
         let central_version = u16_at(bytes, i + 6)?;
         record_malformed_version(&mut malformed_version, names.len(), "central", central_version);
-        if let Some(local_version) = local_version_needed(bytes, local, cd_off) {
-            record_malformed_version(&mut malformed_version, names.len(), "local", local_version);
+        if directory.disk == 0 && disk_start == 0 {
+            if let Some(local_version) = local_version_needed(bytes, local, cd_off) {
+                record_malformed_version(&mut malformed_version, names.len(), "local", local_version);
+            } else {
+                match &mut unreadable_local_headers {
+                    Some((_, count)) => *count += 1,
+                    None => unreadable_local_headers = Some((names.len(), 1)),
+                }
+            }
         } else {
-            match &mut unreadable_local_headers {
-                Some((_, count)) => *count += 1,
-                None => unreadable_local_headers = Some((names.len(), 1)),
+            let reported_disk = if disk_start != 0 { disk_start } else { directory.disk };
+            match &mut withheld_local_disks {
+                Some((_, _, count)) => *count += 1,
+                None => withheld_local_disks = Some((names.len(), reported_disk, 1)),
             }
         }
         // Validate the name metadata against the reader before trusting this directory record.
@@ -1182,7 +1213,17 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
     let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, malformed_version, unreadable_local_headers, total: count, truncated })
+    Some(CentralDirectory {
+        start: cd_off,
+        consistent,
+        names,
+        decoded_names,
+        malformed_version,
+        unreadable_local_headers,
+        withheld_local_disks,
+        total: count,
+        truncated,
+    })
 }
 
 /// Read a local file header's version-needed field before the reader masks its high byte.
@@ -1212,6 +1253,7 @@ fn local_version_needed(bytes: &[u8], offset: u64, directory_start: u64) -> Opti
 struct DirectoryView {
     start: u64,
     count: u64,
+    disk: u32,
     zip64: bool,
     footer_consistent: bool,
 }
@@ -1266,7 +1308,7 @@ fn zip64_directory(bytes: &[u8], locator: usize, off: usize) -> Option<Directory
     {
         return None;
     }
-    Some(DirectoryView { start: cd_off, count, zip64: true, footer_consistent: true })
+    Some(DirectoryView { start: cd_off, count, disk: u32_at(bytes, off + 16)?, zip64: true, footer_consistent: true })
 }
 
 /// Inspect a single EOCD signature at `i`, advancing `last_header` backward as needed.
@@ -1299,13 +1341,15 @@ fn eocd_candidate_at(bytes: &[u8], i: usize, last_header: &mut Option<usize>) ->
         }
         // read.rs uses files-on-this-disk for ZIP32, not the total field.
         let count = u64::from(u16_at(bytes, i + 8)?);
+        let disk = u16_at(bytes, i + 4)?;
         let dir = DirectoryView {
             start: offset,
             count,
+            disk: u32::from(disk),
             zip64: false,
             // Disk mismatch is rejected only after spec.rs selects this footer.
             // Reject its identities rather than silently selecting an earlier one.
-            footer_consistent: count == total && u16_at(bytes, i + 4)? == u16_at(bytes, i + 6)?,
+            footer_consistent: count == total && disk == u16_at(bytes, i + 6)?,
         };
         (Some(dir), i)
     };
@@ -1408,7 +1452,7 @@ fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usi
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
         let next = i.checked_add(46 + name_len + extra_len + comment_len)?;
         bytes.get(..next)?;
-        let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
+        let (local, compressed, _) = reader_accepts_central_record(header, extra, comment, dir.start)?;
         let (data_start, data_end) = entry_payload_span(bytes, local, compressed, header, name, dir.start)?;
         if idx + 1 == dir.total {
             let local_start = usize::try_from(local).ok()?;

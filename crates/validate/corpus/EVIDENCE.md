@@ -626,3 +626,20 @@ memory and never derive from the private corpus.
 - Measurement dates and exact Word build numbers for each consumer run.
 - Consumer outcomes for unmeasured raw values `> 0x003f` other than `0x0314`
   (covering the EXPEDIENT INTERIM warning band).
+
+**Withheld local-header attribution and unreadable local headers:**
+
+- Local-header probing validates the 30-byte fixed prefix, signature, and
+  declared filename + extra-field lengths against the bytes available before
+  the central directory. If the local header is truncated or its variable
+  fields cross into the central directory, no finding is emitted from the local
+  copy; the report records a coverage note and marks `Incomplete`.
+- Local-header attribution runs only for single-disk disk-0 archives and
+  entries whose resolved starting disk (central header `disk_number_start`,
+  including ZIP64 extra-field `0x0001` disk-start when present) is `0`. For any
+  other starting disk, local attribution is withheld while the central copy is
+  still checked on its own. Following `wordcraft-validate`'s existing
+  convention for withheld checks ("suppression without report-level
+  incompleteness would manufacture PASS"), a withheld local attribution always
+  records a coverage note and marks `Incomplete` (overridden to `Fail` if the
+  central copy or another check produces an `Error`/`Corrupt` finding).
