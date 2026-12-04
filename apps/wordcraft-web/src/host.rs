@@ -213,4 +213,9 @@ impl Files for HostedFiles {
     fn browser_saves(&self) -> bool {
         true
     }
+
+    /// The host page keeps the document's file, so Save goes back under its own name.
+    fn saves_to_page(&self) -> bool {
+        true
+    }
 }

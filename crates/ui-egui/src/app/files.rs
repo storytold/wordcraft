@@ -637,7 +637,9 @@ impl WordApp {
     /// The name a browser Save or Export without a name uses. An export is named after the
     /// document (`report.pdf`, not `report.docx.pdf`). A host page that keeps the files
     /// gets Save back under the opened file's own name and format, as
-    /// the desktop app writes it, except an import-only Word 97–2003 file (#2445).
+    /// the desktop app writes it, except an import-only Word 97–2003 file (#2445). A download
+    /// without a host page keeps the opened name only for a format that keeps the whole document
+    /// ([`keeps_everything`]); a text or Markdown file downloads as [`Self::default_save_name`].
     pub(super) fn web_save_name(&self, id: &str) -> String {
         match id {
             "file.exportPdf" => return format!("{}.pdf", self.title_stem()),
@@ -645,11 +647,13 @@ impl WordApp {
             _ => {}
         }
         if id == "file.save"
-            && self.browser_saves()
             && !self.legacy_word_path()
             && let Some(name) = self.session.path.as_ref().and_then(|p| p.file_name())
         {
-            return name.to_string_lossy().to_string();
+            let name = name.to_string_lossy().to_string();
+            if self.saves_to_page() || keeps_everything(&name) {
+                return name;
+            }
         }
         self.default_save_name()
     }

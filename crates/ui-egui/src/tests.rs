@@ -2526,7 +2526,8 @@ fn web_downloads_that_drop_content_leave_the_document_unsaved() {
 fn host_app(fail: bool) -> (WordApp, HostSaves) {
     // A scripted save answers the suggested name before the queue, so a failing page is one that
     // answers from the queue alone.
-    let files = Arc::new(if fail { ScriptedFiles::new().in_browser() } else { ScriptedFiles::new().in_browser().saving_suggested() });
+    let files =
+        Arc::new(if fail { ScriptedFiles::new().in_browser().hosted() } else { ScriptedFiles::new().in_browser().hosted().saving_suggested() });
     if fail {
         files.queue(Picked::Failed("the page is gone".into()));
     }
@@ -3414,12 +3415,12 @@ fn web_save_keeps_the_opened_word_format() {
     // The docx reader's list of parts the project relates to (wordcraft_docx VBA_RELATED).
     let related = "http://schemas.microsoft.com/office/2006/relationships/wordVbaData\tword/vbaData.xml\tapplication/vnd.ms-word.vbaData+xml\n";
     doc.passthrough.insert("wordcraft:vbaProject.related".into(), std::sync::Arc::new(related.as_bytes().to_vec()));
-    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let files = Arc::new(ScriptedFiles::new().in_browser().hosted().saving_suggested());
     let mut a = app_over(Session::new(doc), files.clone());
     let last_save = || saved(&files).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
-    // A browser save goes back under the opened file's own name (S-L159: the host's files service,
-    // not the app, says whether the page holds it); a Word 97-2003 file is the one that can't be
-    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`).
+    // A save to a host page goes back under the opened file's own name (S-L159: the host's files
+    // service, not the app, says whether the page holds it); a Word 97-2003 file is the one that
+    // can't be written back (`host_save_of_a_legacy_word_file_writes_a_docx`).
     for (opened, expect) in
         [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.txt")]
     {
@@ -3439,6 +3440,56 @@ fn web_save_keeps_the_opened_word_format() {
     let (name, bytes) = last_save();
     assert_eq!(name, "m.docx");
     assert!(!wordcraft_engine::io::open_bytes(&name, &bytes).unwrap().passthrough.contains_key("word/vbaProject.bin"));
+}
+
+/// A browser Save while Markdown Source view holds edits the document lacks saves those edits.
+#[test]
+fn browser_save_takes_pending_markdown_source_edits() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let mut a = app_with_files(files.clone());
+    let data = wordcraft_engine::cmd::insert::base64_encode(b"# Heading\n\nSome text.\n");
+    a.execute("file.open", json!({"path": "note.md", "data": data})).unwrap();
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.session.md_source.as_mut().unwrap().text = "# Heading\n\nChanged text.\n".into();
+    a.execute("file.save", json!({})).unwrap();
+    let (request, bytes) = saved(&files).pop().unwrap();
+    let name = request.file_name.unwrap_or_default();
+    assert_eq!(name, "note.docx");
+    let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+    assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Changed text."), "the pending edit is saved");
+}
+
+/// The browser app without a host page downloads Save as the whole document: a file in a format
+/// that keeps everything (Word packages, ODT, RTF) keeps its name, and a text or Markdown file
+/// downloads as a .docx.
+#[test]
+fn standalone_browser_save_downloads_the_whole_document() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let mut a = app_with_files(files.clone());
+    a.run("text.insert", json!({"text": "Hello"})).unwrap();
+    for (opened, expect) in [
+        ("m.docm", "m.docm"),
+        ("notes.odt", "notes.odt"),
+        ("letter.rtf", "letter.rtf"),
+        ("readme.txt", "readme.docx"),
+        ("notes.md", "notes.docx"),
+        ("old.doc", "old.docx"),
+    ] {
+        a.session.path = Some(opened.into());
+        a.run("file.save", json!({})).unwrap();
+        let (request, bytes) = saved(&files).pop().unwrap();
+        let name = request.file_name.unwrap_or_default();
+        assert_eq!(name, expect, "{opened}");
+        assert!(keeps_everything(&name), "{opened}");
+        let before = saved(&files).len();
+        for id in ["file.save", "file.saveAs"] {
+            let e = a.execute(id, json!({"copy": true})).unwrap_err();
+            assert!(e.contains("`copy` needs a `path`"), "{opened} {id}: {e}");
+        }
+        assert_eq!(saved(&files).len(), before, "{opened}: a copy without a path writes nothing");
+        let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+        assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Hello"), "{opened}");
+    }
 }
 
 /// Task panes: two open panes on one edge sit side by side, the first outermost; a pane's ×
