@@ -54,11 +54,8 @@ pub fn notes(doc: &Document) -> Vec<Note> {
     let mut seen = HashSet::new();
     let mut quotes: HashMap<u32, String> = HashMap::new();
     let mut open: Vec<u32> = Vec::new();
-    let stories = std::iter::once(StoryRef::Body).chain(
-        doc.parts
-            .iter()
-            .filter_map(|(&k, p)| if p.kind != PartKind::Comment { Some(StoryRef::Part(k)) } else { None }),
-    );
+    let stories = std::iter::once(StoryRef::Body)
+        .chain(doc.parts.iter().filter_map(|(&k, p)| if p.kind != PartKind::Comment { Some(StoryRef::Part(k)) } else { None }));
     for story in stories {
         for path in doc.para_paths(story) {
             let Some(p) = doc.para(story, &path) else { continue };
@@ -251,28 +248,13 @@ mod tests {
         let mut cp = Paragraph::new();
         cp.insert_text(0, "First comment", &CharProps::default()).unwrap();
         let part1 = doc.add_part(PartKind::Comment, vec![para_block(cp)]);
-        doc.comments.insert(
-            1,
-            Comment {
-                author: "Alice".into(),
-                part: part1,
-                ..Default::default()
-            },
-        );
+        doc.comments.insert(1, Comment { author: "Alice".into(), part: part1, ..Default::default() });
 
         // Reply to comment 1
         let mut rp = Paragraph::new();
         rp.insert_text(0, "Reply text", &CharProps::default()).unwrap();
         let part2 = doc.add_part(PartKind::Comment, vec![para_block(rp)]);
-        doc.comments.insert(
-            2,
-            Comment {
-                author: "Bob".into(),
-                parent: Some(1),
-                part: part2,
-                ..Default::default()
-            },
-        );
+        doc.comments.insert(2, Comment { author: "Bob".into(), parent: Some(1), part: part2, ..Default::default() });
 
         doc
     }
@@ -306,14 +288,7 @@ mod tests {
         let mut cp = Paragraph::new();
         cp.insert_text(0, "Comment on footnote", &CharProps::default()).unwrap();
         let c_part = doc.add_part(PartKind::Comment, vec![para_block(cp)]);
-        doc.comments.insert(
-            10,
-            Comment {
-                author: "Carol".into(),
-                part: c_part,
-                ..Default::default()
-            },
-        );
+        doc.comments.insert(10, Comment { author: "Carol".into(), part: c_part, ..Default::default() });
 
         let n = notes(&doc);
         assert_eq!(n.len(), 1);
