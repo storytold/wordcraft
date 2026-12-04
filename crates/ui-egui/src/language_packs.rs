@@ -1714,10 +1714,17 @@ mod tests {
                         .iter()
                         .filter(|(_, n)| n.label() == Some(label))
                         .filter_map(|(_, n)| n.bounds())
-                        .find(|b| b.x0 >= picker.x0 && b.x1 <= picker.x1 && b.y0 >= picker.y0 && b.y1 <= picker.y1)
+                        .filter(|b| b.x0 >= picker.x0 && b.x1 <= picker.x1 && b.y0 >= picker.y0 && b.y1 <= picker.y1)
+                        .collect::<Vec<_>>()
                 };
-                let search = in_picker("Search").expect("the picker's Search field");
-                let close = in_picker("Close").expect("the picker's Close button");
+                let search = *in_picker("Search").first().expect("the picker's Search field");
+                // The picker has two Close buttons: one in its title bar, above the Search field, and the footer's below
+                // it. Which comes first in the tree depends on the node ids, so take the footer's by position.
+                let close = in_picker("Close")
+                    .into_iter()
+                    .filter(|b| b.y0 >= search.y1)
+                    .min_by(|a, b| a.y0.total_cmp(&b.y0))
+                    .expect("the picker's Close button");
                 (list.y0.max(picker.y0).max(search.y1), list.y1.min(picker.y1).min(close.y0), list)
             };
             let mut tree = tree;
