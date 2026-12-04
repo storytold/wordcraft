@@ -3066,9 +3066,9 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
     }
 }
 
-/// Assign a branch instance for an `mc:Choice` / `mc:Fallback` opening, and (when `eval_selection`
-/// is true) update the enclosing block's MCE branch-selection state using the same three-state
-/// `mc:Choice/@Requires` capability evaluation as `DML-COORDINATE`.
+/// Assign a branch instance for an `mc:Choice` / `mc:Fallback` opening and update the enclosing
+/// block's MCE branch-selection state using the shared three-state `mc:Choice/@Requires` capability
+/// evaluation (`DML-COORDINATE` and `STRUCT-TEXT-CHILD`).
 ///
 /// Local MCE branch handling for `STRUCT-TEXT-CHILD` (including leading-`mc:Fallback` bail-out)
 /// is replaced when #8848 lands.
@@ -3081,13 +3081,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
 /// are different alternatives — and returns the block's previous
 /// `(branch, in_selected_branch)` tuple, which the caller restores when the
 /// branch element closes (its frame carries it; an empty element restores at once).
-fn assign_alt_branch(
-    state: &mut State,
-    id: &ElemId,
-    attrs: &[Attribute],
-    res: &NamespaceResolver,
-    own_decls: &[String],
-) -> Option<(u32, bool)> {
+fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, own_decls: &[String]) -> Option<(u32, bool)> {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1,field.declared*1,field.frames*1";
@@ -6728,7 +6722,7 @@ mod tests {
     fn unresolved_comment_range_note_names_comment_pairing() {
         let mut acc = Acc::with_limits(crate::Limits::default());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY ns "http://schemas.openxmlformats.org/wordprocessingml/2006/main">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:u="&ns;"><w:body><w:p><w:commentRangeStart w:id="1"/><u:commentRangeEnd w:id="1"/></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, TextPartScope::MainDocument, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         assert!(
@@ -6745,7 +6739,7 @@ mod tests {
         // claiming a range was open across the skipped AlternateContent.
         let mut acc = Acc::with_limits(crate::Limits::default());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:r/></mc:Choice><mc:Fallback><w:r/></mc:Fallback></mc:AlternateContent><w:commentRangeStart w:id="1"/></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        let _ = scan_part("word/document.xml", xml, PartRole::Main, TextPartScope::MainDocument, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         let pairing_notes: Vec<&str> =
