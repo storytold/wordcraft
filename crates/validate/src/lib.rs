@@ -402,9 +402,14 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// unrecorded.
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
 /// `STRUCT-TEXT-CHILD`: an element child inside a text-only container (`w:t`, `w:instrText`,
-/// `w:delText`, `a:t`). Observed (#8232): a corpus document carrying a namespace-less `<br/>`
-/// element inside `w:t` is refused by Word on Windows and Mac; removing that element opens the
-/// document clean.
+/// `w:delText`, `a:t`). Observed (#8232, falseneg census signature 8): a main-part `w:t` holding
+/// a namespace-less `<br/>` element is refused by Word for Mac 16.114.4 and Word for Windows;
+/// removing that element opens the document clean.
+///
+/// Only `w:t` in the main document part is graded `Error / Observed`. EXPEDIENT INTERIM
+/// (measurement owed): `w:instrText`, `w:delText`, `a:t` in consumed WordprocessingML/DrawingML
+/// parts and `w:t` in non-main consumed WordprocessingML story parts are graded
+/// `Warning / MsDocumented`; unreferenced/non-consumed payload parts do not fire.
 pub(crate) const STRUCT_TEXT_CHILD: RuleSpec = RuleSpec { id: "STRUCT-TEXT-CHILD", severity: Severity::Error, evidence: Evidence::Observed };
 /// `MATH-PLACEMENT`: math elements where Word refuses them — an `m:oMath` nested in
 /// another `m:oMath`, math content outside any `m:oMath`, an `m:oMath` or `m:oMathPara`
@@ -1554,7 +1559,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,STRUCT-TEXT-CHILD,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.content_types*1,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1629,7 +1634,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let text_scope = text_part_scope(role, pkg.content_types.of(&e.name));
+        let mut scanned = scan::scan_part(&e.name, text, role, text_scope, acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -2358,6 +2364,37 @@ fn content_type_role(ct: Option<&str>) -> Option<scan::PartRole> {
         _ => return None,
     };
     Some(role)
+}
+
+/// Classify how `STRUCT-TEXT-CHILD` applies to an XML part.
+///
+/// Main-part identification follows `STRUCT-END-P` (`role.is_main()`). Other consumed parts are
+/// identified by their declared WordprocessingML or DrawingML content type; unreferenced or opaque
+/// `application/xml` payload parts are `TextPartScope::None` and do not fire.
+fn text_part_scope(role: scan::PartRole, content_type: Option<&str>) -> scan::TextPartScope {
+    if role.is_main() {
+        return scan::TextPartScope::Main;
+    }
+    match content_type {
+        Some(
+            package::HEADER_CONTENT_TYPE
+            | package::FOOTER_CONTENT_TYPE
+            | package::FOOTNOTES_CONTENT_TYPE
+            | package::ENDNOTES_CONTENT_TYPE
+            | package::COMMENTS_CONTENT_TYPE
+            | package::GLOSSARY_CONTENT_TYPE,
+        ) => scan::TextPartScope::WmlStory,
+        Some(
+            package::CHART_CONTENT_TYPE
+            | "application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml"
+            | "application/vnd.ms-office.chartex+xml"
+            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
+            | "application/vnd.openxmlformats-officedocument.drawingml.diagramDrawing+xml"
+            | "application/vnd.ms-office.drawingml.diagramDrawing+xml"
+            | "application/vnd.openxmlformats-officedocument.drawing+xml",
+        ) => scan::TextPartScope::DrawingMl,
+        _ => scan::TextPartScope::None,
+    }
 }
 
 /// Classify a part role from the relationship type that targets it.
@@ -8406,7 +8443,7 @@ mod budget_tests {
         xml.push_str("</w:document>");
         let mut acc = Acc::with_limits(Limits { depth: 512, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, scan::TextPartScope::Main, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", report.findings);
@@ -8418,7 +8455,7 @@ mod budget_tests {
         let xml = format!(r#"<w:document xmlns:w="{}">{}</w:document>"#, NS_W, "<w:p/>".repeat(10_000));
         let mut acc = Acc::with_limits(Limits { events: 1000, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, scan::TextPartScope::Main, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }
