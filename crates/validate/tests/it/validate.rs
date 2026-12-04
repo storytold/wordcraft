@@ -2286,6 +2286,23 @@ fn chart_space_with_ap(ap: &str) -> String {
     )
 }
 
+/// Model-valid inline DrawingML chart paragraph referencing `rId1` with the given
+/// `a:graphicData/@uri`.
+fn chart_drawing_para_with_uri(uri: &str) -> String {
+    format!(
+        concat!(
+            r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">"#,
+            r#"<wp:extent cx="5486400" cy="3200400"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
+            r#"<wp:docPr id="1" name="Chart 1"/>"#,
+            r#"<a:graphic xmlns:a="{A_NS}"><a:graphicData uri="{uri}">"#,
+            r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/>"#,
+            r#"</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+        ),
+        A_NS = A_NS,
+        uri = uri,
+    )
+}
+
 /// Build a model-valid document referencing `word/charts/chart1.xml` consistently via `rId1`.
 fn chart_doc_with_ap(ap: &str) -> Doc {
     let mut chart_doc = Doc::minimal();
@@ -2293,19 +2310,31 @@ fn chart_doc_with_ap(ap: &str) -> Doc {
     chart_doc.set_doc_rels(
         r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>"#,
     );
-    chart_doc.set_document(&format!(
-        concat!(
-            r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">"#,
-            r#"<wp:extent cx="5486400" cy="3200400"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#,
-            r#"<wp:docPr id="1" name="Chart 1"/>"#,
-            r#"<a:graphic xmlns:a="{A_NS}"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
-            r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/>"#,
-            r#"</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
-        ),
-        A_NS = A_NS,
-    ));
+    chart_doc.set_document(&chart_drawing_para_with_uri("http://schemas.openxmlformats.org/drawingml/2006/chart"));
     chart_doc.set("word/charts/chart1.xml", chart_space_with_ap(ap));
     chart_doc
+}
+
+/// Assert that `report` fails with a single `STRUCT-TEXT-CHILD` Error (`Observed`) on `part`.
+fn assert_struct_text_child_error(report: &Report, part: &str, label: &str) {
+    assert_eq!(report.verdict, Verdict::Fail, "{label}: {:?}", report.findings);
+    let finding = assert_finding(report, "STRUCT-TEXT-CHILD", Some(part));
+    assert_eq!(finding.severity, Severity::Error, "{label}");
+    assert_eq!(finding.evidence, Evidence::Observed, "{label}");
+    assert_eq!(report.findings.len(), 1, "{label}: {:?}", report.findings);
+}
+
+/// Build a document with `word/header1.xml` bound via `rIdH` (`header` rel + exact `CT_HEADER`),
+/// varying only `document.xml`'s body XML.
+fn header_doc_with_body(body: &str, hdr_xml: &str) -> Doc {
+    let mut h = Doc::minimal();
+    h.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
+    h.set("word/header1.xml", hdr_xml);
+    h.set_doc_rels(
+        r#"<Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+    );
+    h.set_document(body);
+    h
 }
 
 /// Assert that `report` passes with a single `STRUCT-TEXT-CHILD` interim Warning on `part`,
@@ -2647,6 +2676,163 @@ fn struct_text_child_private_header_and_uppercase_xml_chart_never_error() {
     let stc = assert_finding(&upper_report, "STRUCT-TEXT-CHILD", Some("word/charts/chart1.xml"));
     assert_eq!(stc.severity, Severity::Warning, "+XML chart must not Error on STRUCT-TEXT-CHILD: {:?}", upper_report.findings);
     assert_eq!(stc.evidence, Evidence::MsDocumented);
+}
+
+/// Round-4 Finding 1a paired regression: an `a:t` defect in the active chart title (`c:chartSpace`
+/// root carrier) produces `Error / Observed`, while the exact same defect inside a nested
+/// `c:extLst/c:ext/c:chartSpace` (with a clean active chart title and identical chart relationship)
+/// grades interim Warning, never Error.
+#[test]
+fn struct_text_child_chart_title_vs_nested_extlst_chart_space() {
+    for (label, defect_ap) in
+        [("V7 <br/>", "<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>"), ("F41 <a:br/>", "<a:p><a:r><a:t>Title<a:br/>2</a:t></a:r></a:p>")]
+    {
+        let active = chart_doc_with_ap(defect_ap);
+        assert_struct_text_child_error(&validate(&active), "word/charts/chart1.xml", &format!("active chart title {label}"));
+
+        let mut nested = chart_doc_with_ap("<a:p><a:r><a:t>Clean title</a:t></a:r></a:p>");
+        let ext_payload = format!(
+            concat!(
+                r#"<c:extLst><c:ext uri="{{00000000-0000-0000-0000-000000000000}}">"#,
+                r#"<c:chartSpace><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>{defect_ap}</c:rich></c:tx></c:title></c:chart></c:chartSpace>"#,
+                r#"</c:ext></c:extLst></c:chartSpace>"#,
+            ),
+            defect_ap = defect_ap,
+        );
+        let nested_xml = chart_space_with_ap("<a:p><a:r><a:t>Clean title</a:t></a:r></a:p>").replace("</c:chartSpace>", &ext_payload);
+        nested.set("word/charts/chart1.xml", nested_xml);
+        assert_struct_text_child_interim_warning(&validate(&nested), "word/charts/chart1.xml", &format!("nested extLst chartSpace {label}"));
+    }
+}
+
+/// Round-4 Finding 1b paired regression: `a:t` defects with the probed `a:graphicData/@uri`
+/// (`.../table` for inline DrawingML table, `.../chart` for active chart) produce `Error / Observed`,
+/// while changing ONLY `@uri` to an unmeasured value (`urn:unmeasured:graphic`) downgrades to
+/// interim Warning, never Error.
+#[test]
+fn struct_text_child_graphic_data_probed_vs_unmeasured_uri() {
+    let table_defect = drawing_table_with_ap("<a:p><a:r><a:t>hi<br/>there</a:t></a:r></a:p>");
+    let mut d = Doc::minimal();
+    d.set_document(&table_defect);
+    assert_struct_text_child_error(&validate(&d), "word/document.xml", "DrawingML table probed @uri");
+
+    let table_unmeasured = table_defect.replace("http://schemas.openxmlformats.org/drawingml/2006/table", "urn:unmeasured:graphic");
+    d.set_document(&table_unmeasured);
+    assert_struct_text_child_interim_warning(&validate(&d), "word/document.xml", "DrawingML table unmeasured @uri");
+
+    let mut chart = chart_doc_with_ap("<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>");
+    assert_struct_text_child_error(&validate(&chart), "word/charts/chart1.xml", "chart probed @uri");
+
+    chart.set_document(&chart_drawing_para_with_uri("urn:unmeasured:graphic"));
+    assert_struct_text_child_interim_warning(&validate(&chart), "word/charts/chart1.xml", "chart unmeasured @uri");
+}
+
+/// Round-4 Finding 2 paired regression: preserving the exact same `word/header1.xml` defect and
+/// `rIdH` `header` relationship, a `w:headerReference` in an active `w:sectPr` (`w:body/w:sectPr`
+/// or `w:body/w:p/w:pPr/w:sectPr`) with a valid `w:type` (`default`/`first`/`even`) produces
+/// `Error / Observed`, whereas moving `w:sectPr` under `w:p/w:r`, using `w:type="bogus"`, or
+/// omitting `w:type` downgrades to interim Warning, never Error.
+#[test]
+fn struct_text_child_header_active_sectpr_vs_inactive_placement_and_type() {
+    let hdr_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<br/>2</w:t></w:r></w:p></w:hdr>"#);
+
+    let active_cases = [
+        ("body-level sectPr w:type=default", r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#),
+        ("para-level pPr/sectPr w:type=first", r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="first" r:id="rIdH"/></w:sectPr></w:pPr></w:p>"#),
+        ("body-level sectPr w:type=even", r#"<w:p/><w:sectPr><w:headerReference w:type="even" r:id="rIdH"/></w:sectPr>"#),
+    ];
+    for (label, body) in active_cases {
+        let doc = header_doc_with_body(body, &hdr_xml);
+        assert_struct_text_child_error(&validate(&doc), "word/header1.xml", label);
+    }
+
+    let inactive_cases = [
+        ("sectPr moved under w:p/w:r", r#"<w:p><w:r><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></w:r></w:p>"#),
+        ("body-level sectPr w:type=bogus", r#"<w:p/><w:sectPr><w:headerReference w:type="bogus" r:id="rIdH"/></w:sectPr>"#),
+        ("body-level sectPr missing w:type", r#"<w:p/><w:sectPr><w:headerReference r:id="rIdH"/></w:sectPr>"#),
+    ];
+    for (label, body) in inactive_cases {
+        let doc = header_doc_with_body(body, &hdr_xml);
+        assert_struct_text_child_interim_warning(&validate(&doc), "word/header1.xml", label);
+    }
+}
+
+/// Round-4 Finding 3 paired regression (header): when a header part's only qualifying
+/// `w:headerReference` sits inside a leading `mc:Fallback`, an affected `w:t` defect withholds to
+/// `Incomplete` (not `Pass` + Warning); resolved `Choice` / unselected `Fallback` branches and clean
+/// header controls behave normally.
+fn check_struct_text_child_header_leading_fallback_ref() {
+    let defect_hdr = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<br/>2</w:t></w:r></w:p></w:hdr>"#);
+    let clean_hdr = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr2</w:t></w:r></w:p></w:hdr>"#);
+
+    let selected_body = format!(
+        r#"<w:p/><mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w14"><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+    );
+    assert_struct_text_child_error(
+        &validate(&header_doc_with_body(&selected_body, &defect_hdr)),
+        "word/header1.xml",
+        "header ref in selected Choice",
+    );
+
+    let leading_fb_body = r#"<w:p/><mc:AlternateContent><mc:Fallback><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></mc:Fallback></mc:AlternateContent>"#;
+    assert_struct_text_child_withheld(
+        &validate(&header_doc_with_body(leading_fb_body, &defect_hdr)),
+        "header ref in choice-less leading Fallback",
+        Some("#8848"),
+    );
+
+    let unselected_fb_body = format!(
+        r#"<w:p/><mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w14"><w:p/></mc:Choice><mc:Fallback><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr></mc:Fallback></mc:AlternateContent>"#
+    );
+    assert_struct_text_child_interim_warning(
+        &validate(&header_doc_with_body(&unselected_fb_body, &defect_hdr)),
+        "word/header1.xml",
+        "header ref in unselected Fallback",
+    );
+
+    let clean_report = validate(&header_doc_with_body(leading_fb_body, &clean_hdr));
+    assert_eq!(clean_report.verdict, Verdict::Pass, "clean header in leading Fallback: {:?}", clean_report.findings);
+    assert!(clean_report.findings.is_empty(), "{:?}", clean_report.findings);
+}
+
+/// Round-4 Finding 3 paired regression (chart): when a chart part's only qualifying `<c:chart>`
+/// reference sits inside a leading `mc:Fallback`, an affected chart-title `a:t` defect withholds
+/// to `Incomplete` (not `Pass` + Warning); resolved branches and clean chart controls behave normally.
+fn check_struct_text_child_chart_leading_fallback_ref() {
+    let chart_para = chart_drawing_para_with_uri("http://schemas.openxmlformats.org/drawingml/2006/chart");
+    let defect_ap = "<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>";
+    let clean_ap = "<a:p><a:r><a:t>Title2</a:t></a:r></a:p>";
+
+    let mut selected = chart_doc_with_ap(defect_ap);
+    selected.set_document(&format!(
+        r#"<mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w14">{chart_para}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+    ));
+    assert_struct_text_child_error(&validate(&selected), "word/charts/chart1.xml", "chart ref in selected Choice");
+
+    let mut leading_fb = chart_doc_with_ap(defect_ap);
+    leading_fb.set_document(&format!(r#"<mc:AlternateContent><mc:Fallback>{chart_para}</mc:Fallback></mc:AlternateContent>"#));
+    assert_struct_text_child_withheld(&validate(&leading_fb), "chart ref in choice-less leading Fallback", Some("#8848"));
+
+    let mut unselected_fb = chart_doc_with_ap(defect_ap);
+    unselected_fb.set_document(&format!(
+        r#"<mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w14"><w:p/></mc:Choice><mc:Fallback>{chart_para}</mc:Fallback></mc:AlternateContent>"#
+    ));
+    assert_struct_text_child_interim_warning(&validate(&unselected_fb), "word/charts/chart1.xml", "chart ref in unselected Fallback");
+
+    let mut clean_fb = chart_doc_with_ap(clean_ap);
+    clean_fb.set_document(&format!(r#"<mc:AlternateContent><mc:Fallback>{chart_para}</mc:Fallback></mc:AlternateContent>"#));
+    let clean_report = validate(&clean_fb);
+    assert_eq!(clean_report.verdict, Verdict::Pass, "clean chart in leading Fallback: {:?}", clean_report.findings);
+    assert!(clean_report.findings.is_empty(), "{:?}", clean_report.findings);
+}
+
+/// Round-4 Finding 3 paired regression: header and chart defects whose only qualifying reference
+/// sits inside a leading `mc:Fallback` withhold to `Incomplete` instead of passing with an interim
+/// Warning.
+#[test]
+fn struct_text_child_carrier_ref_in_leading_fallback_withholds() {
+    check_struct_text_child_header_leading_fallback_ref();
+    check_struct_text_child_chart_leading_fallback_ref();
 }
 
 /// Condition 3: a text container inside an `a:ext` payload subtree (`V9` / `F40` confound) NEVER
