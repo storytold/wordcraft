@@ -19237,6 +19237,51 @@ fn a_wrapping_float_isnt_moved_onto_a_first_line_laid_out_without_it() {
     assert!(!overlaps, "the float {square:?} covers the first line's text at ({x}, {y})");
 }
 
+/// #8758: floats moved down to a pushed first line report `origin.y` from that pushed line, while
+/// unmoved floats (the wrapping float itself or positive-offset floats) keep the paragraph's old
+/// top, so `float.y == rect.y - origin.y` holds for all of them.
+#[test]
+fn moved_negative_offset_floats_report_origin_at_pushed_first_line() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+    let mut doc = Document::from_text("");
+    doc.last_section.page_w = 595.3;
+    doc.last_section.page_h = 841.9;
+    let mut para = Paragraph::new();
+    let title = Float {
+        wrap: Wrap::InFrontOfText,
+        h_rel: Anchor::Margin,
+        h_align: Some(FloatAlign::Center),
+        v_rel: Anchor::Paragraph,
+        y: -652.55,
+        ..Default::default()
+    };
+    let above = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 36.0, y: 10.0, ..Default::default() };
+    let frame = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: -43.11, ..Default::default() };
+    let off_title = para.len();
+    para.insert_object(off_title, rect_shape(378.5, 105.75, title), &Default::default()).unwrap();
+    let off_above = para.len();
+    para.insert_object(off_above, rect_shape(80.0, 20.0, above), &Default::default()).unwrap();
+    let off_frame = para.len();
+    para.insert_object(off_frame, rect_shape(556.46, 802.52, frame), &Default::default()).unwrap();
+    doc.body = vec![wordcraft_doc::para_block(para)];
+
+    let l = lay(&doc);
+    let line_top = first_line_top(&l.pages[0].items);
+    assert!(line_top > 800.0, "expected pushed first line: {line_top}");
+
+    let hit_title = l.object(&Pos::body(0, off_title), 0).unwrap();
+    assert!((hit_title.origin.y - line_top).abs() < 0.01, "moved float origin: {:?}", hit_title.origin);
+    assert!((hit_title.rect.y - hit_title.origin.y - (-652.55)).abs() < 0.01);
+
+    let hit_above = l.object(&Pos::body(0, off_above), 0).unwrap();
+    assert!((hit_above.origin.y - 72.0).abs() < 0.01, "unmoved positive float origin: {:?}", hit_above.origin);
+    assert!((hit_above.rect.y - hit_above.origin.y - 10.0).abs() < 0.01);
+
+    let hit_frame = l.object(&Pos::body(0, off_frame), 0).unwrap();
+    assert!((hit_frame.origin.y - 72.0).abs() < 0.01, "unmoved wrapping frame origin: {:?}", hit_frame.origin);
+    assert!((hit_frame.rect.y - hit_frame.origin.y - (-43.11)).abs() < 0.01);
+}
+
 /// A caption kept with the next paragraph (`keepNext`) before a table goes over with the table
 /// when the table's repeated header row and the start of its first row don't fit under it, as in
 /// Word, instead of staying alone at the foot of the page: keep with next asked a table for a

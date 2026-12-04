@@ -212,7 +212,32 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
         f.x = (x - origin.x).clamp(-MAX_OFFSET, MAX_OFFSET);
         f.y = (y - origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
     })?;
+    settle_para_y(s, &at, page, y, origin.y, false)?;
     Ok(at)
+}
+
+/// When a paragraph-anchored float is given a negative vertical offset (or nudged/rerouted across
+/// `0`), layout may move it between the paragraph's old top and its pushed first line, changing
+/// `origin.y`; re-measure `f.y` from the new origin so the object stays at `target_y`.
+pub(crate) fn settle_para_y(s: &mut Session, pos: &Pos, page: usize, target_y: f32, prev_origin_y: f32, prev_neg: bool) -> Result<(), CmdError> {
+    let is_para = s
+        .doc
+        .para_at(pos)
+        .and_then(|p| p.object_at(pos.off))
+        .and_then(InlineObject::frame)
+        .is_some_and(|(_, _, f)| (prev_neg || f.y < 0.0) && f.v_align.is_none() && moves_with_text(f));
+    if !is_para {
+        return Ok(());
+    }
+    s.touch();
+    let Some(after) = s.layout().object(pos, page) else {
+        return Ok(());
+    };
+    if after.page == page && (after.origin.y - prev_origin_y).abs() > 0.01 {
+        let new_y = (target_y - after.origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
+        edit_float(s, pos, |f| f.y = new_y)?;
+    }
+    Ok(())
 }
 
 /// Turn the selected floating object's alignment (left, centred, …) into an offset from its
@@ -229,6 +254,7 @@ pub(super) fn unalign(s: &mut Session) -> Result<(), CmdError> {
         if float.h_rel == Anchor::Page { hit.rect.x } else { hit.rect.x - hit.origin.x },
         if float.v_rel == Anchor::Page { hit.rect.y } else { hit.rect.y - hit.origin.y },
     );
+    let settle_v = float.v_align.is_some() && float.v_rel != Anchor::Page;
     edit_float(s, &pos, |f| {
         if f.h_align.is_some() {
             f.h_align = None;
@@ -245,6 +271,9 @@ pub(super) fn unalign(s: &mut Session) -> Result<(), CmdError> {
             f.y = oy.clamp(-MAX_OFFSET, MAX_OFFSET);
         }
     })?;
+    if settle_v {
+        settle_para_y(s, &pos, hit.page, hit.rect.y, hit.origin.y, false)?;
+    }
     Ok(())
 }
 
@@ -268,11 +297,15 @@ pub(super) fn move_with_text(s: &mut Session, with_text: bool) -> CmdResult {
     let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
     // Paragraph offsets start at the paragraph's top (the hit's origin), page offsets at the page's.
     let y = if with_text { hit.rect.y - hit.origin.y } else { hit.rect.y };
-    let o = edit_float(s, &pos, |f| {
+    edit_float(s, &pos, |f| {
         f.v_rel = if with_text { Anchor::Paragraph } else { Anchor::Page };
         f.v_align = None;
         f.y = y.clamp(-MAX_OFFSET, MAX_OFFSET);
     })?;
+    if with_text {
+        settle_para_y(s, &pos, hit.page, hit.rect.y, hit.origin.y, false)?;
+    }
+    let o = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned();
     Ok(json!({"object": serde_json::to_value(o).unwrap_or(Value::Null)}))
 }
 

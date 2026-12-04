@@ -335,6 +335,16 @@ fn group_members(o: &InlineObject, rect: Rect) -> Vec<(Rect, &InlineObject)> {
         .collect()
 }
 
+/// The result of [`anchor_floats`]: placed float rects, per-float y origins for those moved down
+/// to a pushed first line, the laid-out paragraph, its exclusions, and floats held for later.
+pub(crate) struct AnchoredFloats {
+    pub(crate) rects: HashMap<usize, Rect>,
+    pub(crate) origins: HashMap<usize, f32>,
+    pub(crate) pl: Arc<ParaLayout>,
+    pub(crate) rel: Vec<para::Exclusion>,
+    pub(crate) late: Vec<usize>,
+}
+
 /// Position the floating objects anchored in `p` for a paragraph whose text starts at `y0` in
 /// the current column, add their wrap areas to the page (replacing any from an earlier attempt,
 /// from `excl_mark` on) and lay the paragraph out around them, with its list `label`. `p` is
@@ -344,19 +354,14 @@ fn group_members(o: &InlineObject, rect: Rect) -> Vec<(Rect, &InlineObject)> {
 /// they aren't placed again in the new column, and their record for the page they are drawn on
 /// ([`EarlyFloats`]) stands. Floats anchored on a later page ([`late_floats`]), and those in
 /// `force`, aren't placed here: the paragraph is laid out without them, and they're returned.
-pub(crate) fn anchor_floats(
-    ctx: &mut Ctx,
-    pb: &mut PageBuilder,
-    anchor: FloatAnchor,
-    force: &[usize],
-) -> (HashMap<usize, Rect>, Arc<ParaLayout>, Vec<para::Exclusion>, Vec<usize>) {
+pub(crate) fn anchor_floats(ctx: &mut Ctx, pb: &mut PageBuilder, anchor: FloatAnchor, force: &[usize]) -> AnchoredFloats {
     let FloatAnchor { p, block, y0, place, .. } = anchor;
     ctx.fields.page = pb.number;
     // Each layout of it here counts its automatic equation numbers from the same place.
     let eq0 = ctx.eq_count;
-    let (rects, pl, rel) = anchor_floats_but(ctx, pb, anchor, force);
+    let (rects, origins, pl, rel) = anchor_floats_but(ctx, pb, anchor, force);
     if !place || pb.web || p.objects.is_empty() {
-        return (rects, pl, rel, force.to_vec());
+        return AnchoredFloats { rects, origins, pl, rel, late: force.to_vec() };
     }
     // Not those left out, nor those the page started with (#2048 settled them here).
     let page = pb.pages.len().saturating_sub(1);
@@ -370,19 +375,19 @@ pub(crate) fn anchor_floats(
     late.sort_unstable();
     late.dedup();
     if late.as_slice() == force {
-        return (rects, pl, rel, late);
+        return AnchoredFloats { rects, origins, pl, rel, late };
     }
     ctx.eq_count = eq0;
-    let (rects, pl, rel) = anchor_floats_but(ctx, pb, anchor, &late);
+    let (rects, origins, pl, rel) = anchor_floats_but(ctx, pb, anchor, &late);
     // Without them in the way more of the paragraph may fit, and some of their anchors with it.
     let still = late_floats(p, &pl, fit(&pl));
     let fewer: Vec<usize> = late.iter().copied().filter(|oi| force.binary_search(oi).is_ok() || still.binary_search(oi).is_ok()).collect();
     if fewer.len() == late.len() {
-        return (rects, pl, rel, late);
+        return AnchoredFloats { rects, origins, pl, rel, late };
     }
     ctx.eq_count = eq0;
-    let (rects, pl, rel) = anchor_floats_but(ctx, pb, anchor, &fewer);
-    (rects, pl, rel, fewer)
+    let (rects, origins, pl, rel) = anchor_floats_but(ctx, pb, anchor, &fewer);
+    AnchoredFloats { rects, origins, pl, rel, late: fewer }
 }
 
 /// The floating objects of `p` (laid out as `pl`) whose anchor line ([`anchor_lines`]) is at or
@@ -471,13 +476,18 @@ pub(crate) fn anchor_lines(p: &Paragraph, pl: &ParaLayout) -> Vec<Option<usize>>
     out
 }
 
+/// Whether a vertical anchor measures its offset from the paragraph rather than the page or margins.
+fn y_from_para(v_rel: Anchor) -> bool {
+    !matches!(v_rel, Anchor::Page | Anchor::Margin | Anchor::TopMargin | Anchor::InsideMargin | Anchor::BottomMargin | Anchor::OutsideMargin)
+}
+
 /// [`anchor_floats`], leaving out the floats in `late` (in order).
 fn anchor_floats_but(
     ctx: &mut Ctx,
     pb: &mut PageBuilder,
     anchor: FloatAnchor,
     late: &[usize],
-) -> (HashMap<usize, Rect>, Arc<ParaLayout>, Vec<para::Exclusion>) {
+) -> (HashMap<usize, Rect>, HashMap<usize, f32>, Arc<ParaLayout>, Vec<para::Exclusion>) {
     let FloatAnchor { p, block, y0, before, excl_mark, label, place } = anchor;
     ctx.fields.page = pb.number;
     ctx.fields.page_format = pb.page_format;
@@ -544,6 +554,7 @@ fn anchor_floats_but(
     }
     let rel = rel_exclusions(&body_wraps(ctx, pb), col_x, y0, before);
     let pl = ctx.para_labelled(p, width, None, &rel, before, label.clone());
+    let mut origins = HashMap::new();
     let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0));
     if !pb.web && place && lead > 0.0 {
         let page = pb.pages.len().saturating_sub(1);
@@ -554,7 +565,7 @@ fn anchor_floats_but(
             let Some((_, _, float)) = floating(o) else { continue };
             let Some(&area) = areas.get(&oi) else { continue };
             let Some(&r) = rects.get(&oi) else { continue };
-            if float.y < 0.0 && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5 {
+            if float.y < 0.0 && float.v_align.is_none() && y_from_para(float.v_rel) && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5 {
                 // Only down: across it stays where it was placed (`settle_early` may have moved it).
                 let moved = Rect { y: float_rect(Some(frame), (col_x, width), top + lead, r.w, r.h, float).y, ..r };
                 // A wrap area moved onto the first line would cover text laid out without it.
@@ -562,6 +573,7 @@ fn anchor_floats_but(
                     continue;
                 }
                 rects.insert(oi, moved);
+                origins.insert(oi, top + lead);
                 if let Some((k, _)) = area
                     && let Some(slot) = pb.excl.get_mut(k)
                 {
@@ -572,7 +584,7 @@ fn anchor_floats_but(
             }
         }
     }
-    (rects, pl, rel)
+    (rects, origins, pl, rel)
 }
 
 pub(crate) fn body_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
@@ -596,6 +608,8 @@ pub(crate) struct ObjFrame<'a> {
     pub(crate) pinned: Option<&'a HashMap<usize, Rect>>,
     /// A body paragraph's floats that go on a later page or column than its first piece.
     pub(crate) late: Option<&'a LateFloats>,
+    /// Floats moved down to the paragraph's pushed first line: the y origin they were placed from.
+    pub(crate) float_origins: Option<&'a HashMap<usize, f32>>,
 }
 
 /// Where a late float ([`LateFloats`]) was placed: its rect, the top it's positioned from, the
@@ -852,6 +866,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 }
                 _ => Vec::new(),
             };
+            let origin_y = late_here.map_or_else(|| at.float_origins.and_then(|m| m.get(&oi).copied()).unwrap_or(at.para_y), |l| l.top);
             front.push(Placed::Object {
                 rect,
                 spin: float.spin(),
@@ -860,7 +875,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 off: c.start,
                 text_box: shown,
                 wrap: float.wrap,
-                origin: Point::new(at.col.0, late_here.map_or(at.para_y, |l| l.top)),
+                origin: Point::new(at.col.0, origin_y),
                 group_boxes,
             });
             for (id, rect) in boxes {

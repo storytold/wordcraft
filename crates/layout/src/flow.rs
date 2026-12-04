@@ -280,6 +280,7 @@ struct Flow<'a> {
     /// Where its automatic equation numbers start: each layout of it again counts from here.
     eq_start: u32,
     float_rects: HashMap<usize, Rect>,
+    float_origins: HashMap<usize, f32>,
     pl: Arc<ParaLayout>,
     rel: Vec<para::Exclusion>,
     /// The page its fields were laid out for, and the width.
@@ -334,8 +335,7 @@ impl<'a> Flow<'a> {
         let guess = pb.y + space_before;
         let label = ctx.next_label(p);
         let eq_start = ctx.eq_count;
-        let (float_rects, pl, rel, late) =
-            anchor_floats(ctx, pb, FloatAnchor { p, block, y0: guess, before: space_before, excl_mark, label: &label, place: true }, &[]);
+        let anchored = anchor_floats(ctx, pb, FloatAnchor { p, block, y0: guess, before: space_before, excl_mark, label: &label, place: true }, &[]);
         Flow {
             p,
             block,
@@ -346,9 +346,10 @@ impl<'a> Flow<'a> {
             space_applied: space_before,
             excl_mark,
             eq_start,
-            float_rects,
-            pl,
-            rel,
+            float_rects: anchored.rects,
+            float_origins: anchored.origins,
+            pl: anchored.pl,
+            rel: anchored.rel,
             laid_page: pb.number,
             laid_width: pb.col_w(),
             anchor_y: pb.y,
@@ -356,7 +357,7 @@ impl<'a> Flow<'a> {
             page_relays: 0,
             wrap_relays: 0,
             l0: 0,
-            late: LateFloats::new(&late),
+            late: LateFloats::new(&anchored.late),
             rechecked: false,
             forced: Vec::new(),
             space_here: 0.0,
@@ -370,7 +371,7 @@ impl<'a> Flow<'a> {
     /// Place the floats and lay the paragraph out again from `y0`, `before` the space before it,
     /// leaving those in `force` for a later piece.
     fn reanchor(&mut self, ctx: &mut Ctx, pb: &mut PageBuilder, (y0, before): (f32, f32), force: &[usize]) {
-        let (rects, pl, rel, late) = again(ctx, self.eq_start, |ctx| {
+        let anchored = again(ctx, self.eq_start, |ctx| {
             anchor_floats(
                 ctx,
                 pb,
@@ -378,8 +379,8 @@ impl<'a> Flow<'a> {
                 force,
             )
         });
-        (self.float_rects, self.pl, self.rel) = (rects, pl, rel);
-        self.late = LateFloats::new(&late);
+        (self.float_rects, self.float_origins, self.pl, self.rel) = (anchored.rects, anchored.origins, anchored.pl, anchored.rel);
+        self.late = LateFloats::new(&anchored.late);
         self.space_applied = before;
         (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
     }
@@ -759,6 +760,7 @@ impl<'a> Flow<'a> {
             table_chr: None,
             pinned: None,
             late: Some(&self.late),
+            float_origins: (!pb.web).then_some(&self.float_origins),
         };
         let (behind, front) = place_objects(
             ctx,
@@ -826,11 +828,11 @@ impl<'a> Flow<'a> {
         let y0 = pb.y;
         // The floats were placed and drawn with the first piece: they stay there.
         let (p, block, excl_mark, eq_start, label) = (self.p, self.block, self.excl_mark, self.eq_start, &self.label);
-        let (rects, relaid, relaid_rel, _) = with_page_map(ctx, &mut self.page_map, |ctx| {
+        let anchored = with_page_map(ctx, &mut self.page_map, |ctx| {
             again(ctx, eq_start, |ctx| anchor_floats(ctx, pb, FloatAnchor { p, block, y0, before: 0.0, excl_mark, label, place: false }, &[]))
         });
-        if let Some(k) = relaid.lines.iter().position(|l| l.start == resume) {
-            (self.float_rects, self.pl, self.rel) = (rects, relaid, relaid_rel);
+        if let Some(k) = anchored.pl.lines.iter().position(|l| l.start == resume) {
+            (self.float_rects, self.float_origins, self.pl, self.rel) = (anchored.rects, anchored.origins, anchored.pl, anchored.rel);
             (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
             self.anchor_y = y0;
             self.space_applied = 0.0;
@@ -1162,6 +1164,7 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
         table_chr: None,
         pinned: None,
         late: None,
+        float_origins: None,
     };
     let (behind, front) = place_objects(
         ctx,

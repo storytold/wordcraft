@@ -2245,3 +2245,107 @@ fn shape_size_and_rotation_only_affect_shapes_in_mixed_selection() {
     assert_eq!(objs2[1].1.frame().unwrap().0, 180.0);
     assert_eq!(objs2[2].1.frame().unwrap().0, 180.0);
 }
+
+/// #8758: floats on a paragraph pushed down by a wrapping float report the right `origin`, and
+/// dropping, dragging, Move with Text, unalign/nudge, and freehand drawing above the old top
+/// keep the object where it was placed instead of jumping down by `lead`.
+#[test]
+fn floats_on_a_pushed_paragraph_keep_drop_position_and_origin_invariant() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Paragraph, ShapeKind, Wrap};
+
+    let mut doc = wordcraft_doc::Document::new();
+    doc.last_section.page_w = 595.3;
+    doc.last_section.page_h = 841.9;
+    let mut para = Paragraph::new();
+    let title = Float {
+        wrap: Wrap::InFrontOfText,
+        h_rel: Anchor::Margin,
+        h_align: Some(FloatAlign::Center),
+        v_rel: Anchor::Paragraph,
+        y: -652.55,
+        ..Default::default()
+    };
+    let frame = Float { wrap: Wrap::TopAndBottom, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: -43.11, ..Default::default() };
+    let rect_shape = |w: f32, h: f32, float: Float| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float,
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let off_title = para.len();
+    para.insert_object(off_title, rect_shape(378.5, 105.75, title), &Default::default()).unwrap();
+    let off_frame = para.len();
+    para.insert_object(off_frame, rect_shape(556.46, 802.52, frame), &Default::default()).unwrap();
+    doc.body = vec![wordcraft_doc::para_block(para)];
+
+    let mut s = Session::new(doc);
+    let check_invariant = |s: &mut Session, pos: &Pos, label: &str| {
+        let hit = s.layout().object(pos, 0).expect(label);
+        let (_, _, f) = s.doc.para_at(pos).unwrap().object_at(pos.off).unwrap().frame().unwrap();
+        assert!((f.y - (hit.rect.y - hit.origin.y)).abs() < 0.01, "{label}: float.y={} rect.y={} origin.y={}", f.y, hit.rect.y, hit.origin.y);
+        hit
+    };
+
+    // 1. Existing moved float and unmoved wrapping float both satisfy `float.y == rect.y - origin.y`.
+    let title_pos = Pos::body(0, off_title);
+    let frame_pos = Pos::body(0, off_frame);
+    check_invariant(&mut s, &title_pos, "initial title");
+    check_invariant(&mut s, &frame_pos, "initial frame");
+
+    // 2. Dragging the moved float (`title`) above the paragraph's old top (y=50) keeps it at y=50.
+    let end = Pos { off: title_pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..title_pos.clone() };
+    s.sel = Selection { anchor: title_pos.clone(), focus: end };
+    s.run("arrange.bounds", &json!({"x": 100.0, "y": 50.0})).unwrap();
+    let dragged_pos = selected(&s).unwrap().0;
+    let dragged_hit = check_invariant(&mut s, &dragged_pos, "dragged title to y=50");
+    assert!((dragged_hit.rect.y - 50.0).abs() < 0.01, "dragged to y=50, got {}", dragged_hit.rect.y);
+
+    // 3. Dropping a new shape above the paragraph's old top (y=50) keeps it at y=50.
+    s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 80.0, "height": 20.0})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 120.0, "y": 50.0})).unwrap();
+    let dropped_pos = selected(&s).unwrap().0;
+    let dropped_hit = check_invariant(&mut s, &dropped_pos, "dropped shape at y=50");
+    assert!((dropped_hit.rect.y - 50.0).abs() < 0.01, "dropped at y=50, got {}", dropped_hit.rect.y);
+
+    // 4. Move with Text off -> on keeps the shape at y=50.
+    s.run("arrange.moveWithText", &json!({"value": false})).unwrap();
+    s.run("arrange.moveWithText", &json!({"value": true})).unwrap();
+    let mwt_hit = check_invariant(&mut s, &dropped_pos, "after moveWithText toggle");
+    assert!((mwt_hit.rect.y - 50.0).abs() < 0.01, "moveWithText at y=50, got {}", mwt_hit.rect.y);
+
+    // 5. Unalign (via arrange.nudge) on a v_align=End shape above old top keeps it at y=52 + dy.
+    super::select::edit_float(&mut s, &dropped_pos, |f| {
+        f.v_align = Some(FloatAlign::End);
+        f.y = 0.0;
+    })
+    .unwrap();
+    s.touch();
+    let before_nudge = s.layout().object(&dropped_pos, 0).unwrap().rect.y;
+    assert!(before_nudge < 72.0, "v_align=End places above old top: {before_nudge}");
+    s.run("arrange.nudge", &json!({"dx": 4.0, "dy": -2.0})).unwrap();
+    let nudged_hit = check_invariant(&mut s, &dropped_pos, "after nudge from v_align=End");
+    assert!((nudged_hit.rect.y - (before_nudge - 2.0)).abs() < 0.01, "nudged from {before_nudge}: {}", nudged_hit.rect.y);
+
+    // 5b. Nudging a moved negative-offset float down across 0 keeps it at rect.y + dy instead of
+    // jumping up to `old_top + new_offset`.
+    s.run("arrange.bounds", &json!({"page": 0, "x": 120.0, "y": nudged_hit.origin.y - 1.5})).unwrap();
+    let near_line_pos = selected(&s).unwrap().0;
+    let before_cross = check_invariant(&mut s, &near_line_pos, "near pushed line");
+    s.run("arrange.nudge", &json!({"dy": 5.0})).unwrap();
+    let after_cross = check_invariant(&mut s, &near_line_pos, "nudged across zero");
+    assert!((after_cross.rect.y - (before_cross.rect.y + 5.0)).abs() < 0.01, "crossed 0 from {}: {}", before_cross.rect.y, after_cross.rect.y);
+
+    // 6. Freehand ink stroke drawn above the paragraph's old top stays where drawn.
+    let res = s.run("draw.stroke", &json!({"page": 0, "points": [[120.0, 50.0], [160.0, 55.0]]})).unwrap();
+    let stroke_pos: Pos = serde_json::from_value(res["pos"].clone()).unwrap();
+    let stroke_hit = check_invariant(&mut s, &stroke_pos, "freehand stroke near y=50");
+    assert!((stroke_hit.rect.y - 50.0).abs() < 3.0, "stroke near y=50, got {}", stroke_hit.rect.y);
+}

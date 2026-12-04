@@ -521,6 +521,9 @@ fn place(s: &mut Session, layout: &DocLayout, obj: InlineObject, page: usize, (x
         float.y = y - origin.y;
     }
     para.touch();
+    if !on_page {
+        super::objects::settle_para_y(s, &at, page, y, origin.y, false)?;
+    }
     Ok(at)
 }
 

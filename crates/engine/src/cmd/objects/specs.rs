@@ -1,4 +1,4 @@
-use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
+use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, settle_para_y, unalign};
 use super::group::{add_object, group, ungroup};
 use super::picture::{adjust, adjust_media, clear_lum, crop, original_media, recolor, relook, remove_background, reset, shape_size, size};
 use super::select::{
@@ -7,7 +7,7 @@ use super::select::{
     with_float, with_floats_matching, with_movable_floats, with_obj,
 };
 use super::shape::{NO_TEXT_BOX, can_link, has_text_box, link_text_box, set_text_body, shape_effects, text_box_target};
-use super::{CmdError, CommandSpec, InlineObject, Pos, Rgb, Selection, Spin, TextVert, VAlign, Wrap, WrapText, json, p, sel_result};
+use super::{CmdError, CommandSpec, InlineObject, Pos, Rgb, Selection, Spin, TextVert, VAlign, Value, Wrap, WrapText, json, p, sel_result};
 use wordcraft_doc::picfx::PicFx;
 
 fn run_rotation(s: &mut crate::Session, v: &serde_json::Value, pred: impl Fn(&InlineObject) -> bool) -> crate::CmdResult {
@@ -293,10 +293,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 return r;
             }
             unalign(s)?;
-            with_float(s, |f| {
+            let before = (dy != 0.0)
+                .then(|| {
+                    let (pos, obj) = selected_or_text_box(s)?;
+                    let prev_neg = obj.frame().is_some_and(|(_, _, f)| f.y < 0.0);
+                    let hit = s.layout().object(&pos, s.page_hint)?;
+                    Some((pos, hit.page, hit.rect.y, hit.origin.y, prev_neg))
+                })
+                .flatten();
+            let res = with_float(s, |f| {
                 f.x = (f.x + dx).clamp(-MAX_OFFSET, MAX_OFFSET);
                 f.y = (f.y + dy).clamp(-MAX_OFFSET, MAX_OFFSET);
-            })
+            })?;
+            if let Some((pos, page, y0, origin_y, prev_neg)) = before {
+                settle_para_y(s, &pos, page, y0 + dy, origin_y, prev_neg)?;
+                let o = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned();
+                return Ok(json!({"object": serde_json::to_value(o).unwrap_or(Value::Null)}));
+            }
+            Ok(res)
         })
         .params(r#"{"dx"?: pt, "dy"?: pt}"#)
         .when(has_floating),

@@ -112,10 +112,13 @@ pub fn reroute(s: &mut Session) -> bool {
         let r = hit.rect;
         let (s0, e0) = ends(r.x, r.y, r.w, r.h, float.flip_h, float.flip_v);
         let to = route(site(extra.start, hit.page).unwrap_or(s0), site(extra.end, hit.page).unwrap_or(e0));
-        plans.push((pos, to, (r.x, r.y), (hit.origin.x, hit.origin.y)));
+        plans.push((pos, to, (r.x, r.y), (hit.origin.x, hit.origin.y), hit.page, float.y < 0.0));
     }
-    for (pos, to, at, origin) in plans {
-        moved |= place(s, &pos, to, at, origin);
+    for (pos, to, at, origin, page, prev_neg) in plans {
+        if place(s, &pos, to, at, origin) {
+            moved = true;
+            let _ = super::objects::settle_para_y(s, &pos, page, to.y, origin.1, prev_neg);
+        }
     }
     moved
 }
@@ -301,7 +304,10 @@ fn connect(s: &mut Session, v: &Value) -> CmdResult {
         }
         para.touch();
     }
-    place(s, &pos, route(p0, p1), (r.x, r.y), (hit.origin.x, hit.origin.y));
+    let prev_neg = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).and_then(InlineObject::frame).is_some_and(|(_, _, f)| f.y < 0.0);
+    let to = route(p0, p1);
+    place(s, &pos, to, (r.x, r.y), (hit.origin.x, hit.origin.y));
+    let _ = super::objects::settle_para_y(s, &pos, hit.page, to.y, hit.origin.y, prev_neg);
     s.touch();
     reroute(s);
     let o = s.doc.para_at(&pos).and_then(|p| p.object_at(pos.off)).cloned();
