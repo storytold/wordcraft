@@ -174,9 +174,7 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                 for row in &t.rows {
                     let mut cells: Vec<String> = Vec::new();
                     for c in row {
-                        if c.covered {
-                            cells.push(String::new());
-                        } else if depth > 8 {
+                        if c.covered || depth > 8 {
                             cells.push(String::new());
                         } else {
                             let mut v = Vec::new();
@@ -240,8 +238,7 @@ mod tests {
     #[test]
     fn test_table_export_colspan_covered_and_newline_cleaning() {
         let mut t = crate::model::FTable::default();
-        let mut c1 = Cell::default();
-        c1.colspan = 2;
+        let mut c1 = Cell { colspan: 2, ..Default::default() };
         let mut p1 = Para::default();
         p1.push_text("Merged\nHeader\tItem", &Fmt::default());
         c1.blocks.push(FBlock::Para(p1));
@@ -251,8 +248,7 @@ mod tests {
         p2.push_text("Col 3", &Fmt::default());
         c2.blocks.push(FBlock::Para(p2));
 
-        let mut c3 = Cell::default();
-        c3.covered = true;
+        let c3 = Cell { covered: true, ..Default::default() };
 
         let mut c4 = Cell::default();
         let mut p4 = Para::default();
