@@ -16354,3 +16354,21 @@ fn open_and_save_report_format_conversion_errors() {
         }
     });
 }
+
+#[test]
+fn opening_open_document_files_reports_section_conversion_errors_without_replacing_the_document() {
+    let incoming = wordcraft_doc::Document::from_text("Incoming document");
+    let message = "OpenDocument page conversion failed";
+    for name in ["incoming.odt", "incoming.ott", "incoming.fodt"] {
+        let bytes = crate::io::save_bytes(name, &incoming).unwrap();
+        let params = json!({"path": name, "data": crate::cmd::insert::base64_encode(&bytes)});
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Keep this document"));
+        let id = s.document_id();
+        let err = wordcraft_formats::with_shared_conversion_error(message, || s.run("file.open", &params)).unwrap_err();
+        assert!(err.to_string().contains(message), "{name}: {err}");
+        assert_eq!(s.document_id(), id, "{name}");
+        assert_eq!(text(&s), "Keep this document", "{name}");
+        run(&mut s, "file.open", params);
+        assert_eq!(text(&s), "Incoming document", "{name}");
+    }
+}
