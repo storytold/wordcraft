@@ -2308,9 +2308,39 @@ fn chart_doc_with_ap(ap: &str) -> Doc {
     chart_doc
 }
 
-/// Measured REFUSES table (#8232 batches 1 & 2): every refusing row (C1, V3, V4, F42, V5, V6, V7,
-/// F41, V8, V9) fails with `Verdict::Fail` and `STRUCT-TEXT-CHILD` at `Error / Observed`, and every
-/// cured twin (differing only in the text-container child under test) passes clean.
+/// Assert that `report` passes with a single `STRUCT-TEXT-CHILD` interim Warning on `part`,
+/// carrying `Evidence::MsDocumented` and referencing both `#8839` and `#8848`.
+fn assert_struct_text_child_interim_warning(report: &Report, part: &str, label: &str) {
+    assert_eq!(report.verdict, Verdict::Pass, "{label}: {:?}", report.findings);
+    let finding = assert_finding(report, "STRUCT-TEXT-CHILD", Some(part));
+    assert_eq!(finding.severity, Severity::Warning, "{label}");
+    assert_eq!(finding.evidence, Evidence::MsDocumented, "{label}");
+    assert!(finding.message.contains("EXPEDIENT INTERIM"), "{label}: {}", finding.message);
+    assert!(finding.message.contains("#8839") && finding.message.contains("#8848"), "{label}: {}", finding.message);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("#8839") && n.contains("#8848")),
+        "{label}: expected coverage note linking #8839 and #8848, got {:?}",
+        report.coverage_notes
+    );
+    assert_eq!(report.findings.len(), 1, "{label}: {:?}", report.findings);
+}
+
+/// Assert that `report` withholds `STRUCT-TEXT-CHILD` to `Verdict::Incomplete` with zero findings
+/// and a coverage note naming `STRUCT-TEXT-CHILD` (plus `extra_needle` when provided).
+fn assert_struct_text_child_withheld(report: &Report, label: &str, extra_needle: Option<&str>) {
+    assert_eq!(report.verdict, Verdict::Incomplete, "{label}: findings={:?} notes={:?}", report.findings, report.coverage_notes);
+    assert!(report.findings.is_empty(), "{label}: {:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD") && extra_needle.is_none_or(|needle| n.contains(needle))),
+        "{label}: expected STRUCT-TEXT-CHILD withheld note ({extra_needle:?}), got {:?}",
+        report.coverage_notes
+    );
+}
+
+/// Measured REFUSES table (#8232 batches 1 & 2, critic disposition (a)): every unconfounded
+/// refusing cell (`C1`, `V3`, `V4`, `F42`, `V5`, `V6`, `V7` table & chart, `F41` table & chart,
+/// `V8` active header) fails with `Verdict::Fail` and `STRUCT-TEXT-CHILD` at `Error / Observed`,
+/// and every cured twin passes clean.
 #[test]
 fn struct_text_child_all_measured_refusals_and_chart_twins() {
     let at_v7_defect = drawing_table_with_ap("<a:p><a:r><a:t>hi<br/>there</a:t></a:r></a:p>");
@@ -2319,22 +2349,6 @@ fn struct_text_child_all_measured_refusals_and_chart_twins() {
     let at_f41_cured = drawing_table_with_ap("<a:p><a:r><a:t>hithere</a:t></a:r></a:p>");
     let wt_f42_defect = format!(r#"<w:p><w:r><w:t>a<a:br xmlns:a="{A_NS}"/>b</w:t></w:r></w:p>"#);
     let wt_f42_cured = "<w:p><w:r><w:t>ab</w:t></w:r></w:p>";
-    // V9: `w:t` inside an `a:ext` payload subtree (`wp:docPr/a:extLst/a:ext`) — not exempt.
-    let wt_v9_defect = format!(
-        concat!(
-            r#"<w:p><w:r><w:drawing><wp:inline>"#,
-            r#"<wp:extent cx="914400" cy="370840"/>"#,
-            r#"<wp:docPr id="1" name="Ext 1"><a:extLst xmlns:a="{A_NS}">"#,
-            r#"<a:ext uri="{{00000000-0000-0000-0000-000000000000}}"><w:t>a<br/>b</w:t></a:ext>"#,
-            r#"</a:extLst></wp:docPr>"#,
-            r#"<a:graphic xmlns:a="{A_NS}"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">"#,
-            r#"<a:tbl><a:tblGrid><a:gridCol w="914400"/></a:tblGrid>"#,
-            r#"<a:tr h="370840"><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody></a:tc></a:tr>"#,
-            r#"</a:tbl></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
-        ),
-        A_NS = A_NS,
-    );
-    let wt_v9_cured = wt_v9_defect.replace("<br/>", "");
 
     let cases = [
         ("C1 w:t empty no-ns child", "<w:p><w:r><w:t>a<br/>b</w:t></w:r></w:p>", "<w:p><w:r><w:t>ab</w:t></w:r></w:p>"),
@@ -2361,31 +2375,12 @@ fn struct_text_child_all_measured_refusals_and_chart_twins() {
             ),
         ),
         (
-            "V5 w:instrText in-vocabulary w:br child",
-            concat!(
-                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
-                r#"<w:r><w:instrText xml:space="preserve"> PAGE <w:br/></w:instrText></w:r>"#,
-                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
-            ),
-            concat!(
-                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
-                r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#,
-                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
-            ),
-        ),
-        (
             "V6 w:delText no-ns child",
             r#"<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>old<br/>text</w:delText></w:r></w:del></w:p>"#,
             r#"<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>oldtext</w:delText></w:r></w:del></w:p>"#,
         ),
-        (
-            "V6 w:delText in-vocabulary w:br child",
-            r#"<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>old<w:br/>text</w:delText></w:r></w:del></w:p>"#,
-            r#"<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>oldtext</w:delText></w:r></w:del></w:p>"#,
-        ),
         ("V7 a:t in document table", at_v7_defect.as_str(), at_v7_cured.as_str()),
         ("F41 a:t in-vocabulary a:br child", at_f41_defect.as_str(), at_f41_cured.as_str()),
-        ("V9 w:t inside a:ext payload subtree", wt_v9_defect.as_str(), wt_v9_cured.as_str()),
     ];
     for (label, defect, cured) in cases {
         let mut d = Doc::minimal();
@@ -2403,7 +2398,7 @@ fn struct_text_child_all_measured_refusals_and_chart_twins() {
         assert!(clean.findings.is_empty(), "{label} cured: {:?}", clean.findings);
     }
 
-    // V7 & F41 in a model-valid referenced DrawingML chart part (chart twins differing ONLY in
+    // V7 & F41 in a model-valid active DrawingML chart part (chart twins differing ONLY in
     // the text-container child under test).
     for (label, defect_ap, cured_ap) in [
         ("V7 chart a:t <br/>", "<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>", "<a:p><a:r><a:t>Title2</a:t></a:r></a:p>"),
@@ -2423,8 +2418,8 @@ fn struct_text_child_all_measured_refusals_and_chart_twins() {
         assert!(clean.findings.is_empty(), "{label} cured: {:?}", clean.findings);
     }
 
-    // V8: `w:t` in a REFERENCED header part with an element child -> Fail (Error / Observed);
-    // cured twin -> Pass.
+    // V8: `w:t` in a `w:hdr` part bound by an active `w:headerReference` with no-namespace `<br/>`
+    // -> Fail (Error / Observed); cured twin -> Pass.
     let mut h = Doc::minimal();
     h.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
     add_header(&mut h);
@@ -2444,6 +2439,257 @@ fn struct_text_child_all_measured_refusals_and_chart_twins() {
     let hdr_cured = validate(&h);
     assert_eq!(hdr_cured.verdict, Verdict::Pass, "V8 cured: {:?}", hdr_cured.findings);
     assert!(hdr_cured.findings.is_empty(), "V8 cured: {:?}", hdr_cured.findings);
+}
+
+/// Condition 1 downgrade classes (Warning / MsDocumented, EXPEDIENT INTERIM — measurement owed):
+/// other containers' WML-vocabulary children, non-`br`/non-`tab` WML children of `w:t`, and
+/// unprobed cross-cells in the main document part and active header part.
+fn check_struct_text_child_interim_main_and_header_cross_cells() {
+    let main_cases = [
+        ("w:t non-br/tab WML child", "<w:p><w:r><w:t>a<w:cr/>b</w:t></w:r></w:p>"),
+        (
+            "w:instrText WML child",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE <w:br/></w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        ),
+        (
+            "w:instrText foreign-ns child",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE <x:tag xmlns:x="http://example.invalid/x"/></w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        ),
+        ("w:delText WML child", r#"<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>old<w:br/>text</w:delText></w:r></w:del></w:p>"#),
+        (
+            "w:delText foreign-ns child",
+            r#"<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>old<x:tag xmlns:x="http://example.invalid/x"/>text</w:delText></w:r></w:del></w:p>"#,
+        ),
+        ("a:t WML child in drawing table", &drawing_table_with_ap("<a:p><a:r><a:t>hi<w:br/>there</a:t></a:r></a:p>")),
+        ("a:t non-a:br DrawingML child in drawing table", &drawing_table_with_ap("<a:p><a:r><a:t>hi<a:r/>there</a:t></a:r></a:p>")),
+        (
+            "a:t foreign-ns child in drawing table",
+            &drawing_table_with_ap(r#"<a:p><a:r><a:t>hi<x:tag xmlns:x="http://example.invalid/x"/>there</a:t></a:r></a:p>"#),
+        ),
+        ("a:t outside probed DrawingML table carrier", &format!(r#"<w:p><a:t xmlns:a="{A_NS}">hi<br/>there</a:t></w:p>"#)),
+    ];
+    for (label, body) in main_cases {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_struct_text_child_interim_warning(&report, "word/document.xml", label);
+    }
+
+    // Active `w:hdr`: V8 probed only `w:t` + no-namespace. Foreign/DrawingML children in `w:t`,
+    // and `w:instrText` / `w:delText` inside a header, downgrade to Warning interim.
+    let hdr_cases = [
+        (
+            "active hdr w:t foreign-ns child",
+            format!(
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<x:tag xmlns:x="http://example.invalid/x"/>2</w:t></w:r></w:p></w:hdr>"#
+            ),
+        ),
+        (
+            "active hdr w:t DrawingML child",
+            format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Hdr<a:br xmlns:a="{A_NS}"/>2</w:t></w:r></w:p></w:hdr>"#),
+        ),
+        (
+            "active hdr w:instrText no-ns child",
+            format!(
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE<br/></w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:hdr>"#
+            ),
+        ),
+        (
+            "active hdr w:delText no-ns child",
+            format!(
+                r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:del w:id="1" w:author="A"><w:r><w:delText>old<br/>text</w:delText></w:r></w:del></w:p></w:hdr>"#
+            ),
+        ),
+    ];
+    for (label, hdr_xml) in hdr_cases {
+        let mut h = Doc::minimal();
+        h.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
+        h.set("word/header1.xml", hdr_xml);
+        h.set_doc_rels(
+            r#"<Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+        );
+        h.set_document(r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#);
+        let report = validate(&h);
+        assert_struct_text_child_interim_warning(&report, "word/header1.xml", label);
+    }
+}
+
+/// Condition 1 & 2 downgrade placements: footer, footnotes, endnotes, comments, and glossary
+/// parts all grade Warning interim (never Error).
+fn check_struct_text_child_interim_other_placements() {
+    let placements: [(&str, &str, &str, &str, &str, &str); 5] = [
+        (
+            "footer w:t <br/>",
+            "word/footer1.xml",
+            CT_FOOTER,
+            r#"<Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>"#,
+            r#"<w:p/><w:sectPr><w:footerReference w:type="default" r:id="rIdF"/></w:sectPr>"#,
+            r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Ftr<br/>1</w:t></w:r></w:p></w:ftr>"#,
+        ),
+        (
+            "footnotes w:t <br/>",
+            "word/footnotes.xml",
+            CT_FOOTNOTES,
+            r#"<Relationship Id="rIdFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>Fn<br/>1</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+        ),
+        (
+            "endnotes w:t <br/>",
+            "word/endnotes.xml",
+            CT_ENDNOTES,
+            r#"<Relationship Id="rIdEn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/>"#,
+            r#"<w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:r><w:t>En<br/>1</w:t></w:r></w:p></w:endnote></w:endnotes>"#,
+        ),
+        (
+            "comments w:t <br/>",
+            "word/comments.xml",
+            CT_COMMENTS,
+            r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
+            r#"<w:p><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1" w:author="A"><w:p><w:r><w:t>Cmt<br/>1</w:t></w:r></w:p></w:comment></w:comments>"#,
+        ),
+        (
+            "glossary w:t <br/>",
+            "word/glossary/document.xml",
+            CT_GLOSSARY,
+            r#"<Relationship Id="rIdG" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument" Target="glossary/document.xml"/>"#,
+            r#"<w:p><w:r><w:t>Main</w:t></w:r></w:p>"#,
+            r#"<w:glossaryDocument xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docParts><w:docPart><w:docPartBody><w:p><w:r><w:t>Gl<br/>1</w:t></w:r></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#,
+        ),
+    ];
+    for (label, part, ct, rel, doc_body, part_xml) in placements {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &[(&format!("/{part}"), ct)]));
+        d.set_doc_rels(rel);
+        d.set_document(doc_body);
+        d.set(part, format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{part_xml}"#));
+        let report = validate(&d);
+        assert_struct_text_child_interim_warning(&report, part, label);
+    }
+
+    // Chart part referenced by a `chart` relationship with NO `<c:chart r:id="..."/>` in
+    // `document.xml`: not on the active probed carrier chain -> Warning interim, never Error.
+    let mut unref_chart = Doc::minimal();
+    unref_chart.set("[Content_Types].xml", content_types_xml(&[], &[("/word/charts/chart1.xml", CT_CHART)]));
+    unref_chart.set_doc_rels(
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/>"#,
+    );
+    unref_chart.set("word/charts/chart1.xml", chart_space_with_ap("<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>"));
+    let unref_chart_report = validate(&unref_chart);
+    assert_struct_text_child_interim_warning(&unref_chart_report, "word/charts/chart1.xml", "chart rel without c:chart ref");
+
+    // Active chart part with `a:t` outside `c:title` (e.g., under `c:txPr`): Warning interim, never Error.
+    let mut non_title_chart = chart_doc_with_ap("<a:p><a:r><a:t>Clean title</a:t></a:r></a:p>");
+    let non_title_xml = chart_space_with_ap("<a:p><a:r><a:t>Clean title</a:t></a:r></a:p>")
+        .replace("</c:chart>", "<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Body<br/>2</a:t></a:r></a:p></c:txPr></c:chart>");
+    non_title_chart.set("word/charts/chart1.xml", non_title_xml);
+    let non_title_report = validate(&non_title_chart);
+    assert_struct_text_child_interim_warning(&non_title_report, "word/charts/chart1.xml", "chart a:t outside c:title");
+}
+
+/// Condition 1 & 2 downgrade regressions: unprobed cross-cells, other containers' WML children,
+/// and non-probed placements all grade Warning (EXPEDIENT INTERIM — measurement owed; #8839, #8848).
+#[test]
+fn struct_text_child_downgrades_to_interim_warning() {
+    check_struct_text_child_interim_main_and_header_cross_cells();
+    check_struct_text_child_interim_other_placements();
+}
+
+/// Condition 2 & 7 & 8: a private-relationship header (with NO `w:headerReference` in
+/// `document.xml`) never Errors, and uppercase `+XML` chart content-type casing reaches the check
+/// at Warning-or-clean grade without widening the literal Error table.
+#[test]
+fn struct_text_child_private_header_and_uppercase_xml_chart_never_error() {
+    // Private-relationship header (no `w:headerReference`): must NOT Error (Warning interim only).
+    let mut priv_hdr = Doc::minimal();
+    priv_hdr.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
+    priv_hdr.set("word/header1.xml", format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Priv<br/>2</w:t></w:r></w:p></w:hdr>"#));
+    priv_hdr.set_doc_rels(r#"<Relationship Id="rIdPriv" Type="http://example.invalid/private-header" Target="header1.xml"/>"#);
+    priv_hdr.set_document("<w:p><w:r><w:t>No headerReference</w:t></w:r></w:p>");
+    let priv_report = validate(&priv_hdr);
+    assert_struct_text_child_interim_warning(&priv_report, "word/header1.xml", "private-rel header without headerReference");
+
+    // Standard `header` relationship with NO `w:headerReference` in `document.xml`: also NOT Error.
+    let mut unref_hdr = Doc::minimal();
+    unref_hdr.set("[Content_Types].xml", content_types_xml(&[], &[("/word/header1.xml", CT_HEADER)]));
+    unref_hdr
+        .set("word/header1.xml", format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p><w:r><w:t>Unref<br/>2</w:t></w:r></w:p></w:hdr>"#));
+    unref_hdr.set_doc_rels(
+        r#"<Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+    );
+    unref_hdr.set_document("<w:p><w:r><w:t>No headerReference</w:t></w:r></w:p>");
+    let unref_report = validate(&unref_hdr);
+    assert_struct_text_child_interim_warning(&unref_report, "word/header1.xml", "header rel without headerReference");
+
+    // Condition 7: uppercase `+XML` chart content type reaches `scan_part` (previously missed
+    // because `is_xml_content_type` was case-sensitive and `chart` is not in `is_xml_relationship_kind`)
+    // and grades Warning-or-clean, NEVER Error outside the literal table.
+    const CT_CHART_UPPER_XML: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+XML";
+    let mut upper_priv_chart = Doc::minimal();
+    upper_priv_chart.set("[Content_Types].xml", content_types_xml(&[], &[("/word/charts/chart1.xml", CT_CHART_UPPER_XML)]));
+    upper_priv_chart.set_doc_rels(r#"<Relationship Id="rIdC" Type="http://example.invalid/private-chart" Target="charts/chart1.xml"/>"#);
+    upper_priv_chart.set("word/charts/chart1.xml", chart_space_with_ap("<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>"));
+    let upper_priv_report = validate(&upper_priv_chart);
+    assert_struct_text_child_interim_warning(&upper_priv_report, "word/charts/chart1.xml", "+XML private-rel chart defect");
+
+    upper_priv_chart.set("word/charts/chart1.xml", chart_space_with_ap("<a:p><a:r><a:t>Title2</a:t></a:r></a:p>"));
+    let upper_priv_clean = validate(&upper_priv_chart);
+    assert_eq!(upper_priv_clean.verdict, Verdict::Pass, "+XML chart clean: {:?}", upper_priv_clean.findings);
+    assert!(upper_priv_clean.findings.is_empty(), "+XML chart clean: {:?}", upper_priv_clean.findings);
+
+    // Even with a full `<c:chart r:id="rId1"/>` + `chart` rel chain, `+XML` casing does not widen
+    // the literal Error table: `STRUCT-TEXT-CHILD` grades Warning, never Error.
+    let mut upper_chart = chart_doc_with_ap("<a:p><a:r><a:t>Title<br/>2</a:t></a:r></a:p>");
+    upper_chart.set("[Content_Types].xml", content_types_xml(&[], &[("/word/charts/chart1.xml", CT_CHART_UPPER_XML)]));
+    let upper_report = validate(&upper_chart);
+    let stc = assert_finding(&upper_report, "STRUCT-TEXT-CHILD", Some("word/charts/chart1.xml"));
+    assert_eq!(stc.severity, Severity::Warning, "+XML chart must not Error on STRUCT-TEXT-CHILD: {:?}", upper_report.findings);
+    assert_eq!(stc.evidence, Evidence::MsDocumented);
+}
+
+/// Condition 3: a text container inside an `a:ext` payload subtree (`V9` / `F40` confound) NEVER
+/// Errors — it withholds to `Incomplete` with zero findings across all four containers, while a
+/// benign `a:ext` without an element child inside its text container stays clean.
+#[test]
+fn struct_text_child_a_ext_withholds_to_incomplete() {
+    let wrap_a_ext = |inner: &str| {
+        format!(
+            concat!(
+                r#"<w:p><w:r><w:drawing><wp:inline>"#,
+                r#"<wp:extent cx="914400" cy="370840"/>"#,
+                r#"<wp:docPr id="1" name="Ext 1"><a:extLst xmlns:a="{A_NS}">"#,
+                r#"<a:ext uri="{{00000000-0000-0000-0000-000000000000}}">{inner}</a:ext>"#,
+                r#"</a:extLst></wp:docPr>"#,
+                r#"<a:graphic xmlns:a="{A_NS}"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">"#,
+                r#"<a:tbl><a:tblGrid><a:gridCol w="914400"/></a:tblGrid>"#,
+                r#"<a:tr h="370840"><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody></a:tc></a:tr>"#,
+                r#"</a:tbl></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            ),
+            A_NS = A_NS,
+            inner = inner,
+        )
+    };
+    let cases = [
+        ("V9 w:t in a:ext", "<w:t>a<br/>b</w:t>"),
+        ("w:instrText in a:ext", "<w:instrText>PAGE<br/></w:instrText>"),
+        ("w:delText in a:ext", r#"<w:del w:id="1" w:author="A"><w:r><w:delText>old<br/>x</w:delText></w:r></w:del>"#),
+        ("a:t in a:ext", "<a:p><a:r><a:t>hi<br/>there</a:t></a:r></a:p>"),
+    ];
+    for (label, inner) in cases {
+        let mut d = Doc::minimal();
+        d.set_document(&wrap_a_ext(inner));
+        let report = validate(&d);
+        assert_struct_text_child_withheld(&report, label, Some("#8848"));
+    }
+
+    // Benign `a:ext` without an element child inside `w:t` passes clean.
+    let mut clean_ext = Doc::minimal();
+    clean_ext.set_document(&wrap_a_ext("<w:t>ab</w:t>"));
+    let clean = validate(&clean_ext);
+    assert_eq!(clean.verdict, Verdict::Pass, "benign a:ext: {:?}", clean.findings);
+    assert!(clean.findings.is_empty(), "benign a:ext: {:?}", clean.findings);
 }
 
 /// Measured OPENS rows (V1, V2, V10, V11), near-misses, and unmeasured sibling containers:
@@ -2608,12 +2854,31 @@ fn struct_text_child_unresolved_namespace_is_withheld() {
     assert_eq!(clean.verdict, Verdict::Pass, "findings: {:?}, notes: {:?}", clean.findings, clean.coverage_notes);
     assert!(clean.findings.is_empty(), "{:?}", clean.findings);
 
-    // Unresolved child inside `w:t` could expand to WML (exempt) or non-WML (Error) -> Incomplete.
-    d.set_document(r#"<w:p><w:r><w:t>a<u:br xmlns:u="&ns;"/>b</w:t></w:r></w:p>"#);
-    let unresolved_child = validate(&d);
-    assert_eq!(unresolved_child.verdict, Verdict::Incomplete, "{:?}", unresolved_child);
-    assert!(unresolved_child.findings.is_empty(), "{:?}", unresolved_child.findings);
-    assert!(unresolved_child.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", unresolved_child.coverage_notes);
+    // Condition 4: entity-obscured child namespaces withhold to Incomplete UNIFORMLY across all
+    // four containers (`w:t`, `w:instrText`, `w:delText`, `a:t`).
+    let entity_child_cases = [
+        ("w:t prefixed entity child", r#"<w:p><w:r><w:t>a<u:br xmlns:u="&ns;"/>b</w:t></w:r></w:p>"#),
+        ("w:t default-ns entity child", r#"<w:p><w:r><w:t>a<br xmlns="&ns;"/>b</w:t></w:r></w:p>"#),
+        (
+            "w:instrText entity child",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE <u:br xmlns:u="&ns;"/></w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        ),
+        (
+            "w:delText entity child",
+            r#"<w:p><w:del w:id="1" w:author="A"><w:r><w:delText>old<u:br xmlns:u="&ns;"/>text</w:delText></w:r></w:del></w:p>"#,
+        ),
+        ("a:t entity child in drawing table", &drawing_table_with_ap(r#"<a:p><a:r><a:t>hi<u:br xmlns:u="&ns;"/>there</a:t></a:r></a:p>"#)),
+    ];
+    for (label, body) in entity_child_cases {
+        d.set_document(body);
+        let withheld = validate(&d);
+        assert_struct_text_child_withheld(&withheld, label, None);
+    }
+
+    // `a:t` entity-obscured child in an active chart part also withholds to Incomplete.
+    let chart_entity = chart_doc_with_ap(r#"<a:p><a:r><a:t>Title<u:br xmlns:u="&ns;"/>2</a:t></a:r></a:p>"#);
+    let chart_entity_report = validate(&chart_entity);
+    assert_struct_text_child_withheld(&chart_entity_report, "a:t entity child in chart", None);
 
     // Unresolved wrapper under active `mc:Ignorable="ext"` could match `ext` -> Incomplete.
     d.set(
@@ -2707,28 +2972,41 @@ fn check_struct_text_child_alt_unresolved_and_fallback(d: &mut Doc) {
     assert!(unlisted_fallback.findings.is_empty(), "{:?}", unlisted_fallback.findings);
     assert!(unlisted_fallback.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", unlisted_fallback.coverage_notes);
 
-    // Choice-less Fallback closes as Selected -> Fail (Error / Observed).
-    d.set_document(r#"<w:p><mc:AlternateContent><mc:Fallback><w:r><w:t>a<br/>b</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#);
-    let choiceless = validate(d);
-    assert_eq!(choiceless.verdict, Verdict::Fail, "{:?}", choiceless.findings);
-    let choiceless_finding = assert_finding(&choiceless, "STRUCT-TEXT-CHILD", Some("word/document.xml"));
-    assert_eq!(choiceless_finding.severity, Severity::Error);
-    assert_eq!(choiceless_finding.evidence, Evidence::Observed);
-
-    // Fallback-first (Fallback followed by Choice) leaves selection unresolved -> Incomplete.
-    d.set_document(&format!(
-        concat!(
-            r#"<w:p><mc:AlternateContent xmlns:w14="{W14_NS}">"#,
-            r#"<mc:Fallback><w:r><w:t>a<br/>b</w:t></w:r></mc:Fallback>"#,
-            r#"<mc:Choice Requires="w14"><w:r><w:t>ok</w:t></w:r></mc:Choice>"#,
-            r#"</mc:AlternateContent></w:p>"#,
+    // Condition 5: leading-`mc:Fallback` blocks (choice-less Fallback or Fallback before Choice)
+    // bail out to Incomplete for affected scope instead of resolving (replaced when #8848 lands).
+    let leading_fallback_cases = [
+        (
+            "choice-less leading Fallback wrapping run",
+            r#"<w:p><mc:AlternateContent><mc:Fallback><w:r><w:t>a<br/>b</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
         ),
-        W14_NS = W14_NS,
-    ));
-    let fallback_first = validate(d);
-    assert_eq!(fallback_first.verdict, Verdict::Incomplete, "{:?}", fallback_first);
-    assert!(fallback_first.findings.is_empty(), "{:?}", fallback_first.findings);
-    assert!(fallback_first.coverage_notes.iter().any(|n| n.contains("STRUCT-TEXT-CHILD")), "{:?}", fallback_first.coverage_notes);
+        (
+            "choice-less leading Fallback inside w:t",
+            r#"<w:p><w:r><w:t><mc:AlternateContent><mc:Fallback><br/></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#,
+        ),
+        (
+            "Fallback-first defect in Fallback",
+            &format!(
+                r#"<w:p><mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Fallback><w:r><w:t>a<br/>b</w:t></w:r></mc:Fallback><mc:Choice Requires="w14"><w:r><w:t>ok</w:t></w:r></mc:Choice></mc:AlternateContent></w:p>"#
+            ),
+        ),
+        (
+            "Fallback-first defect in subsequent Choice",
+            &format!(
+                r#"<w:p><mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Fallback><w:r><w:t>ok</w:t></w:r></mc:Fallback><mc:Choice Requires="w14"><w:r><w:t>a<br/>b</w:t></w:r></mc:Choice></mc:AlternateContent></w:p>"#
+            ),
+        ),
+    ];
+    for (label, body) in leading_fallback_cases {
+        d.set_document(body);
+        let report = validate(d);
+        assert_struct_text_child_withheld(&report, label, Some("#8848"));
+    }
+
+    // Control: leading `mc:Fallback` with clean text stays Pass with zero findings.
+    d.set_document(r#"<w:p><mc:AlternateContent><mc:Fallback><w:r><w:t>clean</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#);
+    let clean_fallback = validate(d);
+    assert_eq!(clean_fallback.verdict, Verdict::Pass, "clean leading Fallback: {:?}", clean_fallback.findings);
+    assert!(clean_fallback.findings.is_empty(), "{:?}", clean_fallback.findings);
 
     // Closure N3: unresolved entity in `xmlns:u="&ns;"` referenced by `Requires="u"` withholds
     // and marks Incomplete for both `w:t` and `w:instrText` (no interim Warning path).
