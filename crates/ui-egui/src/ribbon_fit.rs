@@ -234,16 +234,6 @@ pub fn add_saving(ctx: &Context, w: f32) {
     }
 }
 
-/// The level this frame planned for the first group called `title` (tests).
-#[cfg(test)]
-pub(crate) fn planned(ctx: &Context, title: &str) -> Option<u8> {
-    ctx.data(|d| {
-        let f = d.get_temp::<Frame>(frame_id())?;
-        let i = f.titles.iter().position(|t| t == title)?;
-        Some(f.levels.get(i).copied().unwrap_or(FULL))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,7 +316,6 @@ mod tests {
 /// The real ribbon in the app: the Styles gallery at 1440 pt and a collapsed group's drop-down.
 #[cfg(test)]
 mod ui_tests {
-    use super::*;
     use crate::WordApp;
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
@@ -335,15 +324,8 @@ mod ui_tests {
     fn harness(width: f32) -> egui_kittest::Harness<'static, WordApp> {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
         app.run("ui.tab", json!({"tab": "Home"})).unwrap();
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(width, 900.0)).build_ui_state(
-            |ui, app: &mut WordApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
-        // Measure, plan, measure the planned levels, plan again.
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(width, 900.0)).build_eframe(|_| app);
+        // The framework measures each group at every level, plans the row at this width, then shows the planned levels.
         h.run_steps(8);
         h
     }
@@ -361,13 +343,18 @@ mod ui_tests {
         }
     }
 
-    /// #1285: at 1440 pt the Home tab keeps its Styles gallery (trimmed) instead of folding it.
+    /// #1285: at 1440 pt the Home tab keeps its Styles gallery, trimmed to the tiles that fit, instead of folding the
+    /// group into one button.
     #[test]
     fn home_at_1440_keeps_the_styles_gallery() {
         let h = harness(1440.0);
-        let styles = planned(&h.ctx, "Styles");
-        assert!(styles.is_some(), "the Home tab was planned");
-        assert_ne!(styles, Some(COLLAPSED), "Styles folded at 1440 pt");
+        for style in ["Normal", "No Spacing", "Heading 1"] {
+            assert!(shown(&h, style), "the Styles gallery shows {style} at 1440 pt");
+        }
+        for style in ["Title", "Heading 2", "Subtitle"] {
+            assert!(!shown(&h, style), "the trimmed gallery drops {style} at 1440 pt");
+        }
+        assert!(h.query_by_role_and_label(Role::Button, "Styles settings").is_some(), "Styles is open, not a folded button");
     }
 
     /// #1285: a collapsed group's drop-down stays open while its controls are used, and they run
@@ -375,7 +362,8 @@ mod ui_tests {
     #[test]
     fn collapsed_group_stays_open_and_runs_its_commands() {
         let mut h = harness(760.0);
-        assert_eq!(planned(&h.ctx, "Font"), Some(COLLAPSED), "Font folds at 760 pt");
+        assert!(h.query_by_role_and_label(Role::Button, "Font").is_some(), "Font folds at 760 pt");
+        assert!(!shown(&h, "Increase Font Size"), "a folded group hides its controls");
         h.state_mut().run("text.insert", json!({"text": "quiet words"})).unwrap();
         h.state_mut().run("select.all", json!({})).unwrap();
         h.get_by_role_and_label(Role::Button, "Font").click();
