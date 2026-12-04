@@ -56,6 +56,10 @@ pub struct PluginDialog {
     edits: Vec<Edit>,
     /// Why the last OK or button didn't go through (a number that isn't one, the add-in's error).
     pub error: String,
+    /// The document the dialog was opened for: it runs the add-in's command against that one, so
+    /// it closes when another document is the one on show.
+    #[serde(skip)]
+    pub document: Option<u64>,
 }
 
 /// What the user did this frame.
@@ -90,6 +94,7 @@ impl PluginDialog {
             selected: BTreeSet::new(),
             edits,
             error: String::new(),
+            document: None,
         }
     }
 
@@ -230,6 +235,12 @@ pub fn press_ok(app: &mut WordApp) -> bool {
 /// user asks of it.
 pub fn show(app: &mut WordApp, ctx: &egui::Context) {
     let Some(crate::office_dialog::OfficeDialog::Plugin(mut d)) = app.dialog.take() else { return };
+    // The dialog's OK runs the add-in against the session's active document: a window that now
+    // shows another document would take the command there, so the dialog goes instead (#8297).
+    if d.document.is_some_and(|doc| doc != app.session.document_id()) {
+        app.status(tl!("The add-in's dialog closed: this window now shows another document.").to_string());
+        return;
+    }
     let mut open = true;
     let mut action = Action::None;
     let title = d.title();
