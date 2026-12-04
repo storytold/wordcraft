@@ -45,6 +45,12 @@ pub use paragraph::layout_para;
 pub(crate) use paragraph::word_widths;
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
+/// The East Asian family requested by layout for this run, before installed-font substitution.
+/// A theme slot takes precedence over the inherited name and can have no resolved face.
+pub fn east_asian_font<'a>(doc: &'a Document, run: &'a ResolvedChar) -> Option<&'a str> {
+    chars::east_asian_font(doc, run)
+}
+
 /// A laid-out paragraph.
 #[derive(Clone, Debug)]
 pub struct ParaLayout {
