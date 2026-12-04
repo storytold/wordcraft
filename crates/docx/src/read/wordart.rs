@@ -146,4 +146,3 @@ mod tests {
         assert!((c.0 as i32 - 128).abs() <= 1 && tr == 0.0);
     }
 }
-
