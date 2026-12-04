@@ -2092,6 +2092,31 @@ fn fld_unbalanced() {
     assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
 }
 
+// Original in-memory fixtures derived from the spelling observations in #8850.
+#[test]
+fn fld_word_accepted_spellings() {
+    let forms = ["begin", "separate", "end", "Begin", "END", "start", "sep", "close", "", " begin "];
+    let mut failures = Vec::new();
+    for form in forms {
+        let sequences = match form {
+            "begin" => vec![vec![form, "end"]],
+            "end" => vec![vec!["begin", form]],
+            "separate" => vec![vec!["begin", form, "end"]],
+            _ => vec![vec![form, "end"], vec!["begin", form], vec!["begin", form, "end"]],
+        };
+        for sequence in sequences {
+            let mut d = Doc::minimal();
+            let chars: String = sequence.iter().map(|value| format!(r#"<w:fldChar w:fldCharType="{value}"/>"#)).collect();
+            d.set_document(&format!("<w:p><w:r>{chars}</w:r></w:p>"));
+            let report = validate(&d);
+            if report.verdict != Verdict::Pass {
+                failures.push(format!("{sequence:?}: {report:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "Word-accepted field spellings falsely fail: {failures:#?}");
+}
+
 #[test]
 fn struct_tc_no_p() {
     let mut d = Doc::minimal();
