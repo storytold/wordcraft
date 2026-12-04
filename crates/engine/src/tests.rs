@@ -293,14 +293,6 @@ fn custom_dictionary_words_persist_through_their_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn confined_sessions_test_is_native_only() {
-    let source = include_str!("tests.rs");
-    assert!(source.contains(
-        "#[cfg(not(target_arch = \"wasm32\"))]\n#[test]\nfn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_their_roots()"
-    ));
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_their_roots() {
@@ -1116,6 +1108,79 @@ fn toggle_on_a_selection_from_an_empty_paragraph_follows_the_first_text() {
     assert_eq!(toggled(true, false), Some(true));
     // A plain empty paragraph before bold text: Bold comes off.
     assert_eq!(toggled(false, true), Some(false));
+}
+
+/// Toggling a format on a selected text box follows the first character of its text (#8589).
+#[test]
+fn toggle_on_a_selected_text_box_follows_first_character() {
+    let toggled = |first_bold: bool, second_bold: bool, leading_empty_bold: Option<bool>| -> String {
+        let mut s = s();
+        let id = run(&mut s, "insert.textBox", json!({}))["story"].as_u64().unwrap() as u32;
+        let boxed = StoryRef::Part(id);
+        if let Some(mark_bold) = leading_empty_bold {
+            s.doc.para_mut(boxed, &wordcraft_doc::Path::top(0)).unwrap().mark.bold = Some(mark_bold);
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        let text_block = usize::from(leading_empty_bold.is_some());
+        run(&mut s, "text.insert", json!({"text": "ab"}));
+        let box_pos = |off| Pos { story: boxed, path: wordcraft_doc::Path::top(text_block), off };
+        run(&mut s, "select.range", json!({"anchor": box_pos(0), "focus": box_pos(1)}));
+        run(&mut s, "format.bold", json!({"value": first_bold}));
+        run(&mut s, "select.range", json!({"anchor": box_pos(1), "focus": box_pos(2)}));
+        run(&mut s, "format.bold", json!({"value": second_bold}));
+        let anchor = s.doc.text_box_anchor(id).unwrap();
+        run(&mut s, "select.range", json!({"anchor": Pos { off: anchor.off - "\u{FFFC}".len(), ..anchor.clone() }, "focus": anchor}));
+        run(&mut s, "format.bold", json!({}));
+        let p = s.doc.para(boxed, &wordcraft_doc::Path::top(text_block)).unwrap();
+        (0..2).map(|i| if p.props_of_char(i).bold == Some(true) { 'B' } else { '.' }).collect()
+    };
+    // First character bold, second plain: Bold turns off across the box.
+    assert_eq!(toggled(true, false, None), "..");
+    // First character plain, second bold: Bold turns on across the box.
+    assert_eq!(toggled(false, true, None), "BB");
+    // A bold empty paragraph at the top of the box does not override plain text after it.
+    assert_eq!(toggled(false, true, Some(true)), "BB");
+}
+
+/// Toggling a format on a column block follows the first character in document order (#8589).
+#[test]
+fn toggle_on_a_column_block_follows_first_character() {
+    let toggled = |bold_row: usize, top_to_bottom: bool| -> Vec<bool> {
+        let mut s = column_doc();
+        run(&mut s, "select.range", json!({"anchor": {"block": bold_row, "off": 2}, "focus": {"block": bold_row, "off": 4}}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        let (a, f) = if top_to_bottom { (Pos::body(0, 2), Pos::body(2, 4)) } else { (Pos::body(2, 4), Pos::body(0, 2)) };
+        run(&mut s, "select.column", json!({"anchor": a, "focus": f}));
+        run(&mut s, "format.bold", json!({}));
+        (0..3).map(|i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props_of_char(2).bold == Some(true)).collect()
+    };
+    // Row 0 bold, rows 1-2 plain: Bold turns off across the block even when selected bottom-to-top.
+    assert_eq!(toggled(0, true), vec![false, false, false]);
+    assert_eq!(toggled(0, false), vec![false, false, false]);
+    // Row 0 plain, row 1 bold: Bold turns on across the block even when selected bottom-to-top.
+    assert_eq!(toggled(1, true), vec![true, true, true]);
+    assert_eq!(toggled(1, false), vec![true, true, true]);
+}
+
+/// A collapsed caret inside a partly formatted word (including when column mode just started with
+/// an empty block) turns the format on unless the whole word already has it (#8658).
+#[test]
+fn toggle_at_collapsed_caret_in_partly_formatted_word_turns_on() {
+    let toggled = |column_mode: bool| -> String {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Abc"}));
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+        if column_mode {
+            run(&mut s, "select.column", json!({}));
+        }
+        run(&mut s, "format.bold", json!({}));
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        (0..3).map(|i| if p.props_of_char(i).bold == Some(true) { 'B' } else { '.' }).collect()
+    };
+    assert_eq!(toggled(false), "BBB");
+    assert_eq!(toggled(true), "BBB");
 }
 
 #[test]
@@ -5107,6 +5172,48 @@ fn no_markup_view_lays_out_the_final_text() {
     assert!(gap(&mut s) > 5.0);
     run(&mut s, "review.showMarkup", json!({"value": false}));
     assert!(gap(&mut s).abs() < 0.01);
+}
+
+#[test]
+fn horizontal_caret_skips_hidden_tracked_deletions() {
+    let mut s = s();
+    let text = "Aé🧪ZUVΩT";
+    let before = Pos::body(0, "A".len());
+    let between = Pos::body(0, "Aé".len());
+    let after = Pos::body(0, "Aé🧪".len());
+    let far_start = Pos::body(0, "Aé🧪ZUV".len());
+    let far_end = Pos::body(0, "Aé🧪ZUVΩ".len());
+    run(&mut s, "document.setText", json!({"text": text}));
+    // Keep the adjacent deleted characters in separate formatting runs.
+    s.doc.format_range(&before, &between, &|c| c.bold = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "é🧪"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "Ω"}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.doc.para_at(&before).unwrap().deleted_ranges(), [before.off..between.off, between.off..after.off, far_start.off..far_end.off]);
+
+    s.sel = crate::Selection::caret(before.clone());
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé".len()), "visible markup still has ordinary caret stops");
+
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    s.sel = crate::Selection::caret(before.clone());
+    run(&mut s, "caret.right", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, before);
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪Z".len()), "Right crosses the next visible character in one step");
+
+    s.sel = crate::Selection::caret(after);
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Left crosses the previous visible character in one step");
+    assert!(s.sel.is_collapsed());
+
+    s.sel = crate::Selection::caret(Pos::body(0, "Aé🧪Z".len()));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "a distant deletion does not change a visible stop");
+    s.sel = crate::Selection::caret(far_end);
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "Left also skips the later deletion");
 }
 
 #[test]
@@ -12623,10 +12730,12 @@ fn outline_level_changes_are_undoable() {
     assert!(s.run("outline.level", &json!({"level": 12})).is_err());
     assert!(s.run("outline.level", &json!({})).is_err());
     // Every outline command survives junk parameters in Outline view.
-    for spec in cmd::registry().all().iter().filter(|c| c.id.starts_with("outline.")) {
+    let reg = cmd::registry();
+    for spec in reg.all().iter().filter(|c| c.id.starts_with("outline.")) {
         for j in [json!(null), json!({"block": 99999, "level": "x", "value": 5}), json!({"block": -1, "level": 0})] {
             let mut s = outline_doc();
-            let _ = s.run(spec.id, &j);
+            let r = s.run(spec.id, &j);
+            assert!(!caught_panic(&reg, &r), "{} panicked on {j}: {r:?}", spec.id);
             let _ = s.layout();
         }
     }
@@ -16165,4 +16274,83 @@ fn nested_group_text_box_survives_mutating_session_commands() {
     for id in ids {
         assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "nested group box");
     }
+}
+
+#[test]
+fn copy_refuses_to_fill_clipboard_by_halves_when_export_fails() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("first second"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)}));
+    run(&mut s, "edit.copy", json!({}));
+
+    let prev_text = s.clipboard_text.clone();
+    let prev_html = s.clipboard_html.clone();
+    let prev_rtf = s.clipboard_rtf.clone();
+    let prev_history_len = s.clip_history.len();
+    assert_eq!(prev_text, "first");
+    assert!(!prev_html.is_empty() && !prev_rtf.is_empty());
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 6), "focus": Pos::body(0, 12)}));
+
+    // HTML export fails first.
+    let err = wordcraft_formats::with_shared_conversion_error("html failed", || s.run("edit.copy", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("html failed"), "{err}");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clipboard.as_ref().map(|f| f.plain_text()), Some("first".to_string()));
+    assert_eq!(s.clip_history.len(), prev_history_len);
+
+    // HTML export succeeds and RTF export fails: clipboard still keeps "first" whole.
+    let err = wordcraft_formats::with_shared_conversion_error_after(1, "rtf failed", || s.run("edit.copy", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("rtf failed"), "{err}");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clipboard.as_ref().map(|f| f.plain_text()), Some("first".to_string()));
+    assert_eq!(s.clip_history.len(), prev_history_len);
+
+    // Cut also refuses to delete the selection when export fails.
+    let err = wordcraft_formats::with_shared_conversion_error_after(1, "rtf failed", || s.run("edit.cut", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("rtf failed"), "{err}");
+    assert_eq!(text(&s), "first second");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clip_history.len(), prev_history_len);
+}
+
+#[test]
+fn paste_reports_or_falls_back_when_html_import_fails() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let err = wordcraft_formats::with_shared_conversion_error("html import failed", || {
+        s.run("edit.pasteSpecial", &json!({"as": "html", "html": "<p>new</p>"}))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("html import failed"), "{err}");
+    assert_eq!(text(&s), "kept");
+
+    let fallback = wordcraft_formats::with_shared_conversion_error_after(0, "html import failed", || {
+        cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>", "rtf": "{\\rtf1 from rtf}"}))
+    });
+    assert_eq!(fallback.as_ref().map(|f| f.plain_text()), Some("from rtf".to_string()));
+
+    let none = wordcraft_formats::with_shared_conversion_error("html import failed", || {
+        cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>"}))
+    });
+    assert!(none.is_none());
+}
+
+#[test]
+fn open_and_save_report_format_conversion_errors() {
+    let doc = wordcraft_doc::Document::from_text("hello");
+    wordcraft_formats::with_shared_conversion_error("bridge down", || {
+        for (name, bytes) in [("a.html", b"<p>hello</p>" as &[u8]), ("a.md", b"# hello"), ("a.tex", b"hello")] {
+            let err = crate::io::open_bytes(name, bytes).unwrap_err();
+            assert!(err.contains("bridge down"), "{name}: {err}");
+        }
+        for name in ["a.html", "a.md", "a.tex", "a.rtf"] {
+            let err = crate::io::save_bytes(name, &doc).unwrap_err();
+            assert!(err.contains("bridge down"), "{name}: {err}");
+        }
+    });
 }

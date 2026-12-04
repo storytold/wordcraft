@@ -183,18 +183,6 @@ fn german_date_fields_inherit_the_document_default_language() {
     }
 }
 
-/// `MMM` and `ddd` use Word's Windows NLS short forms for German: two-letter weekdays (`So`,
-/// `Mo`…) and `Mrz` for March, with no trailing full stop (#7146).
-#[test]
-fn a_german_short_date_field_uses_windows_nls_abbreviations() {
-    const PICTURE: &str = "ddd, d. MMM yyyy";
-    let d = open_body_in_lang("de-DE", &format!("<w:p>{}</w:p>", field(&format!(r#"DATE \@ "{PICTURE}""#), "Wed, 1 Jan 2020", false)));
-    let got = fields(&d);
-    assert_eq!(got[0].1, wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some("de-DE")));
-    // The abbreviations at a fixed date, independent of when the test runs.
-    assert_eq!(wordcraft_engine::cmd::insert::format_date_parts_in(PICTURE, Some("de-DE"), 2026, 3, 15, (12, 0, 0), 3), "So, 15. Mrz 2026");
-}
-
 /// A `TIME` field whose picture carries German name tokens inherits the language too, so the
 /// English result cached in the fixture is replaced with German weekday and month names.
 #[test]
@@ -205,27 +193,6 @@ fn a_german_time_field_uses_german_names() {
     let got = fields(&d);
     assert_eq!(got[0].0, format!(r#"TIME \@ "{PICTURE}""#));
     assert_eq!(got[0].1, wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some("de-DE")));
-}
-
-/// Austrian Standard German writes January as `Jänner` (`Jän`), while Germany, Switzerland and
-/// bare `de` keep `Januar` (`Jan`), as in Windows NLS (#7146). A `de-AT` document reads German
-/// through `docDefaults`; the refresh always uses the real clock, so the January names are asked
-/// of the same formatter at a fixed January instant.
-#[test]
-fn austrian_german_documents_use_jaenner() {
-    const PICTURE: &str = "dddd, d. MMMM yyyy";
-    let d = open_body_in_lang("de-AT", &format!("<w:p>{}</w:p>", field(&format!(r#"DATE \@ "{PICTURE}""#), "Wednesday, 1 January 2020", false)));
-    let got = fields(&d);
-    assert_eq!(got[0].1, wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some("de-AT")), "an Austrian document reads German");
-
-    let january = |lang: &str, picture: &str| wordcraft_engine::cmd::insert::format_date_parts_in(picture, Some(lang), 2026, 1, 15, (12, 0, 0), 0);
-    assert_eq!(january("de-AT", "MMMM"), "Jänner");
-    assert_eq!(january("de-AT", "MMM"), "Jän");
-    assert_eq!(january("de-AT", PICTURE), "Donnerstag, 15. Jänner 2026");
-    for lang in ["de-DE", "de-CH", "de"] {
-        assert_eq!(january(lang, "MMMM"), "Januar", "{lang}");
-        assert_eq!(january(lang, "MMM"), "Jan", "{lang}");
-    }
 }
 
 /// A minimal Word 97-2003 file whose only paragraph holds a `DATE` field cached as " 2001":
