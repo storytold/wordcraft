@@ -641,3 +641,13 @@ fn empty_initials_box_paints_the_default_initials() {
     };
     assert!(shown().iter().any(|t| t == "ZQ"), "empty box paints the default initials");
 }
+
+/// File › Options › Advanced › Region offers European Portuguese right after Brazil's, and the tag
+/// gives Portugal's A4 paper, centimetres and decimal comma (#1028).
+#[test]
+fn the_region_list_offers_european_portuguese_after_brazil() {
+    let at = |tag: &str| super::REGIONS.iter().position(|r| *r == tag);
+    assert_eq!(at("pt-PT"), at("pt-BR").map(|i| i + 1));
+    let pt = wordcraft_geom::Region::from_tag("pt-PT");
+    assert_eq!((pt.paper().0, pt.units(), pt.decimal()), ("A4", Unit::Centimeters, ','));
+}
