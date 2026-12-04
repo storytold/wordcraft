@@ -3712,6 +3712,23 @@ fn tracked_table_changes_are_kept_as_formatting_changes() {
 }
 
 #[test]
+fn ctrl_a_inside_table_selects_document() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Before"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    run(&mut s, "text.insert", json!({"text": "A1"}));
+    assert!(s.sel.focus.path.cell().is_some());
+
+    run(&mut s, "select.all", json!({}));
+
+    assert_eq!(s.sel.ordered(), (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body)));
+    assert!(s.column.is_none());
+    assert!(s.selected_text().contains("Before"));
+    assert!(s.selected_text().contains("A1"));
+}
+
+#[test]
 fn select_all_grows_cell_then_row_then_table_then_document() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Before"}));
@@ -3720,24 +3737,24 @@ fn select_all_grows_cell_then_row_then_table_then_document() {
     run(&mut s, "text.insert", json!({"text": "A1"}));
     assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 0)));
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 0), (0, 0))), "first Ctrl+A selects the cell");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 0), (0, 0))), "first staged selection selects the cell");
     assert_eq!(s.selected_text(), "A1");
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 0), (0, 1))), "second Ctrl+A selects the row");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 0), (0, 1))), "second staged selection selects the row");
 
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "third Ctrl+A selects the table");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "third staged selection selects the table");
 
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     assert!(s.column.is_none());
     let (a, b) = s.sel.ordered();
     assert_eq!(a, s.doc.start_of(StoryRef::Body));
     assert_eq!(b, s.doc.end_of(StoryRef::Body));
     assert!(s.selected_text().starts_with("Before"));
 
-    run(&mut s, "select.all", json!({}));
+    run(&mut s, "select.all", json!({"whole": false}));
     let (a, b) = s.sel.ordered();
     assert_eq!((a, b), (s.doc.start_of(StoryRef::Body), s.doc.end_of(StoryRef::Body)));
 }
@@ -3748,8 +3765,8 @@ fn select_all_from_a_column_grows_to_the_table() {
     run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
     run(&mut s, "table.selectColumn", json!({}));
     assert_eq!(cells(&s), Some(((0, 1), (0, 0))));
-    run(&mut s, "select.all", json!({}));
-    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "Ctrl+A on a column selects the table");
+    run(&mut s, "select.all", json!({"whole": false}));
+    assert_eq!(cells(&s), Some(((0, 1), (0, 1))), "staged selection on a column selects the table");
 }
 
 #[test]
