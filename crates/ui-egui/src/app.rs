@@ -136,6 +136,7 @@ impl WordApp {
             user_origin: false,
             read_aloud_error: None,
             autosave_path: None,
+            read_from: None,
             saves_in_flight: Vec::new(),
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
@@ -377,6 +378,7 @@ impl WordApp {
         // draws, for itself.
         self.window_work(ctx);
         self.drain_inbox();
+        crate::keys::tick_paste_wait(self, ctx);
         self.paste_arrived(ctx);
         // Focus hides the title bar's search box: a search left open there has no box to show it, and would keep
         // Escape from leaving Focus (#5398).

@@ -397,8 +397,7 @@ fn hyperlink_shortcut_focuses_address_and_preserves_document() {
     let mut a = app();
     a.run("text.insert", json!({"text": "Keep this text"})).unwrap();
     a.run("select.text", json!({"text": "Keep this text"})).unwrap();
-    let mut h = harness(a);
-    h.run_steps(2);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(600.0, 400.0)).build_eframe(|_| a);
 
     for (event, expected) in [
         (egui::Event::Paste("https://example.com".into()), "https://example.com"),
@@ -407,7 +406,7 @@ fn hyperlink_shortcut_focuses_address_and_preserves_document() {
         press(&mut h, egui::Key::K, egui::Modifiers::COMMAND);
         assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("link")), "Link dialog open");
         h.event(event);
-        h.run_steps(2);
+        h.step();
         let address = h.get_by_label("Address:").value().unwrap_or_default();
         assert_eq!(address, expected, "input replaces the initial address");
         let display = h.get_by_label("Text to display:").value().unwrap_or_default();
@@ -1539,7 +1538,11 @@ fn prompt_message(a: &WordApp) -> Option<String> {
 fn prompt(a: &WordApp) -> Option<&'static str> {
     // The close operation is the app's, the question is the drawn window's: a prompt asked in the window of a document
     // that another window replaced is no longer the question this window asks.
-    if a.closing.as_ref().and_then(|c| c.prompt).is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::UnsavedChangesDialog>(id).is_some()) {
+    if a.closing
+        .as_ref()
+        .and_then(|c| c.prompt)
+        .is_some_and(|id| a.dialog_host.get_by_id::<craft::ui::dialog::HostedUnsavedChangesDialog>(id).is_some())
+    {
         return Some("saveChanges");
     }
     let (key, _) = open_dialog(a)?;
@@ -2648,6 +2651,26 @@ fn host_save_as_a_copy_format_is_not_save_as() {
     assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("report.docx")));
 }
 
+/// A copy named like the opened file can't go to the host page, whose Save would overwrite the
+/// opened file with it (#6131 review). The bridge strips any directory from `path`, so a path
+/// whose file name matches the opened document is refused too.
+#[test]
+fn host_copy_with_the_opened_name_is_refused() {
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "report.docx");
+    for path in ["report.docx", "./report.docx", "/tmp/report.docx"] {
+        let e = a.execute("file.saveAs", json!({"path": path, "copy": true})).unwrap_err();
+        assert!(e.contains("same name"), "{path}: {e}");
+    }
+    assert!(got.borrow().is_empty(), "nothing reached the host");
+    assert!(a.session.dirty);
+    a.execute("file.saveAs", json!({"path": "other.docx", "copy": true})).unwrap();
+    a.settle_saves();
+    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("other.docx", false)));
+    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("report.docx")));
+    assert!(a.session.dirty);
+}
+
 /// The page not getting the file is a failed save: the document keeps its changes.
 #[test]
 fn a_host_save_that_fails_leaves_the_document_unsaved() {
@@ -3225,6 +3248,99 @@ fn autosave_is_unavailable_in_the_browser() {
     assert!(!a.autosaves());
     let err = a.run("file.autosave", json!({"value": true})).unwrap_err();
     assert!(err.contains("browser"), "{err}");
+}
+
+/// #3307: an opened file isn't rewritten until the user says so, but the switch says so
+/// without Save As: turning it on lets AutoSave write the file.
+#[test]
+fn turning_autosave_on_covers_a_file_only_opened_here() {
+    let dir = scratch("autosave-opened");
+    let path = dir.join("report.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let mut b = app();
+    b.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), None, "the switch lifts it itself");
+    b.run("text.insert", json!({"text": "Opened "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty, "opening alone never rewrites the file");
+    assert!(b.run("file.autosave", json!({"value": "false"})).is_err());
+    assert!(!b.autosaves(), "a value that isn't a bool grants nothing");
+    assert_eq!(b.run("file.autosave", json!({})).unwrap(), json!({"value": true}));
+    assert!(b.autosaves());
+    b.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!b.session.dirty, "AutoSave wrote the opened file");
+    assert!(b.run("file.autosave", json!({"value": false})).is_ok());
+    assert!(!b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.open` with `data` only names the file: the switch mustn't let AutoSave write a file of
+/// that name, which may hold something else entirely.
+#[test]
+fn the_autosave_switch_refuses_a_document_opened_from_bytes() {
+    let dir = scratch("autosave-bytes");
+    let path = dir.join("other.docx");
+    let mut a = typed();
+    a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    let files = Arc::new(ScriptedFiles::new());
+    let mut b = app_with_files(files.clone());
+    let data = wordcraft_engine::cmd::insert::base64_encode(&on_disk);
+    b.execute("file.open", json!({"path": path.to_string_lossy(), "data": data})).unwrap();
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
+    assert_eq!(b.autosave_switch_block(), Some(AutoSaveBlock::NotSavedHere), "the switch shows the block");
+    assert!(b.run("file.autosave", json!({"value": true})).is_err());
+    b.status = None;
+    let err = b.run("file.autosave", json!({})).unwrap_err();
+    assert_eq!(status_text(&b), Some(err.as_str()), "the status bar says why");
+    b.run("text.insert", json!({"text": "Bytes "})).unwrap();
+    b.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(b.session.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), on_disk, "the named file is untouched");
+    // Open without a path only asks for the picker: it isn't a read of the shown file.
+    script_pick(&files, None);
+    b.run("file.open", json!({"path": null})).unwrap();
+    assert!(b.run("file.autosave", json!({"value": true})).is_err(), "the picker request grants nothing");
+    // A `data` that isn't a string is ignored and the file is read from disk.
+    let mut c = app();
+    c.run("file.open", json!({"path": path.to_string_lossy(), "data": null})).unwrap();
+    assert!(c.run("file.autosave", json!({"value": true})).is_ok(), "read from disk");
+    // Saving is still the way: then AutoSave covers the file.
+    b.run("file.save", json!({})).unwrap();
+    assert!(b.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AutoSave turned off in one document stays off there when another document turns it on: the
+/// preference is shared, but each document's go-ahead is its own.
+#[test]
+fn autosave_turned_off_stays_off_when_another_document_turns_it_on() {
+    let dir = scratch("autosave-two");
+    let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
+    let mut c = typed();
+    c.run("file.save", json!({"path": second_path.to_string_lossy()})).unwrap();
+    let mut a = typed();
+    a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
+    let first = a.session.document_id();
+    let saved = std::fs::read(&first_path).unwrap();
+    assert!(a.autosaves());
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    assert_ne!(a.session.document_id(), first, "the second file opens beside the first");
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.show_document(first).unwrap();
+    assert!(!a.autosaves(), "the first document's switch is still off");
+    a.run("text.insert", json!({"text": "Later "})).unwrap();
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(a.session.dirty);
+    assert_eq!(std::fs::read(&first_path).unwrap(), saved, "the first file is untouched");
+    // Turned back on, it covers the file it was saved to without another save.
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cancelling the Open picker (Mod+O) left the document as it was but turned AutoSave off.

@@ -36,9 +36,11 @@ USAGE:
                                               page can't be drawn or a picture is missing or undecodable
                                               (report on stderr, as for convert --strict)
   wordcraft-cli run [--file F | --template T] [--script FILE|-] [--cmd 'id={json}' …]
-                    [--save OUT] [--page N] [--scale S] [--print] [--author NAME]
+                    [--save OUT …] [--page N] [--scale S] [--print] [--author NAME]
                                               run commands headlessly, then save (--author names
                                               who tracked changes and comments are by).
+                                              Repeat --save OUT to write multiple outputs in order,
+                                              after any outputs from --script.
                                               PNG saves use --page (1-based, default 1) and --scale (default 2).
                                               --script runs a JSON file (- is stdin) first:
                                               {\"file\"?, \"template\"?, \"commands\": [{\"command\": id,
@@ -714,6 +716,13 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 }
             }
             validate_options("run", &rest, RUN_OPTIONS)?;
+            let mut cli_outputs = Vec::new();
+            for (i, arg) in rest.iter().enumerate() {
+                if arg == "--save" {
+                    let path = rest.get(i + 1).filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or("run: --save requires a path")?;
+                    cli_outputs.push(path.clone());
+                }
+            }
             let page = parse_page_arg("run", &rest)?;
             let scale = parse_scale_arg("run", &rest)?;
             let password = password_from(&rest)?;
@@ -762,7 +771,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                     i += 1;
                 }
             }
-            let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(arg_value(&rest, "--save")).collect();
+            let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(cli_outputs).collect();
             // Check every output can be made before writing any, so a bad one leaves no half-done job.
             for out in &outputs {
                 let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
@@ -820,61 +829,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
             }
         }
         "validate" => run_validate(file.as_deref(), &rest),
-        "mcp" => {
-            let (roots, mut rest) = automation_roots("mcp", &rest)?;
-            // Taken out before the option check, with or without a value, so it never reads as unknown.
-            if take_connect(&mut rest) {
-                eprintln!("{MCP_CONNECT_DEPRECATED}");
-            }
-            validate_options("mcp", &rest, MCP_OPTIONS)?;
-            let when_closed = match (rest.iter().any(|a| a == "--when-closed"), arg_value(&rest, "--when-closed")) {
-                (false, _) => None,
-                (true, value) => Some(
-                    value
-                        .as_deref()
-                        .and_then(wordcraft_mcp::live::WhenAppClosed::parse)
-                        .ok_or("mcp: --when-closed takes launch, headless or error")?,
-                ),
-            };
-            let author = arg_value(&rest, "--author");
-            let (flag, switch) = agents_state();
-            let show = |root: Option<&std::path::Path>| root.map_or_else(|| "none".to_string(), |r| r.display().to_string());
-            let backend: Box<dyn wordcraft_mcp::Backend> = match mcp_plan(roots, rest.iter().any(|a| a == "--headless"), flag, switch)? {
-                McpPlan::Headless(roots) => {
-                    // Shared rule 18 (#7124): an agent entry point never runs unconfined. Every thread of this process,
-                    // not only the server's: nothing reaches past the roots.
-                    wordcraft_engine::file_access::confine_process(roots.clone());
-                    eprintln!("wordcraft-cli: files confined: read root {}, write root {}", show(roots.read_root()), show(roots.write_root()));
-                    Box::new(headless_mcp(roots, author.as_deref())?)
-                }
-                McpPlan::Live(roots) => {
-                    let mut config = wordcraft_mcp::LiveConfig::installed()
-                        .ok_or("mcp: can't find WordCraft's settings folder (no home folder; set WORDCRAFT_PROFILE_DIR)")?;
-                    if let Some(roots) = &roots {
-                        config.read_root = roots.read_root().map(std::path::Path::to_path_buf);
-                        config.write_root = roots.write_root().map(std::path::Path::to_path_buf);
-                        // Both roots given: every headless session works in them, so the whole process is confined to
-                        // them. Calls to the window run in the app, inside its agent folders.
-                        if config.read_root.is_some() && config.write_root.is_some() {
-                            wordcraft_engine::file_access::confine_process(roots.clone());
-                        }
-                    }
-                    config.when_closed = when_closed;
-                    config.author = author;
-                    config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
-                    eprintln!(
-                        "wordcraft-cli: tool calls go to the open WordCraft window while AI agents are on in ArtCraft Launcher, otherwise to a headless session (read root {}, write root {}; none: WordCraft's agent folder)",
-                        show(config.read_root.as_deref()),
-                        show(config.write_root.as_deref())
-                    );
-                    Box::new(wordcraft_mcp::Live::new(config))
-                }
-            };
-            let mut server = wordcraft_mcp::Server::new(backend);
-            let stdin = std::io::stdin();
-            // A client that closes our stdout has hung up: `serve` returns BrokenPipe and we end cleanly.
-            Ok(server.serve(stdin.lock(), std::io::stdout())?)
-        }
+        "mcp" => run_mcp(&rest),
         "zotero" => {
             validate_options("zotero", &rest, ZOTERO_OPTIONS)?;
             let paths = positionals(&rest, ZOTERO_OPTIONS);
@@ -922,6 +877,60 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
         "" | "help" | "--help" | "-h" => write_stdout(|o| write!(o, "{USAGE}")),
         other => Err(format!("unknown command `{other}`\n\n{USAGE}").into()),
     }
+}
+
+/// `wordcraft-cli mcp`: serves MCP on stdin and stdout, headless or through the open window.
+fn run_mcp(rest: &[String]) -> Result<(), Failure> {
+    let (roots, mut rest) = automation_roots("mcp", rest)?;
+    // Taken out before the option check, with or without a value, so it never reads as unknown.
+    if take_connect(&mut rest) {
+        eprintln!("{MCP_CONNECT_DEPRECATED}");
+    }
+    validate_options("mcp", &rest, MCP_OPTIONS)?;
+    let when_closed = match (rest.iter().any(|a| a == "--when-closed"), arg_value(&rest, "--when-closed")) {
+        (false, _) => None,
+        (true, value) => {
+            Some(value.as_deref().and_then(wordcraft_mcp::live::WhenAppClosed::parse).ok_or("mcp: --when-closed takes launch, headless or error")?)
+        }
+    };
+    let author = arg_value(&rest, "--author");
+    let (flag, switch) = agents_state();
+    let show = |root: Option<&std::path::Path>| root.map_or_else(|| "none".to_string(), |r| r.display().to_string());
+    let backend: Box<dyn wordcraft_mcp::Backend> = match mcp_plan(roots, rest.iter().any(|a| a == "--headless"), flag, switch)? {
+        McpPlan::Headless(roots) => {
+            // Shared rule 18 (#7124): an agent entry point never runs unconfined. Every thread of this process,
+            // not only the server's: nothing reaches past the roots.
+            wordcraft_engine::file_access::confine_process(roots.clone());
+            eprintln!("wordcraft-cli: files confined: read root {}, write root {}", show(roots.read_root()), show(roots.write_root()));
+            Box::new(headless_mcp(roots, author.as_deref())?)
+        }
+        McpPlan::Live(roots) => {
+            let mut config = wordcraft_mcp::LiveConfig::installed()
+                .ok_or("mcp: can't find WordCraft's settings folder (no home folder; set WORDCRAFT_PROFILE_DIR)")?;
+            if let Some(roots) = &roots {
+                config.read_root = roots.read_root().map(std::path::Path::to_path_buf);
+                config.write_root = roots.write_root().map(std::path::Path::to_path_buf);
+                // Both roots given: every headless session works in them, so the whole process is confined to
+                // them. Calls to the window run in the app, inside its agent folders.
+                if config.read_root.is_some() && config.write_root.is_some() {
+                    wordcraft_engine::file_access::confine_process(roots.clone());
+                }
+            }
+            config.when_closed = when_closed;
+            config.author = author;
+            config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
+            eprintln!(
+                "wordcraft-cli: tool calls go to the open WordCraft window while AI agents are on in ArtCraft Launcher, otherwise to a headless session (read root {}, write root {}; none: WordCraft's agent folder)",
+                show(config.read_root.as_deref()),
+                show(config.write_root.as_deref())
+            );
+            Box::new(wordcraft_mcp::Live::new(config))
+        }
+    };
+    let mut server = wordcraft_mcp::Server::new(backend);
+    let stdin = std::io::stdin();
+    // A client that closes our stdout has hung up: `serve` returns BrokenPipe and we end cleanly.
+    Ok(server.serve(stdin.lock(), std::io::stdout())?)
 }
 
 /// At most 400 characters of `s`, for traces.
@@ -1163,6 +1172,7 @@ fn launcher_profile_flag(args: &[OsString]) -> bool {
 }
 
 fn main() -> ExitCode {
+    wordcraft_engine::malloc_tuning::apply();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if launcher_profile_flag(&args) {
         eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");
