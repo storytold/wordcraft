@@ -120,6 +120,7 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `ui.clipboard` | `text?`, `html?`, `rtf?`, `png?` (base64) | puts those flavours on the clipboard; the reply's `offered` lists them |
 | `ui.replayAt` | `at` (0–1) | holds Ink Replay at that fraction of its length, while Ink Replay is on |
 | `app.quit` | `force?` | quits (see [Closing the document](#closing-the-document)) |
+| `ui.quit` | `force?` | quits through `engine.execute` or as a control method, with the same unsaved-work guard as `app.quit` (see [Closing the document](#closing-the-document)) |
 
 Pointer positions default to window points (`coordinates: "screen"`), with `x` and `y` each
 defaulting to `0` — so without `control` (or `id` / `label` on `ui.click`), omitting `x` and `y` on
@@ -253,9 +254,10 @@ a file, a save the browser's picker hasn't finished, or a comment still being ty
 `force`. The refusal and the Save Changes prompt ask about the same work, so they cannot
 disagree (#3274).
 
-`app.quit` closes every open document, so it is refused while any of them has unsaved changes:
-the app keeps running and the work stays. Save first, or pass `{"force": true}` to discard the
-changes and quit. Only a boolean `true` counts as `force`.
+`app.quit` (and `ui.quit` through `engine.execute` or as a control method) closes every open
+document, so it is refused while any of them has unsaved changes: the app keeps running and the
+work stays. Save first, or pass `{"force": true}` to discard the changes and quit. Only a
+boolean `true` counts as `force`.
 
 ### Native printing
 
