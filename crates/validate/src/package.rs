@@ -756,11 +756,32 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
     b
 }
 
+/// Raw version-needed-to-extract value observed to cause Word refusal in either header copy (#8233).
+const OBSERVED_BAD_ZIP_VERSION_NEEDED: u16 = 0x0314;
+/// Highest ZIP APPNOTE-defined version-needed-to-extract value (6.3 = 63).
+/// EXPEDIENT INTERIM: raw values above this other than `0x0314` are graded
+/// `Warning` / `MsDocumented` pending consumer measurement across the unmeasured
+/// `> 0x003f` range (see `corpus/EVIDENCE.md`).
+const MAX_SPEC_ZIP_VERSION_NEEDED: u16 = 0x003f;
+
+/// Record a malformed raw version-needed field, preferring the measured `0x0314`
+/// Error over any earlier interim `> 0x003f` Warning so an interim warning can
+/// never mask a measured refusal.
+fn record_malformed_version(slot: &mut Option<(usize, &'static str, u16)>, index: usize, header: &'static str, version: u16) {
+    if version == OBSERVED_BAD_ZIP_VERSION_NEEDED {
+        if !matches!(*slot, Some((_, _, OBSERVED_BAD_ZIP_VERSION_NEEDED))) {
+            *slot = Some((index, header, version));
+        }
+    } else if version > MAX_SPEC_ZIP_VERSION_NEEDED && slot.is_none() {
+        *slot = Some((index, header, version));
+    }
+}
+
 /// Report raw ZIP header findings and determine which decoded names have duplicate records.
 fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY,PKG-ZIP-VERSION-NEEDED";
-        collections: "field.decoded_names*2,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*2,field.entries*1,type.HashMap*2,type.HashSet*3,type.Observed*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -780,11 +801,28 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
         // This positive-evidence check records execution when the malformed field is present,
         // preserving existing serialized reports for archives without the defect.
         acc.ran("PKG-ZIP-VERSION-NEEDED");
-        acc.add(
-            "PKG-ZIP-VERSION-NEEDED",
-            dir.decoded_names.get(index).cloned(),
-            format!("the {header} ZIP header's version needed to extract is {version:#06x} (nonzero high byte)"),
-        );
+        let part = dir.decoded_names.get(index).cloned();
+        if version == OBSERVED_BAD_ZIP_VERSION_NEEDED {
+            acc.add_graded(
+                "PKG-ZIP-VERSION-NEEDED",
+                crate::Severity::Error,
+                crate::Evidence::Observed,
+                part,
+                format!("the {header} ZIP header's version needed to extract is {version:#06x} (nonzero high byte)"),
+            );
+        } else {
+            // EXPEDIENT INTERIM: raw values > 0x003f other than the measured 0x0314 are
+            // graded Warning / MsDocumented pending consumer measurement (corpus/EVIDENCE.md).
+            acc.add_graded(
+                "PKG-ZIP-VERSION-NEEDED",
+                crate::Severity::Warning,
+                crate::Evidence::MsDocumented,
+                part,
+                format!(
+                    "the {header} ZIP header's version needed to extract is {version:#06x}, above the {MAX_SPEC_ZIP_VERSION_NEEDED:#06x} ZIP specification maximum"
+                ),
+            );
+        }
     }
     acc.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -1080,7 +1118,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         collections: "type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; reader-rejected central record; XML event/depth budget; category allocation cap";
-        fallback: "retain the first malformed version field, proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        fallback: "retain the first observed 0x0314 version field or else the first interim > 0x003f version field, proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
@@ -1108,13 +1146,10 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
         let (local, _) = reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
-        if malformed_version.is_none() {
-            let central_version = u16_at(bytes, i + 6)?;
-            if central_version > 0xff {
-                malformed_version = Some((names.len(), "central", central_version));
-            } else if let Some(version) = local_version_needed(bytes, local, cd_off).filter(|&version| version > 0xff) {
-                malformed_version = Some((names.len(), "local", version));
-            }
+        let central_version = u16_at(bytes, i + 6)?;
+        record_malformed_version(&mut malformed_version, names.len(), "central", central_version);
+        if let Some(local_version) = local_version_needed(bytes, local, cd_off) {
+            record_malformed_version(&mut malformed_version, names.len(), "local", local_version);
         }
         // Validate the name metadata against the reader before trusting this directory record.
         decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);

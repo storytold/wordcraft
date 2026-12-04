@@ -592,12 +592,37 @@ and unit-qualified coordinate measures are preserved.
 
 ## ZIP entry version needed to extract (#8233)
 
-| Fixture | Consumer | Outcome |
-|---|---|---|
-| Private corpus package measured in #8233, with version needed `0x0314` in both header copies | Desktop Word on Windows (census) | Refused to open |
-| Same package | Desktop Word on macOS (recovery class) | Refused to open |
+All probes kept every part's payload bytes fixed on the private corpus package
+measured in #8233. The integration tests generate their own minimal packages in
+memory and never derive from the private corpus.
 
-The reported controls kept the part bytes fixed. Normalizing both copies opened
-the package. Normalizing one copy still left a refusal, and a single entry with
-the malformed value sufficed. A uniform version needed of 45 opened. The
-integration tests generate their own minimal packages in memory.
+| Probe (same package, fixed part bytes) | Consumer | Outcome |
+|---|---|---|
+| Raw `0x0314` in both local and central header copies | Desktop Word on Windows (census) | Refused to open |
+| Raw `0x0314` in both local and central header copies | Desktop Word on macOS (recovery class) | Refused to open |
+| Single affected entry carrying `0x0314` | Desktop Word (per-platform split owed) | Refused to open |
+| Normalized only the central copy (local copy left at `0x0314`) | Desktop Word (per-platform split owed) | Still refused |
+| Normalized only the local copy (central copy left at `0x0314`) | Desktop Word (per-platform split owed) | Still refused |
+| Normalized both local and central header copies | Desktop Word (per-platform split owed) | Opened |
+| Uniform `0x002d` (45) control | Desktop Word (per-platform split owed) | Opened |
+
+**Grading:**
+
+- **Error / Observed**: raw version-needed-to-extract value equal to `0x0314`,
+  in either the local or the central header copy, on any entry. Nothing else is
+  graded `Error`.
+- **Warning / MsDocumented (EXPEDIENT INTERIM — measurement owed)**: any other
+  raw version-needed-to-extract value above `0x003f` (63, above every
+  APPNOTE-defined version) in either header copy. No value in `0x0040`–`0xFFFF`
+  other than `0x0314` has been consumer-measured yet.
+- **No finding**: raw values `<= 0x003f`.
+
+**Unverified / owed measurement details (not invented):**
+
+- Exact normalized version value used in the normalization controls.
+- Separate per-platform outcomes (Word for Windows, Word for macOS, Word for
+  the web) for the single-copy normalization probes, single-entry probe, and
+  uniform-45 control.
+- Measurement dates and exact Word build numbers for each consumer run.
+- Consumer outcomes for unmeasured raw values `> 0x003f` other than `0x0314`
+  (covering the EXPEDIENT INTERIM warning band).

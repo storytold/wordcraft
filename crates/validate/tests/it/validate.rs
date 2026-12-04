@@ -189,7 +189,7 @@ fn zip_versions(mut bytes: Vec<u8>, versions: impl Fn(usize) -> (u16, u16, u16))
 
 #[test]
 fn pkg_zip_version_needed_detects_either_header_on_one_entry() {
-    for (local, central, header) in [(0x0314, 0x0314, "central"), (0x0314, 20, "local"), (20, 0x0314, "central"), (0x0100, 20, "local")] {
+    for (local, central, header) in [(0x0314, 0x0314, "central"), (0x0314, 20, "local"), (20, 0x0314, "central")] {
         let broken = zip_versions(Doc::minimal().build(), |index| if index == 2 { (local, central, 0x0314) } else { (20, 20, 0x0314) });
         let report = validate_bytes(&broken);
         assert_eq!(report.verdict, Verdict::Fail);
@@ -197,6 +197,40 @@ fn pkg_zip_version_needed_detects_either_header_on_one_entry() {
         let finding = assert_finding(&report, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
         assert_eq!(finding.severity, Severity::Error);
         assert_eq!(finding.evidence, Evidence::Observed);
+        assert!(finding.message.contains(header));
+    }
+    // An earlier interim warning (> 0x003f) must never mask a measured 0x0314 Error.
+    let masked_by_entry = zip_versions(Doc::minimal().build(), |index| match index {
+        0 => (0x0100, 0x0100, 0x0314),
+        2 => (0x0314, 20, 0x0314),
+        _ => (20, 20, 0x0314),
+    });
+    let report = validate_bytes(&masked_by_entry);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let finding = assert_finding(&report, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(finding.evidence, Evidence::Observed);
+    assert!(finding.message.contains("local"));
+
+    let masked_by_central = zip_versions(Doc::minimal().build(), |index| if index == 2 { (0x0314, 0x0100, 0x0314) } else { (20, 20, 0x0314) });
+    let report = validate_bytes(&masked_by_central);
+    assert_eq!(report.verdict, Verdict::Fail);
+    let finding = assert_finding(&report, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(finding.evidence, Evidence::Observed);
+    assert!(finding.message.contains("local"));
+}
+
+#[test]
+fn pkg_zip_version_needed_unmeasured_values_above_spec_warn_as_interim() {
+    for (local, central, header) in [(0x0040, 20, "local"), (20, 0x0040, "central"), (0x00ff, 0x00ff, "central"), (0x0100, 20, "local")] {
+        let doc = zip_versions(Doc::minimal().build(), |index| if index == 2 { (local, central, 0x0314) } else { (20, 20, 0x0314) });
+        let report = validate_bytes(&doc);
+        assert_eq!(report.verdict, Verdict::Pass, "interim warning must not fail: {:?}", report.findings);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        let finding = assert_finding(&report, "PKG-ZIP-VERSION-NEEDED", Some("word/document.xml"));
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.evidence, Evidence::MsDocumented);
         assert!(finding.message.contains(header));
     }
 }
@@ -212,7 +246,7 @@ fn pkg_zip_version_needed_cure_and_near_misses_preserve_the_report() {
     let finding = assert_finding(&broken_report, "PKG-ZIP-VERSION-NEEDED", Some("[Content_Types].xml"));
     assert_eq!(finding.severity, Severity::Error);
     assert_eq!(finding.evidence, Evidence::Observed);
-    for (local, central) in [(20, 20), (45, 45), (20, 45), (0xff, 0xff)] {
+    for (local, central) in [(20, 20), (45, 45), (20, 45), (0x003f, 0x003f)] {
         let clean = zip_versions(broken.clone(), |_| (local, central, 0x0314));
         let report = validate_bytes(&clean);
         assert_eq!(report, expected);
