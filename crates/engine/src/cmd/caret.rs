@@ -252,7 +252,7 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
             if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
         }
     };
-    let to = around_merge(s, &from, to, dir);
+    let to = around_merge(s, &l, &from, to, dir);
     if let Some(c) = l.caret_on(&to, s.page_hint) {
         s.page_hint = c.page;
     }
@@ -267,7 +267,7 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
 /// the cell below the whole merge, in the same grid column, and Up from that cell goes back to the
 /// merged cell. `to` is the layout's answer, kept unless it lies in another cell of the same
 /// table, in a row the merge covers.
-fn around_merge(s: &Session, from: &Pos, to: Pos, dir: i32) -> Pos {
+fn around_merge(s: &Session, l: &wordcraft_layout::DocLayout, from: &Pos, to: Pos, dir: i32) -> Pos {
     use wordcraft_doc::{Block, Path};
     if from.story != to.story {
         return to;
@@ -313,19 +313,29 @@ fn around_merge(s: &Session, from: &Pos, to: Pos, dir: i32) -> Pos {
     let paragraphs = |row: usize, cell: usize| -> Vec<&Path> {
         let mut cell_path = prefix.clone();
         cell_path.extend([row as u32, cell as u32]);
-        all.iter().filter(|q| q.0.starts_with(&cell_path) && q.0.len() == cell_path.len() + 1).collect()
+        all.iter().filter(|q| q.0.starts_with(&cell_path)).collect()
     };
     let target = if dir > 0 {
         let below = top + rows;
-        table.cell_at_grid(below, column).and_then(|c| paragraphs(below, c).first().map(|q| (*q).clone()))
+        match table.cell_at_grid(below, column) {
+            Some(c) => paragraphs(below, c).first().map(|q| (*q).clone()),
+            // Nothing below the merge: leave the table, to the first paragraph after it.
+            None => {
+                let last = all.iter().rev().find(|q| q.0.starts_with(&prefix));
+                last.and_then(|last| all.iter().find(|q| *q > last && !q.0.starts_with(&prefix)).cloned())
+            }
+        }
     } else {
         paragraphs(top, merged).last().map(|q| (*q).clone())
     };
     match target {
         Some(path) => {
-            let off = s.doc.para(from.story, &path).map_or(0, |p| p.clamp(from.off));
+            // The offset at the goal column, as the layout picks it, not the source's character offset.
+            let at_goal = s.goal_x.and_then(|x| l.offset_at_goal(from.story, &path, x, dir < 0));
+            let off = s.doc.para(from.story, &path).map_or(0, |p| p.clamp(at_goal.unwrap_or(from.off)));
             Pos { story: from.story, path, off }
         }
+        None if dir > 0 && table.cell_at_grid(top + rows, column).is_none() => from.clone(),
         None => to,
     }
 }
