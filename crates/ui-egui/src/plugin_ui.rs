@@ -357,14 +357,20 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
     }
     if let Some(o) = result.get("open").filter(|o| !o.is_null()) {
         match wordcraft_plugin::dialog::parse_open(o) {
-            // `readOnly`: WordCraft has no read-only opening; the document opens as usual.
             Ok(o) => {
                 let mut params = json!({"path": o.path});
                 if let Some(label) = o.label {
                     params["label"] = json!(label);
                 }
-                if let Err(e) = app.run("file.open", params) {
-                    app.status(e);
+                match app.run("file.open", params) {
+                    Err(e) => app.status(e),
+                    // `readOnly`: WordCraft has no read-only opening, so say what the document got
+                    // instead of letting the add-in's ask pass unnoticed (#8297).
+                    Ok(_) if o.read_only => app.status(
+                        tl!("WordCraft opened this document for editing: it cannot open a document read-only, so the add-in's request was not honored.")
+                            .to_string(),
+                    ),
+                    Ok(_) => {}
                 }
             }
             Err(e) => app.status(e),
@@ -374,7 +380,10 @@ pub fn after_run(app: &mut WordApp, plugin: &str, result: &Value) {
         match wordcraft_plugin::dialog::parse_dialog(d) {
             // Not over a question the open asked (Save Changes): the open goes first.
             Ok(d) if app.dialog.is_none() => {
-                app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(Box::new(crate::plugin_dialog::PluginDialog::new(plugin, d))))
+                // Bound to the document open now: another one later takes no command from it (#8297).
+                let mut dialog = crate::plugin_dialog::PluginDialog::new(plugin, d);
+                dialog.document = Some(app.session.document_id());
+                app.dialog = Some(crate::office_dialog::OfficeDialog::Plugin(Box::new(dialog)));
             }
             Ok(_) => log::info!("add-in {plugin}: its dialog waits for nothing; another dialog is open"),
             Err(e) => app.status(e),
