@@ -2501,8 +2501,9 @@ fn on_sdt_event(
 /// non-MCE element) in relationship-reachable story parts only (consumed-only guard local to this
 /// check), evaluated under `mc:AlternateContent` branch selection.
 /// - Direct run-level (inline) nesting in a selected branch: `Error` / `Observed` (issue #8234;
-///   measured in main document, selected `mc:Choice` P1, sole `mc:Fallback` P2, referenced header
-///   P4, and glossary P5).
+///   measured refused across all seven story parts — main document, header `P4`, glossary `P5`,
+///   footer `Q1`, footnotes `Q2`, endnotes `Q3`, comments `Q4` — and selected MCE branches:
+///   selected `mc:Choice` `P1` and sole `mc:Fallback` `P2`).
 /// - Direct block-level nesting (body, row, cell, text box, glossary) in a selected branch:
 ///   `Warning` / `MsDocumented`, EXPEDIENT INTERIM (measurement owed).
 /// - Unresolved `mc:AlternateContent` selection intersecting the pair (including inside either

@@ -408,13 +408,14 @@ pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severit
 /// was refused by Word for Windows and prompted recovery in Word for Mac (refusal side under
 /// the binary-open ruling), while either SDT alone or both removed opened clean; a minimal
 /// synthetic directly nesting one run-level `w:sdt` inside another's `w:sdtContent` refused
-/// in Word for Mac while a single run-level SDT opened clean. A follow-up Windows Word probe
-/// batch measured run-level pairs in selected `mc:Choice` (`P1`), sole `mc:Fallback` (`P2`),
-/// referenced header part (`P4`), and glossary part (`P5`) as refused, while `P3` (unresolved
-/// `mc:Choice` with clean `mc:Fallback`), `P5b` (glossary single-SDT validity control), and `P6`
-/// (unselected `mc:Fallback`) opened clean. Direct run-level nesting in a selected branch reports
-/// `Error` / `Observed` (remaining consumed story parts — footer, footnotes, endnotes, comments —
-/// share story-part scope and have not been individually probed).
+/// in Word for Mac while a single run-level SDT opened clean. Follow-up Windows Word probe
+/// batches measured run-level pairs in selected `mc:Choice` (`P1`), sole `mc:Fallback` (`P2`),
+/// referenced header (`P4`), glossary (`P5`), footer (`Q1`), footnotes (`Q2`), endnotes (`Q3`),
+/// and comments (`Q4`) as refused across two fresh sessions each, while `P3` (unresolved
+/// `mc:Choice` with clean `mc:Fallback`), `P6` (unselected `mc:Fallback`), and single-SDT
+/// validity controls (`P0`, `P5b`, `Q0`, `Q1s`–`Q4s`) opened clean. Direct run-level nesting
+/// across all seven relationship-reachable story parts in a selected branch reports `Error` /
+/// `Observed`.
 ///
 /// EXPEDIENT INTERIM (measurement owed): direct nesting where the outer `w:sdt` is
 /// block-level (body, row, cell, text box, or glossary `w:docPartBody`) is unmeasured in

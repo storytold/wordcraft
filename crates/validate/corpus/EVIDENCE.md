@@ -592,7 +592,7 @@ and unit-qualified coordinate measures are preserved.
 
 ## Nested structured document tags (`STRUCT-SDT-NESTED`, issue #8234)
 
-**Consumers:** Word for Windows (census and targeted MCE/story-part probe batch) and Word for Mac (recovery class / refusal).
+**Consumers:** Word for Windows (census and targeted MCE/story-part probe batches, 2026-12-04) and Word for Mac (recovery class / refusal).
 
 ### Measured shapes (initial probes and controls)
 
@@ -605,17 +605,41 @@ and unit-qualified coordinate measures are preserved.
 
 Negative `w:id` values were exonerated.
 
-### Windows Word probe batch (MCE branches and story parts, issue #8234)
+### Windows Word probe batches (MCE branches and story parts, issue #8234)
+
+Direct run-level nested SDT pair (each `w:sdt` with `w:alias` and `w:text` in `w:sdtPr`, inner `w:sdt` directly inside outer `w:sdtContent`). Every refusal was reproduced across two fresh Windows Word instances (HRESULT `0x800A16A0`, "The file appears to be corrupted"); every story part's single-SDT control opened clean on the identical package scaffolding.
 
 | Fixture | Context | Outcome (Word for Windows) |
 | --- | --- | --- |
-| `P1` | Direct run-level nested SDT pair in a selected `mc:Choice` | Refused |
-| `P2` | Direct run-level nested SDT pair as sole `mc:Fallback` content | Refused |
-| `P3` | Direct run-level nested SDT pair in an unresolved `mc:Choice` (`Requires` on a namespace Word does not know; clean `mc:Fallback`) | Opened clean |
-| `P4` | Direct run-level nested SDT pair in a referenced header part | Refused |
-| `P5` | Direct run-level nested SDT pair in the glossary part | Refused |
-| `P5b` | Glossary validity control (single run-level `w:sdt` in the glossary part) | Opened clean |
-| `P6` | Direct run-level nested SDT pair in an unselected `mc:Fallback` (`mc:Choice` selected instead) | Opened clean |
+| `P0` | Control: single run-level `w:sdt` in main document | Opened clean |
+| `P1` | Direct run-level nested SDT pair in a selected `mc:Choice` (`Requires="wps"`; clean `mc:Fallback`) | Refused (2 fresh sessions) |
+| `P2` | Direct run-level nested SDT pair as sole `mc:Fallback` content (no `mc:Choice`) | Refused (2 fresh sessions) |
+| `P3` | Direct run-level nested SDT pair in an unresolved `mc:Choice` (`Requires="vx"`, unresolvable namespace; clean `mc:Fallback`) | Opened clean |
+| `P4` | Direct run-level nested SDT pair in a referenced header part (`word/header1.xml`) | Refused (2 fresh sessions) |
+| `P5` | Direct run-level nested SDT pair in the glossary part (`word/glossary/document.xml`) | Refused (2 fresh sessions) |
+| `P5b` | Glossary validity control (single run-level `w:sdt` in `word/glossary/document.xml`) | Opened clean |
+| `P6` | Direct run-level nested SDT pair in an unselected `mc:Fallback` (resolvable `mc:Choice` `Requires="wps"` selected instead) | Opened clean |
+| `Q0` | Control: single run-level `w:sdt` in main document (Q-batch) | Opened clean |
+| `Q1` | Direct run-level nested SDT pair in a referenced footer part (`word/footer1.xml`, `sectPr` `footerReference` + relationship) | Refused (2 fresh sessions) |
+| `Q1s` | Footer validity control (single run-level `w:sdt` in `word/footer1.xml`) | Opened clean |
+| `Q2` | Direct run-level nested SDT pair in footnotes (`word/footnotes.xml`, referenced from body with `footnotes` relationship) | Refused (2 fresh sessions) |
+| `Q2s` | Footnotes validity control (single run-level `w:sdt` in `word/footnotes.xml`) | Opened clean |
+| `Q3` | Direct run-level nested SDT pair in endnotes (`word/endnotes.xml`, referenced from body with `endnotes` relationship) | Refused (2 fresh sessions) |
+| `Q3s` | Endnotes validity control (single run-level `w:sdt` in `word/endnotes.xml`) | Opened clean |
+| `Q4` | Direct run-level nested SDT pair in comments (`word/comments.xml`, comment range referenced from body with `comments` relationship) | Refused (2 fresh sessions) |
+| `Q4s` | Comments validity control (single run-level `w:sdt` in `word/comments.xml`) | Opened clean |
+
+### Story-part coverage summary (direct run-level pair)
+
+| Story part | Pair probe | Single-SDT control | Direct run-level pair outcome |
+| --- | --- | --- | --- |
+| Main document (`word/document.xml`) | Corpus defect / minimal synthetic | Cured corpus / minimal synthetic / `P0` / `Q0` | **Refused** |
+| Header (`word/header1.xml`) | `P4` | Clean body + `P0` | **Refused** (2 fresh sessions) |
+| Glossary (`word/glossary/document.xml`) | `P5` | `P5b` (opened clean) | **Refused** (2 fresh sessions) |
+| Footer (`word/footer1.xml`) | `Q1` | `Q1s` (opened clean) | **Refused** (2 fresh sessions) |
+| Footnotes (`word/footnotes.xml`) | `Q2` | `Q2s` (opened clean) | **Refused** (2 fresh sessions) |
+| Endnotes (`word/endnotes.xml`) | `Q3` | `Q3s` (opened clean) | **Refused** (2 fresh sessions) |
+| Comments (`word/comments.xml`) | `Q4` | `Q4s` (opened clean) | **Refused** (2 fresh sessions) |
 
 ### Counter-case bounding the rule (#5811 parity record)
 
@@ -623,7 +647,7 @@ The in-repo #5811 repeating-section parity record (`crates/docx/tests/it/nested_
 
 ### Grading and scope
 
-- **Measured (`Error` / `Observed`):** direct run-level nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) where the outer `w:sdt` sits in run-level (inline, inside `w:p`) context, neither control is a repeating-section control, and any enclosing `mc:AlternateContent` branch is definitively selected — measured in the main document, selected `mc:Choice` (`P1`), sole `mc:Fallback` (`P2`), referenced header part (`P4`), and glossary part (`P5`, with single-SDT control `P5b`). Remaining relationship-reachable story parts (footer, footnotes, endnotes, comments) share the story-part scope and have not been individually probed.
+- **Measured (`Error` / `Observed`):** direct run-level nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) where the outer `w:sdt` sits in run-level (inline, inside `w:p`) context, neither control is a repeating-section control, and any enclosing `mc:AlternateContent` branch is definitively selected — measured refused across all seven relationship-reachable story parts (main document corpus/synthetic probes with controls `P0`/`Q0`, header `P4`, glossary `P5` with control `P5b`, footer `Q1` with control `Q1s`, footnotes `Q2` with control `Q2s`, endnotes `Q3` with control `Q3s`, and comments `Q4` with control `Q4s`) and in selected MCE branches (selected `mc:Choice` `P1` and sole `mc:Fallback` `P2`).
 - **Consumed-only scoping guard (local to `STRUCT-SDT-NESTED`):** `STRUCT-SDT-NESTED` only scans story parts that are relationship-reachable (`pkg.reachable`, targeted by a relationship from `_rels/.rels` or transitively from a consumed part's `.rels`), so an orphan header/story part declared only by a `[Content_Types].xml` override with no relationship targeting it produces no finding and no `Fail`. This reachability guard is local to `STRUCT-SDT-NESTED`; the shared story-role classifier's content-type-only fallback (`story_roles` in `crates/validate/src/lib.rs`) is filed separately so other checks are not disturbed in this change.
 - **EXPEDIENT INTERIM (`Warning` / `MsDocumented`, measurement owed):** direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element, non-repeating-section) in a relationship-reachable story part where the outer `w:sdt` is block-level (body, table row, table cell, text box, or glossary `w:docPartBody` shapes). Desktop Word behaviour on non-repeating direct block-level SDT nesting has not yet been measured; measurement is owed before promoting or removing this interim warning.
 - **No finding:** indirect ancestry reached through any intervening element (`w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.), repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, which explicitly break the chain), non-story parts (such as unreferenced `application/xml` payload members), relationship-unreachable orphan parts, and definitively unselected `mc:AlternateContent` branches (confirmed by `P6`).
