@@ -419,12 +419,42 @@ fn assert_version_needed_error(report: &Report, part: &str, header: &str) {
     assert!(finding.message.contains(header));
 }
 
-/// Assert that local-header attribution was withheld as Incomplete for `starting disk {disk}` on `part`.
-fn assert_withheld_starting_disk(report: &Report, part: &str, disk: u32) {
+/// Assert that local-header attribution was withheld as Incomplete with `cause` on `part`.
+fn assert_withheld_local_attribution(report: &Report, part: &str, cause: &str) {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains(cause) && n.contains(part)), "{:?}", report.coverage_notes);
+}
+
+/// Assert that local-header attribution was withheld as Incomplete for `starting disk {disk}` on `part`.
+fn assert_withheld_starting_disk(report: &Report, part: &str, disk: u32) {
     let expected = format!("starting disk {disk}");
-    assert!(report.coverage_notes.iter().any(|n| n.contains(&expected) && n.contains(part)), "{:?}", report.coverage_notes);
+    assert_withheld_local_attribution(report, part, &expected);
+}
+
+/// Append a copy of `want`'s local file record (header + payload) immediately before the central
+/// directory with `version_needed = 0x0314`, leaving the original local header clean and shifting
+/// the central directory and EOCD forward. Returns `(bytes, new_central, replacement_local)`.
+fn duplicate_local_record_with_bad_version(base: &[u8], want: &[u8]) -> (Vec<u8>, usize, usize) {
+    let (central, local, cd_off, _) = zip32_entry_offsets(base, want);
+    assert_eq!(&base[local..local + 4], b"PK\x03\x04");
+    let local_name_len = usize::from(u16::from_le_bytes(base[local + 26..local + 28].try_into().unwrap()));
+    let local_extra_len = usize::from(u16::from_le_bytes(base[local + 28..local + 30].try_into().unwrap()));
+    let comp_size = usize::try_from(u32::from_le_bytes(base[central + 20..central + 24].try_into().unwrap())).unwrap();
+    let record_len = 30 + local_name_len + local_extra_len + comp_size;
+    assert!(local + record_len <= cd_off);
+    let mut copy = base[local..local + record_len].to_vec();
+    copy[4..6].copy_from_slice(&0x0314u16.to_le_bytes());
+
+    let mut out = Vec::with_capacity(base.len() + record_len);
+    out.extend_from_slice(&base[..cd_off]);
+    let replacement_local = out.len();
+    out.extend_from_slice(&copy);
+    let new_cd_off = out.len();
+    out.extend_from_slice(&base[cd_off..]);
+    let new_footer = out.len() - 22;
+    out[new_footer + 16..new_footer + 20].copy_from_slice(&u32::try_from(new_cd_off).unwrap().to_le_bytes());
+    (out, central + record_len, replacement_local)
 }
 
 #[test]
@@ -516,6 +546,97 @@ fn pkg_zip_version_needed_nonzero_footer_disk_labels_archive_footer_disk() {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     assert!(report.coverage_notes.iter().any(|n| n.contains("archive footer disk 1") && !n.contains("starting disk")), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn pkg_zip_version_needed_duplicate_zip64_withholds_local_attribution() {
+    let base = Doc::minimal().build();
+
+    // Closure-2 counterexample regression: fixed disk 0xFFFF, first ZIP64 block resolving disk 0,
+    // second full ZIP64 block naming disk 2 + a replacement offset carrying local 0x0314, disk-0
+    // footer, and clean central version -> must NOT Error; verdict Incomplete with coverage note.
+    let (rebased, central, replacement_local) = duplicate_local_record_with_bad_version(&base, b"word/document.xml");
+    let full_disk2 = zip64_full_extra_payload(&rebased, central, replacement_local, 2);
+    let counterexample = zip32_with_disk_start(rebased, central, u16::MAX);
+    let counterexample = append_central_extra(counterexample, b"word/document.xml", 0x0001, &0u32.to_le_bytes());
+    let counterexample = append_central_extra(counterexample, b"word/document.xml", 0x0001, &full_disk2);
+    let report = validate_bytes(&counterexample);
+    assert_withheld_local_attribution(&report, "word/document.xml", "duplicate ZIP64 extra blocks");
+    assert_eq!(report.coverage_notes.len(), 1, "{:?}", report.coverage_notes);
+
+    // Central-directory 0x0314 Error remains unaffected even when local attribution is withheld.
+    let mut central_bad = counterexample;
+    central_bad[central + 6..central + 8].copy_from_slice(&0x0314u16.to_le_bytes());
+    let central_report = validate_bytes(&central_bad);
+    assert_version_needed_error(&central_report, "word/document.xml", "central");
+    assert!(
+        central_report.coverage_notes.iter().any(|n| n.contains("duplicate ZIP64 extra blocks") && n.contains("word/document.xml")),
+        "{:?}",
+        central_report.coverage_notes
+    );
+
+    // Duplicate-block variants with identical blocks -> also withheld, regardless of fixed fields.
+    let (base_central, base_local, _, _) = zip32_entry_offsets(&base, b"word/document.xml");
+    let mut local_bad = base;
+    local_bad[base_local + 4..base_local + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+
+    let dup_sentinel_disk0 = zip32_with_disk_start(local_bad.clone(), base_central, u16::MAX);
+    let dup_sentinel_disk0 = append_central_extra(dup_sentinel_disk0, b"word/document.xml", 0x0001, &0u32.to_le_bytes());
+    let dup_sentinel_disk0 = append_central_extra(dup_sentinel_disk0, b"word/document.xml", 0x0001, &0u32.to_le_bytes());
+    let dup_sentinel_report = validate_bytes(&dup_sentinel_disk0);
+    assert_withheld_local_attribution(&dup_sentinel_report, "word/document.xml", "duplicate ZIP64 extra blocks");
+
+    let full_disk0 = zip64_full_extra_payload(&local_bad, base_central, base_local, 0);
+    let dup_explicit_disk0 = append_central_extra(local_bad.clone(), b"word/document.xml", 0x0001, &full_disk0);
+    let dup_explicit_disk0 = append_central_extra(dup_explicit_disk0, b"word/document.xml", 0x0001, &full_disk0);
+    let dup_explicit_report = validate_bytes(&dup_explicit_disk0);
+    assert_withheld_local_attribution(&dup_explicit_report, "word/document.xml", "duplicate ZIP64 extra blocks");
+
+    let offset_bytes = u64::try_from(base_local).unwrap().to_le_bytes();
+    let dup_sentinel_offset = zip32_with_local_offset_sentinel(local_bad, base_central);
+    let dup_sentinel_offset = append_central_extra(dup_sentinel_offset, b"word/document.xml", 0x0001, &offset_bytes);
+    let dup_sentinel_offset = append_central_extra(dup_sentinel_offset, b"word/document.xml", 0x0001, &offset_bytes);
+    let dup_offset_report = validate_bytes(&dup_sentinel_offset);
+    assert_withheld_local_attribution(&dup_offset_report, "word/document.xml", "duplicate ZIP64 extra blocks");
+}
+
+#[test]
+fn pkg_zip_version_needed_unresolved_zip64_sentinels_withhold_local_attribution() {
+    let base = Doc::minimal().build();
+    let (central, local, _, _) = zip32_entry_offsets(&base, b"word/document.xml");
+    let mut local_bad = base.clone();
+    local_bad[local + 4..local + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+
+    // Fixed disk 0xFFFF with no ZIP64 block at all -> withheld as unresolved starting disk.
+    let no_zip64 = zip32_with_disk_start(local_bad.clone(), central, u16::MAX);
+    let no_zip64_report = validate_bytes(&no_zip64);
+    assert_withheld_local_attribution(&no_zip64_report, "word/document.xml", "unresolved ZIP64 starting disk");
+
+    // Fixed disk 0xFFFF with a short ZIP64 block (no readable 4-byte disk slot) -> withheld.
+    let short_disk_block = append_central_extra(no_zip64.clone(), b"word/document.xml", 0x0001, &[0u8; 2]);
+    let short_disk_report = validate_bytes(&short_disk_block);
+    assert_withheld_local_attribution(&short_disk_report, "word/document.xml", "unresolved ZIP64 starting disk");
+
+    // Fixed local 0xFFFFFFFF + fixed disk 0xFFFF with an 8-byte ZIP64 block (offset only, no disk slot) -> withheld.
+    let offset_bytes = u64::try_from(local).unwrap().to_le_bytes();
+    let missing_disk_slot = zip32_with_local_offset_sentinel(no_zip64, central);
+    let missing_disk_slot = append_central_extra(missing_disk_slot, b"word/document.xml", 0x0001, &offset_bytes);
+    let missing_disk_report = validate_bytes(&missing_disk_slot);
+    assert_withheld_local_attribution(&missing_disk_report, "word/document.xml", "unresolved ZIP64 starting disk");
+
+    // Single-block sentinel local offset 0xFFFFFFFF with explicit fixed disk 0 -> attributed and Errors.
+    let single_offset = zip32_with_local_offset_sentinel(local_bad, central);
+    let single_offset = append_central_extra(single_offset, b"word/document.xml", 0x0001, &offset_bytes);
+    let single_offset_report = validate_bytes(&single_offset);
+    assert_version_needed_error(&single_offset_report, "word/document.xml", "local");
+
+    // Single full 28-byte ZIP64 block with fixed disk 0 whose local offset disagrees with the
+    // non-sentinel fixed offset -> withheld rather than guessing between the two offsets.
+    let (rebased, rebased_central, replacement_local) = duplicate_local_record_with_bad_version(&base, b"word/document.xml");
+    let disagreeing_block = zip64_full_extra_payload(&rebased, rebased_central, replacement_local, 0);
+    let disagreeing = append_central_extra(rebased, b"word/document.xml", 0x0001, &disagreeing_block);
+    let disagreeing_report = validate_bytes(&disagreeing);
+    assert_withheld_local_attribution(&disagreeing_report, "word/document.xml", "ambiguous or unresolved ZIP64 local offset");
 }
 
 #[test]
