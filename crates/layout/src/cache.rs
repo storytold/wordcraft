@@ -156,6 +156,7 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     doc.settings.major_font.hash(&mut h);
     doc.settings.minor_font.hash(&mut h);
     doc.passthrough.get("wordcraft:theme.fonts").hash(&mut h);
+    doc.passthrough.get("wordcraft:settings.orig").hash(&mut h);
     // The compatibility mode changes paragraph layout too (widow control in table cells).
     doc.settings.compat_mode.hash(&mut h);
     opts.show_hidden.hash(&mut h);
