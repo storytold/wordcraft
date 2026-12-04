@@ -781,7 +781,7 @@ fn record_malformed_version(slot: &mut Option<(usize, &'static str, u16)>, index
 fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY,PKG-ZIP-VERSION-NEEDED";
-        collections: "field.decoded_names*2,field.entries*1,type.HashMap*2,type.HashSet*3,type.Observed*1,type.Vec*1";
+        collections: "field.decoded_names*3,field.entries*1,type.HashMap*2,type.HashSet*3,type.Observed*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -823,6 +823,19 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
                 ),
             );
         }
+    }
+    if let Some((index, count)) = dir.unreadable_local_headers {
+        let name = dir.decoded_names.get(index).map_or("an entry", String::as_str);
+        if count == 1 {
+            acc.note(format!(
+                "local ZIP header for {name} could not be read before the central directory; its version needed to extract was not checked"
+            ));
+        } else {
+            acc.note(format!(
+                "local ZIP headers for {count} entries (starting with {name}) could not be read before the central directory; their version needed to extract was not checked"
+            ));
+        }
+        acc.set_incomplete();
     }
     acc.ran("PKG-DUP-ENTRY");
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -1026,6 +1039,9 @@ struct CentralDirectory<'a> {
     decoded_names: Vec<String>,
     /// The first malformed version-needed field, with its decoded-name index and header kind.
     malformed_version: Option<(usize, &'static str, u16)>,
+    /// First entry index and total count of examined entries whose local header could not be read
+    /// completely before the central directory.
+    unreadable_local_headers: Option<(usize, usize)>,
     /// The total raw record count the directory declares.
     total: u64,
     /// True when fewer than `total` records were examined because the entry budget stopped the
@@ -1135,6 +1151,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let mut decoded_names = Vec::with_capacity(examined.min(1 << 16) as usize);
     let mut i = usize::try_from(cd_off).ok()?;
     let mut malformed_version = None;
+    let mut unreadable_local_headers = None;
     for _ in 0..examined {
         if u32_at(bytes, i)? != 0x0201_4B50 {
             return None;
@@ -1150,6 +1167,11 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         record_malformed_version(&mut malformed_version, names.len(), "central", central_version);
         if let Some(local_version) = local_version_needed(bytes, local, cd_off) {
             record_malformed_version(&mut malformed_version, names.len(), "local", local_version);
+        } else {
+            match &mut unreadable_local_headers {
+                Some((_, count)) => *count += 1,
+                None => unreadable_local_headers = Some((names.len(), 1)),
+            }
         }
         // Validate the name metadata against the reader before trusting this directory record.
         decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
@@ -1160,18 +1182,27 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
     let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, malformed_version, total: count, truncated })
+    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, malformed_version, unreadable_local_headers, total: count, truncated })
 }
 
 /// Read a local file header's version-needed field before the reader masks its high byte.
+/// Validates the 30-byte fixed prefix, signature, and declared filename + extra-field lengths
+/// against the bytes available before `directory_start` before trusting the version field.
 fn local_version_needed(bytes: &[u8], offset: u64, directory_start: u64) -> Option<u16> {
     let start = usize::try_from(offset).ok()?;
-    let end = start.checked_add(30)?;
-    if end > usize::try_from(directory_start).ok()? {
+    let dir_start = usize::try_from(directory_start).ok()?;
+    let fixed_end = start.checked_add(30)?;
+    if fixed_end > dir_start {
         return None;
     }
-    let header = bytes.get(start..end)?;
+    let header = bytes.get(start..fixed_end)?;
     if u32_at(header, 0)? != 0x0403_4b50 {
+        return None;
+    }
+    let name_len = usize::from(u16_at(header, 26)?);
+    let extra_len = usize::from(u16_at(header, 28)?);
+    let header_end = fixed_end.checked_add(name_len)?.checked_add(extra_len)?;
+    if header_end > dir_start || bytes.get(start..header_end).is_none() {
         return None;
     }
     u16_at(header, 4)

@@ -223,7 +223,14 @@ fn pkg_zip_version_needed_detects_either_header_on_one_entry() {
 
 #[test]
 fn pkg_zip_version_needed_unmeasured_values_above_spec_warn_as_interim() {
-    for (local, central, header) in [(0x0040, 20, "local"), (20, 0x0040, "central"), (0x00ff, 0x00ff, "central"), (0x0100, 20, "local")] {
+    for (local, central, header) in [
+        (0x0040, 20, "local"),
+        (20, 0x0040, "central"),
+        (0x00ff, 0x00ff, "central"),
+        (0x0100, 20, "local"),
+        (0x0313, 20, "local"),
+        (20, 0x0315, "central"),
+    ] {
         let doc = zip_versions(Doc::minimal().build(), |index| if index == 2 { (local, central, 0x0314) } else { (20, 20, 0x0314) });
         let report = validate_bytes(&doc);
         assert_eq!(report.verdict, Verdict::Pass, "interim warning must not fail: {:?}", report.findings);
@@ -251,6 +258,103 @@ fn pkg_zip_version_needed_cure_and_near_misses_preserve_the_report() {
         let report = validate_bytes(&clean);
         assert_eq!(report, expected);
     }
+}
+
+/// Locate a named entry's central and local offsets along with the central-directory offset
+/// in a synthetic ZIP32 fixture.
+fn zip32_entry_offsets(bytes: &[u8], want: &[u8]) -> (usize, usize, usize, usize) {
+    let footer = bytes.len() - 22;
+    assert_eq!(&bytes[footer..footer + 4], b"PK\x05\x06");
+    let count = u16::from_le_bytes(bytes[footer + 10..footer + 12].try_into().unwrap());
+    let cd_off = u32::from_le_bytes(bytes[footer + 16..footer + 20].try_into().unwrap()) as usize;
+    let mut central = cd_off;
+    for _ in 0..usize::from(count) {
+        assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+        let (lengths, _) = bytes[central + 28..central + 34].as_chunks::<2>();
+        let name_len = usize::from(u16::from_le_bytes(lengths[0]));
+        let extra_len = usize::from(u16::from_le_bytes(lengths[1]));
+        let comment_len = usize::from(u16::from_le_bytes(lengths[2]));
+        let name = &bytes[central + 46..central + 46 + name_len];
+        if name == want {
+            let local = u32::from_le_bytes(bytes[central + 42..central + 46].try_into().unwrap()) as usize;
+            return (central, local, cd_off, footer);
+        }
+        central += 46 + name_len + extra_len + comment_len;
+    }
+    panic!("entry {:?} not found", String::from_utf8_lossy(want));
+}
+
+#[test]
+fn pkg_zip_version_needed_unbounded_local_header_is_incomplete_not_error() {
+    let mut d = Doc::minimal();
+    d.add_with_override("word/extra.bin", "application/octet-stream", Vec::new());
+    let mut base = d.build();
+    let (central, local, cd_off, footer) = zip32_entry_offsets(&base, b"word/extra.bin");
+    assert_eq!(&base[local..local + 4], b"PK\x03\x04");
+    // Make word/extra.bin an empty Stored entry so zip::ZipArchive::by_index succeeds even when
+    // declared extra_len crosses into the central directory, proving the local-header probe itself
+    // supplies the Incomplete signal.
+    base[local + 8..local + 10].copy_from_slice(&0u16.to_le_bytes()); // local method = Stored
+    base[local + 14..local + 26].fill(0); // local crc, compressed, uncompressed = 0
+    base[central + 10..central + 12].copy_from_slice(&0u16.to_le_bytes()); // central method = Stored
+    base[central + 16..central + 28].fill(0); // central crc, compressed, uncompressed = 0
+    let body_start = local + 30 + b"word/extra.bin".len();
+    assert!(body_start <= cd_off);
+
+    // Control: intact local header carrying 0x0314 still Errors.
+    let mut intact = base.clone();
+    intact[local + 4..local + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+    let intact_report = validate_bytes(&intact);
+    assert_eq!(intact_report.verdict, Verdict::Fail);
+    let finding = assert_finding(&intact_report, "PKG-ZIP-VERSION-NEEDED", Some("word/extra.bin"));
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(finding.evidence, Evidence::Observed);
+
+    // Fixture 1: truncated local header (< 30 bytes before CD) carrying 0x0314 in its fixed prefix.
+    let mut truncated = Vec::new();
+    truncated.extend_from_slice(&base[..local]);
+    truncated.extend_from_slice(b"PK\x03\x04");
+    truncated.extend_from_slice(&0x0314u16.to_le_bytes());
+    truncated.extend_from_slice(&[0u8; 4]);
+    let new_cd_off = u32::try_from(truncated.len()).unwrap();
+    truncated.extend_from_slice(&base[cd_off..]);
+    let new_footer = truncated.len() - 22;
+    truncated[new_footer + 16..new_footer + 20].copy_from_slice(&new_cd_off.to_le_bytes());
+    let trunc_report = validate_bytes(&truncated);
+    assert_eq!(trunc_report.verdict, Verdict::Incomplete, "{trunc_report:?}");
+    assert!(trunc_report.findings.is_empty(), "{:?}", trunc_report.findings);
+    assert!(
+        trunc_report.coverage_notes.iter().any(|n| n.contains("local ZIP header") && n.contains("word/extra.bin")),
+        "{:?}",
+        trunc_report.coverage_notes
+    );
+
+    // Fixture 2: declared extra-field length crosses into the central directory (0-byte stored entry,
+    // so zip::ZipArchive::by_index still succeeds and only the local-header probe catches the crossing).
+    let mut crossing_extra = intact.clone();
+    crossing_extra[local + 28..local + 30].copy_from_slice(&16u16.to_le_bytes());
+    assert!(body_start + 16 > cd_off && body_start + 16 <= footer);
+    let extra_report = validate_bytes(&crossing_extra);
+    assert_eq!(extra_report.verdict, Verdict::Incomplete, "{extra_report:?}");
+    assert!(extra_report.findings.is_empty(), "{:?}", extra_report.findings);
+    assert_eq!(extra_report.coverage_notes.len(), 1, "{:?}", extra_report.coverage_notes);
+    assert!(
+        extra_report.coverage_notes[0].contains("local ZIP header") && extra_report.coverage_notes[0].contains("word/extra.bin"),
+        "{:?}",
+        extra_report.coverage_notes
+    );
+
+    // Fixture 3: declared filename length crosses into the central directory.
+    let mut crossing_name = intact;
+    crossing_name[local + 26..local + 28].copy_from_slice(&30u16.to_le_bytes());
+    let name_report = validate_bytes(&crossing_name);
+    assert_eq!(name_report.verdict, Verdict::Incomplete, "{name_report:?}");
+    assert!(name_report.findings.is_empty(), "{:?}", name_report.findings);
+    assert!(
+        name_report.coverage_notes.iter().any(|n| n.contains("local ZIP header") && n.contains("word/extra.bin")),
+        "{:?}",
+        name_report.coverage_notes
+    );
 }
 
 #[test]
