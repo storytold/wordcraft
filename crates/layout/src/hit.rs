@@ -1025,6 +1025,12 @@ impl DocLayout {
             let here = para.x_of(li, pos.off)?;
             let mut best: Option<(usize, f32)> = None;
             for (off, x) in para.line_carets(li) {
+                // Omitted runs retain byte offsets as zero-width markers. Keep their
+                // visible edges as candidates without placing the caret inside a run.
+                let span = para.left_out.partition_point(|range| range.end <= off);
+                if para.left_out.get(span).is_some_and(|range| range.start < off) {
+                    continue;
+                }
                 let Some(x) = x else { continue };
                 let ahead = if left { x < here - 0.01 } else { x > here + 0.01 };
                 let d = (x - here).abs();

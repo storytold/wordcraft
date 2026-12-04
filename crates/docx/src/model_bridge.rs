@@ -248,6 +248,20 @@ fn glossary_value_from_shared(
     })
 }
 
+fn note_separators_from_shared(
+    source: craft_wordmodel::NoteSeparators,
+    prefix: &str,
+    ctx: &mut ReadCtx<'_>,
+) -> Result<wordcraft_doc::NoteSeparators, DocxError> {
+    let craft_wordmodel::NoteSeparators { separator, continuation_separator, continuation_notice } = source;
+    let mut blocks = |slot: &str, b: Option<craft_wordmodel::Blocks>| b.map(|b| blocks_from_shared(b, &format!("{prefix}:{slot}"), ctx)).transpose();
+    Ok(wordcraft_doc::NoteSeparators {
+        separator: blocks("sep", separator)?,
+        continuation_separator: blocks("csep", continuation_separator)?,
+        continuation_notice: blocks("cnot", continuation_notice)?,
+    })
+}
+
 fn missing_pictures_from_shared(source: craft_wordmodel::MissingPictures) -> Result<wordcraft_doc::MissingPictures, DocxError> {
     let mut target = wordcraft_doc::MissingPictures::default();
     target.truncated = source.truncated;
@@ -362,8 +376,8 @@ pub fn from_shared_model(mut source: craft_wordmodel::Document) -> Result<wordcr
     document.core = convert(core)?;
     document.sources = convert(sources)?;
     document.custom_props = convert(custom_props)?;
-    document.footnote_separators = convert(footnote_separators)?;
-    document.endnote_separators = convert(endnote_separators)?;
+    document.footnote_separators = note_separators_from_shared(footnote_separators, "fnsep", &mut ctx)?;
+    document.endnote_separators = note_separators_from_shared(endnote_separators, "ensep", &mut ctx)?;
     document.media = media;
     document.passthrough = passthrough;
     document.glossary =
