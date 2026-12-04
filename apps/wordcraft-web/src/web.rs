@@ -19,8 +19,8 @@ use craft::window::system::NoWindows;
 use wasm_bindgen::JsCast as _;
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::prefs::Prefs;
-use wordcraft_ui_egui::{Services, WordApp};
 use wordcraft_ui_egui::{HostRequest, Services, WordApp};
+use wordcraft_ui_egui::{Services, WordApp};
 mod font_store;
 mod live_io;
 const CANVAS_ID: &str = "wordcraft_canvas";
@@ -60,7 +60,8 @@ pub fn start() {
         } else {
             let dirty = dirty.clone();
             Box::new(move || dirty.get())
-        };        let mut options = eframe::WebOptions::default();
+        };
+        let mut options = eframe::WebOptions::default();
         if query().contains("webgl")
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
         {
@@ -166,7 +167,8 @@ pub fn start() {
                     }
                     // No document to show: start on File › Home, as the desktop app does (#766). A
                     // live document arrives from the room instead.
-                    if !sample && live.is_none() {                        app.start_screen();
+                    if !sample && live.is_none() {
+                        app.start_screen();
                     }
                     // The host's name for the user signs this visit's work, but isn't stored as the
                     // browser's own preference, which a visit outside the host would restore.
@@ -178,7 +180,8 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-Ok(Box::new(WebShell { app, sender, messages, settings, author, live }))                }),
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, live }))
+                }),
             )
             .await;
         // Ready only once the runner is up: starting can still fail after the app is made.
@@ -282,7 +285,7 @@ impl LiveShell {
         // but still in the browser's buffer.
         self.unsent.set(live.has_unsent() || self.io.events.has_unsent() || self.io.buffered());
     }
-}}
+}
 
 /// The clipboard's copy path: eframe's own text copy is the browser's only write.
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
@@ -527,7 +530,8 @@ fn guard_unload(dirty: Box<dyn Fn() -> bool>, files: Arc<BrowserFiles>) -> Resul
     let window = web_sys::window().ok_or("no window")?;
     let on_unload = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(move |e: web_sys::BeforeUnloadEvent| {
         // A save still in the browser's picker hasn't written anything yet.
-        if dirty() || files.pending_pick().is_some() {            e.prevent_default();
+        if dirty() || files.pending_pick().is_some() {
+            e.prevent_default();
             // Older browsers ask only when `returnValue` is set.
             e.set_return_value("unsaved changes");
         }
