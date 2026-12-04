@@ -281,7 +281,9 @@ pub(crate) fn shapes(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         .select(SelectMode::None)
         .activate(ActivateOn::Click)
         .card_columns(SHAPE_COLUMNS)
-        .content_cells()
+        // about 33 pt cells, as before the port (#7828): a medium thumbnail at 1.2x.
+        .thumb_size(ThumbSize::Medium)
+        .zoom(GridZoom::Fixed(1.2))
         // Every shape shows, as in production; the menu's body is the one scroll.
         .natural_height(true)
         .caption(CaptionPlace::None)

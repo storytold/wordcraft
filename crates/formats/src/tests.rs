@@ -338,6 +338,74 @@ fn a_format_that_cannot_be_read_is_an_error_not_a_blank_document() {
     assert!(e.contains("RTF"), "{e}");
 }
 
+/// Every HTML, Markdown, LaTeX, RTF and MHT importer and exporter propagates `to_shared` /
+/// `from_shared` errors instead of falling back to an empty document or empty string.
+#[test]
+fn shared_conversion_errors_propagate_through_all_formats_without_empty_fallback() {
+    let doc = sample();
+    let page = wordcraft_doc::SectionProps::default();
+    let mht_bytes = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>hello</p>\r\n--b--\r\n";
+    let msg = "simulated shared conversion failure";
+    let assert_err = |res: Result<String, String>, label: &str| {
+        let e = res.unwrap_err();
+        assert!(e.contains(msg), "{label}: {e}");
+    };
+
+    crate::with_shared_conversion_error(msg, || {
+        assert_err(crate::html::import("<p>hello</p>").map(|_| String::new()), "html::import");
+        assert_err(crate::html::import_page("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_page");
+        assert_err(crate::html::import_with("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_with");
+        assert_err(crate::html::import_on("<p>hello</p>", &|_| None, &page).map(|_| String::new()), "html::import_on (section)");
+        assert_err(crate::html::export(&doc), "html::export");
+        assert_err(crate::html::export_fragment(&doc), "html::export_fragment");
+
+        assert_err(crate::markdown::import("hello").map(|_| String::new()), "markdown::import");
+        assert_err(crate::markdown::import_on("hello", &page).map(|_| String::new()), "markdown::import_on (section)");
+        assert_err(crate::markdown::import_on_with_lines("hello", &page).map(|_| String::new()), "markdown::import_on_with_lines (section)");
+        assert_err(crate::markdown::export(&doc), "markdown::export");
+
+        assert_err(crate::latex::import(b"hello").map(|_| String::new()), "latex::import");
+        assert_err(crate::latex::import_on(b"hello", &page).map(|_| String::new()), "latex::import_on");
+        assert_err(crate::latex::export(&doc), "latex::export");
+
+        assert_err(crate::rtf::import(br"{\rtf1 hello}").map(|_| String::new()), "rtf::import");
+        assert_err(crate::rtf::export(&doc), "rtf::export");
+
+        assert_err(crate::mht::import(mht_bytes).map(|_| String::new()), "mht::import (section)");
+        assert_err(crate::mht::import_on(mht_bytes, &page).map(|_| String::new()), "mht::import_on (section)");
+
+        for (ext, bytes) in [("html", b"<p>hello</p>" as &[u8]), ("md", b"hello"), ("tex", b"hello"), ("rtf", br"{\rtf1 hello}"), ("mht", mht_bytes)]
+        {
+            assert_err(import(ext, bytes).unwrap().map(|_| String::new()), &format!("import({ext})"));
+            assert_err(crate::import_on(ext, bytes, &page).unwrap().map(|_| String::new()), &format!("import_on({ext})"));
+        }
+        for ext in ["html", "md", "tex", "rtf"] {
+            assert_err(export(ext, &doc).unwrap().map(|_| String::new()), &format!("export({ext})"));
+            assert_err(
+                crate::export_with(ext, &doc, &crate::ExportOptions { comments: true }).unwrap().map(|_| String::new()),
+                &format!("export_with({ext})"),
+            );
+        }
+    });
+
+    // For `import_on` helpers that first convert `page` via `shared_section`, also verify that
+    // a `from_shared` failure after `shared_section` succeeds still propagates as an error.
+    for (label, res) in [
+        (
+            "html::import_on (from_shared)",
+            crate::with_shared_conversion_error_after(1, msg, || crate::html::import_on("<p>hello</p>", &|_| None, &page)),
+        ),
+        ("markdown::import_on (from_shared)", crate::with_shared_conversion_error_after(1, msg, || crate::markdown::import_on("hello", &page))),
+        (
+            "markdown::import_on_with_lines (from_shared)",
+            crate::with_shared_conversion_error_after(1, msg, || crate::markdown::import_on_with_lines("hello", &page).map(|(d, _)| d)),
+        ),
+        ("mht::import_on (from_shared)", crate::with_shared_conversion_error_after(1, msg, || crate::mht::import_on(mht_bytes, &page))),
+    ] {
+        assert_err(res.map(|_| String::new()), label);
+    }
+}
+
 #[test]
 fn odt_round_trip() {
     check_round_trip("odt", true);
@@ -348,6 +416,34 @@ fn odt_round_trip() {
     assert_eq!(back.media.len(), 1, "picture survives");
     assert_eq!(back.core.title, "Sample Title");
     assert_eq!(back.core.creator, "Ada Writer");
+}
+
+#[test]
+fn open_document_import_on_reports_section_conversion_errors() {
+    // Original synthetic ODT, OTT and FODT without a page layout, so they use the supplied paper size.
+    let ns = concat!(
+        r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" "#,
+        r#"xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3""#,
+    );
+    let body = "<office:body><office:text><text:p>Page geometry</text:p></office:text></office:body>";
+    let packaged = |mime: &str| {
+        let content = format!("<office:document-content {ns}>{body}</office:document-content>");
+        let mut zip = craft_zip::Writer::new();
+        zip.add("mimetype", mime.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        zip.add("content.xml", content.as_bytes(), craft_zip::Compression::Stored).unwrap();
+        zip.finish().unwrap()
+    };
+    let flat = format!(r#"<office:document {ns} office:mimetype="{}">{body}</office:document>"#, crate::odt::TEXT_MIME);
+    let cases = [("odt", packaged(crate::odt::TEXT_MIME)), ("ott", packaged(crate::odt::TEMPLATE_MIME)), ("fodt", flat.into_bytes())];
+    let page = wordcraft_doc::SectionProps { page_w: 505.0, page_h: 731.0, ..Default::default() };
+    let message = "OpenDocument page conversion failed";
+    for (ext, bytes) in cases {
+        let open = || crate::import_on(ext, &bytes, &page).unwrap();
+        let doc = open().unwrap();
+        assert_eq!((doc.last_section.page_w, doc.last_section.page_h), (page.page_w, page.page_h), "{ext}");
+        assert_eq!(doc.plain_text(wordcraft_doc::StoryRef::Body), "Page geometry", "{ext}");
+        assert_eq!(crate::with_shared_conversion_error(message, open).unwrap_err(), message, "{ext}");
+    }
 }
 
 /// A flat ODT on A4 with a header and a footer, their bands' minimum heights (`fo:min-height`)
