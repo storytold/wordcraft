@@ -214,10 +214,9 @@ pub fn specs() -> Vec<CommandSpec> {
             sel_result(s)
         })
         .params(r#"{"signer"?: string, "title"?: string}"#),
-        CommandSpec::new("insert.object", "Object", "Insert › Text", |s, v| {
-            let path = p::req_str(v, "path")?;
-            s.run("insert.textFromFile", &json!({"path": path}))
-        })
+        CommandSpec::new("insert.object", "Object", "Insert › Text", crate::cmd::insert::text_from_file)
+        // The same handler directly, not a nested `s.run`: a nested run is a second
+        // undo step of its own, and this must stay one insertion, one undo step.
         .params(r#"{"path": string}"#),
         CommandSpec::new("insert.spreadsheet", "Spreadsheet Table", "Insert › Tables", |s, v| {
             let rows = spreadsheet_rows(v)?;

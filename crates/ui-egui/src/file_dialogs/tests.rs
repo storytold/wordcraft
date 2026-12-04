@@ -1171,3 +1171,77 @@ fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
         assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
     }
 }
+
+/// Insert › Text from File offers a Word document first, then any file.
+#[test]
+fn text_from_file_filter_offers_a_word_document_first() {
+    let filters = open_filters("textFromFile");
+    assert_eq!(filters[0], ("Word document", &["docx"][..]));
+    assert_eq!(filters[1], ("All files", &["*"][..]));
+}
+
+/// Insert › Text from File asks for a document, and the pick inserts at the
+/// selection captured when the picker opened — not where the caret moved to
+/// while it was open.
+#[test]
+fn text_from_file_pick_inserts_at_the_captured_selection() {
+    let dir = scratch("text-from-file-pick");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    let (mut a, shown) = async_app();
+    a.run("text.insert", json!({"text": "Hello world"})).unwrap();
+    let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+    a.session.sel = captured.clone();
+    a.pick_text_from_file();
+    let asked = request(&shown, 0);
+    assert_eq!((asked.kind, asked.purpose.as_str()), (PickKind::Open, "textFromFile"));
+    // The caret moves while the picker is open; the insertion must not follow it.
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
+    answer(&shown, Some(&src.to_string_lossy()));
+    let r = a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(body_text(&a), "HelloINSERTED world", "inserted at the captured caret, not the moved one");
+    assert!(r.get("cancelled").is_none(), "a pick is not a cancel: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling Insert › Text from File leaves the document and the selection
+/// exactly as they were when the picker opened.
+#[test]
+fn text_from_file_cancel_restores_the_captured_selection() {
+    let (mut a, shown) = async_app();
+    a.run("text.insert", json!({ "text": "Hello world" })).unwrap();
+    let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+    a.session.sel = captured.clone();
+    a.pick_text_from_file();
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
+    answer(&shown, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(a.session.sel, captured, "cancel restores the selection");
+    assert_eq!(body_text(&a), "Hello world", "cancel changes nothing");
+}
+
+/// `finish_pick` for Text from File restores the captured selection on cancel
+/// and before inserting on a pick, and drops the pick if the document that
+/// asked for it has since been replaced (#4769).
+#[test]
+fn text_from_file_finish_pick_restores_the_captured_selection() {
+    let dir = scratch("text-from-file-finish-pick");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello world")), Services::default());
+    let document = a.session.document_id();
+    let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
+    let r = a.finish_pick(AfterPick::TextFromFile { document, sel: captured.clone() }, None).unwrap();
+    assert_eq!(r, json!({"cancelled": true}));
+    assert_eq!(a.session.sel, captured, "cancel restores the selection");
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
+    a.finish_pick(AfterPick::TextFromFile { document, sel: captured.clone() }, Some(src.to_string_lossy().into_owned())).unwrap();
+    assert_eq!(body_text(&a), "HelloINSERTED world");
+    // A pick for a document that has since been replaced inserts nothing.
+    a.run("file.new", json!({})).unwrap();
+    let r = a.finish_pick(AfterPick::TextFromFile { document, sel: captured }, Some(src.to_string_lossy().into_owned())).unwrap();
+    assert_eq!(r, json!({"cancelled": true}));
+    assert_eq!(body_text(&a), "", "a stale pick inserts nothing into the new document");
+    let _ = std::fs::remove_dir_all(&dir);
+}

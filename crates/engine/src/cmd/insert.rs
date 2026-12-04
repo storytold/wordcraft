@@ -141,19 +141,25 @@ pub fn specs() -> Vec<CommandSpec> {
                 p.borders = Some(wordcraft_doc::props::Borders { bottom: Some(wordcraft_doc::props::Border::single(1.5)), ..Default::default() })
             })
         }),
-        CommandSpec::new("insert.textFromFile", "Text from File", "Insert › Text › Object", |s, v| {
-            let path = p::req_str(v, "path")?;
-            let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
-            // The file's pictures, lists and styles come along (its own keys and ids mean nothing here).
-            let mut frag = s.doc.adopt(doc);
-            super::paste::unlink_sections(&mut frag.blocks);
-            let at = delete_selection(s)?;
-            let end = s.doc.insert_fragment(&at, &frag)?;
-            s.sel = Selection::caret(end);
-            sel_result(s)
-        })
+        CommandSpec::new("insert.textFromFile", "Text from File", "Insert › Text › Object", text_from_file)
         .params(r#"{"path": string}"#),
     ]
+}
+
+/// Insert another document's text at the caret (Word's Insert › Text from File).
+/// `path` names the file. The whole insertion — read, adopt, replace the
+/// selection, insert — runs in this one handler, so it is one undo step and a
+/// failed read leaves the document untouched.
+pub(crate) fn text_from_file(s: &mut Session, v: &Value) -> CmdResult {
+    let path = p::req_str(v, "path")?;
+    let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
+    // The file's pictures, lists and styles come along (its own keys and ids mean nothing here).
+    let mut frag = s.doc.adopt(doc);
+    super::paste::unlink_sections(&mut frag.blocks);
+    let at = delete_selection(s)?;
+    let end = s.doc.insert_fragment(&at, &frag)?;
+    s.sel = Selection::caret(end);
+    sel_result(s)
 }
 
 #[cfg(test)]
