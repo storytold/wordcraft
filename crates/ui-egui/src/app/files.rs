@@ -285,6 +285,16 @@ impl WordApp {
         if self.raise_closing().is_some() {
             return CloseDecision::Hold;
         }
+        // Nothing is open, so nothing to ask about (also under a windowless root, whose last document window going is
+        // what asks).
+        if self.session.documents().is_empty() {
+            return CloseDecision::Close;
+        }
+        // A windowless root has no window of its own: its close is a quit (the OS quit, or the last document window
+        // going), never one window's close.
+        if self.ctx.as_ref().is_some_and(craft::ui::runtime::windows::windowless_root) {
+            return if self.close_requested() { CloseDecision::Close } else { CloseDecision::Hold };
+        }
         if self.closes_a_window() {
             // The root window's close button closes that window alone (File › Close in it, which asks
             // about unsaved changes first); the framework leaves the root's window open on `Hold`, and
@@ -541,8 +551,26 @@ impl WordApp {
         if let Some(result) = self.raise_closing() {
             return Ok(result);
         }
+        if self.closes_only_its_window("file.close", params) {
+            // `save: true` still writes the document, which stays open in the other windows.
+            if params.get("save").and_then(Value::as_bool) == Some(true)
+                && let Some(pending) = self.save_for_close()?
+            {
+                return Ok(pending);
+            }
+        }
         if self.closes_only_its_window("file.close", params) && self.close_window_only() {
             return Ok(json!({"closed": true, "window": true}));
+        }
+        if params.get("save").and_then(Value::as_bool) == Some(true) {
+            // A comment still being typed refuses before anything is written.
+            if let Some(e) = crate::control::close_refused(self, "file.close", params) {
+                return Err(e.into());
+            }
+            // Automation's `save: true`: write the document, then close it. Never a prompt (spec rule 8).
+            if let Some(pending) = self.save_for_close()? {
+                return Ok(pending);
+            }
         }
         if let Some(e) = crate::control::close_refused(self, "file.close", params) {
             return Err(e.into());
@@ -576,6 +604,24 @@ impl WordApp {
             self.ui.backstage = false;
         }
         Ok(json!({"closed": true}))
+    }
+
+    /// `file.close` with `save: true`: save the shown document if it has unsaved work. `Some` is
+    /// the reply when the save finishes later (the browser's picker). A document with no file
+    /// to write has nowhere to save without asking, so that is an error, not a prompt.
+    fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+        if !self.document_unsaved() {
+            return Ok(None);
+        }
+        if self.session.path.is_none() || self.legacy_word_path() {
+            return Err("the document has no file to save to: use file.saveAs first, or pass {\"force\": true} to discard it".into());
+        }
+        match self.save_for_prompt()? {
+            PromptSave::Saved => Ok(None),
+            // lean: only the browser picker saves later and it has no control channel, so the close is not resumed.
+            PromptSave::Later => Ok(Some(json!({"pending": "save"}))),
+            PromptSave::NotSaved => Err("the document was not saved, so it stays open".into()),
+        }
     }
 
     /// These paths have readers but no writer, so an interactive save needs another format.

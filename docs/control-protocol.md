@@ -116,7 +116,7 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `ui.dialog.set` | `dialog` (an `id` from `ui.inspect`'s `dialogs`, or `"top"`), `field` and `value`, or `fields` (`[{"field", "value"}]`, all or none) | sets the dialog's fields |
 | `ui.dialog.confirm` | `dialog`, `choice?` (which button of a prompt) | answers OK, as the default button does |
 | `ui.dialog.cancel` | `dialog` | closes the dialog, as Escape does |
-| `ui.closeWindow` | — | the root window's close button: unsaved work brings up the Save prompt; the reply's `requested` says whether the close was asked for |
+| `ui.closeWindow` | `window?` | the close button of the window with that key (from `ui.inspect` → `windows`: `current`, `others[].id`), the active window by default: unsaved work brings up the Save prompt in that window; the reply's `requested` says whether the close was asked for (false while a Save prompt is already open: answer it first); errors "no document window is open" when only the windowless root remains |
 | `ui.clipboard` | `text?`, `html?`, `rtf?`, `png?` (base64) | puts those flavours on the clipboard; the reply's `offered` lists them |
 | `ui.replayAt` | `at` (0–1) | holds Ink Replay at that fraction of its length, while Ink Replay is on |
 | `app.quit` | `force?` | quits (see [Closing the document](#closing-the-document)) |
@@ -223,7 +223,8 @@ discard unsaved work is **refused with an error** (the app keeps running and the
 save first (`file.save`), or pass `{"force": true}` to discard the changes and go ahead.
 
 `file.close` closes the shown document, so it is refused while that document has unsaved
-changes; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
+changes (`unsaved changes: pass save or force`); `{"save": true}` writes it first (a document with no
+file yet is an error, never a prompt) and then closes it; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
 command id) is guarded the same way, and only a boolean `true` counts as `force`. A document
 without unsaved changes closes at once (#1268). Closing closes the document and its window, and
 the window focused before it becomes the active one. The last window stays open with no page,
