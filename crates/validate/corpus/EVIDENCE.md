@@ -592,14 +592,65 @@ and unit-qualified coordinate measures are preserved.
 
 ## Element content in text-only containers (`STRUCT-TEXT-CHILD`, #8232)
 
-**Consumers:** Word on Windows (census) and Word for Mac (open-failure class).
-**Observed defect:** A corpus document carrying a namespace-less `<br/>` element
-inside `w:t` (mixed content alongside escaped `&lt;br /&gt;` text and numeric
-character references) is refused by Word on both platforms. Removing the `<br/>`
-element child (folding the tail text back into the `w:t` text while leaving the
-escaped `&lt;br /&gt;` text intact) opens the full document clean.
+**Inclusion criterion:** Measured consumer refusals first; schema content-model
+candidates without consumer measurement are recorded below as measurement owed
+rather than elevated to `Error / Observed` (or added unmeasured).
 
-`STRUCT-TEXT-CHILD` grades element children inside the scanner's text-only
-containers (`w:t`, `w:instrText`, `w:delText`, `a:t`) at `Error` / `Observed`.
-Escaped text inside a text container and sibling run-level elements such as
-`w:br` outside the text container remain clean.
+### Measured defect (`Error / Observed`)
+
+- **Provenance:** falseneg census signature 8, isolated 2026-11-30 / 2026-12-01.
+- **Consumers:** Word for Mac 16.114.4 (open-failure class) and Word for Windows
+  (census refusal).
+- **Observed pair:** In the main document part (`word/document.xml`), a `w:t`
+  element carrying mixed content — escaped `&lt;br /&gt;` text, a namespace-less
+  `<br/>` element child, and trailing text with numeric character references —
+  is refused by Word on both platforms. Removing the `<br/>` element child
+  (folding the tail text back into the `w:t` text while leaving the escaped
+  `&lt;br /&gt;` text intact) opens the full document clean. Repo regression
+  tests use a minimal synthetic pair derived from the census file; corpus files
+  never enter the repository.
+- **Rule grade:** Only an element child of `w:t` in the main document part
+  (identified via `PartRole::is_main`, matching `STRUCT-END-P`) is graded
+  `Error / Observed`. Escaped text inside `w:t` and legal run-level sibling
+  elements such as `w:br` outside `w:t` remain clean.
+
+### Expedient interim scope (`Warning / MsDocumented`, measurement owed)
+
+- **EXPEDIENT INTERIM — measurement owed:** Element children inside
+  `w:instrText`, `w:delText`, and `a:t` in consumed parts, and inside `w:t` in
+  non-main consumed WordprocessingML story parts (headers, footers, footnotes,
+  endnotes, comments, glossary), are graded `Warning / MsDocumented` until each
+  (container, part) pair is measured against Word.
+- **Consumed-part gate:** Findings apply only to parts whose declared content
+  type establishes WordprocessingML or DrawingML consumption (the main document
+  part, WML story parts, and DrawingML text-bearing parts such as charts and
+  diagrams). Unreferenced or opaque payload parts (for example, an unreferenced
+  `application/xml` part carrying a `w:t` payload) produce no finding; a QName
+  alone does not establish that Word consumes the part as WML/DML.
+- **Markup Compatibility:** A direct `mc:AlternateContent` wrapper inside a text
+  container does not fire on the wrapper itself; children in the selected
+  `mc:Choice` or `mc:Fallback` branch are evaluated, unselected branches are
+  skipped, and unresolved branch selection withholds `Error` (while the interim
+  `Warning` path may still fire where it otherwise applies). Subtrees discarded
+  by a consumer via `mc:Ignorable` withhold both `Error` and `Warning`.
+
+### Owed content-model candidates (not added)
+
+Under the inclusion criterion (measured first), the following text-only sibling
+containers from the OOXML content models are **not** checked yet and have
+consumer measurement owed:
+
+- `w:delInstrText` (deleted field instruction text, `CT_Text`)
+- `w:fldData` (legacy field data, `CT_Text`)
+- `m:t` (Office Math text run, `CT_Text`)
+- `c:v` (DrawingML chart cached string/numeric value, `ST_Xstring`)
+
+### Known inherited limitation
+
+- **Depth check Start-only mismatch:** `STRUCT-TEXT-CHILD` runs inside the
+  shared XML scanner (`scan_part`), which checks the element nesting depth
+  budget (`state.frames.len() >= acc.limits.depth`) on `Event::Start` only and
+  not on `Event::Empty`. An empty element child at exactly the depth limit is
+  therefore still visited rather than stopping at the depth cap. This behaviour
+  is inherited from the shared scanner and is intentionally left untouched here
+  to avoid widening the blast radius across unrelated checks.
