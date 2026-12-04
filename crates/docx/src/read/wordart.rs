@@ -171,7 +171,8 @@ mod tests {
     fn tint_and_shade_modifiers_in_wordart() {
         let theme = THEME_COLORS.to_vec();
         let mut fx = TextEffects::default();
-        let tint_el = el("w14:textFill", "", r#"<w14:solidFill><w14:srgbClr w14:val="000000"><w14:tint w14:val="50000"/></w14:srgbClr></w14:solidFill>"#);
+        let tint_el =
+            el("w14:textFill", "", r#"<w14:solidFill><w14:srgbClr w14:val="000000"><w14:tint w14:val="50000"/></w14:srgbClr></w14:solidFill>"#);
         assert!(read(&tint_el, &theme, &mut fx));
         if let Some(TextFill::Solid { color, .. }) = fx.fill {
             assert!(color.0.abs_diff(128) <= 1 && color.1.abs_diff(128) <= 1 && color.2.abs_diff(128) <= 1);
@@ -180,4 +181,3 @@ mod tests {
         }
     }
 }
-
