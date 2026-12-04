@@ -636,10 +636,10 @@ memory and never derive from the private corpus.
   copy; the report records a coverage note and marks `Incomplete`.
 - Local-header attribution runs only for single-disk disk-0 archives and
   entries whose resolved starting disk (central header `disk_number_start`,
-  including ZIP64 extra-field `0x0001` disk-start when present) is `0`. For any
-  other starting disk, local attribution is withheld while the central copy is
-  still checked on its own. Following `wordcraft-validate`'s existing
-  convention for withheld checks ("suppression without report-level
+  resolved via ZIP64 extra-field `0x0001` when `disk_number_start` is `0xFFFF`)
+  is `0`. For any other starting disk, local attribution is withheld while the
+  central copy is still checked on its own. Following `wordcraft-validate`'s
+  existing convention for withheld checks ("suppression without report-level
   incompleteness would manufacture PASS"), a withheld local attribution always
   records a coverage note and marks `Incomplete` (overridden to `Fail` if the
   central copy or another check produces an `Error`/`Corrupt` finding).

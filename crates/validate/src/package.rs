@@ -947,6 +947,7 @@ fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], di
     let mut compressed = u64::from(u32_at(header, 20)?);
     let mut uncompressed = u64::from(u32_at(header, 24)?);
     let mut disk_start = u32::from(u16_at(header, 34)?);
+    let mut disk_start_sentinel = disk_start == u32::from(u16::MAX);
     let mut method = u16_at(header, 10)?;
     let mut aes = false;
     let mut decoded_comment = None;
@@ -971,10 +972,11 @@ fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], di
                     }
                 }
                 field.get(at..)?;
-                if (len >= 28 || disk_start == u32::from(u16::MAX))
-                    && let Some(next_disk) = u32_at(field, at)
-                {
+                // Per APPNOTE 4.5.3, a ZIP64 disk-start slot applies only when the
+                // fixed central-header disk-start field holds the 0xFFFF sentinel.
+                if disk_start_sentinel && let Some(next_disk) = u32_at(field, at) {
                     disk_start = next_disk;
+                    disk_start_sentinel = false;
                 }
             }
             0x000a => match zip::extra_fields::Ntfs::try_from_reader(&mut Cursor::new(extra.get(offset..)?), len) {
