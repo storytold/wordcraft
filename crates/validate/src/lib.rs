@@ -1579,7 +1579,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.reachable*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1652,7 +1652,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        let mut scanned = scan::scan_part(&e.name, text, role, acc);
+        let mut scanned = scan::scan_part(&e.name, text, role, pkg.reachable.contains(&l), acc);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -8398,7 +8398,7 @@ mod budget_tests {
         xml.push_str("</w:document>");
         let mut acc = Acc::with_limits(Limits { depth: 512, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, true, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", report.findings);
@@ -8410,7 +8410,7 @@ mod budget_tests {
         let xml = format!(r#"<w:document xmlns:w="{}">{}</w:document>"#, NS_W, "<w:p/>".repeat(10_000));
         let mut acc = Acc::with_limits(Limits { events: 1000, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, true, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }
