@@ -2,7 +2,7 @@
 //! paragraphs and tables, apply character/paragraph formatting, copy a range to a fragment and
 //! paste a fragment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -661,6 +661,91 @@ fn remap_media_in(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, map: &B
         }
     }
 }
+
+/// Whether a block holds a shape or a group with one. A text-only shared box keeps its `Arc`
+/// (the paste budget relies on sharing it rather than copying it).
+fn block_has_shape(b: &Block) -> bool {
+    fn object(o: &InlineObject) -> bool {
+        match o {
+            InlineObject::Shape { .. } => true,
+            InlineObject::Group { children, .. } => children.iter().any(|c| object(&c.obj)),
+            _ => false,
+        }
+    }
+    let mut found = false;
+    each_para(b, 0, &mut |p| found |= p.objects.iter().any(object));
+    found
+}
+
+/// Visit every shape in the fragment's blocks (table cells included) and text-box `parts`.
+fn each_shape_in(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, f: &mut dyn FnMut(&mut InlineObject)) {
+    for b in blocks {
+        each_para_mut(b, 0, &mut |p| p.objects.iter_mut().for_each(|o| each_shape_obj_mut(o, f)));
+    }
+    for part in parts.values_mut() {
+        for b in &mut part.blocks {
+            if !block_has_shape(b) {
+                continue;
+            }
+            each_para_mut(Arc::make_mut(b), 0, &mut |p| p.objects.iter_mut().for_each(|o| each_shape_obj_mut(o, f)));
+        }
+    }
+}
+
+/// Walk every group depth with an explicit stack: drawing ids must be unique however deeply a
+/// fragment nests its groups. `MAX_BOX_DEPTH` stays for text-box adoption, not for this walk.
+fn each_shape_obj_mut(o: &mut InlineObject, f: &mut dyn FnMut(&mut InlineObject)) {
+    let mut stack = vec![o];
+    while let Some(obj) = stack.pop() {
+        match obj {
+            InlineObject::Shape { .. } => f(obj),
+            InlineObject::Group { children, .. } => stack.extend(children.iter_mut().map(|c| &mut c.obj)),
+            _ => {}
+        }
+    }
+}
+
+/// Give every shape in the fragment a fresh drawing id, and point its glued connector ends at the
+/// copies. `used` is the destination's in-use set and is updated. Each shape occurrence gets its
+/// own id; connector ends map through the first new id for their old id, and are cleared when the
+/// fragment does not contain that id.
+fn remap_shape_ids(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, used: &mut BTreeSet<u32>) -> Result<()> {
+    let mut first: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut failed = false;
+    each_shape_in(blocks, parts, &mut |o| {
+        let InlineObject::Shape { extra, .. } = o else { return };
+        if extra.id == 0 || failed {
+            return;
+        }
+        let largest = used.iter().next_back().copied();
+        let Some(id) = crate::parts::free_id(largest, used.iter().copied(), 1) else {
+            failed = true;
+            return;
+        };
+        used.insert(id);
+        first.entry(extra.id).or_insert(id);
+        extra.id = id;
+    });
+    if failed {
+        return Err(DocError::Invalid("no free drawing id".into()));
+    }
+    each_shape_in(blocks, parts, &mut |o| {
+        let InlineObject::Shape { extra, .. } = o else { return };
+        for slot in [&mut extra.start, &mut extra.end] {
+            let Some(id) = slot.as_ref().map(|e| e.id) else { continue };
+            match first.get(&id) {
+                Some(new) => {
+                    if let Some(end) = slot.as_mut() {
+                        end.id = *new;
+                    }
+                }
+                None => *slot = None,
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Visit `(index, item)` in forward (`!last`) or reverse (`last`) order, returning the first `Some`.
 fn find_in_slice<T>(slice: &[T], last: bool, mut f: impl FnMut(usize, &T) -> Option<Path>) -> Option<Path> {
     if last { slice.iter().enumerate().rev().find_map(|(i, x)| f(i, x)) } else { slice.iter().enumerate().find_map(|(i, x)| f(i, x)) }
@@ -1702,7 +1787,6 @@ impl Document {
 
     /// Insert a fragment at `pos`; returns the position after the pasted content.
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
         let mut blocks = Vec::with_capacity(frag.blocks.len());
@@ -1719,6 +1803,9 @@ impl Document {
         let table_para = table_style_para(self, pos);
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
+        let mut used = self.shape_ids();
+        remap_shape_ids(&mut blocks, &mut parts, &mut used)?;
+        let media_remap = self.adopt_media(&frag.media);
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();

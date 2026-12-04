@@ -14588,6 +14588,76 @@ fn quick_parts_use_the_documents_building_blocks() {
     assert!(s.run("insert.quickParts", &json!({"insert": "Closing"})).is_err());
 }
 
+/// #8168: a glossary entry with a shape and a glued connector is inserted with fresh drawing ids,
+/// so it does not share an id with a body shape or resolve its connector to the body's shape.
+#[test]
+fn quick_parts_keep_drawing_ids_unique() {
+    use wordcraft_doc::connector::{ConnEnd, ShapeExtra};
+    use wordcraft_doc::para::ShapeKind;
+    use wordcraft_doc::{BuildingBlock, CharProps, InlineObject, Paragraph, para_block};
+
+    let shape = |kind: ShapeKind, extra: ShapeExtra| InlineObject::Shape {
+        kind,
+        w: 10.0,
+        h: 10.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra,
+    };
+    let mut body = Paragraph::new();
+    body.insert_object(0, shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }), &CharProps::default()).unwrap();
+    let mut entry = Paragraph::new();
+    entry.insert_object(0, shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }), &CharProps::default()).unwrap();
+    entry
+        .insert_object(
+            entry.len(),
+            shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }),
+            &CharProps::default(),
+        )
+        .unwrap();
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Body"));
+    *s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap() = body;
+    s.doc.glossary = vec![BuildingBlock {
+        name: "Entry".into(),
+        gallery: wordcraft_doc::QUICK_PARTS_GALLERY.into(),
+        category: "General".into(),
+        blocks: vec![para_block(entry)],
+        ..Default::default()
+    }];
+    run(&mut s, "insert.quickParts", json!({"insert": "Entry", "in": "document"}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Entry", "in": "document"}));
+
+    let mut ids = Vec::new();
+    let mut glued = Vec::new();
+    for b in &s.doc.body {
+        if let Some(p) = b.as_para() {
+            for o in &p.objects {
+                if let InlineObject::Shape { extra, .. } = o {
+                    if extra.id != 0 {
+                        ids.push(extra.id);
+                    }
+                    if let Some(end) = extra.start {
+                        glued.push(end.id);
+                    }
+                }
+            }
+        }
+    }
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "every non-zero drawing id is unique");
+    assert_eq!(glued.len(), 2, "two inserted connectors");
+    assert!(glued.iter().all(|id| ids.contains(id)), "both connectors point at real shapes: {glued:?} in {ids:?}");
+    assert!(!glued.contains(&1), "neither connector points at the destination's shape");
+}
+
 #[test]
 fn toc_collects_cell_headings() {
     use std::sync::Arc;

@@ -702,28 +702,25 @@ impl Document {
         out
     }
 
-    /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
-    ///
-    /// Returns one past the largest in-use shape id across the body, all secondary parts, and
-    /// footnote/endnote separator stories (walking nested groups and tables); if `u32::MAX` is
-    /// already in use, falls back via [`free_id`] to the smallest unused non-zero id (or `0` only
-    /// if every non-zero `u32` id is taken).
-    pub fn next_shape_id(&self) -> u32 {
-        let mut largest: Option<u32> = None;
-        let mut used: Vec<u32> = Vec::new();
-        let mut record = |id: u32| {
-            if id != 0 {
-                largest = largest.max(Some(id));
-                used.push(id);
-            }
-        };
+    /// Every non-zero drawing id in use: the body, all secondary parts, note separators, nested
+    /// groups and tables.
+    pub fn shape_ids(&self) -> std::collections::BTreeSet<u32> {
+        let mut used = std::collections::BTreeSet::new();
         let mut see = |o: &InlineObject| match o {
-            InlineObject::Shape { extra, .. } => record(extra.id),
+            InlineObject::Shape { extra, .. } => {
+                if extra.id != 0 {
+                    used.insert(extra.id);
+                }
+            }
             InlineObject::Group { children, .. } => {
                 let mut todo: Vec<&InlineObject> = children.iter().map(|c| &c.obj).collect();
                 while let Some(obj) = todo.pop() {
                     match obj {
-                        InlineObject::Shape { extra, .. } => record(extra.id),
+                        InlineObject::Shape { extra, .. } => {
+                            if extra.id != 0 {
+                                used.insert(extra.id);
+                            }
+                        }
                         InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
                         _ => {}
                     }
@@ -740,7 +737,16 @@ impl Document {
                 edit::each_para(b, 0, &mut |p| p.objects.iter().for_each(&mut see));
             }
         }
-        free_id(largest, used.into_iter(), 1).unwrap_or(0)
+        used
+    }
+
+    /// A drawing id no shape uses yet (for gluing a connector to a shape that has none).
+    ///
+    /// One past the largest id in [`shape_ids`](Self::shape_ids); if `u32::MAX` is already in use,
+    /// the smallest unused non-zero id (or `0` only if every non-zero `u32` id is taken).
+    pub fn next_shape_id(&self) -> u32 {
+        let used = self.shape_ids();
+        crate::parts::free_id(used.iter().next_back().copied(), used.into_iter(), 1).unwrap_or(0)
     }
 
     /// Change every inline object in every story (paragraphs inside tables too), copying only
