@@ -80,8 +80,6 @@ pub(crate) enum AfterPick {
     /// Hand the picked path to the open dialog (`WordApp::dialog_pick`): Templates and Add-ins,
     /// Organizer (#377).
     ForDialog,
-    /// Put the picked document into the Compare dialog (original or revised, #412).
-    ComparePath { revised: bool },
 }
 
 /// What to do once Save As has written the document.
@@ -553,7 +551,7 @@ impl WordApp {
 
     /// Pick an add-in's `plugin.json` to load (the desktop app; the web can't run add-ins).
     pub(crate) fn pick_addin(&mut self) {
-        let _ = self.ask_file(FileDialogRequest::Open { purpose: "addin".into() }, AfterPick::AddIn);
+        let _ = self.ask_file(with_open_filters(PickRequest::open("addin"), "addin"), AfterPick::AddIn);
     }
 }
 

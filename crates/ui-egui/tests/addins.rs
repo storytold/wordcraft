@@ -317,7 +317,7 @@ fn a_documents_ribbon_buttons_show_on_their_tabs_and_run_their_macros() {
     h.get_by_label("Go").click();
     h.run_steps(4);
     // Macros start disabled: the click says so instead of running.
-    let said = h.state().status_msg.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    let said = h.state().status_text().unwrap_or_default();
     assert!(said.contains("disabled"), "{said}");
     // Developer › Ribbon Buttons (as the Macros window's Add to Ribbon opens it) adds one more,
     // saved in the document.
@@ -460,7 +460,7 @@ fn function_commands_run_in_their_page_and_are_given_up_on_if_they_never_complet
     web.0.lock().unwrap().inbox.push((key.clone(), json!({"event": "functionDone", "call": 2, "error": "no function `writeValue`"}).to_string()));
     h.run_steps(2);
     assert!(h.state().office.calls.is_empty());
-    assert!(h.state().status_msg.as_ref().is_some_and(|(m, _)| m.contains("no function `writeValue`")), "{:?}", h.state().status_msg);
+    assert!(h.state().status_text().is_some_and(|m| m.contains("no function `writeValue`")), "{:?}", h.state().status_text());
     // Ready pages hear of selection changes, once per change.
     let heard = |w: &FakeWeb| w.0.lock().unwrap().calls.iter().filter(|(k, e, _)| *k == key && e == "__craftOfficeEvent").count();
     h.state_mut().run("select.all", json!({})).unwrap();
@@ -475,6 +475,6 @@ fn function_commands_run_in_their_page_and_are_given_up_on_if_they_never_complet
     assert!(h.state().office.calls.is_empty());
     assert!(web.0.lock().unwrap().closed.contains(&key));
     assert!(!h.state().office.ready.contains(&key));
-    assert!(h.state().status_msg.as_ref().is_some_and(|(m, _)| m.contains("Function Test")), "{:?}", h.state().status_msg);
+    assert!(h.state().status_text().is_some_and(|m| m.contains("Function Test")), "{:?}", h.state().status_text());
     wordcraft_plugin::unload(&id);
 }

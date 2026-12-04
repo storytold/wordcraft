@@ -88,6 +88,7 @@ impl Pane {
             Self::RestrictEditing => (PaneEdge::End, 270.0),
             Self::Proofing => (PaneEdge::End, 400.0),
             Self::Comments => (PaneEdge::End, 290.0),
+            Self::Chat => (PaneEdge::End, 300.0),
         }
     }
 
@@ -174,6 +175,7 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
         Pane::AltText => crate::a11y_pane::alt_text(app, ui),
         Pane::FormatShape => crate::format_shape::pane(app, ui),
         Pane::RestrictEditing => crate::restrict_pane::show(app, ui),
+        Pane::Chat => crate::chat_ui::pane(app, ui),
         Pane::Proofing => crate::proofing_pane::show(app, ui),
         Pane::Comments => comments(app, ui),
     }

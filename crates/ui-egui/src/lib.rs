@@ -52,6 +52,7 @@ pub mod ink;
 pub mod keys;
 pub mod keytips;
 pub(crate) mod language_packs;
+mod clock;
 mod local_time;
 pub mod md_source;
 pub mod mini_toolbar;
@@ -73,6 +74,8 @@ pub mod proofing_pane;
 pub mod read_aloud;
 mod restrict_pane;
 pub mod ribbon;
+pub mod ribbon_fit;
+pub mod rtl;
 mod save_types;
 pub mod scroll;
 pub use scroll::ScrollSpeed;
@@ -119,6 +122,7 @@ mod state;
 pub(crate) use app::works_without_document;
 // PLAN: assumed shell-w13 leaves `HostSaveFn` and `Inbox` out of `services` (sh.A14 removes `host_save` and `inbox`).
 pub use app::fonts::ui_fonts;
+pub use clock::now_ms;
 pub use services::{HostRequest, Services};
 pub use state::{AutoSaveBlock, keeps_everything};
 

@@ -705,7 +705,7 @@ impl WordApp {
             "ui.dialog" if s("name") == Some("ribbonButtons") => {
                 let macro_name = s("macro").map(str::to_string);
                 let d = crate::dialogs_developer::buttons_dialog(self, macro_name.as_deref());
-                self.dialog = Some(office_dialog::OfficeDialog::Developer(Box::new(d)));
+                self.dialog = Some(crate::office_dialog::OfficeDialog::Developer(d));
                 json!({"dialog": "ribbonButtons"})
             }
             "ui.dialog" => {
