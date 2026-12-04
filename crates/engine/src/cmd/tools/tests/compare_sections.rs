@@ -3280,3 +3280,78 @@ fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept
     assert_part_live(&rej_own, rej_own.sections()[1].1.headers.default.unwrap(), "Header B", "own-rej-b");
     assert_part_live(&rej_own, rej_own.last_section.headers.default.unwrap(), "Header X", "own-rej-c");
 }
+
+/// #6276 CR5 finding 3 (thread 4794573123): the inherited-slot first-survivor check in
+/// `mark_deleted_section_parts` must run in O(1) per survivor via precomputed survivor prefix
+/// counts rather than rescanning the deleted prefix per survivor (which reaches ~150M flag checks
+/// at 10k sections x 6 slots), while preserving exact first-survivor semantics.
+#[test]
+fn inherited_slot_first_survivor_check_avoids_quadratic_prefix_rescan_at_10k_sections() {
+    const TOTAL_ORIG: usize = 10_000;
+    const DELETED_PREFIX: usize = 5_000;
+    const SURVIVORS: usize = TOTAL_ORIG - DELETED_PREFIX;
+
+    let mut orig = Document::new();
+    let h0 = add_hf(&mut orig, false, "H0");
+    let h1 = add_hf(&mut orig, false, "H1");
+    let h2 = add_hf(&mut orig, false, "H2");
+    let f0 = add_hf(&mut orig, true, "F0");
+    let f1 = add_hf(&mut orig, true, "F1");
+    let f2 = add_hf(&mut orig, true, "F2");
+    let all_six = SectionProps {
+        headers: HeaderSet { default: Some(h0), first: Some(h1), even: Some(h2) },
+        footers: HeaderSet { default: Some(f0), first: Some(f1), even: Some(f2) },
+        ..Default::default()
+    };
+
+    orig.body = Vec::with_capacity(TOTAL_ORIG);
+    orig.body.push(break_para(all_six));
+    for _ in 1..TOTAL_ORIG - 1 {
+        orig.body.push(break_para(SectionProps::default()));
+    }
+    orig.body.push(text_para("End"));
+
+    // Revised keeps sections 5000..10000:
+    // - rev 0 (matched to orig 5000, the FIRST survivor after deleted owner 0) makes all 6 slots
+    //   explicit with matching content -> must reuse deleted owner 0's parts (0 gained slots).
+    // - rev 1 (matched to orig 5001, a LATER survivor) makes default header explicit with matching
+    //   content -> NOT first survivor after owner 0, so it must produce a GainedSlot.
+    // - rev 2..SURVIVORS inherit all 6 slots.
+    let mut rev = Document::new();
+    let rh0 = add_hf(&mut rev, false, "H0");
+    let rh1 = add_hf(&mut rev, false, "H1");
+    let rh2 = add_hf(&mut rev, false, "H2");
+    let rf0 = add_hf(&mut rev, true, "F0");
+    let rf1 = add_hf(&mut rev, true, "F1");
+    let rf2 = add_hf(&mut rev, true, "F2");
+    let rev_all_six = SectionProps {
+        headers: HeaderSet { default: Some(rh0), first: Some(rh1), even: Some(rh2) },
+        footers: HeaderSet { default: Some(rf0), first: Some(rf1), even: Some(rf2) },
+        ..Default::default()
+    };
+
+    rev.body = Vec::with_capacity(SURVIVORS);
+    rev.body.push(break_para(rev_all_six));
+    rev.body.push(break_para(SectionProps { headers: HeaderSet { default: Some(rh0), ..Default::default() }, ..Default::default() }));
+    for _ in 2..SURVIVORS - 1 {
+        rev.body.push(break_para(SectionProps::default()));
+    }
+    rev.body.push(text_para("End"));
+
+    let surviving: Vec<(usize, usize)> = (0..SURVIVORS).map(|v| (DELETED_PREFIX + v, v)).collect();
+    let stats = compare::test_mark_deleted_section_parts_stats(&orig, &rev, &surviving, false);
+
+    // Exact first-survivor semantics: rev 0 reuses owner 0's 6 parts (no gained slots); rev 1 is
+    // not the first survivor after owner 0 so its explicit default header is a gained slot.
+    assert_eq!(stats.gained_orig_rev_slot, vec![(Some(DELETED_PREFIX + 1), 1, 0)], "first-survivor semantics preserved");
+    assert_eq!(stats.gained_count, 1);
+
+    // Work must be linear in sections + inherited slot checks, not O(deleted_prefix * survivors).
+    let linear_bound = TOTAL_ORIG + SURVIVORS * 6;
+    assert!(
+        stats.flag_checks <= linear_bound,
+        "inherited-slot first-survivor check must be O(N), not quadratic: got {} checks (bound {})",
+        stats.flag_checks,
+        linear_bound
+    );
+}

@@ -2111,6 +2111,56 @@ fn mark_deleted_section_parts(
     del: u32,
     plain_revised: bool,
 ) -> (Vec<GainedSlot>, [bool; 6]) {
+    #[cfg(test)]
+    let mut flag_checks = 0usize;
+    mark_deleted_section_parts_inner(
+        doc,
+        (orig_secs, rev_secs),
+        (surviving, is_surviving),
+        (orig_breaks, live_breaks),
+        del,
+        plain_revised,
+        #[cfg(test)]
+        &mut flag_checks,
+    )
+}
+
+/// Returns whether no surviving section lies strictly between `owner_u` and `u`
+/// (`is_surviving[(owner_u + 1)..u]` has no `true` entries), in O(1) using cumulative survivor
+/// counts (`survivor_prefix[i]` = number of survivors in `is_surviving[..i]`).
+fn is_first_survivor_after_owner(survivor_prefix: &[usize], owner_u: usize, u: usize) -> bool {
+    let start = owner_u.saturating_add(1);
+    if start >= u {
+        return true;
+    }
+    match (survivor_prefix.get(start), survivor_prefix.get(u)) {
+        (Some(&before_start), Some(&before_u)) => before_u == before_start,
+        _ => true,
+    }
+}
+
+fn mark_deleted_section_parts_inner(
+    doc: &mut Document,
+    (orig_secs, rev_secs): (&[SectionInfo], &[SectionInfo]),
+    (surviving, is_surviving): (&[(usize, usize)], &[bool]),
+    (orig_breaks, live_breaks): (&[Option<BreakPos>], &[usize]),
+    del: u32,
+    plain_revised: bool,
+    #[cfg(test)] flag_checks: &mut usize,
+) -> (Vec<GainedSlot>, [bool; 6]) {
+    let mut survivor_prefix = Vec::with_capacity(is_surviving.len().saturating_add(1));
+    survivor_prefix.push(0usize);
+    let mut survivor_count = 0usize;
+    for &s in is_surviving {
+        #[cfg(test)]
+        {
+            *flag_checks = flag_checks.saturating_add(1);
+        }
+        if s {
+            survivor_count = survivor_count.saturating_add(1);
+        }
+        survivor_prefix.push(survivor_count);
+    }
     let mut surviving_parts: BTreeSet<u32> = BTreeSet::new();
     let mut gained_slots: Vec<GainedSlot> = Vec::new();
     let mut matched_rev = vec![false; rev_secs.len()];
@@ -2133,30 +2183,36 @@ fn mark_deleted_section_parts(
                 // inserted break) sits between `owner_u` and `v`, this section explicitly owns
                 // that slot in `revised`, and it matches in content and formatting.
                 let owner_survived = is_surviving.get(owner_u).copied().unwrap_or(false);
-                let first_survivor_after_owner = !is_surviving.get(owner_u.saturating_add(1)..u).is_some_and(|slice| slice.iter().any(|&s| s));
-                let owner_merges_into_v = if live_breaks.len().saturating_add(1) != rev_secs.len() {
-                    true
-                } else if let Some(owner_brk) = orig_breaks.get(owner_u).copied().flatten() {
-                    let after_prev = v == 0 || live_breaks.get(v - 1).is_some_and(|&prev| owner_brk.out_idx > prev);
-                    let before_cur = live_breaks.get(v).is_none_or(|&cur| owner_brk.out_idx < cur);
-                    after_prev && before_cur
-                } else {
-                    false
-                };
-                let rev_explicit = rev_own.get(slot).copied().flatten().is_some();
-                let keep_from_deleted_owner = if plain_revised {
-                    first_survivor_after_owner && owner_merges_into_v
-                } else {
-                    first_survivor_after_owner && owner_merges_into_v && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot)
-                };
                 if owner_survived {
                     surviving_parts.insert(id);
                     false
-                } else if keep_from_deleted_owner {
-                    surviving_parts.insert(id);
-                    true
                 } else {
-                    false
+                    #[cfg(test)]
+                    {
+                        *flag_checks = flag_checks.saturating_add(1);
+                    }
+                    let first_survivor_after_owner = is_first_survivor_after_owner(&survivor_prefix, owner_u, u);
+                    let owner_merges_into_v = if live_breaks.len().saturating_add(1) != rev_secs.len() {
+                        true
+                    } else if let Some(owner_brk) = orig_breaks.get(owner_u).copied().flatten() {
+                        let after_prev = v == 0 || live_breaks.get(v - 1).is_some_and(|&prev| owner_brk.out_idx > prev);
+                        let before_cur = live_breaks.get(v).is_none_or(|&cur| owner_brk.out_idx < cur);
+                        after_prev && before_cur
+                    } else {
+                        false
+                    };
+                    let rev_explicit = rev_own.get(slot).copied().flatten().is_some();
+                    let keep_from_deleted_owner = if plain_revised {
+                        first_survivor_after_owner && owner_merges_into_v
+                    } else {
+                        first_survivor_after_owner && owner_merges_into_v && rev_explicit && o.eff_sig.get(slot) == r.eff_sig.get(slot)
+                    };
+                    if keep_from_deleted_owner {
+                        surviving_parts.insert(id);
+                        true
+                    } else {
+                        false
+                    }
                 }
             } else {
                 false
@@ -2215,6 +2271,63 @@ fn mark_deleted_section_parts(
         }
     }
     (gained_slots, removed_final_slots)
+}
+
+#[cfg(test)]
+pub(super) struct MarkDeletedSectionPartsStats {
+    pub gained_count: usize,
+    pub gained_orig_rev_slot: Vec<(Option<usize>, usize, usize)>,
+    pub flag_checks: usize,
+}
+
+#[cfg(test)]
+pub(super) fn test_mark_deleted_section_parts_stats(
+    orig: &Document,
+    rev: &Document,
+    surviving: &[(usize, usize)],
+    plain_revised: bool,
+) -> MarkDeletedSectionPartsStats {
+    let opts = CompareOptions { case: true, white_space: true, formatting: true, characters: false };
+    let mut interner = HfSigInterner::default();
+    let orig_secs = collect_section_info(
+        &orig.body,
+        &orig.last_section,
+        &orig.parts,
+        HfMediaLookup::orig(&orig.media),
+        &opts,
+        (!plain_revised).then_some(&mut interner),
+    );
+    let rev_secs = collect_section_info(
+        &rev.body,
+        &rev.last_section,
+        &rev.parts,
+        HfMediaLookup::rev(&rev.media, None, None),
+        &opts,
+        (!plain_revised).then_some(&mut interner),
+    );
+    let mut is_surviving = vec![false; orig_secs.len()];
+    for &(u, _) in surviving {
+        if let Some(flag) = is_surviving.get_mut(u) {
+            *flag = true;
+        }
+    }
+    let orig_breaks: Vec<Option<BreakPos>> =
+        orig_secs.iter().map(|s| s.break_block.map(|idx| BreakPos { out_idx: idx, gap: 0, is_empty: true })).collect();
+    let live_breaks: Vec<usize> =
+        surviving.iter().take(rev_secs.len().saturating_sub(1)).filter_map(|&(u, _)| orig_secs.get(u)?.break_block).collect();
+    let mut doc = orig.clone();
+    let mut flag_checks = 0usize;
+    let (gained, _) = mark_deleted_section_parts_inner(
+        &mut doc,
+        (&orig_secs, &rev_secs),
+        (surviving, &is_surviving),
+        (&orig_breaks, &live_breaks),
+        0,
+        plain_revised,
+        &mut flag_checks,
+    );
+    let gained_orig_rev_slot = gained.iter().map(|g| (g.orig_u, g.rev_v, g.slot)).collect();
+    MarkDeletedSectionPartsStats { gained_count: gained.len(), gained_orig_rev_slot, flag_checks }
 }
 
 /// Resolves the carrier in `out` (or `doc.last_section`) for a gained slot.
