@@ -60,18 +60,10 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         .map(|cg| cg.gaps.iter().map(|&(l, r)| if rtl { (col_end - r, col_end - l) } else { (l - col_x, r - col_x) }).collect())
         .unwrap_or_default();
 
-    let row_cells = caret_row(app, layout, pi);
-    let borders_page: Vec<f32> =
-        row_cells.first().map(|f| std::iter::once(f.x).chain(row_cells.iter().map(|b| b.right())).collect()).unwrap_or_default();
-    // While a column marker is dragged the markers show where the preview puts their borders (the ruler draws them
-    // where it is told), so the grabbed marker follows the pointer and the ones right of it move along.
+    let row = crate::table_resize::ruler_row(app, layout, pi);
+    // Both the ruler markers and Alt widths use the preview of the caret row's actual grid lines.
     let mods = crate::table_resize::mods_now(ui.ctx());
-    let borders: Vec<f32> = borders_page
-        .iter()
-        .enumerate()
-        .map(|(line, &x)| to_start(app.canvas.table_resize.as_ref().and_then(|d| d.ruler_line_x(mods, line)).unwrap_or(x)))
-        .collect();
-    let row_y = row_cells.first().map_or(0.0, |b| b.y + b.h / 2.0);
+    let borders: Vec<f32> = row.as_ref().map(|r| r.positions(app, pi, mods).into_iter().map(to_start).collect()).unwrap_or_default();
     let bottoms = row_bottoms(app, layout, pi);
     let rows: Vec<f32> = bottoms.iter().map(|(_, b)| b.bottom()).collect();
     // A section whose columns `column_drag` refuses shows its gaps without grips.
@@ -100,6 +92,18 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         .gutter(f64::from(sect.gutter))
         .mirrored_even(mirrored)
         .show_at(ui, canvas_rect);
+
+    if crate::table_resize::measuring(app, ui.ctx(), pi) {
+        let bar = output.ruler.edit.response.rect;
+        let painter = ui.painter_at(bar);
+        let t = ui.visuals();
+        for (mid, w) in crate::table_resize::widths(app, ui.ctx(), layout, pi) {
+            let at = egui::pos2(placed.rect.min.x + mid * placed.scale as f32, bar.center().y);
+            let text = painter.layout_no_wrap(app.session.format_length(w), egui::FontId::proportional(9.5), t.text_color());
+            painter.rect_filled(egui::Rect::from_center_size(at, text.size() + egui::vec2(4.0, 0.0)), 1.0, t.window_fill());
+            painter.galley(at - text.size() / 2.0, text, t.text_color());
+        }
+    }
 
     if let Some(k) = output.ruler.kind {
         app.canvas.tab_kind = doc_align(k);
@@ -146,10 +150,13 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         }
     }
 
-    if let Some(d) = output.ruler.column {
-        let at = borders_page.get(d.border.index).map(|&x| (x, row_y));
-        let to = (to_page(d.border.position), row_y);
-        table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge: Edge::Column(d.border.index), at, to, mods: d.mods });
+    if let Some(d) = output.ruler.column
+        && let Some(row) = &row
+        && let Some(&(line, x)) = row.borders.get(d.border.index)
+    {
+        let at = Some((x, row.y));
+        let to = (to_page(d.border.position), row.y);
+        table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge: Edge::Column(line), at, to, mods: d.mods });
     }
     if let Some(d) = output.row {
         let at = bottoms.get(d.index).map(|(_, b)| (b.x + b.w / 2.0, b.bottom()));
@@ -367,14 +374,6 @@ pub(crate) fn text_area(app: &WordApp, layout: &DocLayout, page: usize) -> Optio
     let m = wordcraft_layout::cell_margins(&app.session.doc, app.session.doc.table(story, &tp)?, r, c);
     let (left, right) = (m[1].max(0.0), m[3].max(0.0));
     Some((b.x + left, (b.w - left - right).max(0.0)))
-}
-
-/// The caret row's cells on `page`, left to right.
-fn caret_row(app: &WordApp, layout: &DocLayout, page: usize) -> Vec<wordcraft_geom::Rect> {
-    let Some((_, r, _)) = app.session.sel.focus.path.cell() else { return Vec::new() };
-    let mut row: Vec<wordcraft_geom::Rect> = cells(app, layout, page).into_iter().filter(|(row, ..)| *row == r).map(|(.., b)| b).collect();
-    row.sort_by(|a, b| a.x.total_cmp(&b.x));
-    row
 }
 
 /// Each row of the caret's table on `page` with the cell its bottom is taken from: its shortest box, as a vertically

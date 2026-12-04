@@ -703,6 +703,20 @@ fn accept_and_reject_can_move_to_the_next_change() {
     }
 }
 
+#[test]
+fn review_shortcut_commands_resolve_and_select_the_next_change_without_parameters() {
+    for (command, accept) in [("review.acceptAndNext", true), ("review.rejectAndNext", false)] {
+        let mut s = three_changes();
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run(command, &serde_json::Value::Null).unwrap();
+        let remaining = change_spans(&mut s);
+        assert_eq!(remaining.iter().map(|change| change.0.as_str()).collect::<Vec<_>>(), ["delete", "insert"], "{command}");
+        let (_, start, end) = remaining[0];
+        assert_eq!(selected(&s), (start as usize, end as usize), "{command}: the deletion is selected next");
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).starts_with("new "), accept, "{command}");
+    }
+}
+
 /// With the caret on no change, Accept and Move to Next selects the next change without
 /// resolving it, as Accept and Next Change do.
 #[test]
@@ -1248,7 +1262,7 @@ fn rtf_tracked_changes_accept_and_reject_after_opening_and_round_trip() {
     let rtf: &[u8] = br"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}}{\*\revtbl {Unknown;}{Alice;}{Bob;}}
 \pard Keep {\revised\revauth1\revdttm-1480361314 added }text{\deleted\revauthdel2\revdttmdel-2016341499  gone} end{\revised\revauth1\revdttm-1480361314\deleted\revauthdel2\revdttmdel-2016341499  both}.\par}";
     let opened = wordcraft_formats::rtf::import(rtf).unwrap();
-    let again = wordcraft_formats::rtf::import(wordcraft_formats::rtf::export(&opened).as_bytes()).unwrap();
+    let again = wordcraft_formats::rtf::import(wordcraft_formats::rtf::export(&opened).unwrap().as_bytes()).unwrap();
     for doc in [opened, again] {
         for (cmd, want) in [("review.acceptAll", "Keep added text end."), ("review.rejectAll", "Keep text gone end.")] {
             let mut s = Session::new(doc.clone());

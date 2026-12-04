@@ -293,6 +293,7 @@ fn custom_dictionary_words_persist_through_their_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_their_roots() {
     let _guard = crate::custom_dict::DICT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1041,6 +1042,201 @@ fn bold_toggles_selection_and_caret_word() {
     assert_eq!(p.props_of_char(10).italic, Some(true));
     assert_eq!(p.props_of_char(13).italic, Some(true));
     assert_eq!(p.props_of_char(9).italic, None);
+}
+
+/// A partly formatted selection toggles by its first character, as Word does (#6516).
+#[test]
+fn toggles_on_mixed_selection_follow_first_character() {
+    // `Abc abc` with `fmt` set by `cmd`, then `cmd` with `v` on the selection `from` → `to`.
+    let toggled = |cmd: &str, fmt: (usize, usize), from: usize, to: usize, v: serde_json::Value| -> String {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Abc abc"}));
+        let sel = |s: &mut Session, a: usize, b: usize| {
+            run(s, "select.range", json!({"anchor": {"block": 0, "off": a}, "focus": {"block": 0, "off": b}}));
+        };
+        sel(&mut s, fmt.0, fmt.1);
+        run(&mut s, cmd, json!({"value": true}));
+        sel(&mut s, from, to);
+        run(&mut s, cmd, v);
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        (0..7)
+            .map(|i| {
+                let c = p.props_of_char(i);
+                match cmd {
+                    "format.italic" => c.italic == Some(true),
+                    "format.underline" => c.underline.is_some_and(|u| u != wordcraft_doc::props::Underline::None),
+                    _ => c.bold == Some(true),
+                }
+            })
+            .map(|on| if on { 'F' } else { '.' })
+            .collect()
+    };
+    let t = || json!({});
+    for cmd in ["format.bold", "format.italic", "format.underline"] {
+        // `FFF....`: a selection starting on formatted text removes the format from all of it.
+        assert_eq!(toggled(cmd, (0, 3), 2, 5, t()), "FF.....", "{cmd}");
+        assert_eq!(toggled(cmd, (0, 3), 0, 7, t()), ".......", "{cmd}");
+        assert_eq!(toggled(cmd, (0, 3), 1, 7, t()), "F......", "{cmd}");
+        // Made right to left: still the first character in document order.
+        assert_eq!(toggled(cmd, (0, 3), 5, 2, t()), "FF.....", "{cmd}");
+        assert_eq!(toggled(cmd, (0, 3), 7, 0, t()), ".......", "{cmd}");
+        // `....FFF`: a selection starting on plain text applies it to all of it.
+        assert_eq!(toggled(cmd, (4, 7), 0, 7, t()), "FFFFFFF", "{cmd}");
+        // An explicit value still sets.
+        assert_eq!(toggled(cmd, (0, 3), 0, 7, json!({"value": true})), "FFFFFFF", "{cmd}");
+        assert_eq!(toggled(cmd, (4, 7), 0, 7, json!({"value": false})), ".......", "{cmd}");
+    }
+}
+
+/// A selection that starts in an empty paragraph: Word decides from the first text character, not
+/// from the empty paragraph's mark (observed in Word for Windows, #6516 review).
+#[test]
+fn toggle_on_a_selection_from_an_empty_paragraph_follows_the_first_text() {
+    let toggled = |mark_bold: bool, text_bold: bool| -> Option<bool> {
+        let mut s = s();
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text": "abc"}));
+        let first = Pos::body(0, 0);
+        s.doc.para_mut(first.story, &first.path).unwrap().mark.bold = Some(mark_bold);
+        run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 3}}));
+        run(&mut s, "format.bold", json!({"value": text_bold}));
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 3}}));
+        run(&mut s, "format.bold", json!({}));
+        s.doc.para_at(&Pos::body(1, 0)).unwrap().props_of_char(0).bold
+    };
+    // A bold empty paragraph before plain text: Bold goes on.
+    assert_eq!(toggled(true, false), Some(true));
+    // A plain empty paragraph before bold text: Bold comes off.
+    assert_eq!(toggled(false, true), Some(false));
+}
+
+/// Toggling a format on a selected text box follows the first character of its text (#8589).
+#[test]
+fn toggle_on_a_selected_text_box_follows_first_character() {
+    let toggled = |first_bold: bool, second_bold: bool, leading_empty_bold: Option<bool>| -> String {
+        let mut s = s();
+        let id = run(&mut s, "insert.textBox", json!({}))["story"].as_u64().unwrap() as u32;
+        let boxed = StoryRef::Part(id);
+        if let Some(mark_bold) = leading_empty_bold {
+            s.doc.para_mut(boxed, &wordcraft_doc::Path::top(0)).unwrap().mark.bold = Some(mark_bold);
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        let text_block = usize::from(leading_empty_bold.is_some());
+        run(&mut s, "text.insert", json!({"text": "ab"}));
+        let box_pos = |off| Pos { story: boxed, path: wordcraft_doc::Path::top(text_block), off };
+        run(&mut s, "select.range", json!({"anchor": box_pos(0), "focus": box_pos(1)}));
+        run(&mut s, "format.bold", json!({"value": first_bold}));
+        run(&mut s, "select.range", json!({"anchor": box_pos(1), "focus": box_pos(2)}));
+        run(&mut s, "format.bold", json!({"value": second_bold}));
+        let anchor = s.doc.text_box_anchor(id).unwrap();
+        run(&mut s, "select.range", json!({"anchor": Pos { off: anchor.off - "\u{FFFC}".len(), ..anchor.clone() }, "focus": anchor}));
+        run(&mut s, "format.bold", json!({}));
+        let p = s.doc.para(boxed, &wordcraft_doc::Path::top(text_block)).unwrap();
+        (0..2).map(|i| if p.props_of_char(i).bold == Some(true) { 'B' } else { '.' }).collect()
+    };
+    // First character bold, second plain: Bold turns off across the box.
+    assert_eq!(toggled(true, false, None), "..");
+    // First character plain, second bold: Bold turns on across the box.
+    assert_eq!(toggled(false, true, None), "BB");
+    // A bold empty paragraph at the top of the box does not override plain text after it.
+    assert_eq!(toggled(false, true, Some(true)), "BB");
+}
+
+/// Toggling a format on a column block follows the first character in document order (#8589).
+#[test]
+fn toggle_on_a_column_block_follows_first_character() {
+    let toggled = |bold_row: usize, top_to_bottom: bool| -> Vec<bool> {
+        let mut s = column_doc();
+        run(&mut s, "select.range", json!({"anchor": {"block": bold_row, "off": 2}, "focus": {"block": bold_row, "off": 4}}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        let (a, f) = if top_to_bottom { (Pos::body(0, 2), Pos::body(2, 4)) } else { (Pos::body(2, 4), Pos::body(0, 2)) };
+        run(&mut s, "select.column", json!({"anchor": a, "focus": f}));
+        run(&mut s, "format.bold", json!({}));
+        (0..3).map(|i| s.doc.para_at(&Pos::body(i, 0)).unwrap().props_of_char(2).bold == Some(true)).collect()
+    };
+    // Row 0 bold, rows 1-2 plain: Bold turns off across the block even when selected bottom-to-top.
+    assert_eq!(toggled(0, true), vec![false, false, false]);
+    assert_eq!(toggled(0, false), vec![false, false, false]);
+    // Row 0 plain, row 1 bold: Bold turns on across the block even when selected bottom-to-top.
+    assert_eq!(toggled(1, true), vec![true, true, true]);
+    assert_eq!(toggled(1, false), vec![true, true, true]);
+}
+
+/// A collapsed caret inside a partly formatted word (including when column mode just started with
+/// an empty block) turns the format on unless the whole word already has it (#8658).
+#[test]
+fn toggle_at_collapsed_caret_in_partly_formatted_word_turns_on() {
+    let toggled = |column_mode: bool| -> String {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Abc"}));
+        run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 1}}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+        if column_mode {
+            run(&mut s, "select.column", json!({}));
+        }
+        run(&mut s, "format.bold", json!({}));
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        (0..3).map(|i| if p.props_of_char(i).bold == Some(true) { 'B' } else { '.' }).collect()
+    };
+    assert_eq!(toggled(false), "BBB");
+    assert_eq!(toggled(true), "BBB");
+}
+
+#[test]
+fn bold_at_a_caret_takes_a_word_with_a_typographic_apostrophe() {
+    // Word bolds `don’t` and `dogs’` whole: `’` is part of the word like `'` (#6517).
+    let bold_word = |text: &str, caret: usize| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": text}));
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": caret}}));
+        run(&mut s, "format.bold", json!({}));
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap().clone();
+        p.text.char_indices().filter(|&(i, _)| p.props_of_char(i).bold == Some(true)).map(|(_, c)| c).collect::<String>()
+    };
+    assert_eq!(bold_word("don’t stop", 1), "don’t");
+    assert_eq!(bold_word("the dogs’ bone", 5), "dogs’");
+    assert_eq!(bold_word("’tis here", 3), "’tis");
+}
+
+#[test]
+fn select_word_takes_a_typographic_apostrophe() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "don’t stop"}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 1}}));
+    run(&mut s, "select.word", json!({}));
+    let (a, b) = s.sel.ordered();
+    assert_eq!((a.off, b.off), (0, 8), "`don’t ` with its trailing space, as Word selects it (#6517)");
+}
+
+#[test]
+fn thesaurus_at_a_caret_looks_up_a_quoted_word_without_its_quotes() {
+    // The word unit now takes `’`, so `‘good’` gives `good’`; the lookup drops enclosing quotes.
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "a ‘good’ day"}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 6}}));
+    let r = run(&mut s, "review.thesaurus", json!({}));
+    assert_eq!(r["word"], json!("good"));
+    assert!(r["synonyms"].as_array().is_some_and(|a| !a.is_empty()), "{r}");
+}
+
+#[test]
+fn a_synonym_replaces_the_word_and_keeps_its_quotes() {
+    // The range a chosen synonym replaces (the context menu's): the word without its quotes or the
+    // space after it, while an apostrophe inside a word stays part of it (#6517).
+    let word = |text: &str, caret: usize| {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": text, "raw": true}));
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": caret}}));
+        let (a, b) = crate::cmd::review::thesaurus_word(&s).unwrap();
+        s.set_selection(crate::Selection { anchor: a, focus: b });
+        run(&mut s, "text.insert", json!({"text": "fine", "raw": true}));
+        s.doc.plain_text(StoryRef::Body)
+    };
+    assert_eq!(word("a ‘good’ day", 6), "a ‘fine’ day");
+    assert_eq!(word("a 'good' day", 4), "a 'fine' day");
+    assert_eq!(word("a good day", 3), "a fine day");
+    assert_eq!(word("don’t go", 1), "fine go");
 }
 
 #[test]
@@ -2054,6 +2250,88 @@ fn paste_merge_formatting_keeps_bold_and_italic_in_a_complex_script_run() {
     assert!(r.bold_cs, "drawn bold as complex script");
 }
 
+#[test]
+fn paste_merge_formatting_leaves_plain_what_the_source_draws_plain() {
+    // #4852 review: a run marked `w:cs` is bold and italic only by `w:bCs` and `w:iCs`, so one
+    // with `w:b` and `w:i` alone is drawn plain and pastes plain; one with `w:bCs` pastes bold.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "x"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    let pasted = |s: &Session, props: wordcraft_doc::CharProps| {
+        let mut frag = wordcraft_doc::edit::Fragment::from_text("ไทย");
+        for b in &mut frag.blocks {
+            crate::cmd::paste::each_para(b, 0, &mut |p| p.runs.iter_mut().for_each(|r| r.props = props.clone()));
+        }
+        crate::cmd::paste::merge_formatting(s, &mut frag);
+        let mut out = Vec::new();
+        for b in &mut frag.blocks {
+            crate::cmd::paste::each_para(b, 0, &mut |p| out.extend(p.runs.iter().map(|r| s.doc.styles.resolve_char(None, &r.props))));
+        }
+        out
+    };
+    let cs = wordcraft_doc::CharProps { cs: Some(true), bold: Some(true), italic: Some(true), ..Default::default() };
+    for r in pasted(&s, cs.clone()) {
+        assert!(!r.bold && !r.bold_cs && !r.italic && !r.italic_cs, "{r:?}");
+    }
+    for r in pasted(&s, wordcraft_doc::CharProps { bold_cs: Some(true), ..cs }) {
+        assert!(r.bold && r.bold_cs && !r.italic_cs, "{r:?}");
+    }
+    // An unmarked run shows `w:b` in both scripts.
+    for r in pasted(&s, wordcraft_doc::CharProps { bold: Some(true), ..Default::default() }) {
+        assert!(r.bold && r.bold_cs, "{r:?}");
+    }
+}
+
+#[test]
+fn paste_merge_formatting_keeps_a_character_styles_emphasis_not_a_paragraph_styles() {
+    // #7177 review, measured in Word for Windows: Merge Formatting keeps the bold, italic,
+    // underline and strikethrough a character style gives the source, as direct formatting, but
+    // drops a paragraph style's.
+    use wordcraft_doc::props::Underline;
+    use wordcraft_doc::styles::{Style, StyleKind};
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "x"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    let on = wordcraft_doc::CharProps {
+        bold: Some(true),
+        bold_cs: Some(true),
+        italic: Some(true),
+        italic_cs: Some(true),
+        underline: Some(Underline::Single),
+        strike: Some(true),
+        ..Default::default()
+    };
+    let sheet = Arc::make_mut(&mut s.doc.styles);
+    sheet.upsert(Style { id: "ChEmph".into(), name: "ChEmph".into(), kind: StyleKind::Character, chr: on.clone(), ..Default::default() });
+    sheet.upsert(Style { id: "PEmph".into(), name: "PEmph".into(), kind: StyleKind::Paragraph, chr: on, ..Default::default() });
+    let pasted = |s: &Session, para_style: Option<&str>, props: wordcraft_doc::CharProps| {
+        let mut frag = wordcraft_doc::edit::Fragment::from_text("ไทย Thai");
+        for b in &mut frag.blocks {
+            crate::cmd::paste::each_para(b, 0, &mut |p| {
+                p.props.style = para_style.map(str::to_string);
+                p.runs.iter_mut().for_each(|r| r.props = props.clone());
+            });
+        }
+        crate::cmd::paste::merge_formatting(s, &mut frag);
+        let mut out = Vec::new();
+        for b in &mut frag.blocks {
+            crate::cmd::paste::each_para(b, 0, &mut |p| {
+                out.extend(p.runs.iter().map(|r| s.doc.styles.resolve_char(p.props.style.as_deref(), &r.props)));
+            });
+        }
+        out
+    };
+    for cs in [None, Some(true)] {
+        for r in pasted(&s, None, wordcraft_doc::CharProps { style: Some("ChEmph".into()), cs, ..Default::default() }) {
+            assert!(r.bold && r.bold_cs && r.italic && r.italic_cs && r.strike, "character style, cs {cs:?}: {r:?}");
+            assert_eq!(r.underline, Underline::Single, "character style, cs {cs:?}");
+        }
+        for r in pasted(&s, Some("PEmph"), wordcraft_doc::CharProps { cs, ..Default::default() }) {
+            assert!(!r.bold && !r.bold_cs && !r.italic && !r.italic_cs && !r.strike, "paragraph style, cs {cs:?}: {r:?}");
+            assert_eq!(r.underline, Underline::None, "paragraph style, cs {cs:?}");
+        }
+    }
+}
 #[test]
 fn pasted_rtf_sections_link_their_headers_to_the_previous() {
     // #1378: the RTF's own header part ids mean nothing in this document; a pasted section
@@ -4897,6 +5175,48 @@ fn no_markup_view_lays_out_the_final_text() {
 }
 
 #[test]
+fn horizontal_caret_skips_hidden_tracked_deletions() {
+    let mut s = s();
+    let text = "Aé🧪ZUVΩT";
+    let before = Pos::body(0, "A".len());
+    let between = Pos::body(0, "Aé".len());
+    let after = Pos::body(0, "Aé🧪".len());
+    let far_start = Pos::body(0, "Aé🧪ZUV".len());
+    let far_end = Pos::body(0, "Aé🧪ZUVΩ".len());
+    run(&mut s, "document.setText", json!({"text": text}));
+    // Keep the adjacent deleted characters in separate formatting runs.
+    s.doc.format_range(&before, &between, &|c| c.bold = Some(true)).unwrap();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": "é🧪"}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "select.text", json!({"text": "Ω"}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.doc.para_at(&before).unwrap().deleted_ranges(), [before.off..between.off, between.off..after.off, far_start.off..far_end.off]);
+
+    s.sel = crate::Selection::caret(before.clone());
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé".len()), "visible markup still has ordinary caret stops");
+
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    s.sel = crate::Selection::caret(before.clone());
+    run(&mut s, "caret.right", json!({"extend": true}));
+    assert_eq!(s.sel.anchor, before);
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪Z".len()), "Right crosses the next visible character in one step");
+
+    s.sel = crate::Selection::caret(after);
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Left crosses the previous visible character in one step");
+    assert!(s.sel.is_collapsed());
+
+    s.sel = crate::Selection::caret(Pos::body(0, "Aé🧪Z".len()));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "a distant deletion does not change a visible stop");
+    s.sel = crate::Selection::caret(far_end);
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "Aé🧪ZU".len()), "Left also skips the later deletion");
+}
+
+#[test]
 fn replace_all_is_tracked() {
     let mut s = s();
     let original = "We walked towards the light, then towards home.";
@@ -7301,6 +7621,64 @@ fn saving_a_text_file_over_itself_saves_the_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #6131: File › Export to DOCX, ODT or RTF writes a copy (`copy: true`). It made the copy the
+/// document's file and cleared its unsaved changes, so the next Save went to the copy and the
+/// original kept its old text. The copy has the edits; the document keeps its file, its changes
+/// and its save stamps.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exporting_a_copy_keeps_the_documents_file() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-engine-export-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = |p: &std::path::Path| crate::io::open_path(p).unwrap().plain_text(wordcraft_doc::StoryRef::Body);
+    for ext in ["docx", "odt", "rtf"] {
+        let original = dir.join(format!("a-{ext}.docx"));
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "text.insert", json!({"text": "first"}));
+        run(&mut s, "file.save", json!({"path": original.to_string_lossy()}));
+        run(&mut s, "text.insert", json!({"text": " edited"}));
+        let stamps = (s.doc.core.revision, s.doc.core.modified.clone());
+        let copy = dir.join(format!("copy.{ext}"));
+        let r = run(&mut s, "file.saveAs", json!({"path": copy.to_string_lossy(), "copy": true}));
+        assert_eq!(r["saved"], true, "{ext}");
+        assert_eq!(body(&copy), "first edited", "{ext}: the copy has the edits");
+        assert_eq!(s.path.as_deref(), Some(original.as_path()), "{ext}: the document keeps its file");
+        assert!(s.dirty, "{ext}: the document keeps its unsaved changes");
+        assert_eq!((s.doc.core.revision, s.doc.core.modified.clone()), stamps, "{ext}: the document's save stamps are untouched");
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(body(&original), "first edited", "{ext}: Save still writes the original");
+        assert!(!s.dirty);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy with no path would open the Save As picker on an untitled document (whose answer is an
+/// ordinary save that adopts the file) or fall back to the open file's path and overwrite it while
+/// leaving the document dirty: refused in both cases (#6131 review).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_copy_without_a_path_is_refused() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "first"}));
+    let e = s.run("file.save", &json!({"copy": true})).unwrap_err();
+    assert!(e.to_string().contains("copy"), "{e}");
+    assert!(s.ui_requests.is_empty(), "no picker opens");
+
+    let dir = std::env::temp_dir().join(format!("wordcraft-engine-copy-no-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("doc.docx");
+    run(&mut s, "file.save", json!({"path": original.to_string_lossy()}));
+    run(&mut s, "text.insert", json!({"text": " edited"}));
+    let e = s.run("file.save", &json!({"copy": true})).unwrap_err();
+    assert!(e.to_string().contains("copy"), "{e}");
+    assert!(s.dirty, "the document keeps its unsaved changes");
+    let on_disk = crate::io::open_path(&original).unwrap().plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(on_disk, "first", "the original file on disk was not overwritten");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Markdown file saved as another Markdown file is that file from now on: the next save goes
 /// there and the first file stays as it was. Other formats keep the #2376 rule.
 #[cfg(not(target_arch = "wasm32"))]
@@ -7407,7 +7785,6 @@ fn scratch_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn tiny_png() -> Vec<u8> {
     wordcraft_geom::picture::encode_format(
         &image::DynamicImage::from(image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255])).clone()),
@@ -9734,6 +10111,77 @@ fn change_case_keeps_each_runs_formatting_when_lengths_change() {
     assert_eq!(text(&s), "Q");
 }
 
+/// #3479: Change Case follows language-aware mapping for Turkish, Azerbaijani, and Crimean Tatar (i↔İ, ı↔I).
+#[test]
+fn change_case_follows_turkic_language_mapping() {
+    // 1. Turkish (tr-TR): all 5 modes
+    // Capitalize Each Word (title)
+    let mut s = s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul ışık", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul Işık");
+
+    // UPPERCASE
+    run(&mut s, "format.changeCase", json!({"mode": "upper"}));
+    assert_eq!(text(&s), "İSTANBUL IŞIK");
+
+    // lowercase
+    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
+    assert_eq!(text(&s), "istanbul ışık");
+
+    // sentence case
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul. ışık.", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "sentence"}));
+    assert_eq!(text(&s), "İstanbul. Işık.");
+
+    // toggle case
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "İstanbul Işık", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "toggle"}));
+    assert_eq!(text(&s), "iSTANBUL ıŞIK");
+
+    // 2. Azerbaijani (az-AZ)
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "az-AZ", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul");
+
+    // 3. Crimean Tatar (crh)
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "crh", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul");
+
+    // 4. English control (en-US): unchanged Unicode default
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "Istanbul");
+
+    // 5. Mixed-language selection: Turkish run followed by English run
+    let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+    run(&mut s, "text.insert", json!({"text": "istanbul ", "raw": true}));
+    run(&mut s, "review.language", json!({"lang": "en-US"}));
+    run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "title"}));
+    assert_eq!(text(&s), "İstanbul Istanbul");
+}
+
 #[test]
 fn change_case_sentence_ignores_decimal_points() {
     // #3485: Sentence case should not capitalize after decimal points.
@@ -9806,6 +10254,9 @@ fn insert_icon_places_a_picture_of_the_requested_size_that_saves_and_recolours()
 #[test]
 fn markup_pdf_takes_the_track_changes_option_colours() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Governed by Kansas law."));
+    // A fixed creation date: without one each PDF is stamped with the current time, and the
+    // exports compared below differ when a clock second ticks over between them.
+    s.doc.core.created = "2026-01-01T00:00:00Z".into();
     s.run("review.trackChanges", &json!({"value": true})).unwrap();
     s.run("select.text", &json!({"text": "Kansas"})).unwrap();
     s.run("text.insert", &json!({"text": "Missouri"})).unwrap();
@@ -12279,10 +12730,12 @@ fn outline_level_changes_are_undoable() {
     assert!(s.run("outline.level", &json!({"level": 12})).is_err());
     assert!(s.run("outline.level", &json!({})).is_err());
     // Every outline command survives junk parameters in Outline view.
-    for spec in cmd::registry().all().iter().filter(|c| c.id.starts_with("outline.")) {
+    let reg = cmd::registry();
+    for spec in reg.all().iter().filter(|c| c.id.starts_with("outline.")) {
         for j in [json!(null), json!({"block": 99999, "level": "x", "value": 5}), json!({"block": -1, "level": 0})] {
             let mut s = outline_doc();
-            let _ = s.run(spec.id, &j);
+            let r = s.run(spec.id, &j);
+            assert!(!caught_panic(&reg, &r), "{} panicked on {j}: {r:?}", spec.id);
             let _ = s.layout();
         }
     }
@@ -15341,6 +15794,32 @@ fn page_down_extends_a_selection_that_ends_in_collapsed_outline_text() {
     assert!(s.layout().caret(&s.sel.focus).is_some(), "to a place the outline shows");
 }
 
+#[test]
+fn page_down_and_up_reach_the_ends_on_first_and_last_page() {
+    let mut s = s();
+    for i in 0..80 {
+        if i > 0 {
+            run(&mut s, "text.newParagraph", json!({}));
+        }
+        run(&mut s, "text.insert", json!({"text": format!("Paragraph {i}")}));
+    }
+    let pages = s.layout().pages.len();
+    assert!(pages >= 2, "expected a multi-page document, got {pages}");
+    run(&mut s, "caret.docStart", json!({}));
+    let start = s.sel.focus.clone();
+    // Advance page by page until the last page, then one more PageDown must reach the end.
+    for _ in 0..pages {
+        run(&mut s, "caret.pageDown", json!({}));
+    }
+    let end = s.doc.end_of(wordcraft_doc::StoryRef::Body);
+    assert_eq!(s.sel.focus, end, "PageDown on the last page reaches the end of the document");
+    // Step back page by page until page 0, then one more PageUp must reach the start.
+    for _ in 0..pages {
+        run(&mut s, "caret.pageUp", json!({}));
+    }
+    assert_eq!(s.sel.focus, start, "PageUp on the first page reaches the start of the document");
+}
+
 /// #5428: an inserted or pasted picture fits where it goes, as in Word: a table cell's width
 /// (a nested cell's too), a column's, not the whole page's text width.
 #[cfg(not(target_arch = "wasm32"))]
@@ -15795,4 +16274,83 @@ fn nested_group_text_box_survives_mutating_session_commands() {
     for id in ids {
         assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "nested group box");
     }
+}
+
+#[test]
+fn copy_refuses_to_fill_clipboard_by_halves_when_export_fails() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("first second"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)}));
+    run(&mut s, "edit.copy", json!({}));
+
+    let prev_text = s.clipboard_text.clone();
+    let prev_html = s.clipboard_html.clone();
+    let prev_rtf = s.clipboard_rtf.clone();
+    let prev_history_len = s.clip_history.len();
+    assert_eq!(prev_text, "first");
+    assert!(!prev_html.is_empty() && !prev_rtf.is_empty());
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 6), "focus": Pos::body(0, 12)}));
+
+    // HTML export fails first.
+    let err = wordcraft_formats::with_shared_conversion_error("html failed", || s.run("edit.copy", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("html failed"), "{err}");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clipboard.as_ref().map(|f| f.plain_text()), Some("first".to_string()));
+    assert_eq!(s.clip_history.len(), prev_history_len);
+
+    // HTML export succeeds and RTF export fails: clipboard still keeps "first" whole.
+    let err = wordcraft_formats::with_shared_conversion_error_after(1, "rtf failed", || s.run("edit.copy", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("rtf failed"), "{err}");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clipboard.as_ref().map(|f| f.plain_text()), Some("first".to_string()));
+    assert_eq!(s.clip_history.len(), prev_history_len);
+
+    // Cut also refuses to delete the selection when export fails.
+    let err = wordcraft_formats::with_shared_conversion_error_after(1, "rtf failed", || s.run("edit.cut", &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("rtf failed"), "{err}");
+    assert_eq!(text(&s), "first second");
+    assert_eq!(s.clipboard_text, prev_text);
+    assert_eq!(s.clipboard_html, prev_html);
+    assert_eq!(s.clipboard_rtf, prev_rtf);
+    assert_eq!(s.clip_history.len(), prev_history_len);
+}
+
+#[test]
+fn paste_reports_or_falls_back_when_html_import_fails() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let err = wordcraft_formats::with_shared_conversion_error("html import failed", || {
+        s.run("edit.pasteSpecial", &json!({"as": "html", "html": "<p>new</p>"}))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("html import failed"), "{err}");
+    assert_eq!(text(&s), "kept");
+
+    let fallback = wordcraft_formats::with_shared_conversion_error_after(0, "html import failed", || {
+        cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>", "rtf": "{\\rtf1 from rtf}"}))
+    });
+    assert_eq!(fallback.as_ref().map(|f| f.plain_text()), Some("from rtf".to_string()));
+
+    let none = wordcraft_formats::with_shared_conversion_error("html import failed", || {
+        cmd::paste::rich_fragment(&mut s, &json!({"html": "<p>from html</p>"}))
+    });
+    assert!(none.is_none());
+}
+
+#[test]
+fn open_and_save_report_format_conversion_errors() {
+    let doc = wordcraft_doc::Document::from_text("hello");
+    wordcraft_formats::with_shared_conversion_error("bridge down", || {
+        for (name, bytes) in [("a.html", b"<p>hello</p>" as &[u8]), ("a.md", b"# hello"), ("a.tex", b"hello")] {
+            let err = crate::io::open_bytes(name, bytes).unwrap_err();
+            assert!(err.contains("bridge down"), "{name}: {err}");
+        }
+        for name in ["a.html", "a.md", "a.tex", "a.rtf"] {
+            let err = crate::io::save_bytes(name, &doc).unwrap_err();
+            assert!(err.contains("bridge down"), "{name}: {err}");
+        }
+    });
 }
