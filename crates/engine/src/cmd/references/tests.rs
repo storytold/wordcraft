@@ -556,6 +556,26 @@ fn createdate_without_a_readable_creation_date() {
     assert_eq!(fields(&s)[0].1, crate::cmd::insert::format_date("yyyy-MM"));
 }
 
+/// Inserting CREATEDATE into an opened file that has no creation date (plain text, Markdown, or a
+/// DOCX without `dcterms:created`) shows today's date rather than an empty result, while an
+/// existing field with a cached result keeps it.
+#[test]
+fn createdate_inserted_into_opened_file_without_creation_date() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Notes"));
+    s.path = Some(std::env::temp_dir().join("notes.txt"));
+    s.doc.core.created.clear();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#, "result": "2019-05"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let expected = crate::cmd::insert::format_date("yyyy-MM");
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone()]);
+    // An unreadable creation date behaves the same way: cached results stay, empty ones fill in.
+    s.doc.core.created = "sometime in May".into();
+    s.run("insert.field", &json!({"instr": r#"CREATEDATE \@ "yyyy-MM""#})).unwrap();
+    let results: Vec<String> = fields(&s).into_iter().map(|f| f.1).collect();
+    assert_eq!(results, ["2019-05".to_string(), expected.clone(), expected]);
+}
+
 #[test]
 fn toc_tabs_ignore_nonentries() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Before\nContents\nOld\t9\nAfter"));
@@ -675,6 +695,96 @@ fn a_toc_replaced_right_before_a_table_still_lands_the_caret_in_a_paragraph() {
     let (_, new_end) = toc_range(&s).unwrap();
     assert_eq!(s.sel.focus.path, Path::top(new_end + 1), "the caret must land right after the table, not snap back into the table");
     assert!(matches!(&*s.doc.body[new_end + 1], Block::Para(_)));
+}
+
+/// Inserting a table of contents in the middle of a document places the caret in the paragraph
+/// right after the table and leaves the text above and below it unchanged.
+#[test]
+fn a_toc_inserted_in_the_middle_of_a_document_leaves_the_caret_after_it() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nAfter TOC\nChapter One\nBody below."));
+    s.run("select.text", &json!({"text": "Chapter One"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(1), off: 0 });
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    let (start, end) = toc_range(&s).unwrap();
+    assert_eq!(start, 1, "the TOC must immediately follow Intro without an extra blank paragraph");
+    assert_eq!(s.doc.body[0].as_para().map(|p| p.plain_text()).as_deref(), Some("Intro"));
+    assert_eq!(
+        s.sel.focus,
+        Pos { story: StoryRef::Body, path: Path::top(end + 1), off: 0 },
+        "the caret must land in the paragraph right after the TOC"
+    );
+    let below: Vec<String> = s.doc.body[end + 1..].iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect();
+    assert_eq!(below, ["After TOC", "Chapter One", "Body below."]);
+}
+
+/// One undo removes both the table of contents and the empty paragraph `caret_after_toc` adds
+/// when the table ends the document or comes right before a table, leaving no stray blank
+/// paragraph behind.
+#[test]
+fn undoing_a_toc_removes_both_the_table_and_the_added_paragraph() {
+    let toc_instr = |s: &Session, i: usize| {
+        s.doc.body[i].as_para().and_then(|p| {
+            p.objects.iter().find_map(|o| match o {
+                InlineObject::Field { instr, .. } => Some(instr.clone()),
+                _ => None,
+            })
+        })
+    };
+
+    // Fresh insert on an empty document undoes in one step.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    assert!(toc_range(&s).is_some());
+    assert_eq!(s.undo_depth(), 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), 0);
+    assert!(toc_range(&s).is_none());
+    assert_eq!(s.doc.body.len(), 1);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "");
+
+    // Table ending the document: `caret_after_toc` appends an empty paragraph, and one undo
+    // removes both the replaced table and that added paragraph.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    let (start, end) = toc_range(&s).unwrap();
+    while s.doc.body.len() > end + 1 {
+        s.doc.remove_block(StoryRef::Body, &Path::top(end + 1)).unwrap();
+    }
+    let before_blocks = s.doc.body.len();
+    let depth = s.undo_depth();
+    s.run("references.toc", &json!({"levels": 3})).unwrap();
+    let (_, new_end) = toc_range(&s).unwrap();
+    assert!(s.doc.body.get(new_end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())));
+    assert_eq!(s.doc.body.len(), before_blocks + 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert_eq!(s.doc.body.len(), before_blocks, "undo must remove the added trailing paragraph");
+    assert_eq!(toc_range(&s), Some((start, end)));
+    assert!(toc_instr(&s, start).as_deref().is_some_and(|i| i.contains(r#"\o "1-2""#)));
+
+    // Table right before another table: `caret_after_toc` inserts an empty paragraph before the
+    // table, and one undo removes both the replaced TOC and that added paragraph.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.toc", &json!({"levels": 2})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    let (start, end) = toc_range(&s).unwrap();
+    while s.doc.body.get(end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())) {
+        s.doc.remove_block(StoryRef::Body, &Path::top(end + 1)).unwrap();
+    }
+    assert!(matches!(&*s.doc.body[end + 1], Block::Table(_)));
+    let before_blocks = s.doc.body.len();
+    let depth = s.undo_depth();
+    s.run("references.toc", &json!({"levels": 3})).unwrap();
+    let (_, new_end) = toc_range(&s).unwrap();
+    assert!(s.doc.body.get(new_end + 1).is_some_and(|b| b.as_para().is_some_and(|p| p.is_empty())));
+    assert_eq!(s.doc.body.len(), before_blocks + 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), depth);
+    assert_eq!(s.doc.body.len(), before_blocks, "undo must remove the added paragraph before the table");
+    assert_eq!(toc_range(&s), Some((start, end)));
+    assert!(matches!(&*s.doc.body[end + 1], Block::Table(_)));
+    assert!(toc_instr(&s, start).as_deref().is_some_and(|i| i.contains(r#"\o "1-2""#)));
 }
 
 /// A fresh scratch directory for the file-name tests below.

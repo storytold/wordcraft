@@ -40,8 +40,9 @@ pub(crate) fn section_side(start: SectionStart, restart: Option<u32>, last: u32,
 /// header and footer go on: the page where the section begins. A page's section is the one at its
 /// top, so a section that starts continuously part-way down `prev` has no first page of its own:
 /// Word shows the earlier section's header there and the section's default one from the next page
-/// on, also when its first paragraph begins on `prev` and runs over. `sections` as
-/// [`Document::sections`] gives them (each with its last block).
+/// on; the case where its first paragraph begins on `prev` and runs over is treated the same way
+/// (inferred, not measured separately in Word). `sections` as [`Document::sections`] gives them
+/// (each with its last block).
 pub(crate) fn begins_section(sections: &[(usize, &SectionProps)], prev: Option<&Page>, page: &Page) -> bool {
     if prev.is_some_and(|p| p.section == page.section) {
         return false;
