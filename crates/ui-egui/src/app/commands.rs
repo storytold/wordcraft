@@ -869,6 +869,8 @@ impl WordApp {
                 };
                 return Some(self.answer_save_changes(answer));
             }
+            // The app menu's Quit (⌘Q): asks about each unsaved document, as the Dock's Quit does.
+            "ui.quit" => json!({"quit": self.quit()}),
             "ui.openFileDialog" => {
                 self.open_dialog();
                 json!({})
@@ -1319,6 +1321,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.animations"
             | "ui.language"
             | "ui.saveChanges"
+            | "ui.quit"
             | "ui.openFileDialog"
             | "ui.printCancel"
             | "ui.fileBrowser"
