@@ -1495,15 +1495,17 @@ fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
 }
 
 /// Mark an owning `w:sdt` frame's repeating-section state unresolved when an unexpanded named
-/// entity reference appears inside its `w:sdtPr` (or directly inside `w:sdt` before
-/// `w:sdtContent`): the entity could expand to `w15:repeatingSection` / `w15:repeatingSectionItem`
-/// and exempt a nested SDT pair, so the candidate must withhold (`Incomplete`) rather than
-/// committing an Error.
+/// entity reference appears directly inside its `w:sdtPr` (or directly inside `w:sdt`), ignoring
+/// transparent MCE wrappers: the entity could expand to `w15:repeatingSection` /
+/// `w15:repeatingSectionItem` (or a `w:sdtPr` carrying one) and exempt a nested SDT pair, so the
+/// candidate must withhold (`Incomplete`) rather than committing an Error. Entities nested deeper
+/// under `w:sdtPr` (such as inside `w:date`) cannot expand to a direct child of `w:sdtPr` and keep
+/// only the generic unexpanded-entity coverage note.
 fn mark_sdt_pr_unresolved_for_entity(state: &mut State) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
         collections: "field.alt_stack*2,field.frames*7";
-        scope: "unexpanded named entity reference inside w:sdtPr (or directly inside w:sdt before w:sdtContent)";
+        scope: "direct-child unexpanded named entity reference in w:sdtPr (or directly inside w:sdt), ignoring transparent MCE wrappers";
         loss: "XML event/depth budget; fact budget";
         fallback: "mark the owning w:sdt frame's repeating-section state unresolved (or defer onto a nested leading mc:Fallback) so any nested SDT candidate withholds as Incomplete instead of emitting an Error";
         package_loss: "independent";
@@ -2256,28 +2258,21 @@ fn effective_parent_pair(frames: &[Frame]) -> Option<(usize, usize)> {
     Some((outer, parent))
 }
 
-/// If the current position sits directly inside a `w:sdt` or anywhere inside a `w:sdt`'s
-/// `w:sdtPr` (before `w:sdtContent`), return the owning `w:sdt`'s frame index.
+/// If the current position sits directly inside a `w:sdt` or directly inside a `w:sdt`'s
+/// `w:sdtPr` (ignoring transparent MCE wrappers), return the owning `w:sdt`'s frame index.
+/// Positions nested deeper inside `w:sdtPr` (such as inside `w:date`) cannot supply a direct
+/// `w15:repeatingSection` / `w15:repeatingSectionItem` child of `w:sdtPr` and return `None`.
 fn sdt_owner_for_pr_alt(frames: &[Frame]) -> Option<usize> {
-    let mut direct = true;
-    let mut saw_sdt_pr = false;
-    for (i, f) in frames.iter().enumerate().rev() {
-        if is_mce_frame(f) {
-            continue;
+    let mut non_mce = frames.iter().enumerate().rev().filter(|(_, f)| !is_mce_frame(f));
+    let (parent_idx, parent) = non_mce.next()?;
+    if parent.is_sdt || parent.unresolved & U_SDT != 0 {
+        return Some(parent_idx);
+    }
+    if parent.is_sdt_pr || parent.unresolved & U_SDT_PR != 0 {
+        let (sdt_idx, sdt) = non_mce.next()?;
+        if sdt.is_sdt || sdt.unresolved & U_SDT != 0 {
+            return Some(sdt_idx);
         }
-        if f.is_sdt_content || f.unresolved & U_SDT_CONTENT != 0 {
-            return None;
-        }
-        if f.is_sdt || f.unresolved & U_SDT != 0 {
-            return (direct || saw_sdt_pr).then_some(i);
-        }
-        if saw_sdt_pr {
-            return None;
-        }
-        if f.is_sdt_pr || f.unresolved & U_SDT_PR != 0 {
-            saw_sdt_pr = true;
-        }
-        direct = false;
     }
     None
 }
@@ -6686,6 +6681,13 @@ mod tests {
                     "<w:p><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
                 ),
             ),
+            (
+                "direct child of outer sdt before sdtContent",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt>&rep;<w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
         ] {
             let mut acc = Acc::with_limits(crate::Limits::default());
             let _ = scan_part("word/document.xml", &xml, PartRole::Main, true, &mut acc);
@@ -6694,14 +6696,37 @@ mod tests {
             assert!(!report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{label}: {report:?}");
         }
 
-        // Contrasts: plain-text entity in sdtPr, unexpanded entity in sdtContent (not sdtPr), and
-        // unexpanded entity in an UNSELECTED Fallback inside sdtPr still emit STRUCT-SDT-NESTED.
+        // Contrasts: plain-text entity in sdtPr, unexpanded entity nested deeper inside sdtPr
+        // (e.g. under w:date, even through transparent MCE wrappers — cannot expand to a direct
+        // child of w:sdtPr), unexpanded entity in sdtContent, and unexpanded entity in an
+        // UNSELECTED Fallback inside sdtPr still emit STRUCT-SDT-NESTED Error.
         for (label, xml) in [
             (
                 "plain-text entity in outer sdtPr",
                 wrap(
                     plain_dt,
                     "<w:p><w:sdt><w:sdtPr>&plain;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "markup entity inside outer w:sdtPr/w:date",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt><w:sdtPr><w:date>&rep;</w:date></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "markup entity inside outer w:sdtPr/w:date through MCE Fallback",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt><w:sdtPr><w:date><mc:AlternateContent><mc:Fallback>&rep;</mc:Fallback></mc:AlternateContent></w:date></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                ),
+            ),
+            (
+                "markup entity inside inner w:sdtPr/w:date",
+                wrap(
+                    markup_dt,
+                    "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtPr><w:date>&rep;</w:date></w:sdtPr><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
                 ),
             ),
             (
@@ -6724,6 +6749,25 @@ mod tests {
             let report = acc.finish();
             assert_eq!(report.verdict, crate::Verdict::Fail, "{label}: {report:?}");
             assert!(report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED" && f.severity == crate::Severity::Error), "{label}: {report:?}");
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")),
+                "{label}: must not emit STRUCT-SDT-NESTED withholding note: {:?}",
+                report.coverage_notes
+            );
         }
+
+        // Without nesting, an unexpanded entity inside w:sdtPr/w:date still keeps the generic
+        // unexpanded-entity coverage note and returns Incomplete.
+        let clean_with_date_entity = wrap(
+            markup_dt,
+            "<w:p><w:sdt><w:sdtPr><w:date>&rep;</w:date></w:sdtPr><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:p>",
+        );
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let _ = scan_part("word/document.xml", &clean_with_date_entity, PartRole::Main, true, &mut acc);
+        let report = acc.finish();
+        assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("entity reference")), "{:?}", report.coverage_notes);
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")), "{:?}", report.coverage_notes);
     }
 }

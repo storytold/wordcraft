@@ -8155,13 +8155,19 @@ fn nested_sdt_withholds_when_sdt_pr_contains_unexpanded_entity() {
     let plain_dt = r#"<!DOCTYPE w:document [<!ENTITY plain "text">]>"#;
     let mut d = Doc::minimal();
 
-    // Unexpanded entity references inside outer or inner w:sdtPr may expand to a repeating-section
-    // marker, so STRUCT-SDT-NESTED must withhold instead of emitting an Error.
+    // Unexpanded entity references directly under outer or inner w:sdtPr (including through
+    // transparent MCE wrappers) may expand to a repeating-section marker, so STRUCT-SDT-NESTED
+    // must withhold instead of emitting an Error.
     for (label, doctype, body) in [
         (
             "outer sdtPr markup entity",
             markup_dt,
             "<w:p><w:sdt><w:sdtPr>&rep;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+        (
+            "outer sdtPr sole Fallback markup entity",
+            markup_dt,
+            "<w:p><w:sdt><w:sdtPr><mc:AlternateContent><mc:Fallback>&rep;</mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
         ),
         (
             "inner sdtPr markup entity",
@@ -8180,13 +8186,25 @@ fn nested_sdt_withholds_when_sdt_pr_contains_unexpanded_entity() {
         assert!(report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")), "{label}: {:?}", report.coverage_notes);
     }
 
-    // Contrast: a plain-text entity (cannot carry element markup) or an unexpanded entity inside
-    // w:sdtContent (outside w:sdtPr) still reports STRUCT-SDT-NESTED Error / Observed.
+    // Contrast: a plain-text entity (cannot carry element markup), an unexpanded entity nested
+    // deeper under w:sdtPr (e.g. inside w:date, where it cannot expand to a direct child of
+    // w:sdtPr), or an unexpanded entity inside w:sdtContent still reports STRUCT-SDT-NESTED
+    // Error / Observed without a STRUCT-SDT-NESTED withholding note.
     for (label, doctype, body) in [
         (
             "plain-text entity in outer sdtPr",
             plain_dt,
             "<w:p><w:sdt><w:sdtPr>&plain;</w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+        (
+            "markup entity inside outer w:sdtPr/w:date",
+            markup_dt,
+            "<w:p><w:sdt><w:sdtPr><w:date>&rep;</w:date></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+        ),
+        (
+            "markup entity inside outer w:sdtPr/w:date through MCE Fallback",
+            markup_dt,
+            "<w:p><w:sdt><w:sdtPr><w:date><mc:AlternateContent><mc:Fallback>&rep;</mc:Fallback></mc:AlternateContent></w:date></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
         ),
         (
             "markup entity in sdtContent",
@@ -8198,5 +8216,17 @@ fn nested_sdt_withholds_when_sdt_pr_contains_unexpanded_entity() {
         let report = validate(&d);
         let f = assert_finding(&report, "STRUCT-SDT-NESTED", Some("word/document.xml"));
         assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::Observed), "{label}: {f:?}");
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")),
+            "{label}: unexpected STRUCT-SDT-NESTED withholding note: {:?}",
+            report.coverage_notes
+        );
+        if doctype == markup_dt {
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("entity reference")),
+                "{label}: generic entity coverage note missing: {:?}",
+                report.coverage_notes
+            );
+        }
     }
 }
