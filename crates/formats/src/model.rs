@@ -865,7 +865,11 @@ fn props_kind(doc: &Document, props: &ParaProps, blank: bool) -> (Kind, Option<L
     };
     let list = rp.numbering.and_then(|n| {
         let lv = doc.numbering.level(n.num, n.level)?;
-        Some(ListInfo { ordered: !matches!(lv.format, NumFormat::Bullet | NumFormat::None), level: n.level.min(8), start: lv.start })
+        let level = n.level.min(8);
+        // The list's own start for the level (Set Numbering Value, a restart) wins over the level's.
+        let start =
+            doc.numbering.num(n.num).and_then(|num| num.start_overrides.iter().find(|(l, _)| (*l).min(8) == level)).map_or(lv.start, |(_, s)| *s);
+        Some(ListInfo { ordered: !matches!(lv.format, NumFormat::Bullet | NumFormat::None), level, start })
     });
     (kind, list)
 }

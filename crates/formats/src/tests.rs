@@ -178,32 +178,59 @@ fn bullets_then_numbers() -> Document {
     d
 }
 
-#[test]
-fn odt_and_tex_export_keep_list_start() {
-    use std::io::{Cursor, Read};
-
-    let mut d = Document::new();
+/// Adds a numbered list to `d` whose first level starts at `start` in its abstract list, with the
+/// list's own level-0 start `over` (Set Numbering Value, a restart), and an item per text.
+fn push_numbered(d: &mut Document, start: u32, over: Option<u32>, items: &[&str]) {
     let num = d.numbering.add_list(wordcraft_doc::ListKind::Numbered);
     if let Some(a) = d.numbering.abstract_of(num).map(|a| a.id)
         && let Some(abs) = d.numbering.abstracts.iter_mut().find(|x| x.id == a)
         && let Some(level) = abs.levels.first_mut()
     {
-        level.start = 5;
+        level.start = start;
     }
-    for t in ["five", "six"] {
+    if let (Some(s), Some(n)) = (over, d.numbering.nums.iter_mut().find(|n| n.id == num)) {
+        n.start_overrides.push((0, s));
+    }
+    for t in items {
         let mut p = Paragraph::with_text(t, CharProps::default()).styled("ListParagraph");
         p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
         d.body.push(para_block(p));
     }
+}
 
-    let tex = String::from_utf8(export("tex", &d).unwrap().unwrap()).unwrap();
-    assert!(tex.contains("\\setcounter{enumi}{4}"), "{tex}");
-
-    let bytes = export("odt", &d).unwrap().unwrap();
+/// The TeX source and the ODT `content.xml` of `d`.
+fn tex_and_odt(d: &Document) -> (String, String) {
+    use std::io::{Cursor, Read};
+    let tex = String::from_utf8(export("tex", d).unwrap().unwrap()).unwrap();
+    let bytes = export("odt", d).unwrap().unwrap();
     let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut xml = String::new();
     z.by_name("content.xml").unwrap().read_to_string(&mut xml).unwrap();
-    assert!(xml.contains("text:start-value=\"5\""), "{xml}");
+    (tex, xml)
+}
+
+#[test]
+fn odt_and_tex_export_keep_list_start() {
+    // The level's own start, the list's start override over an abstract start of 1, and a start of 0.
+    for (start, over, want) in [(5, None, 5), (1, Some(5), 5), (0, None, 0)] {
+        let mut d = Document::new();
+        push_numbered(&mut d, start, over, &["first", "second"]);
+        let (tex, xml) = tex_and_odt(&d);
+        assert!(tex.contains(&format!("\\setcounter{{enumi}}{{{}}}", i64::from(want) - 1)), "{start} {over:?}: {tex}");
+        assert!(xml.contains(&format!("text:start-value=\"{want}\"")), "{start} {over:?}: {xml}");
+    }
+}
+
+#[test]
+fn odt_and_tex_export_split_adjacent_lists_with_other_starts() {
+    let mut d = Document::new();
+    push_numbered(&mut d, 1, Some(3), &["three", "four"]);
+    push_numbered(&mut d, 1, Some(7), &["seven"]);
+    let (tex, xml) = tex_and_odt(&d);
+    assert_eq!(tex.matches("\\begin{enumerate}").count(), 2, "{tex}");
+    assert!(tex.contains("\\setcounter{enumi}{2}") && tex.contains("\\setcounter{enumi}{6}"), "{tex}");
+    assert_eq!(xml.matches("<text:list ").count(), 2, "{xml}");
+    assert!(xml.contains("text:start-value=\"3\"") && xml.contains("text:start-value=\"7\""), "{xml}");
 }
 
 #[test]

@@ -495,11 +495,12 @@ impl Writer {
                     let start = i;
                     let mut kinds = [p.list.map(|l| l.ordered).unwrap_or(false); 9];
                     let mut seen = [false; 9];
+                    let mut top_start = 1;
                     while let Some(FBlock::Para(q)) = blocks.get(i) {
                         let Some(li) = q.list else { break };
                         let l = li.level.min(8) as usize;
-                        // A top-level item of the other kind starts a new list.
-                        if l == 0 && seen[0] && kinds[0] != li.ordered {
+                        // A top-level item of the other kind, or numbered from another start, starts a new list.
+                        if l == 0 && seen[0] && (kinds[0] != li.ordered || (li.ordered && top_start != li.start)) {
                             break;
                         }
                         if let (Some(s), Some(k)) = (seen.get_mut(l), kinds.get_mut(l))
@@ -507,6 +508,9 @@ impl Writer {
                         {
                             *s = true;
                             *k = li.ordered;
+                            if l == 0 {
+                                top_start = li.start;
+                            }
                         }
                         i += 1;
                     }
@@ -558,7 +562,7 @@ impl Writer {
                         }
                         let start_attr = q
                             .list
-                            .and_then(|l| (qi == 0 && l.ordered && l.start > 1).then(|| format!(" text:start-value=\"{}\"", l.start)))
+                            .and_then(|l| (qi == 0 && l.ordered && l.start != 1).then(|| format!(" text:start-value=\"{}\"", l.start)))
                             .unwrap_or_default();
                         out.push_str(&format!("<text:list-item{start_attr}>"));
                         self.para_in(q, chain(start + qi), out);

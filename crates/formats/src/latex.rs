@@ -108,23 +108,26 @@ const SECTIONS: [&str; 6] = ["section", "subsection", "subsubsection", "paragrap
 
 impl Writer {
     fn blocks(&mut self, blocks: &[FBlock]) {
-        let mut lists: Vec<bool> = Vec::new();
+        // Open lists, innermost last: the start of an `enumerate`, `None` for an `itemize`.
+        let mut lists: Vec<Option<u32>> = Vec::new();
         let mut i = 0;
         while let Some(b) = blocks.get(i) {
             let list = if let FBlock::Para(p) = b { p.list } else { None };
             match list {
                 Some(li) => {
                     let depth = (li.level.min(3) + 1) as usize;
-                    while lists.len() > depth || (lists.len() == depth && lists.last() != Some(&li.ordered)) {
+                    // An item of the other kind, or numbered from another start, begins a new list.
+                    let open = li.ordered.then_some(li.start);
+                    while lists.len() > depth || (lists.len() == depth && lists.last() != Some(&open)) {
                         self.close_list(&mut lists);
                     }
                     while lists.len() < depth {
                         let env = if li.ordered { "enumerate" } else { "itemize" };
                         self.out.push_str(&format!("{}\\begin{{{env}}}\n", "  ".repeat(lists.len())));
-                        lists.push(li.ordered);
-                        if li.ordered && li.start > 1 {
+                        lists.push(open);
+                        if li.ordered && li.start != 1 {
                             let counter = ["enumi", "enumii", "enumiii", "enumiv"][lists.len().saturating_sub(1).min(3)];
-                            self.out.push_str(&format!("{}\\setcounter{{{counter}}}{{{}}}\n", "  ".repeat(lists.len()), li.start - 1));
+                            self.out.push_str(&format!("{}\\setcounter{{{counter}}}{{{}}}\n", "  ".repeat(lists.len()), i64::from(li.start) - 1));
                         }
                     }
                 }
@@ -185,9 +188,9 @@ impl Writer {
         }
     }
 
-    fn close_list(&mut self, lists: &mut Vec<bool>) {
-        if let Some(ordered) = lists.pop() {
-            let env = if ordered { "enumerate" } else { "itemize" };
+    fn close_list(&mut self, lists: &mut Vec<Option<u32>>) {
+        if let Some(start) = lists.pop() {
+            let env = if start.is_some() { "enumerate" } else { "itemize" };
             self.out.push_str(&format!("{}\\end{{{env}}}\n", "  ".repeat(lists.len())));
             if lists.is_empty() && !self.in_cell {
                 self.out.push('\n');
