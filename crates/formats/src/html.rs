@@ -1676,7 +1676,7 @@ fn blocks_html(blocks: &[FBlock], out: &mut String, depth: usize) {
                             out.push_str("<li>");
                             top.1 = true;
                         }
-                        out.push_str(&if li.ordered && li.start > 1 {
+                        out.push_str(&if li.ordered && li.start != 1 {
                             format!("<ol start=\"{}\">", li.start)
                         } else if li.ordered {
                             "<ol>".into()

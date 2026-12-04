@@ -178,22 +178,41 @@ fn bullets_then_numbers() -> Document {
     d
 }
 
-#[test]
-fn html_export_keeps_ordered_list_start() {
+/// HTML export of a two-item numbered list whose first level starts at `abstract_start`, with the
+/// list instance's level-0 start override `instance_start`, if any (DOCX `w:lvlOverride/w:startOverride`).
+fn numbered_list_html(abstract_start: u32, instance_start: Option<u32>) -> String {
     let mut d = Document::new();
     let num = d.numbering.add_list(wordcraft_doc::ListKind::Numbered);
     if let Some(a) = d.numbering.abstract_of(num).map(|a| a.id)
         && let Some(abs) = d.numbering.abstracts.iter_mut().find(|x| x.id == a)
         && let Some(level) = abs.levels.first_mut()
     {
-        level.start = 5;
+        level.start = abstract_start;
     }
-    for t in ["five", "six"] {
+    if let Some(s) = instance_start
+        && let Some(n) = d.numbering.nums.iter_mut().find(|n| n.id == num)
+    {
+        n.start_overrides = vec![(0, s)];
+    }
+    for t in ["first", "second"] {
         let mut p = Paragraph::with_text(t, CharProps::default()).styled("ListParagraph");
         p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
         d.body.push(para_block(p));
     }
-    let html = String::from_utf8(export("html", &d).unwrap().unwrap()).unwrap();
+    String::from_utf8(export("html", &d).unwrap().unwrap()).unwrap()
+}
+
+#[test]
+fn html_export_keeps_ordered_list_start() {
+    let html = numbered_list_html(5, None);
+    assert!(html.contains("<ol start=\"5\">"), "{html}");
+    let html = numbered_list_html(0, None);
+    assert!(html.contains("<ol start=\"0\">"), "{html}");
+}
+
+#[test]
+fn html_export_keeps_list_instance_start_override() {
+    let html = numbered_list_html(1, Some(5));
     assert!(html.contains("<ol start=\"5\">"), "{html}");
 }
 
