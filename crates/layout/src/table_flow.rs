@@ -342,13 +342,15 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         let h_area = float_table_h_area(pb, f, ctx.mirror);
         let x = float_table_x(pb, w, f, legacy, ctx.mirror);
         // The text a table anchored to it stands in: where the next paragraph starts, below a
-        // wrapping object in the table's way.
+        // wrapping object in the table's way. Placed at an offset from there, the table is checked
+        // at its own top; aligned, at the paragraph's.
         let v_area = match f.v_rel {
             Anchor::Page => (0.0, s.page_h),
             Anchor::Margin => (s.margin_top, s.text_height()),
             _ => {
                 let objects: Vec<WrapArea> = pb.excl.iter().filter(|(.., table)| !table).cloned().collect();
-                (below(&objects, pb.y, x, x + w, h), 0.0)
+                let offset = if f.v_align.is_none() { align_in((0.0, 0.0), f.y, h, None) } else { 0.0 };
+                (below(&objects, pb.y + offset, x, x + w, h) - offset, 0.0)
             }
         };
         let mut obstacles = if f.overlap { Vec::new() } else { header_table_areas(ctx, pb) };

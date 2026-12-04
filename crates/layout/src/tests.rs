@@ -7524,6 +7524,88 @@ fn a_paragraph_anchored_table_goes_below_a_drawing_within_its_height() {
     assert!(cell.y >= shape.bottom() - 0.5, "the table at {} overlaps the drawing ending at {}", cell.y, shape.bottom());
 }
 
+/// The drawing's and the first cell's rectangles on the first page, a one-row paragraph-anchored
+/// floating table `float` placed `table_w` wide after a paragraph holding `shape`, if any.
+fn a_floating_table_after_a_drawing(
+    shape: Option<(f32, f32, wordcraft_doc::para::Float)>,
+    table_w: f32,
+    float: wordcraft_doc::props::TableFloat,
+) -> (Option<Rect>, Rect) {
+    let mut d = Document::from_text("Drawing\nAfter the table.");
+    if let Some((w, h, float)) = shape {
+        let mut p = d.body[0].as_para().unwrap().clone();
+        p.insert_object(0, rect_shape(w, h, float), &Default::default()).unwrap();
+        d.body[0] = wordcraft_doc::para_block(p);
+    }
+    let mut t = Table::new(1, 1, table_w);
+    t.props.float = Some(float);
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let shape = l.pages[0].items.iter().find_map(|it| match it {
+        Placed::Shape { rect, .. } => Some(*rect),
+        _ => None,
+    });
+    let cell = l.pages[0].items.iter().find_map(|it| match it {
+        Placed::Cell { rect, .. } => Some(*rect),
+        _ => None,
+    });
+    (shape, cell.unwrap())
+}
+
+/// A paragraph-anchored table placed at an offset below its paragraph is checked against the
+/// drawings at its own place: one ending above it doesn't move it, one within its height does.
+#[test]
+fn a_paragraph_anchored_table_at_an_offset_is_checked_where_it_stands() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::TableFloat;
+    let table = TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, y: 100.0, overlap: false, ..Default::default() };
+    let (_, alone) = a_floating_table_after_a_drawing(None, 400.0, table);
+    // A picture beside the paragraph, ending below where the table's paragraph starts but above
+    // the table's own top.
+    let above = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 0.0, ..Default::default() };
+    let (shape, cell) = a_floating_table_after_a_drawing(Some((100.0, 60.0, above)), 400.0, table);
+    let shape = shape.unwrap();
+    assert!(shape.bottom() < alone.y, "the drawing ending at {} reaches the table at {}", shape.bottom(), alone.y);
+    assert!((cell.y - alone.y).abs() < 0.5, "a drawing above the table moved it from {} to {}", alone.y, cell.y);
+    // A picture starting just above the table's own top, far below its paragraph.
+    let within = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 90.0, ..Default::default() };
+    let (shape, cell) = a_floating_table_after_a_drawing(Some((100.0, 60.0, within)), 400.0, table);
+    let shape = shape.unwrap();
+    assert!(shape.y < alone.y && shape.bottom() > alone.y, "the drawing at {}..{} is not in the table's way at {}", shape.y, shape.bottom(), alone.y);
+    assert!(cell.y >= shape.bottom() - 0.5, "the table at {} overlaps the drawing ending at {}", cell.y, shape.bottom());
+}
+
+/// A wrapping drawing beside a paragraph-anchored table, outside its width, doesn't move it.
+#[test]
+fn a_paragraph_anchored_table_stays_beside_a_drawing() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::TableFloat;
+    let table = TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, overlap: false, ..Default::default() };
+    let (_, alone) = a_floating_table_after_a_drawing(None, 200.0, table);
+    let beside = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 320.0, ..Default::default() };
+    let (shape, cell) = a_floating_table_after_a_drawing(Some((100.0, 200.0, beside)), 200.0, table);
+    let shape = shape.unwrap();
+    assert!(
+        shape.x >= cell.right() && shape.y < cell.bottom() && shape.bottom() > cell.y,
+        "the drawing at {shape:?} is not beside the table at {cell:?}"
+    );
+    assert!((cell.y - alone.y).abs() < 0.5, "a drawing beside the table moved it from {} to {}", alone.y, cell.y);
+}
+
+/// A wrapping drawing that starts exactly where a paragraph-anchored table ends doesn't move it.
+#[test]
+fn a_paragraph_anchored_table_stays_above_a_drawing_starting_at_its_bottom() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::TableFloat;
+    let table = TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, overlap: false, ..Default::default() };
+    let (_, alone) = a_floating_table_after_a_drawing(None, 400.0, table);
+    let under = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Page, y: alone.bottom(), ..Default::default() };
+    let (shape, cell) = a_floating_table_after_a_drawing(Some((100.0, 100.0, under)), 400.0, table);
+    let shape = shape.unwrap();
+    assert!((shape.y - alone.bottom()).abs() < 0.01, "the drawing starts at {}, not at the table's bottom {}", shape.y, alone.bottom());
+    assert!((cell.y - alone.y).abs() < 0.5, "a drawing starting at the table's bottom moved it from {} to {}", alone.y, cell.y);
+}
+
 #[test]
 fn a_floating_table_taller_than_a_page_runs_across_pages() {
     crate::test_fonts();
