@@ -151,7 +151,7 @@ pub fn watermark_run(wm: &wordcraft_doc::Watermark, max_chars: usize) -> Option<
 /// Known symbol encodings use their Unicode equivalents when the named font cannot draw its
 /// codes. Clusters still address the original text, preserving WMF character advances. Strict
 /// export checks these same glyphs, so the check and the exporters can't drift.
-pub fn metafile_text_run(t: &craft_metafile::Text) -> (wordcraft_fonts::FaceRef, Vec<ShapedGlyph>) {
+pub fn metafile_text_run(t: &craft_metafile::Text) -> MetafileTextRun {
     let family = t.font.family.trim();
     let family = if family.is_empty() { METAFILE_DEFAULT_FONT } else { family };
     let resolved = wordcraft_fonts::word::resolve(family, t.font.weight >= 600, t.font.italic);
@@ -159,14 +159,14 @@ pub fn metafile_text_run(t: &craft_metafile::Text) -> (wordcraft_fonts::FaceRef,
     let encoded = wordcraft_doc::symbol_fonts::is_symbol_font(family)
         && (t.font.charset == craft_metafile::SYMBOL_CHARSET || t.text.chars().any(|c| matches!(c, '\u{F020}'..='\u{F0FF}')));
     if !encoded {
-        return (face, wordcraft_fonts::shape(&face, &t.text, &[], |c| c));
+        return MetafileTextRun::single(face, wordcraft_fonts::shape(&face, &t.text, &[], |c| c));
     }
     let unicode = |c| wordcraft_doc::symbol_fonts::symbol_char(family, c).unwrap_or(c);
     let private = |c| matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}');
     let missing_private = |c| private(unicode(c)) && (resolved.substituted || !resolved.face.covers(c));
     let own = |c| if !resolved.substituted && resolved.face.covers(c) { c } else { unicode(c) };
     if t.text.chars().all(|c| !missing_private(c) && face.covers(own(c))) {
-        return (face, wordcraft_fonts::shape(&face, &t.text, &[], own));
+        return MetafileTextRun::single(face, wordcraft_fonts::shape(&face, &t.text, &[], own));
     }
     let shown: Vec<char> = t.text.chars().map(unicode).filter(|c| !private(*c)).collect();
     // A named font's own encoded glyph must not be translated or moved to another
@@ -176,15 +176,91 @@ pub fn metafile_text_run(t: &craft_metafile::Text) -> (wordcraft_fonts::FaceRef,
         && t.text.chars().any(|c| resolved.face.covers(c) && (private(c) || wordcraft_doc::symbol_fonts::symbol_char(family, c).is_some()));
     if !shown.is_empty() && !owns_codes {
         if shown.iter().all(|c| face.covers(*c)) {
-            return (face, shape_metafile_symbols(face, &t.text, unicode, |c| private(unicode(c))));
+            return MetafileTextRun::single(face, shape_metafile_symbols(face, &t.text, unicode, |c| private(unicode(c))));
         }
         if let Some(fallback) = wordcraft_fonts::FontDb::global().fallback_for_run(&shown, face.id(), t.font.weight >= 600, t.font.italic) {
             face = wordcraft_fonts::FaceRef::of(&fallback);
-            return (face, shape_metafile_symbols(face, &t.text, unicode, |c| private(unicode(c))));
+            return MetafileTextRun::single(face, shape_metafile_symbols(face, &t.text, unicode, |c| private(unicode(c))));
         }
     }
-    let shaped = shape_metafile_symbols(face, &t.text, own, missing_private);
-    (face, shaped)
+    // Preserve owned codes in the named face, but resolve recognized uncovered characters
+    // independently. Unknown private codes stay missing rather than borrowing an unrelated icon.
+    let mut spans = Vec::new();
+    let mut choices = HashMap::new();
+    let (mut start, mut current) = (0, face);
+    let append = |spans: &mut Vec<MetafileTextSpan>, start, end, selected: wordcraft_fonts::FaceRef| {
+        if let Some(text) = t.text.get(start..end) {
+            let named = selected.id() == face.id();
+            let mut glyphs = shape_metafile_symbols(
+                selected,
+                text,
+                |c| if named { own(c) } else { unicode(c) },
+                |c| if named { missing_private(c) } else { private(unicode(c)) },
+            );
+            for glyph in &mut glyphs {
+                glyph.cluster += start;
+            }
+            spans.push(MetafileTextSpan { face: selected, glyphs });
+        }
+    };
+    for (offset, c) in t.text.char_indices() {
+        let selected = if missing_private(c) || face.covers(own(c)) {
+            face
+        } else {
+            *choices.entry(unicode(c)).or_insert_with(|| {
+                wordcraft_fonts::FontDb::global()
+                    .fallback_for_run(&[unicode(c)], face.id(), t.font.weight >= 600, t.font.italic)
+                    .map_or(face, |fallback| wordcraft_fonts::FaceRef::of(&fallback))
+            })
+        };
+        if offset > start && selected.id() != current.id() {
+            append(&mut spans, start, offset, current);
+            start = offset;
+        }
+        current = selected;
+    }
+    append(&mut spans, start, t.text.len(), current);
+    MetafileTextRun { face, spans }
+}
+
+/// A shaped metafile record, retaining the record's metrics and each span's actual font.
+pub struct MetafileTextRun {
+    /// The font whose metrics determine the record's em size, alignment and background cells.
+    pub face: wordcraft_fonts::FaceRef,
+    /// Contiguous shaped spans, with clusters in the original record's byte coordinates.
+    pub spans: Vec<MetafileTextSpan>,
+}
+
+/// Contiguous glyphs drawn by one face in a metafile record.
+pub struct MetafileTextSpan {
+    /// The actual face that owns these glyph ids and their font-unit metrics.
+    pub face: wordcraft_fonts::FaceRef,
+    /// Shaped glyphs with original text clusters and this face's native font-unit advances.
+    pub glyphs: Vec<ShapedGlyph>,
+}
+
+impl MetafileTextRun {
+    fn single(face: wordcraft_fonts::FaceRef, glyphs: Vec<ShapedGlyph>) -> Self {
+        Self { face, spans: vec![MetafileTextSpan { face, glyphs }] }
+    }
+
+    /// Each glyph and the font that owns its id, in the record's drawing order.
+    pub fn glyphs(&self) -> impl Iterator<Item = (wordcraft_fonts::FaceRef, &ShapedGlyph)> {
+        self.spans.iter().flat_map(|span| span.glyphs.iter().map(move |glyph| (span.face, glyph)))
+    }
+
+    /// Place all spans together, normalizing their font units without changing WMF advances.
+    pub fn layout(&self, t: &craft_metafile::Text) -> Option<MetafileTextLayout> {
+        let upem = if self.face.upem.is_finite() && self.face.upem > 0.0 { self.face.upem } else { 1000.0 };
+        let glyphs: Vec<_> = self
+            .glyphs()
+            .map(|(face, g)| {
+                let scale = upem / face.upem.max(1.0);
+                (g.cluster, f64::from(g.x_advance) * scale, f64::from(g.x_offset) * scale, f64::from(g.y_offset) * scale)
+            })
+            .collect();
+        layout_metafile_text(t, upem, self.face.ascent, self.face.descent, &glyphs)
+    }
 }
 
 /// Shape the recognized spans without exposing unknown private-use codes to a
@@ -326,7 +402,7 @@ struct Found {
 
 /// A metafile text run as drawn: its face, text, per-glyph ranges and glyph ids.
 struct MetaRun {
-    face: wordcraft_fonts::FaceRef,
+    faces: Vec<wordcraft_fonts::FaceRef>,
     text: String,
     ranges: Vec<Range<usize>>,
     gids: Vec<u32>,
@@ -342,7 +418,9 @@ impl Found {
         }
         let Some(runs) = self.metafiles.remove(key) else { return };
         for r in &runs {
-            self.run(&r.face, r.gids.iter().copied(), &r.text, &r.ranges);
+            for ((gid, range), face) in r.gids.iter().zip(&r.ranges).zip(&r.faces) {
+                self.run(face, std::iter::once(*gid), &r.text, std::slice::from_ref(range));
+            }
         }
         self.metafiles.insert(key.to_string(), runs);
     }
@@ -420,13 +498,18 @@ fn meta_runs(bytes: &[u8]) -> Vec<MetaRun> {
     let mut out = Vec::new();
     for item in &pic.items {
         let craft_metafile::Item::Text(t) = item else { continue };
-        let (face, shaped) = metafile_text_run(t);
-        let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
-        if layout_metafile_text(t, face.upem, face.ascent, face.descent, &glyphs).is_none() {
+        let run = metafile_text_run(t);
+        if run.layout(t).is_none() {
             continue;
         }
+        let shaped: Vec<_> = run.glyphs().map(|(_, g)| *g).collect();
         let ranges = cluster_ranges(&t.text, &shaped);
-        out.push(MetaRun { gids: shaped.iter().map(|g| g.gid).collect(), text: t.text.clone(), ranges, face });
+        out.push(MetaRun {
+            gids: shaped.iter().map(|g| g.gid).collect(),
+            text: t.text.clone(),
+            ranges,
+            faces: run.glyphs().map(|(face, _)| face).collect(),
+        });
     }
     out
 }

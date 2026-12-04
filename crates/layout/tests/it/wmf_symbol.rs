@@ -6,6 +6,12 @@ use wordcraft_fonts::{FontDb, shape};
 use wordcraft_layout::display::DisplayOptions;
 use wordcraft_layout::{LayoutCache, LayoutOptions, layout, layout_metafile_text, metafile_text_run};
 
+fn single_face_run(t: &craft_metafile::Text) -> (wordcraft_fonts::FaceRef, Vec<wordcraft_fonts::ShapedGlyph>) {
+    let run = metafile_text_run(t);
+    assert!(run.spans.iter().all(|span| span.face.id() == run.face.id()), "this control uses one face");
+    (run.face, run.glyphs().map(|(_, glyph)| *glyph).collect())
+}
+
 fn fixed_fonts() {
     assert!(FontDb::init_test_fonts(), "this integration process must initialize the pinned fonts first");
 }
@@ -36,6 +42,10 @@ fn named_symbol_fixture(raw: u32, unicode: u32) -> Vec<u8> {
     }
     let tables = u16::from_be_bytes(data[4..6].try_into().unwrap());
     let record = (0..usize::from(tables)).map(|i| 12 + 16 * i).find(|&i| data[i..i + 4] == *b"cmap").unwrap();
+    // Different valid font units make a missing per-face advance/outline scale visible.
+    let head = (0..usize::from(tables)).map(|i| 12 + 16 * i).find(|&i| data[i..i + 4] == *b"head").unwrap();
+    let head = u32::from_be_bytes(data[head + 8..head + 12].try_into().unwrap()) as usize;
+    data[head + 18..head + 20].copy_from_slice(&4096u16.to_be_bytes());
     while !data.len().is_multiple_of(4) {
         data.push(0);
     }
@@ -48,7 +58,7 @@ fn named_symbol_fixture(raw: u32, unicode: u32) -> Vec<u8> {
 
 fn record(function: u16, data: &[u8]) -> Vec<u8> {
     let mut data = data.to_vec();
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         data.push(0);
     }
     let mut out = ((data.len() as u32 + 6) / 2).to_le_bytes().to_vec();
@@ -68,7 +78,7 @@ fn wmf(family: &str, charset: u8, text: &[u8], dx: &[i16]) -> Vec<u8> {
     font.push(0);
     let mut run = words(&[20, 10, text.len() as i16, 0]);
     run.extend(text);
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         run.push(0);
     }
     run.extend(words(dx));
@@ -108,7 +118,7 @@ fn symbol_codes_shape_as_their_unicode_equivalents_without_symbol_installed() {
     assert!(wordcraft_fonts::word::resolve("Symbol", false, false).substituted);
     let t = text(&wmf("Symbol", 2, &[0xE5, 0xB4, 0x3D, 0x74], &[30, 20, 15, 25]));
     assert_eq!(t.text, "\u{F0E5}\u{F0B4}\u{F03D}\u{F074}");
-    let (face, actual) = metafile_text_run(&t);
+    let (face, actual) = single_face_run(&t);
     let expected = shape(&face, &t.text, &[], |c| wordcraft_doc::symbol_fonts::symbol_char("Symbol", c).unwrap_or(c));
     assert!(expected.iter().all(|g| g.gid != 0), "the chosen fallback must cover the equation symbols");
     assert_eq!(actual, expected, "WMF output must shape the Symbol encoding, not unrelated private-use characters");
@@ -137,7 +147,7 @@ fn symbol_parenthesis_pieces_choose_a_covering_fallback_face() {
     let requested = wordcraft_fonts::word::resolve("Symbol", false, false).face;
     assert!(pieces.iter().any(|c| !requested.covers(*c)), "the pinned fixture must exercise missing coverage in the initial substitute");
     let t = text(&wmf("Symbol", 2, &[0xE6, 0xE7, 0xE8, 0xF6, 0xF7, 0xF8], &[14; 6]));
-    let (face, actual) = metafile_text_run(&t);
+    let (face, actual) = single_face_run(&t);
     assert!(pieces.iter().all(|c| face.covers(*c)), "one fallback face must draw all parenthesis pieces");
     assert!(actual.iter().all(|g| g.gid != 0), "parenthesis pieces must draw actual glyphs");
     let expected = shape(&face, &t.text, &[], |c| wordcraft_doc::symbol_fonts::symbol_char("Symbol", c).unwrap_or(c));
@@ -146,7 +156,7 @@ fn symbol_parenthesis_pieces_choose_a_covering_fallback_face() {
 }
 
 #[test]
-fn a_named_symbol_faces_raw_glyph_survives_an_unmapped_code() {
+fn a_named_symbol_faces_raw_glyph_survives_uncovered_and_unmapped_codes() {
     fixed_fonts();
     let db = FontDb::global();
     let base = db.face("Source Sans 3", "Regular");
@@ -160,16 +170,82 @@ fn a_named_symbol_faces_raw_glyph_survives_an_unmapped_code() {
     assert_eq!(resolved.face.glyph_for('\u{F0E5}'), raw);
     assert_eq!(resolved.face.glyph_for('∑'), unicode);
     assert!(!resolved.face.covers('\u{F080}'));
-    let mut t = text(&wmf("Symbol (PCL6)", 2, &[0xE5, 0x80], &[17, 19]));
-    for stored in ["\u{F0E5}\u{F080}", "\u{00E5}\u{F080}"] {
-        t.text = stored.into();
-        let (face, shaped) = metafile_text_run(&t);
-        assert_eq!(face.id(), resolved.face.id(), "keep the genuine named face");
-        assert_eq!(shaped.iter().map(|g| g.gid).collect::<Vec<_>>(), vec![raw, 0], "keep its own raw glyph, not its different Unicode glyph");
-        assert_eq!(shaped.iter().map(|g| g.cluster).collect::<Vec<_>>(), t.text.char_indices().map(|(i, _)| i).collect::<Vec<_>>());
-        let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
-        let placed = layout_metafile_text(&t, face.upem, face.ascent, face.descent, &glyphs).unwrap();
-        assert_eq!(placed.glyphs.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0.0, 17.0]);
+    assert!(!resolved.face.covers('\u{239B}'), "the named fixture must need another face for the piece");
+    let fallback = db.fallback_for_run(&['\u{239B}'], resolved.face.id(), false, false).expect("a covering parenthesis-piece face");
+    let piece = fallback.glyph_for('\u{239B}');
+    let fallback = wordcraft_fonts::FaceRef::of(&fallback);
+    assert_ne!(piece, 0);
+    assert_ne!(resolved.face.upem, fallback.upem, "the fixture must exercise mixed font units");
+    let cases = [
+        (&[0xE5u8, 0x80][..], &[17i16, 19][..], ["\u{F0E5}\u{F080}", "\u{00E5}\u{F080}"], vec![raw, 0], vec![resolved.face.id()], vec![0.0, 17.0]),
+        (
+            &[0xE5u8, 0xE6, 0x80][..],
+            &[17i16, 19, 23][..],
+            ["\u{F0E5}\u{F0E6}\u{F080}", "\u{00E5}\u{00E6}\u{F080}"],
+            vec![raw, piece, 0],
+            vec![resolved.face.id(), fallback.id(), resolved.face.id()],
+            vec![0.0, 17.0, 36.0],
+        ),
+    ];
+    for (codes, dx, storage, want, faces, positions) in cases {
+        let bytes = wmf("Symbol (PCL6)", 2, codes, dx);
+        let mut t = text(&bytes);
+        for stored in storage {
+            t.text = stored.into();
+            let run = metafile_text_run(&t);
+            let shaped: Vec<_> = run.glyphs().map(|(_, glyph)| *glyph).collect();
+            assert_eq!(run.spans.iter().map(|span| span.face.id()).collect::<Vec<_>>(), faces);
+            assert_eq!(run.face.id(), resolved.face.id(), "keep the genuine named face");
+            assert_eq!(
+                shaped.iter().map(|g| g.gid).collect::<Vec<_>>(),
+                want,
+                "keep owned glyphs, cover recognized pieces, and leave unknown codes missing"
+            );
+            assert_eq!(shaped.iter().map(|g| g.cluster).collect::<Vec<_>>(), t.text.char_indices().map(|(i, _)| i).collect::<Vec<_>>());
+            let placed = run.layout(&t).unwrap();
+            assert_eq!(placed.glyphs.iter().map(|p| p.0).collect::<Vec<_>>(), positions);
+            let mut natural = t.clone();
+            natural.dx.clear();
+            let placed = run.layout(&natural).unwrap();
+            let owned_advance = f64::from(shaped[0].x_advance) * placed.em / resolved.face.upem;
+            let mut expected = vec![0.0, owned_advance];
+            if want.len() == 3 {
+                expected.push(owned_advance + f64::from(shaped[1].x_advance) * placed.em / fallback.upem);
+            }
+            assert_eq!(placed.glyphs.iter().map(|p| p.0).collect::<Vec<_>>(), expected);
+            t.h_align = craft_metafile::HAlign::Right;
+            let right = run.layout(&t).unwrap();
+            let width = dx.iter().map(|d| f64::from(*d)).sum::<f64>();
+            assert_eq!(right.glyphs.iter().map(|p| p.0).collect::<Vec<_>>(), positions.iter().map(|x| x - width).collect::<Vec<_>>());
+            assert_eq!([right.cell[0], right.cell[2]], [-width, 0.0], "one background cell spans the whole record");
+            t.h_align = craft_metafile::HAlign::Left;
+        }
+        let mut doc = Document::new();
+        let media = doc.add_media(bytes, "wmf");
+        let mut paragraph = wordcraft_doc::Paragraph::new();
+        paragraph
+            .insert_object(
+                0,
+                InlineObject::Image {
+                    media,
+                    w: 150.0,
+                    h: 50.0,
+                    alt: String::new(),
+                    float: Default::default(),
+                    crop: [0.0; 4],
+                    fx: Default::default(),
+                    ole: None,
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        doc.body = vec![wordcraft_doc::para_block(paragraph)];
+        let laid = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+        assert_eq!(
+            laid.missing_glyphs(&doc, &DisplayOptions::default(), None).chars,
+            vec![('\u{F080}', 1)],
+            "the covered piece must pass strict preflight alongside the owned glyph"
+        );
     }
 }
 
@@ -178,7 +254,7 @@ fn an_unmapped_symbol_code_does_not_hide_supported_parenthesis_pieces() {
     fixed_fonts();
     let bytes = wmf("Symbol", 2, &[0xE6, 0xE7, 0xE8, 0x80, 0xF6, 0xF7, 0xF8], &[11, 13, 17, 19, 23, 29, 31]);
     let t = text(&bytes);
-    let (face, shaped) = metafile_text_run(&t);
+    let (face, shaped) = single_face_run(&t);
     let mut doc = Document::new();
     let media = doc.add_media(bytes, "wmf");
     let mut paragraph = wordcraft_doc::Paragraph::new();
@@ -214,7 +290,7 @@ fn ordinary_wmf_text_keeps_its_decoded_characters_and_shaping() {
     fixed_fonts();
     let t = text(&wmf("Source Sans 3", 0, &[b'A', 0xE9], &[]));
     assert_eq!(t.text, "Aé");
-    let (face, actual) = metafile_text_run(&t);
+    let (face, actual) = single_face_run(&t);
     assert_eq!(actual, shape(&face, &t.text, &[], |c| c));
     assert!(actual.iter().all(|g| g.gid != 0));
 }
@@ -223,7 +299,7 @@ fn ordinary_wmf_text_keeps_its_decoded_characters_and_shaping() {
 fn unknown_symbol_families_do_not_borrow_another_fonts_private_glyphs() {
     fixed_fonts();
     let t = text(&wmf("Unknown symbol family", 2, &[0xE5], &[]));
-    let (face, actual) = metafile_text_run(&t);
+    let (face, actual) = single_face_run(&t);
     assert_eq!(t.text, "\u{F0E5}");
     assert_eq!(actual, shape(&face, &t.text, &[], |c| c));
     assert!(actual.iter().all(|g| g.gid == 0));
