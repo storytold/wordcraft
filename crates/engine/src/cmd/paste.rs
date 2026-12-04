@@ -337,7 +337,7 @@ fn clipboard_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
         Some(t) if !t.is_empty() => Ok(Pasted::Text(t)),
-        _ => Err(CmdError::Failed("the clipboard is empty".into())),
+        _ => Err(CmdError::ClipboardEmpty),
     }
 }
 

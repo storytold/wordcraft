@@ -85,15 +85,21 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
         || text.split_once('\n').is_some_and(|(address, description)| address.trim() == src && description.trim() == alt)
 }
 
+pub(crate) enum PasteFill {
+    Continue,
+    BitmapIfEmpty,
+    Handled(Result<Value, String>),
+}
+
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
-/// caller already gave are kept. `Some` when a picture paste was handled here.
-pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Result<Value, String>> {
+/// caller already gave are kept. For ordinary desktop Paste, unusable rich formats may leave
+/// a bitmap to try after the engine checks the content.
+pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill {
     if !is_paste(id) {
-        return None;
+        return PasteFill::Continue;
     }
-    let clip = handle(app)?;
-    let o = params.as_object_mut()?;
+    let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if !o.contains_key("privateClipboard") {
@@ -110,14 +116,14 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
             && paste_picture::names_picture_files(&text)
             && let Some(r) = paste_picture::paste(app, true)
         {
-            return Some(r);
+            return PasteFill::Handled(r);
         }
         o.insert("text".into(), Value::String(text));
     }
     // Keep Text Only needs nothing more; a caller that passed formats of its own (an agent, Paste
     // Special's OK) has them already.
     if id == "edit.pasteText" || ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)) {
-        return None;
+        return PasteFill::Continue;
     }
     if let Some(html) = read_markup(&clip, HTML) {
         o.insert("html".into(), Value::String(html));
@@ -129,20 +135,23 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
         let text = o.get("text").and_then(Value::as_str);
         let html = o.get("html").and_then(Value::as_str);
         if text.is_none() && html.is_none() && !o.contains_key("rtf") {
-            return paste_picture::paste(app, true);
+            return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
         }
         if text.is_none()
             && app.session.math.is_none()
             && let Some(r) = paste_picture::paste(app, false)
         {
-            return Some(r);
+            return PasteFill::Handled(r);
         }
         if app.session.math.is_none()
             && !cfg!(target_arch = "wasm32")
             && html.is_some_and(|html| single_image_offer(html, text))
             && let Ok(Some(png)) = paste_picture::bitmap_png(&clip)
         {
-            return Some(paste_picture::insert_bitmap(app, &png));
+            return PasteFill::Handled(paste_picture::insert_bitmap(app, &png));
+        }
+        if text.is_none() && app.session.math.is_none() && !cfg!(target_arch = "wasm32") {
+            return PasteFill::BitmapIfEmpty;
         }
     }
     // Native bitmap/image formats are for other programs. Our own paste keeps the original
@@ -158,7 +167,7 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
             o.insert("picture".into(), Value::String(data));
         }
     }
-    None
+    PasteFill::Continue
 }
 
 /// Return whether the command result `r` contains any copied payload (text, HTML, RTF, or MathML).
@@ -313,8 +322,7 @@ pub(crate) mod testing {
     /// [`MemoryClipboard`] that also answers `read_files` from a held `text/uri-list`, as the system and event
     /// clipboards do (the framework's memory clipboard answers none, so a test of copied files would find the
     /// clipboard holding only the list's text).
-    #[derive(Default)]
-    struct FilesClipboard(MemoryClipboard);
+    struct FilesClipboard(MemoryClipboard, Option<&'static str>);
 
     impl ClipboardBackend for FilesClipboard {
         fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
@@ -326,6 +334,9 @@ pub(crate) mod testing {
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            if let Some(error) = self.1 {
+                return Err(ClipboardError::Other(error.into()));
+            }
             self.0.read_image(limit)
         }
 
@@ -350,7 +361,12 @@ pub(crate) mod testing {
 
     /// An empty document whose window's clipboard holds `flavors`.
     pub(crate) fn app_holding(flavors: &[Flavor]) -> WordApp {
-        let mut clipboard = Clipboard::new(FilesClipboard::default());
+        app_holding_with_image_error(flavors, None)
+    }
+
+    /// Supply a backend read error for bitmap offers the memory clipboard would treat as absent.
+    pub(crate) fn app_holding_with_image_error(flavors: &[Flavor], image_error: Option<&'static str>) -> WordApp {
+        let mut clipboard = Clipboard::new(FilesClipboard(MemoryClipboard::default(), image_error));
         if !flavors.is_empty() {
             let _ = clipboard.write(flavors).unwrap();
         }

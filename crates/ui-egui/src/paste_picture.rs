@@ -135,7 +135,7 @@ fn read_picture_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system_clipboard::testing::{app_holding, rgba8};
+    use crate::system_clipboard::testing::{app_holding, app_holding_with_image_error, rgba8};
     use craft::platform::clipboard::{Flavor, RGBA8, URI_LIST};
 
     fn pictures(a: &mut WordApp) -> usize {
@@ -248,6 +248,76 @@ mod tests {
         let mut app = paste(malformed);
         assert_eq!(pictures(&mut app), 0);
         assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Image fallback");
+    }
+
+    #[test]
+    fn ordinary_paste_falls_back_to_pixels_when_rich_formats_have_no_content() {
+        use craft::platform::clipboard::{HTML, RTF};
+
+        let linked_image = br#"<a href="https://example.test/"><img src="https://example.test/picture.png"></a>"#;
+        for markup in [Flavor::new(HTML, linked_image.to_vec()), Flavor::new(RTF, br"{\rtf1\ansi}".to_vec())] {
+            let mut app = app_holding(&[rgba8(4, 4, 200), markup]);
+            let before = app.session.undo_depth();
+            app.run("edit.paste", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 1);
+            assert_eq!(wordcraft_render::image_size(app.session.doc.media.values().next().unwrap()), Some((4, 4)));
+            assert_eq!(app.session.undo_depth(), before + 1);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(pictures(&mut app), 0);
+            assert_eq!(app.session.undo_depth(), before);
+        }
+    }
+
+    #[test]
+    fn empty_rich_paste_distinguishes_unreadable_and_absent_bitmaps() {
+        use craft::platform::clipboard::RTF;
+        use wordcraft_doc::StoryRef;
+
+        let empty_rtf = Flavor::new(RTF, br"{\rtf1\ansi}".to_vec());
+        let malformed = Flavor::new(RGBA8, vec![1, 0, 0, 0, 1, 0, 0, 0]);
+        let mut absent = app_holding(std::slice::from_ref(&empty_rtf));
+        let before = absent.session.undo_depth();
+        let nothing = system_clipboard::nothing_to_paste(&absent);
+        assert_eq!(absent.run("edit.paste", json!({})).unwrap_err(), nothing);
+        assert_eq!(absent.session.undo_depth(), before);
+
+        let mut unreadable = app_holding_with_image_error(&[empty_rtf.clone(), malformed.clone()], Some("malformed bitmap"));
+        let before = unreadable.session.undo_depth();
+        let error = unreadable.run("edit.paste", json!({})).unwrap_err();
+        assert!(error.contains("malformed bitmap"), "{error}");
+        assert_eq!(unreadable.status_message().unwrap().text.as_str(), error);
+        assert_eq!(unreadable.session.undo_depth(), before);
+        assert_eq!(pictures(&mut unreadable), 0);
+
+        let mut with_text = app_holding_with_image_error(&[empty_rtf, malformed, Flavor::text("usable text")], Some("malformed bitmap"));
+        with_text.run("edit.paste", json!({})).unwrap();
+        assert_eq!(with_text.session.doc.plain_text(StoryRef::Body), "usable text");
+        assert_eq!(pictures(&mut with_text), 0);
+    }
+
+    #[test]
+    fn fallback_pixels_do_not_override_rich_content_or_a_refused_paste() {
+        use craft::platform::clipboard::{HTML, RTF};
+        use wordcraft_doc::StoryRef;
+
+        let empty_rtf = Flavor::new(RTF, br"{\rtf1\ansi}".to_vec());
+        let rich_html = Flavor::new(HTML, b"<p><strong>Rich content</strong></p>".to_vec());
+        let mut app = app_holding(&[rgba8(4, 4, 200), rich_html]);
+        app.run("edit.paste", json!({})).unwrap();
+        assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Rich content");
+        assert_eq!(pictures(&mut app), 0);
+
+        let mut app = app_holding(&[rgba8(4, 4, 200), empty_rtf.clone()]);
+        app.session.doc.settings.protection = Some("readOnly".into());
+        let err = app.run("edit.paste", json!({})).unwrap_err();
+        assert!(err.contains("edit.paste:") && err.contains("read only"), "{err}");
+        assert_eq!(pictures(&mut app), 0);
+
+        let mut app = app_holding(&[rgba8(4, 4, 200), empty_rtf]);
+        app.run("insert.equation", json!({"linear": "abc"})).unwrap();
+        assert!(app.session.math.is_some());
+        assert!(app.run("edit.paste", json!({})).is_err());
+        assert_eq!(pictures(&mut app), 0);
     }
 
     #[test]
