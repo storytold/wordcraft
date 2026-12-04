@@ -3894,9 +3894,9 @@ fn a_text_box_skips_the_min_height_probe_for_turned_text() {
     assert!(b.h > 80.0, "and so it runs on past the minimum height: {b:?}");
 }
 
-/// A single word longer than an at-least row's minimum height (0.3 cm / ~8.5 pt) runs past
-/// the row along its length instead of growing the row, as long as the wrapped pieces fit across
-/// the column.
+/// A single word longer than an at-least row's minimum height (0.3 cm / ~8.5 pt) breaks across
+/// multiple lines instead of growing the row, and letters wider than that minimum overhang the
+/// row along its length, as long as the wrapped lines fit across the column.
 #[test]
 fn a_word_longer_than_min_height_does_not_grow_an_at_least_row() {
     use wordcraft_doc::props::HeightRule;
@@ -3922,17 +3922,20 @@ fn a_word_longer_than_min_height_does_not_grow_an_at_least_row() {
             .unwrap();
         assert!((rect.h - min_h).abs() < 0.01, "{turn:?}: cell grew past min height {min_h}: {rect:?}");
         assert!(!clip, "{turn:?}: an at-least row does not clip overflowing text");
-        let extent = l.pages[0]
+        let (lines, extent) = l.pages[0]
             .items
             .iter()
             .find_map(|it| match it {
                 Placed::Lines { para, l0, l1, path, .. } if path.0 == [0, 0, 0, 0] => {
-                    Some(para.lines.get(*l0..*l1).unwrap_or(&[]).iter().filter_map(|line| line.xs.last().copied()).fold(0.0f32, f32::max))
+                    let lines = l1 - l0;
+                    let extent = para.lines.get(*l0..*l1).unwrap_or(&[]).iter().filter_map(|line| line.xs.last().copied()).fold(0.0f32, f32::max);
+                    Some((lines, extent))
                 }
                 _ => None,
             })
             .unwrap();
-        assert!(extent > min_h, "{turn:?}: word should run past the min height {min_h}, got {extent}");
+        assert!(lines > 1, "{turn:?}: word should break across multiple lines, got {lines}");
+        assert!(extent > min_h, "{turn:?}: letters should overhang the min height {min_h}, got {extent}");
     }
 }
 
