@@ -620,8 +620,9 @@ impl PreferencesModel for OptionsModel<'_> {
         ));
         let advanced = page_of("advanced", tl!("Advanced"), groups);
 
+        let addins = PageSpec::custom("addins", tl!("Add-ins"));
         let agents = PageSpec::custom("agents", tl!("Agents"));
-        vec![general, display, proofing, save, language, accessibility, advanced, agents]
+        vec![general, display, proofing, save, language, accessibility, advanced, addins, agents]
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -742,6 +743,10 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
+        if page == "addins" {
+            crate::plugin_ui::page(self.app, ui, false);
+            return false;
+        }
         if page == "agents" {
             Text::new(tl!("Every command is available to scripts and AI agents: run `wordcraft-cli mcp` for an MCP server, or start the app with `--control <port>` for the JSON control channel."))
                 .show(ui);

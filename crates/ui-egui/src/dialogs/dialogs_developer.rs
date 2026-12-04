@@ -178,6 +178,11 @@ pub fn book_tabs(app: &WordApp) -> Vec<String> {
     book(app).0.into_iter().filter(|(_, g)| !g.is_empty()).map(|(n, _)| n).collect()
 }
 
+/// The document's ribbon groups for `tab`, in tab order.
+pub fn book_groups(app: &WordApp, tab: &str) -> Vec<wordcraft_doc::RibbonGroup> {
+    book(app).0.into_iter().filter(|(n, _)| n.eq_ignore_ascii_case(tab)).flat_map(|(_, g)| g).collect()
+}
+
 /// Whether the document has buttons on `tab`.
 pub fn has_book_groups(app: &WordApp, tab: &str) -> bool {
     book(app).0.iter().any(|(n, g)| n.eq_ignore_ascii_case(tab) && !g.is_empty())
