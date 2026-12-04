@@ -180,6 +180,33 @@ fn options_panes_open_and_change_settings() {
     }
 }
 
+#[test]
+fn autosave_option_enables_saved_files_without_authorizing_open_only_files() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-option-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("saved.docx");
+    let path = path.to_string_lossy();
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Saved for the AutoSave test."})).unwrap();
+    a.run("file.save", json!({"path": path})).unwrap();
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    assert!(!a.autosaves());
+    let enable = |m: &mut OptionsModel<'_>| m.set("save.autosave", PrefValue::Bool(true));
+    with_model(&mut a, true, enable);
+    assert!(a.autosaves(), "Options re-enables an explicitly saved file");
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not grant permission to write an opened file");
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch may explicitly grant permission");
+    opened.run("file.autosave", json!({"value": false})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not restore a withdrawn grant for an opened file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One table over the Choice rows and the document's privacy options.
 #[test]
 fn save_privacy_checkboxes_set_the_privacy_options() {
@@ -203,8 +230,8 @@ fn save_privacy_checkboxes_set_the_privacy_options() {
     assert_eq!(a.session.prefs.region.as_deref(), Some("pl-PL"));
 }
 
-/// File › Options › Accessibility › Animation effects: the help line follows the runtime's resolved
-/// motion while System is chosen, and an explicit choice overrides it.
+/// File › Options › Accessibility › Animation effects: the help line reports the system setting
+/// while System is chosen and hardware is drawing.
 #[test]
 fn animation_effects_is_an_accessibility_option() {
     use crate::theme::Animations;
@@ -220,6 +247,48 @@ fn animation_effects_is_an_accessibility_option() {
     assert_eq!(h.state().ui.animations, Animations::On);
     options_frames(&mut h, 3);
     assert_eq!(system_help(&h), None, "only said while the system is followed");
+}
+
+/// #8364: Software drawing provides a separate reason when the system allows animations.
+#[test]
+fn animation_help_distinguishes_software_drawing_from_the_system_setting() {
+    use egui_kittest::kittest::Queryable;
+
+    const SOFTWARE_HELP: &str = "Animation effects are turned off because the window is drawn using software rendering.";
+    const GENERAL_HELP: &str = "Smooth scrolling and zooming, and menus and buttons that fade in. Off shows every change at once.";
+    let mut a = app();
+    a.set_software_drawing(true);
+    let mut h = options_harness(a, system_reducing_motion(false));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_some());
+    assert_eq!(system_help(&h), None);
+
+    for choice in ["on", "off"] {
+        h.state_mut().run("ui.animations", json!({"value": choice})).unwrap();
+        options_frames(&mut h, 3);
+        assert!(h.query_by_label_contains(GENERAL_HELP).is_some(), "{choice}: general help");
+        assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none(), "{choice}: no software restriction help");
+        assert_eq!(system_help(&h), None, "{choice}: no system setting help");
+    }
+
+    let mut a = app();
+    a.set_software_drawing(true);
+    let h = options_harness(a, system_reducing_motion(true));
+    assert_eq!(system_help(&h).as_deref(), Some("Your system has animation effects turned off."));
+    assert!(h.query_by_label_contains(SOFTWARE_HELP).is_none());
+}
+
+/// #2221: a window drawn by the processor stops the animations that follow the system; On still plays.
+#[test]
+fn software_drawing_stops_animations_that_follow_the_system() {
+    use crate::theme::Animations;
+    use craft::behavior::MotionMode;
+    let mut a = app();
+    assert_eq!(a.ui.animations, Animations::System);
+    assert_ne!(a.resolved_root().motion, MotionMode::Off, "a graphics card animates");
+    a.set_software_drawing(true);
+    assert_eq!(a.resolved_root().motion, MotionMode::Off);
+    a.ui.animations = Animations::On;
+    assert_eq!(a.resolved_root().motion, MotionMode::Full, "the person's own choice stands");
 }
 
 /// #838: in a Polish region lengths read `2,54 cm` (the region's unit and decimal comma).

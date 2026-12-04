@@ -12,13 +12,13 @@ use craft::ui::buttons::button::ButtonStyleKey;
 use craft::ui::buttons::icon_button::IconButtonStyleKey;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Switch;
-use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{AfterInk, Bind, BodyCx, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::display::{Divider, Text};
 use craft::ui::list::{UndoList, UndoMark, UndoRows, UndoWords, footer_text, undo_count};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::inspect;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Title, TitleBar};
@@ -104,11 +104,20 @@ fn leading(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
 /// The AutoSave switch: off and with the reason as its tooltip when AutoSave can't cover the document (#196,
 /// #176); a click then offers Save As where that helps. Returns the rect it took.
 fn autosave(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
-    let block = app.autosave_block();
+    // A file read from disk here is off, not blocked: the switch turns it on (#3307).
+    let block = app.autosave_switch_block();
     let on = app.autosaves() && block.is_none();
     let tip = block.as_ref().map_or_else(|| tl!("AutoSave saves every change to the file (needs a saved document)").to_string(), |b| b.reason());
     // The small switch, as the old title bar drew it.
-    let out = Switch::new(Bind::given(on)).label(tl!("AutoSave").to_string()).size(ControlSize::Sm).tooltip(TooltipSpec::new(tip)).show(ui);
+    // The label is muted while AutoSave is off (#7681); craft keeps the full ink where muted would fall below text contrast.
+    let ink = if on { AfterInk::Normal } else { AfterInk::Muted };
+    let out = with_env(
+        ui,
+        |o| {
+            o.values.set(ink);
+        },
+        |ui| Switch::new(Bind::given(on)).label(tl!("AutoSave").to_string()).size(ControlSize::Sm).tooltip(TooltipSpec::new(tip)).show(ui),
+    );
     if out.response.clicked() {
         match block {
             None => {
