@@ -38,6 +38,7 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
 fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value) {
     let when = app.session.doc.comments.get(&id).map(crate::local_time::comment_time).unwrap_or_default();
     let resolved = c.get("resolved").and_then(Value::as_bool).unwrap_or(false);
+    let saved_empty = app.session.doc.comments.get(&id).is_some_and(|cm| app.session.doc.plain_text(StoryRef::Part(cm.part)).trim().is_empty());
     Row::new().wrap(true).show(ui, |ui, _| {
         Text::new(when.clone()).show(ui);
         if resolved {
@@ -45,7 +46,15 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
         }
     });
     // Editable comment text (one undo step per edit, like the balloons).
-    comment_field(app, ui, document, id);
+    if !saved_empty {
+        app.canvas.new_comments.remove(&(document, id));
+    }
+    let is_new_unsaved = saved_empty && app.canvas.new_comments.contains(&(document, id));
+    comment_field(app, ui, ctx, document, id, is_new_unsaved);
+    // A brand-new comment that has not been saved yet offers only Save / Cancel, not Reply / Resolve (#8254).
+    if is_new_unsaved {
+        return;
+    }
     let open_key = egui::Id::unique(("comment_reply_open", document, id));
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -108,15 +117,40 @@ fn replies(app: &WordApp, root: u32) -> Vec<u32> {
 }
 
 /// The pending draft of comment `id`'s text in the open document, if any.
+/// Checks `CommentsPanelState::editing` first so an active balloon edit takes precedence over an older pane draft.
 fn draft_of(app: &WordApp, id: u32) -> Option<String> {
     let key = (thread_of(app, id).0, message_index(app, id));
-    app.canvas.comments.editing.as_ref().filter(|(t, i, _)| (t.0, *i) == key).map(|(_, _, text)| text.clone())
+    if let Some((_, _, text)) = app.canvas.comments.editing.as_ref().filter(|(t, i, _)| (t.0, *i) == key) {
+        return Some(text.clone());
+    }
+    app.canvas.comment_drafts.get(&(app.session.document_id(), id)).cloned()
+}
+
+/// Store a pending draft for comment `id` in the open document without disturbing drafts on other comments.
+fn set_draft(app: &mut WordApp, id: u32, text: String) {
+    let doc = app.session.document_id();
+    let key = (thread_of(app, id).0, message_index(app, id));
+    if app.canvas.comments.editing.as_ref().is_some_and(|(t, i, _)| (t.0, *i) == key) {
+        app.canvas.comments.editing = None;
+    }
+    app.canvas.comment_drafts.insert((doc, id), text);
+}
+
+/// Remove any pending draft for comment `id` in the open document.
+fn clear_draft(app: &mut WordApp, id: u32) {
+    let doc = app.session.document_id();
+    app.canvas.comment_drafts.remove(&(doc, id));
+    let key = (thread_of(app, id).0, message_index(app, id));
+    if app.canvas.comments.editing.as_ref().is_some_and(|(t, i, _)| (t.0, *i) == key) {
+        app.canvas.comments.editing = None;
+    }
 }
 
 /// Whether the open document has a comment or reply draft not yet written to it (typed, or
 /// kept after the document refused it): closing the page would lose it.
 pub(crate) fn has_comment_drafts(app: &WordApp) -> bool {
-    state_has_drafts(&app.canvas.comments)
+    let doc = app.session.document_id();
+    state_has_drafts(&app.canvas.comments) || app.canvas.comment_drafts.keys().any(|(d, _)| *d == doc)
 }
 
 /// Whether `state` holds a comment or reply draft: the open document's, or a parked document's.
@@ -134,17 +168,32 @@ pub(crate) const COMMENT_ROWS: usize = 10;
 /// at its own, narrower length would come out lines short of its text.
 const FIELD_LINES: usize = 2;
 
-/// A comment's text, editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
-/// then [`commit_comment`] writes it back with one `review.editComment`, so each editing session is one undo step.
-/// Escape gives back the text from before, so the draft goes.
-fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
+/// The id of comment `id`'s edit field, so New Comment can focus it.
+fn comment_edit_id(document: u64, id: u32) -> egui::Id {
+    egui::Id::unique(("comment_edit", document, id))
+}
+
+/// A comment's text, editable in place. Typing stays in a draft until the user clicks Save (or presses
+/// Ctrl+Enter / Cmd+Enter) or flushes pending drafts on document save/close; then [`commit_comment`]
+/// writes it back with one `review.editComment`, so each editing session is one undo step.
+/// Cancel (or Escape) discards the draft, and removes a brand-new empty comment.
+fn comment_field(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, saved_empty: bool) {
     let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return };
-    let (thread, index) = (thread_of(app, id), message_index(app, id));
-    let shown = draft_of(app, id).unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
+    let saved_text = app.session.doc.plain_text(StoryRef::Part(part));
+    let field = comment_edit_id(document, id);
+    if app.canvas.pending_comment_focus == Some(id) && focus::request(ctx, FocusTarget::Id(field)) {
+        app.canvas.pending_comment_focus = None;
+        app.canvas.focus_pending = false;
+        if draft_of(app, id).is_none() {
+            set_draft(app, id, saved_text.clone());
+        }
+    }
+    let shown = draft_of(app, id).unwrap_or(saved_text);
     // Read-only where comments can't change (a protected document), so nothing is typed in vain.
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
-    let field = ui.make_persistent_id(("comment_edit", document, id));
-    let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
+    let has_focus = ui.memory(|m| m.has_focus(field));
+    let save_shortcut = editable && has_focus && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+    let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown.clone()))
         .id(field)
         .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
@@ -152,18 +201,44 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
         .placeholder(tl!("Add a comment").to_owned())
         .enabled(editable)
         .show(ui);
+    let mut cancelled = false;
     for event in out.events.iter() {
         match event {
-            EditEvent::Update { value, .. } => drafts(app).editing = Some((thread, index, value.clone())),
+            EditEvent::Update { value, .. } => set_draft(app, id, value.clone()),
             EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
-                drafts(app).editing = Some((thread, index, after.clone()));
-                // A refusal is on the status line, and the draft stays.
-                let _ = commit_comment(app, id);
+                set_draft(app, id, after.clone());
             }
-            EditEvent::Cancel { .. } if draft_of(app, id).is_some() => {
-                drafts(app).editing = None;
+            EditEvent::Cancel { .. } => {
+                cancelled = true;
             }
             _ => {}
+        }
+    }
+    let is_editing = draft_of(app, id).is_some() || has_focus || saved_empty;
+    let mut saved = save_shortcut;
+    let latest = draft_of(app, id).unwrap_or(shown);
+    if editable && is_editing {
+        let can_save = !latest.trim().is_empty();
+        Row::new().wrap(true).show(ui, |ui, _| {
+            if Button::new(tl!("Save").to_owned()).enabled(can_save).show(ui).clicked() {
+                saved = true;
+            }
+            if Button::new(tl!("Cancel").to_owned()).show(ui).clicked() {
+                cancelled = true;
+            }
+        });
+    }
+    if saved && !latest.trim().is_empty() {
+        set_draft(app, id, latest);
+        let _ = commit_comment(app, id);
+        ctx.memory_mut(|m| m.surrender_focus(field));
+        app.canvas.focus_pending = true;
+    } else if cancelled {
+        clear_draft(app, id);
+        ctx.memory_mut(|m| m.surrender_focus(field));
+        app.canvas.focus_pending = true;
+        if app.canvas.new_comments.remove(&(document, id)) && saved_empty {
+            let _ = app.run("review.deleteComment", json!({"id": id}));
         }
     }
 }
@@ -177,7 +252,32 @@ pub(crate) fn commit_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
     {
         app.run("review.editComment", json!({"id": id, "text": text}))?;
     }
-    drafts(app).editing = None;
+    app.canvas.new_comments.remove(&(app.session.document_id(), id));
+    clear_draft(app, id);
+    Ok(())
+}
+
+/// Write back only a balloon-owned draft in `CommentsPanelState::editing`, leaving pane-origin
+/// drafts in `CanvasState::comment_drafts` unsaved when balloon selection changes (#8254).
+pub(crate) fn commit_balloon_comment(app: &mut WordApp, id: u32) -> Result<(), String> {
+    let key = (thread_of(app, id).0, message_index(app, id));
+    let Some(text) = app.canvas.comments.editing.as_ref().filter(|(t, i, _)| (t.0, *i) == key).map(|(_, _, text)| text.clone()) else {
+        return Ok(());
+    };
+    let doc = app.session.document_id();
+    // If the balloon only echoed an unchanged pane draft, keep it unsaved in `comment_drafts`.
+    if app.canvas.comment_drafts.get(&(doc, id)).is_some_and(|pane| *pane == text) {
+        app.canvas.comments.editing = None;
+        return Ok(());
+    }
+    if let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part)
+        && text != app.session.doc.plain_text(StoryRef::Part(part))
+    {
+        app.run("review.editComment", json!({"id": id, "text": text}))?;
+    }
+    app.canvas.comment_drafts.remove(&(doc, id));
+    app.canvas.new_comments.remove(&(doc, id));
+    app.canvas.comments.editing = None;
     Ok(())
 }
 
@@ -260,6 +360,19 @@ pub(crate) fn commit_reply(app: &mut WordApp, id: u32) -> Result<(), String> {
 /// returned (and is on the status line), and refused drafts stay.
 pub(crate) fn flush_comment_drafts(app: &mut WordApp) -> Result<(), String> {
     let mut first = Ok(());
+    let doc = app.session.document_id();
+    let pane_ids: Vec<u32> = app.canvas.comment_drafts.keys().filter(|(d, _)| *d == doc).map(|(_, id)| *id).collect();
+    for id in pane_ids {
+        let r = if app.session.doc.comments.contains_key(&id) {
+            commit_comment(app, id)
+        } else {
+            clear_draft(app, id);
+            Ok(())
+        };
+        if first.is_ok() {
+            first = r;
+        }
+    }
     if let Some((thread, index, _)) = drafts(app).editing.clone() {
         let id = u32::try_from(thread.0).ok().and_then(|root| message_id(app, root, index));
         let r = match id {

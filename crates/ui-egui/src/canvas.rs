@@ -117,6 +117,14 @@ pub struct CanvasState {
     pub(crate) glide: crate::caret_glide::CaretGlide,
     /// The comment selection and drafts, shared by the Comments pane and the balloons.
     pub(crate) comments: craft::review::ui::CommentsPanelState,
+    /// Comment id whose edit field in the Comments pane should receive focus on the next pass (#8254).
+    pub(crate) pending_comment_focus: Option<u32>,
+    /// Unsaved comment drafts typed in the Comments pane, keyed by `(document_id, comment_id)` so
+    /// creating or editing another comment preserves earlier unsaved drafts (#8254).
+    pub(crate) comment_drafts: std::collections::BTreeMap<(u64, u32), String>,
+    /// Newly created comments that have not yet been saved/committed, keyed by `(document_id, comment_id)`
+    /// so Cancel deletes only newly created comments (#8254).
+    pub(crate) new_comments: std::collections::BTreeSet<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -304,6 +312,8 @@ impl CanvasState {
             last_font_color: old.last_font_color,
             last_shading: old.last_shading,
             tab_kind: old.tab_kind,
+            comment_drafts: old.comment_drafts,
+            new_comments: old.new_comments,
             // The window's page is the same widget, and keeps the keyboard it had: without its id the page would
             // count as unfocused for the pass that shows the new document, and report no editor to the input method.
             // The pages it placed were the old document's.
@@ -424,6 +434,9 @@ impl Default for CanvasState {
             resident_pictures: 0,
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
+            pending_comment_focus: None,
+            comment_drafts: std::collections::BTreeMap::new(),
+            new_comments: std::collections::BTreeSet::new(),
             context_request: None,
             ruler_gesture: None,
             control_popup: None,

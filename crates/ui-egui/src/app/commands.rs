@@ -86,10 +86,19 @@ impl WordApp {
         {
             return r;
         }
+        let empty_comment = id == "review.newComment" && params.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty());
         let applied = applied_font(id, &params);
         let previous = std::mem::replace(&mut self.user_origin, true);
         let r = self.execute_user(id, params);
         self.user_origin = previous;
+        if empty_comment
+            && let Ok(v) = &r
+            && let Some(comment_id) = v.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+        {
+            self.canvas.pending_comment_focus = Some(comment_id);
+            self.canvas.new_comments.insert((self.session.document_id(), comment_id));
+            self.canvas.focus_pending = false;
+        }
         // A save error already on the status line is the reason to see; the refusal shows otherwise.
         if let (Some(e), true) = (refused, r.is_ok()) {
             self.status(e);
