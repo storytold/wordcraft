@@ -8,7 +8,7 @@ use super::floats::{
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
-use super::table_flow::table_start_need;
+use super::table_flow::{placed_off_flow, table_start_need};
 use super::{
     Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
     ViewMode, outline, para,
@@ -490,16 +490,12 @@ impl<'a> Flow<'a> {
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
-        // An in-flow table starts below the paragraph's space after; a floating one takes no room
-        // in the text flow (#8394).
-        let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(t)) if t.props.float.is_none()) {
-            rp.space_after
-        } else {
-            0.0
-        };
+        // The page body's height, which decides whether a floating table leaves the text flow.
+        let room = (!pb.web).then(|| pb.uncapped_bottom() - pb.top);
         let need = height
             + if rp.keep_next && !closes_page {
-                gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
+                let gap = table_gap(ctx, self.block, rp.space_after, self.laid_width, room).unwrap_or(0.0);
+                gap + next_first_line(ctx, self.block, self.laid_width, room, 0, pb.next_starts_page, &mut ctx.counters.clone())
             } else {
                 0.0
             };
@@ -1239,7 +1235,17 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
 /// kept with the next too (a chain moves together in Word). Word carries a kept heading over
 /// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
 /// on a new page, so the chain ends at the paragraph closing this one.
-fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters) -> f32 {
+/// The space after of paragraph `block` (`space_after`) above the table that follows it, when one
+/// does: an in-flow table starts below it; one `place_table` places at its own position takes no
+/// room in the text flow (#8394). `room`: the page body's height, as for [`placed_off_flow`].
+fn table_gap(ctx: &mut Ctx, block: usize, space_after: f32, width: f32, room: Option<f32>) -> Option<f32> {
+    match ctx.doc.body.get(block + 1).map(|b| &**b) {
+        Some(Block::Table(t)) => Some(if placed_off_flow(ctx, t, block + 1, width, room) { 0.0 } else { space_after }),
+        _ => None,
+    }
+}
+
+fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, room: Option<f32>, depth: usize, new_page: bool, counters: &mut Counters) -> f32 {
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(p)) => {
             // Keep list indents and label metrics without consuming the document counters.
@@ -1284,8 +1290,8 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                     + top
                     + pl.height
                     + bottom
-                    + pl.rp.space_after
-                    + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
+                    + table_gap(ctx, block + 1, pl.rp.space_after, width, room).unwrap_or(pl.rp.space_after)
+                    + next_first_line(ctx, block + 1, width, room, depth + 1, new_page, counters)
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).
@@ -1305,7 +1311,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                     }
             }
         }
-        Some(Block::Table(t)) if t.props.float.is_none() => table_start_need(ctx, t, block + 1, width),
+        Some(Block::Table(t)) if !placed_off_flow(ctx, t, block + 1, width, room) => table_start_need(ctx, t, block + 1, width),
         Some(Block::Table(_)) => 24.0,
         None => 0.0,
     }

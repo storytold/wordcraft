@@ -19019,34 +19019,75 @@ fn a_caption_kept_with_a_table_counts_its_space_after() {
 }
 
 /// A floating table takes no room in the text flow, so it doesn't start below the space after of
-/// a paragraph kept with it: that space doesn't move the paragraph to the next page (#8394). The
-/// bottom margin shrinks a point at a time, so the caption lands at every offset from the foot.
+/// a paragraph kept with it: that space doesn't move the paragraph to the next page (#8394), nor
+/// the first of a chain of kept paragraphs ending at the table. The bottom margin shrinks a point at
+/// a time, so the captions land at every offset from the foot.
 #[test]
 fn a_caption_kept_with_a_floating_table_ignores_its_space_after() {
     use wordcraft_doc::para::Anchor;
     use wordcraft_doc::props::TableFloat;
-    let caption_page = |extra: f32, after: f32| {
-        let fill = 22;
-        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+    let caption_page = |captions: usize, extra: f32, after: f32| {
+        let fill = 24;
+        let mut d = Document::from_text(&format!("{}{}", "filler\n".repeat(fill), vec!["Caption"; captions].join("\n")));
         d.last_section.margin_bottom -= extra;
-        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| {
-            p.keep_next = Some(true);
-            p.space_after = Some(after);
-        })
-        .unwrap();
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill + captions - 1, 1), &|p| p.keep_next = Some(true)).unwrap();
+        // The space after of the caption next to the table.
+        d.format_paragraphs(&Pos::body(fill + captions - 1, 0), &Pos::body(fill + captions - 1, 0), &|p| p.space_after = Some(after)).unwrap();
         let mut t = Table::new(1, 1, 200.0);
         t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Floating", Default::default()))];
         t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
-        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        d.insert_block(StoryRef::Body, &Path::top(fill + captions), wordcraft_doc::Block::Table(t)).unwrap();
         lay(&d)
             .pages
             .iter()
             .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
             .unwrap()
     };
+    for captions in [1, 2] {
+        for extra in 0..60 {
+            let extra = extra as f32;
+            assert_eq!(
+                caption_page(captions, extra, 40.0),
+                caption_page(captions, extra, 0.0),
+                "{captions} captions, bottom margin -{extra}: 40 pt after moved the first caption"
+            );
+        }
+    }
+}
+
+/// A floating table taller than the page runs across pages in the text flow, so it starts below
+/// the space after of a paragraph kept with it, as a table in the text does: the caption goes over
+/// with the table's first row rather than stay alone at the foot of the page. The bottom margin
+/// shrinks a point at a time.
+#[test]
+fn a_caption_kept_with_a_floating_table_too_tall_for_a_page_counts_its_space_after() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::{HeightRule, TableFloat};
     for extra in 0..60 {
-        let extra = extra as f32;
-        assert_eq!(caption_page(extra, 40.0), caption_page(extra, 0.0), "bottom margin -{extra}: 40 pt after moved the caption");
+        let fill = 22;
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        d.last_section.margin_bottom -= extra as f32;
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(40.0);
+        })
+        .unwrap();
+        let mut t = Table::new(60, 1, 200.0);
+        for row in &mut t.rows {
+            row.props.height = Some(24.0);
+            row.props.height_rule = HeightRule::Exact;
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Row", Default::default()))];
+        }
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let page = l
+            .pages
+            .iter()
+            .find(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
+            .unwrap();
+        let rows: Vec<usize> = page.items.iter().filter_map(|it| if let Placed::Cell { row, .. } = it { Some(*row) } else { None }).collect();
+        assert!(rows.contains(&0), "bottom margin -{extra}: the caption's page holds rows {rows:?}");
     }
 }
 

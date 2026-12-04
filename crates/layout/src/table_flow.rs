@@ -100,6 +100,23 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
     head + hi
 }
 
+/// Whether a floating table laid out as `tl` is placed at its own position: it fits in `room`, the
+/// page body's height. A taller one runs across pages in the text flow ([`place_table`]).
+fn fits_floating(tl: &table::TableLayout, room: f32) -> bool {
+    tl.rows.iter().map(|r| r.height).sum::<f32>() <= room + 0.01
+}
+
+/// Whether [`place_table`] will place table `t` at its own position, taking no room in the text
+/// flow: a floating table that fits in `room`, the page body's height (`None` in Web layout, where
+/// every table is in the flow). A look ahead, as [`table_start_need`].
+pub(crate) fn placed_off_flow(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, room: Option<f32>) -> bool {
+    let (Some(room), Some(_)) = (room, t.props.float) else { return false };
+    let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+    let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
+    (ctx.counters, ctx.eq_count) = (counters, eq_count);
+    fits_floating(&tl, room)
+}
+
 fn row_keeps_next(row: &table::RowLayout) -> bool {
     let Some(items) = row.cells.first().and_then(|cell| row.items.get(cell.items.clone())) else { return false };
     let Some((depth, story)) = items
@@ -209,8 +226,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // Before Word 2013 layout (compatibility mode 15) an offset places the first cell's text,
         // so the edge sits a cell margin further out.
         let legacy = if ctx.doc.settings.compat_mode < 15 { table::first_cell_left_margin(ctx, t) } else { 0.0 };
-        let h: f32 = tl.rows.iter().map(|r| r.height).sum();
-        if h <= pb.uncapped_bottom() - pb.top + 0.01 {
+        if fits_floating(&tl, pb.uncapped_bottom() - pb.top) {
             place_floating_table(ctx, pb, &tl, &f, legacy, block, body_top);
             return;
         }
