@@ -25,6 +25,8 @@ mod nested_cant_split;
 mod numeral;
 mod pages;
 mod styleref;
+mod symbol_field;
+mod symbol_field_codes;
 mod table_contact;
 mod table_first_line;
 mod textbox;
