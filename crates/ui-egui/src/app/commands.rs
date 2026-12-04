@@ -726,6 +726,7 @@ impl WordApp {
                 "exportPng" => self.export_dialog("png"),
                 "saveEmbedded" => self.save_embedded_dialog(req.get("part").and_then(Value::as_str)),
                 "insertPicture" => self.pick_picture(),
+                "insertTextFromFile" => self.pick_text_from_file(),
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
                 "print" => {
