@@ -26,6 +26,7 @@ pub(crate) fn install_with(ctx: &egui::Context, spec: InstallSpec) {
     if let Err(error) = craft::ui::shell::embed::install(ctx, spec, &crate::ui_fonts(crate::i18n::Lang::EN)) {
         panic!("the craft runtime installs on a fresh test context: {error}");
     }
+    crate::theme::install_legacy_fonts(ctx);
 }
 
 /// Hands the runtime the app's input before a pass, as eframe's raw-input hook does: the command catalog, each

@@ -12,7 +12,7 @@ use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::office_dialog::OfficeDialog as Dialog;
-use wordcraft_ui_egui::{Services, WordApp};
+use wordcraft_ui_egui::{Services, WordApp, test_support};
 
 const ID: &str = "org.wordcraft.ui-dialogs";
 
@@ -128,7 +128,10 @@ fn load() {
 }
 
 fn harness(app: WordApp) -> Harness<'static, WordApp> {
-    Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+    // The craft runtime installs before the first frame, and every pass gets the app's input, as the desktop driver
+    // runs it: a bare context has no command registry, so a scoped command resolves to app scope and the canvas's
+    // publish of its view commands asserts.
+    Harness::builder().with_context_setup(test_support::install).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -136,6 +139,22 @@ fn harness(app: WordApp) -> Harness<'static, WordApp> {
         },
         app,
     )
+}
+
+/// The frames of a test: the runtime gets the app's input (`WordApp::frame_input`) before each pass, so a clicked
+/// control's command runs.
+trait AppSteps {
+    fn app_steps(&mut self, n: usize);
+}
+
+impl AppSteps for Harness<'_, WordApp> {
+    fn app_steps(&mut self, n: usize) {
+        for _ in 0..n {
+            let ctx = self.ctx.clone();
+            test_support::input(&ctx, self.state_mut());
+            self.step();
+        }
+    }
 }
 
 fn shown(h: &Harness<'_, WordApp>) -> Option<String> {
@@ -159,7 +178,7 @@ fn dialogs_chain_and_end_by_opening_a_file() {
     // Run from the interface (a ribbon button, a menu item), the app draws it.
     a.run("plugins.run", json!({"plugin": ID, "command": "browse"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(shown(&h).as_deref(), Some("Open from the cloud"));
     // A script reading the UI's state sees which dialog this is, and the add-in's dialog in it.
     let state = serde_json::to_value(&h.state().dialog).unwrap();
@@ -169,23 +188,23 @@ fn dialogs_chain_and_end_by_opening_a_file() {
     assert!(h.query_by_label("Up").is_some(), "the add-in's button");
     // A click picks the folder, OK runs `browse` with its id, and the answer is the next dialog.
     h.get_by_label("Reports, Folder").click();
-    h.run_steps(3);
+    h.app_steps(3);
     h.get_by_label("Go").click();
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(shown(&h).as_deref(), Some("Reports"), "dialogs chain");
     // Picking the file opens it as File › Open does, with where it came from.
     h.get_by_label("Budget.docx, 12 KB").click();
-    h.run_steps(3);
+    h.app_steps(3);
     h.get_by_label("Open").click();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.state().dialog.is_none(), "the last dialog closed: {:?} {:?}", h.state().dialog.as_ref().map(|d| d.name()), h.state().status_text());
     assert_eq!(h.state().session.path.as_deref(), Some(doc_path().as_path()));
     assert_eq!(h.state().session.location_label.as_deref(), Some("Cloud · Budget.docx"));
     // Cancel just closes.
     h.state_mut().run("plugins.run", json!({"plugin": ID, "command": "browse"})).unwrap();
-    h.run_steps(3);
+    h.app_steps(3);
     h.get_by_label("Cancel").click();
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.state().dialog.is_none());
 }
 
@@ -194,27 +213,27 @@ fn forms_send_their_fields_and_failures_keep_the_dialog() {
     let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
     a.run("plugins.run", json!({"plugin": ID, "command": "signIn"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(shown(&h).as_deref(), Some("Sign in"));
     assert!(h.query_by_label("Password").is_some());
     // Without a name the add-in refuses: the dialog stays, saying why.
     assert!(wordcraft_ui_egui::plugin_dialog::press_ok(h.state_mut()));
-    h.run_steps(3);
+    h.app_steps(3);
     assert_eq!(shown(&h).as_deref(), Some("Sign in"));
-    assert!(h.query_by_label("Type a name.").is_some(), "the add-in's error, as given");
+    assert!(h.query_all_by_label("Type a name.").next().is_some(), "the add-in's error, as given");
     // A number that isn't one doesn't go to the add-in.
     if let Some(Dialog::Plugin(d)) = &mut h.state_mut().dialog {
         assert!(d.set_field("n", "many"));
     }
     assert!(!wordcraft_ui_egui::plugin_dialog::press_ok(h.state_mut()));
-    h.run_steps(3);
+    h.app_steps(3);
     assert!(h.query_by_label("Copies must be a number.").is_some());
     if let Some(Dialog::Plugin(d)) = &mut h.state_mut().dialog {
         assert!(d.set_field("n", "3") && d.set_field("name", "Ada"));
     }
-    h.run_steps(2);
+    h.app_steps(2);
     h.get_by_label("OK").click();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.state().dialog.is_none());
     assert_eq!(h.state().session.doc.plain_text(wordcraft_engine::doc::StoryRef::Body), "Hi Ada (3.0)");
 }
@@ -226,19 +245,19 @@ fn a_multiline_code_field_keeps_its_lines() {
     let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
     a.run("plugins.run", json!({"plugin": ID, "command": "code"})).unwrap();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.app_steps(4);
     assert_eq!(shown(&h).as_deref(), Some("Run R"));
     h.get_by_label("R code").click();
-    h.run_steps(2);
+    h.app_steps(2);
     h.get_by_label("R code").type_text("\ny <- 2");
-    h.run_steps(2);
+    h.app_steps(2);
     h.key_press(egui::Key::Enter);
-    h.run_steps(2);
+    h.app_steps(2);
     assert_eq!(shown(&h).as_deref(), Some("Run R"), "Enter in the code is a new line, not OK");
     h.get_by_label("R code").type_text("x + y");
-    h.run_steps(3);
+    h.app_steps(3);
     h.get_by_label("OK").click();
-    h.run_steps(4);
+    h.app_steps(4);
     assert!(h.state().dialog.is_none(), "{:?}", h.state().status_text());
     assert_eq!(h.state().session.doc.plain_text(wordcraft_engine::doc::StoryRef::Body), "x <- 1 | y <- 2 | x + y");
 }
