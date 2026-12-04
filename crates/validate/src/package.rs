@@ -836,12 +836,9 @@ fn check_directory_records(dir: Option<&CentralDirectory>, unique_count: usize, 
         }
         acc.set_incomplete();
     }
-    if let Some((index, reason, count)) = dir.withheld_local_disks {
+    if let Some((index, reason, count)) = dir.withheld_local_attribution {
         let name = dir.decoded_names.get(index).map_or("an entry", String::as_str);
-        let cause = match reason {
-            WithheldLocalDisk::EntryStart(disk) => format!("starting disk {disk}"),
-            WithheldLocalDisk::ArchiveFooter(disk) => format!("archive footer disk {disk}"),
-        };
+        let cause = withheld_local_cause(reason);
         if count == 1 {
             acc.note(format!(
                 "local ZIP header for {name} was not attributed from the supplied archive bytes ({cause}); its local version needed to extract was not checked"
@@ -941,17 +938,15 @@ fn decode_zip_name<'a>(mut raw: &'a [u8], utf8: bool, extra: &'a [u8]) -> Option
 }
 
 /// Reject records the reader cannot include in its central table, returning the resolved
-/// `(local_header_offset, compressed_size, disk_number_start)` tuple on acceptance. `by_index_raw`
-/// would parse local headers, initialize data-start caches and seek the archive; do not make
-/// directory identity depend on opening a part a second time. The walk already bounds these fields
-/// to their 16-bit lengths. Reader-rejected metadata leaves identity unknown rather than allowing
-/// a retry to invent duplicates.
-fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<(u64, u64, u32)> {
+/// `(local_header_offset, compressed_size)` pair on acceptance. `by_index_raw` would parse local
+/// headers, initialize data-start caches and seek the archive; do not make directory identity
+/// depend on opening a part a second time. The walk already bounds these fields to their 16-bit
+/// lengths. Reader-rejected metadata leaves identity unknown rather than allowing a retry to
+/// invent duplicates.
+fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], directory_start: u64) -> Option<(u64, u64)> {
     let mut local = u64::from(u32_at(header, 42)?);
     let mut compressed = u64::from(u32_at(header, 20)?);
     let mut uncompressed = u64::from(u32_at(header, 24)?);
-    let mut disk_start = u32::from(u16_at(header, 34)?);
-    let mut disk_start_sentinel = disk_start == u32::from(u16::MAX);
     let mut method = u16_at(header, 10)?;
     let mut aes = false;
     let mut decoded_comment = None;
@@ -976,12 +971,6 @@ fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], di
                     }
                 }
                 field.get(at..)?;
-                // Per APPNOTE 4.5.3, a ZIP64 disk-start slot applies only when the
-                // fixed central-header disk-start field holds the 0xFFFF sentinel.
-                if disk_start_sentinel && let Some(next_disk) = u32_at(field, at) {
-                    disk_start = next_disk;
-                    disk_start_sentinel = false;
-                }
             }
             0x000a => match zip::extra_fields::Ntfs::try_from_reader(&mut Cursor::new(extra.get(offset..)?), len) {
                 Ok(_) => {}
@@ -1023,7 +1012,146 @@ fn reader_accepts_central_record(header: &[u8], extra: &[u8], comment: &[u8], di
     }
     // The reader checks the final method after applying AES extra fields and the
     // final ZIP64 local offset before accepting this record into its table.
-    if (method == 99 && !aes) || local >= directory_start { None } else { Some((local, compressed, disk_start)) }
+    if (method == 99 && !aes) || local >= directory_start { None } else { Some((local, compressed)) }
+}
+
+/// Result of scanning an entry's central-directory extra fields for ZIP64 (`0x0001`) blocks.
+enum Zip64Blocks<'a> {
+    None,
+    One(&'a [u8]),
+    Duplicate,
+    Malformed,
+}
+
+/// Scan all extra fields in a central-directory record for ZIP64 (`0x0001`) blocks.
+fn scan_zip64_extra(extra: &[u8]) -> Zip64Blocks<'_> {
+    let mut found = None;
+    let mut offset = 0usize;
+    while offset < extra.len() {
+        let Some(tag) = u16_at(extra, offset) else { return Zip64Blocks::Malformed };
+        let Some(len) = u16_at(extra, offset + 2) else { return Zip64Blocks::Malformed };
+        let Some(start) = offset.checked_add(4) else { return Zip64Blocks::Malformed };
+        let Some(end) = start.checked_add(usize::from(len)) else { return Zip64Blocks::Malformed };
+        let Some(field) = extra.get(start..end) else { return Zip64Blocks::Malformed };
+        if tag == 0x0001 {
+            if found.is_some() {
+                return Zip64Blocks::Duplicate;
+            }
+            found = Some(field);
+        }
+        offset = end;
+    }
+    match found {
+        Some(field) => Zip64Blocks::One(field),
+        None => Zip64Blocks::None,
+    }
+}
+
+/// Resolve a central-directory entry's local-header offset for local version-needed attribution,
+/// or return why attribution must be withheld.
+///
+/// Local attribution runs only when the archive footer disk is 0, at most one ZIP64 (`0x0001`)
+/// extra block is present, the entry's starting disk is known to be 0 (explicit fixed 0, or fixed
+/// `0xFFFF` resolved to 0 by that single ZIP64 block), and any `0xFFFFFFFF` local-offset sentinel
+/// is resolved from that same single ZIP64 block.
+fn attributed_local_offset(header: &[u8], extra: &[u8], archive_footer_disk: u32) -> Result<u64, WithheldLocalAttribution> {
+    if archive_footer_disk != 0 {
+        return Err(WithheldLocalAttribution::ArchiveFooter(archive_footer_disk));
+    }
+    let zip64 = match scan_zip64_extra(extra) {
+        Zip64Blocks::None => None,
+        Zip64Blocks::One(field) => Some(field),
+        Zip64Blocks::Duplicate => return Err(WithheldLocalAttribution::DuplicateZip64),
+        Zip64Blocks::Malformed => return Err(WithheldLocalAttribution::MalformedExtra),
+    };
+    let Some(fixed_disk) = u16_at(header, 34) else {
+        return Err(WithheldLocalAttribution::UnresolvedDisk);
+    };
+    let Some(fixed_local) = u32_at(header, 42) else {
+        return Err(WithheldLocalAttribution::UnresolvedLocalOffset);
+    };
+    if fixed_disk != 0 && fixed_disk != u16::MAX {
+        return Err(WithheldLocalAttribution::EntryStart(u32::from(fixed_disk)));
+    }
+    match zip64 {
+        None => {
+            if fixed_disk == u16::MAX {
+                return Err(WithheldLocalAttribution::UnresolvedDisk);
+            }
+            if fixed_local == u32::MAX {
+                return Err(WithheldLocalAttribution::UnresolvedLocalOffset);
+            }
+            Ok(u64::from(fixed_local))
+        }
+        Some(field) => resolve_single_zip64_attribution(header, fixed_disk, fixed_local, field),
+    }
+}
+
+/// Resolve disk-0 proof and local-header offset from a single ZIP64 (`0x0001`) extra block.
+fn resolve_single_zip64_attribution(header: &[u8], fixed_disk: u16, fixed_local: u32, field: &[u8]) -> Result<u64, WithheldLocalAttribution> {
+    let Some(fixed_compressed) = u32_at(header, 20) else {
+        return Err(WithheldLocalAttribution::UnresolvedLocalOffset);
+    };
+    let Some(fixed_uncompressed) = u32_at(header, 24) else {
+        return Err(WithheldLocalAttribution::UnresolvedLocalOffset);
+    };
+    let full_block = field.len() >= 24;
+    let mut at = 0usize;
+    for is_sentinel in [fixed_uncompressed == u32::MAX, fixed_compressed == u32::MAX] {
+        if full_block || is_sentinel {
+            if u64_at(field, at).is_none() {
+                return Err(unresolved_zip64_reason(fixed_disk));
+            }
+            at += 8;
+        }
+    }
+    let (local, local_disagrees) = if fixed_local == u32::MAX {
+        let Some(offset) = u64_at(field, at) else {
+            return Err(WithheldLocalAttribution::UnresolvedLocalOffset);
+        };
+        at += 8;
+        (offset, false)
+    } else if full_block {
+        let Some(block_local) = u64_at(field, at) else {
+            return Err(WithheldLocalAttribution::UnresolvedLocalOffset);
+        };
+        at += 8;
+        (u64::from(fixed_local), block_local != u64::from(fixed_local))
+    } else {
+        (u64::from(fixed_local), false)
+    };
+    if fixed_disk == u16::MAX {
+        if field.len() != at + 4 {
+            return Err(WithheldLocalAttribution::UnresolvedDisk);
+        }
+        let Some(disk) = u32_at(field, at) else {
+            return Err(WithheldLocalAttribution::UnresolvedDisk);
+        };
+        if disk != 0 {
+            return Err(WithheldLocalAttribution::EntryStart(disk));
+        }
+    }
+    if local_disagrees {
+        return Err(WithheldLocalAttribution::UnresolvedLocalOffset);
+    }
+    Ok(local)
+}
+
+/// Choose the withholding cause when an earlier ZIP64 size slot is truncated.
+fn unresolved_zip64_reason(fixed_disk: u16) -> WithheldLocalAttribution {
+    if fixed_disk == u16::MAX { WithheldLocalAttribution::UnresolvedDisk } else { WithheldLocalAttribution::UnresolvedLocalOffset }
+}
+
+/// Format the coverage-note cause for a withheld local-header attribution.
+fn withheld_local_cause(reason: WithheldLocalAttribution) -> String {
+    match reason {
+        WithheldLocalAttribution::EntryStart(disk) => format!("starting disk {disk}"),
+        WithheldLocalAttribution::ArchiveFooter(disk) => format!("archive footer disk {disk}"),
+        WithheldLocalAttribution::DuplicateZip64 => "duplicate ZIP64 extra blocks".to_string(),
+        WithheldLocalAttribution::UnresolvedDisk => "unresolved ZIP64 starting disk".to_string(),
+        WithheldLocalAttribution::UnresolvedLocalOffset => "ambiguous or unresolved ZIP64 local offset".to_string(),
+        WithheldLocalAttribution::MalformedExtra => "unreadable central extra fields".to_string(),
+    }
 }
 
 /// CP437's upper half; ASCII/control bytes in the lower half keep their byte values.
@@ -1052,11 +1180,20 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> {
 
 /// Why local-header attribution was withheld for an examined entry.
 #[derive(Clone, Copy)]
-enum WithheldLocalDisk {
+enum WithheldLocalAttribution {
     /// The entry's resolved central-directory starting disk number is nonzero.
     EntryStart(u32),
     /// The archive's central-directory footer disk number is nonzero.
     ArchiveFooter(u32),
+    /// The entry's central-directory extra fields contain more than one ZIP64 (`0x0001`) block.
+    DuplicateZip64,
+    /// The entry's starting disk sentinel (`0xFFFF`) could not be resolved from a single ZIP64 block.
+    UnresolvedDisk,
+    /// The entry's local-header offset sentinel (`0xFFFFFFFF`) could not be resolved unambiguously
+    /// from a single ZIP64 block, or a full ZIP64 block disagreed with the fixed offset.
+    UnresolvedLocalOffset,
+    /// The entry's central-directory extra fields could not be scanned completely for ZIP64 blocks.
+    MalformedExtra,
 }
 
 /// The parsed zip central directory: the raw records examined within the entry budget, and
@@ -1075,9 +1212,9 @@ struct CentralDirectory<'a> {
     /// First entry index and total count of examined entries whose local header could not be read
     /// completely before the central directory.
     unreadable_local_headers: Option<(usize, usize)>,
-    /// First entry index, withholding disk cause, and total count of examined entries whose local
-    /// attribution was withheld because the entry or archive footer has a nonzero disk number.
-    withheld_local_disks: Option<(usize, WithheldLocalDisk, usize)>,
+    /// First entry index, withholding cause, and total count of examined entries whose local
+    /// attribution was withheld because disk-0 or ZIP64 local-header attribution was not established.
+    withheld_local_attribution: Option<(usize, WithheldLocalAttribution, usize)>,
     /// The total raw record count the directory declares.
     total: u64,
     /// True when fewer than `total` records were examined because the entry budget stopped the
@@ -1188,7 +1325,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     let mut i = usize::try_from(cd_off).ok()?;
     let mut malformed_version = None;
     let mut unreadable_local_headers = None;
-    let mut withheld_local_disks = None;
+    let mut withheld_local_attribution = None;
     for _ in 0..examined {
         if u32_at(bytes, i)? != 0x0201_4B50 {
             return None;
@@ -1196,28 +1333,28 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         let name_len = usize::from(u16_at(bytes, i + 28)?);
         let extra_len = usize::from(u16_at(bytes, i + 30)?);
         let comment_len = usize::from(u16_at(bytes, i + 32)?);
+        let header = bytes.get(i..i + 46)?;
         let name = bytes.get(i + 46..i + 46 + name_len)?;
         let extra = bytes.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
-        let (local, _, disk_start) = reader_accepts_central_record(bytes.get(i..i + 46)?, extra, comment, cd_off)?;
+        reader_accepts_central_record(header, extra, comment, cd_off)?;
         let central_version = u16_at(bytes, i + 6)?;
         record_malformed_version(&mut malformed_version, names.len(), "central", central_version);
-        if directory.disk == 0 && disk_start == 0 {
-            if let Some(local_version) = local_version_needed(bytes, local, cd_off) {
-                record_malformed_version(&mut malformed_version, names.len(), "local", local_version);
-            } else {
-                match &mut unreadable_local_headers {
-                    Some((_, count)) => *count += 1,
-                    None => unreadable_local_headers = Some((names.len(), 1)),
+        match attributed_local_offset(header, extra, directory.disk) {
+            Ok(local) => {
+                if let Some(local_version) = local_version_needed(bytes, local, cd_off) {
+                    record_malformed_version(&mut malformed_version, names.len(), "local", local_version);
+                } else {
+                    match &mut unreadable_local_headers {
+                        Some((_, count)) => *count += 1,
+                        None => unreadable_local_headers = Some((names.len(), 1)),
+                    }
                 }
             }
-        } else {
-            let reason =
-                if directory.disk != 0 { WithheldLocalDisk::ArchiveFooter(directory.disk) } else { WithheldLocalDisk::EntryStart(disk_start) };
-            match &mut withheld_local_disks {
+            Err(reason) => match &mut withheld_local_attribution {
                 Some((_, _, count)) => *count += 1,
-                None => withheld_local_disks = Some((names.len(), reason, 1)),
-            }
+                None => withheld_local_attribution = Some((names.len(), reason, 1)),
+            },
         }
         // Validate the name metadata against the reader before trusting this directory record.
         decoded_names.push(decode_zip_name(name, u16_at(bytes, i + 8)? & 0x800 != 0, extra)?);
@@ -1235,7 +1372,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
         decoded_names,
         malformed_version,
         unreadable_local_headers,
-        withheld_local_disks,
+        withheld_local_attribution,
         total: count,
         truncated,
     })
@@ -1467,7 +1604,7 @@ fn final_entry_payload_span(bytes: &[u8], dir: &CentralDirectory) -> Option<(usi
         let comment = bytes.get(i + 46 + name_len + extra_len..i + 46 + name_len + extra_len + comment_len)?;
         let next = i.checked_add(46 + name_len + extra_len + comment_len)?;
         bytes.get(..next)?;
-        let (local, compressed, _) = reader_accepts_central_record(header, extra, comment, dir.start)?;
+        let (local, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
         let (data_start, data_end) = entry_payload_span(bytes, local, compressed, header, name, dir.start)?;
         if idx + 1 == dir.total {
             let local_start = usize::try_from(local).ok()?;
