@@ -644,8 +644,9 @@ fn a_png_page_past_the_end_writes_no_output() {
     assert!(e.contains("no page 99"), "{e}");
     assert!(!docx.exists() && !png.exists());
     let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["a.docx","a.png"]}"#);
-    assert!(run(&args(&["run", "--script", &script, "--page", "99"])).is_err());
-    assert!(!dir.join("a.docx").exists());
+    let e = run(&args(&["run", "--script", &script, "--page", "99"])).unwrap_err().to_string();
+    assert!(e.contains("no page 99"), "{e}");
+    assert!(!dir.join("a.docx").exists() && !dir.join("a.png").exists());
 }
 
 #[test]
