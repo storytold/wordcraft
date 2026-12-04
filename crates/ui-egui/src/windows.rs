@@ -239,6 +239,15 @@ impl WordApp {
         if windowless_root(ctx) { own.or_else(|| self.windows.viewports(ctx).first().copied()) } else { own }.unwrap_or(ViewportId::ROOT)
     }
 
+    /// The viewport of the active window itself: `None` while its OS window isn't open yet, where
+    /// [`WordApp::active_viewport`] falls back to another window. For a request that must not reach a different one.
+    pub fn active_window_viewport(&self) -> Option<ViewportId> {
+        let Some(ctx) = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows()) else {
+            return Some(ViewportId::ROOT);
+        };
+        self.windows.viewport_of(ctx, self.windows.list.active().unwrap_or(self.windows.shown))
+    }
+
     /// The viewport of the window with key `key` (the number `ui.inspect` windows gives: `current`, `others[].id`): `None` when there is no such window or its OS window isn't open yet.
     pub fn window_viewport(&self, key: u64) -> Option<ViewportId> {
         let ctx = self.ctx.as_ref().filter(|ctx| self.windows.native && WindowHost::of(ctx).opens_windows())?;
