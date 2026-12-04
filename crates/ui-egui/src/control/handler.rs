@@ -125,7 +125,7 @@ const COMMENT_UNSAVED: &str = "a comment is still being edited: finish it first,
 /// Quitting closes every open document, so unsaved work needs the same explicit `force` as
 /// `file.close` rather than going silently (#1268, #3274). The interactive path asks about
 /// each document in turn; a programmatic call never prompts, so it refuses.
-fn quit_refused(app: &WordApp, params: &Value) -> Option<&'static str> {
+pub(crate) fn quit_refused(app: &WordApp, params: &Value) -> Option<&'static str> {
     let force = params.get("force").and_then(Value::as_bool) == Some(true);
     if force {
         return None;
