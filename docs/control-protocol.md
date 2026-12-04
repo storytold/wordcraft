@@ -96,12 +96,12 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `engine.commands` | `search?` | every command: id, label, location, shortcut, params, enabled |
 | `document.inspect` | `text?`, `doc?` | blocks (text, style, runs, lists, tables), parts, sections, selection, pages |
 | `ui.inspect` | — | UI state, view, window size, page rects on screen, caret, the selected comment balloon (`balloon`), perf; `dialogs`: the open dialogs (`id`, `parent`, `key`, `fields`), the top one last; `windows`: the other windows as the drawn window sees them (`available`, `current`, `others`, `sideBySide`, `syncScroll`); `document`: the active document's id; `documents`: the open documents (`id`, `title`, `path`, `dirty`, `active`) |
-| `ui.click` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `button?` (`left`, `right`, `secondary`, `middle`), `count?`, `hold?`, modifiers; or the `id` or `label` of a `ui.accessTree` node (with optional `button?`: `left`, `right`, `secondary`) | real pointer input at the target point or node; `hold: true` keeps the button down until `ui.release` |
+| `ui.click` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `button?` (`left`, `right`, `secondary`, `middle`), `count?`, `hold?`, modifiers; or the `id` or `label` of a `ui.accessTree` node (with optional `button?`: `left`, `right`, `secondary`) | real pointer input at the target point (`x`, `y` default to `0`, i.e. window top-left `(0, 0)` without `control`) or node; `hold: true` keeps the button down until `ui.release` |
 | `ui.clickText` | `page` (0-based), `x`, `y` (points from the page's top-left), `count?` | click inside a page; replies at once with `screen`, the window point it clicks (`[x, y]`), before the click is processed |
 | `ui.move` | `x`, `y`, `coordinates?`, `page?`, `rest?` (0–10 s), modifiers; or the `id` or `label` of a `ui.accessTree` node, `rest?`, modifiers | pointer move (to the point, or to the centre of the node's rect); `rest` waits that many seconds before replying; with a button held (`ui.click` with `hold`), a drag you can screenshot halfway |
-| `ui.drag` | `from`, `to` (each `{x?, y?, coordinates?, page?, control?}`), `button?` (`left`, `right`, `middle`), `steps?` (1–200, default 12), modifiers | one-request drag: presses at `from`, moves in even `steps` to `to`, and releases |
-| `ui.release` | `button?` or `key?`, `x?`, `y?`, `coordinates?`, `page?`, `control?` | lets go of what `hold` keeps down (with neither `button` nor `key`, everything, modifiers too). A drag you can pause or screenshot halfway is `ui.click` with `"hold": true`, then `ui.move`, then `ui.release` |
-| `ui.wheel` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `dy?`, `dx?`, `unit?` (`points`, the default, or `lines`), modifiers | mouse-wheel or trackpad scroll at the target point (`dy` < 0 scrolls down) |
+| `ui.drag` | `from`, `to` (each `{x?, y?, coordinates?, page?, control?}`), `button?` (`left`, `right`, `middle`), `steps?` (1–200, default 12), modifiers | one-request drag: presses at `from`, moves in even `steps` to `to`, and releases (`x`, `y` default to `0` in each point) |
+| `ui.release` | `button?` or `key?`, `x?`, `y?`, `coordinates?`, `page?`, `control?` | lets go of what `hold` keeps down (where the pointer is when `x`, `y` and `control` are omitted; with neither `button` nor `key`, everything, modifiers too). A drag you can pause or screenshot halfway is `ui.click` with `"hold": true`, then `ui.move`, then `ui.release` |
+| `ui.wheel` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `dy?`, `dx?`, `unit?` (`points`, the default, or `lines`), modifiers | mouse-wheel or trackpad scroll at the target point (`x`, `y` default to `0`, i.e. window top-left `(0, 0)` without `control`; `dy` < 0 scrolls down) |
 | `ui.key` | `key` (`B`, `Enter`, `Left`…), `hold?`, modifiers | key press through egui (shortcuts apply); `hold: true` keeps the key down until `ui.release` |
 | `ui.type` | `text` | typed text through egui |
 | `ui.ime` | `preedit` with `cursor?` (`[start, end]` in its characters), or `commit` | input-method composition: the text being composed, or the text it commits |
@@ -121,12 +121,18 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `ui.replayAt` | `at` (0–1) | holds Ink Replay at that fraction of its length, while Ink Replay is on |
 | `app.quit` | `force?` | quits (see [Closing the document](#closing-the-document)) |
 
-Pointer positions default to window points (`coordinates: "screen"`). `coordinates: "document"` maps
-page points through the canvas with `page?` (0-based, default `0`). `control` (`{name, role?,
-within?, index?}`) places the pointer at the centre of the matching `ui.accessTree` control plus an
-optional `x`, `y` offset (default `0`), and excludes `coordinates`; `ui.click`, `ui.release`,
-`ui.wheel` and `ui.drop` resolve `control`, whereas `ui.move` requires `x` and `y` when no `id` or
-`label` is given (it allows `control` as a field name, though `x` and `y` still set the point).
+Pointer positions default to window points (`coordinates: "screen"`), with `x` and `y` each
+defaulting to `0` — so without `control` (or `id` / `label` on `ui.click`), omitting `x` and `y` on
+`ui.click`, `ui.wheel` or `ui.drag` (`from` / `to`) acts at `(0, 0)`, the window's top-left corner
+(or page `page`'s top-left under `coordinates: "document"`), rather than the current pointer
+position. By contrast, `ui.release` and `ui.drop` use the current pointer position when `x`, `y`
+and `control` are all omitted, and default a missing `x` or `y` to `0` when any of those fields is
+given. `coordinates: "document"` maps page points through the canvas with `page?` (0-based, default
+`0`). `control` (`{name, role?, within?, index?}`) places the pointer at the centre of the
+matching `ui.accessTree` control plus an optional `x`, `y` offset (default `0`), and excludes
+`coordinates`; `ui.click`, `ui.drag` (`from`/`to`), `ui.release`, `ui.wheel` and `ui.drop` resolve
+`control`, whereas `ui.move` requires `x` and `y` when no `id` or `label` is given (it allows
+`control` as a field name, though `x` and `y` still set the point).
 
 Modifiers are `shift`, `alt`, `command` (⌘ on macOS, Ctrl elsewhere) and `ctrl` (the Control key on macOS), each `true` or `false`.
 
