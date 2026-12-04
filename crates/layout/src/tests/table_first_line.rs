@@ -54,6 +54,8 @@ struct Case {
     widow: bool,
     /// A picture floating through the text, anchored in the last paragraph and placed above it.
     float_above: bool,
+    /// The document's Word compatibility mode.
+    compat_mode: u32,
 }
 
 impl Case {
@@ -69,6 +71,7 @@ impl Case {
             last,
             widow: true,
             float_above: false,
+            compat_mode: 15,
         }
     }
 
@@ -77,6 +80,7 @@ impl Case {
         crate::test_fonts();
         let w = self.widow;
         let mut d = Document::from_text("After");
+        d.settings.compat_mode = self.compat_mode;
         for i in 0..self.pre {
             let mut p = Paragraph::with_text(&format!("F{i}"), Default::default());
             p.props = exact(16.0, w);
@@ -291,4 +295,50 @@ fn a_cant_split_row_that_fits_a_page_is_left_whole() {
     let mut c = Case::new((1, 10.0));
     c.cant_split = true;
     assert_eq!(c.per_page(), vec![1, 0], "the row stays on page 1 (the paragraph after it is on page 2)");
+}
+
+/// Before Word 2013 layout a can't split row taller than a page is never split: on a page where
+/// nothing is above it, it is placed whole and runs off the page (Word-measured in mode 14 and
+/// RTF; [MS-OI29500] 2.1.120). The paragraph after the table starts the next page.
+#[test]
+fn a_cant_split_row_taller_than_a_page_runs_off_the_page_before_word_2013() {
+    let mut c = Case::new((3, 400.0));
+    c.cant_split = true;
+    c.compat_mode = 14;
+    assert_eq!(c.per_page(), vec![3, 0], "the whole row is on page 1, what follows on page 2");
+}
+
+/// Before Word 2013 layout a tall can't split row below text moves to the next page whole, even
+/// when it is more than two pages tall, and what follows starts the page after.
+#[test]
+fn a_tall_cant_split_row_below_text_moves_on_whole_before_word_2013() {
+    for (lines, height) in [(3, 400.0), (6, 400.0)] {
+        let mut c = Case::new((lines, height));
+        c.cant_split = true;
+        c.compat_mode = 14;
+        c.pre = 20;
+        assert_eq!(c.per_page(), vec![0, lines, 0], "{lines} lines");
+    }
+}
+
+/// Word 2007 and Word 2003 layout (modes 12 and 11) don't split it either.
+#[test]
+fn a_tall_cant_split_row_is_kept_whole_in_modes_11_and_12() {
+    for mode in [11, 12] {
+        let mut c = Case::new((3, 400.0));
+        c.cant_split = true;
+        c.compat_mode = mode;
+        c.pre = 20;
+        assert_eq!(c.per_page(), vec![0, 3, 0], "mode {mode}");
+    }
+}
+
+/// Guard: before Word 2013 layout a row that may split still splits where the page ends.
+#[test]
+fn a_tall_row_that_may_split_still_splits_before_word_2013() {
+    let mut c = Case::new((3, 400.0));
+    c.compat_mode = 14;
+    c.pre = 20;
+    let pages = c.per_page();
+    assert!(pages.iter().filter(|&&n| n > 0).count() > 1, "the row's last paragraph spreads over pages: {pages:?}");
 }

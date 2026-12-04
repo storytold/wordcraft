@@ -290,9 +290,12 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 .get(ri)
                 .is_some_and(|r| r.props.cant_split || (r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
         // A Can't Split row (not an exact one) that is taller than a page splits where the page
-        // ends, as in Word (measured with synthetic documents): it moves to a new page first
-        // when it fits there, and only on a page it still doesn't fit does it break.
+        // ends, as in Word 2013 layout (measured with synthetic documents): it moves to a new page
+        // first when it fits there, and only on a page it still doesn't fit does it break. Before
+        // Word 2013 layout (and in RTF) Word never splits it: it starts a new page whole and runs
+        // off the page ([MS-OI29500] 2.1.120, Word-measured in modes 11 to 14).
         let splits_when_too_tall = ri >= header_rows.len()
+            && ctx.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT
             && t.rows
                 .get(ri)
                 .is_some_and(|r| r.props.cant_split && !(r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
