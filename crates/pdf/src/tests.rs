@@ -4004,3 +4004,50 @@ fn header_and_footer_link_annotations_are_tagged_on_every_page() {
     let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
     assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }
+
+/// A paragraph's continuation must follow the footer and header between its pages.
+#[test]
+fn spanning_paragraph_links_follow_page_reading_order() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut d = Document::new();
+    let linked = |text: &str, target: &str| {
+        Paragraph::with_text(text, CharProps { link: Some(format!("https://{target}.example.com")), ..Default::default() })
+    };
+    let header = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(linked("Header", "header"))]);
+    let footer = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(linked("Footer", "footer"))]);
+    d.last_section.headers.default = Some(header);
+    d.last_section.footers.default = Some(footer);
+    d.body = vec![para_block(linked("First page\u{c}Second page", "body"))];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2);
+    let mut expected = Vec::new();
+    for page in pdf.pages().iter() {
+        let annots: Vec<Dict> = page.raw().get::<Array>(b"Annots").unwrap().iter::<Dict>().collect();
+        assert_eq!(annots.len(), 3, "each page has header, body and footer links");
+        // Header and footer are drawn before the body, but read around it.
+        for i in [0, 2, 1] {
+            expected.push(format!("{:?}", annots[i].obj_id().unwrap()));
+        }
+    }
+    fn collect(o: Object<'_>, out: &mut Vec<String>) {
+        match o {
+            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, out)),
+            Object::Dict(d) => {
+                if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") {
+                    out.push(format!("{:?}", d.get::<Dict>(b"Obj").unwrap().obj_id().unwrap()));
+                } else if let Some(k) = d.get::<Object>(b"K") {
+                    collect(k, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").unwrap();
+    let mut actual = Vec::new();
+    collect(tree.get::<Object>(b"K").unwrap(), &mut actual);
+    assert_eq!(actual, expected, "links must follow page reading order across a split paragraph");
+}
