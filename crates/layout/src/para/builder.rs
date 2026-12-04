@@ -72,6 +72,22 @@ fn cluster_face(cluster: &str, current: FaceRef, run_face: Option<FaceRef>, prim
     wordcraft_fonts::FontDb::global().fallback_for_run(&chars, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
 }
 
+/// The font a shaped run needs for its East Asian characters.
+fn requested_east_asian_font<'a>(doc: &'a Document, rc: &'a ResolvedChar, text: &str) -> Option<&'a str> {
+    let theme_table = matches!(rc.font_ea_theme, Some(ThemeFont::MajorEastAsia | ThemeFont::MinorEastAsia));
+    let has_east_asian = || !text.is_ascii() && text.chars().any(east_asian);
+    // Check the text first for slots that scan the theme table. Cheap slots can still
+    // rule out an East Asian font without walking the text.
+    if !theme_table || has_east_asian() {
+        if theme_table {
+            crate::work::steps(1);
+        }
+        super::chars::east_asian_font(doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && (theme_table || has_east_asian()))
+    } else {
+        None
+    }
+}
+
 impl<'a> Builder<'a> {
     /// Displayed form of `c` at run-relative byte `at` (Word › Numeral): one char in, one
     /// char out. `rtl` is the shaping direction; in Context mode `context` (from
@@ -350,19 +366,7 @@ impl<'a> Builder<'a> {
         // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
         // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
         // installed and has them.
-        let theme_table = matches!(rc.font_ea_theme, Some(ThemeFont::MajorEastAsia | ThemeFont::MinorEastAsia));
-        let has_east_asian = || !text.is_ascii() && text.chars().any(east_asian);
-        // Check the text first for slots that scan the theme table. Cheap slots can still
-        // rule out an East Asian font without walking the text.
-        let requested_ea = if !theme_table || has_east_asian() {
-            if theme_table {
-                crate::work::steps(1);
-            }
-            super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && (theme_table || has_east_asian()))
-        } else {
-            None
-        };
-        let wanted_ea = requested_ea.map(|f| {
+        let wanted_ea = requested_east_asian_font(self.env.doc, rc, text).map(|f| {
             let family = lookup_family(self.env.doc, f);
             let resolved = wordcraft_fonts::word::resolve(family, rc.bold, rc.italic);
             (f, resolved, resolved.substituted || !family.eq_ignore_ascii_case(f))
