@@ -1,8 +1,8 @@
-use craft::behavior::{EditEvent, IconId};
+use craft::behavior::{EditEvent, IconId, Selection};
 use craft::review::ThreadId;
 use craft::review::ui::CommentsPanelState;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props, Show, ShowContainer};
+use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::primitives::IconSpec;
@@ -128,6 +128,12 @@ pub(crate) fn state_has_drafts(state: &CommentsPanelState) -> bool {
 /// is cut off in a balloon that isn't selected (#3382).
 pub(crate) const COMMENT_ROWS: usize = 10;
 
+/// The lines a comment or reply field in the pane shows at least. A field of one line is a single-line field, which
+/// doesn't wrap (#7906); from two lines it wraps its text and grows with it up to [`COMMENT_ROWS`]. The fields take
+/// the card's width, as they did before the port: a field measures its lines at the width it is offered, so one drawn
+/// at its own, narrower length would come out lines short of its text.
+const FIELD_LINES: usize = 2;
+
 /// A comment's text, editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
 /// then [`commit_comment`] writes it back with one `review.editComment`, so each editing session is one undo step.
 /// Escape gives back the text from before, so the draft goes.
@@ -140,8 +146,9 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) {
     let field = ui.make_persistent_id(("comment_edit", document, id));
     let out = TextField::new(tl!("Comment").to_owned(), Bind::given(shown))
         .id(field)
-        .lines(1)
+        .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
+        .sizing(Sizing::FillWidth)
         .placeholder(tl!("Add a comment").to_owned())
         .enabled(editable)
         .show(ui);
@@ -192,14 +199,15 @@ fn reply_id(document: u64, id: u32) -> egui::Id {
 /// keeps the field open with its text.
 fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
     let thread = thread_of(app, id);
-    let selected = app.canvas.comments.selected.as_ref().is_some_and(|t| t.0 == thread.0);
+    let selected = app.canvas.comments.selected.lead.as_ref().is_some_and(|t| t.0 == thread.0);
     let shown = if selected { app.canvas.comments.reply.clone() } else { String::new() };
     let editable = crate::app::command_board::command_enabled(app, "review.reply");
     let field = reply_id(document, id);
     let out = TextField::new(tl!("Reply").to_owned(), Bind::given(shown))
         .id(field)
-        .lines(1)
+        .lines(FIELD_LINES)
         .max_lines(COMMENT_ROWS)
+        .sizing(Sizing::FillWidth)
         .placeholder(tl!("Write a reply").to_owned())
         .enabled(editable)
         .show(ui);
@@ -208,12 +216,12 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
         match event {
             EditEvent::Update { value, .. } => {
                 let d = drafts(app);
-                d.selected = Some(thread);
+                d.selected = Selection::single(thread);
                 d.reply = value.clone();
             }
             EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
                 let d = drafts(app);
-                d.selected = Some(thread);
+                d.selected = Selection::single(thread);
                 d.reply = after.clone();
                 done = commit_reply(app, id).is_ok();
             }
@@ -235,7 +243,7 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
 pub(crate) fn commit_reply(app: &mut WordApp, id: u32) -> Result<(), String> {
     let thread = thread_of(app, id);
     let d = drafts(app);
-    if !d.selected.as_ref().is_some_and(|t| t.0 == thread.0) {
+    if !d.selected.lead.as_ref().is_some_and(|t| t.0 == thread.0) {
         return Ok(());
     }
     let text = d.reply.clone();
@@ -266,7 +274,7 @@ pub(crate) fn flush_comment_drafts(app: &mut WordApp) -> Result<(), String> {
             first = r;
         }
     }
-    let selected = drafts(app).selected.as_ref().and_then(|t| u32::try_from(t.0).ok());
+    let selected = drafts(app).selected.lead.as_ref().and_then(|t| u32::try_from(t.0).ok());
     if let Some(id) = selected {
         let r = commit_reply(app, id);
         if first.is_ok() {

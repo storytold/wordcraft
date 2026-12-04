@@ -3,12 +3,14 @@ use std::ops::RangeInclusive;
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button};
-use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, Sizing, TooltipSpec, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::display::Divider;
+use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, MenuOutput};
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{FacePaint, IconSpec};
 use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 
@@ -18,11 +20,6 @@ use super::{Ui, WordApp, json};
 use crate::icons;
 use crate::undo_marks::apply_edits;
 
-/// Whether the command a menu is about can run now; a menu about no command is always open.
-pub(super) fn about_enabled(ctx: &egui::Context, about: &str) -> bool {
-    about.is_empty() || craft::ui::runtime::commands::resolve(ctx, CommandRef::new(about)).enabled
-}
-
 /// The arrow after the label of a ribbon menu button: the small filled triangle of the old ribbon.
 pub(crate) static MENU_ARROW: DisclosureGlyph = DisclosureGlyph::new(1.0);
 
@@ -30,13 +27,20 @@ pub(crate) static MENU_ARROW: DisclosureGlyph = DisclosureGlyph::new(1.0);
 /// `face` is the caller's button; `about` is that command's id, `None` for a menu about no command.
 pub(crate) fn menu_button(
     ui: &mut Ui,
-    face: Button<'_>,
+    mut face: Button<'_>,
     name: impl Into<Label>,
     about: Option<&str>,
     body: impl FnMut(&mut Ui, &mut BodyCx<'_>),
 ) -> MenuOutput {
-    let enabled = about_enabled(ui.ctx(), about.unwrap_or(""));
+    let resolved = about.filter(|id| !id.is_empty()).map(|id| craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new(id)));
+    let enabled = resolved.as_ref().is_none_or(|cmd| cmd.enabled);
+    if !enabled && let Some(hint) = resolved.as_ref().and_then(|cmd| cmd.hint.clone()) {
+        face = face.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint));
+    }
     let opener = face.trailing_icon(IconSpec::glyph(&MENU_ARROW)).enabled(enabled).show(ui);
+    if !ui.is_sizing_pass() {
+        crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    }
     Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output
 }
 
@@ -49,6 +53,75 @@ pub(crate) fn icon_only<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
             overrides.values.set(craft::ui::buttons::GroupLevel::Compact);
         },
         add,
+    )
+}
+
+/// Shows `add` with its inline buttons keeping their labels in a compact group (#7985): the ribbon then gains nothing by
+/// compacting the group, so a wider group (Window) gives way first, as in v0.19.1.
+pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    craft::ui::runtime::env::with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(craft::ui::buttons::GroupLevel::Full);
+        },
+        add,
+    )
+}
+
+/// Two rows of small controls spread over the ribbon's body, `row(ui, 0)` above `row(ui, 1)`, with as much room above
+/// the first, between them and under the second, so a two-row group fills the height of the three rows beside it and
+/// leaves no empty band over its title.
+pub(super) fn two_rows(ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize)) {
+    // The third row's height and the two gaps of three rows, shared out three ways.
+    let air = (f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui)) / 3.0;
+    Stack::new().gap(Gap::None).show(ui, |ui, _| {
+        for at in 0..2 {
+            ui.add_space(air);
+            Row::new().gap(Gap::None).show(ui, |ui, _| row(ui, at));
+        }
+        ui.add_space(air);
+    });
+}
+
+/// Shows a ribbon gallery with the old ribbon's 20-point small rows for its column of scroll buttons, in the middle of
+/// the ribbon's body. A gallery is as high as its tiles or that column of three, whichever is taller, and its tiles
+/// take that height: with the ribbon's 24-point rows the column would outgrow the tiles and stretch them out of shape.
+/// The body's height left over is shared above and under the gallery, so it leaves no band of its own over the title.
+/// `None` when the gallery wasn't shown this pass.
+pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -> Option<R> {
+    // lean: the old ribbon's 20-point rows, so the column of three scroll buttons fits a 60-point gallery, and the
+    // centring below assumes that height; the framework should give a gallery its row height and centre it itself
+    // (storytold/craft-libs#4369).
+    const ROW: u8 = 20;
+    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
+    let air = ((body - 3.0 * f32::from(ROW)) / 2.0).max(0.0);
+    Stack::new()
+        .gap(Gap::None)
+        .show(ui, |ui, _| {
+            ui.add_space(air);
+            craft::ui::runtime::env::with_env(
+                ui,
+                |overrides| {
+                    overrides.values.set(super::RIBBON_LOOK.row(ROW));
+                },
+                &mut show,
+            )
+        })
+        .inner
+}
+
+/// Shows a ribbon gallery whose tiles take any height (captioned tiles keep their picture at the top and their name
+/// under it) with its column of three scroll buttons as tall as the ribbon's body, so the gallery fills the body as
+/// the three small rows beside it do.
+pub(crate) fn body_gallery<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
+    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
+    let row = (body / 3.0).floor() as u8;
+    craft::ui::runtime::env::with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(super::RIBBON_LOOK.row(row));
+        },
+        show,
     )
 }
 
@@ -86,11 +159,23 @@ pub(super) fn custom_groups(row: &mut RibbonRow<'_>, app: &mut WordApp, groups: 
 /// Esc cancels. A value outside `range` (points) is shown and writes nothing. `lock_aspect` false
 /// resizes the one side only.
 pub(super) fn size_field(ui: &mut Ui, app: &mut WordApp, label: &str, key: &str, pt: f32, lock_aspect: bool, range: RangeInclusive<f32>) {
-    let field = NumberField::length(tl!(label).to_string(), Bind::given(Some(f64::from(pt))), crate::options::lengths(app.session.units()))
-        .range(f64::from(*range.start())..=f64::from(*range.end()))
-        .id_salt(("size_field", key));
-    let events = field.show(ui).edit.events;
+    let lengths = crate::options::lengths(app.session.units());
+    let hint = if lock_aspect {
+        tl!("Type a size in any unit, such as 5 cm or 300 px. The other side follows, so the picture keeps its proportions.")
+    } else {
+        tl!("Type a size in any unit, such as 3 cm or 300 px.")
+    };
+    let mut events = None;
+    // The label shows beside the field, as the old ribbon drew `H: 252 pt`; the Field makes it the control's one accessible name.
+    Field::new(tl!(label).to_string()).id_salt(("size_field_label", key)).sizing(Sizing::Content).show(ui, |ui, _| {
+        let field = NumberField::length(tl!(label).to_string(), Bind::given(Some(f64::from(pt))), lengths)
+            .range(f64::from(*range.start())..=f64::from(*range.end()))
+            .tooltip(TooltipSpec::new(hint.to_string()))
+            .id_salt(("size_field", key));
+        events = Some(field.show(ui).edit.events);
+    });
     let key = key.to_string();
+    let Some(events) = events else { return };
     apply_edits(app, events, move |app, v: Option<f64>| {
         let Some(v) = v.map(|v| v as f32).filter(|v| range.contains(v)) else { return };
         let params = if lock_aspect { json!({ key.as_str(): v }) } else { json!({ key.as_str(): v, "lockAspect": false }) };
@@ -131,10 +216,13 @@ pub(crate) fn weight_menu(ui: &mut Ui, _app: &mut WordApp, id: &str, current: Op
         MenuItem::command(CommandRef::with_params(id, params(w)))
             .label(label)
             .check(checked)
-            .sample(move |cx, rect| {
-                let y = rect.center().y;
-                cx.painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(w.max(pixel), cx.ink()));
-            })
+            .sample(
+                ThumbAspect::new(3, 1),
+                FacePaint::new(u64::from(w.to_bits()), move |cx, rect| {
+                    let y = rect.center().y;
+                    cx.painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(w.max(pixel), cx.ink()));
+                }),
+            )
             .show(ui);
     }
 }
