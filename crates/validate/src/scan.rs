@@ -161,18 +161,27 @@ lexical_id!(StyleId);
 
 /// Whether `STRUCT-TEXT-CHILD` consumes the XML part being scanned.
 ///
-/// Consumed parts are relationship-reachable WordprocessingML and DrawingML parts. Unconsumed
-/// parts (such as orphan parts with a header content-type override, OPC manifests, or opaque
-/// `customXml` data items) skip `STRUCT-TEXT-CHILD` and all its MCE bookkeeping completely.
+/// `MainDocument` is established strictly by the package `officeDocument` relationship (`pkg.main`).
+/// `ReachableNonMain` covers relationship-reachable WordprocessingML and DrawingML parts (eligible
+/// for Error only if later proven to be an active `w:hdr` or active chart carrier; otherwise
+/// Warning interim). Unconsumed parts (`None`: orphan parts, OPC manifests/rels, opaque `customXml`
+/// data items) skip `STRUCT-TEXT-CHILD` and all its MCE bookkeeping completely.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextPartScope {
     None,
-    Consumed,
+    MainDocument,
+    ReachableNonMain,
+}
+
+impl TextPartScope {
+    pub(crate) fn is_active(self) -> bool {
+        self != Self::None
+    }
 }
 
 /// Which text-only container a frame represents (`STRUCT-TEXT-CHILD`, #8232).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TextContainer {
+pub(crate) enum TextContainer {
     Wt,
     WInstrText,
     WDelText,
@@ -180,7 +189,7 @@ enum TextContainer {
 }
 
 impl TextContainer {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Wt => "w:t",
             Self::WInstrText => "w:instrText",
@@ -188,6 +197,74 @@ impl TextContainer {
             Self::AT => "a:t",
         }
     }
+}
+
+/// Resolved namespace / vocabulary class of an element child inside a text-only container.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextChildClass {
+    /// Element in no namespace (`xmlns=""` or unprefixed with no default namespace).
+    NoNamespace,
+    /// Known-OPEN WML child inside `w:t`: `<w:br/>` (`V1`) or `<w:tab/>` (`V2`).
+    WmlBrOrTab,
+    /// Any other WordprocessingML-namespace (`NS_W`) element.
+    WmlOther,
+    /// DrawingML `<a:br/>` (`F41` / `F42`).
+    DrawingMlBr,
+    /// Any other DrawingML-namespace (`NS_A`) element.
+    DrawingMlOther,
+    /// Non-WML, non-DrawingML, non-ignorable foreign-namespace element (`V4`).
+    ForeignNonWmlNonDml,
+}
+
+/// Structural placement of a `STRUCT-TEXT-CHILD` candidate within its scanned part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextCarrier {
+    /// Main document part (`pkg.main` via package `officeDocument` relationship).
+    MainDocument,
+    /// Main document part DrawingML table carrier
+    /// (`w:drawing > wp:inline > a:graphic > a:graphicData > a:tbl > a:tr > a:tc > a:txBody > a:p > a:r > a:t`).
+    MainDrawingTable,
+    /// Non-main part whose root element is `w:hdr`.
+    HeaderPart,
+    /// Non-main part whose root element is `c:chartSpace` and whose `a:t` sits in the probed
+    /// chart-title carrier (`c:chartSpace > c:chart > c:title > c:tx > c:rich > a:p > a:r > a:t`).
+    ChartTitle,
+    /// Any other consumed placement (footer, footnotes, endnotes, comments, glossary, non-title
+    /// chart text, non-table drawing `a:t`, etc.).
+    Other,
+}
+
+/// One resolved `STRUCT-TEXT-CHILD` candidate recorded during `scan_part` and graded once active
+/// main-part header/chart references are known.
+pub(crate) struct TextChildHit {
+    pub container: TextContainer,
+    pub child_class: TextChildClass,
+    pub carrier: TextCarrier,
+    pub child: String,
+}
+
+/// Structural role of an open element frame for `STRUCT-TEXT-CHILD` literal carrier-placement checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CarrierStep {
+    Other,
+    WSectPr,
+    WDrawing,
+    WpInline,
+    AGraphic,
+    AGraphicData,
+    ATbl,
+    ATr,
+    ATc,
+    ATxBody,
+    AP,
+    AR,
+    AT,
+    WHdr,
+    CChartSpace,
+    CChart,
+    CTitle,
+    CTx,
+    CRich,
 }
 
 /// Maximum number of deduplicated namespace URIs (for `mc:Ignorable`) or `(uri, local)` entries
@@ -494,6 +571,17 @@ pub(crate) struct PartScan {
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
     pub syntax_complete: bool,
+    /// `STRUCT-TEXT-CHILD` candidates collected during this part scan, graded after active
+    /// main-part header/chart references are resolved.
+    pub text_child_hits: Vec<TextChildHit>,
+    /// Whether `text_child_hits` reached the per-rule finding cap.
+    pub text_child_hits_capped: bool,
+    /// Active in-scope `w:headerReference/@r:id` values from the main document part.
+    pub active_header_refs: Vec<RelId>,
+    /// Active in-scope `c:chart/@r:id` values from the main document part's drawing carrier chain.
+    pub active_chart_refs: Vec<RelId>,
+    /// Whether active header/chart carrier reference collection hit the fact budget.
+    pub active_carriers_capped: bool,
 }
 
 struct ElemId<'a> {
@@ -714,6 +802,12 @@ struct Frame {
     unresolved: u16,
     /// Text-only container kind when this frame is `w:t`, `w:instrText`, `w:delText`, or `a:t`.
     text_container: Option<TextContainer>,
+    /// Structural carrier step for `STRUCT-TEXT-CHILD` literal placement checks.
+    carrier_step: CarrierStep,
+    /// This frame is a DrawingML `a:ext` payload container (`STRUCT-TEXT-CHILD` withholds inside it).
+    is_a_ext: bool,
+    /// This frame is an unresolved-namespace `ext` element that could be `a:ext`.
+    is_unresolved_ext: bool,
     /// Per-element MCE state for `STRUCT-TEXT-CHILD` (branch wrappers and `mc:Ignorable` scope).
     text_mc: TextMcFrame,
     is_tc: bool,
@@ -767,9 +861,9 @@ struct Frame {
     /// This frame is an `mc:AlternateContent` element.
     alt: bool,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
-    /// enclosing block's current branch: the `(branch, in_selected_branch, in_pending_fallback)`
+    /// enclosing block's current branch: the `(branch, in_selected_branch)`
     /// tuple to restore when this frame closes.
-    alt_branch_prev: Option<(u32, bool, bool)>,
+    alt_branch_prev: Option<(u32, bool)>,
     /// The element was opened inside a skipped `mc:AlternateContent` subtree, so its closing event
     /// must not touch the frame counters or report structural findings.
     suppressed: bool,
@@ -844,9 +938,24 @@ struct State {
     alt_branch_seq: u32,
     /// Nonzero while inside an `mc:AlternateContent` subtree.
     alt_depth: usize,
-    /// Total deferred `STRUCT-TEXT-CHILD` findings currently buffered across open leading-`Fallback`
-    /// frames in `alt_stack`, capped at `findings_per_rule + 1`.
-    pending_text_total: usize,
+    /// Nesting depth of open `a:ext` payload subtrees (`STRUCT-TEXT-CHILD` withholds to Incomplete).
+    a_ext_depth: usize,
+    /// Nesting depth of open unresolved-namespace `ext` elements that may be `a:ext`.
+    unresolved_ext_depth: usize,
+    /// Whether `STRUCT-TEXT-CHILD` withheld a candidate inside an `a:ext` payload subtree.
+    text_a_ext_withheld: bool,
+    /// Whether `STRUCT-TEXT-CHILD` bailed out inside a leading-`mc:Fallback` block.
+    text_leading_fallback_withheld: bool,
+    /// `STRUCT-TEXT-CHILD` candidates collected in this part, capped at `findings_per_rule + 1`.
+    text_child_hits: Vec<TextChildHit>,
+    /// Whether `text_child_hits` hit the per-rule finding cap.
+    text_child_hits_capped: bool,
+    /// Active in-scope `w:headerReference/@r:id` values collected from `MainDocument`.
+    active_header_refs: Vec<RelId>,
+    /// Active in-scope `c:chart/@r:id` values collected from `MainDocument`.
+    active_chart_refs: Vec<RelId>,
+    /// Whether active carrier reference collection hit the fact budget.
+    active_carriers_capped: bool,
     /// Deduplicated, capped namespace URIs declared in `mc:Ignorable` on open ancestor elements.
     ignorable_uris: Vec<String>,
     /// Deduplicated, capped `(namespace_uri, local_or_star)` entries declared in `mc:ProcessContent`
@@ -1152,7 +1261,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: TextPartScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*7,field.frames*8,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*7,field.frames*7,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*13";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1186,6 +1295,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
         dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
+        text_child_hits: Vec::new(),
+        text_child_hits_capped: false,
+        active_header_refs: Vec::new(),
+        active_chart_refs: Vec::new(),
+        active_carriers_capped: false,
     };
     let mut root_count = 0usize;
     let mut events = 0usize;
@@ -1242,8 +1356,16 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
                 let is_alt = enter_alt(&mut state, &id, part, acc);
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 let entities_opt = complete_entities.as_ref().map(|_| &entity_decls);
-                let text_mc = if text_scope == TextPartScope::Consumed {
-                    text_mc_enter_start(&mut state, &id, &attrs, reader.resolver(), (&[], entities_opt), (part, is_alt, branch_prev.is_some()), acc)
+                let text_mc = if text_scope.is_active() {
+                    text_mc_enter_start(
+                        &mut state,
+                        &id,
+                        &attrs,
+                        reader.resolver(),
+                        (&[], entities_opt),
+                        (text_scope, is_alt, branch_prev.is_some()),
+                        acc,
+                    )
                 } else {
                     TextMcFrame::default()
                 };
@@ -1276,7 +1398,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
                     in_custom_geometry: in_custom_geometry(&state, &id),
                     ..frame_for(&id)
                 };
-                state.frames.push(frame);
+                push_frame(&mut state, frame);
             }
             Ok(Event::Empty(e)) => {
                 let is_root = state.frames.is_empty();
@@ -1300,14 +1422,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
                 let is_alt = enter_alt(&mut state, &id, part, acc);
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &decls);
                 let entities_opt = complete_entities.as_ref().map(|_| &entity_decls);
-                if text_scope == TextPartScope::Consumed {
+                if text_scope.is_active() {
                     text_mc_visit_empty(
                         &mut state,
                         &id,
                         &attrs,
                         reader.resolver(),
                         (&decls, entities_opt),
-                        (part, is_alt, branch_prev.is_some()),
+                        (text_scope, is_alt, branch_prev.is_some()),
                         acc,
                     );
                 }
@@ -1332,7 +1454,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
                 if is_alt {
-                    leave_alt(&mut state, part, text_scope == TextPartScope::Consumed, acc);
+                    leave_alt(&mut state);
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
@@ -1404,14 +1526,20 @@ fn handle_end_event(state: &mut State, part: &str, role: PartRole, text_scope: T
 
     state.declared.pop();
     if let Some(f) = state.frames.pop() {
+        if f.is_a_ext {
+            state.a_ext_depth = state.a_ext_depth.saturating_sub(1);
+        }
+        if f.is_unresolved_ext {
+            state.unresolved_ext_depth = state.unresolved_ext_depth.saturating_sub(1);
+        }
         if f.alt {
-            leave_alt(state, part, text_scope == TextPartScope::Consumed, acc);
+            leave_alt(state);
         }
         // A closing branch element restores the block's
         // previous branch value (branch membership is
         // scoped to the branch element's subtree).
         restore_branch(state, f.alt_branch_prev);
-        if text_scope == TextPartScope::Consumed {
+        if text_scope.is_active() {
             text_mc_leave(state, f.text_mc);
         }
         if !f.suppressed {
@@ -1431,7 +1559,7 @@ fn handle_end_event(state: &mut State, part: &str, role: PartRole, text_scope: T
 fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut state: State, mut out: PartScan, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*2,field.frames*1,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2";
+        collections: "access.invalidate*2,field.active_chart_refs*2,field.active_header_refs*2,field.frames*1,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.text_child_hits*2,field.unknown_prefixes*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1476,7 +1604,7 @@ fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut stat
         ));
         acc.set_incomplete();
     }
-    withhold_unclosed_pending_text_findings(&mut state);
+    note_text_withheld(&state, part, acc);
     note_withheld(&state, part, acc);
     finish_prefix(&state, part, acc);
     note_scan_incomplete(part, &state, &out, scan_complete, skipped_content, acc);
@@ -1491,7 +1619,56 @@ fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut stat
     out.refs_capped = state.refs_capped;
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
+    out.text_child_hits = state.text_child_hits;
+    out.text_child_hits_capped = state.text_child_hits_capped;
+    out.active_header_refs = state.active_header_refs;
+    out.active_chart_refs = state.active_chart_refs;
+    out.active_carriers_capped = state.active_carriers_capped;
     out
+}
+
+/// Push an element frame onto `state.frames` and update `a:ext` payload nesting counters.
+fn push_frame(state: &mut State, frame: Frame) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if frame.is_a_ext {
+        state.a_ext_depth += 1;
+    }
+    if frame.is_unresolved_ext {
+        state.unresolved_ext_depth += 1;
+    }
+    state.frames.push(frame);
+}
+
+/// Emit `STRUCT-TEXT-CHILD` incompleteness notes for `a:ext` withholding, leading-`Fallback`
+/// bail-outs, and active carrier reference budget exhaustion.
+fn note_text_withheld(state: &State, part: &str, acc: &mut Acc) {
+    if state.text_a_ext_withheld {
+        acc.note(format!(
+            "{part}: STRUCT-TEXT-CHILD was withheld inside an a:ext payload subtree (V9/F40 confound; paired-control measurement owed under #8848)"
+        ));
+        acc.set_incomplete();
+    }
+    if state.text_leading_fallback_withheld {
+        acc.note(format!(
+            "{part}: STRUCT-TEXT-CHILD was withheld inside an mc:AlternateContent block with a leading mc:Fallback (deferred to #8848)"
+        ));
+        acc.set_incomplete();
+    }
+    if state.active_carriers_capped {
+        acc.note(format!(
+            "{part} exceeded the {}-entry active carrier reference budget; STRUCT-TEXT-CHILD header/chart carrier resolution was incomplete",
+            acc.limits.facts
+        ));
+        acc.set_incomplete();
+    }
 }
 
 /// Apply entity reference validation and update malformed/incomplete status; returns `true` to stop scanning.
@@ -1556,7 +1733,7 @@ fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
         && let Some(ctx) = state.alt_stack.last_mut()
         && !ctx.selected_seen
     {
-        ctx.selection_unresolved = true;
+        ctx.entity_unresolved = true;
     }
 }
 
@@ -1635,7 +1812,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
+        collections: "field.alt_stack*1,field.frames*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1655,12 +1832,11 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             is_mc,
             choice_seen: false,
             fallback_seen: false,
+            leading_fallback: false,
+            entity_unresolved: false,
             selected_seen: false,
             selection_unresolved: !is_mc,
             in_selected_branch: false,
-            in_pending_fallback: false,
-            pending_text_findings: Vec::new(),
-            pending_text_overflow: false,
         });
         if !state.alt_noted {
             acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
@@ -1695,6 +1871,45 @@ fn text_container_kind(id: &ElemId) -> Option<TextContainer> {
     }
 }
 
+/// Classify an element's structural carrier step for `STRUCT-TEXT-CHILD` literal placement checks.
+fn carrier_step_for(id: &ElemId) -> CarrierStep {
+    let local = id.local.as_str();
+    if id.w() {
+        match local {
+            "sectPr" => CarrierStep::WSectPr,
+            "drawing" => CarrierStep::WDrawing,
+            "hdr" => CarrierStep::WHdr,
+            _ => CarrierStep::Other,
+        }
+    } else if id.wp() {
+        if local == "inline" { CarrierStep::WpInline } else { CarrierStep::Other }
+    } else if id.local_w(NS_A) {
+        match local {
+            "graphic" => CarrierStep::AGraphic,
+            "graphicData" => CarrierStep::AGraphicData,
+            "tbl" => CarrierStep::ATbl,
+            "tr" => CarrierStep::ATr,
+            "tc" => CarrierStep::ATc,
+            "txBody" => CarrierStep::ATxBody,
+            "p" => CarrierStep::AP,
+            "r" => CarrierStep::AR,
+            "t" => CarrierStep::AT,
+            _ => CarrierStep::Other,
+        }
+    } else if id.local_w(NS_C) {
+        match local {
+            "chartSpace" => CarrierStep::CChartSpace,
+            "chart" => CarrierStep::CChart,
+            "title" => CarrierStep::CTitle,
+            "tx" => CarrierStep::CTx,
+            "rich" => CarrierStep::CRich,
+            _ => CarrierStep::Other,
+        }
+    } else {
+        CarrierStep::Other
+    }
+}
+
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
 fn frame_for(id: &ElemId) -> Frame {
     let w = id.w();
@@ -1702,6 +1917,9 @@ fn frame_for(id: &ElemId) -> Frame {
     Frame {
         unresolved: unresolved_roles(id),
         text_container: text_container_kind(id),
+        carrier_step: carrier_step_for(id),
+        is_a_ext: id.local_w(NS_A) && local == "ext",
+        is_unresolved_ext: id.unresolved && local == "ext",
         text_mc: TextMcFrame::default(),
         is_tc: w && local == "tc",
         is_p: w && local == "p",
@@ -2704,29 +2922,28 @@ struct AltCtx {
     /// Whether the opening element resolved to the actual Markup Compatibility namespace (`NS_MC`).
     is_mc: bool,
     /// Whether this block has already seen any direct `Choice` child (`mc:Choice` or unresolved).
-    /// `mc:Fallback` is selected only when no `Choice` precedes it.
+    /// `mc:Fallback` is never resolved as a leading branch here (see `leading_fallback`).
     choice_seen: bool,
     /// Whether this block has already seen any direct `Fallback` child (`mc:Fallback` or unresolved).
     fallback_seen: bool,
+    /// Whether this block opened with a leading `mc:Fallback` (before any `mc:Choice`): bail out
+    /// to `Incomplete` for affected `STRUCT-TEXT-CHILD` scope instead of resolving.
+    /// Local MCE handling is replaced when #8848 lands.
+    leading_fallback: bool,
+    /// Whether a direct-child unexamined entity reference preceded selection in this block
+    /// (withholds `STRUCT-TEXT-CHILD` without altering `DML-COORDINATE`).
+    entity_unresolved: bool,
     /// Whether this `mc:AlternateContent` block has already seen its established selected branch
     /// (the first `Supported` `mc:Choice`, or `mc:Fallback` when no `Choice` is present for `DML-COORDINATE`).
     selected_seen: bool,
     /// Whether branch selection for this block is uncertain (the `AlternateContent` element's
     /// namespace could not be resolved, an earlier direct `Choice`/`Fallback` before selection
     /// was unresolved, a `Choice` before selection evaluated to [`ChoiceState::Unresolved`],
-    /// `mc:Fallback` appeared behind a `Choice` or another `Fallback`, a `Choice` appeared after
-    /// a leading `Fallback`, or a direct-child unexamined entity reference preceded selection).
+    /// a leading `mc:Fallback` appeared, `mc:Fallback` appeared behind a `Choice` or another
+    /// `Fallback`, or a direct-child unexamined entity reference preceded selection).
     selection_unresolved: bool,
     /// Whether the scanner is currently inside this block's established selected branch.
     in_selected_branch: bool,
-    /// Whether the scanner is currently inside a leading `mc:Fallback` whose selection awaits
-    /// block close (selected only if no `Choice`, second `Fallback`, unresolved branch, or
-    /// direct-child unexamined entity appears before the block closes).
-    in_pending_fallback: bool,
-    /// Deferred `STRUCT-TEXT-CHILD` messages collected inside a leading `mc:Fallback`.
-    pending_text_findings: Vec<String>,
-    /// Whether the deferred `STRUCT-TEXT-CHILD` buffer reached its cap in this block.
-    pending_text_overflow: bool,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2804,13 +3021,16 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
 /// is true) update the enclosing block's MCE branch-selection state using the same three-state
 /// `mc:Choice/@Requires` capability evaluation as `DML-COORDINATE`.
 ///
+/// Local MCE branch handling for `STRUCT-TEXT-CHILD` (including leading-`mc:Fallback` bail-out)
+/// is replaced when #8848 lands.
+///
 /// Only a DIRECT child of an `mc:AlternateContent` element assigns:
 /// the element frame below the new one must be the block itself. A
 /// branch element nested deeper (inside a paragraph, say) is ordinary
 /// content of whatever branch encloses it and assigns nothing. Each
 /// assignment numbers a fresh instance — two Choices of one block
 /// are different alternatives — and returns the block's previous
-/// `(branch, in_selected_branch, in_pending_fallback)` tuple, which the caller restores when the
+/// `(branch, in_selected_branch)` tuple, which the caller restores when the
 /// branch element closes (its frame carries it; an empty element restores at once).
 fn assign_alt_branch(
     state: &mut State,
@@ -2818,7 +3038,7 @@ fn assign_alt_branch(
     attrs: &[Attribute],
     res: &NamespaceResolver,
     own_decls: &[String],
-) -> Option<(u32, bool, bool)> {
+) -> Option<(u32, bool)> {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1,field.declared*1,field.frames*1";
@@ -2838,7 +3058,7 @@ fn assign_alt_branch(
         return None;
     }
     let ctx = state.alt_stack.last_mut()?;
-    let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
+    let prev = (ctx.branch, ctx.in_selected_branch);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
     if id.local == "Choice" {
@@ -2846,45 +3066,36 @@ fn assign_alt_branch(
     }
     if ctx.selection_unresolved {
         ctx.in_selected_branch = false;
-        ctx.in_pending_fallback = false;
     } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
         match id.local.as_str() {
-            "Choice" if !ctx.selected_seen => {
-                if ctx.fallback_seen {
-                    // Fallback-first construction: a Choice following a leading Fallback leaves
-                    // selection unestablished for both the leading Fallback and this Choice.
-                    ctx.selection_unresolved = true;
-                    ctx.in_selected_branch = false;
-                    ctx.in_pending_fallback = false;
-                } else {
-                    match choice_requires_state(attrs, res, &state.declared, own_decls) {
-                        ChoiceState::Supported => {
-                            ctx.selected_seen = true;
-                            ctx.in_selected_branch = true;
-                            ctx.in_pending_fallback = false;
-                        }
-                        ChoiceState::Unsupported => {
-                            ctx.in_selected_branch = false;
-                            ctx.in_pending_fallback = false;
-                        }
-                        ChoiceState::Unresolved => {
-                            ctx.selection_unresolved = true;
-                            ctx.in_selected_branch = false;
-                            ctx.in_pending_fallback = false;
-                        }
-                    }
+            "Choice" if !ctx.selected_seen => match choice_requires_state(attrs, res, &state.declared, own_decls) {
+                ChoiceState::Supported => {
+                    ctx.selected_seen = true;
+                    ctx.in_selected_branch = true;
                 }
-            }
-            "Fallback" if !ctx.selected_seen => {
-                if !ctx.choice_seen && !ctx.fallback_seen {
-                    ctx.fallback_seen = true;
+                ChoiceState::Unsupported => {
                     ctx.in_selected_branch = false;
-                    ctx.in_pending_fallback = true;
-                } else {
-                    ctx.fallback_seen = true;
+                }
+                ChoiceState::Unresolved => {
                     ctx.selection_unresolved = true;
                     ctx.in_selected_branch = false;
-                    ctx.in_pending_fallback = false;
+                }
+            },
+            "Fallback" if !ctx.selected_seen => {
+                ctx.fallback_seen = true;
+                if !ctx.choice_seen {
+                    // Leading mc:Fallback: DML-COORDINATE treats choice-less mc:Fallback as Selected
+                    // (#8231), while STRUCT-TEXT-CHILD bails out to Incomplete via `leading_fallback`
+                    // until #8848 lands (unless an earlier direct-child unexamined entity already
+                    // left selection unresolved).
+                    if !ctx.entity_unresolved {
+                        ctx.leading_fallback = true;
+                    }
+                    ctx.selected_seen = true;
+                    ctx.in_selected_branch = true;
+                } else {
+                    ctx.selection_unresolved = true;
+                    ctx.in_selected_branch = false;
                 }
             }
             _ => {
@@ -2892,7 +3103,6 @@ fn assign_alt_branch(
                     ctx.fallback_seen = true;
                 }
                 ctx.in_selected_branch = false;
-                ctx.in_pending_fallback = false;
             }
         }
     } else if unresolved {
@@ -2903,14 +3113,13 @@ fn assign_alt_branch(
             ctx.selection_unresolved = true;
         }
         ctx.in_selected_branch = false;
-        ctx.in_pending_fallback = false;
     }
     Some(prev)
 }
 
 /// Restore the innermost block's branch value saved by
 /// `assign_alt_branch` when its branch element closes.
-fn restore_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
+fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1";
@@ -2920,69 +3129,27 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
         package_loss: "independent";
     }
 
-    if let Some((prev_branch, prev_selected, prev_pending_fallback)) = prev
+    if let Some((prev_branch, prev_selected)) = prev
         && let Some(ctx) = state.alt_stack.last_mut()
     {
         ctx.branch = prev_branch;
         ctx.in_selected_branch = prev_selected;
-        ctx.in_pending_fallback = prev_pending_fallback;
     }
 }
 
-/// Close an `mc:AlternateContent` block, resolving any deferred leading-`mc:Fallback` findings for
-/// `STRUCT-TEXT-CHILD`.
-fn leave_alt(state: &mut State, part: &str, text_consumed: bool, acc: &mut Acc) {
+/// Close an `mc:AlternateContent` block.
+fn leave_alt(state: &mut State) {
     observation_contract! {
-        rules: "STRUCT-TEXT-CHILD";
-        collections: "field.alt_stack*2,field.pending_text_findings*6,field.withheld*2";
-        scope: "closing an mc:AlternateContent block and resolving deferred leading-Fallback findings";
-        loss: "XML event/depth budget; per-rule finding cap";
-        fallback: "emit deferred findings only when the leading Fallback closed as Selected with no outer pending block, hand them outward when nested, and withhold on unresolved selection";
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "closing an mc:AlternateContent block";
+        loss: "XML event/depth budget";
+        fallback: "pop the enclosing block context";
         package_loss: "independent";
     }
 
     state.alt_depth = state.alt_depth.saturating_sub(1);
-    let Some(ctx) = state.alt_stack.pop() else {
-        return;
-    };
-    if !text_consumed || (ctx.pending_text_findings.is_empty() && !ctx.pending_text_overflow) {
-        return;
-    }
-    let resolved_selected = ctx.is_mc && !ctx.selection_unresolved && ctx.fallback_seen && !ctx.choice_seen;
-    if resolved_selected {
-        if let Some(outer) = state.alt_stack.iter_mut().rev().find(|c| c.in_pending_fallback) {
-            outer.pending_text_findings.extend(ctx.pending_text_findings);
-            outer.pending_text_overflow |= ctx.pending_text_overflow;
-        } else {
-            state.pending_text_total = state.pending_text_total.saturating_sub(ctx.pending_text_findings.len());
-            for msg in ctx.pending_text_findings {
-                acc.add("STRUCT-TEXT-CHILD", Some(part.to_string()), msg);
-            }
-            if ctx.pending_text_overflow {
-                state.withheld.insert("STRUCT-TEXT-CHILD");
-            }
-        }
-    } else {
-        state.pending_text_total = state.pending_text_total.saturating_sub(ctx.pending_text_findings.len());
-        state.withheld.insert("STRUCT-TEXT-CHILD");
-    }
-}
-
-/// If scanning stopped while one or more leading-`mc:Fallback` blocks remained open with buffered
-/// `STRUCT-TEXT-CHILD` candidates, withhold rather than emit unproven findings or drop them silently.
-fn withhold_unclosed_pending_text_findings(state: &mut State) {
-    observation_contract! {
-        rules: "STRUCT-TEXT-CHILD";
-        collections: "field.alt_stack*1,field.pending_text_findings*1,field.withheld*1";
-        scope: "unclosed mc:AlternateContent blocks at scan exit";
-        loss: "XML malformation or event/depth budget";
-        fallback: "withhold deferred STRUCT-TEXT-CHILD findings when selection never closed";
-        package_loss: "independent";
-    }
-
-    if state.alt_stack.iter().any(|ctx| !ctx.pending_text_findings.is_empty() || ctx.pending_text_overflow) {
-        state.withheld.insert("STRUCT-TEXT-CHILD");
-    }
+    state.alt_stack.pop();
 }
 
 /// Whether Word understands `ns` for `mc:Ignorable` filtering: any established Word MCE capability
@@ -3042,34 +3209,33 @@ fn is_xml_ncname(s: &str) -> bool {
 enum BranchSelection {
     Selected,
     Unselected,
+    LeadingFallback,
     Unresolved,
-    PendingLeadingFallback,
 }
 
 /// Determine whether the current XML event sits in a definitively selected branch, a definitively
-/// unselected branch, an unresolved `AlternateContent` context, or a leading `mc:Fallback` whose
-/// selection awaits block close.
+/// unselected branch, a leading-`mc:Fallback` block (which bails out to `Incomplete` until #8848
+/// lands), or an unresolved `AlternateContent` context.
 fn branch_selection(stack: &[AltCtx]) -> BranchSelection {
+    let mut leading_fallback = false;
     let mut unresolved = false;
-    let mut pending = false;
     for ctx in stack {
-        if ctx.is_mc && !ctx.selection_unresolved {
+        if ctx.is_mc && !ctx.selection_unresolved && !ctx.leading_fallback && !ctx.entity_unresolved {
             if ctx.in_selected_branch {
                 continue;
             }
-            if ctx.in_pending_fallback {
-                pending = true;
-            } else {
-                return BranchSelection::Unselected;
-            }
+            return BranchSelection::Unselected;
+        }
+        if ctx.leading_fallback {
+            leading_fallback = true;
         } else {
             unresolved = true;
         }
     }
-    if unresolved {
+    if leading_fallback {
+        BranchSelection::LeadingFallback
+    } else if unresolved {
         BranchSelection::Unresolved
-    } else if pending {
-        BranchSelection::PendingLeadingFallback
     } else {
         BranchSelection::Selected
     }
@@ -3262,7 +3428,7 @@ fn text_mc_enter_start(
     attrs: &[Attribute],
     res: &NamespaceResolver,
     scope_ctx: (&[String], Option<&BTreeMap<String, String>>),
-    (part, is_alt, is_alt_branch): (&str, bool, bool),
+    (text_scope, is_alt, is_alt_branch): (TextPartScope, bool, bool),
     acc: &mut Acc,
 ) -> TextMcFrame {
     observation_contract! {
@@ -3302,7 +3468,11 @@ fn text_mc_enter_start(
     } else {
         let uncertain = (id.unresolved && (has_active_ignorable || any_ignorable_unread))
             || (any_ignorable_unread && id.ns.is_some_and(|ns| !is_ignorable_understood(ns)));
-        check_text_container_child(state, id, part, (is_alt, is_alt_branch, state.ignorable_uncertain_depth > 0 || uncertain), acc);
+        let eff_uncertain = state.ignorable_uncertain_depth > 0 || uncertain;
+        if text_scope == TextPartScope::MainDocument {
+            collect_active_text_carriers(state, id, attrs, res, eff_uncertain, acc.limits.facts);
+        }
+        check_text_container_child(state, id, text_scope, (is_alt, is_alt_branch, eff_uncertain), acc.limits.findings_per_rule);
         (false, uncertain)
     };
 
@@ -3337,7 +3507,7 @@ fn text_mc_visit_empty(
     attrs: &[Attribute],
     res: &NamespaceResolver,
     scope_ctx: (&[String], Option<&BTreeMap<String, String>>),
-    (part, is_alt, is_alt_branch): (&str, bool, bool),
+    (text_scope, is_alt, is_alt_branch): (TextPartScope, bool, bool),
     acc: &mut Acc,
 ) {
     observation_contract! {
@@ -3363,7 +3533,11 @@ fn text_mc_visit_empty(
     let has_active_ignorable = !state.ignorable_uris.is_empty() || !own_ignorable_uris.is_empty();
     let self_uncertain = (id.unresolved && (has_active_ignorable || any_ignorable_unread))
         || (any_ignorable_unread && id.ns.is_some_and(|ns| !is_ignorable_understood(ns)));
-    check_text_container_child(state, id, part, (is_alt, is_alt_branch, state.ignorable_uncertain_depth > 0 || self_uncertain), acc);
+    let eff_uncertain = state.ignorable_uncertain_depth > 0 || self_uncertain;
+    if text_scope == TextPartScope::MainDocument {
+        collect_active_text_carriers(state, id, attrs, res, eff_uncertain, acc.limits.facts);
+    }
+    check_text_container_child(state, id, text_scope, (is_alt, is_alt_branch, eff_uncertain), acc.limits.findings_per_rule);
 }
 
 /// Restore `STRUCT-TEXT-CHILD` MCE state when a `Start` frame closes (called only for consumed parts).
@@ -3399,27 +3573,163 @@ fn text_mc_leave(state: &mut State, text_mc: TextMcFrame) {
     }
 }
 
-/// `STRUCT-TEXT-CHILD` (#8232): element children inside text-only containers (`w:t`, `w:instrText`,
-/// `w:delText`, `a:t`) in consumed (relationship-reachable WordprocessingML/DrawingML) parts.
-/// Checked on both `Event::Start` and `Event::Empty` before the child's own frame is pushed.
-///
-/// Measured table (Word for Windows batches 1 & 2, Word for Mac 16.114.4; `corpus/EVIDENCE.md`):
-/// - `w:t`: fires `Error / Observed` on element children whose namespace is NOT `NS_W`
-///   (no-namespace `<br/>`/`<span>`, foreign namespaces, DrawingML `<a:br/>`). WML-namespace
-///   children (`<w:br/>`, `<w:tab/>`) are exempt; unresolved-namespace children withhold.
-/// - `w:instrText`, `w:delText`, `a:t`: fire `Error / Observed` on ANY element child (including
-///   `<a:br/>` inside `a:t`).
-/// - MCE: `mc:AlternateContent`, `mc:Choice`/`mc:Fallback`, and `mc:ProcessContent`-unwrapped
-///   elements are transparent to parent lookup; definitively unselected branches and discarded
-///   `mc:Ignorable` subtrees skip; unresolved selection or ignorable/ProcessContent uncertainty
-///   withholds (`Incomplete`), never guesses.
-fn check_text_container_child(state: &mut State, id: &ElemId, part: &str, (is_alt, is_alt_branch, uncertain): (bool, bool, bool), acc: &mut Acc) {
+/// Probed DrawingML table carrier chain in the main document part (`V7`, `F41`).
+const MAIN_DRAWING_TABLE_CHAIN: &[CarrierStep] = &[
+    CarrierStep::WDrawing,
+    CarrierStep::WpInline,
+    CarrierStep::AGraphic,
+    CarrierStep::AGraphicData,
+    CarrierStep::ATbl,
+    CarrierStep::ATr,
+    CarrierStep::ATc,
+    CarrierStep::ATxBody,
+    CarrierStep::AP,
+    CarrierStep::AR,
+    CarrierStep::AT,
+];
+
+/// Probed chart reference carrier chain in the main document part (`V7`, `F41`).
+const MAIN_CHART_REF_CHAIN: &[CarrierStep] = &[CarrierStep::WDrawing, CarrierStep::WpInline, CarrierStep::AGraphic, CarrierStep::AGraphicData];
+
+/// Probed chart-title carrier chain in a referenced DrawingML chart part (`V7`, `F41`).
+const CHART_TITLE_CHAIN: &[CarrierStep] = &[
+    CarrierStep::CChartSpace,
+    CarrierStep::CChart,
+    CarrierStep::CTitle,
+    CarrierStep::CTx,
+    CarrierStep::CRich,
+    CarrierStep::AP,
+    CarrierStep::AR,
+    CarrierStep::AT,
+];
+
+/// Whether the frame is an MCE wrapper transparent to structural parent/chain lookup.
+fn is_transparent_mce_frame(f: &Frame) -> bool {
+    f.alt || f.alt_branch_prev.is_some() || f.text_mc.is_process_content
+}
+
+/// Whether the non-transparent open frames end with `suffix` (in parent-to-child order).
+fn transparent_frames_match_suffix(frames: &[Frame], suffix: &[CarrierStep]) -> bool {
+    let mut iter = frames.iter().rev().filter(|f| !is_transparent_mce_frame(f));
+    for &want in suffix.iter().rev() {
+        if iter.next().is_none_or(|f| f.carrier_step != want) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the document root frame (first non-transparent open frame) matches `want`.
+fn root_carrier_is(frames: &[Frame], want: CarrierStep) -> bool {
+    frames.iter().find(|f| !is_transparent_mce_frame(f)).is_some_and(|f| f.carrier_step == want)
+}
+
+/// Collect active in-scope `w:headerReference` and `c:chart` relationship ids from the main
+/// document part for `STRUCT-TEXT-CHILD` literal Error carrier gating.
+fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, uncertain: bool, cap: usize) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.active_chart_refs*2,field.active_header_refs*2,field.alt_stack*1,field.frames*2";
+        scope: "active in-scope headerReference and chart carrier references in the main document part";
+        loss: "source unavailable or malformed; XML event/depth budget; fact budget";
+        fallback: "collect only proven active references; record cap exhaustion as Incomplete";
+        package_loss: "independent";
+    }
+
+    if uncertain || state.a_ext_depth > 0 || state.unresolved_ext_depth > 0 || branch_selection(&state.alt_stack) != BranchSelection::Selected {
+        return;
+    }
+    if id.w()
+        && id.local == "headerReference"
+        && transparent_frames_match_suffix(&state.frames, &[CarrierStep::WSectPr])
+        && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
+    {
+        if state.active_header_refs.len() >= cap {
+            state.active_carriers_capped = true;
+        } else {
+            state.active_header_refs.push(RelId::from(rid));
+        }
+    } else if id.local_w(NS_C)
+        && id.local == "chart"
+        && transparent_frames_match_suffix(&state.frames, MAIN_CHART_REF_CHAIN)
+        && let Some(rid) = attr_ns(attrs, res, NS_R, b"id")
+    {
+        if state.active_chart_refs.len() >= cap {
+            state.active_carriers_capped = true;
+        } else {
+            state.active_chart_refs.push(RelId::from(rid));
+        }
+    }
+}
+
+/// Classify a resolved (non-unknown, non-unresolved) element child of a text container.
+fn classify_text_child(id: &ElemId) -> TextChildClass {
+    if id.ns.is_none() {
+        TextChildClass::NoNamespace
+    } else if id.w() {
+        if matches!(id.local.as_str(), "br" | "tab") { TextChildClass::WmlBrOrTab } else { TextChildClass::WmlOther }
+    } else if id.local_w(NS_A) {
+        if id.local == "br" { TextChildClass::DrawingMlBr } else { TextChildClass::DrawingMlOther }
+    } else {
+        TextChildClass::ForeignNonWmlNonDml
+    }
+}
+
+/// Determine the structural carrier placement for a `STRUCT-TEXT-CHILD` candidate.
+fn text_carrier(text_scope: TextPartScope, container: TextContainer, frames: &[Frame]) -> TextCarrier {
+    match text_scope {
+        TextPartScope::MainDocument => {
+            if container == TextContainer::AT && transparent_frames_match_suffix(frames, MAIN_DRAWING_TABLE_CHAIN) {
+                TextCarrier::MainDrawingTable
+            } else {
+                TextCarrier::MainDocument
+            }
+        }
+        TextPartScope::ReachableNonMain => {
+            if container == TextContainer::Wt && root_carrier_is(frames, CarrierStep::WHdr) {
+                TextCarrier::HeaderPart
+            } else if container == TextContainer::AT
+                && root_carrier_is(frames, CarrierStep::CChartSpace)
+                && transparent_frames_match_suffix(frames, CHART_TITLE_CHAIN)
+            {
+                TextCarrier::ChartTitle
+            } else {
+                TextCarrier::Other
+            }
+        }
+        TextPartScope::None => TextCarrier::Other,
+    }
+}
+
+/// Format an element child name for `STRUCT-TEXT-CHILD` diagnostic messages.
+fn format_text_child(id: &ElemId) -> String {
+    if id.w() {
+        format!("w:{}", id.local)
+    } else if id.local_w(NS_A) {
+        format!("a:{}", id.local)
+    } else {
+        id.local.clone()
+    }
+}
+
+/// `STRUCT-TEXT-CHILD` (#8232): record element children inside text-only containers (`w:t`,
+/// `w:instrText`, `w:delText`, `a:t`) in consumed parts, applying uniform withholding for
+/// entity-obscured child namespaces, `a:ext` payload subtrees, leading-`mc:Fallback` blocks, and
+/// MCE uncertainty. Final Error vs. interim-Warning grading runs in `check_xml` against the
+/// literal measured-cell table once active main-part header/chart references are resolved.
+fn check_text_container_child(
+    state: &mut State,
+    id: &ElemId,
+    text_scope: TextPartScope,
+    (is_alt, is_alt_branch, uncertain): (bool, bool, bool),
+    finding_cap: usize,
+) {
     observation_contract! {
         rules: "STRUCT-TEXT-CHILD";
-        collections: "field.alt_stack*4,field.frames*2,field.pending_text_findings*1,field.withheld*4";
+        collections: "field.alt_stack*3,field.frames*3,field.text_child_hits*2,field.withheld*5";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "withhold on entity-obscured namespaces, a:ext payloads, leading mc:Fallback, or MCE uncertainty; never guess Error";
         package_loss: "independent";
     }
 
@@ -3437,7 +3747,7 @@ fn check_text_container_child(state: &mut State, id: &ElemId, part: &str, (is_al
                     .frames
                     .iter()
                     .rev()
-                    .find(|f| !f.alt && f.alt_branch_prev.is_none() && !f.text_mc.is_process_content)
+                    .find(|f| !is_transparent_mce_frame(f))
                     .is_some_and(|p| p.text_container.is_some() || p.unresolved & (U_TEXT_T | U_TEXT_WML) != 0)
             {
                 state.withheld.insert("STRUCT-TEXT-CHILD");
@@ -3449,53 +3759,55 @@ fn check_text_container_child(state: &mut State, id: &ElemId, part: &str, (is_al
     if selection == BranchSelection::Unselected {
         return;
     }
-    // Walk past transparent MCE frames (`mc:AlternateContent`, `mc:Choice`/`mc:Fallback`, and
-    // `mc:ProcessContent`-unwrapped containers) so promoted children are evaluated against their
-    // effective parent container.
-    let Some(parent) = state.frames.iter().rev().find(|f| !f.alt && f.alt_branch_prev.is_none() && !f.text_mc.is_process_content) else {
+    let Some(parent) = state.frames.iter().rev().find(|f| !is_transparent_mce_frame(f)) else {
         return;
     };
-    if let Some(container) = parent.text_container {
-        if container == TextContainer::Wt {
-            if id.w() {
-                // V1/V2: Word tolerates WML-vocabulary children (`<w:br/>`, `<w:tab/>`) inside `w:t`.
-                return;
-            }
-            if id.unresolved {
-                // Unresolved child namespace inside `w:t` could expand to `NS_W` (exempt) or non-WML.
-                state.withheld.insert("STRUCT-TEXT-CHILD");
-                return;
-            }
-        }
-        if uncertain || selection == BranchSelection::Unresolved {
+    let Some(container) = parent.text_container else {
+        if parent.unresolved & (U_TEXT_T | U_TEXT_WML) != 0 {
             state.withheld.insert("STRUCT-TEXT-CHILD");
-            return;
         }
-        let child = if id.w() {
-            format!("w:{}", id.local)
-        } else if id.local_w(NS_A) {
-            format!("a:{}", id.local)
-        } else {
-            id.local.clone()
-        };
-        let msg = format!("text-only container {} in {part} contains element child <{child}>", container.name());
-        match selection {
-            BranchSelection::Selected => acc.add("STRUCT-TEXT-CHILD", Some(part.to_string()), msg),
-            BranchSelection::PendingLeadingFallback => {
-                let cap = acc.limits.findings_per_rule.saturating_add(1);
-                if let Some(ctx) = state.alt_stack.iter_mut().rev().find(|c| c.in_pending_fallback) {
-                    if state.pending_text_total < cap {
-                        ctx.pending_text_findings.push(msg);
-                        state.pending_text_total += 1;
-                    } else {
-                        ctx.pending_text_overflow = true;
-                    }
-                }
-            }
-            BranchSelection::Unselected | BranchSelection::Unresolved => {}
-        }
-    } else if parent.unresolved & (U_TEXT_T | U_TEXT_WML) != 0 {
+        return;
+    };
+    // Condition 4: entity-obscured child namespaces withhold to Incomplete uniformly across all
+    // four containers (`w:t`, `w:instrText`, `w:delText`, `a:t`).
+    if id.unresolved {
         state.withheld.insert("STRUCT-TEXT-CHILD");
+        return;
+    }
+    // An undeclared prefix already emits `XML-UNDECLARED-PREFIX` (`Corrupt`); do not misclassify it
+    // as a no-namespace element child.
+    if id.unknown.is_some() {
+        return;
+    }
+    let child_class = classify_text_child(id);
+    // Known OPENS (`V1`, `V2`): `w:t` with `<w:br/>` or `<w:tab/>` stays clean.
+    if container == TextContainer::Wt && child_class == TextChildClass::WmlBrOrTab {
+        return;
+    }
+    // Condition 3: a container inside an `a:ext` payload never Errors — withhold to Incomplete.
+    if state.a_ext_depth > 0 {
+        state.text_a_ext_withheld = true;
+        return;
+    }
+    if state.unresolved_ext_depth > 0 {
+        state.withheld.insert("STRUCT-TEXT-CHILD");
+        return;
+    }
+    // Condition 5: leading-`mc:Fallback` blocks bail out to Incomplete (replaced when #8848 lands).
+    if selection == BranchSelection::LeadingFallback {
+        state.text_leading_fallback_withheld = true;
+        return;
+    }
+    if uncertain || selection == BranchSelection::Unresolved {
+        state.withheld.insert("STRUCT-TEXT-CHILD");
+        return;
+    }
+    let carrier = text_carrier(text_scope, container, &state.frames);
+    let child = format_text_child(id);
+    if state.text_child_hits.len() < finding_cap.saturating_add(1) {
+        state.text_child_hits.push(TextChildHit { container, child_class, carrier, child });
+    } else {
+        state.text_child_hits_capped = true;
     }
 }
 
@@ -3921,8 +4233,10 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
     }
 }
 
-/// The DrawingML main namespace (`a:blip`).
+/// The DrawingML main namespace (`a:blip`, `a:t`, `a:ext`).
 const NS_A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+/// The DrawingML chart namespace (`c:chartSpace`, `c:chart`, `c:title`).
+const NS_C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 /// The VML namespace (`v:imagedata`).
 const NS_V: &str = "urn:schemas-microsoft-com:vml";
 
@@ -6239,7 +6553,7 @@ mod tests {
     fn entity_replacement_with_markup_or_refs_marks_syntax_and_facts_incomplete() {
         let mut acc = Acc::with_limits(crate::Limits::default());
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY m "<w:p/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&m;</w:t></w:r></w:p></w:body></w:document>"#;
-        let scan = scan_part("word/document.xml", xml, PartRole::Main, TextPartScope::Consumed, &mut acc);
+        let scan = scan_part("word/document.xml", xml, PartRole::Main, TextPartScope::MainDocument, &mut acc);
         assert!(scan.malformed.is_none());
         assert!(!scan.syntax_complete);
         assert!(!scan.facts_complete);
@@ -6251,7 +6565,7 @@ mod tests {
         // Entity supplies begin, visible markup supplies end -> no FLD-UNBALANCED, verdict Incomplete.
         let mut acc = Acc::with_limits(crate::Limits::default());
         let balanced_via_entity = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", balanced_via_entity, PartRole::Main, TextPartScope::Consumed, &mut acc);
+        let _ = scan_part("word/document.xml", balanced_via_entity, PartRole::Main, TextPartScope::MainDocument, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, crate::Verdict::Incomplete, "{report:?}");
         assert!(!report.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"), "{report:?}");
@@ -6259,7 +6573,7 @@ mod tests {
         // Extra end BEFORE unchecked replacement stays proven (1 extra end, not 2).
         let mut acc2 = Acc::with_limits(crate::Limits::default());
         let earlier_and_later = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [<!ENTITY b "<w:fldChar w:fldCharType='begin'/>">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="end"/>&b;<w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
-        let _ = scan_part("word/document.xml", earlier_and_later, PartRole::Main, TextPartScope::Consumed, &mut acc2);
+        let _ = scan_part("word/document.xml", earlier_and_later, PartRole::Main, TextPartScope::MainDocument, &mut acc2);
         let report2 = acc2.finish();
         let f = report2.findings.iter().find(|f| f.rule == "FLD-UNBALANCED").expect("earlier extra end survives");
         assert!(f.message.contains("1 w:fldChar end(s)"), "unexpected count: {f:?}");
@@ -6278,7 +6592,7 @@ mod tests {
         );
         let start = std::time::Instant::now();
         let mut acc = Acc::with_limits(crate::Limits::default());
-        let scan = scan_part("word/document.xml", &xml, PartRole::Main, TextPartScope::Consumed, &mut acc);
+        let scan = scan_part("word/document.xml", &xml, PartRole::Main, TextPartScope::MainDocument, &mut acc);
         assert!(scan.malformed.is_none(), "{:?}", scan.malformed);
         assert!(start.elapsed() < std::time::Duration::from_secs(2), "entity traversal took {:?}", start.elapsed());
 

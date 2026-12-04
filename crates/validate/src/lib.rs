@@ -402,16 +402,25 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// unrecorded.
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
 /// `STRUCT-TEXT-CHILD`: an element child inside a text-only container (`w:t`, `w:instrText`,
-/// `w:delText`, `a:t`) in a relationship-reachable consumed part (WordprocessingML / DrawingML).
-/// Observed (#8232, Word for Windows probe batches 1 & 2 and Word for Mac 16.114.4):
-/// - `w:t` refuses non-WML element children (no-namespace `<br/>`/`<span>`, foreign namespaces,
-///   DrawingML `<a:br/>`), while tolerating WML-vocabulary children (`<w:br/>`, `<w:tab/>`).
-/// - `w:instrText`, `w:delText`, and `a:t` refuse any element child (including `<a:br/>` in `a:t`).
-/// - Referenced parts (such as headers and charts) refuse; orphan (never-referenced) parts and
-///   subtrees discarded via `mc:Ignorable` open cleanly.
-/// - `w:t` inside an `a:ext` payload subtree is not exempt (see `corpus/EVIDENCE.md` for the F40
-///   confound note). Unmeasured sibling containers (`m:t`, `c:v`, `w:fldData`, `w:delInstrText`)
-///   remain outside the Error set.
+/// `w:delText`, `a:t`).
+/// Literal measured REFUSES table (#8232, Word for Windows probe batches 1 & 2 and Word for Mac
+/// 16.114.4; `corpus/EVIDENCE.md`) graded `Error / Observed`:
+/// - `w:t` + {no-namespace, foreign-namespace (non-WML, non-ignorable), DrawingML-namespace} in
+///   the main document part (via the package `officeDocument` relationship: `C1`, `V3`, `V4`, `F42`);
+///   and `w:t` + no-namespace in a `w:hdr` part bound by an active `w:headerReference` in the main
+///   document part (`V8`).
+/// - `w:instrText` + no-namespace in the main document part (`V5`).
+/// - `w:delText` + no-namespace in the main document part (`V6`).
+/// - `a:t` + {no-namespace, `<a:br/>`} in the probed main-part DrawingML table carrier or an active
+///   chart part's probed chart-title carrier (`V7`, `F41`).
+///
+/// Known OPENS stay clean: `w:t` with `<w:br/>` (`V1`) or `<w:tab/>` (`V2`), orphan/unreferenced
+/// parts (`V10`), and `mc:Ignorable`-discarded subtrees (`V11`). Containers inside `a:ext` (`V9` /
+/// `F40` confound), entity-obscured child namespaces in all four containers, and leading-`Fallback`
+/// `mc:AlternateContent` blocks withhold to `Incomplete`. Everything else in the candidate space
+/// grades `Warning / MsDocumented` (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848).
+/// Unmeasured sibling containers (`m:t`, `c:v`, `w:fldData`, `w:delInstrText`) remain outside the
+/// rule set.
 pub(crate) const STRUCT_TEXT_CHILD: RuleSpec = RuleSpec { id: "STRUCT-TEXT-CHILD", severity: Severity::Error, evidence: Evidence::Observed };
 /// `MATH-PLACEMENT`: math elements where Word refuses them — an `m:oMath` nested in
 /// another `m:oMath`, math content outside any `m:oMath`, an `m:oMath` or `m:oMathPara`
@@ -1606,6 +1615,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
+    let mut pending_text = PendingTextScans::default();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
@@ -1638,6 +1648,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let Some(text) = &e.decoded else { continue };
         let text_scope = text_part_scope(pkg, &e.name, role);
         let mut scanned = scan::scan_part(&e.name, text, role, text_scope, acc);
+        record_text_scan(&mut pending_text, text_scope, &e.name, &mut scanned, acc.limits.facts);
 
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
@@ -1761,6 +1772,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         );
         acc.set_incomplete();
     }
+    emit_struct_text_child_findings(pkg, pending_text, acc);
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
     XmlScan { graph, parts, compat }
@@ -1804,6 +1816,189 @@ fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Ac
             scan::DmlWarnEvidence::Unmeasured => Evidence::MsDocumented,
         };
         acc.add_graded(DML_COORDINATE.id, Severity::Warning, evidence, Some(part), message);
+    }
+}
+
+/// Collected `STRUCT-TEXT-CHILD` candidates and active main-part carrier references across the XML
+/// pass, graded once the main document part's active `w:headerReference` and `c:chart` ids are known.
+#[derive(Default)]
+struct PendingTextScans {
+    main_header_refs: Vec<RelId>,
+    main_chart_refs: Vec<RelId>,
+    hits_by_part: Vec<(String, Vec<scan::TextChildHit>, bool)>,
+    total_hits: usize,
+    total_capped: bool,
+}
+
+/// Retain `STRUCT-TEXT-CHILD` candidates and main-part active carrier references from one part scan.
+fn record_text_scan(pending: &mut PendingTextScans, scope: scan::TextPartScope, part: &str, scanned: &mut scan::PartScan, total_cap: usize) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.active_chart_refs*1,field.active_header_refs*1,field.hits_by_part*1,field.main_chart_refs*1,field.main_header_refs*1,field.text_child_hits*2";
+        scope: "bounded per-part STRUCT-TEXT-CHILD candidate retention during check_xml";
+        loss: "per-part finding cap or pooled candidate cap";
+        fallback: "retain prefix candidates and mark Incomplete when capped";
+        package_loss: "independent";
+    }
+
+    if scope == scan::TextPartScope::MainDocument {
+        pending.main_header_refs = std::mem::take(&mut scanned.active_header_refs);
+        pending.main_chart_refs = std::mem::take(&mut scanned.active_chart_refs);
+    }
+    if scanned.text_child_hits.is_empty() && !scanned.text_child_hits_capped {
+        return;
+    }
+    let remaining = total_cap.saturating_sub(pending.total_hits);
+    let mut hits = std::mem::take(&mut scanned.text_child_hits);
+    let mut capped = scanned.text_child_hits_capped;
+    if hits.len() > remaining {
+        hits.truncate(remaining);
+        capped = true;
+        pending.total_capped = true;
+    }
+    pending.total_hits = pending.total_hits.saturating_add(hits.len());
+    pending.hits_by_part.push((part.to_string(), hits, capped));
+}
+
+/// Resolve the exact active `w:hdr` parts (via in-scope `w:headerReference` in `main` -> `header`
+/// relationship -> exact `HEADER_CONTENT_TYPE`) and active chart parts (via in-scope `c:chart` in
+/// `main`'s probed drawing chain -> `chart` relationship -> exact `CHART_CONTENT_TYPE`) for
+/// `STRUCT-TEXT-CHILD` literal Error gating.
+fn resolve_active_text_parts(pkg: &Package, header_refs: &[RelId], chart_refs: &[RelId]) -> (HashSet<String>, HashSet<String>) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*2,field.rels*1,type.HashSet*4";
+        scope: "main document part active header and chart carrier resolution via first-bound main relationships";
+        loss: "missing, malformed, or incomplete main relationships part or content types";
+        fallback: "admit to Error only proven active carriers with exact prescribed content types";
+        package_loss: "independent";
+    }
+
+    let mut active_headers = HashSet::new();
+    let mut active_charts = HashSet::new();
+    let Resolution::One(main) = &pkg.main else {
+        return (active_headers, active_charts);
+    };
+    let want_rels = rels_part_name(main);
+    let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want_rels)) else {
+        return (active_headers, active_charts);
+    };
+    let by_id = package::relationship_bindings(rp);
+    for id in header_refs {
+        if let Resolution::One(rel) = by_id.resolve(id.as_str())
+            && !rel.external
+            && rel.role.kind() == Some("header")
+            && let Some(target) = &rel.target_abs
+            && pkg.content_types.of(target) == Some(package::HEADER_CONTENT_TYPE)
+        {
+            active_headers.insert(target.to_ascii_lowercase());
+        }
+    }
+    for id in chart_refs {
+        if let Resolution::One(rel) = by_id.resolve(id.as_str())
+            && !rel.external
+            && rel.role.kind() == Some("chart")
+            && let Some(target) = &rel.target_abs
+            && pkg.content_types.of(target) == Some(package::CHART_CONTENT_TYPE)
+        {
+            active_charts.insert(target.to_ascii_lowercase());
+        }
+    }
+    (active_headers, active_charts)
+}
+
+/// Literal measured REFUSES table (`#8232`, critic disposition (a)).
+///
+/// Emit `Error / Observed` ONLY when `(container, child_class, carrier)` matches an exact,
+/// unconfounded REFUSES cell on record in `corpus/EVIDENCE.md`. Everything else in the candidate
+/// space grades `Warning / MsDocumented` (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848).
+fn is_measured_text_error_cell(
+    container: scan::TextContainer,
+    child_class: scan::TextChildClass,
+    carrier: scan::TextCarrier,
+    active_header: bool,
+    active_chart: bool,
+) -> bool {
+    use scan::{TextCarrier, TextChildClass, TextContainer};
+    match (container, child_class, carrier) {
+        // C1, V3, V4, F42: w:t in main document part with no-namespace, foreign-namespace
+        // (non-WML, non-ignorable), or DrawingML-namespace child.
+        (
+            TextContainer::Wt,
+            TextChildClass::NoNamespace | TextChildClass::ForeignNonWmlNonDml | TextChildClass::DrawingMlBr | TextChildClass::DrawingMlOther,
+            TextCarrier::MainDocument,
+        ) => true,
+        // V8: w:t in a w:hdr part bound by an active w:headerReference in document.xml,
+        // no-namespace child only.
+        (TextContainer::Wt, TextChildClass::NoNamespace, TextCarrier::HeaderPart) if active_header => true,
+        // V5: w:instrText in main document part, no-namespace child only.
+        (TextContainer::WInstrText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
+        // V6: w:delText in main document part, no-namespace child only.
+        (TextContainer::WDelText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
+        // V7, F41: a:t in probed main-part DrawingML table or active chart title,
+        // no-namespace child or `<a:br/>` only.
+        (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::MainDrawingTable) => true,
+        (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::ChartTitle) if active_chart => true,
+        _ => false,
+    }
+}
+
+/// Grade and emit all `STRUCT-TEXT-CHILD` candidates collected during `check_xml`.
+fn emit_struct_text_child_findings(pkg: &Package, pending: PendingTextScans, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-TEXT-CHILD";
+        collections: "field.hits_by_part*1,field.main_chart_refs*1,field.main_header_refs*1";
+        scope: "literal measured-cell Error table and interim Warning emission for STRUCT-TEXT-CHILD";
+        loss: "per-rule finding cap or pooled candidate cap";
+        fallback: "emit Error only for exact measured REFUSES cells; grade all other candidates Warning (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)";
+        package_loss: "independent";
+    }
+
+    let (active_headers, active_charts) = resolve_active_text_parts(pkg, &pending.main_header_refs, &pending.main_chart_refs);
+    let mut interim_warned = false;
+    for (part, hits, capped) in pending.hits_by_part {
+        let lower = part.to_ascii_lowercase();
+        let active_header = active_headers.contains(&lower);
+        let active_chart = active_charts.contains(&lower);
+        for hit in hits {
+            if is_measured_text_error_cell(hit.container, hit.child_class, hit.carrier, active_header, active_chart) {
+                acc.add(
+                    "STRUCT-TEXT-CHILD",
+                    Some(part.clone()),
+                    format!("text-only container {} in {part} contains element child <{}>", hit.container.name(), hit.child),
+                );
+            } else {
+                interim_warned = true;
+                acc.add_graded(
+                    "STRUCT-TEXT-CHILD",
+                    Severity::Warning,
+                    Evidence::MsDocumented,
+                    Some(part.clone()),
+                    format!(
+                        "text-only container {} in {part} contains element child <{}> (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)",
+                        hit.container.name(),
+                        hit.child
+                    ),
+                );
+            }
+        }
+        if capped {
+            acc.note(format!(
+                "{part} exceeded the {}-entry STRUCT-TEXT-CHILD candidate budget; further candidates were not recorded",
+                acc.limits.findings_per_rule
+            ));
+            acc.set_incomplete();
+        }
+    }
+    if pending.total_capped {
+        acc.note(format!("the package's STRUCT-TEXT-CHILD candidates exceeded {} entries; later candidates were not recorded", acc.limits.facts));
+        acc.set_incomplete();
+    }
+    if interim_warned {
+        acc.note(
+            "STRUCT-TEXT-CHILD graded unmeasured container/child/placement combinations as Warning (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)"
+                .to_string(),
+        );
     }
 }
 
@@ -2385,12 +2580,14 @@ fn is_consumed_text_content_type(ct: &str) -> bool {
         || starts_with_ignore_ascii_case(ct, "application/vnd.ms-office.")
 }
 
-/// Classify whether `STRUCT-TEXT-CHILD` consumes an XML part.
+/// Classify how `STRUCT-TEXT-CHILD` consumes an XML part.
 ///
-/// Consumption requires relationship reachability from the package (`pkg.reachable`), not content
-/// type alone: an orphan part with a header content-type override (V10) is not consumed and earns
-/// no finding. Among reachable parts, OPC manifests/relationships and opaque non-WML/DML parts
-/// (such as `customXml` data items) are excluded.
+/// Error gating never relies on general relationship reachability: `MainDocument` is established
+/// strictly by the package `officeDocument` relationship (`pkg.main`), and non-main Error carriers
+/// (`w:hdr` and charts) are gated later by active in-scope references from `MainDocument`.
+/// Broader relationship reachability (`pkg.reachable`) is kept only for `ReachableNonMain` interim
+/// Warning grading. Orphan parts (`V10`), OPC manifests/relationships, and opaque `customXml` data
+/// items return `None` and skip `STRUCT-TEXT-CHILD` and its MCE bookkeeping completely.
 fn text_part_scope(pkg: &Package, name: &str, role: scan::PartRole) -> scan::TextPartScope {
     observation_contract! {
         rules: "-";
@@ -2405,14 +2602,17 @@ fn text_part_scope(pkg: &Package, name: &str, role: scan::PartRole) -> scan::Tex
     if lower == "[content_types].xml" || lower.ends_with(".rels") {
         return scan::TextPartScope::None;
     }
+    if matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name)) {
+        return scan::TextPartScope::MainDocument;
+    }
     if pkg.reachable.contains(&lower) {
-        if role.is_main() || role.is_story() {
-            return scan::TextPartScope::Consumed;
+        if role.is_story() {
+            return scan::TextPartScope::ReachableNonMain;
         }
         if let Some(ct) = pkg.content_types.of(name)
             && is_consumed_text_content_type(ct)
         {
-            return scan::TextPartScope::Consumed;
+            return scan::TextPartScope::ReachableNonMain;
         }
     }
     scan::TextPartScope::None
@@ -8464,7 +8664,7 @@ mod budget_tests {
         xml.push_str("</w:document>");
         let mut acc = Acc::with_limits(Limits { depth: 512, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, scan::TextPartScope::Consumed, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, scan::TextPartScope::MainDocument, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
         assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{:?}", report.findings);
@@ -8476,7 +8676,7 @@ mod budget_tests {
         let xml = format!(r#"<w:document xmlns:w="{}">{}</w:document>"#, NS_W, "<w:p/>".repeat(10_000));
         let mut acc = Acc::with_limits(Limits { events: 1000, ..Limits::default() });
         let role = scan::PartRole::Main;
-        let _ = scan::scan_part("word/document.xml", &xml, role, scan::TextPartScope::Consumed, &mut acc);
+        let _ = scan::scan_part("word/document.xml", &xml, role, scan::TextPartScope::MainDocument, &mut acc);
         let report = acc.finish();
         assert_eq!(report.verdict, Verdict::Incomplete, "findings: {:?}", report.findings);
     }
