@@ -505,12 +505,16 @@ fn inserted_section_hf_parts(doc: &wordcraft_doc::Document) -> Vec<u32> {
     doc.parts.iter().filter(|(_, part)| is_wholly_inserted_hf_by(doc, part, &section_revs)).map(|(&id, _)| id).collect()
 }
 
-/// Promotes any gained final-section header/footer part staged on a deleted break in the trailing
-/// merge group onto `doc.last_section` during Accept All, when Compare marked that final slot for
-/// removal/replacement under a matching revision key. Running right after `strip_headers` and
-/// before deleted breaks absorb ensures the gained part wins over any intervening deleted section's
-/// protected shared header/footer reference.
-fn install_gained_final_hf_parts(doc: &mut wordcraft_doc::Document) {
+/// Resolves `doc.last_section` header/footer slots marked for removal by Compare during Accept
+/// All, when the trailing merge group's deleted section breaks match the marker's revision key.
+///
+/// If a wholly-inserted gained final part was staged on a deleted break in the trailing merge
+/// group, installs it onto `doc.last_section` (so it wins over any intervening deleted section's
+/// protected shared header/footer reference); otherwise clears the obsolete reference on
+/// `doc.last_section` so a shared part retained by another surviving section does not linger on
+/// the final section or shadow an inherited/surviving header. Any header/footer part left
+/// unreferenced by every section after clearing is removed from `doc.parts`.
+fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
     let Some((rev_key, removed_final)) = crate::cmd::insert::removed_final_hf_slots(doc) else {
         return;
     };
@@ -542,6 +546,7 @@ fn install_gained_final_hf_parts(doc: &mut wordcraft_doc::Document) {
             }
         }
     }
+    let mut cleared_ids: Vec<u32> = Vec::new();
     let targets = [
         &mut doc.last_section.headers.default,
         &mut doc.last_section.headers.first,
@@ -550,9 +555,33 @@ fn install_gained_final_hf_parts(doc: &mut wordcraft_doc::Document) {
         &mut doc.last_section.footers.first,
         &mut doc.last_section.footers.even,
     ];
-    for (dst, new_id) in targets.into_iter().zip(replacements) {
-        if let Some(id) = new_id {
-            *dst = Some(id);
+    for ((dst, flag), new_id) in targets.into_iter().zip(removed_final).zip(replacements) {
+        if !flag {
+            continue;
+        }
+        if let Some(old_id) = *dst
+            && new_id != Some(old_id)
+        {
+            cleared_ids.push(old_id);
+        }
+        *dst = new_id;
+    }
+    if cleared_ids.is_empty() {
+        return;
+    }
+    let mut referenced: std::collections::HashSet<u32> = section_hf_ids(&doc.last_section).into_iter().flatten().collect();
+    for b in &doc.body {
+        if let wordcraft_doc::Block::Para(p) = &**b
+            && let Some(sec) = p.section.as_deref()
+        {
+            referenced.extend(section_hf_ids(sec).into_iter().flatten());
+        }
+    }
+    for id in cleared_ids {
+        if !referenced.contains(&id)
+            && doc.parts.get(&id).is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        {
+            doc.parts.remove(&id);
         }
     }
 }
@@ -561,7 +590,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let strip_hf = if accept { deleted_section_hf_parts(&s.doc) } else { inserted_section_hf_parts(&s.doc) };
     crate::cmd::insert::strip_headers(&mut s.doc, &strip_hf);
     if accept {
-        install_gained_final_hf_parts(&mut s.doc);
+        resolve_removed_final_hf_slots(&mut s.doc);
     }
     crate::cmd::insert::clear_removed_final_hf_slots(&mut s.doc);
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();

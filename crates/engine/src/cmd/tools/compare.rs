@@ -2197,14 +2197,11 @@ fn mark_deleted_section_parts(
 
     let mut removed_final_slots = [false; 6];
     let orig_last_u = orig_secs.len().saturating_sub(1);
-    let rev_last_v = rev_secs.len().saturating_sub(1);
     if !is_surviving.get(orig_last_u).copied().unwrap_or(true)
         && let Some(last_o) = orig_secs.get(orig_last_u)
     {
         for (slot, id) in last_o.own_slots().into_iter().enumerate() {
-            let replaced_by_gained = gained_slots.iter().any(|g| g.rev_v == rev_last_v && g.slot == slot);
-            if let Some(id) = id
-                && (deleted_parts.contains(&id) || replaced_by_gained)
+            if id.is_some()
                 && let Some(flag) = removed_final_slots.get_mut(slot)
             {
                 *flag = true;

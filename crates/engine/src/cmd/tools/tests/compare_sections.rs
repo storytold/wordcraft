@@ -3167,3 +3167,116 @@ fn header_group_shape_story_ownership_distinguishes_moved_story_and_reuses_same_
         "Accept All preserves left-shape story on reused header"
     );
 }
+
+/// #6276 CR5 finding 2 (thread 4794573129): when the deleted final section C explicitly shared
+/// a header part `Header X` that another surviving section X still owns, and surviving section B
+/// (inheriting `Header A` from section A) becomes the new final section, Compare must record
+/// removal of C's obsolete final slot separately from deletion of the part: Accept All clears
+/// `last_section.headers.default` so the final section inherits `Header A` while X retains
+/// `Header X`; Reject All keeps both original references (`Header X` on X and C).
+#[test]
+fn deleted_final_section_with_shared_header_clears_obsolete_final_slot_on_accept() {
+    let tmp = TempTestDir::new("wc-cmp-6276-shared-final-slot");
+
+    let mut base = Document::new();
+    let h_x = add_hf(&mut base, false, "Header X");
+    let h_a = add_hf(&mut base, false, "Header A");
+    base.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_x), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+        break_para(SectionProps::default()),
+        text_para("Section C deleted body."),
+    ];
+    base.last_section.headers.default = Some(h_x);
+
+    let mut rev = Document::new();
+    let rh_x = add_hf(&mut rev, false, "Header X");
+    let rh_a = add_hf(&mut rev, false, "Header A");
+    rev.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_x), ..Default::default() }, ..Default::default() }),
+        text_para("Section A body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_a), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+    ];
+    // Section B (revised last_section) inherits Header A (`headers.default == None`).
+
+    let (compared, reopened) = compare_and_roundtrip(&tmp, "shared-final", base, &rev);
+    for (label, doc) in [("cmp-mem", &compared), ("cmp-rt", &reopened)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        // Header X is still owned by surviving section X, so it must stay live (not marked deleted).
+        let x_hdr = doc.sections()[0].1.headers.default.expect("X keeps Header X");
+        assert_part_live(doc, x_hdr, "Header X", label);
+        // Header A is owned by surviving section A.
+        let a_hdr = doc.sections()[1].1.headers.default.expect("A keeps Header A");
+        assert_part_live(doc, a_hdr, "Header A", label);
+        // Before resolution, C's reference is still present on last_section so Reject All restores it.
+        let c_hdr = doc.last_section.headers.default.expect("last_section retains Header X until resolution");
+        assert_part_live(doc, c_hdr, "Header X", label);
+    }
+
+    for (label, doc) in [("acc-mem", compared.clone()), ("acc-rt", reopened.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 3, "{label}: X, A, B survive");
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("X retains Header X"), "Header X", label);
+        assert_part_live(&acc, acc.sections()[1].1.headers.default.expect("A retains Header A"), "Header A", label);
+        assert_eq!(acc.last_section.headers.default, None, "{label}: final section B must inherit Header A, not keep obsolete Header X");
+        assert_eq!(stored_hf_ids(&acc).len(), 2, "{label}: Header X and Header A remain stored");
+        assert!(crate::cmd::insert::removed_final_hf_slots(&acc).is_none(), "{label}: marker cleaned up");
+    }
+
+    for (label, doc) in [("rej-mem", compared), ("rej-rt", reopened)] {
+        let rej = resolve_and_roundtrip(&tmp, label, doc, false);
+        assert_no_dangling_or_orphaned_hf(&rej, label);
+        assert_eq!(rej.sections().len(), 4, "{label}: Reject All restores all 4 sections");
+        assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("X keeps Header X"), "Header X", label);
+        assert_part_live(&rej, rej.sections()[1].1.headers.default.expect("A keeps Header A"), "Header A", label);
+        assert_eq!(rej.sections()[2].1.headers.default, None, "{label}: B still inherits A");
+        assert_part_live(&rej, rej.last_section.headers.default.expect("C keeps Header X"), "Header X", label);
+        assert!(crate::cmd::insert::removed_final_hf_slots(&rej).is_none(), "{label}: marker cleaned up");
+    }
+
+    // Subcase B: surviving final section B owns its own Header B (while C shared Header X with X);
+    // Accept All must clear C's obsolete Header X reference so B's Header B absorbs cleanly rather
+    // than being shadowed by Header X, while X retains Header X.
+    let mut base_own = Document::new();
+    let ox = add_hf(&mut base_own, false, "Header X");
+    let ob = add_hf(&mut base_own, false, "Header B");
+    base_own.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(ox), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(ob), ..Default::default() }, ..Default::default() }),
+        text_para("Section C deleted body."),
+    ];
+    base_own.last_section.headers.default = Some(ox);
+
+    let mut rev_own = Document::new();
+    let rox = add_hf(&mut rev_own, false, "Header X");
+    let rob = add_hf(&mut rev_own, false, "Header B");
+    rev_own.body = vec![
+        text_para("Section X body."),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rox), ..Default::default() }, ..Default::default() }),
+        text_para("Section B body."),
+    ];
+    rev_own.last_section.headers.default = Some(rob);
+
+    let (cmp_own, rt_own) = compare_and_roundtrip(&tmp, "shared-final-own", base_own, &rev_own);
+    for (label, doc) in [("own-acc-mem", cmp_own), ("own-acc-rt", rt_own.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 2, "{label}: X and B survive");
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("X retains Header X"), "Header X", label);
+        assert_part_live(&acc, acc.last_section.headers.default.expect("B retains Header B"), "Header B", label);
+    }
+    let rej_own = resolve_and_roundtrip(&tmp, "own-rej-rt", rt_own, false);
+    assert_no_dangling_or_orphaned_hf(&rej_own, "own-rej-rt");
+    assert_eq!(rej_own.sections().len(), 3);
+    assert_part_live(&rej_own, rej_own.sections()[0].1.headers.default.unwrap(), "Header X", "own-rej-x");
+    assert_part_live(&rej_own, rej_own.sections()[1].1.headers.default.unwrap(), "Header B", "own-rej-b");
+    assert_part_live(&rej_own, rej_own.last_section.headers.default.unwrap(), "Header X", "own-rej-c");
+}
