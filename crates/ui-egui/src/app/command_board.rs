@@ -348,7 +348,11 @@ impl WordApp {
             let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
             let from_key = fired.source == FireSource::Key;
 
-            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, params) } else { (id, params) };
+            let (id, params) = if id == "edit.pasteFormat" && from_key { self.paste_format_command(ctx, fired.mods, params) } else { (id, params) };
+            if from_key && id != "edit.pasteFormat" {
+                self.canvas.ignore_next_paste = false;
+                self.canvas.paste_wait_since = None;
+            }
             // An Undo or Redo that is not a focused field's own edit (S-L187 sends that one to the
             // field) first takes back the gesture under way and every running one (S-L364).
             if matches!(id, "edit.undo" | "edit.redo") {
@@ -368,25 +372,34 @@ impl WordApp {
                 self.canvas.focus_page(ctx);
             }
         }
+        self.canvas.paste_event_consumed_same_frame = false;
     }
 
     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format
     /// Painter) picked up; with none picked up it pastes the clipboard as text only, as Word for
     /// Windows does (#1537, #4943). Another key bound to Paste Formatting only pastes formatting.
-    /// The framework fires one command per chord, so nothing waits for a browser paste event.
-    fn paste_format_command(&self, ctx: &egui::Context, params: Value) -> (&'static str, Value) {
+    /// On platforms where a browser paste event follows Mod+Shift+V, pasting formatting arms
+    /// `ignore_next_paste` so that paired paste event is dropped.
+    fn paste_format_command(&mut self, ctx: &egui::Context, fired_mods: craft::keymap::Mods, params: Value) -> (&'static str, Value) {
         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
-        // The command runs a pass after its press, when a quick tap's modifiers are already up: with none held the fire
-        // is Mod+Shift+V's while that chord is still the command's.
-        let mods = ctx.input(|i| i.modifiers);
-        let chord = if mods.any() {
-            mods.command && mods.shift && !mods.alt
+        // `fired.mods` carries the chord's modifiers across every OS window, even after a quick
+        // tap releases the physical keys before `run_fired` runs.
+        let platform = if craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac {
+            craft::keymap::Platform::Mac
         } else {
-            let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-            craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
-                .iter()
-                .any(|binding| Some(binding.trigger.chord) == default)
+            craft::keymap::Platform::Windows
         };
+        let eff = fired_mods.effective(platform);
+        let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
+        let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
+        let chord = mod_shift
+            && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
+                .iter()
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+        if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
+            self.canvas.ignore_next_paste = true;
+            self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
+        }
         if !formatting && chord { ("edit.pasteText", json!({})) } else { ("edit.pasteFormat", params) }
     }
 }
