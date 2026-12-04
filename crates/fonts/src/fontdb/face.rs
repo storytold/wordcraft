@@ -13,6 +13,16 @@ pub fn bundled() -> &'static [&'static [u8]] {
     BUNDLED
 }
 
+/// The bundled Inter Regular and SemiBold, each with its style name: the same bytes as in [`bundled`], so a caller
+/// adds no second copy to the binary. The interface draws with them behind the suite's Inter, which is cut to Latin,
+/// Greek and Cyrillic.
+pub fn bundled_inter() -> [(&'static str, &'static [u8]); 2] {
+    [("Regular", INTER_REGULAR), ("SemiBold", INTER_SEMIBOLD)]
+}
+
+static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf");
+
 pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
@@ -23,9 +33,9 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSerif4-Semibold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-Bold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-BoldIt.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
+    INTER_REGULAR,
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
+    INTER_SEMIBOLD,
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 
@@ -72,12 +82,12 @@ pub struct FontFace {
     /// than the full-width figure in the table. Word's automatic spacing between East Asian and
     /// Latin text is half of it (see `wordcraft_layout::para::grid::auto_space`).
     pub avg_char_width: f64,
-    pub shaper: harfrust::ShaperData,
-    /// Variable fonts: the named instance's axis settings (user units; empty = default instance),
-    /// the normalised location and the shaper's view of it.
+    /// The shaper's view of the face, at the named instance's location for variable fonts.
+    pub hb: harfrust::Font,
+    /// Variable fonts: the named instance's axis settings (user units; empty = default instance)
+    /// and the normalised location.
     pub coords: Vec<([u8; 4], f32)>,
     pub(super) location: Location,
-    pub instance: Option<harfrust::ShaperInstance>,
     /// Basic Multilingual Plane coverage bitset, built on first use.
     pub(super) bmp: std::sync::OnceLock<Box<[u64]>>,
     // Some legacy CJK fonts assemble their contours with TrueType instructions.
@@ -194,9 +204,6 @@ impl FontFace {
     }
     pub fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
-    }
-    pub fn hb(&self) -> Option<harfrust::FontRef<'_>> {
-        harfrust::FontRef::from_index(self.data(), self.index).ok()
     }
     /// Where in the design space glyphs, metrics and outlines come from.
     pub fn location(&self) -> LocationRef<'_> {

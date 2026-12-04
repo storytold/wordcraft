@@ -463,11 +463,12 @@ pub fn import_legacy_window(bytes: &[u8], store: &mut craft::window::restore::St
 mod tests;
 
 /// Returns the user's home directory from `HOME` or `USERPROFILE`, if set and non-empty.
+/// Windows checks `USERPROFILE` first: there `HOME` is often a mapped network drive or
+/// Git for Windows' home, not the profile folder.
 fn home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-        .map(std::path::PathBuf::from)
+    let var = |key: &str| std::env::var_os(key).filter(|h| !h.is_empty());
+    let (first, second) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
+    var(first).or_else(|| var(second)).map(std::path::PathBuf::from)
 }
 
 fn strip_tilde_prefix(path: &str) -> Option<&str> {
