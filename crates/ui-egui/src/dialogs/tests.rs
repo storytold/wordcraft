@@ -2621,3 +2621,42 @@ fn manage_styles_opens_on_caret_style() {
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
+
+/// Adjust List Indents opens on the caret's list level and moves that level for the whole list: every item at the
+/// level takes the new number position and text indent, items at other levels keep theirs. Outside a list nothing
+/// opens.
+#[test]
+fn adjust_list_indents_moves_the_level_for_the_whole_list() {
+    let mut plain = app_with("Just text");
+    assert!(super::open(&mut plain, "adjustListIndents", &json!({})).is_none(), "outside a list nothing opens");
+
+    let mut app = app_with("One\nTwo\nThree");
+    app.run("select.all", json!({})).unwrap();
+    app.run("para.numbering", json!({})).unwrap();
+    let paths = app.session.doc.para_paths(wordcraft_doc::StoryRef::Body);
+    let caret = |app: &mut WordApp, i: usize| {
+        app.run("caret.set", json!({"pos": {"story": "body", "path": paths[i].0, "off": 0}})).unwrap();
+    };
+    // The third item one level down.
+    caret(&mut app, 2);
+    app.run("para.listLevel", json!({"level": 1})).unwrap();
+    let level_of = |app: &WordApp, level: usize| {
+        let num = wordcraft_engine::cmd::lists::caret_list(&app.session).unwrap();
+        wordcraft_engine::cmd::lists::level_json(&wordcraft_engine::cmd::lists::levels_of(&app.session, num).unwrap()[level])
+    };
+    let deeper_before = level_of(&app, 1)["indentAt"].as_f64().unwrap();
+    caret(&mut app, 0);
+    let mut h = app_harness(app);
+    open_named(&mut h, "adjustListIndents", json!({}));
+    assert!(is_open(h.state(), "adjustListIndents"));
+    set_field(&mut h, "adjustListIndents", "alignedAt", json!(36.0));
+    set_field(&mut h, "adjustListIndents", "indentAt", json!(72.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "adjustListIndents"));
+    let top = level_of(h.state(), 0);
+    assert_eq!((top["alignedAt"].as_f64(), top["indentAt"].as_f64()), (Some(36.0), Some(72.0)), "{top}");
+    assert_eq!(level_of(h.state(), 1)["indentAt"].as_f64(), Some(deeper_before), "the other level keeps its indent");
+    // The items show it: layout takes their indents from the level, and none carries one of its own over it.
+    let first = h.state().session.doc.para(wordcraft_doc::StoryRef::Body, &paths[0]).unwrap();
+    assert!(first.props.indent_left.is_none() && first.props.indent_first.is_none(), "{:?}", first.props);
+}

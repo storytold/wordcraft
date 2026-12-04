@@ -1,4 +1,5 @@
-//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code and Cell Margins.
+//! The one-field dialogs: Rename Document, Insert Table, Watermark, Field Code / Edit Field Code, Cell Margins and
+//! Adjust List Indents.
 //! Each is a hosted parameter dialog with a held OK: OK files the values, `settle` runs the command and answers the
 //! refusal (shown under the rows) or acceptance.
 
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 
 use super::host::{DialogHooks, Settle, open_with};
@@ -29,6 +30,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
             Some(open_field_code(app, &ctx, parent, Some(field.instr.clone())))
         }
         "tableCellMargins" => open_cell_margins(app, &ctx, parent),
+        "adjustListIndents" => open_list_indents(app, &ctx, parent),
         _ => None,
     }
 }
@@ -124,6 +126,74 @@ fn settle_watermark(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         let text = result.fields.text("text").unwrap_or_default().to_string();
         let diagonal = result.fields.text("layout") != Some("horizontal");
         app.run("design.watermark", json!({"text": text, "diagonal": diagonal})).map(|_| ())
+    })
+}
+
+/// The caret's list and level, and that level's number position, text indent, what follows the number and its tab
+/// stop, all in points; `None` outside a list.
+fn caret_list_level(app: &WordApp) -> Option<(u32, usize, Value)> {
+    let s = &app.session;
+    let para = s.doc.para_at(&s.sel.focus)?;
+    let at = para.props.numbering.or_else(|| s.doc.styles.resolve_para(&para.props).numbering).filter(|n| n.num != 0)?;
+    let level = usize::from(at.level).min(8);
+    let levels = wordcraft_engine::cmd::lists::levels_of(s, at.num)?;
+    Some((at.num, level, wordcraft_engine::cmd::lists::level_json(levels.get(level)?)))
+}
+
+/// Adjust List Indents (the list item's right-click menu): where the caret's list level puts its number and its text,
+/// what follows the number, and the tab stop after it. OK changes the level for the whole list, every item at that
+/// level following (`list.define` on the list in place). Outside a list nothing opens.
+fn open_list_indents(app: &mut WordApp, ctx: &Context, parent: Option<DialogId>) -> Option<DialogId> {
+    let (_, _, level) = caret_list_level(app)?;
+    let pt = |key: &str| level.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(-720.0, 1584.0);
+    let tab = level.get("tabAt").and_then(Value::as_f64).filter(|v| v.is_finite());
+    let follow = level.get("follow").and_then(Value::as_str).unwrap_or("tab").to_string();
+    let fields = DialogFields::from_pairs([
+        ("alignedAt", FieldValue::from(pt("alignedAt"))),
+        ("indentAt", FieldValue::from(pt("indentAt"))),
+        ("follow", FieldValue::from(follow)),
+        ("addTab", FieldValue::from(tab.is_some())),
+        ("tabAt", FieldValue::from(tab.unwrap_or_else(|| pt("indentAt")).clamp(0.0, 1584.0))),
+    ]);
+    let units = crate::options::lengths(app.session.units());
+    let dialog = HostedParamDialog::new(ctx, "adjustListIndents", fields, move |fields| {
+        let follows = vec![
+            ("tab".to_string(), Label::from(tl!("Tab character").to_string())),
+            ("space".to_string(), Label::from(tl!("Space").to_string())),
+            ("nothing".to_string(), Label::from(tl!("Nothing").to_string())),
+        ];
+        let length = |key: &str, label: &str, min: f64| {
+            Param::number(key, tl!(label).to_string(), 0.0, units.shown.step(), 2).bounds(Some(min), Some(1584.0)).length(units)
+        };
+        // Only a tab after the number stops at a tab stop; the stop's place counts only while it is added.
+        let add_tab = Param::new("addTab", tl!("Add tab stop").to_string(), ParamKind::bool(false)).enabled_when_in("follow", ["tab"]);
+        let tab_at = length("tabAt", "Tab stop at", 0.0).enabled_when_in("addTab", [true]);
+        let params = vec![
+            length("alignedAt", "Number position", -720.0),
+            length("indentAt", "Text indent", -720.0),
+            Param::new("follow", tl!("Follow number with").to_string(), ParamKind::radio(follows, Some("tab".into()))),
+            add_tab,
+            tab_at,
+        ];
+        ParamDialog::command("adjustListIndents", tl!("Adjust List Indents").to_string(), params).values(Bind::bound(fields)).alt_resets(false)
+    });
+    Some(open_hosted(app, parent, dialog, settle_list_indents))
+}
+
+fn settle_list_indents(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    settle_with(app, id, |app, result| {
+        let (num, level, _) = caret_list_level(app).ok_or_else(|| tl!("Put the caret in a list item first.").to_string())?;
+        let length = |key: &str, min: f64| result.fields.number(key).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(min, 1584.0);
+        let follow = result.fields.text("follow").unwrap_or("tab").to_string();
+        let tab = (follow == "tab" && result.fields.bool("addTab").unwrap_or(false)).then(|| length("tabAt", 0.0));
+        let mut levels = vec![Value::Null; level + 1];
+        levels[level] = json!({
+            "alignedAt": length("alignedAt", -720.0),
+            "indentAt": length("indentAt", -720.0),
+            "follow": follow,
+            "tabAt": tab,
+        });
+        app.run("list.define", json!({"num": num, "levels": levels, "apply": false})).map(|_| ())
     })
 }
 
