@@ -1152,7 +1152,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: TextPartScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*7,field.frames*8,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1339,28 +1339,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
-                state.declared.pop();
-                if let Some(f) = state.frames.pop() {
-                    if f.alt {
-                        leave_alt(&mut state, part, text_scope == TextPartScope::Consumed, acc);
-                    }
-                    // A closing branch element restores the block's
-                    // previous branch value (branch membership is
-                    // scoped to the branch element's subtree).
-                    restore_branch(&mut state, f.alt_branch_prev);
-                    if text_scope == TextPartScope::Consumed {
-                        text_mc_leave(&mut state, f.text_mc);
-                    }
-                    if !f.suppressed {
-                        if f.is_del {
-                            state.del_depth -= 1;
-                        }
-                        if f.is_wrapper {
-                            state.wrapper_depth -= 1;
-                        }
-                        close_cell(&mut state, &f, part, role, acc);
-                    }
-                }
+                handle_end_event(&mut state, part, role, text_scope, acc);
             }
             Ok(Event::Text(e)) => {
                 if state.frames.is_empty() && !is_whitespace(&e) {
@@ -1402,10 +1381,67 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
         }
         buf.clear();
     }
-    if out.malformed.is_none() && !budget_stopped {
+    finalize_scan_part(part, role, LoopOutcome { root_count, budget_stopped, entity_unchecked: entity_notes.1 }, state, out, acc)
+}
+
+/// Summary of how the XML event loop in [`scan_part`] ended.
+struct LoopOutcome {
+    root_count: usize,
+    budget_stopped: bool,
+    entity_unchecked: bool,
+}
+
+/// Close the current element frame on `Event::End`, updating alternate-content and text-container MCE state.
+fn handle_end_event(state: &mut State, part: &str, role: PartRole, text_scope: TextPartScope, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.declared*1,field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    state.declared.pop();
+    if let Some(f) = state.frames.pop() {
+        if f.alt {
+            leave_alt(state, part, text_scope == TextPartScope::Consumed, acc);
+        }
+        // A closing branch element restores the block's
+        // previous branch value (branch membership is
+        // scoped to the branch element's subtree).
+        restore_branch(state, f.alt_branch_prev);
+        if text_scope == TextPartScope::Consumed {
+            text_mc_leave(state, f.text_mc);
+        }
+        if !f.suppressed {
+            if f.is_del {
+                state.del_depth -= 1;
+            }
+            if f.is_wrapper {
+                state.wrapper_depth -= 1;
+            }
+            close_cell(state, &f, part, role, acc);
+        }
+    }
+}
+
+/// Finalize a part scan after the XML event loop terminates: apply EOF malformed checks,
+/// compute completeness flags, flush prefix/withheld findings, and assemble the `PartScan`.
+fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut state: State, mut out: PartScan, acc: &mut Acc) -> PartScan {
+    observation_contract! {
+        rules: "-";
+        collections: "access.invalidate*2,field.frames*1,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if out.malformed.is_none() && !outcome.budget_stopped {
         if !state.frames.is_empty() {
             out.malformed = Some("unclosed element at end of part".to_string());
-        } else if root_count == 0 {
+        } else if outcome.root_count == 0 {
             out.malformed = Some("the part has no document element".to_string());
         }
     }
@@ -1417,9 +1453,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
     // that would have reported something marks the run INCOMPLETE below (the malformed part itself
     // is Warning-only by calibration).
     let skipped_content = state.alt_noted;
-    let scan_complete = out.malformed.is_none() && !budget_stopped && !state.fact_capped && !state.refs_capped && !skipped_content && !entity_notes.1;
+    let scan_complete = out.malformed.is_none()
+        && !outcome.budget_stopped
+        && !state.fact_capped
+        && !state.refs_capped
+        && !skipped_content
+        && !outcome.entity_unchecked;
     out.facts_complete = scan_complete;
-    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_notes.1;
+    out.syntax_complete = out.malformed.is_none() && !outcome.budget_stopped && !outcome.entity_unchecked;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
