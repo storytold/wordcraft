@@ -313,7 +313,7 @@ fn around_merge(s: &Session, l: &wordcraft_layout::DocLayout, from: &Pos, to: Po
     let paragraphs = |row: usize, cell: usize| -> Vec<&Path> {
         let mut cell_path = prefix.clone();
         cell_path.extend([row as u32, cell as u32]);
-        all.iter().filter(|q| q.0.starts_with(&cell_path)).collect()
+        all.iter().filter(|q| q.0.starts_with(&cell_path) && !s.doc.in_covered_cell(from.story, q)).collect()
     };
     let target = if dir > 0 {
         let below = top + rows;

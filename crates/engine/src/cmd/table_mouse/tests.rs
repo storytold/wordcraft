@@ -847,3 +847,18 @@ fn down_from_a_merge_at_the_last_row_leaves_the_table() {
     assert!(!s.doc.in_covered_cell(StoryRef::Body, &s.sel.focus.path));
     assert_eq!(s.sel.focus.path.0.len(), 1, "in the body, not in a cell of the table: {:?}", s.sel.focus.path);
 }
+
+#[test]
+fn up_into_a_merged_cell_that_ends_with_a_merged_nested_table_lands_in_a_visible_cell() {
+    let mut s = merged_column_session(0, 1);
+    let cell = cell_pos(&s, 0, 0).path;
+    let at = table_path(&s);
+    let mut nested = Table::new(2, 1, 50.0);
+    nested.merge(0, 1, 0, 0);
+    s.doc.table_mut(StoryRef::Body, &at).unwrap().rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(nested))];
+    s.sel = Selection::caret(cell_pos(&s, 2, 0));
+    s.run("caret.up", &json!({})).unwrap();
+    let focus = &s.sel.focus.path;
+    assert!(focus.0.starts_with(&cell.0[..3]), "in the merged cell: {focus:?}");
+    assert!(!s.doc.in_covered_cell(StoryRef::Body, focus), "in a cell that shows: {focus:?}");
+}
