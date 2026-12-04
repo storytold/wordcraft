@@ -2,8 +2,8 @@ use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layou
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect, late_floats,
-    place_late, place_objects, wrap_area,
+    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect,
+    late_floats, place_late, place_objects, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
@@ -279,7 +279,7 @@ struct Flow<'a> {
     excl_mark: usize,
     /// Where its automatic equation numbers start: each layout of it again counts from here.
     eq_start: u32,
-    float_rects: HashMap<usize, Rect>,
+    float_rects: HashMap<usize, AnchoredFloat>,
     pl: Arc<ParaLayout>,
     rel: Vec<para::Exclusion>,
     /// The page its fields were laid out for, and the width.
