@@ -613,6 +613,26 @@ pub(crate) fn chunks(bytes: &[u8], page: &craft_image_codecs::TiffPage, limit: u
         .collect()
 }
 
+/// The selected page's `JPEGTables` tag (347, TIFF Technical Note #2) value slice, when present as
+/// a `BYTE` or `UNDEFINED` entry of at least two bytes inside `bytes` (the exact form `tiff` 0.11
+/// accepts and prepends to each `ModernJPEG` strip or tile).
+pub(crate) fn jpeg_tables<'a>(bytes: &'a [u8], page: &craft_image_codecs::TiffPage) -> Option<&'a [u8]> {
+    let (order, big) = Tiff::sniff(bytes)?;
+    let dir = directory_entries(bytes, page.ifd_offset, order, big, ParseOptions::default().max_entries).ok()?;
+    for pos in dir.positions() {
+        let Some(span) = entry_span(bytes, pos, order, big, 0) else { continue };
+        if span.tag == 347 {
+            if !matches!(span.field_type, FieldType::Byte | FieldType::Undefined) || span.len < 2 {
+                return None;
+            }
+            let start = usize::try_from(span.start).ok()?;
+            let end = start.checked_add(usize::try_from(span.len).ok()?)?;
+            return bytes.get(start..end);
+        }
+    }
+    None
+}
+
 /// Bytes one band-decoder worker holds while it opens the selected page, beyond its scratch
 /// buffers. The codec builds a `tiff` decoder per worker (`bands.rs` `decode_bands`, through
 /// `Prepared::open`), and that decoder re-reads the directory:

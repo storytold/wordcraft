@@ -17,6 +17,47 @@ fn rest_for_tip(h: &mut H) {
 mod markup;
 mod overlays;
 
+/// A double-click in the body while editing a header closes the header and ends the gesture.
+#[test]
+fn double_clicking_body_while_editing_header_clears_drag_state() {
+    use egui::{Event, PointerButton};
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    app.run("insert.header", json!({"text": "Header text"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let caret = h.state_mut().session.layout().caret(&Pos::body(0, 0)).expect("body text caret");
+    let at = page_to_screen(h.state_mut(), caret.page, caret.x as f32, caret.top + caret.height * 0.5).expect("body text is on screen");
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.event(Event::PointerMoved(at));
+    for click in 0..2 {
+        h.event(button(true));
+        h.app_frame();
+        if click == 1 {
+            assert!(h.state().canvas.dragging, "the second press starts the gesture");
+            assert!(h.state().canvas.unit_drag.is_none(), "the header switch disables word dragging");
+        }
+        h.event(button(false));
+        h.app_frame();
+        if click == 0 {
+            h.app_frame();
+        }
+    }
+    assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "the double-click closes the header");
+    assert!(!h.state().canvas.dragging, "the press/release gesture has ended");
+    assert!(h.state().canvas.column_drag.is_none(), "column drag state has ended");
+    assert!(h.state().canvas.unit_drag.is_none(), "unit drag state has ended");
+}
+
 /// #3931: while Insert › Table's grid asks for a preview the page is laid out with that
 /// table; the document, its revision and undo history stay as they were, and without a
 /// request the page is the document's own again.
@@ -34,6 +75,23 @@ fn the_page_shows_the_table_the_grid_previews() {
     app.canvas.table_preview = Some((2, 3));
     assert!(std::sync::Arc::ptr_eq(&again, &shown_layout(&mut app)), "a still pointer reuses the preview");
     assert_eq!(cells(&shown_layout(&mut app)), 0, "no request: the document's own page");
+}
+
+#[test]
+fn cached_page_bodies_reuses_buffer_for_same_layout_and_rebuilds_on_change() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+    let layout_a = app.session.layout();
+    let first = app.canvas.cached_page_bodies(&layout_a);
+    let second = app.canvas.cached_page_bodies(&layout_a);
+    assert!(std::rc::Rc::ptr_eq(&first, &second), "same DocLayout reuses cached bodies Rc");
+    assert_eq!(first.len(), layout_a.pages.len());
+
+    app.run("insert.header", json!({"text": "Header marker."})).unwrap();
+    let layout_b = app.session.layout();
+    assert!(!Arc::ptr_eq(&layout_a, &layout_b));
+    let third = app.canvas.cached_page_bodies(&layout_b);
+    assert!(!std::rc::Rc::ptr_eq(&first, &third), "new DocLayout rebuilds cached bodies");
+    assert_eq!(third.len(), layout_b.pages.len());
 }
 
 /// #3931 review: the preview's pages are drawn from the copy they were laid out from. The
@@ -460,6 +518,24 @@ fn the_page_in_view_follows_the_caret_while_it_is_on_screen() {
     assert_eq!(viewed_page(caret(2, 90.0), scrolled(330.0), &layout, 100.0), 3, "a caret just above the window is not in view");
 }
 
+/// Two Up centres the shorter page of a spread: the next spread's shorter first page starts lower than its row, and
+/// the gap to the page above is measured to the row's top, so a visible sliver of page 0 still counts (#7149).
+#[test]
+fn the_page_in_view_measures_to_the_next_spreads_top() {
+    use craft::behavior::kurbo::Size;
+    use craft::pages::layout::{LayoutOptions, PageDisplay, PageSpacing, place_pages};
+    // Heights 100,100 | 100,200: the taller page of the second spread sits higher than its shorter neighbour.
+    let sizes = [Size::new(80.0, 100.0), Size::new(80.0, 100.0), Size::new(80.0, 100.0), Size::new(80.0, 200.0)];
+    let spacing = PageSpacing { gap: 10.0, margin: 0.0, side: 0.0, white_space_pad: 0.0, seam: 1.0 };
+    let options = LayoutOptions { display: PageDisplay::TwoUp, cover: false, ..LayoutOptions::WORD };
+    let layout = place_pages(&sizes, 1.0, Size::new(400.0, 400.0), &options, &spacing);
+    assert!(layout.rects[2].y0 > layout.rects[3].y0, "the shorter page is centred below the row's top");
+    let row_end = layout.rects[0].y1;
+    let at = |shown: f64| row_end - shown;
+    assert_eq!(viewed_page(None, at(spacing.gap * 2.0), &layout, 100.0), 0, "more than the gap of the first spread shows");
+    assert_eq!(viewed_page(None, at(spacing.gap / 2.0), &layout, 100.0), 2, "less than the gap is a sliver");
+}
+
 /// #856: the left margin beside body text is Word's selection bar. A click selects the line,
 /// a double-click the paragraph, a triple-click (or Ctrl/⌘+click) the document; dragging
 /// selects whole lines and Shift+click extends by lines.
@@ -656,6 +732,85 @@ fn an_armed_format_painter_changes_the_pointer() {
     h.state_mut().run("edit.formatPainter", json!({})).unwrap();
     let bar = cursor_after(&mut h, None, over_bar);
     assert!(matches!(bar, None | Some(Cursor::System(CursorIcon::Default))), "the selection bar keeps its arrow: {bar:?}");
+}
+
+/// The text pointer shows over the paper only: the grey beside a page keeps the arrow.
+#[test]
+fn the_text_pointer_stays_off_the_grey_around_the_page() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text"})).unwrap();
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.step();
+    }
+    let c = h.state_mut().session.layout().caret(&Pos::body(0, 4)).expect("caret");
+    let y = c.top + c.height / 2.0;
+    let on_page = page_to_screen(h.state_mut(), c.page, c.x, y).expect("on screen");
+    let beside = page_to_screen(h.state_mut(), c.page, -40.0, y).expect("on screen");
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "text pointer on the paper");
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow on the grey beside the page");
+
+    // A drag that starts on the page retains its text pointer after moving off it.
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: on_page, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "a drag that began on the page keeps its text pointer");
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+
+    // A drag that begins in the grey area must not inherit the text cursor merely because the
+    // canvas response is dragged. Keep the pointer off the page for the whole drag.
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    let further_beside = beside + egui::vec2(20.0, 0.0);
+    h.event(egui::Event::PointerMoved(further_beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow during a drag that began in the grey area");
+    h.event(egui::Event::PointerButton { pos: further_beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+
+    // A press on the page and a move onto the grey that arrive in one frame: the press decides.
+    h.event(egui::Event::PointerMoved(on_page));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: on_page, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "press and move in one frame keep the text pointer");
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.step();
+
+    // A Ctrl/⌘ press in the grey area is ignored: no unit selection starts and the pointer stays an arrow.
+    let ctrl = egui::Modifiers::COMMAND;
+    h.event(egui::Event::PointerMoved(beside));
+    h.step();
+    h.event(egui::Event::ModifiersChanged(ctrl));
+    h.event(egui::Event::PointerButton { pos: beside, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl });
+    h.step();
+    assert!(h.state().canvas.unit_drag.is_none(), "a Ctrl/⌘ press in the grey area does not start a unit selection");
+    assert!(!h.state().canvas.dragging, "a Ctrl/⌘ press in the grey area does not start a drag");
+    assert!(h.state().session.sel.is_collapsed(), "a Ctrl/⌘ press in the grey area does not select text");
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow during a Ctrl/⌘ press in the grey area");
+    h.event(egui::Event::PointerMoved(further_beside));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "arrow during a Ctrl/⌘ drag in the grey area");
+    h.event(egui::Event::PointerButton { pos: further_beside, button: egui::PointerButton::Primary, pressed: false, modifiers: ctrl });
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
 }
 
 /// #4410: with the Format Painter armed, a double-click on a word paints that word, and the
@@ -2485,6 +2640,72 @@ fn hostile_numbers_are_ignored() {
     assert!(h.state().canvas.view.offset.0.is_finite() && h.state().canvas.view.offset.1.is_finite());
 }
 
+/// `viewed_page` with the sliver of the page above that Go To leaves at the top of the window: it is not the page in view.
+#[test]
+fn a_sliver_of_the_page_above_is_not_the_page_in_view() {
+    let rects: Vec<craft::behavior::kurbo::Rect> =
+        (0..4).map(|i| craft::behavior::kurbo::Rect::new(0.0, f64::from(i) * 110.0, 80.0, f64::from(i) * 110.0 + 100.0)).collect();
+    let layout = craft::pages::layout::PagedLayout { rects, size: Default::default(), columns: 1, bands: vec![(0.0, 100.0); 4] };
+    // The gap between pages is 10; page 2 ends at 320. A window top 4 above its end shows 4 of it: a sliver.
+    assert_eq!(viewed_page(None, 316.0, &layout, 100.0), 3, "4 points of page 2 is a sliver");
+    assert_eq!(viewed_page(None, 310.0, &layout, 100.0), 3, "as much as the gap is still a sliver");
+    assert_eq!(viewed_page(None, 300.0, &layout, 100.0), 2, "20 points of page 2 is the page in view");
+}
+
+/// In Columns and Two Up the pages are stored row by row: the gap to measure is the one to the page below, not to the
+/// page beside.
+#[test]
+fn a_sliver_of_a_row_above_is_not_the_page_in_view_with_columns() {
+    let rects: Vec<craft::behavior::kurbo::Rect> = [(0.0, 0.0), (90.0, 0.0), (0.0, 110.0), (90.0, 110.0)]
+        .iter()
+        .map(|&(x, y)| craft::behavior::kurbo::Rect::new(x, y, x + 80.0, y + 100.0))
+        .collect();
+    let layout = craft::pages::layout::PagedLayout { rects, size: Default::default(), columns: 2, bands: vec![(0.0, 100.0); 4] };
+    // The first row ends at 100 and the next starts at 110: a window top at 96 shows 4 points of it, a sliver.
+    assert_eq!(viewed_page(None, 96.0, &layout, 100.0), 2, "4 points of the row above is a sliver");
+    assert_eq!(viewed_page(None, 80.0, &layout, 100.0), 0, "20 points of the first row is the page in view");
+}
+
+/// A last row that is not full has no page below the one above it: the gap is still the one to the next row.
+#[test]
+fn a_sliver_of_a_row_above_is_not_the_page_in_view_with_an_incomplete_last_row() {
+    let rects: Vec<craft::behavior::kurbo::Rect> =
+        [(0.0, 0.0), (90.0, 0.0), (0.0, 110.0)].iter().map(|&(x, y)| craft::behavior::kurbo::Rect::new(x, y, x + 80.0, y + 100.0)).collect();
+    let layout = craft::pages::layout::PagedLayout { rects, size: Default::default(), columns: 2, bands: vec![(0.0, 100.0); 3] };
+    assert_eq!(viewed_page(None, 96.0, &layout, 100.0), 2, "4 points of the row above is a sliver");
+    assert_eq!(viewed_page(None, 80.0, &layout, 100.0), 0, "20 points of the first row is the page in view");
+}
+
+/// Pages of different heights share a row and the next row starts below the tallest: the gap is measured from the row's bottom.
+#[test]
+fn a_shorter_page_in_a_taller_row_is_still_the_page_in_view() {
+    let rects: Vec<craft::behavior::kurbo::Rect> = [(0.0, 0.0, 100.0), (90.0, 0.0, 200.0), (0.0, 210.0, 100.0), (90.0, 210.0, 100.0)]
+        .iter()
+        .map(|&(x, y, h)| craft::behavior::kurbo::Rect::new(x, y, x + 80.0, y + h))
+        .collect();
+    let layout = craft::pages::layout::PagedLayout {
+        rects,
+        size: Default::default(),
+        columns: 2,
+        bands: vec![(0.0, 100.0), (0.0, 200.0), (0.0, 100.0), (0.0, 100.0)],
+    };
+    assert_eq!(viewed_page(None, 50.0, &layout, 100.0), 0, "the short page is fully visible, the row gap is 10 not 110");
+    assert_eq!(viewed_page(None, 196.0, &layout, 100.0), 2, "4 points of the tall page's row is a sliver");
+}
+
+/// Two Up with a cover: page 0 is a row of its own, so there is no page `columns` after it.
+#[test]
+fn a_sliver_of_the_cover_is_not_the_page_in_view() {
+    let rects: Vec<craft::behavior::kurbo::Rect> = [(90.0, 0.0), (0.0, 110.0), (90.0, 110.0), (0.0, 220.0)]
+        .iter()
+        .map(|&(x, y)| craft::behavior::kurbo::Rect::new(x, y, x + 80.0, y + 100.0))
+        .collect();
+    let layout = craft::pages::layout::PagedLayout { rects, size: Default::default(), columns: 2, bands: vec![(0.0, 100.0); 4] };
+    assert_eq!(viewed_page(None, 96.0, &layout, 100.0), 1, "4 points of the cover is a sliver");
+    assert_eq!(viewed_page(None, 80.0, &layout, 100.0), 0, "20 points of the cover is the page in view");
+    assert_eq!(viewed_page(None, 206.0, &layout, 100.0), 3, "4 points of the spread is a sliver");
+}
+
 /// A window in the background shows no caret and asks for no frames to blink one (#7674). The page keeps the keyboard
 /// focus, so the caret blinks again once the window is active again.
 #[test]
@@ -2543,4 +2764,138 @@ fn the_caret_blinks_only_while_the_window_is_active() {
     h.event(egui::Event::WindowFocused(true));
     h.app_frame();
     assert!(next_frame(&h) <= blink, "active again, the caret blinks again");
+}
+
+#[test]
+fn word_pages_reuses_doc_snapshot_across_unchanged_frames_and_invalidates_on_edit() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("hello")), Default::default());
+    let layout = app.session.layout();
+    let first = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc1 = first.doc();
+    app.canvas.page_keys = first.into_keys();
+
+    let second = super::source::WordPages::new(&mut app, &layout, false, None);
+    let doc2 = second.doc();
+    app.canvas.page_keys = second.into_keys();
+    assert!(std::sync::Arc::ptr_eq(&doc1, &doc2), "unchanged frame reuses cached Arc<Document> snapshot");
+
+    app.run("text.insert", json!({"text": " world"})).unwrap();
+    let layout2 = app.session.layout();
+    let third = super::source::WordPages::new(&mut app, &layout2, false, None);
+    let doc3 = third.doc();
+    app.canvas.page_keys = third.into_keys();
+    assert!(!std::sync::Arc::ptr_eq(&doc1, &doc3), "editing document invalidates cached snapshot");
+    assert_eq!(doc3.plain_text(wordcraft_doc::StoryRef::Body), " worldhello");
+}
+
+/// #5602: clicking a picture that is partly off the window's edge, or taller than a small
+/// window, selects it without scrolling the view (the selection used to be followed like a
+/// caret).
+#[test]
+fn clicking_a_picture_in_a_small_window_does_not_scroll_the_view() {
+    for width in [160, 700] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        for i in 0..70 {
+            a.run("text.insert", json!({"text": format!("Line {i} of the body text")})).unwrap();
+            a.run("text.newParagraph", json!({})).unwrap();
+        }
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("caret.docStart", json!({})).unwrap();
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+        let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img).clone(), image::ImageFormat::Png).unwrap();
+        a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": width})).unwrap();
+        let pos = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+        a.session.sel = wordcraft_engine::Selection::caret(Pos::body(3, 0));
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(900.0, 420.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        steps(&mut h, 6);
+        let rect = h.state_mut().session.layout().object(&pos, 0).expect("the picture is laid out").rect;
+        let corner = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("the picture is on screen");
+        let view = h.state().canvas.view_rect().expect("the canvas has been shown");
+        // Scroll until the picture's top edge is above the window's: part of it is out of view.
+        let top = corner(&mut h, rect.x, rect.y).y;
+        h.state_mut().canvas.view.offset.1 += f64::from(top - view.top()) + 40.0;
+        steps(&mut h, 6);
+        let before = h.state().canvas.view.offset;
+        let (min, max) = (corner(&mut h, rect.x, rect.y), corner(&mut h, rect.x + rect.w, rect.y + rect.h));
+        let shown = egui::Rect::from_min_max(min, max);
+        assert!(shown.top() < view.top(), "{width}: the picture starts above the window: {shown:?} {view:?}");
+        let at = pos2(shown.center().x, shown.center().y.clamp(view.top() + 10.0, view.bottom() - 10.0));
+        assert!(shown.contains(at), "{width}: the click lands on the picture {shown:?} {view:?}");
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.app_frame();
+        }
+        steps(&mut h, 10);
+        assert_eq!(wordcraft_engine::cmd::objects::selected(&h.state().session).map(|o| o.0), Some(pos), "{width}: the picture is selected");
+        assert_eq!(h.state().canvas.view.offset, before, "{width}: the view stayed where it was");
+    }
+}
+
+/// #5602: Shift-clicking a picture that is partly above the window's top edge adds it to the
+/// selection without scrolling the view back to the picture selected first.
+#[test]
+fn shift_clicking_a_picture_does_not_scroll_the_view() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img).clone(), image::ImageFormat::Png).unwrap();
+    let data = wordcraft_engine::cmd::insert::base64_encode(&png);
+    a.run("insert.picture", json!({"data": data, "width": 160})).unwrap();
+    let first = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    // The inserted picture is selected: a caret after it, or typing would replace it.
+    a.run("caret.docEnd", json!({})).unwrap();
+    for i in 0..10 {
+        a.run("text.insert", json!({"text": format!("Line {i} of the body text")})).unwrap();
+        a.run("text.newParagraph", json!({})).unwrap();
+    }
+    a.run("insert.picture", json!({"data": data, "width": 160})).unwrap();
+    let second = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    assert_ne!(first, second);
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    let end = Pos { off: first.off + wordcraft_doc::para::OBJ.len_utf8(), ..first.clone() };
+    a.run("select.range", json!({"anchor": first, "focus": end})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(900.0, 420.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let rect = h.state_mut().session.layout().object(&second, 0).expect("the second picture is laid out").rect;
+    let corner = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("the picture is on screen");
+    let view = h.state().canvas.view_rect().expect("the canvas has been shown");
+    // Scroll until the second picture's top edge is above the window's: part of it is out of view.
+    let top = corner(&mut h, rect.x, rect.y).y;
+    h.state_mut().canvas.view.offset.1 += f64::from(top - view.top()) + 20.0;
+    steps(&mut h, 6);
+    let before = h.state().canvas.view.offset;
+    let shown = egui::Rect::from_min_max(corner(&mut h, rect.x, rect.y), corner(&mut h, rect.x + rect.w, rect.y + rect.h));
+    assert!(shown.top() < view.top(), "the picture starts above the window: {shown:?} {view:?}");
+    let at = pos2(shown.center().x, shown.center().y.clamp(view.top() + 10.0, view.bottom() - 10.0));
+    assert!(shown.contains(at), "the click lands on the picture {shown:?} {view:?}");
+    assert_eq!(
+        wordcraft_engine::cmd::objects::picked_objects(&h.state().session),
+        vec![first.clone()],
+        "the first picture is selected before the click: {:?}",
+        h.state().session.sel
+    );
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::SHIFT };
+    h.event_modifiers(press, egui::Modifiers::SHIFT);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    steps(&mut h, 10);
+    let picked = wordcraft_engine::cmd::objects::picked_objects(&h.state().session);
+    assert!(picked.contains(&first) && picked.contains(&second), "both pictures are selected: {picked:?} {:?} at {at:?}", h.state().session.sel);
+    assert_eq!(h.state().canvas.view.offset, before, "the view stayed where it was");
 }

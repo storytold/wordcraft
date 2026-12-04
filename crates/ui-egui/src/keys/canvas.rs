@@ -1,7 +1,6 @@
 // PLAN: the Insert key has no editor input, so the overtype switch is the shortcut layer's (shell-w6).
 use craft::behavior::editor::{EditorInput, SurroundingUnit};
 use craft::behavior::intent::{EditCommand, Granularity, MoveMods, NavMove};
-use craft::platform::clipboard::{HTML, RGBA8, RTF, URI_LIST};
 use craft::ui::canvas::ToolPass;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 
@@ -75,6 +74,13 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         if stale_composition(app, e, &mut batch) {
             continue;
         }
+        if ignored_paste(app, ctx, e) {
+            continue;
+        }
+        if is_key_input(e) || matches!(e, EditorInput::Text(_)) {
+            app.canvas.ignore_next_paste = false;
+            app.canvas.paste_wait_since = None;
+        }
         if is_key_input(e) {
             app.canvas.ime_join_text = None;
             // A key between a deletion and its text means that text is fresh input, not the
@@ -103,6 +109,64 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
     if std::mem::take(&mut app.canvas.ime_interrupt_now) {
         pass.ime_interrupt(ctx);
     }
+}
+
+/// How long the browser paste event paired with Mod+Shift+V is waited for (#5616).
+const PASTE_WAIT: f64 = 1.0;
+
+/// Ends the wait for the browser paste event paired with Mod+Shift+V on a pointer press,
+/// focus change, or after `PASTE_WAIT` without one (#5616). Key and typing order against a
+/// queued paste is handled in `page_input` (after `craft` extracts `Event::Paste` into
+/// `EditorInput::Edit(EditCommand::Paste)`) and non-paste key commands clear it in `run_fired`.
+pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
+    if !app.canvas.ignore_next_paste {
+        app.canvas.paste_wait_since = None;
+        return;
+    }
+    let (now, clear) = ctx.input(|i| {
+        let clear = i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::WindowFocused(_)));
+        (i.time, clear)
+    });
+    if clear || app.canvas.paste_wait_since.is_some_and(|t| now - t > PASTE_WAIT) {
+        app.canvas.ignore_next_paste = false;
+        app.canvas.paste_wait_since = None;
+    }
+}
+
+fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+    let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
+    let chord_pressed = ctx.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(ev, egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt && (!mac || !modifiers.ctrl))
+        })
+    });
+    if !chord_pressed {
+        return false;
+    }
+    craft::keymap::Chord::parse("Mod+Shift+V").ok().is_some_and(|chord| {
+        craft::ui::runtime::commands::holder(ctx, &chord) == Some(craft::ui::runtime::commands::CommandRef::new("edit.pasteFormat"))
+    })
+}
+
+/// The browser's paste event that follows a Mod+Shift+V that pasted formatting is the same
+/// keystroke: ignored before an equation or document paste can take it (#5616).
+fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> bool {
+    if !matches!(e, EditorInput::Edit(EditCommand::Paste)) {
+        return false;
+    }
+    if std::mem::take(&mut app.canvas.ignore_next_paste) {
+        app.canvas.paste_wait_since = None;
+        return true;
+    }
+    if app.canvas.paste_event_follows_chord
+        && !app.canvas.paste_event_consumed_same_frame
+        && (app.session.painter.is_some() || app.session.copied_format.is_some())
+        && mod_shift_v_pressed_this_frame(ctx)
+    {
+        app.canvas.paste_event_consumed_same_frame = true;
+        return true;
+    }
+    false
 }
 
 /// Whether the input is a key's, not text or an input method's.
@@ -568,7 +632,9 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
                 let _ = app.run("edit.copy", json!({}));
             }
         }
-        EditCommand::Paste => paste(app, ctx),
+        EditCommand::Paste => {
+            let _ = app.run("edit.paste", json!({}));
+        }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
         }
@@ -583,23 +649,6 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
         }
         _ => {}
     }
-}
-
-/// Paste from the clipboard: copied picture files insert as pictures (#45), text, rich text
-/// (HTML/RTF) and a clipboard picture go through `edit.paste`.
-fn paste(app: &mut WordApp, ctx: &egui::Context) {
-    let clip = ClipboardHandle::of(ctx);
-    let text = clip.read_text().ok().flatten();
-    if text.is_none() && !clip.has(&[RGBA8, URI_LIST, HTML, RTF]) {
-        return;
-    }
-    if let Some(t) = &text
-        && crate::paste_picture::paste_named_files(app, t)
-    {
-        return;
-    }
-    let params = text.map_or_else(|| json!({}), |t| json!({"text": t}));
-    let _ = app.run("edit.paste", params);
 }
 
 /// Escape: the nearest thing that takes it first (a painter, a pen, a table pen, an object, a text
