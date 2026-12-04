@@ -424,7 +424,11 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
         // `window` names another window by its key; none means the active one (spec rule 8).
         "ui.closeWindow" => {
             let viewport = match p.get("window").filter(|w| !w.is_null()) {
-                None => app.active_viewport(),
+                // No fallback to another window: the active one may not have drawn yet (`file.new` in the same pass).
+                None => match app.active_window_viewport() {
+                    Some(v) => v,
+                    None => return err("the active window is not open yet: retry once it has drawn, or name it with `window`"),
+                },
                 Some(w) => match w.as_u64().and_then(|key| app.window_viewport(key)) {
                     Some(v) => v,
                     None => return err("`window` is not an open window: use a key from ui.inspect windows (`current`, `others[].id`)"),

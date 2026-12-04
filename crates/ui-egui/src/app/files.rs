@@ -613,7 +613,10 @@ impl WordApp {
         if !self.document_unsaved() {
             return Ok(None);
         }
-        if self.session.path.is_none() || self.legacy_word_path() {
+        if self.legacy_word_path() {
+            return Err("this Word 97-2003 format can only be opened, not saved in place: use file.saveAs to write another format first, or pass {\"force\": true} to discard it".into());
+        }
+        if self.session.path.is_none() {
             return Err("the document has no file to save to: use file.saveAs first, or pass {\"force\": true} to discard it".into());
         }
         match self.save_for_prompt()? {

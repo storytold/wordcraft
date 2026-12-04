@@ -1217,10 +1217,31 @@ fn ui_closewindow_closes_the_active_window_or_the_one_named() {
     assert_eq!(r["ok"], true, "{r}");
     rig.frame(&mut a);
     assert!(rig.sent(middle_vp, &ViewportCommand::Close) && !rig.sent(active_vp, &ViewportCommand::Close), "only the named window");
+    // The next frame delivers the close: that window is gone, the other stays.
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 2);
+    assert!(a.windows.viewport(&rig.ctx(), middle).is_none() && a.windows.viewports(&rig.ctx()).contains(&active_vp));
     ctl(&mut a, &rig, "ui.closeWindow", json!({}));
     rig.frame(&mut a);
     assert!(rig.sent(active_vp, &ViewportCommand::Close), "no `window`: the active one");
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 1);
+    assert!(!a.windows.viewports(&rig.ctx()).contains(&active_vp));
     assert_eq!(ctl(&mut a, &rig, "ui.closeWindow", json!({"window": 9999}))["ok"], false);
+}
+
+/// A `ui.closeWindow` with no `window`, sent in the pass that opened the active window, has no viewport to close
+/// yet: it refuses instead of closing the window that was active before.
+#[test]
+fn ui_closewindow_without_window_refuses_while_the_active_window_has_not_drawn() {
+    let mut rig = Rig::windowless();
+    let mut a = app("One");
+    rig.frames(&mut a, 3);
+    a.run("file.new", json!({})).unwrap();
+    let r = ctl(&mut a, &rig, "ui.closeWindow", json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    rig.frame(&mut a);
+    assert!(rig.commands.iter().all(|(_, c)| *c != ViewportCommand::Close), "no other window was closed");
 }
 
 /// Spec rule 3: clicking another window while the Save prompt is up brings the prompt back

@@ -42,7 +42,7 @@ use craft::platform::default_app::{DefaultApp, DefaultAppError};
 use craft::platform::logs::{self, LogNames, crash};
 use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
 use craft::print::spool::Spool;
-use craft::settings::SharedSettings;
+use craft::settings::{Remembered, SharedSettings};
 use craft::ui::InstallSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::embed;
@@ -518,6 +518,22 @@ fn run_with_visible_root_fallback(
     result
 }
 
+/// The saved slot of the first document window under a windowless root (`wordcraft_ui_egui::windows`).
+const MAIN_PLACE_KEY: &str = "wordcraft.main_window";
+
+/// A windowless root has no window of its own to save, so the first document window keeps its place in a
+/// slot of the settings. A profile from the visible root only has the placement store's `main` entry: copy it
+/// once, so an upgrade keeps the window's size and position.
+fn migrate_main_place(host: &Host, store: &Store) {
+    let slot = Remembered::<serde_json::Value>::new(MAIN_PLACE_KEY);
+    if slot.recall(host).is_some() {
+        return;
+    }
+    if let Some(old) = store.get(restore::MAIN) {
+        slot.store(host, &serde_json::json!({"pos": old.normal.pos, "size": old.normal.size}));
+    }
+}
+
 /// Parses the command line, installs logging and the panic hook, restores preferences and window
 /// geometry, opens requested documents or the Start screen, starts the control server when
 /// asked, and runs the eframe event loop.
@@ -784,6 +800,9 @@ fn main() -> eframe::Result {
                 .lang(lang.craft_lang())
                 .build(),
         );
+        if windowless_in_app.load(std::sync::atomic::Ordering::Relaxed) {
+            migrate_main_place(&host, &placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
         let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
             .app_id(wordcraft_ui_egui::os_window::app_id())
@@ -1270,6 +1289,29 @@ mod smoke {
         run.settle();
         assert!(run.app.app.dialog_host_mut().is_empty(), "Escape dismisses About");
         assert_eq!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), before);
+    }
+
+    /// An upgraded profile has only the visible root's `main` placement: the first document window of a windowless
+    /// root takes it once, and a place it saved since is kept.
+    #[test]
+    fn the_first_window_takes_the_visible_roots_saved_place_once() {
+        let (settings, _) = prefs::open(false, &mut Store::in_memory());
+        let host = Host::builder(wordcraft_ui_egui::APP).settings(Arc::new(settings)).build();
+        let slot = Remembered::<serde_json::Value>::new(MAIN_PLACE_KEY);
+        let mut store = Store::in_memory();
+        migrate_main_place(&host, &store);
+        assert!(slot.recall(&host).is_none(), "no old place: nothing to copy");
+        let facts = craft::behavior::placement::Placement::new([900.0, 700.0], 1.0);
+        store.set(restore::MAIN, &facts);
+        migrate_main_place(&host, &store);
+        let copied = slot.recall(&host).expect("the old place is copied");
+        assert_eq!(copied["size"][0].as_f64(), Some(900.0));
+        // A fresh profile that already saved a place keeps it.
+        let (settings, _) = prefs::open(false, &mut Store::in_memory());
+        let host = Host::builder(wordcraft_ui_egui::APP).settings(Arc::new(settings)).build();
+        slot.store(&host, &serde_json::json!({"pos": [1.0, 2.0], "size": [300.0, 200.0]}));
+        migrate_main_place(&host, &store);
+        assert_eq!(slot.recall(&host).unwrap()["size"][0].as_f64(), Some(300.0), "a saved place wins");
     }
 }
 

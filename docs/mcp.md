@@ -219,7 +219,7 @@ document: the tool works on that document and the active one stays active.
 An id that names no open document, or a value that isn't a whole number from 0 up, is a tool error.
 `execute` with `view.switchWindows {"id": n}` makes a document active, and `file.closeDocument
 {"id": n, "force"?: true}` closes one (unsaved changes need `force`); `file.close {"save"?: true, "force"?: true}` closes the shown
-document, and unsaved changes need `save` (write, then close) or `force`. Through `--connect`, `doc`
+document, and unsaved changes need `save` (write, then close) or `force`. With `doc` naming a background document, `file.close` closes that document, not the shown one, and `save` does not apply to it: a dirty background document needs `force`, or make it active (`view.switchWindows`) and save it first. When another window shows the same document, a bare `file.close` closes only the window it targets: the document and its edits stay open, and neither `save` nor `force` is needed (`save` still writes first, and is refused for a document with no file or a legacy `.doc`/`.dot` file). Through `--connect`, `doc`
 reaches the app's control channel (see [Open documents](control-protocol.md#open-documents)); the
 app's window keeps showing the document it showed. `screenshot`, `click` and `key` act on the
 window, so they work on the document on screen.

@@ -224,7 +224,7 @@ save first (`file.save`), or pass `{"force": true}` to discard the changes and g
 
 `file.close` closes the shown document, so it is refused while that document has unsaved
 changes (`unsaved changes: pass save or force`); `{"save": true}` writes it first (a document with no
-file yet is an error, never a prompt) and then closes it; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
+file yet, or one opened from a read-only legacy Word format (`.doc`, `.dot`), is an error with its own message, never a prompt; use `file.saveAs`) and then closes it; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
 command id) is guarded the same way, and only a boolean `true` counts as `force`. A document
 without unsaved changes closes at once (#1268). Closing closes the document and its window, and
 the window focused before it becomes the active one. The last window stays open with no page,
@@ -233,8 +233,9 @@ and `file.new` or `file.open` goes on from there (#1712); closing it doesn't qui
 the same rule (unsaved changes need `{"force": true}`), and the active window stays active.
 
 When another window shows the same document, `file.close` closes only the window it is sent to:
-the document and its unsaved work stay open, so nothing is lost and the command is **not**
-refused (#3274).
+the document and its unsaved work stay open, so nothing is lost and a bare `file.close` is **not**
+refused (#3274). It closes the window without saving. `{"save": true}` still writes the document first, so it
+is refused for a document with no file or a legacy `.doc`/`.dot` file as above.
 
 `file.new`, `file.open`, `file.recover` (with `restore`) and the mailings merges open their
 result as **another document beside** the open ones and leave the unsaved one alone, so they
