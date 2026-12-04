@@ -30,7 +30,19 @@ fn main() {
         ),
     ];
     // nextest lists a harness-free binary's tests and runs one by name; `cargo test` runs them all.
-    let want = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    // A runner option's value (`--test-threads 1`) is an option's, never a test's name (#8297).
+    let mut want: Option<String> = None;
+    let mut takes_value = false;
+    for a in std::env::args().skip(1) {
+        if takes_value {
+            takes_value = false;
+        } else if a.starts_with('-') {
+            takes_value = matches!(a.as_str(), "--test-threads" | "--skip" | "--format" | "--color" | "--logfile");
+        } else {
+            want = Some(a);
+            break;
+        }
+    }
     if std::env::args().any(|a| a == "--list") {
         for (name, _) in tests {
             println!("{name}: test");

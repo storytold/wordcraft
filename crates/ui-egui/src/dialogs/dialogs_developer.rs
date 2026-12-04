@@ -413,6 +413,7 @@ fn macros(app: &mut WordApp, ui: &mut Ui, f: &mut MacrosForm) -> (bool, Option<S
         f.document = Some(app.session.document_id());
         f.selected = 0;
         f.new_name = String::new();
+        f.error = None;
         f.list = match app.session.run("developer.macros", &json!({})) {
             Ok(r) => r.get("macros").and_then(Value::as_array).cloned().unwrap_or_default(),
             Err(e) => {
