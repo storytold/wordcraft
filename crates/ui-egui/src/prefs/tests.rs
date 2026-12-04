@@ -251,10 +251,7 @@ fn recent_paths_inside_home_contract_and_expand() {
     assert_eq!(super::expand_recent_path_with("~/Docs/test.docx", None), "~/Docs/test.docx");
 
     // Round-trip through WordApp::prefs / apply_prefs using the process home directory.
-    let real_home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-        .map(std::path::PathBuf::from);
+    let real_home = super::home_dir();
     if let Some(real_home) = real_home {
         let doc = real_home.join("WordCraftSyncTest").join("notes.docx");
         let doc_str = doc.to_string_lossy().into_owned();

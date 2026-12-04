@@ -62,6 +62,7 @@ impl Slot {
             obj_h,
             obj_d,
             dot: false,
+            kern: 0.0,
         }
     }
 }
@@ -101,6 +102,11 @@ fn is_special(c: char) -> bool {
 fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     let doc = env.doc;
     let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
+    // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
+    // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
+    if env.table.is_some() && doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
+        rp.widow_control = false;
+    }
     if let Some(spacing) = env.read_line_spacing.filter(|s| s.is_finite() && (1.0..=2.0).contains(s)) {
         rp.line_spacing = wordcraft_doc::props::LineSpacing::Multiple(spacing);
     }
@@ -300,6 +306,7 @@ impl<'a> Shaped<'a> {
             big.font = f.clone();
             big.font_cs = f.clone();
             big.font_ea = Some(f.clone());
+            big.font_ea_theme = None;
         }
         let before = self.b.clusters.len();
         self.b.shape(first, 0, &Arc::new(big), None);
@@ -546,7 +553,12 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
     let break_only =
         b.clusters.iter().any(|c| c.kind == ClKind::PageBreak) && b.clusters.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker));
     let (text, lvl) = cx.env.label.as_ref().filter(|_| !break_only && !cx.env.joined)?;
-    let rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
+    let mut rc = cx.res.char(&p.mark.clone().overlaid(&lvl.chr));
+    // Word never kerns a list number, whatever the kerning of the paragraph mark or the level
+    // (measured in Word for Mac: "11)" in Times New Roman with kerning on is 16 pt wide, not
+    // the 15.55 pt of the kerned "11", so it passes a 312-twip hanging indent and the text goes on
+    // to the next tab stop).
+    Arc::make_mut(&mut rc).kern = 0.0;
     // A bullet no installed font can draw would come from whatever icon font has its
     // private-use code (Font Awesome's Twitter logo at U+F081, #1683): it shows the level's
     // default bullet instead.
@@ -652,6 +664,22 @@ fn shown_text(cx: &Cx) -> Option<String> {
     Some(shown)
 }
 
+/// Each run's end byte and the installed East Asian font (`w:eastAsiaTheme` over `w:eastAsia`)
+/// it resolves to, `None` when none is resolved or it isn't installed. Empty when `wanted` is
+/// false or the text is ASCII, which has no East Asian characters to look the fonts up for.
+fn installed_east_asian_fonts(cx: &Cx, wanted: bool) -> Vec<(usize, Option<wordcraft_fonts::FaceRef>)> {
+    if !wanted || cx.p.text.is_ascii() {
+        return Vec::new();
+    }
+    cx.p.run_ranges()
+        .map(|(range, props)| {
+            let rc = cx.res.char(props);
+            let face = super::chars::east_asian_font(cx.env.doc, &rc).map(|f| wordcraft_fonts::word::resolve(f, rc.bold, rc.italic));
+            (range.end, face.filter(|r| !r.substituted).map(|r| r.face))
+        })
+        .collect()
+}
+
 /// Lay out one paragraph.
 pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     #[cfg(test)]
@@ -682,9 +710,18 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     if rp.snap_to_grid {
         snap_chars(&mut sh.b, &p.text, &env.grid);
     }
-    // Text on a character grid keeps to its cells.
-    let auto_space =
-        if rp.snap_to_grid && env.grid.chars.is_some() { Vec::new() } else { auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn) };
+    // Text snapping to every cell of a character grid (`snapToChars`) keeps to its cells. On a
+    // `linesAndChars` grid Word keeps the automatic space, as on a line grid (#6584).
+    let auto_space = if rp.snap_to_grid && env.grid.snap_all && env.grid.chars.is_some() {
+        Vec::new()
+    } else {
+        let ea = installed_east_asian_fonts(&cx, rp.auto_space_de || rp.auto_space_dn);
+        // Runs come in order, so their ends rise: the run holding `at` is a binary search away.
+        let ea_lacks = |at: usize, c: char| {
+            ea.get(ea.partition_point(|(end, _)| *end <= at)).and_then(|(_, face)| *face).is_some_and(|f: wordcraft_fonts::FaceRef| !f.covers(c))
+        };
+        auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn, ea_lacks)
+    };
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
