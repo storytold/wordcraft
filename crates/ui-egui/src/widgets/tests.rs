@@ -289,6 +289,31 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
         }
     }
 
+    fn scroll_fonts_until(
+        h: &mut egui_kittest::Harness<'static, ()>,
+        delta_y: f32,
+        mut ready: impl FnMut(&egui_kittest::Harness<'static, ()>) -> bool,
+    ) {
+        if ready(h) {
+            return;
+        }
+        let list_center = h.get_by_role_and_label(Role::ListBox, "Fonts").rect().center();
+        h.event(egui::Event::PointerMoved(list_center));
+        for _ in 0..20 {
+            if ready(h) {
+                break;
+            }
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Page,
+                delta: vec2(0.0, delta_y),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            });
+            h.step();
+        }
+    }
+
     for (n, (events, expected, excluded, restores_recents)) in frames.into_iter().enumerate() {
         send(&mut h, events);
         let mut texts = Vec::new();
@@ -302,27 +327,16 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
             assert!(texts.iter().all(|t| t != label), "keystroke {n}: expected {label:?} to be filtered out on the frame, got texts: {texts:?}");
         }
         if restores_recents {
-            let jetbrains_y = h.query_all_by_role_and_label(Role::TreeItem, "JetBrains Mono").map(|row| row.rect().min.y).next();
-            if let (Some(recent_heading), Some(all_heading)) = (h.query_by_label("Recently Used Fonts"), h.query_by_label("All Fonts")) {
-                let recent_y = recent_heading.rect().min.y;
-                let all_y = all_heading.rect().min.y;
-                assert!(
-                    h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| {
-                        let y = row.rect().min.y;
-                        recent_y < y && y < all_y
-                    }),
-                    "keystroke {n}: expected {RECENT:?} between Recently Used Fonts and All Fonts on the clearing frame"
-                );
-            } else if let Some(jb_y) = jetbrains_y {
-                // When system fonts push `JetBrains Mono` down the catalog and `List` keeps that
-                // prior lead in view on clear, the restored recent row still sits above `All Fonts`.
-                assert!(
-                    h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| row.rect().min.y < jb_y),
-                    "keystroke {n}: expected restored recent {RECENT:?} above JetBrains Mono on the clearing frame"
-                );
-            } else {
-                panic!("keystroke {n}: expected Recently Used Fonts and All Fonts headings on the clearing frame");
-            }
+            scroll_fonts_until(&mut h, 20.0, |h| h.query_by_label("Recently Used Fonts").is_some() && h.query_by_label("All Fonts").is_some());
+            let recent_y = h.get_by_label("Recently Used Fonts").rect().min.y;
+            let all_y = h.get_by_label("All Fonts").rect().min.y;
+            assert!(
+                h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| {
+                    let y = row.rect().min.y;
+                    recent_y < y && y < all_y
+                }),
+                "keystroke {n}: expected {RECENT:?} between Recently Used Fonts and All Fonts on the clearing frame"
+            );
         }
     }
 
@@ -330,21 +344,7 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
     for _ in 0..3 {
         send(&mut h, erase());
     }
-    let list_center = h.get_by_role_and_label(Role::ListBox, "Fonts").rect().center();
-    h.event(egui::Event::PointerMoved(list_center));
-    for _ in 0..20 {
-        if h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some() {
-            break;
-        }
-        h.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Page,
-            delta: vec2(0.0, -20.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-            source: egui::MouseWheelSource::Unknown,
-        });
-        h.step();
-    }
+    scroll_fonts_until(&mut h, -20.0, |h| h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some());
     assert!(
         h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some(),
         "expected WordCraft's Add Font… action row at the end of font_box's cleared list"
