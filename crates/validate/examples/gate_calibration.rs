@@ -1,10 +1,15 @@
-use std::{error::Error, fs, io, path::PathBuf};
+use std::{
+    error::Error,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(
         std::env::args_os().nth(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a calibration output directory"))?,
     );
-    for entry in fs::read_dir("crates/validate/corpus/calibration")? {
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/calibration");
+    for entry in fs::read_dir(corpus_dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "docx") {
