@@ -45,6 +45,64 @@ fn first_para(l: &DocLayout) -> Option<&ParaLayout> {
     })
 }
 
+/// Only shaping runs with East Asian text need the document's East Asian theme table.
+#[test]
+fn east_asian_theme_lookup_only_for_runs_that_use_it() {
+    use wordcraft_doc::props::ThemeFont;
+
+    const MISSING: &str = "Uninstalled East Asian Fixture Font";
+    let doc = |text: &str, slot, named| {
+        let mut d = Document::from_text(text);
+        let style = &mut std::sync::Arc::make_mut(&mut d.styles).default_chr;
+        style.font = Some("Source Sans 3".into());
+        style.font_ea_theme = slot;
+        style.font_ea = named;
+        d
+    };
+    let shape = |d: &Document| {
+        let mut layout = None;
+        let steps = work::count(|| layout = Some(lay(d, &LayoutOptions::default())));
+        (steps, layout.unwrap())
+    };
+    let output = |p: &ParaLayout| {
+        let glyphs = p.glyphs.iter().map(|g| (g.gid, g.dx, g.dy)).collect::<Vec<_>>();
+        let faces = p.clusters.iter().map(|c| (c.start, c.end, c.adv, p.styles[c.style as usize].face.id())).collect::<Vec<_>>();
+        (glyphs, faces)
+    };
+    for (slot, scheme) in [(ThemeFont::MajorEastAsia, "major"), (ThemeFont::MinorEastAsia, "minor")] {
+        let themed = |text| {
+            let mut d = doc(text, Some(slot), None);
+            d.passthrough.insert("wordcraft:theme.fonts".into(), std::sync::Arc::new(format!("{scheme}\tface\tea\t{MISSING}\n").into_bytes()));
+            d
+        };
+        for text in ["Latin", "Café"] {
+            let plain = doc(text, None, None);
+            let themed = themed(text);
+            let (plain_steps, plain_layout) = shape(&plain);
+            let (themed_steps, themed_layout) = shape(&themed);
+            assert_eq!(themed_steps, plain_steps, "{slot:?} needs no theme lookup for {text}");
+            let plain_para = first_para(&plain_layout).unwrap();
+            let themed_para = first_para(&themed_layout).unwrap();
+            assert_eq!(output(themed_para), output(plain_para));
+            assert!(themed_para.substituted.iter().all(|(font, _)| font != MISSING));
+        }
+
+        let named = doc("A日", None, Some(MISSING.into()));
+        let mixed = themed("A日");
+        let (named_steps, named_layout) = shape(&named);
+        let (mixed_steps, mixed_layout) = shape(&mixed);
+        assert!(mixed_steps > named_steps, "{slot:?} still resolves for mixed text");
+        let named_para = first_para(&named_layout).unwrap();
+        let mixed_para = first_para(&mixed_layout).unwrap();
+        assert_eq!(output(mixed_para), output(named_para));
+        assert_eq!(
+            mixed_para.substituted.iter().map(|(font, face)| (font, face.id())).collect::<Vec<_>>(),
+            named_para.substituted.iter().map(|(font, face)| (font, face.id())).collect::<Vec<_>>()
+        );
+        assert!(mixed_para.substituted.iter().any(|(font, _)| font == MISSING));
+    }
+}
+
 /// Finding 29: proofing text found each character's run from the paragraph's first run.
 #[test]
 fn proof_text_walks_the_runs_once() {
