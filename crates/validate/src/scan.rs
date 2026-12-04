@@ -707,7 +707,7 @@ struct Frame {
     /// Deferred `STRUCT-SDT-NESTED` judgement held until this `w:sdt`'s `w:sdtPr` closes (or a
     /// non-`w:sdtPr` child opens, or the `w:sdt` closes), so an inner `w15:repeatingSectionItem`
     /// can explicitly break the chain.
-    pending_sdt_nesting: Option<SdtNestingKind>,
+    pending_sdt_nesting: Option<(SdtNestingKind, AltBranchSelection)>,
     /// A `w:customXml` frame: likewise a prohibited direct parent only at block,
     /// cell, or row level — a run-level `customXml` inside a paragraph is not.
     is_custom_xml: bool,
@@ -727,9 +727,9 @@ struct Frame {
     /// This frame is an `mc:AlternateContent` element.
     alt: bool,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
-    /// enclosing block's current branch: the `(branch, in_selected_branch)`
-    /// pair to restore when this frame closes.
-    alt_branch_prev: Option<(u32, bool)>,
+    /// enclosing block's current branch: the `(branch, in_selected_branch, in_pending_fallback)`
+    /// tuple to restore when this frame closes.
+    alt_branch_prev: Option<(u32, bool, bool)>,
     /// The element was opened inside a skipped `mc:AlternateContent` subtree, so its closing event
     /// must not touch the frame counters or report structural findings.
     suppressed: bool,
@@ -806,6 +806,12 @@ struct State {
     alt_noted: bool,
     /// Profile of this part's root element namespace (Transitional, Strict, or Unresolved).
     part_profile: PartProfile,
+    /// A direct nested SDT pair was encountered under an `mc:AlternateContent` block whose branch
+    /// selection is unresolved: withhold `STRUCT-SDT-NESTED` Error/Warning and mark the run Incomplete.
+    sdt_nesting_alt_unresolved: bool,
+    /// Total deferred `STRUCT-SDT-NESTED` findings currently buffered across open leading-`mc:Fallback`
+    /// frames in `alt_stack`, capped at `findings_per_rule + 1`.
+    pending_sdt_total: usize,
     /// The per-category fact budget, copied from [`crate::Limits`].
     fact_cap: usize,
     /// A fact budget was exhausted; no further facts are collected.
@@ -1186,15 +1192,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
-                let mut pending_sdt = None;
+                let is_mce_elem = is_alt || branch_prev.is_some();
+                flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
+                record_repeating_sdt_marker(&mut state, &id, role);
+                let pending_sdt = check_sdt_nesting(&mut state, &id, role, part, false, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_open(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    let is_mce_elem = is_alt || branch_prev.is_some();
-                    flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
-                    record_repeating_sdt_marker(&mut state, &id, role);
-                    pending_sdt = check_sdt_nesting(&mut state, &id, role, part, false, acc);
                 } else {
                     // Only exemption ids and the branch-aware paraId family are collected in skipped content.
                     // Consumption still exempts the pairing, but skipped content must not gain type findings.
@@ -1243,19 +1248,22 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
+                let is_mce_elem = is_alt || branch_prev.is_some();
+                flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
+                record_repeating_sdt_marker(&mut state, &id, role);
+                if role.is_story()
+                    && alt_branch_selection(&state) != AltBranchSelection::Unselected
+                    && id.local == "sdtPr"
+                    && (id.w() || id.unresolved)
+                    && let Some(owner_idx) = effective_parent_idx(&state.frames)
+                {
+                    flush_sdt_at(&mut state, owner_idx, part, acc);
+                }
+                let _ = check_sdt_nesting(&mut state, &id, role, part, true, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
                     on_empty(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    let is_mce_elem = is_alt || branch_prev.is_some();
-                    flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
-                    record_repeating_sdt_marker(&mut state, &id, role);
-                    if role.is_story() && id.local == "sdtPr" && (id.w() || id.unresolved)
-                        && let Some(owner_idx) = effective_parent_idx(&state.frames)
-                    {
-                        flush_sdt_at(&mut state, owner_idx, part, acc);
-                    }
-                    let _ = check_sdt_nesting(&mut state, &id, role, part, true, acc);
                 } else {
                     // Consumption still exempts the pairing, but skipped content must not gain type findings.
                     collect_content_part(
@@ -1269,8 +1277,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
                 }
                 if is_alt {
-                    state.alt_depth = state.alt_depth.saturating_sub(1);
-                    state.alt_stack.pop();
+                    exit_alt(&mut state, part, acc);
                 }
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
@@ -1279,12 +1286,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             Ok(Event::End(_)) => {
                 state.declared.pop();
                 if let Some(f) = state.frames.pop() {
-                    if !f.suppressed {
-                        on_close_sdt(&mut state, &f, role, part, acc);
-                    }
+                    on_close_sdt(&mut state, &f, role, part, acc);
                     if f.alt {
-                        state.alt_depth = state.alt_depth.saturating_sub(1);
-                        state.alt_stack.pop();
+                        exit_alt(&mut state, part, acc);
                     }
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
@@ -1324,7 +1328,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 } else {
                     None
                 };
-                if handle_general_ref_event(part, outside_err, &mut entity_notes, &mut state.fld_state_unknown, &mut out, acc, |acc| {
+                if handle_general_ref_event(part, outside_err, &mut entity_notes, &mut state, &mut out, acc, |acc| {
                     match scan_general_ref(part, e.as_ref(), complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc) {
                         GeneralRefOutcome::UncheckedReplacement if rels_content_modelled => GeneralRefOutcome::Ok,
                         outcome => outcome,
@@ -1341,6 +1345,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         }
         buf.clear();
     }
+    flush_unclosed_pending_sdt(&mut state);
     if out.malformed.is_none() && !budget_stopped {
         if !state.frames.is_empty() {
             out.malformed = Some("unclosed element at end of part".to_string());
@@ -1396,7 +1401,7 @@ fn handle_general_ref_event(
     part: &str,
     outside_err: Option<&'static str>,
     entity_notes: &mut (bool, bool),
-    fld_state_unknown: &mut bool,
+    state: &mut State,
     out: &mut PartScan,
     acc: &mut Acc,
     resolve: impl FnOnce(&mut Acc) -> GeneralRefOutcome,
@@ -1419,6 +1424,7 @@ fn handle_general_ref_event(
                 acc.set_incomplete();
                 entity_notes.0 = true;
             }
+            mark_alt_selection_unresolved_for_entity(state);
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
@@ -1427,9 +1433,32 @@ fn handle_general_ref_event(
                 acc.set_incomplete();
                 entity_notes.1 = true;
             }
-            *fld_state_unknown = true;
+            state.fld_state_unknown = true;
+            mark_alt_selection_unresolved_for_entity(state);
             false
         }
+    }
+}
+
+/// Mark the immediately enclosing `mc:AlternateContent` block's selection unresolved when an
+/// unexamined named entity reference occurs as a direct child (its unexpanded replacement text
+/// could hold an `mc:Choice` or `mc:Fallback` branch). Forward-only: never reaches back to an
+/// earlier established selected `Choice`, and never affects outer blocks for which the entity is
+/// not a direct child.
+fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*1,field.frames*1";
+        scope: "direct-child unexamined entity reference in an open mc:AlternateContent block";
+        loss: "XML event/depth budget";
+        fallback: "mark the immediately enclosing AlternateContent block's selection unresolved from this point forward when selection is not yet established; leave earlier established Choices, enclosing blocks for which the entity is not a direct child, and entities outside AlternateContent unaffected";
+        package_loss: "independent";
+    }
+    if state.frames.last().is_some_and(|f| f.alt)
+        && let Some(ctx) = state.alt_stack.last_mut()
+        && !ctx.selected_seen
+    {
+        ctx.selection_unresolved = true;
     }
 }
 
@@ -1508,7 +1537,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1";
+        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1527,9 +1556,12 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             branch: 0,
             is_mc,
             choice_seen: false,
+            fallback_seen: false,
             selected_seen: false,
             selection_unresolved: !is_mc,
             in_selected_branch: false,
+            in_pending_fallback: false,
+            pending_sdt_findings: Vec::new(),
         });
         if !state.alt_noted {
             acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
@@ -1545,6 +1577,65 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
         }
     }
     is_alt
+}
+
+/// Close the innermost `mc:AlternateContent` block and resolve any `STRUCT-SDT-NESTED` findings
+/// buffered inside a leading `mc:Fallback`.
+///
+/// An otherwise-selected block (closed with exactly one resolved `mc:Fallback`, no `Choice`, no
+/// unresolved branch, no second resolved `mc:Fallback`, and no direct-child entity reference with
+/// unexamined replacement markup) hands its findings to the nearest pending outer block if one
+/// exists, or emits them as selected otherwise; any other closing state withholds Error/Warning
+/// and takes the `Incomplete` path.
+fn exit_alt(state: &mut State, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*2,field.pending_sdt_findings*5";
+        scope: "leading mc:Fallback SDT nesting resolution at mc:AlternateContent close";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "emit buffered leading-Fallback SDT nesting findings as selected only when the AlternateContent closes with exactly one resolved Fallback, no Choice, no unresolved branch, no second resolved Fallback, and no direct-child entity reference with unexamined replacement markup (handing outward to the nearest pending outer block when nested); otherwise withhold and mark Incomplete";
+        package_loss: "independent";
+    }
+    state.alt_depth = state.alt_depth.saturating_sub(1);
+    let Some(closed) = state.alt_stack.pop() else {
+        return;
+    };
+    if closed.pending_sdt_findings.is_empty() {
+        return;
+    }
+    if !closed.choice_seen && !closed.selection_unresolved {
+        if let Some(outer) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback) {
+            outer.pending_sdt_findings.extend(closed.pending_sdt_findings);
+            return;
+        }
+        state.pending_sdt_total = state.pending_sdt_total.saturating_sub(closed.pending_sdt_findings.len());
+        for kind in closed.pending_sdt_findings {
+            emit_sdt_nesting(state, kind, part, acc);
+        }
+    } else {
+        state.pending_sdt_total = state.pending_sdt_total.saturating_sub(closed.pending_sdt_findings.len());
+        state.sdt_nesting_alt_unresolved = true;
+    }
+}
+
+/// Flush any `STRUCT-SDT-NESTED` findings buffered inside unclosed leading `mc:Fallback` blocks
+/// (malformed XML or scan budget stop) onto the withheld / `Incomplete` path: because `Error`
+/// requires selection proven at block close, an unclosed block leaves selection unproven.
+fn flush_unclosed_pending_sdt(state: &mut State) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*1,field.pending_sdt_findings*2";
+        scope: "unclosed leading mc:Fallback SDT nesting findings at scan exit";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
+        fallback: "when a leading-Fallback AlternateContent block does not close before scan exit, selection is unproven so withhold Error and mark Incomplete";
+        package_loss: "independent";
+    }
+    for ctx in state.alt_stack.drain(..) {
+        if !ctx.pending_sdt_findings.is_empty() {
+            state.pending_sdt_total = state.pending_sdt_total.saturating_sub(ctx.pending_sdt_findings.len());
+            state.sdt_nesting_alt_unresolved = true;
+        }
+    }
 }
 
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
@@ -1647,6 +1738,12 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
         acc.note(format!(
             "{part}: {} could not be decided because an element of unresolved namespace may be one the check depends on",
             rules.join(", ")
+        ));
+        acc.set_incomplete();
+    }
+    if state.sdt_nesting_alt_unresolved {
+        acc.note(format!(
+            "{part}: STRUCT-SDT-NESTED could not be decided because mc:AlternateContent branch selection is unresolved"
         ));
         acc.set_incomplete();
     }
@@ -1954,6 +2051,41 @@ fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &m
     }
 }
 
+/// Resolve one `STRUCT-SDT-NESTED` candidate according to the enclosing `mc:AlternateContent`
+/// branch selection:
+/// - `Selected`: emit (`InlineError`, `BlockWarning`, or `UnresolvedNamespace` withholding).
+/// - `Unselected`: do not fire.
+/// - `Unresolved`: withhold Error/Warning and mark the run `Incomplete`.
+/// - `PendingLeadingFallback`: defer onto the innermost pending `mc:Fallback` block until close.
+fn resolve_sdt_nesting(state: &mut State, kind: SdtNestingKind, branch_sel: AltBranchSelection, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*1,field.pending_sdt_findings*1";
+        scope: "enclosing mc:AlternateContent branch selection for SDT nesting";
+        loss: "XML event/depth budget; per-rule finding cap";
+        fallback: "emit when definitively selected, ignore when definitively unselected, withhold and mark Incomplete when selection is unresolved, or defer on a leading Fallback until AlternateContent close";
+        package_loss: "independent";
+    }
+
+    match branch_sel {
+        AltBranchSelection::Selected => emit_sdt_nesting(state, kind, part, acc),
+        AltBranchSelection::Unselected => {}
+        AltBranchSelection::Unresolved => {
+            state.sdt_nesting_alt_unresolved = true;
+        }
+        AltBranchSelection::PendingLeadingFallback => {
+            if let Some(ctx) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback) {
+                if state.pending_sdt_total <= acc.limits.findings_per_rule {
+                    ctx.pending_sdt_findings.push(kind);
+                    state.pending_sdt_total = state.pending_sdt_total.saturating_add(1);
+                }
+            } else {
+                state.sdt_nesting_alt_unresolved = true;
+            }
+        }
+    }
+}
+
 /// Flush any deferred `STRUCT-SDT-NESTED` judgement on `state.frames[idx]`.
 fn flush_sdt_at(state: &mut State, idx: usize, part: &str, acc: &mut Acc) {
     observation_contract! {
@@ -1969,11 +2101,11 @@ fn flush_sdt_at(state: &mut State, idx: usize, part: &str, acc: &mut Acc) {
         let f = &mut state.frames[idx];
         (f.pending_sdt_nesting.take(), f.is_repeating_sdt, f.unresolved_repeating_sdt)
     };
-    if let Some(kind) = pending
+    if let Some((kind, branch_sel)) = pending
         && !repeating
     {
         let kind = if unresolved_repeating { SdtNestingKind::UnresolvedNamespace } else { kind };
-        emit_sdt_nesting(state, kind, part, acc);
+        resolve_sdt_nesting(state, kind, branch_sel, part, acc);
     }
 }
 
@@ -1988,7 +2120,7 @@ fn flush_parent_sdt_if_past_pr(state: &mut State, id: &ElemId, is_mce_elem: bool
         package_loss: "independent";
     }
 
-    if !role.is_story() || is_mce_elem {
+    if !role.is_story() || is_mce_elem || alt_branch_selection(state) == AltBranchSelection::Unselected {
         return;
     }
     if id.local == "sdtPr" && (id.w() || id.unresolved) {
@@ -2017,6 +2149,10 @@ fn record_repeating_sdt_marker(state: &mut State, id: &ElemId, role: PartRole) {
     if !matches!(id.local.as_str(), "repeatingSection" | "repeatingSectionItem") || !(id.local_w(NS_W15) || id.unresolved) {
         return;
     }
+    let branch_sel = alt_branch_selection(state);
+    if branch_sel == AltBranchSelection::Unselected {
+        return;
+    }
     let Some((sdt_idx, pr_idx)) = effective_parent_pair(&state.frames) else {
         return;
     };
@@ -2025,7 +2161,7 @@ fn record_repeating_sdt_marker(state: &mut State, id: &ElemId, role: PartRole) {
     if !(pr.is_sdt_pr || pr.unresolved & U_SDT_PR != 0) || !(sdt.is_sdt || sdt.unresolved & U_SDT != 0) {
         return;
     }
-    if id.local_w(NS_W15) && pr.is_sdt_pr && sdt.is_sdt {
+    if branch_sel == AltBranchSelection::Selected && id.local_w(NS_W15) && pr.is_sdt_pr && sdt.is_sdt {
         state.frames[sdt_idx].is_repeating_sdt = true;
         state.frames[sdt_idx].pending_sdt_nesting = None;
     } else {
@@ -2047,13 +2183,14 @@ fn on_close_sdt(state: &mut State, f: &Frame, role: PartRole, part: &str, acc: &
     if !role.is_story() {
         return;
     }
-    if let Some(kind) = f.pending_sdt_nesting
+    if let Some((kind, branch_sel)) = f.pending_sdt_nesting
         && !f.is_repeating_sdt
     {
         let kind = if f.unresolved_repeating_sdt { SdtNestingKind::UnresolvedNamespace } else { kind };
-        emit_sdt_nesting(state, kind, part, acc);
+        resolve_sdt_nesting(state, kind, branch_sel, part, acc);
     }
     if (f.is_sdt_pr || f.unresolved & U_SDT_PR != 0)
+        && alt_branch_selection(state) != AltBranchSelection::Unselected
         && let Some(owner_idx) = effective_parent_idx(&state.frames)
     {
         flush_sdt_at(state, owner_idx, part, acc);
@@ -2061,15 +2198,25 @@ fn on_close_sdt(state: &mut State, f: &Frame, role: PartRole, part: &str, acc: &
 }
 
 /// `STRUCT-SDT-NESTED`: direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening
-/// non-MCE element) in story parts only (matching `MATH-PLACEMENT`'s part scoping).
-/// - Direct run-level (inline) nesting: `Error` / `Observed` (issue #8234).
-/// - Direct block-level nesting (body, row, cell, text box, glossary): `Warning` / `MsDocumented`,
-///   EXPEDIENT INTERIM (measurement owed).
-/// - Indirect ancestry (through `w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.) and
-///   repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, #5811):
-///   no finding.
+/// non-MCE element) in story parts only (matching `MATH-PLACEMENT`'s part scoping), evaluated
+/// under `mc:AlternateContent` branch selection.
+/// - Direct run-level (inline) nesting in a selected branch: `Error` / `Observed` (issue #8234).
+/// - Direct block-level nesting (body, row, cell, text box, glossary) in a selected branch:
+///   `Warning` / `MsDocumented`, EXPEDIENT INTERIM (measurement owed).
+/// - Unresolved `mc:AlternateContent` selection or unresolved required namespace: withhold and
+///   take the `Incomplete` path.
+/// - Indirect ancestry (through `w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.),
+///   repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, #5811), and
+///   definitively unselected `mc:AlternateContent` branches: no finding.
 /// Runs before the element's own frame is pushed.
-fn check_sdt_nesting(state: &mut State, id: &ElemId, role: PartRole, part: &str, empty: bool, acc: &mut Acc) -> Option<SdtNestingKind> {
+fn check_sdt_nesting(
+    state: &mut State,
+    id: &ElemId,
+    role: PartRole,
+    part: &str,
+    empty: bool,
+    acc: &mut Acc,
+) -> Option<(SdtNestingKind, AltBranchSelection)> {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
         collections: "field.frames*4";
@@ -2080,6 +2227,10 @@ fn check_sdt_nesting(state: &mut State, id: &ElemId, role: PartRole, part: &str,
     }
 
     if !role.is_story() || id.local != "sdt" || !(id.w() || id.unresolved) {
+        return None;
+    }
+    let branch_sel = alt_branch_selection(state);
+    if branch_sel == AltBranchSelection::Unselected {
         return None;
     }
     if id.w() {
@@ -2105,10 +2256,56 @@ fn check_sdt_nesting(state: &mut State, id: &ElemId, role: PartRole, part: &str,
         }
     };
     if empty {
-        emit_sdt_nesting(state, kind, part, acc);
+        resolve_sdt_nesting(state, kind, branch_sel, part, acc);
         None
     } else {
-        Some(kind)
+        Some((kind, branch_sel))
+    }
+}
+
+/// Enclosing `mc:AlternateContent` branch selection status (shared MCE state machine from #8231).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltBranchSelection {
+    Selected,
+    Unselected,
+    Unresolved,
+    PendingLeadingFallback,
+}
+
+/// Determine whether the current XML event sits in a definitively selected branch, a definitively
+/// unselected branch, an unresolved `AlternateContent` context, or a leading `mc:Fallback` whose
+/// selection awaits block close.
+fn alt_branch_selection(state: &State) -> AltBranchSelection {
+    observation_contract! {
+        rules: "-";
+        collections: "field.alt_stack*1";
+        scope: "enclosing mc:AlternateContent branch selection for the current XML event";
+        loss: "XML event/depth budget";
+        fallback: "evaluate enclosing AlternateContent frames already scanned";
+        package_loss: "independent";
+    }
+    let mut unresolved = false;
+    let mut pending = false;
+    for ctx in &state.alt_stack {
+        if ctx.is_mc && !ctx.selection_unresolved {
+            if ctx.in_selected_branch {
+                continue;
+            }
+            if ctx.in_pending_fallback {
+                pending = true;
+            } else {
+                return AltBranchSelection::Unselected;
+            }
+        } else {
+            unresolved = true;
+        }
+    }
+    if unresolved {
+        AltBranchSelection::Unresolved
+    } else if pending {
+        AltBranchSelection::PendingLeadingFallback
+    } else {
+        AltBranchSelection::Selected
     }
 }
 
@@ -2522,6 +2719,47 @@ enum ChoiceState {
     Unsupported,
 }
 
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameStartChar` (`NameStartChar` without `':'`).
+fn is_ncname_start_char(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0041..=0x005A
+            | 0x005F
+            | 0x0061..=0x007A
+            | 0x00C0..=0x00D6
+            | 0x00D8..=0x00F6
+            | 0x00F8..=0x02FF
+            | 0x0370..=0x037D
+            | 0x037F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
+}
+
+/// Whether `c` is a legal XML 1.0 (5th ed.) `NCNameChar` (`NameChar` without `':'`).
+fn is_ncname_char(c: char) -> bool {
+    if is_ncname_start_char(c) {
+        return true;
+    }
+    let u = c as u32;
+    matches!(u, 0x002D | 0x002E | 0x0030..=0x0039 | 0x00B7 | 0x0300..=0x036F | 0x203F..=0x2040)
+}
+
+/// Whether `s` is a valid XML 1.0 Namespaces `NCName` (`NCNameStartChar NCNameChar*`).
+fn is_xml_ncname(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_ncname_start_char(first) && chars.all(is_ncname_char)
+}
+
 /// Evaluate a single prefix token from `mc:Choice/@Requires` against [`is_word_mce_capability`].
 fn prefix_requires_state(prefix: &str, res: &NamespaceResolver, declared: &[Vec<String>], own_decls: &[String]) -> ChoiceState {
     observation_contract! {
@@ -2532,7 +2770,7 @@ fn prefix_requires_state(prefix: &str, res: &NamespaceResolver, declared: &[Vec<
         fallback: "treat unlisted, undeclared, malformed, or entity-obscured prefix bindings as unresolved rather than supported or unsupported";
         package_loss: "independent";
     }
-    if prefix.is_empty() || prefix.as_bytes().contains(&b':') {
+    if !is_xml_ncname(prefix) {
         return ChoiceState::Unresolved;
     }
     if nearest_binding(declared, own_decls, prefix) == Binding::Unresolved {
@@ -2611,7 +2849,7 @@ fn dml_branch_selection(state: &State) -> DmlBranchSelection {
     let mut unresolved = false;
     for ctx in &state.alt_stack {
         if ctx.is_mc && !ctx.selection_unresolved {
-            if !ctx.in_selected_branch {
+            if !ctx.in_selected_branch && !ctx.in_pending_fallback {
                 return DmlBranchSelection::Unselected;
             }
         } else {
@@ -2811,18 +3049,20 @@ struct AltCtx {
     /// Whether the opening element resolved to the actual Markup Compatibility namespace (`NS_MC`).
     is_mc: bool,
     /// Whether this block has already seen any direct `Choice` child (`mc:Choice` or unresolved).
-    /// `mc:Fallback` is selected only when no `Choice` precedes it.
     choice_seen: bool,
-    /// Whether this `mc:AlternateContent` block has already seen its established selected branch
-    /// (the first `Supported` `mc:Choice`, or `mc:Fallback` when no `Choice` is present).
+    /// Whether this block has already seen any direct `Fallback` child (`mc:Fallback` or unresolved).
+    fallback_seen: bool,
+    /// Whether this block has already seen its established selected branch.
     selected_seen: bool,
-    /// Whether branch selection for this block is uncertain (the `AlternateContent` element's
-    /// namespace could not be resolved, an earlier direct `Choice`/`Fallback` before selection
-    /// was unresolved, a `Choice` before selection evaluated to [`ChoiceState::Unresolved`], or
-    /// `mc:Fallback` appeared behind a non-selected `Choice`).
+    /// Whether branch selection for this block is uncertain from this point forward.
     selection_unresolved: bool,
     /// Whether the scanner is currently inside this block's established selected branch.
     in_selected_branch: bool,
+    /// Whether the scanner is currently inside a leading `mc:Fallback` whose selection awaits close.
+    in_pending_fallback: bool,
+    /// `STRUCT-SDT-NESTED` findings captured while inside a leading `mc:Fallback`, deferred until
+    /// block close (or handed to the nearest pending outer block when nested).
+    pending_sdt_findings: Vec<SdtNestingKind>,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2906,7 +3146,13 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
 /// are different alternatives — and returns the block's previous
 /// branch value, which the caller restores when the branch element
 /// closes (its frame carries it; an empty element restores at once).
-fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, own_decls: &[String]) -> Option<(u32, bool)> {
+fn assign_alt_branch(
+    state: &mut State,
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    own_decls: &[String],
+) -> Option<(u32, bool, bool)> {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1,field.declared*1,field.frames*1";
@@ -2926,7 +3172,7 @@ fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &
         return None;
     }
     let ctx = state.alt_stack.last_mut()?;
-    let prev = (ctx.branch, ctx.in_selected_branch);
+    let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
     if id.local == "Choice" {
@@ -2934,46 +3180,69 @@ fn assign_alt_branch(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &
     }
     if ctx.selection_unresolved {
         ctx.in_selected_branch = false;
+        ctx.in_pending_fallback = false;
     } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
         match id.local.as_str() {
-            "Choice" if !ctx.selected_seen => match choice_requires_state(attrs, res, &state.declared, own_decls) {
-                ChoiceState::Supported => {
-                    ctx.selected_seen = true;
-                    ctx.in_selected_branch = true;
-                }
-                ChoiceState::Unsupported => {
-                    ctx.in_selected_branch = false;
-                }
-                ChoiceState::Unresolved => {
+            "Choice" if !ctx.selected_seen => {
+                if ctx.fallback_seen {
                     ctx.selection_unresolved = true;
                     ctx.in_selected_branch = false;
-                }
-            },
-            "Fallback" if !ctx.selected_seen => {
-                if !ctx.choice_seen {
-                    ctx.selected_seen = true;
-                    ctx.in_selected_branch = true;
+                    ctx.in_pending_fallback = false;
                 } else {
+                    match choice_requires_state(attrs, res, &state.declared, own_decls) {
+                        ChoiceState::Supported => {
+                            ctx.selected_seen = true;
+                            ctx.in_selected_branch = true;
+                            ctx.in_pending_fallback = false;
+                        }
+                        ChoiceState::Unsupported => {
+                            ctx.in_selected_branch = false;
+                            ctx.in_pending_fallback = false;
+                        }
+                        ChoiceState::Unresolved => {
+                            ctx.selection_unresolved = true;
+                            ctx.in_selected_branch = false;
+                            ctx.in_pending_fallback = false;
+                        }
+                    }
+                }
+            }
+            "Fallback" if !ctx.selected_seen => {
+                if !ctx.choice_seen && !ctx.fallback_seen {
+                    ctx.fallback_seen = true;
+                    ctx.in_selected_branch = false;
+                    ctx.in_pending_fallback = true;
+                } else {
+                    ctx.fallback_seen = true;
                     ctx.selection_unresolved = true;
                     ctx.in_selected_branch = false;
+                    ctx.in_pending_fallback = false;
                 }
             }
             _ => {
+                if id.local == "Fallback" {
+                    ctx.fallback_seen = true;
+                }
                 ctx.in_selected_branch = false;
+                ctx.in_pending_fallback = false;
             }
         }
     } else if unresolved {
+        if id.local == "Fallback" {
+            ctx.fallback_seen = true;
+        }
         if !ctx.selected_seen {
             ctx.selection_unresolved = true;
         }
         ctx.in_selected_branch = false;
+        ctx.in_pending_fallback = false;
     }
     Some(prev)
 }
 
 /// Restore the innermost block's branch value saved by
 /// `assign_alt_branch` when its branch element closes.
-fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
+fn restore_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
     observation_contract! {
         rules: "-";
         collections: "field.alt_stack*1";
@@ -2983,11 +3252,12 @@ fn restore_branch(state: &mut State, prev: Option<(u32, bool)>) {
         package_loss: "independent";
     }
 
-    if let Some((prev_branch, prev_selected)) = prev
+    if let Some((prev_branch, prev_selected, prev_pending_fallback)) = prev
         && let Some(ctx) = state.alt_stack.last_mut()
     {
         ctx.branch = prev_branch;
         ctx.in_selected_branch = prev_selected;
+        ctx.in_pending_fallback = prev_pending_fallback;
     }
 }
 
