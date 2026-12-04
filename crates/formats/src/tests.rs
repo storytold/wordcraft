@@ -338,6 +338,74 @@ fn a_format_that_cannot_be_read_is_an_error_not_a_blank_document() {
     assert!(e.contains("RTF"), "{e}");
 }
 
+/// Every HTML, Markdown, LaTeX, RTF and MHT importer and exporter propagates `to_shared` /
+/// `from_shared` errors instead of falling back to an empty document or empty string.
+#[test]
+fn shared_conversion_errors_propagate_through_all_formats_without_empty_fallback() {
+    let doc = sample();
+    let page = wordcraft_doc::SectionProps::default();
+    let mht_bytes = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>hello</p>\r\n--b--\r\n";
+    let msg = "simulated shared conversion failure";
+    let assert_err = |res: Result<String, String>, label: &str| {
+        let e = res.unwrap_err();
+        assert!(e.contains(msg), "{label}: {e}");
+    };
+
+    crate::with_shared_conversion_error(msg, || {
+        assert_err(crate::html::import("<p>hello</p>").map(|_| String::new()), "html::import");
+        assert_err(crate::html::import_page("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_page");
+        assert_err(crate::html::import_with("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_with");
+        assert_err(crate::html::import_on("<p>hello</p>", &|_| None, &page).map(|_| String::new()), "html::import_on (section)");
+        assert_err(crate::html::export(&doc), "html::export");
+        assert_err(crate::html::export_fragment(&doc), "html::export_fragment");
+
+        assert_err(crate::markdown::import("hello").map(|_| String::new()), "markdown::import");
+        assert_err(crate::markdown::import_on("hello", &page).map(|_| String::new()), "markdown::import_on (section)");
+        assert_err(crate::markdown::import_on_with_lines("hello", &page).map(|_| String::new()), "markdown::import_on_with_lines (section)");
+        assert_err(crate::markdown::export(&doc), "markdown::export");
+
+        assert_err(crate::latex::import(b"hello").map(|_| String::new()), "latex::import");
+        assert_err(crate::latex::import_on(b"hello", &page).map(|_| String::new()), "latex::import_on");
+        assert_err(crate::latex::export(&doc), "latex::export");
+
+        assert_err(crate::rtf::import(br"{\rtf1 hello}").map(|_| String::new()), "rtf::import");
+        assert_err(crate::rtf::export(&doc), "rtf::export");
+
+        assert_err(crate::mht::import(mht_bytes).map(|_| String::new()), "mht::import (section)");
+        assert_err(crate::mht::import_on(mht_bytes, &page).map(|_| String::new()), "mht::import_on (section)");
+
+        for (ext, bytes) in [("html", b"<p>hello</p>" as &[u8]), ("md", b"hello"), ("tex", b"hello"), ("rtf", br"{\rtf1 hello}"), ("mht", mht_bytes)]
+        {
+            assert_err(import(ext, bytes).unwrap().map(|_| String::new()), &format!("import({ext})"));
+            assert_err(crate::import_on(ext, bytes, &page).unwrap().map(|_| String::new()), &format!("import_on({ext})"));
+        }
+        for ext in ["html", "md", "tex", "rtf"] {
+            assert_err(export(ext, &doc).unwrap().map(|_| String::new()), &format!("export({ext})"));
+            assert_err(
+                crate::export_with(ext, &doc, &crate::ExportOptions { comments: true }).unwrap().map(|_| String::new()),
+                &format!("export_with({ext})"),
+            );
+        }
+    });
+
+    // For `import_on` helpers that first convert `page` via `shared_section`, also verify that
+    // a `from_shared` failure after `shared_section` succeeds still propagates as an error.
+    for (label, res) in [
+        (
+            "html::import_on (from_shared)",
+            crate::with_shared_conversion_error_after(1, msg, || crate::html::import_on("<p>hello</p>", &|_| None, &page)),
+        ),
+        ("markdown::import_on (from_shared)", crate::with_shared_conversion_error_after(1, msg, || crate::markdown::import_on("hello", &page))),
+        (
+            "markdown::import_on_with_lines (from_shared)",
+            crate::with_shared_conversion_error_after(1, msg, || crate::markdown::import_on_with_lines("hello", &page).map(|(d, _)| d)),
+        ),
+        ("mht::import_on (from_shared)", crate::with_shared_conversion_error_after(1, msg, || crate::mht::import_on(mht_bytes, &page))),
+    ] {
+        assert_err(res.map(|_| String::new()), label);
+    }
+}
+
 #[test]
 fn odt_round_trip() {
     check_round_trip("odt", true);

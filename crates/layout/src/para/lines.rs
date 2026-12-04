@@ -268,13 +268,13 @@ impl<'e> Breaker<'e> {
             let lo = self.row_left(pl);
             // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
             // its first line) is a block the first line must start below, with that space before
-            // laid out again under it (#7143). Exclusions are relative to the first line, so look
-            // `space_before` above it too: the space the flow actually laid out, so an object
-            // above a gap that collapsing, contextual spacing or a page top removed takes no
-            // room, while the part of a merged gap that was laid out still does.
+            // laid out again under it (#7143). Exclusions are relative to the first line's
+            // original top (0), so keep the band anchored there (`[-before, est_h]`) even after
+            // `row_spans` or `skip_row` moves `self.top` down past a side-wrapping object (#8614):
+            // only the space the flow actually laid out above 0 holds a space-before obstruction.
             if self.first && self.space_before > 0.0 {
                 let before = self.space_before;
-                let row = (self.top - before, self.est_h + before, self.table_h);
+                let row = (-before, self.est_h + before, self.table_h);
                 if let Some(below) = self
                     .exclusions
                     .iter()
@@ -392,7 +392,8 @@ impl<'e> Breaker<'e> {
     /// Returns how it ends.
     fn close_line(&mut self, pl: &mut ParaLayout, mut sc: Scan) -> LineEnd {
         if sc.end == LineEnd::Para || sc.end == LineEnd::Wrap {
-            let xc = sc.x;
+            let kern = if sc.end == LineEnd::Wrap && sc.j > sc.c0 { line_end_kern(pl, sc.j - 1) } else { 0.0 };
+            let xc = sc.x - kern;
             resolve_tab(pl, &mut sc.pending_tab, &mut sc.xs, sc.c0, xc, &mut sc.x);
         }
         if sc.j >= self.n && sc.end != LineEnd::Wrap && !matches!(sc.end, LineEnd::LineBreak | LineEnd::PageBreak | LineEnd::ColumnBreak) {
@@ -454,8 +455,8 @@ impl<'e> Breaker<'e> {
         let hyphen = (sc.end == LineEnd::Wrap && c1 > c0 && pl.hyph_after.binary_search(&((c1 - 1) as u32)).is_ok())
             .then(|| pl.clusters.get(c1 - 1).map(|c| hyphen_glyph(pl, c.style, &mut self.hcache)))
             .flatten();
-        let end_x = match (sc.xs.last(), c1.checked_sub(1).and_then(|k| pl.clusters.get(k))) {
-            (Some(lx), Some(c)) => lx + c.adv + hyphen.map_or(0.0, |h| h.2),
+        let end_x = match (sc.xs.last(), c1.checked_sub(1).and_then(|k| pl.clusters.get(k).map(|c| (k, c)))) {
+            (Some(lx), Some((k, c))) => lx + c.adv - line_end_kern(pl, k) + hyphen.map_or(0.0, |h| h.2),
             _ => sc.line_start_x,
         };
         sc.xs.push(end_x);
@@ -951,11 +952,9 @@ impl Scan {
                 self.x += w;
             }
             _ => {
-                // A right tab's room grows from nothing with its text (a tab moved on from the
-                // line before may still hold the width it had there).
-                if stop.align == TabAlign::Right
-                    && let Some(c) = pl.clusters.get_mut(j)
-                {
+                // Its room grows from nothing with its text (a tab moved on from the line before
+                // may still hold the width it had there).
+                if let Some(c) = pl.clusters.get_mut(j) {
                     c.adv = 0.0;
                 }
                 self.pending_tab = Some((j, stop, self.x));
@@ -1096,7 +1095,7 @@ impl Scan {
             self.word_from = if c.kind == ClKind::Space { self.x - c.adv } else { self.x };
         } else if self.hyph_ok
             && !pl.clusters.get(j + 1).is_some_and(|n| n.kind == ClKind::Text && n.g1 <= n.g0)
-            && self.x + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= self.right_edge + shrink + 0.01
+            && self.x - line_end_kern(pl, j) + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= self.right_edge + shrink + 0.01
         {
             self.last_break = Some(j);
         }

@@ -426,6 +426,67 @@ fn alt_column_widths_are_in_the_regions_unit() {
     h.app_frame();
 }
 
+/// A lower-row canvas drag previews the caret row's own borders and Alt widths before
+/// committing the same resize. A merged cell spans the dragged line, hiding that line.
+#[test]
+fn canvas_column_drag_keeps_ruler_feedback_on_caret_row_grid_lines() {
+    for merged in [false, true] {
+        let mut h = table_window();
+        if merged {
+            for c in 0..2 {
+                let b = cell(&mut h, 0, c);
+                h.state_mut().run("caret.set", json!({"page": 0, "x": b.x + b.w / 2.0, "y": b.y + b.h / 2.0, "extend": c != 0})).unwrap();
+            }
+            h.state_mut().run("table.merge", json!({})).unwrap();
+        }
+        let first = cell(&mut h, 0, 0);
+        h.state_mut().run("caret.set", json!({"page": 0, "x": first.x + first.w / 2.0, "y": first.y + first.h / 2.0})).unwrap();
+        steps(&mut h, 2);
+        let count = if merged { 2 } else { 3 };
+        let mut borders = vec![first.x];
+        borders.extend((0..count).map(|c| cell(&mut h, 0, c).right()));
+        let (left, right) = (cell(&mut h, 1, 0), cell(&mut h, 1, 1));
+        let y = left.y + left.h / 2.0;
+        let start = screen(&mut h, left.right(), y);
+        let end = screen(&mut h, left.right() + 18.0, y);
+        let depth = h.state().session.undo_depth();
+
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        h.event(egui::Event::PointerMoved(start));
+        steps(&mut h, 2);
+        button(&h, start, true);
+        for (pointer, delta) in [(start, 0.0), (end, 18.0)] {
+            h.event(egui::Event::PointerMoved(pointer));
+            steps(&mut h, 2);
+            assert!(h.state().canvas.table_resize.is_some());
+            assert_eq!(h.state().session.sel.focus.path.cell().map(|(_, row, _)| row), Some(0));
+            assert_eq!(h.state().session.undo_depth(), depth);
+            let expected = |i: usize| borders[i] + if !merged && i == 1 { delta } else { 0.0 };
+            for i in 0..borders.len() {
+                let at = screen(&mut h, expected(i), first.y);
+                let mark = ruler_marker(&h, "Table Column Width", at).center();
+                assert!((mark.x - at.x).abs() < 1.0, "merged={merged}, delta={delta}, border {i}: {mark:?} vs {at:?}");
+            }
+            let layout = h.state_mut().session.layout();
+            let widths = super::widths(h.state(), &h.ctx, &layout, 0);
+            assert_eq!(widths.len(), count);
+            for (i, &(mid, width)) in widths.iter().enumerate() {
+                assert!((mid - (expected(i) + expected(i + 1)) / 2.0).abs() < 0.5, "{widths:?}");
+                assert!((width - (expected(i + 1) - expected(i))).abs() < 0.5, "{widths:?}");
+            }
+        }
+
+        button(&h, end, false);
+        steps(&mut h, 3);
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        assert!((cell(&mut h, 1, 0).w - (left.w + 18.0)).abs() < 0.5);
+        assert!((cell(&mut h, 1, 1).w - (right.w - 18.0)).abs() < 0.5);
+        if merged {
+            assert!((cell(&mut h, 0, 0).w - first.w).abs() < 0.5);
+        }
+    }
+}
+
 /// Alt while a column border is dragged reports each column's width on the ruler, as it is
 /// going to be (#7586).
 #[test]

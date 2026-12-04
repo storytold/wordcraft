@@ -5,7 +5,7 @@ use craft::automation::control::{ControlRequest, Reply};
 use craft::automation::dialogs;
 use craft::automation::synthetic::input_method;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
-use craft::ui::runtime::windows::{WindowAction, WindowHost};
+use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
 use serde_json::{Value, json};
 
 use super::screenshots::render_png;
@@ -81,6 +81,13 @@ pub(crate) fn close_refused(app: &WordApp, id: &str, params: &Value) -> Option<&
     // The document the command closes: `file.close` the shown one, `file.closeDocument` the one
     // its `id` names (the active one by default) (#3274).
     let target = match id {
+        // `save: true` is saved, then closed, by `file.close` itself (spec rule 8); a comment
+        // still being typed is not saved by that, so it still refuses.
+        "file.close" if params.get("save").and_then(Value::as_bool) == Some(true) => {
+            let force = params.get("force").and_then(Value::as_bool) == Some(true);
+            let target = app.session.document_id();
+            return (!force && app.document_has_comment_drafts(target)).then_some(COMMENT_UNSAVED);
+        }
         "file.close" => app.session.document_id(),
         "file.closeDocument" => match params.get("id") {
             None | Some(Value::Null) => app.session.document_id(),
@@ -89,7 +96,8 @@ pub(crate) fn close_refused(app: &WordApp, id: &str, params: &Value) -> Option<&
         },
         _ => return None,
     };
-    close_refused_for(app, target, params)
+    let refusal = close_refused_for(app, target, params);
+    if id == "file.close" && refusal == Some(UNSAVED) { Some(UNSAVED_CLOSE) } else { refusal }
 }
 
 /// The refusal for closing the document `target` with unsaved work in it: the same work the
@@ -109,6 +117,9 @@ fn close_refused_for(app: &WordApp, target: u64, params: &Value) -> Option<&'sta
 }
 
 const UNSAVED: &str = "the document has unsaved changes: save it first, or pass {\"force\": true} to discard them and close";
+/// `file.close` also takes `save` (spec rule 8).
+const UNSAVED_CLOSE: &str =
+    "unsaved changes: pass save or force ({\"save\": true} writes the document, then closes; {\"force\": true} closes without saving)";
 const COMMENT_UNSAVED: &str = "a comment is still being edited: finish it first, or pass {\"force\": true} to discard it";
 
 /// Quitting closes every open document, so unsaved work needs the same explicit `force` as
@@ -180,6 +191,10 @@ fn handle_in(app: &mut WordApp, doc: u64, method: &str, p: &Value) -> Reply {
             // Close, with the same guard as the window's: unsaved changes need `force`.
             if id == "file.close" {
                 if let Some(e) = close_refused_for(app, doc, &params) {
+                    // lean: `save` writes the shown document only; a background one needs file.save after making it active.
+                    if params.get("save").and_then(Value::as_bool) == Some(true) {
+                        return err(format!("{e} (`save` applies to the shown document only: make this one active first, or save it, then close)"));
+                    }
                     return err(e);
                 }
                 return match app.session.close_document(doc) {
@@ -406,7 +421,25 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             ok(json!({}))
         }
         // Close the active window through the same guard as its OS close button.
-        "ui.closeWindow" => ok(json!({"requested": WindowHost::of(ctx).act(app.active_viewport(), WindowAction::Close)})),
+        // `window` names another window by its key; none means the active one (spec rule 8).
+        "ui.closeWindow" => {
+            let viewport = match p.get("window").filter(|w| !w.is_null()) {
+                None => app.active_viewport(),
+                Some(w) => match w.as_u64().and_then(|key| app.window_viewport(key)) {
+                    Some(v) => v,
+                    None => return err("`window` is not an open window: use a key from ui.inspect windows (`current`, `others[].id`)"),
+                },
+            };
+            // Spec rule 4: a close while a Save prompt is up only raises that prompt, so nothing was requested.
+            if app.raise_closing().is_some() {
+                return ok(json!({"requested": false, "reason": "a Save prompt is already open: answer it first"}));
+            }
+            // A windowless root is no window: closing it would end the app, not close a window.
+            if viewport == egui::ViewportId::ROOT && windowless_root(ctx) {
+                return err("no document window is open");
+            }
+            ok(json!({"requested": WindowHost::of(ctx).act(viewport, WindowAction::Close)}))
+        }
         "ui.clipboard" => clipboard(ctx, p),
         "ui.replayAt" => {
             let Some(at) = p.get("at").and_then(Value::as_f64) else { return err("missing `at`") };

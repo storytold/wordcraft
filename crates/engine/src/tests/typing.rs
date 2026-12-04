@@ -2472,6 +2472,58 @@ fn left_and_right_keys_step_into_and_out_of_an_equation() {
 }
 
 #[test]
+fn arrow_keys_skip_a_deleted_equation_in_no_markup() {
+    let mut s = equations_between_a_and_b(1);
+    let before = Pos::body(0, 1);
+    let after = Pos::body(0, 1 + wordcraft_doc::para::OBJ.len_utf8());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": before, "focus": after}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+    let end = Pos::body(0, after.off + 1);
+    for (from, key, expected) in [(before, "Right", end), (after, "Left", Pos::body(0, 0))] {
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert!(editing(&s).is_none(), "{key} must not open a hidden equation");
+        assert_eq!(s.sel.focus, expected);
+    }
+}
+
+#[test]
+fn arrow_keys_enter_a_visible_equation_across_a_hidden_deletion() {
+    use wordcraft_doc::math_edit::{MathPos, units};
+
+    let equation_width = wordcraft_doc::para::OBJ.len_utf8();
+    let before = "a".len();
+    let after = "aé".len();
+    let end = MathPos::new(Vec::new(), units(&wordcraft_doc::math::parse_linear("x+y")));
+    for (key, shift_key, equation, from, across, math_pos) in [
+        ("Right", "Shift+Right", after, before, after + equation_width, MathPos::default()),
+        ("Left", "Shift+Left", before, after + equation_width, before, end),
+    ] {
+        let mut s = typed("aéb");
+        let from = Pos::body(0, from);
+        let equation = Pos::body(0, equation);
+        run(&mut s, "caret.set", json!({"pos": equation}));
+        run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.text", json!({"text": "é"}));
+        run(&mut s, "text.delete", json!({}));
+        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, shift_key);
+        assert!(editing(&s).is_none(), "{shift_key} extends the selection");
+        assert_eq!((s.sel.anchor.clone(), s.sel.focus.clone()), (from.clone(), Pos::body(0, across)));
+
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert_eq!(editing(&s), Some((equation, math_pos)));
+    }
+}
+
+#[test]
 fn right_out_of_an_equation_steps_into_the_one_beside_it() {
     let e = wordcraft_doc::para::OBJ.len_utf8();
     let mut s = equations_between_a_and_b(2);

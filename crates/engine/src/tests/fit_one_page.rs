@@ -179,34 +179,57 @@ fn fit_one_page_respects_max_delta() {
 
 #[test]
 fn fit_one_page_respects_step_pt() {
-    let at_11_4 = |lines: usize| {
-        let mut s = create_multiline_doc(lines);
+    let set_size = |s: &mut Session, size_pt: f32| {
         for b in &mut s.doc.body {
             if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) {
-                p.mark.size = Some(11.4);
+                p.mark.size = Some(size_pt);
                 for r in &mut p.runs {
-                    r.props.size = Some(11.4);
+                    r.props.size = Some(size_pt);
                 }
             }
         }
         s.touch();
+        s.relayout();
+    };
+    let at_size = |lines: usize, size_pt: f32| {
+        let mut s = create_multiline_doc(lines);
+        set_size(&mut s, size_pt);
         s
     };
-    let mut s = just_spilling(at_11_4);
+
+    // Find the most lines that fit on one page at 11.4 pt, spill the last paragraph at 11.1 pt
+    // so 0.1..0.3 pt reductions are not enough, then restore 11.4 pt so fitting requires 0.4 pt.
+    let mut lines = 10;
+    while at_size(lines + 1, 11.4).layout().pages.len() < 2 {
+        lines += 1;
+        assert!(lines < 120, "{lines} lines still fit on one page at 11.4 pt");
+    }
+    let mut s = at_size(lines, 11.1);
+    assert_eq!(s.layout().pages.len(), 1, "{lines} lines must fit on one page at 11.1 pt");
+    spill_last_paragraph(&mut s);
+    set_size(&mut s, 11.4);
     assert_eq!(s.layout().pages.len(), 2, "must start as 2-page document at 11.4 pt");
     assert_fixture_font(&mut s);
 
-    // Both calls hold maxDeltaPt constant at 0.4 and disable spacing adjustments.
+    // Hold maxDeltaPt constant at 0.4 and disable spacing adjustments.
     // Default 0.5 pt step generates no candidates <= 0.4 pt, so it must fail.
     let doc_backup = s.doc.clone();
     let default_res = s.run("layout.fitOnePage", &json!({"maxDeltaPt": 0.4, "adjustSpacing": false}));
     assert!(default_res.is_err(), "default step 0.5 must skip all candidates when maxDelta is 0.4");
 
-    // With stepPt = 0.1 under the same maxDeltaPt = 0.4, a fine-grained step (0.1 to 0.4 pt) succeeds.
+    // With stepPt = 0.1 and maxDeltaPt = 0.3, the document still spills onto page 2.
+    s.doc = doc_backup.clone();
+    s.touch();
+    let too_small_res = s.run("layout.fitOnePage", &json!({"maxDeltaPt": 0.3, "stepPt": 0.1, "adjustSpacing": false}));
+    assert!(too_small_res.is_err(), "0.3 pt cap must not recover a document needing 0.4 pt");
+
+    // With stepPt = 0.1 under maxDeltaPt = 0.4, the 0.4 pt boundary step (11.4 -> 11.0 pt) succeeds.
     s.doc = doc_backup;
+    s.touch();
     let res = s.run("layout.fitOnePage", &json!({"maxDeltaPt": 0.4, "stepPt": 0.1, "adjustSpacing": false}));
-    assert!(res.is_ok(), "stepPt=0.1 must generate fine-grained candidates under maxDelta 0.4: {res:?}");
+    assert!(res.is_ok(), "stepPt=0.1 must reach the 0.4 pt boundary step under maxDelta 0.4: {res:?}");
     assert_eq!(s.layout().pages.len(), 1);
+    assert!(s.status.contains("font: -0.4 pt"), "expected 0.4 pt reduction in status, got: {}", s.status);
 }
 
 #[test]
