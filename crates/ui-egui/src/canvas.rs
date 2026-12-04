@@ -660,6 +660,9 @@ fn navigation_options() -> NavigationOptions {
     options.middle_button =
         if cfg!(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")) { MiddleButton::Pan } else { MiddleButton::AutoScroll };
     options.wheel = WheelScheme::Document;
+    // The framework default of 16 pt per wheel notch is too slow to move through a document;
+    // give each notch a fuller step. The user's ui.scrollSpeed still scales this (Slow/Normal/Fast).
+    options.wheel_line = 48.0;
     options
 }
 
@@ -838,8 +841,14 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let show_rulers = app.session.view.ruler
         && app.session.view.mode == wordcraft_layout::ViewMode::Print
         && crate::chrome::Screen::of(&app.session.view) == crate::chrome::Screen::Normal;
-    let options =
-        LayoutOptions { markup: f64::from(markup_width(app)), min_columns: if app.session.view.multi_page { 2 } else { 1 }, ..LayoutOptions::WORD };
+    let options = LayoutOptions {
+        markup: f64::from(markup_width(app)),
+        // Centre the page in its slot so a balloon column doesn't push the document off centre; the balloon
+        // floats beside the centred page instead.
+        markup_float: true,
+        min_columns: if app.session.view.multi_page { 2 } else { 1 },
+        ..LayoutOptions::WORD
+    };
     let paper = DataColor::new(paper_color(app));
     let source = source::WordPages::new(app, layout, dim_body, hidden);
     // The describer owns its snapshot, as the source does, so the page view can hold it while the body edits the app.
@@ -864,6 +873,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .fold(EditSet::NONE, |set, (command, _)| set.with(command));
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)
+        // A document that fits the window has nothing to scroll on that axis: hide the bar (bottom too).
+        .hide_bars_when_fit(true)
         // Hide White Space cuts each page to its text area: without the bodies the pages show whole.
         .bodies(&bodies)
         .navigation(navigation_options())

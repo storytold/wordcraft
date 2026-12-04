@@ -55,7 +55,20 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 app.ui.backstage = false;
                 app.canvas.focus_page_after_pass();
             }
-            // Pins, folders and reveal are not part of File.
+            #[cfg(not(target_arch = "wasm32"))]
+            StartAction::RevealRecent(path) => {
+                // The framework renders "Show in Folder" but no app handled it, so the click did nothing.
+                // Reveal the file in the system file manager; report a failure on the Open page.
+                if let Err(e) = craft::platform::open::reveal(&path) {
+                    app.backstage_state.open_error = Some(crate::i18n::fmt(
+                        crate::i18n::t("Couldn't show {name} in its folder: {error}"),
+                        &[("name", &path.to_string_lossy()), ("error", &e)],
+                    ));
+                } else {
+                    app.backstage_state.open_error = None;
+                }
+            }
+            // Pins and folders are not part of File.
             _ => {}
         }
     }
