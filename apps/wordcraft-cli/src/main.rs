@@ -270,6 +270,17 @@ fn find_option_arg<'a>(args: &'a [String], name: &str) -> OptionArg<'a> {
     }
 }
 
+/// `mcp --author NAME`: absent is the default author; a flag without a name, or given twice, is a
+/// usage error, never an unnamed session or the next option taken as the name.
+fn mcp_author(args: &[String]) -> Result<Option<String>, String> {
+    match find_option_arg(args, "--author") {
+        OptionArg::Absent => Ok(None),
+        OptionArg::Duplicate => Err("mcp: duplicate --author option".into()),
+        OptionArg::MissingValue => Err("mcp: --author requires a name".into()),
+        OptionArg::Value(name) => Ok(Some(name.to_string())),
+    }
+}
+
 fn parse_page_arg(command: &str, args: &[String]) -> Result<Option<u64>, String> {
     match find_option_arg(args, "--page") {
         OptionArg::Absent => Ok(None),
@@ -893,7 +904,7 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
             Some(value.as_deref().and_then(wordcraft_mcp::live::WhenAppClosed::parse).ok_or("mcp: --when-closed takes launch, headless or error")?)
         }
     };
-    let author = arg_value(&rest, "--author");
+    let author = mcp_author(&rest)?;
     let (flag, switch) = agents_state();
     let show = |root: Option<&std::path::Path>| root.map_or_else(|| "none".to_string(), |r| r.display().to_string());
     let backend: Box<dyn wordcraft_mcp::Backend> = match mcp_plan(roots, rest.iter().any(|a| a == "--headless"), flag, switch)? {
