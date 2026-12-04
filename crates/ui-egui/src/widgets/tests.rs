@@ -1,26 +1,26 @@
+use std::path::Path;
+use std::sync::Arc;
+
 use craft::font_manager::Catalog;
-use craft::font_manager::craft_font_catalog::{Limits, Source};
+use craft::font_manager::craft_font_catalog::{FontEnv, Os};
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Props as _, Show as _};
-use egui::Key;
 use egui::accesskit::Role;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui::{Key, vec2};
+use egui_kittest::kittest::{By, NodeT, Queryable};
 use serde_json::{Value, json};
 use wordcraft_engine::Session;
 
 use crate::{Services, WordApp};
 
-fn ensure_catalog_ready() {
-    let catalog = Catalog::global();
-    let count = catalog.families().iter().filter(|f| !f.starts_with('.')).count();
-    if count < 2 {
-        for bytes in [
-            include_bytes!("../../../../assets/fonts/Inter-Regular.ttf").as_slice(),
-            include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(),
-        ] {
-            let _ = catalog.add_bytes(bytes.to_vec(), Source::Bundled, &Limits::default());
-        }
-    }
+fn fixed_catalog() -> Arc<Catalog> {
+    let env = FontEnv { os: Os::None, ..Default::default() };
+    let catalog = Arc::new(Catalog::new(env).with_font_service(false));
+    catalog.set_app_dirs(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")]);
+    catalog.rescan();
+    assert!(catalog.is_ready(), "fixed font catalog scanned synchronously");
+    assert!(catalog.families().iter().any(|f| f == "Inter"), "fixed catalog loaded assets/fonts");
+    catalog
 }
 
 fn open_ribbon_font_box(h: &mut egui_kittest::Harness<'static, WordApp>) {
@@ -51,10 +51,11 @@ fn current_font(h: &mut egui_kittest::Harness<'static, WordApp>) -> Option<Strin
 /// when recent fonts exist, and Arrow-Down skips section headings rather than landing on them.
 #[test]
 fn font_list_sections_skip_their_headings() {
-    ensure_catalog_ready();
+    let catalog = fixed_catalog();
 
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
     app.ui.language = "en".into();
+    app.font_catalog = Some(Arc::clone(&catalog));
     let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
     h.run_steps(4);
 
@@ -81,6 +82,7 @@ fn font_list_sections_skip_their_headings() {
     // heading and land on `first_all`, so Enter switches the document font to `first_all`.
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
     app.ui.language = "en".into();
+    app.font_catalog = Some(catalog);
     app.run("format.font", json!({"name": chosen_recent})).unwrap();
     assert_eq!(app.ui.font_picker.recent, [chosen_recent.as_str()]);
     assert_eq!(app.session.run("format.state", &json!({})).unwrap().get("font").and_then(Value::as_str), Some(chosen_recent.as_str()));
@@ -221,4 +223,112 @@ fn drawn_buttons_fade_in_on_hover_and_darken_while_pressed() {
     h.run_steps(4);
     let fill_after = find_button_fill(&h.output().shapes, rect);
     assert_eq!(fill_after, None, "Save button must clear hover fill after unhovering");
+}
+
+/// #7317 / #8447: typing in WordCraft's `font_box` updates the popup list on the same frame as
+/// the keystroke, shows the Recently Used Fonts section (and WordCraft's `Add Font…` action row)
+/// again when cleared, and narrows immediately on subsequent typing.
+#[test]
+fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
+    const RECENT: &str = "Source Serif 4";
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
+    app.ui.language = "en".into();
+    app.font_catalog = Some(fixed_catalog());
+    app.ui.font_picker.recent = vec![RECENT.to_string()];
+    let mut family = String::new();
+
+    let mut h = crate::test_harness::builder().with_size(vec2(400.0, 900.0)).build_ui(move |ui| {
+        let _ = super::font_box(ui, &mut app, "Font", &mut family);
+    });
+    h.run_steps(2);
+
+    h.get(By::new().role(Role::TextInput)).click();
+    h.run_steps(2);
+
+    let erase = || {
+        vec![
+            egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        ]
+    };
+    let send = |h: &mut egui_kittest::Harness<'static, ()>, events: Vec<egui::Event>| {
+        for ev in events {
+            h.event(ev);
+        }
+        h.step();
+    };
+
+    let frames: [(Vec<egui::Event>, &[&str], &[&str], bool); 7] = [
+        // Typing an unmatched query clears the list; one Backspace restores recents + all fonts on that frame.
+        (vec![egui::Event::Text("!".into())], &[], &[RECENT, "Inter", "JetBrains Mono"], false),
+        (erase(), &[RECENT, "Inter", "JetBrains Mono"], &[], true),
+        // Typing narrows immediately on the keystroke frame and excludes non-matching families.
+        (vec![egui::Event::Text("jet".into())], &["JetBrains Mono"], &["Inter", RECENT], false),
+        (erase(), &["JetBrains Mono"], &["Inter"], false),
+        (erase(), &["JetBrains Mono"], &["Inter"], false),
+        (erase(), &[RECENT, "Inter", "JetBrains Mono"], &[], true),
+        (vec![egui::Event::Text("int".into())], &["Inter"], &["JetBrains Mono"], false),
+    ];
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_texts(child, out);
+                }
+            }
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            _ => {}
+        }
+    }
+
+    for (n, (events, expected, excluded, restores_recents)) in frames.into_iter().enumerate() {
+        send(&mut h, events);
+        let mut texts = Vec::new();
+        for clipped in &h.output().shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        for label in expected {
+            assert!(texts.iter().any(|t| t == label), "keystroke {n}: expected {label:?} to be drawn on the frame, got texts: {texts:?}");
+        }
+        for label in excluded {
+            assert!(texts.iter().all(|t| t != label), "keystroke {n}: expected {label:?} to be filtered out on the frame, got texts: {texts:?}");
+        }
+        if restores_recents {
+            let recent_y = h.get_by_label("Recently Used Fonts").rect().min.y;
+            let all_y = h.get_by_label("All Fonts").rect().min.y;
+            assert!(
+                h.query_all_by_role_and_label(Role::TreeItem, RECENT).any(|row| {
+                    let y = row.rect().min.y;
+                    recent_y < y && y < all_y
+                }),
+                "keystroke {n}: expected {RECENT:?} between Recently Used Fonts and All Fonts on the clearing frame"
+            );
+        }
+    }
+
+    // Clearing `"int"` restores the full list with WordCraft's `Add Font…` action row at the end.
+    for _ in 0..3 {
+        send(&mut h, erase());
+    }
+    let list_center = h.get_by_role_and_label(Role::ListBox, "Fonts").rect().center();
+    h.event(egui::Event::PointerMoved(list_center));
+    for _ in 0..20 {
+        if h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some() {
+            break;
+        }
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.step();
+    }
+    assert!(
+        h.query_by_role_and_label(Role::TreeItem, "Add Font…").is_some(),
+        "expected WordCraft's Add Font… action row at the end of font_box's cleared list"
+    );
 }
