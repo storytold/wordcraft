@@ -1099,7 +1099,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*11,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1192,10 +1192,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
-                let is_mce_elem = is_alt || branch_prev.is_some();
-                flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
-                record_repeating_sdt_marker(&mut state, &id, role);
-                let pending_sdt = check_sdt_nesting(&mut state, &id, role, part, false, acc);
+                let pending_sdt = on_sdt_event(&mut state, &id, is_alt || branch_prev.is_some(), role, part, false, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1248,18 +1245,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&decls, complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
                 collect_ink_content_part(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts);
                 check_dml_coordinates(&state, &id, &attrs, part, &mut out, acc);
-                let is_mce_elem = is_alt || branch_prev.is_some();
-                flush_parent_sdt_if_past_pr(&mut state, &id, is_mce_elem, role, part, acc);
-                record_repeating_sdt_marker(&mut state, &id, role);
-                if role.is_story()
-                    && alt_branch_selection(&state) != AltBranchSelection::Unselected
-                    && id.local == "sdtPr"
-                    && (id.w() || id.unresolved)
-                    && let Some(owner_idx) = effective_parent_idx(&state.frames)
-                {
-                    flush_sdt_at(&mut state, owner_idx, part, acc);
-                }
-                let _ = check_sdt_nesting(&mut state, &id, role, part, true, acc);
+                let _ = on_sdt_event(&mut state, &id, is_alt || branch_prev.is_some(), role, part, true, acc);
                 if !was_suppressed {
                     collect_refs(&id, &attrs, reader.resolver(), &mut out, acc.limits.facts, &mut state.refs_capped);
                     collect_content_part(&id, &attrs, reader.resolver(), &mut out.content_parts, acc.limits.facts, &mut out.content_part_capped);
@@ -1742,9 +1728,7 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
         acc.set_incomplete();
     }
     if state.sdt_nesting_alt_unresolved {
-        acc.note(format!(
-            "{part}: STRUCT-SDT-NESTED could not be decided because mc:AlternateContent branch selection is unresolved"
-        ));
+        acc.note(format!("{part}: STRUCT-SDT-NESTED could not be decided because mc:AlternateContent branch selection is unresolved"));
         acc.set_incomplete();
     }
 }
@@ -2197,6 +2181,39 @@ fn on_close_sdt(state: &mut State, f: &Frame, role: PartRole, part: &str, acc: &
     }
 }
 
+/// Run the SDT nesting hooks for one `Start` or `Empty` XML event (across all MCE branches).
+fn on_sdt_event(
+    state: &mut State,
+    id: &ElemId,
+    is_mce_elem: bool,
+    role: PartRole,
+    part: &str,
+    empty: bool,
+    acc: &mut Acc,
+) -> Option<(SdtNestingKind, AltBranchSelection)> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    flush_parent_sdt_if_past_pr(state, id, is_mce_elem, role, part, acc);
+    record_repeating_sdt_marker(state, id, role);
+    if empty
+        && role.is_story()
+        && alt_branch_selection(state) != AltBranchSelection::Unselected
+        && id.local == "sdtPr"
+        && (id.w() || id.unresolved)
+        && let Some(owner_idx) = effective_parent_idx(&state.frames)
+    {
+        flush_sdt_at(state, owner_idx, part, acc);
+    }
+    check_sdt_nesting(state, id, role, part, empty, acc)
+}
+
 /// `STRUCT-SDT-NESTED`: direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening
 /// non-MCE element) in story parts only (matching `MATH-PLACEMENT`'s part scoping), evaluated
 /// under `mc:AlternateContent` branch selection.
@@ -2208,6 +2225,7 @@ fn on_close_sdt(state: &mut State, f: &Frame, role: PartRole, part: &str, acc: &
 /// - Indirect ancestry (through `w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.),
 ///   repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, #5811), and
 ///   definitively unselected `mc:AlternateContent` branches: no finding.
+///
 /// Runs before the element's own frame is pushed.
 fn check_sdt_nesting(
     state: &mut State,
@@ -2236,9 +2254,7 @@ fn check_sdt_nesting(
     if id.w() {
         acc.ran_sdt_nesting();
     }
-    let Some((outer_idx, content_idx)) = effective_parent_pair(&state.frames) else {
-        return None;
-    };
+    let (outer_idx, content_idx) = effective_parent_pair(&state.frames)?;
     let outer = &state.frames[outer_idx];
     let content = &state.frames[content_idx];
     let outer_match = outer.is_sdt || outer.unresolved & U_SDT != 0;

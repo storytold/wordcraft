@@ -7844,7 +7844,9 @@ fn nested_sdt_follows_alternate_content_branch_selection() {
 
     // Pair in SELECTED mc:Choice fires Error / Observed.
     for body in [
-        format!(r#"<w:p><mc:AlternateContent><mc:Choice Requires="w">{pair}</mc:Choice><mc:Fallback>{clean}</mc:Fallback></mc:AlternateContent></w:p>"#),
+        format!(
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="w">{pair}</mc:Choice><mc:Fallback>{clean}</mc:Fallback></mc:AlternateContent></w:p>"#
+        ),
         format!(
             r#"<w:p xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><mc:AlternateContent><mc:Choice Requires="wps">{pair}</mc:Choice><mc:Fallback>{clean}</mc:Fallback></mc:AlternateContent></w:p>"#
         ),
@@ -7861,7 +7863,9 @@ fn nested_sdt_follows_alternate_content_branch_selection() {
 
     // Pair in UNSELECTED branch does NOT fire.
     for body in [
-        format!(r#"<w:p><mc:AlternateContent><mc:Choice Requires="w">{clean}</mc:Choice><mc:Fallback>{pair}</mc:Fallback></mc:AlternateContent></w:p>"#),
+        format!(
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="w">{clean}</mc:Choice><mc:Fallback>{pair}</mc:Fallback></mc:AlternateContent></w:p>"#
+        ),
         format!(
             r#"<w:p xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><mc:AlternateContent><mc:Choice Requires="w">{clean}</mc:Choice><mc:Choice Requires="wps">{pair}</mc:Choice></mc:AlternateContent></w:p>"#
         ),
@@ -7886,9 +7890,7 @@ fn nested_sdt_follows_alternate_content_branch_selection() {
         format!(
             r#"<w:p><mc:AlternateContent><mc:Fallback>{pair}</mc:Fallback><mc:Choice Requires="w">{clean}</mc:Choice></mc:AlternateContent></w:p>"#
         ),
-        format!(
-            r#"<w:p xmlns:mc="&unexpanded;"><mc:AlternateContent><mc:Choice Requires="w">{pair}</mc:Choice></mc:AlternateContent></w:p>"#
-        ),
+        format!(r#"<w:p xmlns:mc="&unexpanded;"><mc:AlternateContent><mc:Choice Requires="w">{pair}</mc:Choice></mc:AlternateContent></w:p>"#),
     ] {
         d.set_document(&body);
         let report = validate(&d);
