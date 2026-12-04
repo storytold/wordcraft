@@ -8,7 +8,7 @@ use super::{
     MAX_RECENT, SaveInFlight, Value, WordApp, applied_font, chrome, crop, dialogs, file_dialogs, i18n, json, keeps_everything, panes, printing,
     push_recent_font, system_clipboard, table_pen, theme, zotero,
 };
-use crate::colors;
+use crate::{colors, paste_picture};
 
 /// The document's own save stamps: zoom, last-modified-by, created, modified and revision.
 type SaveStamps = (Option<wordcraft_doc::Zoom>, String, String, String, u32);
