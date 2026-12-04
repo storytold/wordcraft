@@ -592,9 +592,9 @@ and unit-qualified coordinate measures are preserved.
 
 ## Nested structured document tags (`STRUCT-SDT-NESTED`, issue #8234)
 
-**Consumers:** Word for Windows (census) and Word for Mac (recovery class / refusal).
+**Consumers:** Word for Windows (census and targeted MCE/story-part probe batch) and Word for Mac (recovery class / refusal).
 
-### Measured shapes (probes and controls)
+### Measured shapes (initial probes and controls)
 
 | Probe | Shape | Outcome |
 | --- | --- | --- |
@@ -605,13 +605,26 @@ and unit-qualified coordinate measures are preserved.
 
 Negative `w:id` values were exonerated.
 
+### Windows Word probe batch (MCE branches and story parts, issue #8234)
+
+| Fixture | Context | Outcome (Word for Windows) |
+| --- | --- | --- |
+| `P1` | Direct run-level nested SDT pair in a selected `mc:Choice` | Refused |
+| `P2` | Direct run-level nested SDT pair as sole `mc:Fallback` content | Refused |
+| `P3` | Direct run-level nested SDT pair in an unresolved `mc:Choice` (`Requires` on a namespace Word does not know; clean `mc:Fallback`) | Opened clean |
+| `P4` | Direct run-level nested SDT pair in a referenced header part | Refused |
+| `P5` | Direct run-level nested SDT pair in the glossary part | Refused |
+| `P5b` | Glossary validity control (single run-level `w:sdt` in the glossary part) | Opened clean |
+| `P6` | Direct run-level nested SDT pair in an unselected `mc:Fallback` (`mc:Choice` selected instead) | Opened clean |
+
 ### Counter-case bounding the rule (#5811 parity record)
 
 The in-repo #5811 repeating-section parity record (`crates/docx/tests/it/nested_block_controls.rs`) establishes that Word opens the saved repeating-section form cleanly: a block-level `w15:repeatingSection` `w:sdt` directly owning a `w15:repeatingSectionItem` `w:sdt`, whose `w:sdtContent` owns a `w:p` containing an inline plain-text `w:sdt` (block nesting preserved). This counter-case bounds the rule: ancestry alone is not the measured defect.
 
 ### Grading and scope
 
-- **Measured (`Error` / `Observed`):** direct run-level nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) in a story part where the outer `w:sdt` sits in run-level (inline, inside `w:p`) context, neither control is a repeating-section control, and any enclosing `mc:AlternateContent` branch is definitively selected.
-- **EXPEDIENT INTERIM (`Warning` / `MsDocumented`, measurement owed):** direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element, non-repeating-section) in a story part where the outer `w:sdt` is block-level (body, table row, table cell, text box, or glossary `w:docPartBody` shapes). Desktop Word behaviour on non-repeating direct block-level SDT nesting has not yet been measured; measurement is owed before promoting or removing this interim warning.
-- **No finding:** indirect ancestry reached through any intervening element (`w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.), repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, which explicitly break the chain), non-story parts (such as unreferenced `application/xml` payload members), and definitively unselected `mc:AlternateContent` branches.
-- **Incomplete (withheld):** unresolved XML namespace on any required element (`sdt`, `sdtContent`, `sdtPr`, enclosing `p`/block container, or `repeatingSection`/`repeatingSectionItem`), or unresolved `mc:AlternateContent` branch selection.
+- **Measured (`Error` / `Observed`):** direct run-level nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) where the outer `w:sdt` sits in run-level (inline, inside `w:p`) context, neither control is a repeating-section control, and any enclosing `mc:AlternateContent` branch is definitively selected — measured in the main document, selected `mc:Choice` (`P1`), sole `mc:Fallback` (`P2`), referenced header part (`P4`), and glossary part (`P5`, with single-SDT control `P5b`). Remaining relationship-reachable story parts (footer, footnotes, endnotes, comments) share the story-part scope and have not been individually probed.
+- **Consumed-only scoping guard (local to `STRUCT-SDT-NESTED`):** `STRUCT-SDT-NESTED` only scans story parts that are relationship-reachable (`pkg.reachable`, targeted by a relationship from `_rels/.rels` or transitively from a consumed part's `.rels`), so an orphan header/story part declared only by a `[Content_Types].xml` override with no relationship targeting it produces no finding and no `Fail`. This reachability guard is local to `STRUCT-SDT-NESTED`; the shared story-role classifier's content-type-only fallback (`story_roles` in `crates/validate/src/lib.rs`) is filed separately so other checks are not disturbed in this change.
+- **EXPEDIENT INTERIM (`Warning` / `MsDocumented`, measurement owed):** direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element, non-repeating-section) in a relationship-reachable story part where the outer `w:sdt` is block-level (body, table row, table cell, text box, or glossary `w:docPartBody` shapes). Desktop Word behaviour on non-repeating direct block-level SDT nesting has not yet been measured; measurement is owed before promoting or removing this interim warning.
+- **No finding:** indirect ancestry reached through any intervening element (`w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.), repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, which explicitly break the chain), non-story parts (such as unreferenced `application/xml` payload members), relationship-unreachable orphan parts, and definitively unselected `mc:AlternateContent` branches (confirmed by `P6`).
+- **Incomplete (withheld):** unresolved XML namespace on any required element (`sdt`, `sdtContent`, `sdtPr`, enclosing `p`/block container, or `repeatingSection`/`repeatingSectionItem`), or unresolved `mc:AlternateContent` branch selection intersecting the pair (including inside either SDT's properties). `P3` confirms Word opens when an unresolved `mc:Choice` is skipped to a clean `mc:Fallback`, so the checker withholds `Error` and reports `Incomplete` with a coverage note rather than failing.
