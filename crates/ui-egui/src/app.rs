@@ -46,6 +46,9 @@ impl WordApp {
     pub fn new(session: Session, services: Services) -> Self {
         // The app's own icons (ribbon, menus) sit beside the framework's catalog; registering twice is a no-op.
         crate::icons::register();
+        // The font picker lists the framework's font catalog, which in the browser has to be
+        // scanned and filled here (#8836).
+        crate::font_catalog::register_app_fonts();
         // Numeral › System follows the system locale, found here rather than in layout.
         if let Some(tag) = sys_locale::get_locale() {
             wordcraft_engine::set_system_locale(&tag);
