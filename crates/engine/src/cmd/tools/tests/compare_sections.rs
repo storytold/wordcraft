@@ -3061,14 +3061,16 @@ fn grouped_two_shape_para(left_story: Option<u32>, right_story: Option<u32>) -> 
 /// Extracts `(left_story_text, right_story_text)` from the two-shape group in header `part_id`.
 fn grouped_header_story_texts(doc: &Document, part_id: u32) -> (Option<String>, Option<String>) {
     let part = doc.parts.get(&part_id).expect("header part exists");
-    let group = part
+    let children = part
         .blocks
         .iter()
         .filter_map(|b| b.as_para())
         .flat_map(|p| p.objects.iter())
-        .find(|o| matches!(o, wordcraft_doc::para::InlineObject::Group { .. }))
+        .find_map(|o| match o {
+            wordcraft_doc::para::InlineObject::Group { children, .. } => Some(children),
+            _ => None,
+        })
         .expect("header contains group");
-    let wordcraft_doc::para::InlineObject::Group { children, .. } = group else { unreachable!() };
     assert_eq!(children.len(), 2, "group retains two child shapes");
     let text_of = |child: &wordcraft_doc::para::GroupChild| match &child.obj {
         wordcraft_doc::para::InlineObject::Shape { story: Some(id), .. } => Some(live_part_text(doc, *id)),
