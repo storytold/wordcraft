@@ -549,11 +549,11 @@ impl WordApp {
     /// the selection captured here. The host picker answers through the same
     /// [`AfterPick::TextFromFile`] follow-up on desktop (a path) and on the web
     /// (the file's bytes), so no pending flag is needed.
-    pub(crate) fn pick_text_from_file(&mut self) {
+    pub(crate) fn pick_text_from_file(&mut self) -> Asked {
         let document = self.session.document_id();
         let sel = self.session.sel.clone();
         let req = with_open_filters(PickRequest::open("textFromFile"), "textFromFile");
-        let _ = self.ask_file(req, AfterPick::TextFromFile { document, sel });
+        self.ask_file(req, AfterPick::TextFromFile { document, sel })
     }
 
     /// Pick one or more font files to add (Add Font…; web: it arrives through the inbox).
