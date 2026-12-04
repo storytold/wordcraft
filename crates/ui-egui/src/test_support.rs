@@ -26,6 +26,8 @@ pub(crate) fn install_with(ctx: &egui::Context, spec: InstallSpec) {
     if let Err(error) = craft::ui::shell::embed::install(ctx, spec, &crate::ui_fonts(crate::i18n::Lang::EN)) {
         panic!("the craft runtime installs on a fresh test context: {error}");
     }
+    // The pre-framework widgets name `medium` and `semibold` families; add them without replacing the craft fonts.
+    install_legacy_fonts(ctx);
 }
 
 /// Hands the runtime the app's input before a pass, as eframe's raw-input hook does: the command catalog, each
@@ -74,5 +76,15 @@ pub(crate) fn cjk_stand_in(ctx: &egui::Context) {
 /// framework's type roles (the chat panel and a live session's title bar). The craft fonts' fallbacks are replaced, so
 /// a test that draws scripts outside Inter should not use it.
 pub fn install_legacy_fonts(ctx: &egui::Context) {
-    crate::theme::install_legacy_fonts(ctx);
+    use egui::{FontData, FontFamily, FontInsert, FontPriority, InsertFontFamily};
+    for (name, bytes, family) in [
+        ("InterMedium", &include_bytes!("../../../assets/fonts/Inter-Medium.ttf")[..], "medium"),
+        ("InterSemiBold", &include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf")[..], "semibold"),
+    ] {
+        ctx.add_font(FontInsert::new(
+            name,
+            FontData::from_static(bytes),
+            vec![InsertFontFamily { family: FontFamily::Name(family.into()), priority: FontPriority::Highest }],
+        ));
+    }
 }
