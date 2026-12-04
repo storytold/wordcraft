@@ -16170,8 +16170,18 @@ fn nested_group_text_box_survives_mutating_session_commands() {
 #[cfg(unix)]
 #[test]
 fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
-    let dir = std::env::temp_dir().join(format!("wordcraft-export-source-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("wordcraft-export-source-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let temp = TempDir(path);
+    let dir = &temp.0;
     let original = dir.join("draft.docx");
     let mut s = Session::new(wordcraft_doc::Document::new());
     run(&mut s, "text.insert", json!({"text": "original"}));
@@ -16189,5 +16199,4 @@ fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
         assert_eq!(std::fs::read(path).unwrap(), saved);
     }
     assert!(s.dirty);
-    std::fs::remove_dir_all(dir).unwrap();
 }
