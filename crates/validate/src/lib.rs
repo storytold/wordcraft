@@ -7422,6 +7422,88 @@ mod budget_tests {
     }
 
     #[test]
+    fn nested_sdt_pending_fallback_withheld_candidates_do_not_starve_reportable_errors() {
+        let zip_doc = |body: &str| {
+            let xml =
+                format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}"><w:body>{body}</w:body></w:document>"#).into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", xml),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let withheld_pair = r#"<w:p xmlns:q="&unexpanded;"><q:sdt><w:sdtContent><w:sdt/></w:sdtContent></q:sdt></w:p>"#;
+        let block_warn = "<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt>";
+        let inline_err = "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>";
+        let cap_one = Limits { findings_per_rule: 1, ..Limits::default() };
+
+        // Core Finding 2 regression: sole leading mc:Fallback with two namespace-withheld
+        // candidates followed by a resolved run-level nested pair at cap=1 must report the
+        // Error and Fail, while also retaining the unresolved-namespace withholding note.
+        let withheld_then_error =
+            format!("<mc:AlternateContent><mc:Fallback>{withheld_pair}{withheld_pair}{inline_err}</mc:Fallback></mc:AlternateContent>");
+        let report = validate_bytes_limited(&zip_doc(&withheld_then_error), cap_one);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let sdt: Vec<_> = report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(sdt.len(), 1, "{sdt:?}");
+        assert_eq!((sdt[0].severity, sdt[0].evidence), (Severity::Error, Evidence::Observed));
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "withholding note must still be emitted when withheld candidates survive close: {:?}",
+            report.coverage_notes
+        );
+
+        // Withheld-only in sole leading mc:Fallback marks Incomplete with no SDT finding.
+        let withheld_only = format!("<mc:AlternateContent><mc:Fallback>{withheld_pair}{withheld_pair}</mc:Fallback></mc:AlternateContent>");
+        let withheld_report = validate_bytes_limited(&zip_doc(&withheld_only), cap_one);
+        assert_eq!(withheld_report.verdict, Verdict::Incomplete, "{withheld_report:?}");
+        assert!(!withheld_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{withheld_report:?}");
+        assert!(
+            withheld_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "{:?}",
+            withheld_report.coverage_notes
+        );
+
+        // Withholding must NOT be recorded at queue time: when a trailing Choice makes the
+        // leading Fallback's selection unresolved, close reports the MCE unresolved note rather
+        // than namespace withholding.
+        let leading_fallback_then_choice = format!(
+            r#"<mc:AlternateContent><mc:Fallback>{withheld_pair}{withheld_pair}</mc:Fallback><mc:Choice Requires="w"><w:p/></mc:Choice></mc:AlternateContent>"#
+        );
+        let mce_report = validate_bytes_limited(&zip_doc(&leading_fallback_then_choice), cap_one);
+        assert_eq!(mce_report.verdict, Verdict::Incomplete, "{mce_report:?}");
+        assert!(!mce_report.findings.iter().any(|f| f.rule == "STRUCT-SDT-NESTED"), "{mce_report:?}");
+        assert!(
+            mce_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("mc:AlternateContent")),
+            "{:?}",
+            mce_report.coverage_notes
+        );
+        assert!(
+            !mce_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "withheld state must not be recorded before close: {:?}",
+            mce_report.coverage_notes
+        );
+
+        // Combined: inside a sole leading mc:Fallback at cap=1, two block Warnings AND two
+        // withheld candidates before a run-level Error must still retain the Error and Fail.
+        let combined = format!(
+            "<mc:AlternateContent><mc:Fallback>{block_warn}{block_warn}{withheld_pair}{withheld_pair}{inline_err}</mc:Fallback></mc:AlternateContent>"
+        );
+        let combined_report = validate_bytes_limited(&zip_doc(&combined), cap_one);
+        assert_eq!(combined_report.verdict, Verdict::Fail, "{combined_report:?}");
+        let combined_sdt: Vec<_> = combined_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(combined_sdt.len(), 1, "{combined_sdt:?}");
+        assert_eq!((combined_sdt[0].severity, combined_sdt[0].evidence), (Severity::Error, Evidence::Observed));
+        assert!(
+            combined_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "{:?}",
+            combined_report.coverage_notes
+        );
+        assert_eq!(combined_report.coverage_notes.iter().filter(|n| n.starts_with("more than 1 STRUCT-SDT-NESTED")).count(), 1);
+    }
+
+    #[test]
     fn dml_coordinate_deferred_unselected_branch_warnings_preserve_observed_evidence_and_error_priority() {
         let wrap_doc = |body: &str| {
             format!(

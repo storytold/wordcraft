@@ -828,9 +828,16 @@ struct State {
     /// Deferred `STRUCT-SDT-NESTED` block-level warning messages collected in this part, bounded
     /// to one entry past the per-rule finding cap so Warnings cannot crowd out run-level Errors.
     sdt_nesting_warnings: Vec<String>,
-    /// Total deferred `STRUCT-SDT-NESTED` findings currently buffered across open leading-`mc:Fallback`
-    /// frames in `alt_stack`, capped at `findings_per_rule + 1`.
-    pending_sdt_total: usize,
+    /// Total deferred `STRUCT-SDT-NESTED` run-level Error candidates currently buffered across
+    /// open leading-`mc:Fallback` frames in `alt_stack`, capped at `findings_per_rule + 1`.
+    pending_sdt_errors_total: usize,
+    /// Total deferred `STRUCT-SDT-NESTED` block-level Warning candidates currently buffered across
+    /// open leading-`mc:Fallback` frames in `alt_stack`, capped at `findings_per_rule + 1`.
+    pending_sdt_warnings_total: usize,
+    /// Total deferred `STRUCT-SDT-NESTED` unresolved-namespace candidates with still-open outer
+    /// SDTs currently buffered across open leading-`mc:Fallback` frames in `alt_stack`, bounded by
+    /// `fact_cap`.
+    pending_sdt_withheld_total: usize,
     /// Total deferred repeating-section markers currently buffered across open leading-`mc:Fallback`
     /// frames in `alt_stack`, bounded by `fact_cap`.
     pending_repeating_total: usize,
@@ -1552,7 +1559,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1,type.Vec*2";
+        collections: "field.alt_stack*1,field.frames*1,type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1576,7 +1583,10 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             selection_unresolved: !is_mc,
             in_selected_branch: false,
             in_pending_fallback: false,
-            pending_sdt_findings: Vec::new(),
+            pending_sdt_errors: Vec::new(),
+            pending_sdt_warnings: Vec::new(),
+            pending_sdt_withheld: Vec::new(),
+            pending_sdt_withheld_closed: false,
             pending_repeating_markers: Vec::new(),
         });
         if !state.alt_noted {
@@ -1608,14 +1618,14 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*4,field.frames*9,field.pending_repeating_markers*3,field.pending_sdt_findings*5,type.Vec*1";
+        collections: "field.alt_stack*3,field.frames*7,field.pending_repeating_markers*3";
         scope: "leading mc:Fallback SDT nesting and repeating-section marker resolution at mc:AlternateContent close";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap; fact budget";
         fallback: "re-evaluate deferred repeating-section markers and buffered leading-Fallback SDT nesting candidates only when the AlternateContent closes with exactly one resolved Fallback, no Choice, no unresolved branch, no second resolved Fallback, and no direct-child entity reference with unexamined replacement markup (handing outward to the nearest pending outer block when nested); mark any open w:sdt whose properties contained an unresolved AlternateContent and otherwise withhold and mark Incomplete";
         package_loss: "independent";
     }
     state.alt_depth = state.alt_depth.saturating_sub(1);
-    let Some(closed) = state.alt_stack.pop() else {
+    let Some(mut closed) = state.alt_stack.pop() else {
         return;
     };
     if !sdt_scoped {
@@ -1634,7 +1644,7 @@ fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
 
     if !closed.pending_repeating_markers.is_empty() {
         state.pending_repeating_total = state.pending_repeating_total.saturating_sub(closed.pending_repeating_markers.len());
-        for marker in closed.pending_repeating_markers {
+        for marker in std::mem::take(&mut closed.pending_repeating_markers) {
             let Some(d_sdt) = state.frames.get(marker.sdt_idx).filter(|f| f.sdt_seq == marker.sdt_seq).map(|f| f.sdt_alt_depth) else {
                 continue;
             };
@@ -1656,49 +1666,74 @@ fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
         }
     }
 
-    if closed.pending_sdt_findings.is_empty() {
+    resolve_closed_pending_sdt(state, closed, sole_fallback_selected, part, acc);
+}
+
+/// Re-evaluate all deferred `STRUCT-SDT-NESTED` candidates from a closing `mc:AlternateContent`
+/// block: hand surviving candidates outward to the nearest pending outer block or emit them when
+/// the block closed as a sole leading `mc:Fallback`, and otherwise mark MCE selection unresolved
+/// if any non-repeating candidate was buffered.
+fn resolve_closed_pending_sdt(state: &mut State, closed: AltCtx, sole_fallback_selected: bool, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*2,field.frames*2,field.pending_sdt_errors*4,field.pending_sdt_warnings*4,field.pending_sdt_withheld*4";
+        scope: "closing mc:AlternateContent deferred SDT nesting candidate resolution";
+        loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap; fact budget";
+        fallback: "re-evaluate buffered errors, warnings, and withheld candidates at AlternateContent close without letting withheld candidates or warnings crowd out errors";
+        package_loss: "independent";
+    }
+    state.pending_sdt_errors_total = state.pending_sdt_errors_total.saturating_sub(closed.pending_sdt_errors.len());
+    state.pending_sdt_warnings_total = state.pending_sdt_warnings_total.saturating_sub(closed.pending_sdt_warnings.len());
+    state.pending_sdt_withheld_total = state.pending_sdt_withheld_total.saturating_sub(closed.pending_sdt_withheld.len());
+    if closed.pending_sdt_errors.is_empty()
+        && closed.pending_sdt_warnings.is_empty()
+        && closed.pending_sdt_withheld.is_empty()
+        && !closed.pending_sdt_withheld_closed
+    {
         return;
     }
-    let closed_len = closed.pending_sdt_findings.len();
-    state.pending_sdt_total = state.pending_sdt_total.saturating_sub(closed_len);
-    if sole_fallback_selected {
-        let mut live_findings = Vec::new();
-        for mut cand in closed.pending_sdt_findings {
-            if let Some(outer) = state.frames.get(cand.outer_sdt.0).filter(|f| f.sdt_seq == cand.outer_sdt.1) {
-                if outer.is_repeating_sdt {
-                    continue;
-                }
-                if outer.alt_unresolved_pr || cand.outer_alt_unresolved {
-                    state.sdt_nesting_alt_unresolved = true;
-                    continue;
-                }
-                if outer.unresolved_repeating_sdt {
-                    cand.kind = SdtNestingKind::UnresolvedNamespace;
-                }
-            } else if cand.outer_alt_unresolved {
+    if !sole_fallback_selected {
+        let any_unresolved = closed.pending_sdt_withheld_closed
+            || closed
+                .pending_sdt_errors
+                .iter()
+                .chain(closed.pending_sdt_warnings.iter())
+                .chain(closed.pending_sdt_withheld.iter())
+                .any(|cand| !state.frames.get(cand.outer_sdt.0).is_some_and(|f| f.sdt_seq == cand.outer_sdt.1 && f.is_repeating_sdt));
+        if any_unresolved {
+            state.sdt_nesting_alt_unresolved = true;
+        }
+        return;
+    }
+    let outer_pending_idx = state.alt_stack.iter().rposition(|ctx| ctx.in_pending_fallback);
+    if closed.pending_sdt_withheld_closed {
+        if let Some(outer_idx) = outer_pending_idx {
+            state.alt_stack[outer_idx].pending_sdt_withheld_closed = true;
+        } else {
+            emit_sdt_nesting(state, SdtNestingKind::UnresolvedNamespace, part, acc);
+        }
+    }
+    let all_candidates = closed.pending_sdt_errors.into_iter().chain(closed.pending_sdt_warnings).chain(closed.pending_sdt_withheld);
+    for mut cand in all_candidates {
+        if let Some(outer) = state.frames.get(cand.outer_sdt.0).filter(|f| f.sdt_seq == cand.outer_sdt.1) {
+            if outer.is_repeating_sdt {
+                continue;
+            }
+            if outer.alt_unresolved_pr || cand.outer_alt_unresolved {
                 state.sdt_nesting_alt_unresolved = true;
                 continue;
             }
-            live_findings.push(cand);
-        }
-        if live_findings.is_empty() {
-            return;
-        }
-        if let Some(outer) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback) {
-            state.pending_sdt_total = state.pending_sdt_total.saturating_add(live_findings.len());
-            outer.pending_sdt_findings.extend(live_findings);
-            return;
-        }
-        for cand in live_findings {
-            emit_sdt_nesting(state, cand.kind, part, acc);
-        }
-    } else {
-        let any_unresolved = closed
-            .pending_sdt_findings
-            .iter()
-            .any(|cand| !state.frames.get(cand.outer_sdt.0).is_some_and(|f| f.sdt_seq == cand.outer_sdt.1 && f.is_repeating_sdt));
-        if any_unresolved {
+            if outer.unresolved_repeating_sdt {
+                cand.kind = SdtNestingKind::UnresolvedNamespace;
+            }
+        } else if cand.outer_alt_unresolved {
             state.sdt_nesting_alt_unresolved = true;
+            continue;
+        }
+        if let Some(outer_idx) = outer_pending_idx {
+            queue_pending_sdt_candidate(state, outer_idx, cand, acc.limits.findings_per_rule);
+        } else {
+            emit_sdt_nesting(state, cand.kind, part, acc);
         }
     }
 }
@@ -1709,7 +1744,7 @@ fn exit_alt(state: &mut State, sdt_scoped: bool, part: &str, acc: &mut Acc) {
 fn flush_unclosed_pending_sdt(state: &mut State) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*3,field.frames*2,field.pending_repeating_markers*2,field.pending_sdt_findings*2";
+        collections: "field.alt_stack*3,field.frames*2,field.pending_repeating_markers*2,field.pending_sdt_errors*2,field.pending_sdt_warnings*2,field.pending_sdt_withheld*2";
         scope: "unclosed leading mc:Fallback SDT nesting findings at scan exit";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
         fallback: "when an intersecting or enclosing AlternateContent block does not close before scan exit, selection is unproven so withhold Error and mark Incomplete";
@@ -1740,8 +1775,14 @@ fn flush_unclosed_pending_sdt(state: &mut State) {
         if !ctx.pending_repeating_markers.is_empty() {
             state.pending_repeating_total = state.pending_repeating_total.saturating_sub(ctx.pending_repeating_markers.len());
         }
-        if !ctx.pending_sdt_findings.is_empty() {
-            state.pending_sdt_total = state.pending_sdt_total.saturating_sub(ctx.pending_sdt_findings.len());
+        let has_pending_sdt = !ctx.pending_sdt_errors.is_empty()
+            || !ctx.pending_sdt_warnings.is_empty()
+            || !ctx.pending_sdt_withheld.is_empty()
+            || ctx.pending_sdt_withheld_closed;
+        if has_pending_sdt {
+            state.pending_sdt_errors_total = state.pending_sdt_errors_total.saturating_sub(ctx.pending_sdt_errors.len());
+            state.pending_sdt_warnings_total = state.pending_sdt_warnings_total.saturating_sub(ctx.pending_sdt_warnings.len());
+            state.pending_sdt_withheld_total = state.pending_sdt_withheld_total.saturating_sub(ctx.pending_sdt_withheld.len());
             state.sdt_nesting_alt_unresolved = true;
         }
     }
@@ -2262,6 +2303,51 @@ fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &m
     }
 }
 
+/// Buffer one deferred `STRUCT-SDT-NESTED` candidate onto `state.alt_stack[ctx_idx]`, keeping
+/// run-level Errors, block-level Warnings, and unresolved-namespace withholdings in separate
+/// buckets so neither Warnings nor withheld candidates can consume Error slots.
+fn queue_pending_sdt_candidate(state: &mut State, ctx_idx: usize, candidate: PendingSdtCandidate, cap: usize) {
+    observation_contract! {
+        rules: "STRUCT-SDT-NESTED";
+        collections: "field.alt_stack*4,field.frames*1,field.pending_sdt_errors*1,field.pending_sdt_warnings*1,field.pending_sdt_withheld*2";
+        scope: "leading mc:Fallback deferred SDT nesting queues";
+        loss: "per-rule finding cap; fact budget";
+        fallback: "keep run-level errors, block-level warnings, and namespace withholdings separately bounded so withheld candidates and warnings never crowd out reportable errors";
+        package_loss: "independent";
+    }
+    match candidate.kind {
+        SdtNestingKind::InlineError => {
+            if state.pending_sdt_errors_total <= cap {
+                state.alt_stack[ctx_idx].pending_sdt_errors.push(candidate);
+                state.pending_sdt_errors_total = state.pending_sdt_errors_total.saturating_add(1);
+            }
+        }
+        SdtNestingKind::BlockWarning => {
+            if state.pending_sdt_warnings_total <= cap {
+                state.alt_stack[ctx_idx].pending_sdt_warnings.push(candidate);
+                state.pending_sdt_warnings_total = state.pending_sdt_warnings_total.saturating_add(1);
+            }
+        }
+        SdtNestingKind::UnresolvedNamespace => {
+            let outer_still_open_at_close =
+                state.frames.get(candidate.outer_sdt.0).is_some_and(|f| f.sdt_seq == candidate.outer_sdt.1 && f.sdt_alt_depth <= ctx_idx);
+            if !outer_still_open_at_close {
+                state.alt_stack[ctx_idx].pending_sdt_withheld_closed = true;
+                return;
+            }
+            let ctx = &mut state.alt_stack[ctx_idx];
+            if let Some(existing) = ctx.pending_sdt_withheld.iter_mut().find(|c| c.outer_sdt == candidate.outer_sdt) {
+                existing.outer_alt_unresolved |= candidate.outer_alt_unresolved;
+            } else if state.pending_sdt_withheld_total < state.fact_cap {
+                ctx.pending_sdt_withheld.push(candidate);
+                state.pending_sdt_withheld_total = state.pending_sdt_withheld_total.saturating_add(1);
+            } else {
+                ctx.pending_sdt_withheld_closed = true;
+            }
+        }
+    }
+}
+
 /// Resolve one `STRUCT-SDT-NESTED` candidate according to the LIVE enclosing `mc:AlternateContent`
 /// branch selection:
 /// - `Selected`: emit (`InlineError`, `BlockWarning`, or `UnresolvedNamespace` withholding).
@@ -2271,7 +2357,7 @@ fn emit_sdt_nesting(state: &mut State, kind: SdtNestingKind, part: &str, acc: &m
 fn resolve_sdt_nesting(state: &mut State, candidate: PendingSdtCandidate, branch_sel: AltBranchSelection, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*1,field.pending_sdt_findings*1";
+        collections: "field.alt_stack*1";
         scope: "enclosing mc:AlternateContent branch selection for SDT nesting";
         loss: "XML event/depth budget; per-rule finding cap";
         fallback: "emit when definitively selected, ignore when definitively unselected, withhold and mark Incomplete when selection is unresolved, or defer on a leading Fallback until AlternateContent close";
@@ -2285,11 +2371,8 @@ fn resolve_sdt_nesting(state: &mut State, candidate: PendingSdtCandidate, branch
             state.sdt_nesting_alt_unresolved = true;
         }
         AltBranchSelection::PendingLeadingFallback => {
-            if let Some(ctx) = state.alt_stack.iter_mut().rev().find(|ctx| ctx.in_pending_fallback) {
-                if state.pending_sdt_total <= acc.limits.findings_per_rule {
-                    ctx.pending_sdt_findings.push(candidate);
-                    state.pending_sdt_total = state.pending_sdt_total.saturating_add(1);
-                }
+            if let Some(ctx_idx) = state.alt_stack.iter().rposition(|ctx| ctx.in_pending_fallback) {
+                queue_pending_sdt_candidate(state, ctx_idx, candidate, acc.limits.findings_per_rule);
             } else {
                 state.sdt_nesting_alt_unresolved = true;
             }
@@ -3367,9 +3450,19 @@ struct AltCtx {
     in_selected_branch: bool,
     /// Whether the scanner is currently inside a leading `mc:Fallback` whose selection awaits close.
     in_pending_fallback: bool,
-    /// `STRUCT-SDT-NESTED` candidates captured while inside a leading `mc:Fallback`, deferred until
-    /// block close (or handed to the nearest pending outer block when nested).
-    pending_sdt_findings: Vec<PendingSdtCandidate>,
+    /// `STRUCT-SDT-NESTED` run-level Error candidates captured while inside a leading `mc:Fallback`,
+    /// deferred until block close (or handed to the nearest pending outer block when nested).
+    pending_sdt_errors: Vec<PendingSdtCandidate>,
+    /// `STRUCT-SDT-NESTED` block-level Warning candidates captured while inside a leading `mc:Fallback`,
+    /// deferred until block close (separate from Errors and withheld-namespace candidates).
+    pending_sdt_warnings: Vec<PendingSdtCandidate>,
+    /// `STRUCT-SDT-NESTED` unresolved-namespace candidates whose outer `w:sdt` opened outside this
+    /// `mc:AlternateContent` (so it is still open at block close and could still be discarded as a
+    /// repeating section), deduplicated per outer `w:sdt`.
+    pending_sdt_withheld: Vec<PendingSdtCandidate>,
+    /// Whether at least one unresolved-namespace `STRUCT-SDT-NESTED` candidate whose outer `w:sdt`
+    /// opened inside this `mc:AlternateContent` (already closed by block close) was deferred here.
+    pending_sdt_withheld_closed: bool,
     /// Repeating-section markers recorded on enclosing `w:sdt` frames while inside a leading
     /// `mc:Fallback` strictly nested inside those SDTs, re-evaluated when this block closes.
     pending_repeating_markers: Vec<PendingRepeatingMarker>,
