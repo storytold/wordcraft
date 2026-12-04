@@ -666,6 +666,10 @@ impl PreferencesModel for OptionsModel<'_> {
                 if self.app.autosave_block() != Some(crate::AutoSaveBlock::Browser) {
                     self.app.autosave = v;
                     self.app.session.autosave = v;
+                    // The Options row explicitly enables AutoSave for the active saved document.
+                    if v && self.app.saved_here() {
+                        self.app.autosave_choice = None;
+                    }
                 }
             }
             ("save.removePersonalInfo", Bool(v)) => self.run("file.privacyOptions", json!({"removePersonalInfo": v})),
