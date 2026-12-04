@@ -412,6 +412,28 @@ pub fn poll_events(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
+/// An update's load: a version that works clears what `unpack` set aside, and one that fails puts
+/// the version it replaced back, so a broken update never leaves the add-in gone (#8297).
+fn settle_update(dir: &std::path::Path, loaded: bool) {
+    let (Some(id), Some(root)) = (dir.file_name().map(|s| s.to_string_lossy().into_owned()), dir.parent()) else {
+        return;
+    };
+    let prefix = format!(".replaced-{id}-");
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for e in entries.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        if loaded {
+            let _ = std::fs::remove_dir_all(e.path());
+        } else {
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::rename(e.path(), dir);
+        }
+        return;
+    }
+}
+
 /// Picks up a finished download and loads the add-in (every frame; nothing to do most of them).
 pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
     let Some(rx) = &app.plugin_install.pending else { return };
@@ -434,6 +456,7 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
         Ok(Done::Unpacked(dir)) => {
             let outcome =
                 load_unpacked(app, &dir).map(|info| (info.get("id").and_then(Value::as_str).unwrap_or("").to_string(), loaded_message(&info)));
+            settle_update(&dir, outcome.is_ok());
             if let Ok((id, _)) = &outcome {
                 app.plugin_install.url.clear();
                 let id = id.clone();
@@ -444,7 +467,11 @@ pub fn poll_install(app: &mut WordApp, ctx: &egui::Context) {
         Ok(Done::Requirements(list)) => {
             let (mut done, mut failed, mut ids) = (Vec::new(), Vec::new(), Vec::new());
             for (id, r) in list {
-                match r.and_then(|(dir, release)| load_unpacked(app, &dir).map(|info| (info, release))) {
+                match r.and_then(|(dir, release)| {
+                    let out = load_unpacked(app, &dir).map(|info| (info, release));
+                    settle_update(&dir, out.is_ok());
+                    out
+                }) {
                     Ok((info, release)) => {
                         let name = info.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
                         let version = info.get("version").and_then(Value::as_str).unwrap_or("").to_string();

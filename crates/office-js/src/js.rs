@@ -781,9 +781,15 @@ rw!(Font, superscript, set_superscript, "superscript");
 /// queued; resolves with the batch's value.
 fn word_run(a: JsValue, b: JsValue) -> Promise {
     let batch = a.clone().dyn_into::<Function>().or_else(|_| b.dyn_into::<Function>());
+    // `Word.run(object, batch)` runs on the object's own context, so the callback's edits and its
+    // sync reach the same one; `Word.run(batch)` starts fresh (#8297).
+    let rc = if a.is_function() {
+        RequestContext::new()
+    } else {
+        Reflect::get(&a, &"context".into()).ok().and_then(|c| c.dyn_into::<RequestContext>().ok()).unwrap_or_else(RequestContext::new)
+    };
     future_to_promise(async move {
         let batch = batch.map_err(|_| js_error(&OfficeError::invalid("Word.run needs a function")))?;
-        let rc = RequestContext::new();
         let ctx = rc.p.ctx.clone();
         let mut value = batch.call1(&JsValue::UNDEFINED, &JsValue::from(rc))?;
         if let Ok(p) = value.clone().dyn_into::<Promise>() {

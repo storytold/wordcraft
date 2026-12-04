@@ -105,6 +105,8 @@ struct Ref {
     action: Option<usize>,
     id: Option<String>,
     nav: Option<Path>,
+    /// The sync that was to answer the id failed: the object names nothing (#8297).
+    failed: bool,
 }
 
 impl Ref {
@@ -124,6 +126,11 @@ pub struct Pending {
 
 #[derive(Default)]
 pub struct Ctx {
+    /// The stamp of the last `set` and of the last `load`, per property: an older load's answer
+    /// must not hide a write made while it was in flight (#8297).
+    set_at: std::collections::HashMap<(String, String), u64>,
+    loaded_at: std::collections::HashMap<(String, String), u64>,
+    stamp: u64,
     queue: Vec<Json>,
     loads: Vec<(usize, Path, Option<Named>)>,
     listings: Vec<(usize, Path, Named)>,
@@ -228,6 +235,9 @@ impl Ctx {
     /// property of the object it leads to; `items` and `items/text` load a collection's items
     /// (with `text` of each), named as `items` says; no properties loads the host's defaults.
     pub fn load(&mut self, path: &[Json], props: &[String], items_named: Option<Named>) -> Result<(), OfficeError> {
+        for p in props {
+            self.loaded_at.insert((key(path), p.clone()), self.stamp);
+        }
         let mut own = Vec::new();
         let mut items: Option<Vec<String>> = None;
         let mut nested: Vec<(Path, Vec<String>)> = Vec::new();
@@ -277,6 +287,8 @@ impl Ctx {
     /// Queues setting a property; the new value is known at once.
     pub fn set(&mut self, path: &[Json], prop: &str, value: Json) {
         self.push(json!({"op": "set", "path": path, "prop": prop, "value": value.clone()}));
+        self.stamp += 1;
+        self.set_at.insert((key(path), prop.to_string()), self.stamp);
         self.cache.entry(key(path)).or_default().insert(prop.to_string(), value);
     }
 
@@ -289,14 +301,14 @@ impl Ctx {
     /// `insertText`); the path naming the new object, before and after the sync.
     pub fn call_creating(&mut self, path: &[Json], method: &str, args: Vec<Json>, named: Named) -> Path {
         let i = self.push(json!({"op": "call", "path": path, "method": method, "args": args}));
-        self.refs.push(Ref { named, action: Some(i), id: None, nav: None });
+        self.refs.push(Ref { named, action: Some(i), id: None, nav: None, failed: false });
         named.path(json!({"ref": self.refs.len() - 1}))
     }
 
     /// The path naming the object the steps `nav` reach (`getSelection()`, `getNext()`), pinned
     /// by the first action that uses it.
     pub fn navigate(&mut self, nav: Path, named: Named) -> Path {
-        self.refs.push(Ref { named, action: None, id: None, nav: Some(nav) });
+        self.refs.push(Ref { named, action: None, id: None, nav: Some(nav), failed: false });
         named.path(json!({"ref": self.refs.len() - 1}))
     }
 
@@ -328,8 +340,17 @@ impl Ctx {
                 refs.push((r, i));
             }
         }
+        // An action naming a creation whose id is not back yet waits for it: sending it now would
+        // encode `getById("")`, which the host cannot resolve (#8297). A creation that failed is
+        // not waited for: it names nothing, which is what the caller sees.
+        let (ready, held) = std::mem::take(&mut self.queue).into_iter().partition(|a| {
+            !a.get("path").and_then(Json::as_array).is_some_and(|path| {
+                refs_in(path).any(|r| self.refs.get(r).is_some_and(|x| x.action.is_none() && x.id.is_none() && x.nav.is_none() && !x.failed))
+            })
+        });
+        self.queue = held;
         let pending = Pending { loads: std::mem::take(&mut self.loads), refs, listings: std::mem::take(&mut self.listings) };
-        (std::mem::take(&mut self.queue), pending)
+        (ready, pending)
     }
 
     fn keep_items(&mut self, path: &[Json], props: &Map<String, Json>, named: Option<Named>) {
@@ -343,13 +364,30 @@ impl Ctx {
                 }
             }
         }
-        self.cache.entry(key(path)).or_default().extend(props.clone());
+        let stale = |p: &str| {
+            let k = (key(path), p.to_string());
+            self.set_at.get(&k).is_some_and(|s| self.loaded_at.get(&k).is_some_and(|l| s > l))
+        };
+        let fresh: Map<String, Json> = props.iter().filter(|(p, _)| !stale(p)).map(|(p, v)| (p.clone(), v.clone())).collect();
+        self.cache.entry(key(path)).or_default().extend(fresh);
     }
 
     /// Reads a sync's answer: `{"results": [...]}` fills the loaded objects, the listings and the
     /// ids of the named ones; `{"error": …}` is the error the sync rejects with.
     pub fn apply(&mut self, pending: Pending, reply: &Json) -> Result<Json, OfficeError> {
-        let results = results(reply)?;
+        let results = match results(reply) {
+            Ok(r) => r,
+            Err(e) => {
+                // The batch was rejected whole: the objects it was to create name nothing, and
+                // nothing waits for them (#8297).
+                for (r, _) in &pending.refs {
+                    if let Some(x) = self.refs.get_mut(*r) {
+                        x.failed = true;
+                    }
+                }
+                return Err(e);
+            }
+        };
         for (r, i) in pending.refs {
             let Some(id) = results.get(i).and_then(|v| v.get("id")).and_then(id_string) else { continue };
             if let Some(x) = self.refs.get_mut(r) {

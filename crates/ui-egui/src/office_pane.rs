@@ -75,6 +75,8 @@ pub struct OfficePane {
     pub url: String,
     /// Identifies the page to the host: the add-in, and its pane id or page.
     pub key: String,
+    /// The document the page was opened for: its messages run against that one (#8297).
+    pub document: u64,
 }
 
 /// The add-ins' panes and function pages.
@@ -177,7 +179,13 @@ pub fn open(app: &mut WordApp, plugin: &str, title: &str, url: &str, pane: Optio
             app.office.current = i;
         }
         None => {
-            app.office.open.push(OfficePane { plugin: plugin.into(), title: title.into(), url: url.into(), key: k });
+            app.office.open.push(OfficePane {
+                plugin: plugin.into(),
+                title: title.into(),
+                url: url.into(),
+                key: k,
+                document: app.session.document_id(),
+            });
             app.office.current = app.office.open.len() - 1;
         }
     }
@@ -249,6 +257,12 @@ pub fn pump(app: &mut WordApp, now: f64) {
     let Some(host) = app.services.office.as_mut() else { return };
     let messages = host.take_messages();
     for (k, text) in messages {
+        // The page is one document's: after a window switch its messages must not run against
+        // whichever document is active now (#8297).
+        if app.office.open.iter().any(|p| p.key == k && p.document != app.session.document_id()) {
+            log::warn!("office pane {k}: a message for another document is dropped");
+            continue;
+        }
         let msg: Json = serde_json::from_str(&text).unwrap_or(Json::Null);
         if event(app, &k, &msg) {
             continue;

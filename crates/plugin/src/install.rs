@@ -247,7 +247,8 @@ pub fn unpack(zip_bytes: &[u8], root: &Path) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("{}: {e}", target.display()));
     }
-    let _ = std::fs::remove_dir_all(&old);
+    // The version it replaces stays beside it until the new one loads: `settle_update` clears it
+    // when the load worked and puts it back when it did not (#8297).
     Ok(target)
 }
 
