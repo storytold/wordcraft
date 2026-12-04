@@ -1245,3 +1245,15 @@ fn text_from_file_finish_pick_restores_the_captured_selection() {
     assert_eq!(body_text(&a), "", "a stale pick inserts nothing into the new document");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A script calling `insert.textFromFile` with no path keeps the engine's
+/// missing-path error and never opens a picker: only the user's menu launch
+/// (through `run`) asks for a file (#8843).
+#[test]
+fn text_from_file_without_a_path_errors_for_a_script() {
+    let (mut a, files) = async_app();
+    let error = a.execute("insert.textFromFile", json!({})).unwrap_err();
+    assert!(error.contains("`path` (string) is required"), "a script gets the missing-path error: {error}");
+    assert!(files.requests().is_empty(), "a script never opens the picker");
+    assert!(!a.file_dialog_open(), "no dialog is left open behind a script");
+}
