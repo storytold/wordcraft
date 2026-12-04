@@ -747,20 +747,86 @@ pub fn linear_to_latex(linear: &str) -> String {
     linear_to_latex_at(linear, 0)
 }
 
+/// Puts the atom that ends `o` in `\cmd{…}`, for a combining accent after it. Sub- and
+/// superscripts after the atom stay outside: `x_{i}` gives `\cmd{x}_{i}`.
 fn wrap_last_atom(o: &mut String, cmd: &str) {
-    if o.ends_with('}') {
-        if let Some(open) = o.rfind('{') {
-            let inner = o[open + 1..o.len() - 1].to_string();
-            o.truncate(open);
-            o.push_str(&format!("\\{cmd}{{{inner}}}"));
-            return;
+    let (start, end) = last_atom(o);
+    let atom = o.get(start..end).unwrap_or_default().to_string();
+    let scripts = o.get(end..).unwrap_or_default().to_string();
+    o.truncate(start);
+    o.push_str(&format!("\\{cmd}{{{atom}}}{scripts}"));
+}
+
+/// The byte range of the atom that ends `o`, before any `^{…}`/`_{…}` groups after it: a control
+/// word (`\alpha`, with the space that may end it), a command with its arguments
+/// (`\frac{a}{b}`, `\sqrt[3]{x}`), a braced group, or else the last character.
+fn last_atom(o: &str) -> (usize, usize) {
+    let mut end = o.len();
+    loop {
+        let s = o.get(..end).unwrap_or_default();
+        if let Some(word) = control_word_start(s.strip_suffix(' ').unwrap_or(s)) {
+            return (word, end);
+        }
+        let Some(open) = group_open(s) else {
+            return (s.char_indices().next_back().map_or(end, |(i, _)| i), end);
+        };
+        let before = s.get(..open).unwrap_or_default();
+        if before.ends_with('^') || before.ends_with('_') {
+            // A script: the accent goes on its base.
+            end = open - 1;
+            continue;
+        }
+        // The arguments of a command: back over its earlier groups and options to its name.
+        let mut first = open;
+        loop {
+            let b = s.get(..first).unwrap_or_default();
+            if let Some(g) = group_open(b) {
+                first = g;
+            } else if b.ends_with(']')
+                && let Some(g) = b.rfind('[')
+            {
+                first = g;
+            } else {
+                break;
+            }
+        }
+        return match control_word_start(s.get(..first).unwrap_or_default()) {
+            Some(word) => (word, end),
+            None => (open, end),
+        };
+    }
+}
+
+/// Where the control word that ends `s` (a `\` and letters) starts, if it ends in one.
+fn control_word_start(s: &str) -> Option<usize> {
+    let bs = s.rfind('\\')?;
+    let name = s.get(bs + 1..)?;
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())).then_some(bs)
+}
+
+/// Where the `{` that matches the `}` ending `s` is, if `s` ends in a braced group. Escaped
+/// braces (`\{`, `\}`) are text, not groups.
+fn group_open(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let escaped = |p: usize| p > 0 && bytes.get(p - 1) == Some(&b'\\');
+    let last = bytes.len().checked_sub(1)?;
+    if bytes.get(last) != Some(&b'}') || escaped(last) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for p in (0..=last).rev() {
+        match bytes.get(p) {
+            Some(b'}') if !escaped(p) => depth += 1,
+            Some(b'{') if !escaped(p) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(p);
+                }
+            }
+            _ => {}
         }
     }
-    if let Some(prev) = o.pop() {
-        o.push_str(&format!("\\{cmd}{{{prev}}}"));
-    } else {
-        o.push_str(&format!("\\{cmd}{{}}"));
-    }
+    None
 }
 
 fn linear_to_latex_at(linear: &str, depth: usize) -> String {
@@ -3161,6 +3227,13 @@ Caf\'e na\"ive \c{c}a \v{s}\'{e} and {\bfseries grouped bold} after.
             ("⊤ ⊥ • ⋆", r"\top \perp \bullet \star"),
             (r"\quad \qquad", r"\quad \qquad"),
         ] {
+            assert_eq!(linear_to_latex(linear), tex, "{linear}");
+        }
+    }
+
+    #[test]
+    fn accents_wrap_the_whole_atom() {
+        for (linear, tex) in [("α̂+β̄", r"\hat{\alpha}+\bar{\beta}"), ("x_(i)̂", r"\hat{x}_{i}")] {
             assert_eq!(linear_to_latex(linear), tex, "{linear}");
         }
     }
