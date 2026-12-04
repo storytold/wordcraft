@@ -209,7 +209,8 @@ fn target(s: &Session) -> Option<(Pos, Pos)> {
         return Some((a, b));
     }
     let p = s.doc.para_at(&a)?;
-    let is_w = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
+    // Word takes a typographic apostrophe (’) like `'` here (#6517).
+    let is_w = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’' | '_');
     let before = p.text.get(..a.off)?.chars().next_back();
     let after = p.text.get(a.off..)?.chars().next();
     if before.is_some_and(is_w) && after.is_some_and(is_w) {
@@ -351,6 +352,19 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
     out
 }
 
+/// Whether a toggle without a `value` turns its format on. A selection (including a selected
+/// text box or a non-empty column block, whose `sel` is non-collapsed) follows its first
+/// character in document order, as Word does: one that starts formatted loses the format, all of
+/// it (#6516). A collapsed caret (including an empty column block) requires the whole word to
+/// carry the format before toggling it off.
+fn turns_on(s: &Session, has: impl Fn(&ResolvedChar) -> bool) -> bool {
+    let chars = resolved(s);
+    if !s.sel.is_collapsed() {
+        return !chars.first().is_some_and(has);
+    }
+    !chars.iter().all(has)
+}
+
 /// Bold as drawn: a run marked complex script (`w:cs`) or right to left (`w:rtl`) shows its
 /// complex-script bold.
 fn shown_bold(r: &ResolvedChar) -> bool {
@@ -366,7 +380,7 @@ fn shown_italic(r: &ResolvedChar) -> bool {
 fn toggle(s: &mut Session, v: &Value, get: fn(&ResolvedChar) -> bool, set: fn(&mut CharProps, bool)) -> CmdResult {
     let on = match p::bool(v, "value") {
         Some(b) => b,
-        None => !resolved(s).iter().all(get),
+        None => turns_on(s, get),
     };
     apply(s, &|c| set(c, on))
 }
@@ -376,7 +390,7 @@ fn underline(s: &mut Session, v: &Value) -> CmdResult {
     let on = match (p::bool(v, "value"), style) {
         (Some(b), _) => b,
         (None, Some(_)) => true,
-        (None, None) => !resolved(s).iter().all(|r| r.underline != Underline::None),
+        (None, None) => turns_on(s, |r| r.underline != Underline::None),
     };
     let u = if on { style.unwrap_or(Underline::Single) } else { Underline::None };
     apply(s, &|c| c.underline = Some(u))
@@ -413,6 +427,7 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
         }
         if let Some(n) = &ea {
             c.font_ea = Some(n.clone());
+            c.font_ea_theme = None;
         }
     })
 }
