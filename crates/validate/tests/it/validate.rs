@@ -7933,3 +7933,192 @@ fn nested_sdt_withholds_when_a_required_namespace_is_unresolved() {
         assert!(report.coverage_notes.iter().any(|note| note.contains("STRUCT-SDT-NESTED")), "{report:?}");
     }
 }
+
+#[test]
+fn nested_sdt_withholds_when_properties_alternate_content_is_unresolved() {
+    let mut d = Doc::minimal();
+    let run = "<w:r><w:t>Sample</w:t></w:r>";
+
+    // Item 1 regression (Astra's counterexample + variants): outer pair in the open, inner or
+    // outer SDT properties intersecting an unresolved mc:AlternateContent must withhold Error
+    // and report Incomplete with a coverage note — never Error, never silent Pass.
+    for body in [
+        // Astra's counterexample: inner w:sdtPr carries an AlternateContent whose Choice Requires
+        // an unlisted namespace and whose Fallback holds w15:repeatingSectionItem.
+        format!(
+            r#"<w:p xmlns:w15="{W15_NS}" xmlns:x="urn:example:unknown"><w:sdt><w:sdtContent><w:sdt><w:sdtPr><mc:AlternateContent><mc:Choice Requires="x"><w:text/></mc:Choice><mc:Fallback><w15:repeatingSectionItem/></mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+        ),
+        // AlternateContent wrapping inner w:sdtPr (empty w:sdtPr in unresolved Choice must NOT
+        // prematurely flush on the inner SDT's saved Selected state before Fallback is seen).
+        format!(
+            r#"<w:p xmlns:w15="{W15_NS}" xmlns:x="urn:example:unknown"><w:sdt><w:sdtContent><w:sdt><mc:AlternateContent><mc:Choice Requires="x"><w:sdtPr/></mc:Choice><mc:Fallback><w:sdtPr><w15:repeatingSectionItem/></w:sdtPr></mc:Fallback></mc:AlternateContent><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+        ),
+        // Non-empty w:sdtPr closing inside unresolved Choice before Fallback carries the marker.
+        format!(
+            r#"<w:p xmlns:w15="{W15_NS}" xmlns:x="urn:example:unknown"><w:sdt><w:sdtContent><w:sdt><mc:AlternateContent><mc:Choice Requires="x"><w:sdtPr><w:text/></w:sdtPr></mc:Choice><mc:Fallback><w:sdtPr><w15:repeatingSectionItem/></w:sdtPr></mc:Fallback></mc:AlternateContent><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+        ),
+        // Unresolved AlternateContent inside inner w:sdtPr even without a repeatingSectionItem.
+        format!(
+            r#"<w:p xmlns:x="urn:example:unknown"><w:sdt><w:sdtContent><w:sdt><w:sdtPr><mc:AlternateContent><mc:Choice Requires="x"><w:text/></mc:Choice><mc:Fallback><w:text/></mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+        ),
+        // Unresolved AlternateContent inside outer w:sdtPr with repeatingSection in Fallback.
+        format!(
+            r#"<w:p xmlns:w15="{W15_NS}" xmlns:x="urn:example:unknown"><w:sdt><w:sdtPr><mc:AlternateContent><mc:Choice Requires="x"><w:text/></mc:Choice><mc:Fallback><w15:repeatingSection/></mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent><w:sdt><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+        ),
+    ] {
+        d.set_document(&body);
+        let report = validate(&d);
+        assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|note| note.contains("STRUCT-SDT-NESTED") && note.contains("mc:AlternateContent")), "{report:?}");
+    }
+
+    // Contrast controls: definitively resolved AlternateContent inside inner w:sdtPr.
+    // Selected Choice holds w15:repeatingSectionItem -> breaks chain, passes clean.
+    d.set_document(&format!(
+        r#"<w:p xmlns:w15="{W15_NS}"><w:sdt><w:sdtContent><w:sdt><w:sdtPr><mc:AlternateContent><mc:Choice Requires="w"><w15:repeatingSectionItem/></mc:Choice><mc:Fallback><w:text/></mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+    ));
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+
+    // Selected Choice has no marker; w15:repeatingSectionItem sits in unselected Fallback -> Error.
+    d.set_document(&format!(
+        r#"<w:p xmlns:w15="{W15_NS}"><w:sdt><w:sdtContent><w:sdt><w:sdtPr><mc:AlternateContent><mc:Choice Requires="w"><w:text/></mc:Choice><mc:Fallback><w15:repeatingSectionItem/></mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+    ));
+    assert_nested_sdt(&d, "word/document.xml");
+}
+
+#[test]
+fn nested_sdt_reresolves_repeating_section_markers_in_sole_fallback() {
+    let mut d = Doc::minimal();
+    let run = "<w:r><w:t>note 1</w:t></w:r>";
+
+    // Item 2 regression: the #5811 repeating-section fixture wrapped in a sole mc:Fallback
+    // AlternateContent must pass CLEAN (Pass, no SDT finding, no namespace coverage note).
+    let field = format!(r#"<w:sdt><w:sdtPr><w:alias w:val="note"/><w:id w:val="3"/><w:text/></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt>"#);
+    let item = format!(
+        r#"<w:sdt><w:sdtPr><w:alias w:val="item"/><w:id w:val="2"/><w15:repeatingSectionItem/></w:sdtPr><w:sdtContent><w:p>{field}</w:p></w:sdtContent></w:sdt>"#
+    );
+    let section = format!(
+        r#"<w:sdt xmlns:w15="{W15_NS}"><w:sdtPr><w:alias w:val="notes"/><w:id w:val="1"/><w15:repeatingSection/></w:sdtPr><w:sdtContent>{item}</w:sdtContent></w:sdt>"#
+    );
+    d.set_document(&format!(r#"<mc:AlternateContent><mc:Fallback>{section}</mc:Fallback></mc:AlternateContent>"#));
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(!report.coverage_notes.iter().any(|note| note.contains("unresolved namespace") || note.contains("STRUCT-SDT-NESTED")), "{report:?}");
+
+    // Repeating-section marker wrapped in a sole mc:Fallback inside inner w:sdtPr (or wrapping
+    // inner w:sdtPr) re-resolves as selected at AlternateContent close and passes CLEAN.
+    for body in [
+        format!(
+            r#"<w:p xmlns:w15="{W15_NS}"><w:sdt><w:sdtContent><w:sdt><w:sdtPr><mc:AlternateContent><mc:Fallback><w15:repeatingSectionItem/></mc:Fallback></mc:AlternateContent></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+        ),
+        format!(
+            r#"<w:p xmlns:w15="{W15_NS}"><w:sdt><w:sdtContent><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSectionItem/></w:sdtPr></mc:Fallback></mc:AlternateContent><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+        ),
+    ] {
+        d.set_document(&body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+        assert!(!report.coverage_notes.iter().any(|note| note.contains("unresolved namespace") || note.contains("STRUCT-SDT-NESTED")), "{report:?}");
+    }
+
+    // Leading Fallback with repeatingSectionItem followed by a Choice (malformed MCE -> unresolved)
+    // must NOT promote the marker to selected; outcome is Incomplete, no SDT Error.
+    d.set_document(&format!(
+        r#"<w:p xmlns:w15="{W15_NS}"><w:sdt><w:sdtContent><w:sdt><w:sdtPr><mc:AlternateContent><mc:Fallback><w15:repeatingSectionItem/></mc:Fallback><mc:Choice Requires="w"><w:text/></mc:Choice></mc:AlternateContent></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>"#
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    assert!(report.coverage_notes.iter().any(|note| note.contains("STRUCT-SDT-NESTED")), "{report:?}");
+}
+
+#[test]
+fn nested_sdt_ignores_orphan_header_and_checks_referenced_header() {
+    let pair = text_sdt(-8, &text_sdt(-7, "<w:r><w:t>Sample</w:t></w:r>"));
+    let hdr_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{W_NS}"><w:p>{pair}</w:p></w:hdr>"#);
+
+    // Item 3 regression (Astra's orphan-header counterexample): an orphan header part declared
+    // only via a [Content_Types].xml override with NO relationship targeting it must produce NO
+    // STRUCT-SDT-NESTED finding and NO Fail.
+    let mut d = Doc::minimal();
+    d.add_with_override("word/header_orphan.xml", CT_HEADER, hdr_xml.clone());
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+
+    // Positive contrast (probe P4): a referenced header part targeted by word/_rels/document.xml.rels
+    // carrying the same direct run-level nested SDT pair reports Error / Observed.
+    let mut d_ref = Doc::minimal();
+    d_ref.set_doc_rels(
+        r#"<Relationship Id="rH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+    );
+    d_ref.add_with_override("word/header1.xml", CT_HEADER, hdr_xml);
+    assert_nested_sdt(&d_ref, "word/header1.xml");
+}
+
+#[test]
+fn nested_sdt_mce_branch_state_does_not_alter_other_checks() {
+    // Blast-radius regression: SDT MCE branch-state handling must not alter non-SDT checks
+    // (PARAID-DUP / PARAID-VALUE and MATH-PLACEMENT) across selected, unselected, sole-Fallback,
+    // and unresolved mc:AlternateContent branches.
+    let mut d = Doc::minimal();
+
+    // 1. PARAID-DUP: same w14:paraId across selected Choice and unselected Fallback is excused.
+    d.set_document(&format!(
+        r#"<mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w"><w:p w14:paraId="12345678"/></mc:Choice><mc:Fallback><w:p w14:paraId="12345678"/></mc:Fallback></mc:AlternateContent>"#
+    ));
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(!has(&report, "PARAID-DUP"), "{report:?}");
+
+    // 2. PARAID-DUP: repeated w14:paraId inside the same branch fires identically across
+    //    selected Choice, unselected Fallback, sole Fallback, and unresolved Choice.
+    for body in [
+        format!(
+            r#"<mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w"><w:p w14:paraId="12345678"/><w:p w14:paraId="12345678"/></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#
+        ),
+        format!(
+            r#"<mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Choice Requires="w"><w:p/></mc:Choice><mc:Fallback><w:p w14:paraId="12345678"/><w:p w14:paraId="12345678"/></mc:Fallback></mc:AlternateContent>"#
+        ),
+        format!(
+            r#"<mc:AlternateContent xmlns:w14="{W14_NS}"><mc:Fallback><w:p w14:paraId="12345678"/><w:p w14:paraId="12345678"/></mc:Fallback></mc:AlternateContent>"#
+        ),
+        format!(
+            r#"<mc:AlternateContent xmlns:w14="{W14_NS}" xmlns:x="urn:example:unknown"><mc:Choice Requires="x"><w:p w14:paraId="12345678"/><w:p w14:paraId="12345678"/></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#
+        ),
+    ] {
+        d.set_document(&body);
+        let report = validate(&d);
+        assert_finding(&report, "PARAID-DUP", Some("word/document.xml"));
+        assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
+    }
+
+    // 3. MATH-PLACEMENT remains suppressed inside all mc:AlternateContent branches (selected,
+    //    unselected, sole Fallback, unresolved) and still fires outside AlternateContent.
+    for body in [
+        format!(
+            r#"<mc:AlternateContent xmlns:m="{M_NS}"><mc:Choice Requires="w"><m:oMath/></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#
+        ),
+        format!(
+            r#"<mc:AlternateContent xmlns:m="{M_NS}"><mc:Choice Requires="w"><w:p/></mc:Choice><mc:Fallback><m:oMath/></mc:Fallback></mc:AlternateContent>"#
+        ),
+        format!(r#"<mc:AlternateContent xmlns:m="{M_NS}"><mc:Fallback><m:oMath/></mc:Fallback></mc:AlternateContent>"#),
+        format!(
+            r#"<mc:AlternateContent xmlns:m="{M_NS}" xmlns:x="urn:example:unknown"><mc:Choice Requires="x"><m:oMath/></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#
+        ),
+    ] {
+        d.set_document(&body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(!has(&report, "MATH-PLACEMENT"), "{report:?}");
+    }
+    d.set_document(&format!(r#"<m:oMath xmlns:m="{M_NS}"/>"#));
+    let report = validate(&d);
+    assert_finding(&report, "MATH-PLACEMENT", Some("word/document.xml"));
+}
