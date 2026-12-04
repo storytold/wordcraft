@@ -2,16 +2,16 @@ use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layou
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect, late_floats,
-    place_late, place_objects, wrap_area,
+    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect,
+    late_floats, place_late, place_objects, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
-    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
-    ViewMode, outline, para,
+    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
+    outline, para,
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
@@ -279,7 +279,7 @@ struct Flow<'a> {
     excl_mark: usize,
     /// Where its automatic equation numbers start: each layout of it again counts from here.
     eq_start: u32,
-    float_rects: HashMap<usize, Rect>,
+    float_rects: HashMap<usize, AnchoredFloat>,
     pl: Arc<ParaLayout>,
     rel: Vec<para::Exclusion>,
     /// The page its fields were laid out for, and the width.
@@ -1047,8 +1047,10 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     let mut f = Flow::new(ctx, pb, p, (block, body_top));
     let spot = |pb: &PageBuilder| (pb.pages.len(), pb.col);
     let placed_at = spot(pb);
-    // A continuous section's top mid-page is not a page top, so the break still applies.
-    let broke_before = f.pl.rp.page_break_before && !f.fresh(pb) && !pb.web;
+    // A continuous section's top mid-page is not a page top, so the break still applies. A
+    // page-anchored frame is not content above the paragraph, so it does not make the break
+    // apply either: the frame's wrap area moves the text below or beside it (#8577).
+    let broke_before = f.pl.rp.page_break_before && !pb.at_page_top() && !pb.web;
     if broke_before {
         pb.new_page(block, body_top);
     }
@@ -1310,6 +1312,7 @@ mod tests {
     use wordcraft_doc::Pos;
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
+    use wordcraft_geom::Rect;
 
     #[test]
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {

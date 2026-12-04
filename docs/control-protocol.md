@@ -96,16 +96,17 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `engine.commands` | `search?` | every command: id, label, location, shortcut, params, enabled |
 | `document.inspect` | `text?`, `doc?` | blocks (text, style, runs, lists, tables), parts, sections, selection, pages |
 | `ui.inspect` | — | UI state, view, window size, page rects on screen, caret, the selected comment balloon (`balloon`), perf; `dialogs`: the open dialogs (`id`, `parent`, `key`, `fields`), the top one last; `windows`: the other windows as the drawn window sees them (`available`, `current`, `others`, `sideBySide`, `syncScroll`); `document`: the active document's id; `documents`: the open documents (`id`, `title`, `path`, `dirty`, `active`) |
-| `ui.click` | `x`, `y`, `button?` (`left`, `right`, `middle`), `count?`, `hold?`, modifiers; or the `id` or `label` of a `ui.accessTree` node | real pointer input at window coordinates; `hold: true` keeps the button down until `ui.release` |
+| `ui.click` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `button?` (`left`, `right`, `secondary`, `middle`), `count?`, `hold?`, modifiers; or the `id` or `label` of a `ui.accessTree` node (with optional `button?`: `left`, `right`, `secondary`) | real pointer input at the target point (`x`, `y` default to `0`, i.e. window top-left `(0, 0)` without `control`) or node; `hold: true` keeps the button down until `ui.release` |
 | `ui.clickText` | `page` (0-based), `x`, `y` (points from the page's top-left), `count?` | click inside a page; replies at once with `screen`, the window point it clicks (`[x, y]`), before the click is processed |
-| `ui.move` | `x`, `y`, modifiers | pointer move; with a button held (`ui.click` with `hold`), a drag you can screenshot halfway |
-| `ui.release` | `button?` or `key?`, `x?`, `y?` | lets go of what `hold` keeps down (with neither `button` nor `key`, everything, modifiers too). A drag is `ui.click` with `"hold": true`, then `ui.move`, then `ui.release` |
-| `ui.wheel` | `x`, `y`, `dy`, `dx?`, `unit?` (`points`, the default, or `lines`), modifiers | mouse-wheel or trackpad scroll at window coordinates (`dy` < 0 scrolls down) |
+| `ui.move` | `x`, `y`, `coordinates?`, `page?`, `rest?` (0–10 s), modifiers; or the `id` or `label` of a `ui.accessTree` node, `rest?`, modifiers | pointer move (to the point, or to the centre of the node's rect); `rest` waits that many seconds before replying; with a button held (`ui.click` with `hold`), a drag you can screenshot halfway |
+| `ui.drag` | `from`, `to` (each `{x?, y?, coordinates?, page?, control?}`), `button?` (`left`, `right`, `middle`), `steps?` (1–200, default 12), modifiers | one-request drag: presses at `from`, moves in even `steps` to `to`, and releases (`x`, `y` default to `0` in each point) |
+| `ui.release` | `button?` or `key?`, `x?`, `y?`, `coordinates?`, `page?`, `control?` | lets go of what `hold` keeps down (where the pointer is when `x`, `y` and `control` are omitted; with neither `button` nor `key`, everything, modifiers too). A drag you can pause or screenshot halfway is `ui.click` with `"hold": true`, then `ui.move`, then `ui.release` |
+| `ui.wheel` | `x?`, `y?`, `coordinates?`, `page?`, `control?`, `dy?`, `dx?`, `unit?` (`points`, the default, or `lines`), modifiers | mouse-wheel or trackpad scroll at the target point (`x`, `y` default to `0`, i.e. window top-left `(0, 0)` without `control`; `dy` < 0 scrolls down) |
 | `ui.key` | `key` (`B`, `Enter`, `Left`…), `hold?`, modifiers | key press through egui (shortcuts apply); `hold: true` keeps the key down until `ui.release` |
 | `ui.type` | `text` | typed text through egui |
 | `ui.ime` | `preedit` with `cursor?` (`[start, end]` in its characters), or `commit` | input-method composition: the text being composed, or the text it commits |
 | `ui.capsLock` | `on` (`true` or `false`; `null` returns it to the keyboard's own state) | Caps Lock for the input that follows |
-| `ui.drop` | `paths`, `hover_only?`, `x?`, `y?` | files dropped on the window there (where the pointer is without `x` and `y`), as from a file manager; `hover_only` only holds them over it |
+| `ui.drop` | `paths`, `hover_only?`, `x?`, `y?`, `coordinates?`, `page?`, `control?` | files dropped on the window there (where the pointer is without `x`, `y` and `control`), as from a file manager; `hover_only` only holds them over it |
 | `ui.screenshot` | `path?`, `region?` (`[x0, y0, x1, y1]` in points) | PNG of the window (or of `region`) in the root viewport: written to `path` (a `.png` file), or without one returned in the reply as `base64`, with `mime`, `width`, `height` and `pixels_per_point`. Capturing a secondary document window is not supported by the viewport renderer; select the root window with `view.switchWindows {"window": root}` first |
 | `ui.render` | `path?`, `page?` (1-based), `scale?`, `doc?` | PNG of a page, rendered by the engine: written to `path`, or without one returned as base64 `png` in the reply (never a fixed name in the shared temporary folder) |
 | `ui.parity` | — | feature-catalog parity |
@@ -115,10 +116,24 @@ let apps move windows, so there Arrange All and Side by Side only resize.
 | `ui.dialog.set` | `dialog` (an `id` from `ui.inspect`'s `dialogs`, or `"top"`), `field` and `value`, or `fields` (`[{"field", "value"}]`, all or none) | sets the dialog's fields |
 | `ui.dialog.confirm` | `dialog`, `choice?` (which button of a prompt) | answers OK, as the default button does |
 | `ui.dialog.cancel` | `dialog` | closes the dialog, as Escape does |
-| `ui.closeWindow` | — | the root window's close button: unsaved work brings up the Save prompt; the reply's `requested` says whether the close was asked for |
+| `ui.closeWindow` | `window?` | the close button of the window with that key (from `ui.inspect` → `windows`: `current`, `others[].id`), the active window by default: unsaved work brings up the Save prompt in that window; the reply's `requested` says whether the close was asked for (false while a Save prompt is already open: answer it first); errors "no document window is open" when only the windowless root remains |
 | `ui.clipboard` | `text?`, `html?`, `rtf?`, `png?` (base64) | puts those flavours on the clipboard; the reply's `offered` lists them |
 | `ui.replayAt` | `at` (0–1) | holds Ink Replay at that fraction of its length, while Ink Replay is on |
 | `app.quit` | `force?` | quits (see [Closing the document](#closing-the-document)) |
+| `ui.quit` | `force?` | quits through `engine.execute` or as a control method, with the same unsaved-work guard as `app.quit` (see [Closing the document](#closing-the-document)) |
+
+Pointer positions default to window points (`coordinates: "screen"`), with `x` and `y` each
+defaulting to `0` — so without `control` (or `id` / `label` on `ui.click`), omitting `x` and `y` on
+`ui.click`, `ui.wheel` or `ui.drag` (`from` / `to`) acts at `(0, 0)`, the window's top-left corner
+(or page `page`'s top-left under `coordinates: "document"`), rather than the current pointer
+position. By contrast, `ui.release` and `ui.drop` use the current pointer position when `x`, `y`
+and `control` are all omitted, and default a missing `x` or `y` to `0` when any of those fields is
+given. `coordinates: "document"` maps page points through the canvas with `page?` (0-based, default
+`0`). `control` (`{name, role?, within?, index?}`) places the pointer at the centre of the
+matching `ui.accessTree` control plus an optional `x`, `y` offset (default `0`), and excludes
+`coordinates`; `ui.click`, `ui.drag` (`from`/`to`), `ui.release`, `ui.wheel` and `ui.drop` resolve
+`control`, whereas `ui.move` requires `x` and `y` when no `id` or `label` is given (it allows
+`control` as a field name, though `x` and `y` still set the point).
 
 Modifiers are `shift`, `alt`, `command` (⌘ on macOS, Ctrl elsewhere) and `ctrl` (the Control key on macOS), each `true` or `false`.
 
@@ -197,8 +212,8 @@ Positions are `{"story": "body" | {"part": n}, "path": [block, row, cell, block,
 owns keyboard focus. Shortcuts, dialogs and document protection still apply. These methods do
 not activate the native window.
 
-`ui.click`, `ui.move`, `ui.release`, `ui.wheel`, `ui.key`, `ui.type`, `ui.ime`, `ui.capsLock`,
-`ui.drop` and `ui.focus` defer their successful replies (`"result": null`). The current app
+`ui.click`, `ui.move`, `ui.drag`, `ui.release`, `ui.wheel`, `ui.key`, `ui.type`, `ui.ime`,
+`ui.capsLock`, `ui.drop` and `ui.focus` defer their successful replies (`"result": null`). The current app
 can send a deferred reply during the final input pass, before the UI has applied that pass.
 `ui.clickText` replies at once with the window point it clicks (`"screen": [x, y]`), before
 the click is processed. `ui.type` sent after it is queued behind the click, but other requests,
@@ -215,7 +230,8 @@ discard unsaved work is **refused with an error** (the app keeps running and the
 save first (`file.save`), or pass `{"force": true}` to discard the changes and go ahead.
 
 `file.close` closes the shown document, so it is refused while that document has unsaved
-changes; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
+changes (`unsaved changes: pass save or force`); `{"save": true}` writes it first (a document with no
+file yet is an error, never a prompt) and then closes it; the bare form `{"method": "file.close", "params": {"force": true}}` (a method name that is a
 command id) is guarded the same way, and only a boolean `true` counts as `force`. A document
 without unsaved changes closes at once (#1268). Closing closes the document and its window, and
 the window focused before it becomes the active one. The last window stays open with no page,
@@ -238,9 +254,10 @@ a file, a save the browser's picker hasn't finished, or a comment still being ty
 `force`. The refusal and the Save Changes prompt ask about the same work, so they cannot
 disagree (#3274).
 
-`app.quit` closes every open document, so it is refused while any of them has unsaved changes:
-the app keeps running and the work stays. Save first, or pass `{"force": true}` to discard the
-changes and quit. Only a boolean `true` counts as `force`.
+`app.quit` (and `ui.quit` through `engine.execute` or as a control method) closes every open
+document, so it is refused while any of them has unsaved changes: the app keeps running and the
+work stays. Save first, or pass `{"force": true}` to discard the changes and quit. Only a
+boolean `true` counts as `force`.
 
 ### Native printing
 
