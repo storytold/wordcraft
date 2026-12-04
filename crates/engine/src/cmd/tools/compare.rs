@@ -660,12 +660,13 @@ enum HfStorySig {
 }
 
 /// Header/footer signature for an inline object: the cloned object with media keys canonicalized
-/// by byte content and text-box story IDs cleared, paired with full signatures of any referenced
-/// text-box stories in traversal order.
+/// by byte content and text-box story IDs cleared, paired with `(shape_idx, story_sig)` entries
+/// recording which visited shape in deterministic traversal order owns each referenced text-box
+/// story.
 #[derive(PartialEq)]
 struct HfObjSig {
     obj: Box<InlineObject>,
-    stories: Vec<HfStorySig>,
+    stories: Vec<(usize, HfStorySig)>,
 }
 
 #[derive(PartialEq)]
@@ -883,7 +884,8 @@ fn hash_hf_blocks<H: std::hash::Hasher>(h: &mut H, blocks: &[HfBlockSig]) {
                     collect_object_media(&obj_sig.obj, &mut media_keys);
                     media_keys.hash(h);
                     obj_sig.stories.len().hash(h);
-                    for story in &obj_sig.stories {
+                    for (shape_idx, story) in &obj_sig.stories {
+                        shape_idx.hash(h);
                         match story {
                             HfStorySig::Missing => 0u8.hash(h),
                             HfStorySig::Cycle(depth) => {
@@ -1034,16 +1036,21 @@ fn hf_para_runs_signature(p: &Paragraph, opts: &CompareOptions) -> Vec<(String, 
 }
 
 /// Extracts and clears all text-box story IDs inside `root` (including nested groups) in
-/// deterministic traversal order, and clears document-scoped drawing IDs (`extra.id`) on
-/// standalone shapes so identical header text boxes from different documents compare equal.
-fn take_object_story_ids(root: &mut InlineObject) -> Vec<u32> {
+/// deterministic traversal order, pairing each extracted story ID with the owning shape's
+/// traversal ordinal so moving a story between shapes in a group changes the signature, and
+/// clears document-scoped drawing IDs (`extra.id`) on standalone shapes so identical header text
+/// boxes from different documents compare equal.
+fn take_object_story_ids(root: &mut InlineObject) -> Vec<(usize, u32)> {
     let mut ids = Vec::new();
+    let mut shape_idx = 0usize;
     let mut todo = vec![(root, false)];
     while let Some((o, in_group)) = todo.pop() {
         match o {
             InlineObject::Shape { story, extra, .. } => {
+                let idx = shape_idx;
+                shape_idx = shape_idx.saturating_add(1);
                 if let Some(id) = story.take() {
-                    ids.push(id);
+                    ids.push((idx, id));
                 }
                 if !in_group {
                     extra.id = 0;
@@ -1098,7 +1105,10 @@ fn hf_obj_sig(
     let mut obj = o.clone();
     let story_ids = take_object_story_ids(&mut obj);
     remap_object_media(&mut obj, &mut |k| Some(media_interner.canonical_key(k, media_lookup)));
-    let stories = story_ids.into_iter().map(|id| hf_story_signature(parts, id, opts, media_interner, media_lookup, active_stories)).collect();
+    let stories = story_ids
+        .into_iter()
+        .map(|(shape_idx, id)| (shape_idx, hf_story_signature(parts, id, opts, media_interner, media_lookup, active_stories)))
+        .collect();
     HfObjSig { obj: Box::new(obj), stories }
 }
 

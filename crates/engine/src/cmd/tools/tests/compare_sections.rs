@@ -3024,3 +3024,146 @@ fn section_index_for_block_binary_search_handles_boundaries_and_10k_sections() {
         assert_eq!(sec_idx, expected, "block {block_idx} maps to section {expected}");
     }
 }
+
+/// Builds a paragraph containing a group of two shapes at distinct positions `(0, 0)` and
+/// `(200, 0)` with optional text-box stories `left_story` and `right_story`.
+fn grouped_two_shape_para(left_story: Option<u32>, right_story: Option<u32>) -> Arc<Block> {
+    let make_shape = |story: Option<u32>| wordcraft_doc::para::InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 100.0,
+        h: 40.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let group = wordcraft_doc::para::InlineObject::Group {
+        w: 300.0,
+        h: 40.0,
+        float: Default::default(),
+        ch_w: 300.0,
+        ch_h: 40.0,
+        children: vec![
+            wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: make_shape(left_story) },
+            wordcraft_doc::para::GroupChild { x: 200.0, y: 0.0, obj: make_shape(right_story) },
+        ],
+        canvas: None,
+    };
+    let mut p = Paragraph::new();
+    p.insert_object(0, group, &CharProps::default()).unwrap();
+    Arc::new(Block::Para(p))
+}
+
+/// Extracts `(left_story_text, right_story_text)` from the two-shape group in header `part_id`.
+fn grouped_header_story_texts(doc: &Document, part_id: u32) -> (Option<String>, Option<String>) {
+    let part = doc.parts.get(&part_id).expect("header part exists");
+    let group = part
+        .blocks
+        .iter()
+        .filter_map(|b| b.as_para())
+        .flat_map(|p| p.objects.iter())
+        .find(|o| matches!(o, wordcraft_doc::para::InlineObject::Group { .. }))
+        .expect("header contains group");
+    let wordcraft_doc::para::InlineObject::Group { children, .. } = group else { unreachable!() };
+    assert_eq!(children.len(), 2, "group retains two child shapes");
+    let text_of = |child: &wordcraft_doc::para::GroupChild| match &child.obj {
+        wordcraft_doc::para::InlineObject::Shape { story: Some(id), .. } => Some(live_part_text(doc, *id)),
+        wordcraft_doc::para::InlineObject::Shape { story: None, .. } => None,
+        other => panic!("unexpected group child: {other:?}"),
+    };
+    (text_of(&children[0]), text_of(&children[1]))
+}
+
+/// #6276 CR5 finding 1 (thread 4794573117): moving a text-box story from one shape in a header
+/// group to another shape at a different position must change the header signature so Compare
+/// adopts the revised header instead of reusing the deleted cover's header, while identical
+/// content on the same shape with a different raw story ID still reuses.
+#[test]
+fn header_group_shape_story_ownership_distinguishes_moved_story_and_reuses_same_shape() {
+    let tmp = TempTestDir::new("wc-cmp-6276-group-story-owner");
+
+    let mut base = Document::new();
+    let tb_left = base.add_part(PartKind::TextBox, vec![text_para("Banner")]);
+    let h_orig = base.add_part(PartKind::Header, vec![grouped_two_shape_para(Some(tb_left), None)]);
+    base.body = vec![
+        text_para("Cover"),
+        break_para(SectionProps { headers: HeaderSet { default: Some(h_orig), ..Default::default() }, ..Default::default() }),
+        text_para("Body"),
+    ];
+
+    // Case A: story moved from left shape to right shape in revised.
+    let mut rev_moved = Document::new();
+    let tb_right = rev_moved.add_part(PartKind::TextBox, vec![text_para("Banner")]);
+    let h_moved = rev_moved.add_part(PartKind::Header, vec![grouped_two_shape_para(None, Some(tb_right))]);
+    rev_moved.body = vec![text_para("Body")];
+    rev_moved.last_section.headers.default = Some(h_moved);
+
+    let sig_moved = compare::test_section_sig_stats(&base, &rev_moved, true);
+    assert!(sig_moved.direct_eq_matches_interned);
+    assert_ne!(
+        sig_moved.orig_eff_sigs[0][0], sig_moved.rev_eff_sigs[0][0],
+        "moving text-box story from left shape to right shape must produce distinct header signatures"
+    );
+
+    let (cmp_moved, rt_moved) = compare_and_roundtrip(&tmp, "group-moved", base.clone(), &rev_moved);
+    for (label, doc) in [("moved-mem", &cmp_moved), ("moved-rt", &rt_moved)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        let old_id = doc.sections()[0].1.headers.default.expect("cover keeps original header");
+        let new_id = doc.last_section.headers.default.expect("survivor adopts revised header");
+        assert_ne!(old_id, new_id, "{label}: moved story must not reuse deleted cover header");
+        assert_part_wholly_deleted(doc, old_id, label);
+    }
+
+    for (label, doc) in [("moved-acc-mem", cmp_moved.clone()), ("moved-acc-rt", rt_moved.clone())] {
+        let acc = resolve_and_roundtrip(&tmp, label, doc, true);
+        assert_no_dangling_or_orphaned_hf(&acc, label);
+        assert_eq!(acc.sections().len(), 1);
+        let hdr_id = acc.last_section.headers.default.expect("Accept All keeps revised header");
+        assert_eq!(grouped_header_story_texts(&acc, hdr_id), (None, Some("Banner".to_string())), "{label}: Accept All shows text in the right shape");
+    }
+
+    let rej_moved = resolve_and_roundtrip(&tmp, "moved-rej-rt", rt_moved, false);
+    assert_no_dangling_or_orphaned_hf(&rej_moved, "moved-rej-rt");
+    assert_eq!(rej_moved.sections().len(), 2);
+    assert_eq!(rej_moved.last_section.headers.default, None);
+    assert_eq!(
+        grouped_header_story_texts(&rej_moved, rej_moved.sections()[0].1.headers.default.unwrap()),
+        (Some("Banner".to_string()), None),
+        "Reject All restores text in the left shape"
+    );
+
+    // Case B: control — identical content on the SAME (left) shape with a different raw story ID
+    // must still reuse the deleted cover's header part.
+    let mut rev_same = Document::new();
+    let _pad_tb = rev_same.add_part(PartKind::TextBox, vec![text_para("Unused")]);
+    let tb_same = rev_same.add_part(PartKind::TextBox, vec![text_para("Banner")]);
+    assert_ne!(tb_left, tb_same, "distinct raw story IDs");
+    let h_same = rev_same.add_part(PartKind::Header, vec![grouped_two_shape_para(Some(tb_same), None)]);
+    rev_same.body = vec![text_para("Body")];
+    rev_same.last_section.headers.default = Some(h_same);
+
+    let sig_same = compare::test_section_sig_stats(&base, &rev_same, true);
+    assert!(sig_same.direct_eq_matches_interned);
+    assert_eq!(
+        sig_same.orig_eff_sigs[0][0], sig_same.rev_eff_sigs[0][0],
+        "identical story content on the same shape with a different raw story ID must sign equal"
+    );
+
+    let (cmp_same, rt_same) = compare_and_roundtrip(&tmp, "group-same", base, &rev_same);
+    for (label, doc) in [("same-mem", &cmp_same), ("same-rt", &rt_same)] {
+        assert_no_dangling_or_orphaned_hf(doc, label);
+        assert_eq!(doc.last_section.headers.default, None, "{label}: identical header reuses cover part");
+        let kept_id = doc.sections()[0].1.headers.default.expect("cover header stays live for reuse");
+        assert!(doc.parts.get(&kept_id).unwrap().blocks[0].as_para().unwrap().mark.del.is_none());
+    }
+    let acc_same = resolve_and_roundtrip(&tmp, "same-acc", rt_same, true);
+    assert_eq!(
+        grouped_header_story_texts(&acc_same, acc_same.last_section.headers.default.unwrap()),
+        (Some("Banner".to_string()), None),
+        "Accept All preserves left-shape story on reused header"
+    );
+}
