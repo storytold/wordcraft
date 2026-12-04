@@ -187,7 +187,7 @@ fn cmd_wasm() -> Result<(), String> {
         }
         run(t, &format!("cargo check --target wasm32-unknown-unknown --tests --keep-going -p {}", test_set.join(" -p ")))?;
     }
-    println!("\nwasm32-unknown-unknown check: ok ({} crates, {} test targets: {})", set.len(), test_set.len(), set.join(", "));
+    println!("\nwasm32-unknown-unknown check: ok ({} crates, {} test crates: {})", set.len(), test_set.len(), test_set.join(", "));
     Ok(())
 }
 
