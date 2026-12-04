@@ -283,6 +283,9 @@ impl Numbering {
 pub struct Counters {
     /// Per abstract list: current value per level (`None`: level not counted yet).
     state: HashMap<u32, [Option<u32>; 9]>,
+    /// Per abstract list: the value a level's next item takes when a start override set it and
+    /// it has not been counted since (an override of 0 starts at 0).
+    first: HashMap<u32, [Option<u32>; 9]>,
     /// Which nums have started (to apply start overrides once).
     seen: HashMap<u32, bool>,
 }
@@ -312,28 +315,32 @@ impl Counters {
             return None;
         }
         let st = self.state.entry(abs.id).or_insert([None; 9]);
+        let first = self.first.entry(abs.id).or_insert([None; 9]);
         if let std::collections::hash_map::Entry::Vacant(e) = self.seen.entry(num) {
             e.insert(true);
             for (l, start) in &n.start_overrides {
-                if let Some(slot) = st.get_mut(*l as usize) {
-                    *slot = Some(start.saturating_sub(1));
+                if let (Some(slot), Some(f)) = (st.get_mut(*l as usize), first.get_mut(*l as usize)) {
+                    *slot = None;
+                    *f = Some(*start);
                 }
             }
         }
         let v = match st[lv] {
-            None => def.start,
+            None => first[lv].take().unwrap_or(def.start),
             Some(prev) => prev.saturating_add(1),
         };
         st[lv] = Some(v);
         // Deeper levels restart, unless they never restart or only restart after a level above
         // this one (Word's lvlRestart).
-        for (d, slot) in st.iter_mut().enumerate().skip(lv + 1) {
+        for (d, (slot, f)) in st.iter_mut().zip(first.iter_mut()).enumerate().skip(lv + 1) {
             let restarts = level_def(d).is_none_or(|l| l.restart && l.restart_after.is_none_or(|k| lv < k as usize));
             if restarts {
                 *slot = None;
+                *f = None;
             }
         }
         let vals = *st;
+        let firsts = *first;
         if def.format == NumFormat::Bullet {
             return Some((def.text.clone(), def));
         }
@@ -346,7 +353,7 @@ impl Counters {
             {
                 chars.next();
                 let k = (d as usize) - 1;
-                let val = vals.get(k).copied().flatten().unwrap_or_else(|| level_def(k).map(|l| l.start).unwrap_or(1));
+                let val = vals.get(k).copied().flatten().or(firsts[k]).unwrap_or_else(|| level_def(k).map(|l| l.start).unwrap_or(1));
                 // Legal numbering (w:isLgl) shows every level in Arabic digits, whatever its own
                 // format (二 of a Chinese outline becomes 2 in "2.1").
                 let fmt = match level_def(k).map(|l| l.format).unwrap_or(NumFormat::Decimal) {
@@ -502,6 +509,18 @@ mod tests {
         assert_eq!(c.next_label(&n, id, 0).unwrap().0, "Item 0.");
         assert_eq!(c.next_label(&n, id, 0).unwrap().0, "Item 1.");
         assert_eq!(c.next_label(&n, id, 0).unwrap().0, "Item 2.");
+    }
+
+    #[test]
+    fn start_override_of_zero_starts_at_zero() {
+        let mut n = Numbering::default();
+        let id = n.add_list(ListKind::Numbered);
+        if let Some(num) = n.nums.iter_mut().find(|x| x.id == id) {
+            num.start_overrides = vec![(0, 0)];
+        }
+        let mut c = Counters::default();
+        let labels: Vec<String> = (0..3).map(|_| c.next_label(&n, id, 0).unwrap().0).collect();
+        assert_eq!(labels, ["0.", "1.", "2."]);
     }
 
     #[test]
