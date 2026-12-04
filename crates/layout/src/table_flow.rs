@@ -70,16 +70,34 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
     areas
 }
 
-/// The room a table in the text needs to start on a page: its repeated header rows and the least
-/// room its first row can start in (whole, or the part of it that splits off). A paragraph kept
-/// with the table goes over with it when that much is not left, as in Word.
-/// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
-/// page, so the paragraph keeps with them only.
-pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> f32 {
-    // A look ahead: list and equation numbers in the cells don't count yet.
-    let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+/// What a paragraph kept with table `t` needs of it on the page: `None` when [`place_table`] places
+/// it at its own position, taking no room in the text flow — a floating table that fits in `room`,
+/// the page body's height (`None` in Web layout, where every table is in the flow) — otherwise
+/// [`start_need`]. Lays the table out once.
+pub(crate) fn kept_table_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, room: Option<f32>) -> Option<f32> {
+    let tl = look_ahead(ctx, t, block, width);
+    match (room, t.props.float) {
+        (Some(room), Some(_)) if fits_floating(&tl, room) => None,
+        _ => Some(start_need(ctx, t, &tl)),
+    }
+}
+
+/// Table `t` laid out as a look ahead: list and equation numbers in its cells don't count yet, and
+/// linked boxes' chains it splits are split (and counted) again where it is placed.
+fn look_ahead(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32) -> table::TableLayout {
+    let (counters, eq_count, flowed) = (ctx.counters.clone(), ctx.eq_count, ctx.chains.flowed());
     let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
     (ctx.counters, ctx.eq_count) = (counters, eq_count);
+    ctx.chains.forget_since(&flowed);
+    tl
+}
+
+/// The room a table in the text, laid out as `tl`, needs to start on a page: its repeated header
+/// rows and the least room its first row can start in (whole, or the part of it that splits off).
+/// A paragraph kept with the table goes over with it when that much is not left, as in Word.
+/// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
+/// page, so the paragraph keeps with them only.
+fn start_need(ctx: &Ctx, t: &wordcraft_doc::Table, tl: &table::TableLayout) -> f32 {
     let headers = t.rows.iter().take_while(|r| r.props.header).count();
     let head: f32 = tl.rows.iter().take(headers).map(|r| r.height).sum();
     if headers > 0 && ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT {
@@ -104,18 +122,6 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
 /// page body's height. A taller one runs across pages in the text flow ([`place_table`]).
 fn fits_floating(tl: &table::TableLayout, room: f32) -> bool {
     tl.rows.iter().map(|r| r.height).sum::<f32>() <= room + 0.01
-}
-
-/// Whether [`place_table`] will place table `t` at its own position, taking no room in the text
-/// flow: a floating table that fits in `room`, the page body's height (`None` in Web layout, where
-/// every table is in the flow). A look ahead, as [`table_start_need`].
-pub(crate) fn placed_off_flow(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: usize, width: f32, room: Option<f32>) -> bool {
-    let (Some(room), Some(_)) = (room, t.props.float) else { return false };
-    let (counters, eq_count, flowed) = (ctx.counters.clone(), ctx.eq_count, ctx.chains.flowed());
-    let tl = table::layout_table(ctx, StoryRef::Body, t, &[block as u32], width, 1);
-    (ctx.counters, ctx.eq_count) = (counters, eq_count);
-    ctx.chains.forget_since(&flowed);
-    fits_floating(&tl, room)
 }
 
 fn row_keeps_next(row: &table::RowLayout) -> bool {

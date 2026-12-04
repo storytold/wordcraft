@@ -422,35 +422,44 @@ fn a_clipped_line_in_a_turned_box_is_drawn_once_turned_and_clipped() {
 }
 
 /// A paragraph kept with a floating table looks ahead at the table to see whether it takes room
-/// in the text flow. When that look ahead lays out a linked box's chain first, its list numbers
-/// still count once, where the table is placed: a list item after the table keeps its number.
+/// in the text flow, and what of it must start on the page. When that look ahead lays out a linked
+/// box's chain first, its list numbers still count once, where the table is placed: a list item
+/// after the table keeps its number, whether the table fits on a page or runs across pages in the
+/// text flow.
 #[test]
 fn a_linked_chain_in_a_floating_table_counts_its_list_numbers_once() {
     use wordcraft_doc::para::Anchor;
-    use wordcraft_doc::props::{NumRef, TableFloat};
+    use wordcraft_doc::props::{HeightRule, NumRef, TableFloat};
     crate::test_fonts();
-    let mut d = Document::from_text("Caption\nanchor\nafter\nitem");
-    let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
-    let a = text_box(&mut d, 1, "", 144.0, 48.0, TextBody::default());
-    let b = text_box(&mut d, 2, "", 144.0, 48.0, TextBody::default());
-    d.parts.get_mut(&a).unwrap().body.next = Some(b);
-    let mut item = Paragraph::with_text("boxed", Default::default());
-    item.props.numbering = Some(NumRef { num, level: 0 });
-    d.parts.get_mut(&a).unwrap().blocks = vec![para_block(item)];
-    d.format_paragraphs(&Pos::body(3, 0), &Pos::body(3, 0), &|p| p.numbering = Some(NumRef { num, level: 0 })).unwrap();
-    // The paragraph holding the chain's first box becomes the floating table's cell.
-    let anchor = d.body.remove(1);
-    let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
-    t.rows[0].cells[0].blocks = vec![anchor];
-    t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
-    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
-    let label = |d: &Document| {
-        lay(d).pages[0].items.iter().find_map(|it| match it {
-            Placed::Lines { story: StoryRef::Body, path, para, .. } if *path == Path::top(3) => para.label.as_ref().map(|x| x.text.clone()),
-            _ => None,
-        })
-    };
-    assert_eq!(label(&d).as_deref(), Some("2."), "the boxed item is 1.");
-    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.keep_next = Some(true)).unwrap();
-    assert_eq!(label(&d).as_deref(), Some("2."), "kept with the table, the boxed item still counts");
+    for rows in [1, 60] {
+        let mut d = Document::from_text("Caption\nanchor\nafter\nitem");
+        let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+        let a = text_box(&mut d, 1, "", 144.0, 48.0, TextBody::default());
+        let b = text_box(&mut d, 2, "", 144.0, 48.0, TextBody::default());
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let mut item = Paragraph::with_text("boxed", Default::default());
+        item.props.numbering = Some(NumRef { num, level: 0 });
+        d.parts.get_mut(&a).unwrap().blocks = vec![para_block(item)];
+        d.format_paragraphs(&Pos::body(3, 0), &Pos::body(3, 0), &|p| p.numbering = Some(NumRef { num, level: 0 })).unwrap();
+        // The paragraph holding the chain's first box becomes the floating table's first cell; with
+        // 60 rows the table is taller than the page.
+        let anchor = d.body.remove(1);
+        let mut t = wordcraft_doc::Table::new(rows, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![anchor];
+        for row in t.rows.iter_mut().skip(1) {
+            row.props.height = Some(24.0);
+            row.props.height_rule = HeightRule::Exact;
+        }
+        t.props.float = Some(TableFloat { h_rel: Anchor::Margin, v_rel: Anchor::Paragraph, ..Default::default() });
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let label = |d: &Document| {
+            lay(d).pages.iter().flat_map(|p| &p.items).find_map(|it| match it {
+                Placed::Lines { story: StoryRef::Body, path, para, .. } if *path == Path::top(3) => para.label.as_ref().map(|x| x.text.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(label(&d).as_deref(), Some("2."), "{rows} rows: the boxed item is 1.");
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.keep_next = Some(true)).unwrap();
+        assert_eq!(label(&d).as_deref(), Some("2."), "{rows} rows: kept with the table, the boxed item still counts");
+    }
 }
