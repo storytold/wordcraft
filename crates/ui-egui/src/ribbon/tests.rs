@@ -1643,4 +1643,17 @@ fn a_size_typed_in_the_font_size_box_formats_the_selection() {
     crate::test_harness::frames(&mut h, 3);
     let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
     assert_eq!(st.get("size").and_then(Value::as_f64), Some(15.0));
+/// Insert › Text › Object is a menu whose entry is Text from File: clicking it
+/// asks for a document (no path, so the engine asks the front end for a file)
+/// and, with no host picker answer in this harness, leaves the document untouched.
+#[test]
+fn object_menu_offers_text_from_file() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Hello world")), crate::Services::default());
+    let mut h = tab_harness(app, "Insert");
+    click_button(&mut h, "Object");
+    assert!(h.query_all(menu_row("Text from File")).next().is_some(), "Object's menu offers Text from File");
+    let before = h.state().session.sel.clone();
+    click_row(&mut h, "Text from File");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello world", "no picker, no insertion");
+    assert_eq!(h.state().session.sel, before, "no picker, the selection is untouched");
 }
