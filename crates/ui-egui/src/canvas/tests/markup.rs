@@ -46,6 +46,20 @@ fn click_at(h: &mut H, at: Pos2) {
     steps(h, 3);
 }
 
+/// A primary double click at `at`: two clicks a few frames apart, inside egui's double click delay.
+fn double_click_at(h: &mut H, at: Pos2) {
+    // Let the click before it age out, or the pair would count as a triple click.
+    steps(h, 40);
+    h.event(egui::Event::PointerMoved(at));
+    for _ in 0..2 {
+        h.event(button(at, egui::PointerButton::Primary, true));
+        h.app_frame();
+        h.event(button(at, egui::PointerButton::Primary, false));
+        h.app_frame();
+    }
+    steps(h, 3);
+}
+
 /// A primary drag from `from` to `to` in six moves.
 fn drag_between(h: &mut H, from: Pos2, to: Pos2) {
     h.event(egui::Event::PointerMoved(from));
@@ -195,7 +209,7 @@ fn ruler_tab_stops_are_set_moved_and_cleared_with_the_pointer() {
     let step = 4.5_f32;
     let near = |stops: &[(f32, TabAlign)], want: f32| stops.len() == 1 && stops[0].1 == TabAlign::Center && (stops[0].0 - want).abs() <= step;
     // Lets the double-click time pass before the next press.
-    let settle = |h: &mut H| steps(h, 30);
+    let settle = |h: &mut H| steps(h, 40);
     let stops = |h: &H| {
         let s = &h.state().session;
         let para = s.doc.para_at(&s.sel.focus).expect("a paragraph");
@@ -253,19 +267,27 @@ fn comment_harness() -> (H, u32) {
     a.run("select.text", json!({"text": "text"})).unwrap();
     let id = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
     a.run("view.commentsPane", json!({"value": false})).unwrap();
-    (window(a), id)
+    (window_dt(a, Some(1.0 / 60.0)), id)
 }
 
-/// Click comment `id`'s balloon (from no selected balloon): the card is selected and its own
-/// edit has the keyboard in its field.
+/// Click comment `id`'s balloon (from no selected balloon): the card is selected with no edit open (as in Word), then
+/// a double click opens its message for editing, and takes the keyboard in its field.
 fn click_balloon(h: &mut H, id: u32) {
-    h.state_mut().canvas.comments.selected = craft::behavior::Selection::default();
-    steps(h, 2);
-    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
-    click_at(h, card.left_top() + vec2(30.0, 8.0));
-    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
-    // The selected card opens its own edit, a framework text field, which takes the keyboard by a click in it
-    // (none opens where comments can't change).
+    select_balloon_card(h, id);
+    open_edit(h, id);
+}
+
+/// Double-clicks comment `id`'s card to open message 0 for editing, unless a draft is already open (a refused one
+/// is kept), and clicks into its field. Nothing opens where comments can't change.
+fn open_edit(h: &mut H, id: u32) {
+    if crate::app::command_board::command_enabled(h.state(), "review.editComment") {
+        if h.state().canvas.comments.editing.is_none() {
+            let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+            double_click_at(h, card.left_top() + vec2(30.0, 8.0));
+            assert!(h.state().canvas.comments.editing.is_some(), "a double click on the card opens its edit");
+        }
+        steps(h, 2);
+    }
     use egui::accesskit::Role;
     let field = h
         .query_by_role_and_label(Role::MultilineTextInput, "Edit")
@@ -275,6 +297,15 @@ fn click_balloon(h: &mut H, id: u32) {
         click_at(h, at);
         assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the card stays selected");
     }
+}
+
+/// Clicks comment `id`'s card (from no selected balloon): it is selected with no edit open, so Reply shows.
+fn select_balloon_card(h: &mut H, id: u32) {
+    h.state_mut().canvas.comments.selected = craft::behavior::Selection::default();
+    steps(h, 2);
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    click_at(h, card.left_top() + vec2(30.0, 8.0));
+    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the click selected the balloon");
 }
 
 /// Types `text` into the field that has the keyboard.
@@ -327,7 +358,7 @@ fn an_empty_comment_balloon_deletes() {
         }
         let id = a.run("review.newComment", json!({})).unwrap()["id"].as_u64().unwrap() as u32;
         a.run("view.commentsPane", json!({"value": false})).unwrap();
-        let mut h = window(a);
+        let mut h = window_dt(a, Some(1.0 / 60.0));
         click_balloon(&mut h, id);
         let resolve = h.get_by_label("Resolve").rect().center();
         click_at(&mut h, resolve);
@@ -382,7 +413,7 @@ fn a_refused_comment_edit_keeps_the_draft() {
 #[test]
 fn replying_to_a_comment_from_its_balloon_posts_the_reply() {
     let (mut h, id) = comment_harness();
-    click_balloon(&mut h, id);
+    select_balloon_card(&mut h, id);
     h.get_by_label("Reply").click();
     steps(&mut h, 3);
     type_in(&mut h, "A reply");

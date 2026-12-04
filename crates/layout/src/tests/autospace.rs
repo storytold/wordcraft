@@ -161,6 +161,44 @@ fn an_east_asian_font_without_ideographs_turns_it_off() {
     assert_eq!(gaps(&d), [0.0, q, 0.0, after(&d, 7), q, after(&d, 11), 0.0], "a font that isn't installed");
 }
 
+/// A `w:eastAsiaTheme` slot on a style or run takes precedence over an inherited named East Asian
+/// font (`w:eastAsia`) without ideographs: Word draws the ideographs in the theme face instead, so
+/// it still keeps the automatic space unless the theme slot itself names an installed font without
+/// ideographs. Conversely, a named `w:eastAsia` on a run replaces an inherited theme slot.
+#[test]
+fn east_asian_theme_slot_overrides_inherited_named_font() {
+    crate::test_fonts();
+    use wordcraft_doc::props::ThemeFont;
+
+    // Base default names an installed font without ideographs (`Source Serif 4`).
+    // A style or run setting `minorEastAsia` overrides it: with no non-CJK `a:ea` face, spaces stay.
+    let mut d = Document::from_text("法院94年A字");
+    Arc::make_mut(&mut d.styles).default_chr.font_ea = Some("Source Serif 4".to_string());
+    let len = para0(&mut d).text.len();
+    para0(&mut d).format(0, len, &|c: &mut CharProps| c.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    let q = quarter(&d);
+    assert_eq!(gaps(&d), [0.0, q, 0.0, after(&d, 7), q, after(&d, 11), 0.0], "theme slot overrides inherited font_ea");
+
+    // When the theme's `a:ea` face (in `wordcraft:theme.fonts`) itself is an installed font without
+    // ideographs, the space is suppressed.
+    let mut themed_no_cjk = d.clone();
+    themed_no_cjk.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\tSource Serif 4\n".to_vec()));
+    assert!(gaps(&themed_no_cjk).iter().all(|g| *g == 0.0), "theme a:ea without ideographs: {:?}", gaps(&themed_no_cjk));
+
+    // A Latin theme slot (`minorHAnsi`) resolves to `settings.minor_font`: if installed and lacking
+    // ideographs, it also suppresses the space.
+    let mut latin_slot = d.clone();
+    latin_slot.settings.minor_font = "Source Serif 4".to_string();
+    para0(&mut latin_slot).format(0, len, &|c: &mut CharProps| c.font_ea_theme = Some(ThemeFont::MinorHAnsi)).unwrap();
+    assert!(gaps(&latin_slot).iter().all(|g| *g == 0.0), "Latin theme slot without ideographs: {:?}", gaps(&latin_slot));
+
+    // A named `w:eastAsia` without `w:eastAsiaTheme` on a run overrides an inherited theme slot.
+    let mut overridden = Document::from_text("法院94年A字");
+    Arc::make_mut(&mut overridden.styles).default_chr.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+    para0(&mut overridden).format(0, len, &|c: &mut CharProps| c.font_ea = Some("Source Serif 4".to_string())).unwrap();
+    assert!(gaps(&overridden).iter().all(|g| *g == 0.0), "named font_ea overrides inherited theme slot: {:?}", gaps(&overridden));
+}
+
 #[test]
 fn a_field_result_is_classed_by_the_text_it_shows() {
     crate::test_fonts();
