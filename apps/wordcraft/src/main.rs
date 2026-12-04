@@ -152,6 +152,21 @@ impl eframe::App for App {
     }
 }
 
+/// Files dropped on a document window. eframe hands `raw_input_hook` only the root's and deferred
+/// viewports' input, and document windows are immediate viewports (every one under the windowless
+/// root), so their drops come through this hook. It runs first and takes the batch, so nothing reads
+/// it twice.
+struct ChildDrops(IntakeSender);
+
+impl eframe::ViewportHooks for ChildDrops {
+    fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
+            self.0.dropped(dropped_files(raw));
+            raw.dropped_files.clear();
+        }
+    }
+}
+
 /// The files dropped in this frame's input, as the intake carries them: a file with a path by its
 /// path, a file without one by its bytes.
 fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
@@ -716,6 +731,7 @@ fn main() -> eframe::Result {
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
     let drops = intake.sender();
+    options.viewport_hooks = Some(Arc::new(ChildDrops(drops.clone())));
     #[cfg(target_os = "macos")]
     let _apple_events = craft::platform::open::apple_events::install(sender);
     #[cfg(not(target_os = "macos"))]
