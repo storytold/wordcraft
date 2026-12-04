@@ -7695,6 +7695,15 @@ fn assert_nested_sdt(d: &Doc, part: &str) {
     assert_eq!(report.findings.len(), 1, "{report:?}");
 }
 
+/// Assert the EXPEDIENT INTERIM `Warning` / `MsDocumented` grade for direct block-level SDT nesting.
+fn assert_nested_sdt_block_warning(d: &Doc, part: &str) {
+    let report = validate(d);
+    let finding = assert_finding(&report, "STRUCT-SDT-NESTED", Some(part));
+    assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::MsDocumented));
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert_eq!(report.findings.len(), 1, "{report:?}");
+}
+
 /// Make an original plain-text control, with a negative ID to cover the measured near-miss.
 fn text_sdt(id: i32, content: &str) -> String {
     format!(r#"<w:sdt><w:sdtPr><w:id w:val="{id}"/><w:text/></w:sdtPr><w:sdtContent>{content}</w:sdtContent></w:sdt>"#)
@@ -7724,16 +7733,64 @@ fn nested_sdt_rejects_run_content_and_accepts_cured_variants() {
 }
 
 #[test]
-fn nested_sdt_rejects_block_row_and_cell_content() {
+fn nested_sdt_warns_on_direct_block_row_cell_and_glossary_nesting() {
+    // EXPEDIENT INTERIM (measurement owed): direct block-level nesting warns at MsDocumented.
     let mut d = Doc::minimal();
     for body in [
-        "<w:sdt><w:sdtContent><w:p><w:sdt/></w:p></w:sdtContent></w:sdt>",
+        "<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt>",
         "<w:tbl><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:tr><w:tc><w:p/></w:tc></w:tr></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:tbl>",
         "<w:tbl><w:tr><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:tc><w:p/></w:tc></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:tr></w:tbl>",
+        "<w:tbl><w:tr><w:tc><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:tc></w:tr></w:tbl>",
+        "<w:p><w:r><w:txbxContent><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:txbxContent></w:r></w:p>",
     ] {
         d.set_document(body);
-        assert_nested_sdt(&d, "word/document.xml");
+        assert_nested_sdt_block_warning(&d, "word/document.xml");
     }
+}
+
+#[test]
+fn nested_sdt_allows_indirect_ancestry_and_repeating_sections() {
+    let run = "<w:r><w:t>note 1</w:t></w:r>";
+    let mut d = Doc::minimal();
+    // Indirect ancestry through paragraphs, tables, text boxes, or hyperlinks produces no finding.
+    for body in [
+        "<w:sdt><w:sdtContent><w:p><w:sdt/></w:p></w:sdtContent></w:sdt>",
+        "<w:sdt><w:sdtContent><w:tbl><w:tr><w:tc><w:p><w:sdt/></w:p></w:tc></w:tr></w:tbl></w:sdtContent></w:sdt>",
+        "<w:p><w:sdt><w:sdtContent><w:r><w:txbxContent><w:p><w:sdt/></w:p></w:txbxContent></w:r></w:sdtContent></w:sdt></w:p>",
+        "<w:p><w:sdt><w:sdtContent><w:hyperlink><w:sdt/></w:hyperlink></w:sdtContent></w:sdt></w:p>",
+    ] {
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    // Counter-case (#5811 parity record, modelled on crates/docx/tests/it/nested_block_controls.rs):
+    // w15:repeatingSection directly owning w15:repeatingSectionItem owning a paragraph with an
+    // inline text control must produce no STRUCT-SDT-NESTED finding.
+    let field = format!(r#"<w:sdt><w:sdtPr><w:alias w:val="note"/><w:id w:val="3"/><w:text/></w:sdtPr><w:sdtContent>{run}</w:sdtContent></w:sdt>"#);
+    let item = format!(
+        r#"<w:sdt><w:sdtPr><w:alias w:val="item"/><w:id w:val="2"/><w15:repeatingSectionItem/></w:sdtPr><w:sdtContent><w:p>{field}</w:p></w:sdtContent></w:sdt>"#
+    );
+    let section = format!(
+        r#"<w:sdt xmlns:w15="{W15_NS}"><w:sdtPr><w:alias w:val="notes"/><w:id w:val="1"/><w15:repeatingSection/></w:sdtPr><w:sdtContent>{item}</w:sdtContent></w:sdt>"#
+    );
+    d.set_document(&format!("<w:p><w:r><w:t>Notes</w:t></w:r></w:p>{section}<w:p><w:r><w:t>End</w:t></w:r></w:p>"));
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(report.checks_run.contains(&"STRUCT-SDT-NESTED"), "{report:?}");
+
+    // A direct run-level nested pair inside a repeating section's paragraph still Errors.
+    let bad_field = text_sdt(-8, &text_sdt(-7, run));
+    let bad_item = format!(
+        r#"<w:sdt><w:sdtPr><w:alias w:val="item"/><w:id w:val="2"/><w15:repeatingSectionItem/></w:sdtPr><w:sdtContent><w:p>{bad_field}</w:p></w:sdtContent></w:sdt>"#
+    );
+    let bad_section = format!(
+        r#"<w:sdt xmlns:w15="{W15_NS}"><w:sdtPr><w:alias w:val="notes"/><w:id w:val="1"/><w15:repeatingSection/></w:sdtPr><w:sdtContent>{bad_item}</w:sdtContent></w:sdt>"#
+    );
+    d.set_document(&bad_section);
+    assert_nested_sdt(&d, "word/document.xml");
 }
 
 #[test]
@@ -7754,8 +7811,91 @@ fn nested_sdt_keeps_glossary_placeholder_clean_and_checks_glossary_content() {
     assert!(report.findings.is_empty(), "{report:?}");
     assert_eq!(report.checks_run.iter().filter(|&&rule| rule == "STRUCT-SDT-NESTED").count(), 1);
 
+    // Direct run-level nesting inside a glossary paragraph Errors.
     d.set("word/glossary.xml", glossary("<w:p><w:sdt><w:sdtContent><w:sdt/></w:sdtContent></w:sdt></w:p>"));
     assert_nested_sdt(&d, "word/glossary.xml");
+
+    // Direct block-level nesting under w:docPartBody takes the EXPEDIENT INTERIM Warning.
+    d.set("word/glossary.xml", glossary("<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p/></w:sdtContent></w:sdt></w:sdtContent></w:sdt>"));
+    assert_nested_sdt_block_warning(&d, "word/glossary.xml");
+}
+
+#[test]
+fn nested_sdt_ignores_non_story_xml_parts() {
+    let mut d = Doc::minimal();
+    // Unreferenced application/xml payload member carrying a direct run-level nested SDT pair
+    // must NOT fire STRUCT-SDT-NESTED (story-part scoping, matching MATH-PLACEMENT).
+    d.add_with_override(
+        "custom/payload.xml",
+        "application/xml",
+        format!(r#"<payload xmlns:w="{W_NS}"><w:p><w:sdt><w:sdtContent><w:sdt/></w:sdtContent></w:sdt></w:p></payload>"#),
+    );
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(!report.checks_run.contains(&"STRUCT-SDT-NESTED"), "{report:?}");
+}
+
+#[test]
+fn nested_sdt_follows_alternate_content_branch_selection() {
+    let pair = text_sdt(-8, &text_sdt(-7, "<w:r><w:t>Sample</w:t></w:r>"));
+    let clean = "<w:r><w:t>Clean</w:t></w:r>";
+    let mut d = Doc::minimal();
+
+    // Pair in SELECTED mc:Choice fires Error / Observed.
+    for body in [
+        format!(r#"<w:p><mc:AlternateContent><mc:Choice Requires="w">{pair}</mc:Choice><mc:Fallback>{clean}</mc:Fallback></mc:AlternateContent></w:p>"#),
+        format!(
+            r#"<w:p xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><mc:AlternateContent><mc:Choice Requires="wps">{pair}</mc:Choice><mc:Fallback>{clean}</mc:Fallback></mc:AlternateContent></w:p>"#
+        ),
+        // Sole leading mc:Fallback with no Choice closes as selected and fires Error / Observed.
+        format!(r#"<w:p><mc:AlternateContent><mc:Fallback>{pair}</mc:Fallback></mc:AlternateContent></w:p>"#),
+        // MCE wrapping the inner SDT directly inside w:sdtContent.
+        format!(
+            r#"<w:p><w:sdt><w:sdtContent><mc:AlternateContent><mc:Choice Requires="w"><w:sdt/></mc:Choice><mc:Fallback>{clean}</mc:Fallback></mc:AlternateContent></w:sdtContent></w:sdt></w:p>"#
+        ),
+    ] {
+        d.set_document(&body);
+        assert_nested_sdt(&d, "word/document.xml");
+    }
+
+    // Pair in UNSELECTED branch does NOT fire.
+    for body in [
+        format!(r#"<w:p><mc:AlternateContent><mc:Choice Requires="w">{clean}</mc:Choice><mc:Fallback>{pair}</mc:Fallback></mc:AlternateContent></w:p>"#),
+        format!(
+            r#"<w:p xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><mc:AlternateContent><mc:Choice Requires="w">{clean}</mc:Choice><mc:Choice Requires="wps">{pair}</mc:Choice></mc:AlternateContent></w:p>"#
+        ),
+        format!(
+            r#"<w:p><w:sdt><w:sdtContent><mc:AlternateContent><mc:Choice Requires="w">{clean}</mc:Choice><mc:Fallback><w:sdt/></mc:Fallback></mc:AlternateContent></w:sdtContent></w:sdt></w:p>"#
+        ),
+    ] {
+        d.set_document(&body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    // UNRESOLVED branch selection withholds Error and takes the Incomplete path.
+    for body in [
+        format!(
+            r#"<w:p xmlns:x="urn:example:unknown"><mc:AlternateContent><mc:Choice Requires="x">{pair}</mc:Choice><mc:Fallback>{clean}</mc:Fallback></mc:AlternateContent></w:p>"#
+        ),
+        format!(
+            r#"<w:p xmlns:x="urn:example:unknown"><mc:AlternateContent><mc:Choice Requires="x">{clean}</mc:Choice><mc:Fallback>{pair}</mc:Fallback></mc:AlternateContent></w:p>"#
+        ),
+        format!(
+            r#"<w:p><mc:AlternateContent><mc:Fallback>{pair}</mc:Fallback><mc:Choice Requires="w">{clean}</mc:Choice></mc:AlternateContent></w:p>"#
+        ),
+        format!(
+            r#"<w:p xmlns:mc="&unexpanded;"><mc:AlternateContent><mc:Choice Requires="w">{pair}</mc:Choice></mc:AlternateContent></w:p>"#
+        ),
+    ] {
+        d.set_document(&body);
+        let report = validate(&d);
+        assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|note| note.contains("STRUCT-SDT-NESTED")), "{report:?}");
+    }
 }
 
 #[test]
@@ -7778,13 +7918,16 @@ fn nested_sdt_requires_word_content_owned_by_an_outer_sdt() {
 fn nested_sdt_withholds_when_a_required_namespace_is_unresolved() {
     let mut d = Doc::minimal();
     for body in [
-        "<w:p><q:sdt><w:sdtContent><w:sdt/></w:sdtContent></q:sdt></w:p>",
-        "<w:p><w:sdt><q:sdtContent><w:sdt/></q:sdtContent></w:sdt></w:p>",
-        "<w:p><w:sdt><w:sdtContent><q:sdt/></w:sdtContent></w:sdt></w:p>",
+        r#"<w:p xmlns:q="&unexpanded;"><q:sdt><w:sdtContent><w:sdt/></w:sdtContent></q:sdt></w:p>"#,
+        r#"<w:p xmlns:q="&unexpanded;"><w:sdt><q:sdtContent><w:sdt/></q:sdtContent></w:sdt></w:p>"#,
+        r#"<w:p xmlns:q="&unexpanded;"><w:sdt><w:sdtContent><q:sdt/></w:sdtContent></w:sdt></w:p>"#,
+        r#"<q:p xmlns:q="&unexpanded;"><w:sdt><w:sdtContent><w:sdt/></w:sdtContent></w:sdt></q:p>"#,
+        r#"<w:p xmlns:q="&unexpanded;"><w:sdt><w:sdtPr><q:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/></w:sdtContent></w:sdt></w:p>"#,
     ] {
-        d.set_document(&body.replacen("<w:p>", r#"<w:p xmlns:q="&unexpanded;">"#, 1));
+        d.set_document(body);
         let report = validate(&d);
         assert!(!has(&report, "STRUCT-SDT-NESTED"), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
         assert!(report.coverage_notes.iter().any(|note| note.contains("STRUCT-SDT-NESTED")), "{report:?}");
     }
 }
