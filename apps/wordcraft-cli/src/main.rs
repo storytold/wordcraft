@@ -36,9 +36,11 @@ USAGE:
                                               page can't be drawn or a picture is missing or undecodable
                                               (report on stderr, as for convert --strict)
   wordcraft-cli run [--file F | --template T] [--script FILE|-] [--cmd 'id={json}' …]
-                    [--save OUT] [--page N] [--scale S] [--print] [--author NAME]
+                    [--save OUT …] [--page N] [--scale S] [--print] [--author NAME]
                                               run commands headlessly, then save (--author names
                                               who tracked changes and comments are by).
+                                              Repeat --save OUT to write multiple outputs in order,
+                                              after any outputs from --script.
                                               PNG saves use --page (1-based, default 1) and --scale (default 2).
                                               --script runs a JSON file (- is stdin) first:
                                               {\"file\"?, \"template\"?, \"commands\": [{\"command\": id,
@@ -632,6 +634,13 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 }
             }
             validate_options("run", &rest, RUN_OPTIONS)?;
+            let mut cli_outputs = Vec::new();
+            for (i, arg) in rest.iter().enumerate() {
+                if arg == "--save" {
+                    let path = rest.get(i + 1).filter(|value| !value.is_empty() && !value.starts_with("--")).ok_or("run: --save requires a path")?;
+                    cli_outputs.push(path.clone());
+                }
+            }
             let page = parse_page_arg("run", &rest)?;
             let scale = parse_scale_arg("run", &rest)?;
             let password = password_from(&rest)?;
@@ -680,7 +689,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                     i += 1;
                 }
             }
-            let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(arg_value(&rest, "--save")).collect();
+            let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(cli_outputs).collect();
             // Check every output can be made before writing any, so a bad one leaves no half-done job.
             for out in &outputs {
                 let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
@@ -1048,6 +1057,7 @@ fn launcher_profile_flag(args: &[OsString]) -> bool {
 }
 
 fn main() -> ExitCode {
+    wordcraft_engine::malloc_tuning::apply();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if launcher_profile_flag(&args) {
         eprintln!("wordcraft-cli: --launch-profile and --profile-root are the desktop app's Nightly bootstrap, not a CLI option");

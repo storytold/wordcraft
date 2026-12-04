@@ -90,6 +90,20 @@ fn a_joined_paragraphs_drawings_are_relative_to_the_shared_line() {
 }
 
 #[test]
+fn a_margin_anchored_frame_in_a_cell_joins_after_a_hidden_mark() {
+    let mut d = Document::from_text("Alpha\nOmega");
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.frame =
+        Some(TextFrame { h_anchor: "page".into(), v_anchor: "margin".into(), ..Default::default() });
+    in_cell(&mut d);
+
+    let l = lay(&d);
+    let alpha = top_of(&l, &Path(vec![0, 0, 0, 0]));
+    let omega = top_of(&l, &Path(vec![0, 0, 0, 1]));
+    assert!((omega - alpha).abs() < 1.0, "framed paragraph should share hidden-mark line: {alpha} vs {omega}");
+}
+
+#[test]
 fn a_text_frame_after_a_hidden_mark_is_not_joined() {
     // A framed paragraph is placed apart, so it shares no line with the one before: its number is
     // drawn (it is counted either way). The frame is its own, or given by the table's style.
