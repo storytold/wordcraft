@@ -1563,6 +1563,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     acc.ran("PROTECTION-PASSWORD");
     acc.ran("HEADERSOURCE-PRESENT");
     let roles = story_roles(pkg);
+    report_unknown_story_reachability(pkg, acc);
     let graph = PartGraph::new(pkg);
     if graph.budget_exhausted() {
         acc.note(
@@ -2280,8 +2281,8 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
 }
 
 /// Classify the story parts from their effective content type and the relationships that reach
-/// them, never from their file names or folder. A comments part stored under an unusual name is
-/// still found when a comments relationship or the comments content type names it.
+/// them, never from their file names or folder. Only parts reachable from the package root
+/// receive roles; declarations in orphan relationship sources cannot establish consumption.
 fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     observation_contract! {
         rules: "-";
@@ -2296,12 +2297,15 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
     if let Resolution::One(main) = &pkg.main {
         roles.insert(main.to_ascii_lowercase(), scan::PartRole::Main);
     }
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in pkg.entries.iter().filter(|e| !e.is_dir && pkg.reachable.contains(&e.name.to_ascii_lowercase())) {
         if let Some(role) = content_type_role(pkg.content_types.of(&e.name)) {
             roles.entry(e.name.to_ascii_lowercase()).and_modify(|existing| *existing = existing.merge(role)).or_insert(role);
         }
     }
     for rp in &pkg.rels {
+        if rels_owner_name(&rp.name).is_some_and(|owner| !pkg.reachable.contains(&owner)) {
+            continue;
+        }
         for r in &rp.rels {
             let Some(role) = relationship_role(r.role.kind()) else { continue };
             let Some(target) = &r.target_abs else { continue };
@@ -2311,6 +2315,19 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
         }
     }
     roles
+}
+
+/// Do not silently skip candidate stories when their relationship paths may be unread.
+fn report_unknown_story_reachability(pkg: &Package, acc: &mut Acc) {
+    if ownership_discovery_complete(pkg) {
+        return;
+    }
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        if !pkg.reachable.contains(&e.name.to_ascii_lowercase()) && content_type_role(pkg.content_types.of(&e.name)).is_some() {
+            acc.note(format!("story reachability for {} is unknown; story-scoped checks were not performed for this part", e.name));
+            acc.set_incomplete();
+        }
+    }
 }
 
 /// Classify a part role from its declared content type.
