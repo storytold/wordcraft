@@ -9,7 +9,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
 use wordcraft_engine::Session;
-use wordcraft_ui_egui::{Services, WordApp};
+use wordcraft_ui_egui::{Services, WordApp, test_support};
 
 const ID: &str = "org.wordcraft.ui-test";
 
@@ -40,7 +40,10 @@ fn add_plugin() {
 }
 
 fn harness(app: WordApp) -> Harness<'static, WordApp> {
-    Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+    // The craft runtime installs before the first frame, and every pass gets the app's input, as the desktop driver
+    // runs it: a bare context has no command registry, so a scoped command resolves to app scope and the canvas's
+    // publish of its view commands asserts.
+    Harness::builder().with_context_setup(test_support::install).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -48,6 +51,22 @@ fn harness(app: WordApp) -> Harness<'static, WordApp> {
         },
         app,
     )
+}
+
+/// The frames of a test: the runtime gets the app's input (`WordApp::frame_input`) before each pass, so a clicked
+/// control's command runs.
+trait AppSteps {
+    fn app_steps(&mut self, n: usize);
+}
+
+impl AppSteps for Harness<'_, WordApp> {
+    fn app_steps(&mut self, n: usize) {
+        for _ in 0..n {
+            let ctx = self.ctx.clone();
+            test_support::input(&ctx, self.state_mut());
+            self.step();
+        }
+    }
 }
 
 fn app() -> WordApp {
@@ -58,9 +77,9 @@ fn app() -> WordApp {
 fn add_ins_bring_ribbon_tabs_groups_and_menu_items() {
     let _g = serial();
     add_plugin();
-    let mut a = app();
-    a.run("ui.tab", json!({"tab": "Tidy"})).unwrap();
+    let a = app();
     let mut h = harness(a);
+    h.state_mut().run("ui.tab", json!({"tab": "Tidy"})).unwrap();
     h.app_steps(4);
     assert_eq!(h.state().ui.tab, "Tidy", "the add-in's own tab is a tab");
     assert!(h.query_by_label("Tidy Up").is_some(), "its large button");
@@ -93,17 +112,17 @@ fn add_ins_bring_ribbon_tabs_groups_and_menu_items() {
 fn options_lists_add_ins_turns_them_off_and_on_and_asks_before_installing() {
     let _g = serial();
     add_plugin();
-    let mut a = app();
-    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "addins"})).unwrap();
+    let a = app();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "addins"})).unwrap();
+    h.app_steps(8);
     assert!(h.query_by_label("UI Test Add-in 1.0").is_some(), "the add-in's card");
     assert!(h.query_by_label("Documentation").is_some(), "a link to its web page");
-    h.get_by_label("Deactivate").click();
+    h.get_all_by_label("Deactivate").next().expect("a Deactivate button").click();
     h.app_steps(3);
     assert!(!wordcraft_plugin::get(ID).unwrap().enabled());
     assert_eq!(h.state().session.prefs.disabled_plugins, [ID.to_string()], "remembered for the next start");
-    h.get_by_label("Activate").click();
+    h.get_all_by_label("Activate").next().expect("an Activate button").click();
     h.app_steps(3);
     assert!(wordcraft_plugin::get(ID).unwrap().enabled());
     assert!(h.state().session.prefs.disabled_plugins.is_empty());
@@ -139,8 +158,8 @@ fn the_add_ins_dialog_lists_commands_and_unloads() {
     assert_eq!(h.state().dialog.as_ref().map(|d| d.name()), Some("addIns"));
     assert!(h.query_by_label("UI Test Add-in 1.0").is_some());
     assert!(h.query_by_label("Tidy Up").is_some(), "a button per command");
-    h.get_by_label("Unload").click();
-    h.run_steps(4);
+    h.get_all_by_label("Unload").last().expect("an Unload button").click();
+    h.app_steps(12);
     assert!(wordcraft_plugin::get(ID).is_none());
     assert!(h.query_by_label("No add-ins are loaded.").is_some());
 }
@@ -162,9 +181,9 @@ fn a_macro_add_in_brings_the_code_group_and_the_macros_bar() {
     let _unload = Unload;
     let mut doc = wordcraft_doc::Document::new();
     doc.passthrough.insert(wordcraft_docx::VBA_PROJECT_PART.to_string(), std::sync::Arc::new(b"project".to_vec()));
-    let mut a = WordApp::new(Session::new(doc), Services::default());
-    a.run("ui.tab", json!({"tab": "Developer"})).unwrap();
+    let a = WordApp::new(Session::new(doc), Services::default());
     let mut h = harness(a);
+    h.state_mut().run("ui.tab", json!({"tab": "Developer"})).unwrap();
     h.app_steps(4);
     // A document with macros opens with them off, and the bar says so until Enable Content.
     assert!(h.query_by_label("Enable Content").is_some(), "the macros bar");
@@ -303,9 +322,9 @@ fn a_documents_ribbon_buttons_show_on_their_tabs_and_run_their_macros() {
             RibbonTab { builtin: Some("TabReferences".into()), groups: group(button("b2", "Hello")), ..Default::default() },
         ],
     });
-    let mut a = WordApp::new(Session::new(doc), Services::default());
-    a.run("ui.tab", json!({"tab": "References"})).unwrap();
+    let a = WordApp::new(Session::new(doc), Services::default());
     let mut h = harness(a);
+    h.state_mut().run("ui.tab", json!({"tab": "References"})).unwrap();
     h.app_steps(4);
     // On References, after its own groups.
     assert!(h.query_by_label("Hello").is_some(), "the document's button on References");
@@ -356,10 +375,10 @@ fn blocked_add_ins_say_why_and_offer_to_install_what_they_need() {
     .unwrap();
     wordcraft_plugin::add(m, std::env::temp_dir());
     assert!(wordcraft_ui_egui::plugin_ui::groups("Review").is_empty(), "a blocked add-in's ribbon group is absent");
-    let mut a = app();
-    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "addins"})).unwrap();
+    let a = app();
     let mut h = harness(a);
-    h.run_steps(4);
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": "addins"})).unwrap();
+    h.app_steps(8);
     assert!(h.query_by_label("Blocked · t.ui-reports").is_some());
     assert!(h.query_by_label("Needs craft-vba, which isn't installed").is_some());
     h.get_by_label("Install Missing").click();
