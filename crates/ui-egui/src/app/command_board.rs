@@ -54,17 +54,19 @@ const GATED_UI_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Word feature catalog entries whose command is not yet registered in `registry`: each gets a
-/// catalog entry without a chord (preventing unregistered-command warnings) and a disabled state
-/// until an engine command takes its id.
-fn unimplemented_catalog_commands(registry: &wordcraft_engine::Registry) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+/// catalog entry with its ribbon path and no default chord, plus a disabled state until an engine
+/// command takes its id.
+fn unimplemented_catalog_commands(
+    registry: &wordcraft_engine::Registry,
+) -> impl Iterator<Item = (&'static str, &'static str, [&'static str; 2])> + '_ {
     let mut seen = HashSet::new();
     wordcraft_engine::catalog::CATALOG.lines().filter_map(move |line| {
         let mut parts = line.split('|');
-        let _tab = parts.next()?;
-        let _group = parts.next()?;
+        let tab = parts.next()?;
+        let group = parts.next()?;
         let feature = parts.next()?;
         let id = parts.next()?;
-        (registry.get(id).is_none() && seen.insert(id)).then_some((id, feature))
+        (registry.get(id).is_none() && seen.insert(id)).then_some((id, feature, [tab, group]))
     })
 }
 
@@ -116,7 +118,7 @@ impl CommandStatesCache {
             .chain(GATED_UI_COMMANDS.iter().map(|(id, _)| *id))
             .map(|id| (id, CommandRef::new(id), None))
             .collect();
-        let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, _)| (id, CommandRef::new(id), None)).collect();
+        let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, ..)| (id, CommandRef::new(id), None)).collect();
         let commands_dialog = (CommandRef::with_params("ui.dialog", json!({"name": "commands"})), None);
         let unavailable_hint = crate::widgets::command_hint("", "", Some("")).map(Arc::from);
         CommandStatesCache { registry, lang, registered, ui_commands, unimplemented, commands_dialog, unavailable_hint, hints: HashMap::new() }
@@ -217,9 +219,9 @@ impl WordApp {
             for (id, label) in GATED_UI_COMMANDS {
                 defs.push(CommandDef::new(CommandRef::new(*id), tl!(*label), Scope::app()));
             }
-            for (id, feature) in unimplemented_catalog_commands(&registry) {
+            for (id, feature, path) in unimplemented_catalog_commands(&registry) {
                 if seen.insert(id) {
-                    defs.push(CommandDef::new(CommandRef::new(id), tl!(feature), Scope::app()));
+                    defs.push(CommandDef::new(CommandRef::new(id), tl!(feature), Scope::app()).with_path(path.map(str::to_owned).into()));
                 }
             }
             // Word's Alt chords (Alt+Q, Alt+F7, Ctrl+Alt+1â€¦) fire while the person types in the page:
