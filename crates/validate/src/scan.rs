@@ -1099,7 +1099,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.alt_stack*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*11,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1590,7 +1590,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
 fn exit_alt(state: &mut State, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-SDT-NESTED";
-        collections: "field.alt_stack*2,field.pending_sdt_findings*5";
+        collections: "field.alt_stack*2,field.pending_sdt_findings*6";
         scope: "leading mc:Fallback SDT nesting resolution at mc:AlternateContent close";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
         fallback: "emit buffered leading-Fallback SDT nesting findings as selected only when the AlternateContent closes with exactly one resolved Fallback, no Choice, no unresolved branch, no second resolved Fallback, and no direct-child entity reference with unexamined replacement markup (handing outward to the nearest pending outer block when nested); otherwise withhold and mark Incomplete";
@@ -2136,7 +2136,7 @@ fn flush_parent_sdt_if_past_pr(state: &mut State, id: &ElemId, is_mce_elem: bool
 fn record_repeating_sdt_marker(state: &mut State, id: &ElemId, role: PartRole) {
     observation_contract! {
         rules: "-";
-        collections: "field.frames*5";
+        collections: "field.frames*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";

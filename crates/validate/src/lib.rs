@@ -401,12 +401,26 @@ pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", sev
 /// hold a terminal paragraph, so their ending is treated as unknown. Desktop behaviour
 /// unrecorded.
 pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
-/// `STRUCT-SDT-NESTED`: a `w:sdt` nested inside another `w:sdt`'s `w:sdtContent`.
-/// Observed (issue #8234): a corpus document with nested run-level placeholder SDTs was
-/// refused by Word for Windows and prompted recovery in Word for Mac, while either SDT
-/// alone or both removed opened clean; a minimal synthetic nesting one run-level `w:sdt`
-/// inside another's `w:sdtContent` refused in Word for Mac while a single SDT opened
-/// clean. Applies at every level the scanner walks SDTs.
+/// `STRUCT-SDT-NESTED`: a `w:sdt` directly nested inside another `w:sdt`'s `w:sdtContent`
+/// (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) in story parts.
+/// Observed (issue #8234): a corpus document with directly nested run-level placeholder SDTs
+/// was refused by Word for Windows and prompted recovery in Word for Mac (refusal side under
+/// the binary-open ruling), while either SDT alone or both removed opened clean; a minimal
+/// synthetic directly nesting one run-level `w:sdt` inside another's `w:sdtContent` refused
+/// in Word for Mac while a single run-level SDT opened clean. Direct run-level nesting in a
+/// selected branch reports `Error` / `Observed`.
+///
+/// EXPEDIENT INTERIM (measurement owed): direct nesting where the outer `w:sdt` is
+/// block-level (body, row, cell, text box, or glossary `w:docPartBody`) is unmeasured in
+/// desktop Word and reports `Warning` / `MsDocumented` (see `scan.rs`).
+///
+/// Counter-case (#5811 parity record, `crates/docx/tests/it/nested_block_controls.rs`): Word
+/// opens the saved repeating-section form (`w15:repeatingSection` owning
+/// `w15:repeatingSectionItem` owning a paragraph with an inline text control). Indirect
+/// ancestry (through `w:p`, tables, text boxes, or any other intervening element) and
+/// repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`) produce
+/// no finding. Unresolved `mc:AlternateContent` selection or unresolved required namespaces
+/// withhold the finding and take the `Incomplete` path.
 pub(crate) const STRUCT_SDT_NESTED: RuleSpec = RuleSpec { id: "STRUCT-SDT-NESTED", severity: Severity::Error, evidence: Evidence::Observed };
 /// `MATH-PLACEMENT`: math elements where Word refuses them — an `m:oMath` nested in
 /// another `m:oMath`, math content outside any `m:oMath`, an `m:oMath` or `m:oMathPara`

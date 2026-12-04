@@ -592,13 +592,26 @@ and unit-qualified coordinate measures are preserved.
 
 ## Nested structured document tags (`STRUCT-SDT-NESTED`, issue #8234)
 
-**Consumers:** Word for Windows (census) and Word for Mac (recovery class).
+**Consumers:** Word for Windows (census) and Word for Mac (recovery class / refusal).
+
+### Measured shapes (probes and controls)
 
 | Probe | Shape | Outcome |
 | --- | --- | --- |
-| Corpus defect | Two plain-text placeholder `w:sdt` elements, one nested inside the other's `w:sdtContent` | Word for Windows refused; Word for Mac prompted recovery |
+| Corpus defect | Two plain-text placeholder `w:sdt` elements (run-level), inner `w:sdt` directly inside outer `w:sdt`'s `w:sdtContent` | Word for Windows refused; Word for Mac prompted recovery (refusal side under the binary-open ruling) |
 | Cured corpus variants | Both SDTs removed, or either SDT kept alone (including with negative `w:id`) | Opened clean |
-| Minimal synthetic nested SDT | One run-level `w:sdt` nested inside another `w:sdt`'s `w:sdtContent` in the clean control | Word for Mac refused |
+| Minimal synthetic nested SDT | One run-level `w:sdt` directly inside another run-level `w:sdt`'s `w:sdtContent` in the clean control | Word for Mac refused |
 | Minimal synthetic single SDT | One single run-level `w:sdt` in the clean control | Opened clean |
 
-Negative `w:id` values were exonerated. Nesting a `w:sdt` inside another `w:sdt`'s `w:sdtContent` is graded `Error` / `Observed` (`STRUCT-SDT-NESTED`).
+Negative `w:id` values were exonerated.
+
+### Counter-case bounding the rule (#5811 parity record)
+
+The in-repo #5811 repeating-section parity record (`crates/docx/tests/it/nested_block_controls.rs`) establishes that Word opens the saved repeating-section form cleanly: a block-level `w15:repeatingSection` `w:sdt` directly owning a `w15:repeatingSectionItem` `w:sdt`, whose `w:sdtContent` owns a `w:p` containing an inline plain-text `w:sdt` (block nesting preserved). This counter-case bounds the rule: ancestry alone is not the measured defect.
+
+### Grading and scope
+
+- **Measured (`Error` / `Observed`):** direct run-level nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element) in a story part where the outer `w:sdt` sits in run-level (inline, inside `w:p`) context, neither control is a repeating-section control, and any enclosing `mc:AlternateContent` branch is definitively selected.
+- **EXPEDIENT INTERIM (`Warning` / `MsDocumented`, measurement owed):** direct nesting (`w:sdt -> w:sdtContent -> w:sdt` with no intervening non-MCE element, non-repeating-section) in a story part where the outer `w:sdt` is block-level (body, table row, table cell, text box, or glossary `w:docPartBody` shapes). Desktop Word behaviour on non-repeating direct block-level SDT nesting has not yet been measured; measurement is owed before promoting or removing this interim warning.
+- **No finding:** indirect ancestry reached through any intervening element (`w:p`, `w:tbl`/`w:tr`/`w:tc`, `w:txbxContent`, etc.), repeating-section controls (`w15:repeatingSection` / `w15:repeatingSectionItem`, which explicitly break the chain), non-story parts (such as unreferenced `application/xml` payload members), and definitively unselected `mc:AlternateContent` branches.
+- **Incomplete (withheld):** unresolved XML namespace on any required element (`sdt`, `sdtContent`, `sdtPr`, enclosing `p`/block container, or `repeatingSection`/`repeatingSectionItem`), or unresolved `mc:AlternateContent` branch selection.
