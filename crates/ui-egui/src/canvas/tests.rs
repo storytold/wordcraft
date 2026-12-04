@@ -1466,6 +1466,36 @@ fn ime_preedit_with_track_changes_maps_find_highlight_past_deleted_selection() {
     }
 }
 
+/// Cross-paragraph Find spans (for example from a `^p` query) that cross or enclose the active
+/// IME composition are skipped during the preview, while spans wholly before or after it remain.
+#[test]
+fn ime_range_map_skips_cross_paragraph_find_spans_crossing_composition() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("document.setText", json!({"text": "one\nabcDEFghi\nthree"})).unwrap();
+    app.run("edit.advancedFind", json!({"text": "one^pabcDEFghi^pthree", "highlight": true})).unwrap();
+    app.session.sel = wordcraft_engine::Selection { anchor: Pos::body(1, 3), focus: Pos::body(1, 6) };
+    app.canvas.ime_preedit = "xy".into();
+
+    let preview = super::pages::ensure_ime_preview(&mut app).expect("active IME preview");
+    let map = super::ImeRangeMap::new(&app.session.doc, &app.session.sel, &preview).expect("range map");
+
+    // Spans crossing or enclosing the edited paragraph must be skipped.
+    assert_eq!(map.map(&Pos::body(0, 0), &Pos::body(2, 5)), None);
+    assert_eq!(map.map(&Pos::body(2, 5), &Pos::body(0, 0)), None);
+    assert_eq!(map.map(&Pos::body(1, 0), &Pos::body(2, 5)), None);
+    assert_eq!(map.map(&Pos::body(0, 0), &Pos::body(1, 9)), None);
+
+    // Spans wholly before or after the edit keep valid preview positions.
+    assert_eq!(map.map(&Pos::body(0, 0), &Pos::body(0, 3)), Some((Pos::body(0, 0), Pos::body(0, 3))));
+    assert_eq!(map.map(&Pos::body(2, 0), &Pos::body(2, 5)), Some((Pos::body(2, 0), Pos::body(2, 5))));
+    assert_eq!(map.map(&Pos::body(0, 0), &Pos::body(1, 3)), Some((Pos::body(0, 0), Pos::body(1, 3))));
+    assert_eq!(map.map(&Pos::body(1, 6), &Pos::body(2, 5)), Some((Pos::body(1, 5), Pos::body(2, 5))));
+
+    // End-to-end: the `^p` Find highlight enclosing the edited paragraph is omitted while composing.
+    assert_eq!(app.session.find_highlights().len(), 1);
+    assert!(super::mark_areas(&mut app, &preview.layout, &[]).is_empty());
+}
+
 /// When an active IME pre-edit ends right at a soft-wrap boundary, post-input scrolling follows
 /// the composition slice that owns the cursor rather than wrapping onto the next line.
 #[test]

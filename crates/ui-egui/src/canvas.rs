@@ -641,22 +641,26 @@ impl ImeRangeMap {
         Some(Self { story: preview.start.story, path: preview.start.path.clone(), edit_start, edit_end, prefix_ok, suffix_delta })
     }
 
-    /// Map a committed `(a, b)` span onto the preview copy, skipping spans replaced by the active
-    /// composition or whose displacement cannot be verified.
+    /// Map a committed `(a, b)` span onto the preview copy, skipping spans replaced by or crossing
+    /// the active composition, or whose displacement cannot be verified.
     pub(super) fn map(&self, a: &Pos, b: &Pos) -> Option<(Pos, Pos)> {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
         let same_para = |p: &Pos| p.story == self.story && p.path == self.path;
         let map_suffix = |p: &Pos| {
             let d = self.suffix_delta?;
             Some(Pos { off: (p.off as isize + d).max(0) as usize, ..p.clone() })
         };
         if !same_para(a) && !same_para(b) {
+            if a.story == self.story && b.story == self.story && a.path < self.path && self.path < b.path {
+                return None;
+            }
             return Some((a.clone(), b.clone()));
         }
         if same_para(a) && same_para(b) {
-            if b.off <= self.edit_start && a.off <= self.edit_start && self.prefix_ok {
+            if b.off <= self.edit_start && self.prefix_ok {
                 return Some((a.clone(), b.clone()));
             }
-            if a.off >= self.edit_end && b.off >= self.edit_end {
+            if a.off >= self.edit_end {
                 return Some((map_suffix(a)?, map_suffix(b)?));
             }
             return None;
@@ -665,16 +669,10 @@ impl ImeRangeMap {
             if a.off >= self.edit_end {
                 return Some((map_suffix(a)?, b.clone()));
             }
-            if a.off < self.edit_start && self.prefix_ok {
-                return Some((a.clone(), b.clone()));
-            }
             return None;
         }
         if b.off <= self.edit_start && self.prefix_ok {
             return Some((a.clone(), b.clone()));
-        }
-        if b.off >= self.edit_end {
-            return Some((a.clone(), map_suffix(b)?));
         }
         None
     }
