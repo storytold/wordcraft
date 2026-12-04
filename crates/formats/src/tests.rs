@@ -603,7 +603,10 @@ fn chart_alt_text_is_an_image_alt_never_body_text() {
 #[test]
 fn hostile_importer_input_takes_linear_time() {
     use std::time::{Duration, Instant};
-    let cases: [(&str, String); 5] = [
+    let cases: [(&str, String); 8] = [
+        ("md", "<u>".repeat(100_000)),
+        ("md", "<SUB><sup>".repeat(50_000)),
+        ("md", "<u>a</u><u>".repeat(30_000) + &"<sub>".repeat(50_000)),
         ("md", "*[".repeat(50_000)),
         ("md", "![a](b".repeat(100_000)),
         ("md", "[a](".repeat(100_000)),

@@ -730,6 +730,7 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
     let mut scan_budget = s.len().saturating_mul(8).saturating_add(8192);
     let ticks = Backticks::new(s);
     let mut known: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut close_cache: HashMap<String, Option<usize>> = HashMap::new();
     let b = s.as_bytes();
     let mut i = 0usize;
     let mut text_start = 0usize;
@@ -885,10 +886,22 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
                     text_start = i;
                 } else if matches!(tag_name, "sup" | "sub" | "u") && depth < MAX_NEST {
                     let close_tag = format!("</{tag_name}>");
-                    let after_tag = &rest[inner.len() + 1..];
-                    if let Some(close_pos) = after_tag.to_ascii_lowercase().find(&close_tag) {
+                    let content_start = i + 1 + inner.len() + 1;
+                    // The first closing tag at or after `content_start`, remembered per tag name: an
+                    // earlier search that found none means there is none further on, and one that
+                    // found a tag serves every opening tag before it. Unclosed tags stay linear.
+                    let close_at = match close_cache.get(tag_name).copied() {
+                        Some(None) => None,
+                        Some(Some(p)) if p >= content_start => Some(p),
+                        _ => {
+                            let found = find_ignore_case(b.get(content_start..).unwrap_or(&[]), close_tag.as_bytes()).map(|p| content_start + p);
+                            close_cache.insert(tag_name.to_string(), found);
+                            found
+                        }
+                    };
+                    if let Some(close_pos) = close_at.map(|p| p - content_start) {
                         flush!();
-                        let content = &after_tag[..close_pos];
+                        let content = s.get(content_start..content_start + close_pos).unwrap_or("");
                         let mut f = base.clone();
                         match tag_name {
                             "sup" => f.sup = true,
@@ -925,6 +938,11 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
     }
     flush!();
     nodes
+}
+
+/// Byte position of the first ASCII-case-insensitive occurrence of `needle` in `hay`.
+fn find_ignore_case(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Longest `<...>` tag or autolink taken as inline HTML.
