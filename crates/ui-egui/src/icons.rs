@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use craft::behavior::IconId;
 mod glyphs;
 
-use craft::ui::primitives::{AppIcons, Glyph, IconSpec, register_app_icons};
+use craft::ui::primitives::{AppIcons, Glyph, IconSpec, paint_icon, register_app_icons};
+use craft::ui::runtime::env::Env;
 use craft::ui::style::UiTokens;
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
@@ -722,4 +723,36 @@ mod tests {
             );
         }
     }
+}
+
+/// Paints the icon `name` into `r`, in the interface's own inks: the app's set where it has one,
+/// the framework's catalog elsewhere (a name neither has draws the framework's fallback tile).
+/// `c` and `a` are the theme's icon and accent inks, which the tokens resolve to here.
+pub fn paint(p: &Painter, r: Rect, name: &str, _c: Color32, _a: Color32) {
+    let env = Env::of_root(p.ctx());
+    paint_icon(p, &env.tokens, env.direction, r, &spec_for(name));
+}
+
+/// [`paint`], but a name the sets don't have gets icon `fallback` instead of the tile: the items
+/// of an add-in's dialog, whose icons come from its manifest (a generic file icon).
+pub fn paint_or(p: &Painter, r: Rect, name: &str, fallback: &str, c: Color32, a: Color32) {
+    paint(p, r, if has(name) { name } else { fallback }, c, a);
+}
+
+/// Whether an icon set has `name`: the app's own rows, then the framework's catalog.
+fn has(name: &str) -> bool {
+    WORDCRAFT_ICONS_TABLE.iter().any(|(n, _)| *n == name) || craft::ui::primitives::icon_names().contains(&name)
+}
+
+/// The icon `name` shows when it is drawn into a painter: its text glyph where the glyph set has
+/// one, else its SVG document (the app's own of a catalog name where the catalog also has it).
+fn spec_for(name: &str) -> IconSpec<'static> {
+    if let Some(glyph) = glyphs::ICONS.iter().find(|icon| icon.0 == name) {
+        return IconSpec::glyph(glyph);
+    }
+    let id = match OWN_OVER_CATALOG.iter().find(|(plain, _)| *plain == name) {
+        Some((_, own)) => IconId::new(own),
+        None => IconId::from(Cow::Owned(name.to_owned())),
+    };
+    IconSpec::svg(id)
 }

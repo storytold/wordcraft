@@ -161,6 +161,8 @@ impl WordApp {
             collab: _,
             office: _,
             macro_bar_done: _,
+            dialog_pick: _,
+            dialog: _,
             updates_rt: _,
             font_notice_seen: _,
             font_notices: _,

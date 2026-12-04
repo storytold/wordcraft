@@ -235,13 +235,13 @@ pub fn show(app: &mut WordApp, ctx: &egui::Context) {
     let window = egui::Window::new(RichText::new(title)).id(id).collapsible(false).resizable(false);
     // A form with a multi-line field (code, say) gets room for its lines (protocol 2.2).
     let wide = d.dialog.fields.iter().any(|f| f.multiline);
-    let shown = crate::dialogs::place_dialog(ctx, id, window).open(&mut open).show(ctx, |ui| {
+    let shown = crate::office_dialog::place_dialog(ctx, id, window).open(&mut open).show(ctx, |ui| {
         ui.set_min_width(if wide { 640.0 } else { 380.0 });
         ui.set_max_width(if wide { 760.0 } else { 560.0 });
         action = body(ui, &mut d);
     });
     if shown.is_some() {
-        crate::dialogs::count_dialog_frame(ctx, id);
+        crate::office_dialog::count_dialog_frame(ctx, id);
     }
     if !open {
         action = Action::Close;
@@ -259,7 +259,7 @@ fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
             false
         }
         Action::Close => {
-            app.canvas.want_focus = true;
+            app.canvas.focus_pending = true;
             false
         }
         Action::Run(command, params) => {
@@ -267,7 +267,7 @@ fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
             match app.run("plugins.run", json!({"plugin": plugin, "command": command, "params": params})) {
                 Ok(_) => {
                     if app.dialog.is_none() {
-                        app.canvas.want_focus = true;
+                        app.canvas.focus_pending = true;
                     }
                 }
                 Err(e) => {
@@ -286,7 +286,9 @@ fn finish(app: &mut WordApp, mut d: Box<PluginDialog>, action: Action) -> bool {
 fn body(ui: &mut Ui, d: &mut PluginDialog) -> Action {
     let t = Tokens::get(ui.ctx());
     let mut action = Action::None;
-    let colors_open = crate::colors::is_open(ui.ctx());
+    // The Colors dialog and the file picker are on the framework's host now: any overlay that
+    // takes the keys sits above this one.
+    let colors_open = craft::ui::runtime::overlay::any_open(ui.ctx(), craft::ui::runtime::overlay::OpenFilter::Keys);
     // A multi-line field has the keyboard focus: Enter is a new line there, not OK.
     let mut in_multiline = false;
     if !d.dialog.prompt.is_empty() {
@@ -447,7 +449,7 @@ fn form(ui: &mut Ui, d: &mut PluginDialog) -> bool {
                 (FieldKind::Choice, Edit::Choice(c)) => {
                     let label = ui.label(&f.label);
                     let shown = f.options.iter().find(|o| o.id == *c).map(|o| o.label.clone()).unwrap_or_default();
-                    let combo = craft_ui::ComboBox::from_id_salt(("plugin-choice", i)).width(260.0).selected_text(shown).show_ui(ui, |ui| {
+                    let combo = egui::ComboBox::from_id_salt(("plugin-choice", i)).width(260.0).selected_text(shown).show_ui(ui, |ui| {
                         for o in &f.options {
                             ui.selectable_value(c, o.id.clone(), &o.label);
                         }

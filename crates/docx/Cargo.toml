@@ -26,3 +26,4 @@ log = { workspace = true }
 proptest = { workspace = true }
 image = { workspace = true }
 craft-zip = { workspace = true }
+zip = { workspace = true }

@@ -61,7 +61,7 @@ fn share_button_session_state_and_people() {
     h.state_mut().session.collab_serve_in_memory(TRANSPORT);
     h.get_by_label("Share").click();
     h.run_steps(3);
-    assert!(matches!(h.state().dialog, Some(wordcraft_ui_egui::dialogs::Dialog::Share(_))), "the Share dialog opened");
+    assert!(matches!(h.state().dialog, Some(wordcraft_ui_egui::office_dialog::OfficeDialog::Share(_))), "the Share dialog opened");
     assert!(h.query_by_label("Start a live session").is_some());
     h.state_mut().dialog = None;
     h.run_steps(2);

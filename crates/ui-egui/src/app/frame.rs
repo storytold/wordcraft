@@ -26,6 +26,12 @@ impl WordApp {
     }
 
     /// Sets a temporary status message in the bottom status bar.
+    /// The status bar's message as it stands, its text alone: what a test or an agent reads
+    /// back after a command that reported something.
+    pub fn status_text(&self) -> Option<String> {
+        self.status.as_ref().map(|s| s.text.clone())
+    }
+
     pub fn status(&mut self, s: impl Into<String>) {
         self.post_status(s.into(), STATUS_MS, Tone::Neutral);
     }

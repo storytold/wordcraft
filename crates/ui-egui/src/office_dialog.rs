@@ -8,14 +8,17 @@ use egui::{Context, Id};
 use crate::dialogs::dialogs_developer::DevDialog;
 use crate::WordApp;
 
-/// The dialog open in its own window (see [`WordApp::dialog`]).
+/// The dialog open in its own window (see [`WordApp::dialog`]). Serialized the way the UI state
+/// a script reads has always been: tagged by a `dialog` key, the variant in camel case.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "dialog", rename_all = "camelCase")]
 pub enum OfficeDialog {
     /// Developer › Code: Macros, Visual Basic, Macro Security, Ribbon Buttons.
     Developer(DevDialog),
     /// Insert › Add-ins › Get Add-ins, Developer › Add-ins.
     AddIns,
     /// An add-in's own dialog (protocol 1.2): a list, a form or a message.
-    Plugin(crate::plugin_dialog::PluginDialog),
+    Plugin(Box<crate::plugin_dialog::PluginDialog>),
     /// Share: start or join a live session (drawn by `collab_ui::show_dialog`).
     Share(crate::collab_ui::ShareDialog),
 }
@@ -57,7 +60,7 @@ fn dialog_top_key() -> Id {
 
 /// Places a dialog: centred for its first frames, then left where it is with its top-centre point
 /// as the pivot, so a taller or shorter one only moves its bottom edge.
-fn place_dialog<'a>(ctx: &Context, id: Id, w: egui::Window<'a>) -> egui::Window<'a> {
+pub(crate) fn place_dialog<'a>(ctx: &Context, id: Id, w: egui::Window<'a>) -> egui::Window<'a> {
     let w = w.pivot(egui::Align2::CENTER_TOP);
     match ctx.data(|d| d.get_temp::<(Id, u8)>(dialog_top_key())) {
         Some((open, frames)) if open == id && frames >= DIALOG_CENTRED_FRAMES => w,
@@ -66,7 +69,7 @@ fn place_dialog<'a>(ctx: &Context, id: Id, w: egui::Window<'a>) -> egui::Window<
 }
 
 /// After a frame of a dialog: counts the frames it has been centred for.
-fn count_dialog_frame(ctx: &Context, id: Id) {
+pub(crate) fn count_dialog_frame(ctx: &Context, id: Id) {
     let frames = match ctx.data(|d| d.get_temp::<(Id, u8)>(dialog_top_key())) {
         Some((open, frames)) if open == id => frames,
         _ => 0,
@@ -121,7 +124,7 @@ pub fn show(app: &mut WordApp, ctx: &Context) {
         ctx.memory_mut(|m| m.set_modal_layer(shown.response.layer_id));
     }
     if close {
-        app.canvas.want_focus = true;
+        app.canvas.focus_pending = true;
     } else {
         app.dialog = Some(d);
     }

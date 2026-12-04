@@ -13,7 +13,7 @@ use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::windows::WindowHost;
 
 pub(crate) mod command_board;
-mod commands;
+pub(crate) mod commands;
 mod control;
 mod files;
 pub(crate) use files::Closing;
@@ -118,6 +118,7 @@ impl WordApp {
             office: crate::office_pane::Panes::default(),
             macro_bar_done: None,
             dialog: None,
+            dialog_pick: None,
             updates_rt: updates_ui::Runtime::default(),
             font_notice_seen: Vec::new(),
             font_notices: false,

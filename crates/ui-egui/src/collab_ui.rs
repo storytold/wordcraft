@@ -221,7 +221,7 @@ fn go_to(app: &mut WordApp, p: &Peer) {
     let pos = |x: &Pos| serde_json::to_value(x).unwrap_or(Value::Null);
     if app.run("select.range", json!({"anchor": pos(&anchor), "focus": pos(&focus)})).is_ok() {
         app.canvas.scroll_to_caret = true;
-        app.canvas.want_focus = true;
+        app.canvas.focus_pending = true;
     }
 }
 
@@ -405,26 +405,26 @@ pub fn show_dialog(app: &mut WordApp, ctx: &egui::Context) {
     let dirty = app.session.dirty;
     let id = egui::Id::unique("collab-share-dialog");
     let window = egui::Window::new(tl!("Live Session")).id(id).collapsible(false).resizable(false);
-    let shown = crate::dialogs::place_dialog(ctx, id, window).open(&mut open).show(ctx, |ui| {
+    let shown = crate::office_dialog::place_dialog(ctx, id, window).open(&mut open).show(ctx, |ui| {
         ui.set_min_width(380.0);
         ui.set_max_width(460.0);
         action = body(ui, &mut d, dirty);
     });
     if shown.is_some() {
-        crate::dialogs::count_dialog_frame(ctx, id);
+        crate::office_dialog::count_dialog_frame(ctx, id);
     }
     if !open {
         action = Action::Close;
     }
     match action {
         Action::None => app.dialog = Some(crate::office_dialog::OfficeDialog::Share(d)),
-        Action::Close => app.canvas.want_focus = true,
+        Action::Close => app.canvas.focus_pending = true,
         Action::Go => {
             if let Err(e) = go(app, &d) {
                 d.error = e;
                 app.dialog = Some(crate::office_dialog::OfficeDialog::Share(d));
             } else {
-                app.canvas.want_focus = true;
+                app.canvas.focus_pending = true;
             }
         }
     }
@@ -443,7 +443,7 @@ fn body(ui: &mut Ui, d: &mut ShareDialog, dirty: bool) -> Action {
     egui::Grid::new("share_grid").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         ui.label(tl!("Connection:"));
         let current = d.transports.get(d.transport).map(|(_, l)| l.clone()).unwrap_or_default();
-        craft_ui::ComboBox::from_id_salt("share_transport").selected_text(current).width(240.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("share_transport").selected_text(current).width(240.0).show_ui(ui, |ui| {
             for (i, (_, label)) in d.transports.iter().enumerate() {
                 ui.selectable_value(&mut d.transport, i, label);
             }

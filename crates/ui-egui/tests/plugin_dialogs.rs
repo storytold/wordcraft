@@ -11,7 +11,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 use wordcraft_engine::Session;
-use wordcraft_ui_egui::dialogs::Dialog;
+use wordcraft_ui_egui::office_dialog::OfficeDialog as Dialog;
 use wordcraft_ui_egui::{Services, WordApp};
 
 const ID: &str = "org.wordcraft.ui-dialogs";
@@ -155,7 +155,7 @@ fn dialogs_chain_and_end_by_opening_a_file() {
     h.run_steps(3);
     h.get_by_label("Open").click();
     h.run_steps(4);
-    assert!(h.state().dialog.is_none(), "the last dialog closed: {:?} {:?}", h.state().dialog.as_ref().map(|d| d.name()), h.state().status_msg);
+    assert!(h.state().dialog.is_none(), "the last dialog closed: {:?} {:?}", h.state().dialog.as_ref().map(|d| d.name()), h.state().status_text());
     assert_eq!(h.state().session.path.as_deref(), Some(doc_path().as_path()));
     assert_eq!(h.state().session.location_label.as_deref(), Some("Cloud · Budget.docx"));
     // Cancel just closes.
@@ -216,6 +216,6 @@ fn a_multiline_code_field_keeps_its_lines() {
     h.run_steps(3);
     h.get_by_label("OK").click();
     h.run_steps(4);
-    assert!(h.state().dialog.is_none(), "{:?}", h.state().status_msg);
+    assert!(h.state().dialog.is_none(), "{:?}", h.state().status_text());
     assert_eq!(h.state().session.doc.plain_text(wordcraft_engine::doc::StoryRef::Body), "x <- 1 | y <- 2 | x + y");
 }

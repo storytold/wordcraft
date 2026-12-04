@@ -1061,3 +1061,10 @@ mod tests {
         assert!(missing.is_empty(), "symbols without a glyph: {missing:#?}");
     }
 }
+
+impl Tokens {
+    /// The tokens for the interface's current appearance: dark where egui's style is dark.
+    pub fn get(ctx: &egui::Context) -> Tokens {
+        if ctx.global_style().visuals.dark_mode { Tokens::dark() } else { Tokens::light() }
+    }
+}
