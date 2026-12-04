@@ -870,3 +870,33 @@ fn merge_uses_only_filtered_records_in_sort_order() {
     assert!(s.run("mailings.finish", &json!({})).is_err());
     assert!(s.run("mailings.editRecipients", &json!({})).is_ok());
 }
+
+/// Address Block's country setting is kept as the field's `\c` and `\e` switches: never, always, or every country but
+/// the one named; a field Word wrote with them merges the same way.
+#[test]
+fn address_block_country_setting_decides_the_country_line() {
+    // The address block each of the two records gets, after `command` with `params` inserted the field.
+    let blocks_for = |command: &str, params: Value| {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"csv": "First Name,Last Name,City,Country\nAsha,Rao,Pune,India\nAda,Lovelace,London,United Kingdom"}))
+            .unwrap();
+        s.run(command, &params).unwrap();
+        s.run("mailings.preview", &json!({"value": true})).unwrap();
+        let first = s.doc.plain_text(StoryRef::Body);
+        s.run("mailings.next", &json!({})).unwrap();
+        (first, s.doc.plain_text(StoryRef::Body))
+    };
+    let (india, uk) = blocks_for("mailings.addressBlock", json!({}));
+    assert!(india.contains("India") && uk.contains("United Kingdom"), "no settings show the country as before");
+    let (india, uk) = blocks_for("mailings.addressBlock", json!({"country": "never"}));
+    assert!(!india.contains("India") && !uk.contains("United Kingdom") && india.contains("Pune"), "never: {india:?} {uk:?}");
+    let (india, uk) = blocks_for("mailings.addressBlock", json!({"country": "except", "except": "india"}));
+    assert!(!india.contains("India") && india.contains("Pune"), "the named country is left out: {india:?}");
+    assert!(uk.contains("United Kingdom"), "other countries stay: {uk:?}");
+    let (india, uk) = blocks_for("insert.field", json!({"instr": r#"ADDRESSBLOCK \c 2 \e "United Kingdom""#}));
+    assert!(india.contains("India") && !uk.contains("United Kingdom"), "Word's own switches: {india:?} {uk:?}");
+
+    let mut s = Session::new(Document::new());
+    assert!(s.run("mailings.addressBlock", &json!({"country": "except"})).is_err(), "except needs a country");
+    assert!(s.run("mailings.addressBlock", &json!({"country": "sometimes"})).is_err());
+}
