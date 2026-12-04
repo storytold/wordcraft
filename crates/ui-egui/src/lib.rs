@@ -618,6 +618,7 @@ pub(crate) fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 mod file_browser;
 #[cfg(test)]
 mod test_harness;
+#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod test_support;
 #[cfg(test)]

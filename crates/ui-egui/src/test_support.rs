@@ -10,7 +10,7 @@ use crate::WordApp;
 /// (`InstallSpec::stories`), and their default chords then hold app chords in every test window: the palette story's
 /// Search takes Mod+F from Find. The app installs no stories, so neither do its tests.
 pub(crate) fn install_spec() -> InstallSpec {
-    InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::ui::testing::windows::NoWindows))
+    InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::window::system::NoWindows))
 }
 
 /// Installs the craft runtime with [`install_spec`] on `ctx`, before its first frame.
