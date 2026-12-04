@@ -4004,3 +4004,94 @@ fn header_and_footer_link_annotations_are_tagged_on_every_page() {
     let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
     assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }
+
+/// Neighbouring table cells carrying the same link URL keep separate Link elements, MCIDs, and
+/// OBJRs inside their own TD cells (both in RTL tables and when a right-aligned first cell puts
+/// the two runs within one em of each other).
+#[test]
+fn table_cell_links_with_same_target_stay_in_their_own_cells() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+    use wordcraft_doc::props::{Align, TableProps};
+    use wordcraft_doc::{Cell, Row, Table};
+
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    let make_cell = |text: &str, align: Option<Align>| {
+        let mut p = Paragraph::with_text(text, link_props.clone());
+        p.props.align = align;
+        Cell { blocks: vec![para_block(p)], ..Cell::empty() }
+    };
+
+    for (name, bidi_visual, first_align) in [("rtl", true, None), ("ltr-right-aligned", false, Some(Align::Right))] {
+        let row = Row { cells: vec![make_cell("First", first_align), make_cell("Second", None)], ..Default::default() };
+        let table = Table {
+            props: TableProps { bidi_visual, cell_margins: Some([0.0, 5.4, 0.0, 5.4]), ..Default::default() },
+            grid: vec![120.0, 120.0],
+            rows: vec![row],
+            ..Default::default()
+        };
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(table))];
+
+        let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+        let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+        let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
+        let annot_ids: Vec<String> = annots.iter::<Dict>().map(|a| format!("{:?}", a.obj_id().expect("indirect annot"))).collect();
+        assert_eq!(annot_ids.len(), 2, "{name}: expected two link annotations, got {annot_ids:?}");
+
+        let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+        let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+        fn children<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
+            match dict.get::<Object>(b"K") {
+                Some(Object::Array(a)) => a.iter::<Object>().collect(),
+                Some(other) => vec![other],
+                None => Vec::new(),
+            }
+        }
+        fn collect_links(d: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+            if d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+                let mut has_mcid = false;
+                let mut objr = None;
+                for item in children(d) {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(o) if o.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = o.get::<Dict>(b"Obj").and_then(|obj| obj.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+                out.push((has_mcid, objr));
+            }
+            for item in children(d) {
+                if let Object::Dict(c) = item {
+                    collect_links(&c, out);
+                }
+            }
+        }
+        fn collect_tds(dict: &Dict, out: &mut Vec<Vec<(bool, Option<String>)>>) {
+            if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"TD") {
+                let mut cell_links = Vec::new();
+                collect_links(dict, &mut cell_links);
+                out.push(cell_links);
+                return;
+            }
+            for item in children(dict) {
+                if let Object::Dict(c) = item {
+                    collect_tds(&c, out);
+                }
+            }
+        }
+
+        let mut tds = Vec::new();
+        collect_tds(&struct_tree, &mut tds);
+        assert_eq!(tds.len(), 2, "{name}: expected 2 TD cells, got {tds:?}");
+        assert_eq!(tds[0].len(), 1, "{name}: first TD should hold 1 Link: {tds:?}");
+        assert_eq!(tds[1].len(), 1, "{name}: second TD should hold 1 Link: {tds:?}");
+        assert!(tds[0][0].0 && tds[1][0].0, "{name}: both cell Links must hold an MCID: {tds:?}");
+        let objr0 = tds[0][0].1.as_deref().expect("first TD Link OBJR");
+        let objr1 = tds[1][0].1.as_deref().expect("second TD Link OBJR");
+        assert_ne!(objr0, objr1, "{name}: cells must reference distinct OBJR annotations: {tds:?}");
+        assert!(annot_ids.iter().any(|id| id == objr0) && annot_ids.iter().any(|id| id == objr1), "{name}: OBJRs must match page Annots");
+    }
+}
