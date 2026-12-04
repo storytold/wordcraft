@@ -241,7 +241,7 @@ fn index_and_mark_entry_dialogs_write_switches() {
 #[test]
 fn index_dialog_keeps_range_field_settings_when_confirmed_without_edits() {
     use egui::accesskit::{Role, Toggled};
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use wordcraft_doc::{Block, Paragraph, Path};
 
     let mut a = app("Kilns are hot.");
