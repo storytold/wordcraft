@@ -47,8 +47,12 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
     let rect = |r: egui::Rect| [r.left(), r.top(), r.width(), r.height()];
     // PLAN: assumed `Label::as_str` and `Tone: Debug` (sh.A3 `status_message`, expiry handled there)
     let status = app.status_message().map(|m| json!({"text": m.text.as_str(), "tone": format!("{:?}", m.tone).to_lowercase()}));
+    // `prefs` stores recent documents as `~/...`; clients pass these entries to `file.open`, which
+    // needs the full path (#8421).
+    let mut ui = app.prefs();
+    ui.recent.clone_from(&app.ui.recent);
     json!({
-        "ui": app.prefs(),
+        "ui": ui,
         "view": app.session.view,
         "windows": app.session.windows,
         "proofing": app.spelling_review,
