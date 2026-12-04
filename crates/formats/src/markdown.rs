@@ -853,6 +853,7 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
                 let end = within(rest, MAX_TAG).find('>');
                 let inner = end.and_then(|e| rest.get(..e)).unwrap_or("");
                 let lower = inner.to_ascii_lowercase();
+                let tag_name = lower.split_whitespace().next().unwrap_or("").trim_end_matches('/');
                 let is_auto = !inner.is_empty()
                     && !inner.contains([' ', '<', '\n'])
                     && (inner.contains("://") || lower.starts_with("mailto:") || (inner.contains('@') && !inner.contains('/')));
@@ -863,9 +864,7 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
                     push_text(&mut nodes, inner, &f);
                     i += inner.len() + 2;
                     text_start = i;
-                } else {
-                    let tag_name = lower.split_whitespace().next().unwrap_or("").trim_end_matches('/');
-                    if matches!(lower.trim_end_matches('/').trim(), "br") {
+                } else if matches!(lower.trim_end_matches('/').trim(), "br") {
                     flush!();
                     push_text(&mut nodes, "\n", base);
                     i += inner.len() + 2;
@@ -907,7 +906,6 @@ fn tokenize(s: &str, base: &Fmt, depth: usize) -> Vec<Node> {
                     }
                 } else {
                     i += 1;
-                }
                 }
             }
             b'&' => {
