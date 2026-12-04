@@ -596,15 +596,25 @@ All probes kept every part's payload bytes fixed on the private corpus package
 measured in #8233. The integration tests generate their own minimal packages in
 memory and never derive from the private corpus.
 
-| Probe (same package, fixed part bytes) | Consumer | Outcome |
-|---|---|---|
-| Raw `0x0314` in both local and central header copies | Desktop Word on Windows (census) | Refused to open |
-| Raw `0x0314` in both local and central header copies | Desktop Word on macOS (recovery class) | Refused to open |
-| Single affected entry carrying `0x0314` | Desktop Word (per-platform split owed) | Refused to open |
-| Normalized only the central copy (local copy left at `0x0314`) | Desktop Word (per-platform split owed) | Still refused |
-| Normalized only the local copy (central copy left at `0x0314`) | Desktop Word (per-platform split owed) | Still refused |
-| Normalized both local and central header copies | Desktop Word (per-platform split owed) | Opened |
-| Uniform `0x002d` (45) control | Desktop Word (per-platform split owed) | Opened |
+**Provenance on record for `Evidence::Observed` (`0x0314`):** the repository's
+`#8233` record establishes the Windows census refusal, the macOS recovery-class
+refusal, and the fixed-payload single-entry / single-copy / both-copy /
+uniform-`0x002d` (45) control outcomes below. The raw `#8233` probe artefacts
+and harness logs are not checked into this repository, so probe execution dates,
+exact Word build numbers, exact open-path / verbatim dialog wording, private
+corpus fixture ID, exact normalized control version, and per-platform split of
+the follow-up controls remain explicitly marked **unrecorded** below rather
+than invented.
+
+| Probe (same package, fixed part bytes) | Consumer & open path | Build | Date | Outcome |
+|---|---|---|---|---|
+| Raw `0x0314` in both local and central header copies | Desktop Word on Windows (census; exact open path/wording unrecorded) | Unrecorded | Unrecorded | Refused to open |
+| Raw `0x0314` in both local and central header copies | Desktop Word on macOS (recovery class; exact open path/wording unrecorded) | Unrecorded | Unrecorded | Refused to open |
+| Single affected entry carrying `0x0314` | Desktop Word (per-platform split & open path unrecorded) | Unrecorded | Unrecorded | Refused to open |
+| Normalized only the central copy (local copy left at `0x0314`; normalized value unrecorded) | Desktop Word (per-platform split & open path unrecorded) | Unrecorded | Unrecorded | Still refused |
+| Normalized only the local copy (central copy left at `0x0314`; normalized value unrecorded) | Desktop Word (per-platform split & open path unrecorded) | Unrecorded | Unrecorded | Still refused |
+| Normalized both local and central header copies (normalized value unrecorded) | Desktop Word (per-platform split & open path unrecorded) | Unrecorded | Unrecorded | Opened |
+| Uniform `0x002d` (45) control | Desktop Word (per-platform split & open path unrecorded) | Unrecorded | Unrecorded | Opened |
 
 **Grading:**
 
@@ -617,15 +627,27 @@ memory and never derive from the private corpus.
   other than `0x0314` has been consumer-measured yet.
 - **No finding**: raw values `<= 0x003f`.
 
-**Unverified / owed measurement details (not invented):**
+**Unrecorded provenance metadata for the completed `#8233` `0x0314` probes (not in repository artefacts; not invented):**
 
+- Probe execution dates for each consumer run.
+- Exact Word build numbers for the Windows census and macOS recovery-class runs.
+- Exact consumer open-path details and verbatim refusal/recovery dialog wording
+  for each probe beyond the Windows census and macOS recovery-class summaries.
+- Private corpus fixture identifier (filename SHA-256).
 - Exact normalized version value used in the normalization controls.
-- Separate per-platform outcomes (Word for Windows, Word for macOS, Word for
-  the web) for the single-copy normalization probes, single-entry probe, and
-  uniform-45 control.
-- Measurement dates and exact Word build numbers for each consumer run.
+- Separate per-platform consumer split (Word for Windows vs. Word for macOS)
+  for the single-entry probe, single-copy normalization probes, both-copies
+  normalization probe, and uniform-`0x002d` (45) control.
+
+**Unmeasured scope (consumer measurement owed):**
+
+- Word for the web outcomes for `0x0314` and all control probes.
 - Consumer outcomes for unmeasured raw values `> 0x003f` other than `0x0314`
   (covering the EXPEDIENT INTERIM warning band).
+- Consumer outcomes for ambiguous local-header geometry (multi-disk archives,
+  duplicate ZIP64 extra blocks, unresolved or disagreeing ZIP64 sentinels,
+  malformed central extra fields, and local-header filename mismatch against
+  the central directory), which are withheld by design below.
 
 **Withheld local-header attribution and unreadable local headers:**
 
@@ -634,12 +656,18 @@ memory and never derive from the private corpus.
   the central directory. If the local header is truncated or its variable
   fields cross into the central directory, no finding is emitted from the local
   copy; the report records a coverage note and marks `Incomplete`.
-- Local-header attribution runs only for single-disk disk-0 archives and
-  entries whose resolved starting disk (central header `disk_number_start`,
-  resolved via ZIP64 extra-field `0x0001` when `disk_number_start` is `0xFFFF`)
-  is `0`. For any other starting disk, local attribution is withheld while the
-  central copy is still checked on its own. Following `wordcraft-validate`'s
-  existing convention for withheld checks ("suppression without report-level
-  incompleteness would manufacture PASS"), a withheld local attribution always
-  records a coverage note and marks `Incomplete` (overridden to `Fail` if the
-  central copy or another check produces an `Error`/`Corrupt` finding).
+- Local-header attribution runs only when the archive footer disk is `0`, at
+  most one ZIP64 (`0x0001`) central extra block is present (with well-formed
+  extra headers), the entry's starting disk is known to be `0` (explicit fixed
+  `0`, or fixed `0xFFFF` resolved to `0` by that single ZIP64 block), any
+  `0xFFFFFFFF` local-offset sentinel resolves unambiguously from that same
+  single ZIP64 block (and any full ZIP64 block agrees with the fixed offset),
+  and the local header's raw filename matches the central-directory record's
+  name. On any other disk, duplicate/unresolved/disagreeing ZIP64 geometry,
+  malformed central extra fields, or local/central filename mismatch, local
+  attribution is withheld while the central copy is still checked on its own.
+  Following `wordcraft-validate`'s existing convention for withheld checks
+  ("suppression without report-level incompleteness would manufacture PASS"), a
+  withheld local attribution always records a coverage note and marks
+  `Incomplete` (overridden to `Fail` if the central copy or another check
+  produces an `Error`/`Corrupt` finding).
