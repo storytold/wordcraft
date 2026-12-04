@@ -719,6 +719,11 @@ impl Acc {
         }
     }
 
+    /// Total measured `STRUCT-SDT-NESTED` run-level Error findings seen across all XML parts so far.
+    pub(crate) fn sdt_nesting_errors(&self) -> usize {
+        self.sdt_nesting_errors
+    }
+
     /// Count a measured `STRUCT-SDT-NESTED` run-level Error across the whole document and emit it
     /// via [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
     /// append duplicate truncation coverage notes.
@@ -7501,6 +7506,97 @@ mod budget_tests {
             combined_report.coverage_notes
         );
         assert_eq!(combined_report.coverage_notes.iter().filter(|n| n.starts_with("more than 1 STRUCT-SDT-NESTED")).count(), 1);
+    }
+
+    #[test]
+    fn nested_sdt_pending_repeating_candidates_do_not_starve_independent_errors() {
+        const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+        let zip_doc = |body: &str| {
+            let xml = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:mc="{NS_MC}" xmlns:w15="{NS_W15}"><w:body>{body}</w:body></w:document>"#
+            )
+            .into_bytes();
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", xml),
+                ("word/_rels/document.xml.rels", doc_rels()),
+            ])
+        };
+        let resolved_pair = r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></mc:Choice></mc:AlternateContent></w:p>"#;
+        let cap_one = Limits { findings_per_rule: 1, ..Limits::default() };
+
+        // Core Fix 1 regression: outer SDT has a pending repeating-section marker inside a sole
+        // leading mc:Fallback whose two child SDT candidates would fill the cap=1 pending Error
+        // budget, followed by an independent nested pair inside a resolved mc:Choice. At close,
+        // the repeating marker exempts the first two candidates and the independent pair's Error
+        // must be emitted.
+        let repeating_then_independent = format!(
+            "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><w:sdt/>{resolved_pair}</w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"
+        );
+        let report = validate_bytes_limited(&zip_doc(&repeating_then_independent), cap_one);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        let sdt: Vec<_> = report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(sdt.len(), 1, "{sdt:?}");
+        assert_eq!((sdt[0].severity, sdt[0].evidence), (Severity::Error, Evidence::Observed));
+
+        // Nested leading mc:Fallback inside the repeating SDT's sdtContent: the outer SDT's
+        // pending marker lives on an ancestor AltCtx, yet candidates inside the inner Fallback
+        // must still not starve the independent resolved pair.
+        let nested_fallback = format!(
+            "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSection/></w:sdtPr><w:sdtContent><mc:AlternateContent><mc:Fallback><w:sdt/><w:sdt/>{resolved_pair}</mc:Fallback></mc:AlternateContent></w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"
+        );
+        let nested_report = validate_bytes_limited(&zip_doc(&nested_fallback), cap_one);
+        assert_eq!(nested_report.verdict, Verdict::Fail, "{nested_report:?}");
+        let nested_sdt: Vec<_> = nested_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(nested_sdt.len(), 1, "{nested_sdt:?}");
+        assert_eq!((nested_sdt[0].severity, nested_sdt[0].evidence), (Severity::Error, Evidence::Observed));
+
+        // Pure repeating-section SDT with >cap candidates in a sole leading Fallback stays clean.
+        let repeating_only = "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><w15:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><w:sdt/><w:sdt/></w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>";
+        let repeating_only_report = validate_bytes_limited(&zip_doc(repeating_only), cap_one);
+        assert_eq!(repeating_only_report.verdict, Verdict::Pass, "{repeating_only_report:?}");
+        assert!(repeating_only_report.findings.is_empty(), "{repeating_only_report:?}");
+
+        // Unresolved-namespace repeating marker in sole leading Fallback + independent pair:
+        // independent pair's Error survives AND namespace withholding is retained.
+        let unresolved_marker_then_independent = format!(
+            r#"<w:p xmlns:q="&unexpanded;"><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtPr><q:repeatingSection/></w:sdtPr><w:sdtContent><w:sdt/><w:sdt/>{resolved_pair}</w:sdtContent></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"#
+        );
+        let unresolved_report = validate_bytes_limited(&zip_doc(&unresolved_marker_then_independent), cap_one);
+        assert_eq!(unresolved_report.verdict, Verdict::Fail, "{unresolved_report:?}");
+        let unresolved_sdt: Vec<_> = unresolved_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(unresolved_sdt.len(), 1, "{unresolved_sdt:?}");
+        assert_eq!((unresolved_sdt[0].severity, unresolved_sdt[0].evidence), (Severity::Error, Evidence::Observed));
+        assert!(
+            unresolved_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED") && n.contains("namespace")),
+            "{:?}",
+            unresolved_report.coverage_notes
+        );
+
+        // Backstop: even if earlier candidates filled the pending Error queue before a late
+        // out-of-order w:sdtPr repeating marker exempted them, refusing admission to a later
+        // InlineError candidate must degrade to Incomplete rather than silently Passing.
+        let late_marker_backstop = format!(
+            "<w:p><w:sdt><mc:AlternateContent><mc:Fallback><w:sdtContent><w:sdt/><w:sdt/>{resolved_pair}</w:sdtContent><w:sdtPr><w15:repeatingSection/></w:sdtPr></mc:Fallback></mc:AlternateContent></w:sdt></w:p>"
+        );
+        let backstop_report = validate_bytes_limited(&zip_doc(&late_marker_backstop), cap_one);
+        assert_eq!(backstop_report.verdict, Verdict::Incomplete, "{backstop_report:?}");
+        assert!(
+            backstop_report.coverage_notes.iter().any(|n| n.contains("STRUCT-SDT-NESTED")),
+            "admission refusal must leave a withholding record: {:?}",
+            backstop_report.coverage_notes
+        );
+
+        // Ordinary overflow (3 real InlineErrors in a sole leading Fallback at cap=1) still Fails
+        // with one finding and a single standard truncation note.
+        let inline_err = "<w:p><w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>";
+        let ordinary_overflow = format!("<mc:AlternateContent><mc:Fallback>{inline_err}{inline_err}{inline_err}</mc:Fallback></mc:AlternateContent>");
+        let overflow_report = validate_bytes_limited(&zip_doc(&ordinary_overflow), cap_one);
+        assert_eq!(overflow_report.verdict, Verdict::Fail, "{overflow_report:?}");
+        let overflow_sdt: Vec<_> = overflow_report.findings.iter().filter(|f| f.rule == "STRUCT-SDT-NESTED").collect();
+        assert_eq!(overflow_sdt.len(), 1, "{overflow_sdt:?}");
+        assert_eq!(overflow_report.coverage_notes.iter().filter(|n| n.starts_with("more than 1 STRUCT-SDT-NESTED")).count(), 1);
     }
 
     #[test]
