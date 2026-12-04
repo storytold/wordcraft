@@ -18,6 +18,7 @@ mod styles;
 mod tabs_borders;
 mod tools;
 
+pub(super) use format::drop_direct_indents;
 use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, tog};
 pub use format::{cur as selection_para, fmt, indent, outdent};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
@@ -172,7 +173,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let lvl = p::u64(v, "level").unwrap_or(0).min(8) as u8;
             fmt(s, &|p| {
                 if let Some(n) = p.numbering.as_mut() {
+                    let moved = n.level != lvl;
                     n.level = lvl;
+                    if moved {
+                        format::drop_direct_indents(p);
+                    }
                 }
             })
         })

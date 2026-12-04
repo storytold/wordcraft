@@ -2,16 +2,16 @@ use super::boxes::{BoxInput, BoxLayout, Edges, Joint, frame_float, joined, layou
 use super::cache::has_page_number_fields;
 use super::ctx::{Ctx, Joining};
 use super::floats::{
-    FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect, late_floats,
-    place_late, place_objects, wrap_area,
+    AnchoredFloat, FloatAnchor, LateFloats, ObjFrame, ObjectPlacement, anchor_floats, body_wraps, continued_exclusions, fitting, float_rect,
+    late_floats, place_late, place_objects, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
-    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
-    ViewMode, outline, para,
+    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
+    outline, para,
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
@@ -109,7 +109,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
-    let pl = ctx.para_labelled(p, width, None, &[], label);
+    let pl = ctx.para_labelled(p, width, None, &[], 0.0, label);
     let notes = para_notes(ctx.doc, p, &pl);
     let mut new_notes = Vec::new();
     for line in &pl.lines {
@@ -272,10 +272,14 @@ struct Flow<'a> {
     label: Option<(String, Level)>,
     /// Where it was expected to start; floats anchored here are placed again if it starts elsewhere.
     guess: f32,
+    /// The space before it that its layout (`pl`) was broken with: the declared space before
+    /// until the flow settles what it really lays out, then that, so a later relay keeps a
+    /// Top-and-Bottom object in it pushing the first line to the same place.
+    space_applied: f32,
     excl_mark: usize,
     /// Where its automatic equation numbers start: each layout of it again counts from here.
     eq_start: u32,
-    float_rects: HashMap<usize, Rect>,
+    float_rects: HashMap<usize, AnchoredFloat>,
     pl: Arc<ParaLayout>,
     rel: Vec<para::Exclusion>,
     /// The page its fields were laid out for, and the width.
@@ -339,6 +343,7 @@ impl<'a> Flow<'a> {
             width,
             label,
             guess,
+            space_applied: space_before,
             excl_mark,
             eq_start,
             float_rects,
@@ -375,13 +380,14 @@ impl<'a> Flow<'a> {
         });
         (self.float_rects, self.pl, self.rel) = (rects, pl, rel);
         self.late = LateFloats::new(&late);
+        self.space_applied = before;
         (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
     }
 
     /// Lay the paragraph out again around the wrap areas `rel`, with its fields on their pages.
     fn relay(&mut self, ctx: &mut Ctx, rel: &[para::Exclusion]) -> Arc<ParaLayout> {
-        let (p, width, eq_start, label) = (self.p, self.laid_width, self.eq_start, &self.label);
-        with_page_map(ctx, &mut self.page_map, |ctx| again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, rel, label.clone())))
+        let (p, width, eq_start, label, space_before) = (self.p, self.laid_width, self.eq_start, &self.label, self.space_applied);
+        with_page_map(ctx, &mut self.page_map, |ctx| again(ctx, eq_start, |ctx| ctx.para_labelled(p, width, None, rel, space_before, label.clone())))
     }
 
     /// The space before the paragraph, after the one between it and the previous paragraph is
@@ -827,6 +833,7 @@ impl<'a> Flow<'a> {
             (self.float_rects, self.pl, self.rel) = (rects, relaid, relaid_rel);
             (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
             self.anchor_y = y0;
+            self.space_applied = 0.0;
             self.l0 = k;
         }
     }
@@ -1040,8 +1047,10 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
     let mut f = Flow::new(ctx, pb, p, (block, body_top));
     let spot = |pb: &PageBuilder| (pb.pages.len(), pb.col);
     let placed_at = spot(pb);
-    // A continuous section's top mid-page is not a page top, so the break still applies.
-    let broke_before = f.pl.rp.page_break_before && !f.fresh(pb) && !pb.web;
+    // A continuous section's top mid-page is not a page top, so the break still applies. A
+    // page-anchored frame is not content above the paragraph, so it does not make the break
+    // apply either: the frame's wrap area moves the text below or beside it (#8577).
+    let broke_before = f.pl.rp.page_break_before && !pb.at_page_top() && !pb.web;
     if broke_before {
         pb.new_page(block, body_top);
     }
@@ -1136,7 +1145,7 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
     let width = (pb.col_w() - indent - outline::SYMBOL_W).max(72.0);
     let q = outline::outline_para(ctx.doc, p, o.view.plain);
     ctx.fields.page = pb.number;
-    let pl = ctx.para_labelled(&q, width, None, &[], label);
+    let pl = ctx.para_labelled(&q, width, None, &[], 0.0, label);
     pb.y += pl.rp.space_before.max(0.0);
     let n = pl.lines.len();
     let l1 = if o.view.first_line_only && level >= outline::BODY { n.min(1) } else { n };
@@ -1248,6 +1257,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                         typing_word: None,
                         numeral: ctx.opts.numeral,
                         exclusions: &[],
+                        space_before: 0.0,
                         eq_number: ctx.eq_count,
                         read_line_spacing: if ctx.opts.view == ViewMode::Read { ctx.opts.read_line_spacing } else { None },
                         grid: ctx.grid,
@@ -1302,6 +1312,7 @@ mod tests {
     use wordcraft_doc::Pos;
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
+    use wordcraft_geom::Rect;
 
     #[test]
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {

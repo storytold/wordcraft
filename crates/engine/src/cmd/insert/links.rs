@@ -92,6 +92,11 @@ const NOT_ONE_LINE: [char; 7] = {
 
 /// The raw text of the selection when it is one run of one paragraph without breaks, pictures or fields.
 fn one_line_selection(s: &Session) -> Option<&str> {
+    // A column (block) selection has both ends in one paragraph but holds a piece of each line it
+    // covers: it isn't one line of text (#8581).
+    if s.column_segments().is_some_and(|segs| !segs.is_empty()) {
+        return None;
+    }
     let (a, b) = s.sel.ordered();
     if a.story != b.story || a.path != b.path {
         return None;

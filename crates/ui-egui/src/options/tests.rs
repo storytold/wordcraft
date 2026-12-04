@@ -179,6 +179,104 @@ fn options_panes_open_and_change_settings() {
     }
 }
 
+#[test]
+fn autosave_option_reflects_document_opt_out_and_reenables_on_tick() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-optout-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first_path, second_path) = (dir.join("first.docx"), dir.join("second.docx"));
+
+    let mut seed = app();
+    seed.run("text.insert", json!({"text": "Second document."})).unwrap();
+    seed.run("file.save", json!({"path": second_path.to_string_lossy()})).unwrap();
+
+    let mut a = app();
+    a.run("text.insert", json!({"text": "First document."})).unwrap();
+    a.run("file.save", json!({"path": first_path.to_string_lossy()})).unwrap();
+    let first = a.session.document_id();
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    a.run("file.open", json!({"path": second_path.to_string_lossy()})).unwrap();
+    let second = a.session.document_id();
+    a.run("file.autosave", json!({"value": true})).unwrap();
+    a.show_document(first).unwrap();
+    assert!(!a.autosaves(), "the first document keeps its opt-out");
+
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "save"})).unwrap();
+    let mut h = crate::test_harness::builder().build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 3);
+
+    let box_label = "AutoSave documents you have saved in WordCraft";
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "Options must show unticked while the active document's own switch is off"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).click();
+    options_frames(&mut h, 3);
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, box_label).accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "ticking re-enables AutoSave for the active document"
+    );
+    assert!(h.state().autosaves(), "AutoSave is enabled again for the first document");
+    h.state_mut().show_document(second).unwrap();
+    assert!(h.state().autosaves(), "the second document stays AutoSaved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autosave_option_enables_saved_files_without_authorizing_open_only_files() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-option-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("saved.docx");
+    let path = path.to_string_lossy();
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Saved for the AutoSave test."})).unwrap();
+    a.run("file.save", json!({"path": path})).unwrap();
+    a.run("file.autosave", json!({"value": false})).unwrap();
+    assert!(!a.autosaves());
+    let enable = |m: &mut OptionsModel<'_>| m.set("save.autosave", PrefValue::Bool(true));
+    with_model(&mut a, true, enable);
+    assert!(a.autosaves(), "Options re-enables an explicitly saved file");
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not grant permission to write an opened file");
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch may explicitly grant permission");
+    opened.run("file.autosave", json!({"value": false})).unwrap();
+    with_model(&mut opened, true, enable);
+    assert!(!opened.autosaves(), "Options must not restore a withdrawn grant for an opened file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autosave_option_retick_keeps_the_switch_approval_of_an_opened_file() {
+    let dir = std::env::temp_dir().join(format!("wc-ui-autosave-retick-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("opened.docx");
+    let mut seed = app();
+    seed.run("text.insert", json!({"text": "Opened for the AutoSave test."})).unwrap();
+    seed.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut opened = app();
+    opened.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    opened.run("file.autosave", json!({"value": true})).unwrap();
+    assert!(opened.autosaves(), "the document's switch grants permission");
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(false)));
+    with_model(&mut opened, true, |m| m.set("save.autosave", PrefValue::Bool(true)));
+    assert!(opened.autosaves(), "ticking the Options box again keeps the approval");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One table over the Choice rows and the document's privacy options.
 #[test]
 fn save_privacy_checkboxes_set_the_privacy_options() {
