@@ -219,14 +219,32 @@ mod tests {
         let url = "https://example.test/picture.png";
         let html = format!(r#"<meta http-equiv="content-type" content="text/html; charset=utf-8"><img src="{url}" alt="A &amp; B">"#);
         let url_and_alt = format!("{url}\r\nA & B");
-        for text in [url, "A & B", &url_and_alt] {
+        let title = "Picture title";
+        let srcset_url = "https://example.test/picture-2x.png";
+        let comma_srcset_url = "https://example.test/a,b.png";
+        let offers = [
+            (url, html.clone()),
+            ("A & B", html.clone()),
+            (&url_and_alt, html.clone()),
+            (title, format!(r#"<img src="{url}" title="{title}">"#)),
+            (srcset_url, format!(r#"<img src="{url}" srcset="{srcset_url} 2x">"#)),
+            (comma_srcset_url, format!(r#"<img src="{url}" srcset="{comma_srcset_url} 2x">"#)),
+        ];
+        for (text, html) in offers {
             let mut app = app_holding(&[Flavor::text(text), Flavor::new(HTML, html.as_bytes().to_vec()), rgba8(4, 4, 200)]);
             app.run("edit.paste", json!({})).unwrap();
-            assert_eq!(pictures(&mut app), 1);
+            assert_eq!(pictures(&mut app), 1, "clipboard text {text:?}");
             assert!(!app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains(text));
             app.run("edit.undo", json!({})).unwrap();
             assert_eq!(pictures(&mut app), 0);
         }
+
+        let false_match = "b.png";
+        let html = format!(r#"<img src="{url}" srcset="{comma_srcset_url} 2x">"#);
+        let mut app = app_holding(&[Flavor::text(false_match), Flavor::new(HTML, html.into_bytes()), rgba8(4, 4, 200)]);
+        app.run("edit.paste", json!({})).unwrap();
+        assert_eq!(pictures(&mut app), 0);
+        assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), false_match);
     }
 
     #[test]
