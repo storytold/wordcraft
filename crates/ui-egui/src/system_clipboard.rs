@@ -322,8 +322,7 @@ pub(crate) mod testing {
     /// [`MemoryClipboard`] that also answers `read_files` from a held `text/uri-list`, as the system and event
     /// clipboards do (the framework's memory clipboard answers none, so a test of copied files would find the
     /// clipboard holding only the list's text).
-    #[derive(Default)]
-    struct FilesClipboard(MemoryClipboard);
+    struct FilesClipboard(MemoryClipboard, Option<&'static str>);
 
     impl ClipboardBackend for FilesClipboard {
         fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
@@ -335,6 +334,9 @@ pub(crate) mod testing {
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            if let Some(error) = self.1 {
+                return Err(ClipboardError::Other(error.into()));
+            }
             self.0.read_image(limit)
         }
 
@@ -359,7 +361,12 @@ pub(crate) mod testing {
 
     /// An empty document whose window's clipboard holds `flavors`.
     pub(crate) fn app_holding(flavors: &[Flavor]) -> WordApp {
-        let mut clipboard = Clipboard::new(FilesClipboard::default());
+        app_holding_with_image_error(flavors, None)
+    }
+
+    /// Supply a backend read error for bitmap offers the memory clipboard would treat as absent.
+    pub(crate) fn app_holding_with_image_error(flavors: &[Flavor], image_error: Option<&'static str>) -> WordApp {
+        let mut clipboard = Clipboard::new(FilesClipboard(MemoryClipboard::default(), image_error));
         if !flavors.is_empty() {
             let _ = clipboard.write(flavors).unwrap();
         }

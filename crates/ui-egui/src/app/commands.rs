@@ -289,7 +289,7 @@ impl WordApp {
         if bitmap_if_empty
             && matches!(&r, Err(wordcraft_engine::CmdError::ClipboardEmpty))
             && let Some(clip) = system_clipboard::handle(self)
-            && let Ok(Some(png)) = paste_picture::bitmap_png(&clip)
+            && let Some(png) = paste_picture::bitmap_png(&clip).inspect_err(|e| self.status(e.clone()))?
         {
             return paste_picture::insert_bitmap(self, &png);
         }
