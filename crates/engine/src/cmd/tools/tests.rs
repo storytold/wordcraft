@@ -1841,12 +1841,14 @@ fn compare_mark_block_records_paragraph_mark_revisions_on_whole_block_changes() 
     assert_whole_block_mark_compare(rev_empty, orig_empty, "", false, false);
 }
 
-/// Issue #6899: when the revised document's paragraph mark already carries another author's
-/// pending deletion, a whole-paragraph insertion by compare must not leave the mark with both
-/// `ins` and `del` — on accept the deletion branch would remove the inserted paragraph (or join
-/// it away), losing the inserted break. The revised clone's mark keeps only the compare's `ins`.
+/// Supersedes #6974's `compare_inserted_paragraph_mark_drops_a_foreign_del` under the
+/// Word-measured accept-resolve semantics (#5920, #8051 merge disposition): when the revised
+/// document's paragraph mark already carries another author's pending deletion (with no run-level
+/// deletion), Compare accept-resolves pre-existing tracked deletions in both inputs before diffing.
+/// The deleted paragraph break joins "New line." onto "Keep end.", no foreign deletion or "Other"
+/// revision survives anywhere in the compared document, and `acceptAll` yields the joined text.
 #[test]
-fn compare_inserted_paragraph_mark_drops_a_foreign_del() {
+fn compare_accept_resolves_a_foreign_del_on_an_inserted_paragraphs_mark() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut rev = Document::from_text("Keep start.\nNew line.\nKeep end.");
     rev.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
@@ -1861,12 +1863,39 @@ fn compare_inserted_paragraph_mark_drops_a_foreign_del() {
     let mut s = Session::new(Document::from_text("Keep start.\nKeep end."));
     s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
     let _ = std::fs::remove_file(&path);
-    let ins = s.doc.body[1].as_para().expect("block 1 is the inserted paragraph");
-    assert!(ins.mark.ins.is_some(), "compare marks the whole inserted paragraph's mark");
-    assert!(ins.mark.del.is_none(), "the foreign del does not sit next to the compare's ins");
-    // Accepting keeps the inserted paragraph break: the text reads as the revised document's.
+
+    // Pre-existing mark deletion was accept-resolved before diffing: "New line." joined "Keep end.",
+    // so the compared body has 2 paragraphs rather than a 3rd whole-inserted paragraph.
+    assert_eq!(s.doc.body.len(), 2, "accept-resolving the foreign mark deletion must join block 1 onto block 2 before diffing");
+    assert!(
+        s.doc.revisions.iter().all(|r| r.author != "Other"),
+        "no foreign revision by Other may survive in the compare result: {:?}",
+        s.doc.revisions
+    );
+    for (i, block) in s.doc.body.iter().enumerate() {
+        let para = block.as_para().expect("body block is a paragraph");
+        assert!(para.mark.del.is_none(), "paragraph {i} mark must not carry a deletion stamp");
+        for run in &para.runs {
+            if let Some(idx) = run.props.del {
+                let rev_entry = usize::try_from(idx).ok().and_then(|k| s.doc.revisions.get(k)).expect("run del index must resolve");
+                assert_ne!(rev_entry.author, "Other", "paragraph {i} run carries a foreign deletion");
+            }
+        }
+    }
+    assert!(
+        s.doc.body[1].as_para().unwrap().runs.iter().any(|r| r.props.ins.is_some()),
+        "joined text difference in block 1 must still be marked inserted by compare"
+    );
+
+    let mut s_rej = Session::new(s.doc.clone());
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_rej.doc.plain_text(StoryRef::Body), "Keep start.\nKeep end.");
+    assert_eq!(s_rej.doc.body.len(), 2);
+
     s.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep start.\nNew line.\nKeep end.");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep start.\nNew line.Keep end.");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(s.run("review.changes", &json!({})).unwrap(), json!([]));
 }
 
 /// Issue #6899, inside a table: `mark_block` recurses into cells, so a paragraph mark there gets
