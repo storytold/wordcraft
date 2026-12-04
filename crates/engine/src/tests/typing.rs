@@ -2407,6 +2407,57 @@ fn arrow(s: &mut Session, key: &str) {
     run(s, id, if extend { json!({"extend": true}) } else { json!({}) });
 }
 
+#[test]
+fn arrow_keys_skip_wholly_deleted_paragraphs_in_no_markup() {
+    for (text, last) in [("AB\nCD\nEF", 2), ("AB\nCD\nDE\nEF", 3)] {
+        let mut s = typed(text);
+        let after_a = Pos::body(0, 1);
+        let before_f = Pos::body(last, 1);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.range", json!({"anchor": after_a, "focus": before_f}));
+        run(&mut s, "text.delete", json!({}));
+        for i in 1..last {
+            let middle = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+            assert!(middle.mark.del.is_some() && middle.runs.iter().all(|r| r.props.del.is_some()));
+        }
+
+        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+        for (from, key, shift, across, next) in [
+            (after_a.clone(), "Right", "Shift+Right", Pos::body(last, 0), Pos::body(last, 2)),
+            (before_f.clone(), "Left", "Shift+Left", Pos::body(0, 2), Pos::body(0, 0)),
+        ] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, shift);
+            assert_eq!((&s.sel.anchor, &s.sel.focus), (&from, &across));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert!(s.sel.is_collapsed());
+            assert_eq!(s.sel.focus, across);
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, next);
+        }
+
+        run(&mut s, "review.markup", json!({"value": "allMarkup"}));
+        run(&mut s, "review.trackingOptions", json!({"balloons": "inline"}));
+        for (from, key, expected) in [(Pos::body(0, 2), "Right", Pos::body(1, 0)), (Pos::body(last, 0), "Left", Pos::body(last - 1, 2))] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, expected);
+        }
+    }
+}
+
+#[test]
+fn arrow_keys_stop_in_a_visible_empty_paragraph_in_no_markup() {
+    let mut s = typed("AB\n\nEF");
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for (from, key) in [(Pos::body(0, 2), "Right"), (Pos::body(2, 0), "Left")] {
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+    }
+}
+
 /// The equation being edited and the caret in it.
 fn editing(s: &Session) -> Option<(Pos, wordcraft_doc::math_edit::MathPos)> {
     s.math.as_ref().map(|m| (m.at.clone(), m.pos.clone()))
