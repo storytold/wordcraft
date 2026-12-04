@@ -581,8 +581,9 @@ fn escape_in_a_ribbon_list_does_not_open_the_context_menu() {
         .map(|n| n.rect())
         .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
         .expect("the ribbon has a size field");
+    // The list ends on its last whole row and scrolls the rest (craft-libs f2b9450d8), so 28 is no longer in it unscrolled.
     click_at(&mut h, pos2(size.max.x + 8.0, size.center().y));
-    let list_open = |h: &H| h.query_all_by_label("28").next().is_some();
+    let list_open = |h: &H| h.query_all_by_label("24").next().is_some();
     assert!(list_open(&h), "the size list is open");
     press_key(&mut h, egui::Key::Escape, Default::default());
     assert!(!list_open(&h), "Escape closes the size list");
@@ -643,10 +644,10 @@ fn picking_from_a_ribbon_list_over_the_page_keeps_the_bar_away() {
         .expect("the ribbon has a size box");
     click_at(&mut h, pos2(size_box.max.x + 8.0, size_box.center().y));
     assert!(!bar_shown(&h), "opening the ribbon's list puts the bar away");
-    let item = h.get_by_label("28").rect().center();
-    assert!(canvas(&h).contains(item), "the list's 28 should hang over the page for this test");
+    let item = h.get_by_label("24").rect().center();
+    assert!(canvas(&h).contains(item), "the list's 24 should hang over the page for this test");
     click_at(&mut h, item);
-    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(28.0), "the ribbon's size list applied 28 pt");
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(24.0), "the ribbon's size list applied 24 pt");
     assert!(!visible(h.state()) && !bar_shown(&h), "the bar stays away after a pick from the ribbon's list");
 }
 
@@ -977,5 +978,27 @@ fn automatic_and_no_color_preview_on_hover() {
         h.key_press(egui::Key::Escape);
         steps(&mut h);
         assert_eq!(h.state().canvas.command_previewed, None, "{button} {item_label}: Escape clears the preview");
+    }
+}
+
+/// A size typed into the bar's size box applies when Enter is pressed. The box's
+/// text was rebuilt from the selection on every pass, so what was typed was gone by then.
+#[test]
+fn a_size_typed_into_the_bar_size_box_applies_on_enter() {
+    let mut h = bar_over("brown fox");
+    for typed in ["20", "16.5"] {
+        h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+        steps(&mut h);
+        let selection = h.state().session.sel.clone();
+        let before = format_state(&mut h).get("size").and_then(Value::as_f64);
+        let at = size_box(&h).center();
+        click_at(&mut h, at);
+        press_key(&mut h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+        h.event(egui::Event::Text(typed.into()));
+        steps(&mut h);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), before, "typing {typed} alone changes nothing");
+        press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
+        assert_eq!(h.state().session.sel, selection, "the selection stays");
     }
 }

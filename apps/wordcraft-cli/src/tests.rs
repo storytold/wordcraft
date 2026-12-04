@@ -565,6 +565,64 @@ fn script_builds_a_document_and_saves_docx_and_pdf_relative_to_the_script() {
 }
 
 #[test]
+fn run_saves_each_cli_output_and_still_accepts_a_single_save() {
+    let dir = script_dir("cli-saves");
+    let input = dir.join("in.docx");
+    let docx = dir.join("out.docx");
+    let pdf = dir.join("out.pdf");
+    run(&args(&["run", "--template", "sample", "--save", &input.to_string_lossy()])).unwrap();
+    run(&args(&["run", "--file", &input.to_string_lossy(), "--save", &docx.to_string_lossy(), "--save", &pdf.to_string_lossy()])).unwrap();
+    assert_eq!(listed_text(&open(&docx, None).unwrap().doc).unwrap(), listed_text(&open(&input, None).unwrap().doc).unwrap());
+    assert!(std::fs::read(pdf).unwrap().starts_with(b"%PDF"));
+}
+
+#[test]
+fn run_saves_script_and_cli_outputs() {
+    let dir = script_dir("mixed-saves");
+    let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.txt","script.docx"]}"#);
+    let first = dir.join("cli.txt");
+    let second = dir.join("cli.docx");
+    run(&args(&["run", "--save", &first.to_string_lossy(), "--script", &script, "--save", &second.to_string_lossy()])).unwrap();
+    for path in [dir.join("script.txt"), dir.join("script.docx"), first, second] {
+        assert!(path.is_file(), "{} was not written", path.display());
+    }
+}
+
+#[test]
+fn run_rejects_a_missing_second_save_path_before_writing() {
+    let dir = script_dir("missing-save");
+    let first = dir.join("first.docx");
+    let first_path = first.to_string_lossy();
+    for tail in [vec!["--save"], vec!["--save", "--print"], vec!["--save", ""]] {
+        let mut argv: Vec<&str> = vec!["run", "--save", &first_path];
+        argv.extend(tail);
+        assert_eq!(run(&args(&argv)), Err("run: --save requires a path".into()));
+        assert!(!first.exists());
+    }
+}
+
+#[test]
+fn run_preflights_script_and_cli_outputs_in_order_before_writing() {
+    let dir = script_dir("preflight-saves");
+    let first = dir.join("first.docx");
+    let invalid = dir.join("missing/later.docx");
+    let last = dir.join("missing-too/last.docx");
+    let mut script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["missing-script/script.docx"]}"#);
+    let first_path = first.to_string_lossy();
+    let invalid_path = invalid.to_string_lossy();
+    let last_path = last.to_string_lossy();
+    let argv = |script: &str| args(&["run", "--save", &first_path, "--save", &invalid_path, "--script", script, "--save", &last_path]);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("script.docx"), "{err}");
+    assert!(!first.exists());
+
+    script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.docx"]}"#);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("later.docx"), "{err}");
+    assert!(!first.exists() && !dir.join("script.docx").exists());
+}
+
+#[test]
 fn script_with_a_bad_output_writes_no_output() {
     let dir = script_dir("badout");
     let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["a.docx","b.xyz"]}"#);
@@ -650,6 +708,70 @@ fn script_reads_from_a_stream_and_caps_its_size() {
     let e = script::load_from(big, "-", None).unwrap_err();
     assert!(e.contains("too large"), "{e}");
     assert!(script::load_from(&b"{"[..], "-", None).is_err());
+}
+
+#[test]
+fn run_result_warnings_use_stderr_without_print() {
+    use std::process::Command;
+
+    const CHILD_ARGS: &str = "WORDCRAFT_CLI_WARNING_TEST_ARGS";
+    const STORE: &str = "WORDCRAFT_CLI_WARNING_TEST_STORE";
+    const WARNING: &str = "added for this session only: couldn't store it";
+    if let Ok(argv) = std::env::var(CHILD_ARGS) {
+        let store = PathBuf::from(std::env::var_os(STORE).unwrap());
+        wordcraft_fonts::FontDb::global().load_user_fonts(&store);
+        run(&serde_json::from_str::<Vec<String>>(&argv).unwrap()).unwrap();
+        // Bypass the test harness summary so the parent sees only the same header and the CLI's
+        // output. Each child has its own font database and never configures a real user store.
+        std::process::exit(0);
+    }
+
+    let dir = script_dir("run-warnings");
+    let store = dir.join("not-a-directory");
+    std::fs::write(&store, b"blocked font store").unwrap();
+    // Like the engine's font.add fixture, rename the bundled JetBrains Mono family in memory
+    // so it is treated as a new face. No additional font asset is used.
+    let mut font = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
+    let utf16 = |name: &str| name.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (old, new) in [(b"JetBrains Mono".to_vec(), b"Cli Fixture 42".to_vec()), (utf16("JetBrains Mono"), utf16("Cli Fixture 42"))] {
+        let mut start = 0;
+        while let Some(at) = font[start..].windows(old.len()).position(|bytes| bytes == old) {
+            let range = start + at..start + at + old.len();
+            start = range.end;
+            font[range].copy_from_slice(&new);
+        }
+    }
+    let path = dir.join("fixture.ttf");
+    std::fs::write(&path, font).unwrap();
+    let params = json!({"path": path.to_string_lossy()});
+    let spec = format!("font.add={params}");
+    let script = write_script(&dir, &json!({"commands": [{"command": "font.add", "params": params}]}).to_string());
+
+    let child = |argv: &[&str]| {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::run_result_warnings_use_stderr_without_print", "--nocapture"])
+            .env(CHILD_ARGS, json!(argv).to_string())
+            .env(STORE, &store)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (header, quiet_stderr) = child(&["run", "--cmd", "caret.docEnd"]);
+    assert!(quiet_stderr.is_empty(), "{quiet_stderr}");
+    for argv in [["run", "--cmd", &spec], ["run", "--script", &script]] {
+        let (stdout, stderr) = child(&argv);
+        assert_eq!(stdout, header);
+        assert!(stderr.starts_with(&format!("wordcraft-cli: warning: {WARNING}")), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+
+        let (stdout, stderr) = child(&[argv[0], argv[1], argv[2], "--print"]);
+        assert!(stderr.is_empty(), "{stderr}");
+        let result = stdout.strip_prefix(&header).unwrap().strip_prefix("font.add: ").unwrap();
+        let result: Value = serde_json::from_str(result).unwrap();
+        let warning = result["warning"].as_str().unwrap();
+        assert!(warning.starts_with(WARNING), "{result}");
+    }
 }
 
 #[test]
