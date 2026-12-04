@@ -160,3 +160,39 @@ fn citations_provider_menu_has_zotero_checked() {
     let checked = items.first().map(|n| n.accesskit_node().toggled().is_some() || n.accesskit_node().is_selected().is_some());
     assert_eq!(checked, Some(true), "and it is marked as the chosen one");
 }
+
+/// A size picked on Insert › Table's grid, with the pointer or the keys, hands the keyboard to the new table, so
+/// what is typed next goes into its first cell. The menu's close gave focus back to the Table button, and the typing
+/// was lost.
+#[test]
+fn typing_after_a_table_grid_pick_goes_into_the_new_table() {
+    use egui::accesskit::Role;
+    for by_keys in [false, true] {
+        let how = if by_keys { "keys" } else { "pointer" };
+        let mut a = app();
+        a.ui.mini_toolbar = false;
+        a.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1920.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(2);
+        if by_keys {
+            // Enter on the focused Table button opens the grid on 1 × 1; the arrows move to 2 × 2 and Enter picks it.
+            h.get_by_role_and_label(Role::Button, "Table").focus();
+            h.run_steps(3);
+            for key in [egui::Key::Enter, egui::Key::ArrowRight, egui::Key::ArrowDown, egui::Key::Enter] {
+                h.key_press(key);
+                h.run_steps(3);
+            }
+        } else {
+            h.get_by_role_and_label(Role::Button, "Table").click();
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::GridCell, "2x2 Table").click();
+            h.run_steps(3);
+        }
+        assert!(h.state().session.sel.focus.path.cell().is_some(), "{how}: the caret is in the new table");
+        assert!(h.state().canvas.focused(&h.ctx), "{how}: the page has the keyboard after the pick");
+        h.event(egui::Event::Text("Copper".into()));
+        h.run_steps(2);
+        let s = &h.state().session;
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "Copper", "{how}: the typing went into the first cell");
+    }
+}

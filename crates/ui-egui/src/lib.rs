@@ -437,6 +437,10 @@ pub struct WordApp {
     /// The font database's [`generation`](wordcraft_fonts::FontDb::generation) last seen: when
     /// fonts are added or removed (by any route) the font lists and the layout are refreshed.
     font_generation: u64,
+    /// Test-only catalog override so UI tests list only fixed `assets/fonts/` without scanning
+    /// the host's system fonts.
+    #[cfg(test)]
+    pub(crate) font_catalog: Option<std::sync::Arc<craft::font_manager::Catalog>>,
     /// Focus (#1678): the ribbon is dropped down from the Focus bar, over the page. The shell
     /// owns the flag while it draws; the app reads it back after each pass.
     pub(crate) ribbon_dropped: bool,
@@ -458,6 +462,11 @@ pub struct WordApp {
     /// The display scale (native pixels per point) seen in the last frame, 1.0 before the first;
     /// `ui.interfaceSize` reports the size Auto draws at with it.
     native_scale: f32,
+    /// The window is drawn by the processor, not a graphics card (WARP on Windows, llvmpipe on
+    /// Linux; #2221): the desktop app sets it once it knows the adapter. Every animated frame is
+    /// then the whole window drawn in software, so animations that follow the system stop
+    /// ([`WordApp::set_software_drawing`]).
+    software_drawing: bool,
     /// The most pixels per point Auto may draw at on this screen ([`theme::auto_scale_limit`], #4030).
     auto_scale_limit: f32,
     /// A pre-#822 interface size (percent on top of the display scale) waiting for the first frame
@@ -500,10 +509,14 @@ pub struct WordApp {
     /// Read Aloud: the start of the sentence the caret was last moved to, and the last error shown.
     pub(crate) read_aloud_at: Option<wordcraft_engine::doc::Pos>,
     pub(crate) read_aloud_error: Option<String>,
-    /// The file the document was last explicitly saved to in this session; AutoSave writes only
-    /// there. A file that was merely opened isn't rewritten until the user saves it: saving drops
-    /// whatever WordCraft can't represent (content controls, charts, macros…).
+    /// The file the document was last explicitly saved to in this session.
     autosave_path: Option<std::path::PathBuf>,
+    /// The document's explicit AutoSave switch choice. None follows the shared preference
+    /// once the document has been saved here.
+    autosave_choice: Option<bool>,
+    /// The file on disk the document was read from or saved to. A document opened from bytes
+    /// (`file.open` with `data`) only names a file, so the AutoSave switch can't cover it.
+    read_from: Option<std::path::PathBuf>,
     /// Web: saves the browser's picker hasn't finished yet (#1315).
     saves_in_flight: Vec<SaveInFlight>,
     /// The Save Changes prompt this window is running and the command it holds back.
