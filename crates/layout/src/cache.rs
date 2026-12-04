@@ -16,6 +16,9 @@ pub(crate) struct Key {
     pub(crate) table: u64,
     pub(crate) notes: u64,
     pub(crate) excl: u64,
+    /// The space before the paragraph layout applied above it, which a Top-and-Bottom object in
+    /// it is laid out again below ([`para::ParaEnv::space_before`]).
+    pub(crate) space_before: u32,
     pub(crate) eq: u32,
     pub(crate) read_spacing: Option<u32>,
     pub(crate) grid: (u32, u32, u32, bool),
@@ -149,6 +152,10 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     let outline = (opts.view == ViewMode::Outline).then(|| opts.outline.as_ref().is_some_and(|o| o.plain));
     let mut h = std::collections::hash_map::DefaultHasher::new();
     styles.hash(&mut h);
+    // Theme fonts affect East Asian slot resolution (when `font_ea_theme` is set).
+    doc.settings.major_font.hash(&mut h);
+    doc.settings.minor_font.hash(&mut h);
+    doc.passthrough.get("wordcraft:theme.fonts").hash(&mut h);
     // The compatibility mode changes paragraph layout too (widow control in table cells).
     doc.settings.compat_mode.hash(&mut h);
     opts.show_hidden.hash(&mut h);

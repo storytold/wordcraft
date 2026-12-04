@@ -167,6 +167,19 @@ fn imported_word_close_waits_for_save_as_and_keeps_failed_or_cancelled_drafts() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Spec rules 5 and 6: cancelling the Save As a quit's Save opened cancels the quit.
+#[test]
+fn cancelling_save_as_cancels_the_quit() {
+    let (mut a, files) = async_app();
+    a.run("text.insert", json!({"text": "Draft"})).unwrap();
+    assert!(!a.quit());
+    assert_eq!(a.run("ui.saveChanges", json!({"answer": "save"})).unwrap()["pending"], "saveAs");
+    answer(&files, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["done"], false);
+    assert!(a.closing.is_none() && !a.quit_requested && a.session.dirty, "nothing closes, nothing is lost");
+    assert!(!a.quit(), "the next quit asks again");
+}
+
 /// A late Save As answer belongs to the imported document that opened the picker: once that
 /// document is closed, it writes nothing.
 #[test]
