@@ -243,6 +243,24 @@ pub(crate) struct TextChildHit {
     pub child: String,
 }
 
+/// Activation certainty of an otherwise-qualifying carrier reference (`w:headerReference` or
+/// `c:chart`) collected from the main document part for `STRUCT-TEXT-CHILD`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarrierRefActivation {
+    /// Definitively selected (outside `mc:AlternateContent` or inside a selected `mc:Choice`).
+    Active,
+    /// Inside an `mc:AlternateContent` block with a leading `mc:Fallback` (deferred to #8848).
+    LeadingFallback,
+    /// Inside an unresolved `mc:AlternateContent` branch or uncertain MCE scope.
+    Unresolved,
+}
+
+/// One qualifying carrier reference collected from the main document part.
+pub(crate) struct CarrierRef {
+    pub id: RelId,
+    pub activation: CarrierRefActivation,
+}
+
 /// Structural role of an open element frame for `STRUCT-TEXT-CHILD` literal carrier-placement checks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CarrierStep {
@@ -582,10 +600,10 @@ pub(crate) struct PartScan {
     pub text_child_hits: Vec<TextChildHit>,
     /// Whether `text_child_hits` reached the per-rule finding cap.
     pub text_child_hits_capped: bool,
-    /// Active in-scope `w:headerReference/@r:id` values from the main document part.
-    pub active_header_refs: Vec<RelId>,
-    /// Active in-scope `c:chart/@r:id` values from the main document part's drawing carrier chain.
-    pub active_chart_refs: Vec<RelId>,
+    /// Qualifying `w:headerReference/@r:id` values from the main document part (active or withheld).
+    pub active_header_refs: Vec<CarrierRef>,
+    /// Qualifying `c:chart/@r:id` values from the main document part's drawing carrier chain.
+    pub active_chart_refs: Vec<CarrierRef>,
     /// Whether active header/chart carrier reference collection hit the fact budget.
     pub active_carriers_capped: bool,
 }
@@ -956,10 +974,10 @@ struct State {
     text_child_hits: Vec<TextChildHit>,
     /// Whether `text_child_hits` hit the per-rule finding cap.
     text_child_hits_capped: bool,
-    /// Active in-scope `w:headerReference/@r:id` values collected from `MainDocument`.
-    active_header_refs: Vec<RelId>,
-    /// Active in-scope `c:chart/@r:id` values collected from `MainDocument`.
-    active_chart_refs: Vec<RelId>,
+    /// Qualifying `w:headerReference/@r:id` values collected from `MainDocument`.
+    active_header_refs: Vec<CarrierRef>,
+    /// Qualifying `c:chart/@r:id` values collected from `MainDocument`.
+    active_chart_refs: Vec<CarrierRef>,
     /// Whether active carrier reference collection hit the fact budget.
     active_carriers_capped: bool,
     /// Deduplicated, capped namespace URIs declared in `mc:Ignorable` on open ancestor elements.
@@ -3669,21 +3687,34 @@ fn root_carrier_is(frames: &[Frame], want: CarrierStep) -> bool {
     frames.iter().find(|f| !is_transparent_mce_frame(f)).is_some_and(|f| f.carrier_step == want)
 }
 
-/// Collect active in-scope `w:headerReference` and `c:chart` relationship ids from the main
-/// document part for `STRUCT-TEXT-CHILD` literal Error carrier gating.
+/// Classify the activation certainty of a qualifying carrier reference at the current MCE position.
+fn carrier_ref_activation(alt_stack: &[AltCtx], uncertain: bool) -> Option<CarrierRefActivation> {
+    match branch_selection(alt_stack) {
+        BranchSelection::Unselected => None,
+        BranchSelection::LeadingFallback => Some(CarrierRefActivation::LeadingFallback),
+        BranchSelection::Unresolved => Some(CarrierRefActivation::Unresolved),
+        BranchSelection::Selected => Some(if uncertain { CarrierRefActivation::Unresolved } else { CarrierRefActivation::Active }),
+    }
+}
+
+/// Collect qualifying `w:headerReference` and `c:chart` relationship ids (active or MCE-withheld)
+/// from the main document part for `STRUCT-TEXT-CHILD` literal Error carrier gating.
 fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, uncertain: bool, cap: usize) {
     observation_contract! {
         rules: "-";
         collections: "field.active_chart_refs*2,field.active_header_refs*2,field.alt_stack*1,field.frames*2";
-        scope: "active in-scope headerReference and chart carrier references in the main document part";
+        scope: "qualifying headerReference and chart carrier references in the main document part";
         loss: "source unavailable or malformed; XML event/depth budget; fact budget";
-        fallback: "collect only proven active references; record cap exhaustion as Incomplete";
+        fallback: "collect active references and MCE-withheld references (leading mc:Fallback or unresolved branch); record cap exhaustion as Incomplete";
         package_loss: "independent";
     }
 
-    if uncertain || state.a_ext_depth > 0 || state.unresolved_ext_depth > 0 || branch_selection(&state.alt_stack) != BranchSelection::Selected {
+    if state.a_ext_depth > 0 || state.unresolved_ext_depth > 0 {
         return;
     }
+    let Some(activation) = carrier_ref_activation(&state.alt_stack, uncertain) else {
+        return;
+    };
     if id.w()
         && id.local == "headerReference"
         && is_active_header_ref_placement(&state.frames)
@@ -3693,7 +3724,7 @@ fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribu
         if state.active_header_refs.len() >= cap {
             state.active_carriers_capped = true;
         } else {
-            state.active_header_refs.push(RelId::from(rid));
+            state.active_header_refs.push(CarrierRef { id: RelId::from(rid), activation });
         }
     } else if id.local_w(NS_C)
         && id.local == "chart"
@@ -3703,7 +3734,7 @@ fn collect_active_text_carriers(state: &mut State, id: &ElemId, attrs: &[Attribu
         if state.active_chart_refs.len() >= cap {
             state.active_carriers_capped = true;
         } else {
-            state.active_chart_refs.push(RelId::from(rid));
+            state.active_chart_refs.push(CarrierRef { id: RelId::from(rid), activation });
         }
     }
 }

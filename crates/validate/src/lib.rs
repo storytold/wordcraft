@@ -1823,8 +1823,8 @@ fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Ac
 /// pass, graded once the main document part's active `w:headerReference` and `c:chart` ids are known.
 #[derive(Default)]
 struct PendingTextScans {
-    main_header_refs: Vec<RelId>,
-    main_chart_refs: Vec<RelId>,
+    main_header_refs: Vec<scan::CarrierRef>,
+    main_chart_refs: Vec<scan::CarrierRef>,
     hits_by_part: Vec<(String, Vec<scan::TextChildHit>, bool)>,
     total_hits: usize,
     total_capped: bool,
@@ -1860,51 +1860,99 @@ fn record_text_scan(pending: &mut PendingTextScans, scope: scan::TextPartScope, 
     pending.hits_by_part.push((part.to_string(), hits, capped));
 }
 
-/// Resolve the exact active `w:hdr` parts (via in-scope `w:headerReference` in `main` -> `header`
-/// relationship -> exact `HEADER_CONTENT_TYPE`) and active chart parts (via in-scope `c:chart` in
-/// `main`'s probed drawing chain -> `chart` relationship -> exact `CHART_CONTENT_TYPE`) for
-/// `STRUCT-TEXT-CHILD` literal Error gating.
-fn resolve_active_text_parts(pkg: &Package, header_refs: &[RelId], chart_refs: &[RelId]) -> (HashSet<String>, HashSet<String>) {
+/// Resolved activation certainty for qualifying `w:hdr` and chart target parts.
+struct ResolvedTextCarriers {
+    headers: HashMap<String, scan::CarrierRefActivation>,
+    charts: HashMap<String, scan::CarrierRefActivation>,
+}
+
+/// Merge two carrier activation states for the same target part (`Active` > `LeadingFallback` >
+/// `Unresolved`).
+fn merge_carrier_activation(map: &mut HashMap<String, scan::CarrierRefActivation>, target: String, next: scan::CarrierRefActivation) {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*2,field.rels*1,type.HashSet*4";
-        scope: "main document part active header and chart carrier resolution via first-bound main relationships";
-        loss: "missing, malformed, or incomplete main relationships part or content types";
-        fallback: "admit to Error only proven active carriers with exact prescribed content types";
+        collections: "type.HashMap*1";
+        scope: "per-target carrier activation merge across qualifying main-part references";
+        loss: "none";
+        fallback: "prefer Active over LeadingFallback over Unresolved so a resolved active reference is never masked by an unresolved branch";
         package_loss: "independent";
     }
 
-    let mut active_headers = HashSet::new();
-    let mut active_charts = HashSet::new();
+    use scan::CarrierRefActivation::{Active, LeadingFallback, Unresolved};
+    map.entry(target)
+        .and_modify(|cur| match (*cur, next) {
+            (Active, _) | (LeadingFallback, LeadingFallback | Unresolved) | (Unresolved, Unresolved) => {}
+            (_, Active) => *cur = Active,
+            (Unresolved, LeadingFallback) => *cur = LeadingFallback,
+        })
+        .or_insert(next);
+}
+
+/// Resolve the qualifying `w:hdr` parts (via `w:headerReference` in `main` -> `header`
+/// relationship -> exact `HEADER_CONTENT_TYPE`) and chart parts (via `c:chart` in `main`'s probed
+/// drawing chain -> `chart` relationship -> exact `CHART_CONTENT_TYPE`) for `STRUCT-TEXT-CHILD`
+/// literal Error gating and leading-`mc:Fallback` / unresolved-branch withholding.
+fn resolve_active_text_parts(pkg: &Package, header_refs: &[scan::CarrierRef], chart_refs: &[scan::CarrierRef]) -> ResolvedTextCarriers {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*2,field.rels*1,type.HashMap*2";
+        scope: "main document part qualifying header and chart carrier resolution via first-bound main relationships";
+        loss: "missing, malformed, or incomplete main relationships part or content types";
+        fallback: "admit to Error only proven active carriers with exact prescribed content types; retain leading-Fallback/unresolved references for withholding";
+        package_loss: "independent";
+    }
+
+    let mut headers = HashMap::new();
+    let mut charts = HashMap::new();
     let Resolution::One(main) = &pkg.main else {
-        return (active_headers, active_charts);
+        return ResolvedTextCarriers { headers, charts };
     };
     let want_rels = rels_part_name(main);
     let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want_rels)) else {
-        return (active_headers, active_charts);
+        return ResolvedTextCarriers { headers, charts };
     };
     let by_id = package::relationship_bindings(rp);
-    for id in header_refs {
-        if let Resolution::One(rel) = by_id.resolve(id.as_str())
+    for cref in header_refs {
+        if let Resolution::One(rel) = by_id.resolve(cref.id.as_str())
             && !rel.external
             && rel.role.kind() == Some("header")
             && let Some(target) = &rel.target_abs
             && pkg.content_types.of(target) == Some(package::HEADER_CONTENT_TYPE)
         {
-            active_headers.insert(target.to_ascii_lowercase());
+            merge_carrier_activation(&mut headers, target.to_ascii_lowercase(), cref.activation);
         }
     }
-    for id in chart_refs {
-        if let Resolution::One(rel) = by_id.resolve(id.as_str())
+    for cref in chart_refs {
+        if let Resolution::One(rel) = by_id.resolve(cref.id.as_str())
             && !rel.external
             && rel.role.kind() == Some("chart")
             && let Some(target) = &rel.target_abs
             && pkg.content_types.of(target) == Some(package::CHART_CONTENT_TYPE)
         {
-            active_charts.insert(target.to_ascii_lowercase());
+            merge_carrier_activation(&mut charts, target.to_ascii_lowercase(), cref.activation);
         }
     }
-    (active_headers, active_charts)
+    ResolvedTextCarriers { headers, charts }
+}
+
+/// If a `STRUCT-TEXT-CHILD` candidate is not already in the active Error set, return the
+/// withholding reason when activating the part's leading-`mc:Fallback` or unresolved carrier
+/// reference would place the candidate in the literal Error set.
+fn carrier_withholding_reason(
+    container: scan::TextContainer,
+    child_class: scan::TextChildClass,
+    carrier: scan::TextCarrier,
+    header_act: Option<scan::CarrierRefActivation>,
+    chart_act: Option<scan::CarrierRefActivation>,
+) -> Option<scan::CarrierRefActivation> {
+    use scan::CarrierRefActivation::{LeadingFallback, Unresolved};
+    if matches!(header_act, Some(LeadingFallback | Unresolved)) && is_measured_text_error_cell(container, child_class, carrier, true, false) {
+        return header_act;
+    }
+    if matches!(chart_act, Some(LeadingFallback | Unresolved)) && is_measured_text_error_cell(container, child_class, carrier, false, true) {
+        return chart_act;
+    }
+    None
 }
 
 /// Literal measured REFUSES table (`#8232`, critic disposition (a)).
@@ -1943,6 +1991,80 @@ fn is_measured_text_error_cell(
     }
 }
 
+/// Grade and emit `STRUCT-TEXT-CHILD` candidates collected for one part.
+fn emit_part_text_child_hits(
+    part: &str,
+    hits: Vec<scan::TextChildHit>,
+    capped: bool,
+    carriers: &ResolvedTextCarriers,
+    interim_warned: &mut bool,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "STRUCT-TEXT-CHILD";
+        collections: "field.charts*1,field.headers*1,type.Vec*1";
+        scope: "per-part literal measured-cell Error, MCE carrier withholding, and interim Warning emission";
+        loss: "per-rule finding cap";
+        fallback: "emit Error only for active measured REFUSES cells; withhold to Incomplete when activation depends on a leading mc:Fallback or unresolved branch; otherwise grade Warning interim";
+        package_loss: "independent";
+    }
+
+    let lower = part.to_ascii_lowercase();
+    let header_act = carriers.headers.get(&lower).copied();
+    let chart_act = carriers.charts.get(&lower).copied();
+    let active_header = header_act == Some(scan::CarrierRefActivation::Active);
+    let active_chart = chart_act == Some(scan::CarrierRefActivation::Active);
+    let mut leading_fallback_withheld = false;
+    let mut unresolved_withheld = false;
+    for hit in hits {
+        if is_measured_text_error_cell(hit.container, hit.child_class, hit.carrier, active_header, active_chart) {
+            acc.add(
+                "STRUCT-TEXT-CHILD",
+                Some(part.to_string()),
+                format!("text-only container {} in {part} contains element child <{}>", hit.container.name(), hit.child),
+            );
+        } else if let Some(reason) = carrier_withholding_reason(hit.container, hit.child_class, hit.carrier, header_act, chart_act) {
+            if reason == scan::CarrierRefActivation::LeadingFallback {
+                leading_fallback_withheld = true;
+            } else {
+                unresolved_withheld = true;
+            }
+        } else {
+            *interim_warned = true;
+            acc.add_graded(
+                "STRUCT-TEXT-CHILD",
+                Severity::Warning,
+                Evidence::MsDocumented,
+                Some(part.to_string()),
+                format!(
+                    "text-only container {} in {part} contains element child <{}> (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)",
+                    hit.container.name(),
+                    hit.child
+                ),
+            );
+        }
+    }
+    if leading_fallback_withheld {
+        acc.note(format!(
+            "{part}: STRUCT-TEXT-CHILD was withheld because its qualifying carrier reference sits inside an mc:AlternateContent block with a leading mc:Fallback (deferred to #8848)"
+        ));
+        acc.set_incomplete();
+    }
+    if unresolved_withheld {
+        acc.note(format!(
+            "{part}: STRUCT-TEXT-CHILD was withheld because its qualifying carrier reference sits inside an unresolved MCE branch or scope"
+        ));
+        acc.set_incomplete();
+    }
+    if capped {
+        acc.note(format!(
+            "{part} exceeded the {}-entry STRUCT-TEXT-CHILD candidate budget; further candidates were not recorded",
+            acc.limits.findings_per_rule
+        ));
+        acc.set_incomplete();
+    }
+}
+
 /// Grade and emit all `STRUCT-TEXT-CHILD` candidates collected during `check_xml`.
 fn emit_struct_text_child_findings(pkg: &Package, pending: PendingTextScans, acc: &mut Acc) {
     observation_contract! {
@@ -1950,45 +2072,14 @@ fn emit_struct_text_child_findings(pkg: &Package, pending: PendingTextScans, acc
         collections: "field.hits_by_part*1,field.main_chart_refs*1,field.main_header_refs*1";
         scope: "literal measured-cell Error table and interim Warning emission for STRUCT-TEXT-CHILD";
         loss: "per-rule finding cap or pooled candidate cap";
-        fallback: "emit Error only for exact measured REFUSES cells; grade all other candidates Warning (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)";
+        fallback: "emit Error only for exact measured REFUSES cells; withhold when activation depends on a leading mc:Fallback or unresolved branch; grade all other candidates Warning (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)";
         package_loss: "independent";
     }
 
-    let (active_headers, active_charts) = resolve_active_text_parts(pkg, &pending.main_header_refs, &pending.main_chart_refs);
+    let carriers = resolve_active_text_parts(pkg, &pending.main_header_refs, &pending.main_chart_refs);
     let mut interim_warned = false;
     for (part, hits, capped) in pending.hits_by_part {
-        let lower = part.to_ascii_lowercase();
-        let active_header = active_headers.contains(&lower);
-        let active_chart = active_charts.contains(&lower);
-        for hit in hits {
-            if is_measured_text_error_cell(hit.container, hit.child_class, hit.carrier, active_header, active_chart) {
-                acc.add(
-                    "STRUCT-TEXT-CHILD",
-                    Some(part.clone()),
-                    format!("text-only container {} in {part} contains element child <{}>", hit.container.name(), hit.child),
-                );
-            } else {
-                interim_warned = true;
-                acc.add_graded(
-                    "STRUCT-TEXT-CHILD",
-                    Severity::Warning,
-                    Evidence::MsDocumented,
-                    Some(part.clone()),
-                    format!(
-                        "text-only container {} in {part} contains element child <{}> (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)",
-                        hit.container.name(),
-                        hit.child
-                    ),
-                );
-            }
-        }
-        if capped {
-            acc.note(format!(
-                "{part} exceeded the {}-entry STRUCT-TEXT-CHILD candidate budget; further candidates were not recorded",
-                acc.limits.findings_per_rule
-            ));
-            acc.set_incomplete();
-        }
+        emit_part_text_child_hits(&part, hits, capped, &carriers, &mut interim_warned, acc);
     }
     if pending.total_capped {
         acc.note(format!("the package's STRUCT-TEXT-CHILD candidates exceeded {} entries; later candidates were not recorded", acc.limits.facts));

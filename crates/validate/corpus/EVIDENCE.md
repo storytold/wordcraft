@@ -701,8 +701,12 @@ MsDocumented** (`EXPEDIENT INTERIM — measurement owed`; tracked under #8839 an
   - **Leading-`mc:Fallback` bail-out:** If an `mc:AlternateContent` block has
     a leading `mc:Fallback` (the placement where this branch diverges from
     shipped #8231), affected `STRUCT-TEXT-CHILD` scope bails out to
-    `Incomplete` instead of resolving; local handling is replaced when #8848
-    lands.
+    `Incomplete` instead of resolving — both for in-branch text-container
+    defects and when a header or chart part's only otherwise-qualifying carrier
+    reference (`w:headerReference` or `c:chart`) sits inside a leading
+    `mc:Fallback` (or unresolved MCE branch). References in definitively
+    resolved `mc:Choice` / unselected `mc:Fallback` branches behave normally.
+    Local handling is replaced when #8848 lands.
   - **Accepted safe false negative (ignorable chart namespace, #8848):** Because
     `http://schemas.openxmlformats.org/drawingml/2006/chart` is not in the local
     `is_ignorable_understood` set, declaring `mc:Ignorable="c"` on a chart
