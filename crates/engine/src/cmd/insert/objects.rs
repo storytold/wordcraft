@@ -23,8 +23,13 @@ fn insert_block_at_caret(s: &mut Session, block: Block) -> Result<Path, CmdError
     Ok(insert_at)
 }
 
+/// Most rows an inserted table has. The table model holds more, but an inserted table starts
+/// small: the command that inserts one clamps to this, so the others read it rather than
+/// repeating the number.
+pub const MAX_TABLE_ROWS: usize = 1_000;
+
 pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
-    let rows = p::u64(v, "rows").unwrap_or(2).clamp(1, 1000) as usize;
+    let rows = p::u64(v, "rows").unwrap_or(2).clamp(1, MAX_TABLE_ROWS as u64) as usize;
     let cols = p::u64(v, "cols").unwrap_or(2).clamp(1, 63) as usize;
     let width = s.doc.sections().first().map(|(_, sp)| sp.text_width()).unwrap_or(468.0);
     let mut t = Table::new(rows, cols, width);
@@ -37,12 +42,34 @@ pub(super) fn table(s: &mut Session, v: &Value) -> CmdResult {
     if s.doc.para_at(&s.sel.focus).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi) {
         t.props.bidi_visual = true;
     }
+    cells_in_language(&mut t, &s.typing_props());
     let story = s.sel.focus.story;
     let path = insert_block_at_caret(s, Block::Table(t))?;
     let mut first = path.0.clone();
     first.extend([0, 0, 0]);
     s.sel = Selection::caret(Pos { story, path: Path(first), off: 0 });
     Ok(json!({"table": path.0}))
+}
+
+/// Like Word, a new table is in the language of the text it is inserted in (#6013): each cell's
+/// paragraph mark takes `at`'s languages and Do not check spelling, so what is typed in the cells
+/// is proofed in that language rather than the document's default. Unset ones stay unset.
+fn cells_in_language(t: &mut Table, at: &CharProps) {
+    for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+        for b in &mut cell.blocks {
+            if let Block::Para(p) = std::sync::Arc::make_mut(b) {
+                let mark = &mut p.mark;
+                for (to, from) in [(&mut mark.lang, &at.lang), (&mut mark.lang_ea, &at.lang_ea), (&mut mark.lang_bidi, &at.lang_bidi)] {
+                    if from.is_some() {
+                        to.clone_from(from);
+                    }
+                }
+                if at.no_proof.is_some() {
+                    mark.no_proof = at.no_proof;
+                }
+            }
+        }
+    }
 }
 
 /// Minimal base64 (standard alphabet, padding optional, whitespace ignored).
@@ -71,22 +98,7 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn base64_encode(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
-    for ch in b.chunks(3) {
-        let n =
-            (ch.first().copied().unwrap_or(0) as u32) << 16 | (ch.get(1).copied().unwrap_or(0) as u32) << 8 | ch.get(2).copied().unwrap_or(0) as u32;
-        for i in 0..4 {
-            if i <= ch.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
+pub use craft_mime::transfer::base64 as base64_encode;
 
 pub(crate) fn picture(s: &mut Session, v: &Value) -> CmdResult {
     let bytes = if let Some(d) = p::str(v, "data") {
@@ -129,12 +141,12 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
         Err(wordcraft_geom::picture::Refusal::Unsupported(why)) => return Err(CmdError::Failed(why.into())),
         Err(_) => match wordcraft_render::metafile_size(&bytes) {
             Some(size) => size,
-            None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, WMF, EMF)".into())),
+            None => return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF, WMF, EMF)".into())),
         },
     };
+    // Fitted to the room where it goes: the table cell, the column, its own section (#5428).
+    let max_w = s.room_at(&s.sel.ordered().0);
     let key = s.doc.add_media(bytes, ext);
-    // Fitted to the text width.
-    let max_w = s.doc.sections().first().map(|(_, sp)| sp.text_width()).unwrap_or(468.0);
     let (mut w, mut h) = (natural_w, natural_h);
     if let Some(want) = width {
         // At most 22 inches, as for icons: a huge width made the height of a tall picture infinite.
@@ -146,7 +158,16 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
         h *= max_w / w;
         w = max_w;
     }
-    let obj = InlineObject::Image { media: key.clone(), w, h, alt: alt.to_string(), float: Float::default(), crop: [0.0; 4], ole: None };
+    let obj = InlineObject::Image {
+        media: key.clone(),
+        w,
+        h,
+        alt: alt.to_string(),
+        float: Float::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
     // A selected Drawing Canvas takes it in.
     if let Some(i) = crate::cmd::canvas::add_member(s, obj.clone())? {
         return Ok(json!({"media": key, "canvasMember": i}));

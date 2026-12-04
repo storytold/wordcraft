@@ -14,6 +14,9 @@ const MIN_LINE_WIDTH: f32 = 1.0;
 struct Breaker<'e> {
     level: Option<&'e Level>,
     rp: wordcraft_doc::resolve::ResolvedPara,
+    /// The space before the paragraph that the flow laid out above it, which a Top-and-Bottom
+    /// object in it is laid out again below (see [`ParaEnv::space_before`]).
+    space_before: f32,
     mark_style: u32,
     exclusions: &'e [Exclusion],
     n: usize,
@@ -25,8 +28,11 @@ struct Breaker<'e> {
     /// Where default tab stops are counted from (see [`next_tab`]).
     tab_origin: f32,
     /// Word 2013+ (compatibility mode 15) fits more text on a justified line by shrinking its
-    /// spaces (`space_room`); never on lines with tabs.
+    /// spaces (`space_room`); on a line with tabs, only the spaces after a final left/default tab.
     shrink_spaces: bool,
+    /// Word 2003's indent rules (`w:doNotSuppressIndentation`) before Word 2013's layout, for an
+    /// unnumbered paragraph: a row starts right after a floating object before the indent.
+    tight_indent: bool,
     /// Word stretches a justified line ending in a manual line break unless the document says not to.
     expand_break: bool,
     /// Hyphenation Options: the zone, and how many lines in a row may end with a hyphen.
@@ -42,9 +48,6 @@ struct Breaker<'e> {
     rtl_para: bool,
     /// The document grid's line pitch, for paragraphs that snap to it.
     grid: Option<Grid>,
-    /// A line of only pictures is as tall as they are (an ODF document opened with that choice,
-    /// [`wordcraft_doc::odf_profile::OdfProfile::picture_lines_fit_pictures`]).
-    picture_lines_fit: bool,
     bidi: bool,
     est_h: f32,
     table_h: f32,
@@ -63,6 +66,9 @@ struct Breaker<'e> {
     row_first: usize,
     /// Spans skipped in a row because the next word didn't fit (see `Scan::skip`).
     skipped: usize,
+    /// The paragraph goes on from the line of the one before (#3986): its first line starts right
+    /// after that one's text, and takes its place there whatever its own alignment.
+    joined: bool,
     /// A left tab past the right indent that wrapped to start the next line.
     wrapped_tab: Option<usize>,
 }
@@ -95,9 +101,15 @@ struct Scan {
     j: usize,
     /// Tab cluster, stop, and x where the tab started.
     pending_tab: Option<(usize, TabStop, f32)>,
-    /// The width of the spaces so far on this line.
+    /// The text after a pending decimal tab looked at so far for its '.'.
+    decimal: Option<DecimalScan>,
+    /// The width of the spaces so far on this line, after its last tab.
     space_w: f32,
-    has_tab: bool,
+    /// Whether spaces after the last tab so far may shrink (true initially and after left/default
+    /// tabs; false after right, center, or decimal tabs whose anchors use unshrunk widths).
+    shrink_tab: bool,
+    /// Tab cluster indices on this line whose alignment is not `TabAlign::Left`.
+    non_left_tabs: Vec<usize>,
     /// The first word doesn't fit a span narrowed by a floating object: it moves on whole.
     skip: bool,
 }
@@ -112,21 +124,19 @@ fn has_content(pl: &ParaLayout, c0: usize, j: usize) -> bool {
 /// control's start, a bookmark) and floating objects' anchors take no room and don't count (Word:
 /// a picture a little wider than the line, after an anchor, stays on the first line rather than
 /// leaving the anchor a line of its own).
-fn takes_room(c: &Cluster) -> bool {
+pub(crate) fn takes_room(c: &Cluster) -> bool {
     c.kind != ClKind::Marker && !(matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0)
 }
 
-/// The width up to the first '.' of the text after the tab at `tj`, up to cluster `j`.
-fn width_to_decimal(pl: &ParaLayout, tj: usize, j: usize) -> Option<f32> {
-    let mut w = 0.0;
-    for k in tj + 1..=j {
-        let cc = pl.clusters.get(k)?;
-        if pl_text_at(cc) {
-            return Some(w);
-        }
-        w += cc.adv;
-    }
-    None
+/// How far the text after a decimal tab has been looked at for its first '.' (see
+/// [`Scan::width_to_decimal`]): the tab, the next cluster to look at, the width before it, and
+/// whether that cluster is the '.'.
+#[derive(Clone, Copy, Default)]
+struct DecimalScan {
+    tab: usize,
+    next: usize,
+    width: f32,
+    found: bool,
 }
 
 /// The objects' exclusions mirrored across a line of `width`, for a right-to-left paragraph.
@@ -188,23 +198,32 @@ impl<'e> Breaker<'e> {
             n: pl.clusters.len(),
             width,
             base_right: (width - rp.indent_right).max(1.0),
-            first_left: rp.indent_left + rp.indent_first,
+            // On the line it shares with the paragraph before (#3986), kept clear of that one's
+            // text by an exclusion, a joined paragraph's own indents don't hold its text back.
+            first_left: if env.joined { (rp.indent_left + rp.indent_first).min(0.0) } else { rp.indent_left + rp.indent_first },
             default_tab: settings.default_tab,
             hanging_at: if rp.indent_first < 0.0 { Some(rp.indent_left) } else { None },
             tab_origin: if settings.odf.is_some_and(|o| o.tabs_from_indent) { rp.indent_left } else { 0.0 },
             shrink_spaces: rp.align == Align::Justify && settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
+            tight_indent: settings.do_not_suppress_indentation
+                && settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT
+                && level.is_none()
+                && pl.label.is_none()
+                // A drop cap sits at the indent: starting its lines at a float's edge would put
+                // them over the letter.
+                && pl.drop_cap.is_none(),
             expand_break: !settings.do_not_expand_shift_return,
             zone: Some(settings.hyphenation_zone).filter(|z| z.is_finite() && *z >= 0.0).unwrap_or(HYPHENATION_ZONE).min(1584.0),
             hyph_limit: settings.consecutive_hyphen_limit as usize,
             widths: word_widths(&pl.clusters, &pl.hyph_after),
             rtl_para: rp.bidi,
             grid: Some(env.grid).filter(|g| g.line.is_some() && rp.snap_to_grid),
-            picture_lines_fit: settings.odf.is_some_and(|o| o.picture_lines_fit_pictures),
             bidi: rp.bidi || !pl.bidi_levels.is_empty(),
             est_h,
             // Exact spacing fixes the table-contact boundary even when the mark has other metrics.
             // Keep the existing estimate for shapes and for non-exact spacing.
             table_h: if let LineSpacing::Exactly(h) = rp.line_spacing { h } else { est_h },
+            space_before: env.space_before,
             rp,
             first_x0: None,
             hcache: Vec::new(),
@@ -216,13 +235,20 @@ impl<'e> Breaker<'e> {
             row_rest: VecDeque::new(),
             row_first: 0,
             skipped: 0,
+            joined: env.joined,
             wrapped_tab: None,
         }
     }
 
+    /// The first line's start: a joined paragraph's first line pushed below the shared line (its
+    /// first word didn't fit there) starts at the paragraph's left indent, as its other lines do.
+    fn first_indent(&self) -> f32 {
+        if self.joined && self.top > 0.0 { self.rp.indent_left } else { self.first_left }
+    }
+
     /// The left edge of the row's first span: the indent, behind a drop cap on its lines.
     fn row_left(&self, pl: &ParaLayout) -> f32 {
-        let lo = if self.first { self.first_left } else { self.rp.indent_left };
+        let lo = if self.first { self.first_indent() } else { self.rp.indent_left };
         match pl.drop_cap {
             Some((_, dl, dw)) if dw > 0.0 && self.lines.len() < dl as usize => self.first_left.max(self.rp.indent_left) + dw,
             _ => lo,
@@ -240,9 +266,32 @@ impl<'e> Breaker<'e> {
         let mut guard = 0;
         loop {
             let lo = self.row_left(pl);
-            match row_spans(self.exclusions, self.top, self.est_h, self.table_h, lo, self.base_right).map(|mut spans| (spans.pop_front(), spans)) {
+            // A Top-and-Bottom object ending in the paragraph's space before (or reaching into
+            // its first line) is a block the first line must start below, with that space before
+            // laid out again under it (#7143). Exclusions are relative to the first line's
+            // original top (0), so keep the band anchored there (`[-before, est_h]`) even after
+            // `row_spans` or `skip_row` moves `self.top` down past a side-wrapping object (#8614):
+            // only the space the flow actually laid out above 0 holds a space-before obstruction.
+            if self.first && self.space_before > 0.0 {
+                let before = self.space_before;
+                let row = (-before, self.est_h + before, self.table_h);
+                if let Some(below) = self
+                    .exclusions
+                    .iter()
+                    .filter(|e| e.top_bottom)
+                    .filter(|e| e.intersects_row(row.0, row.1, row.2, lo, self.base_right))
+                    .map(|e| e.bottom)
+                    .reduce(f32::max)
+                {
+                    self.top = self.top.max(below + before);
+                }
+            }
+            let row = (self.top, self.est_h, self.table_h);
+            match row_spans(self.exclusions, row, (lo, self.base_right), self.tight_indent).map(|mut spans| (spans.pop_front(), spans)) {
                 Ok((Some((a, b)), rest)) => {
-                    let narrowed = !rest.is_empty() || a > lo || b < self.base_right;
+                    // Under Word 2003's indent rules a row can start left of the indent too.
+                    let moved = if self.tight_indent { (a - lo).abs() > 0.01 } else { a > lo };
+                    let narrowed = !rest.is_empty() || moved || b < self.base_right;
                     self.row_rest = rest;
                     self.row_first = self.lines.len();
                     return (a, b.max(a + MIN_LINE_WIDTH), narrowed);
@@ -262,7 +311,7 @@ impl<'e> Breaker<'e> {
     /// The start of a line: its span, and the list label if it is the first.
     fn begin_line(&mut self, pl: &mut ParaLayout) -> Scan {
         let beside = !self.row_rest.is_empty() && self.lines.len() > self.row_first;
-        let row_lo = if self.first { self.first_left } else { self.rp.indent_left };
+        let row_lo = if self.first { self.first_indent() } else { self.rp.indent_left };
         let (left, right_edge, narrowed) = self.next_span(pl);
         let x = if self.first { self.place_label(pl, left) } else { left };
         Scan {
@@ -283,8 +332,10 @@ impl<'e> Breaker<'e> {
             end: LineEnd::Para,
             j: self.i,
             pending_tab: None,
+            decimal: None,
             space_w: 0.0,
-            has_tab: false,
+            shrink_tab: true,
+            non_left_tabs: Vec::new(),
             skip: false,
         }
     }
@@ -301,6 +352,9 @@ impl<'e> Breaker<'e> {
         };
         let end = lab.x + lab.width;
         match self.level.map(|l| l.suffix).unwrap_or(LevelSuffix::Tab) {
+            // An empty label (a "none" level with no text) that ends right at the left indent takes
+            // no tab: the text starts there, as in Word (#4985), and not at the next stop.
+            LevelSuffix::Tab if lab.width <= 0.01 && (end - self.rp.indent_left).abs() <= 0.01 => end,
             LevelSuffix::Tab => {
                 let t = next_tab(end, &self.rp.tabs, self.default_tab, self.hanging_at, self.tab_origin).pos;
                 // The level's own tab stop after the number, when it comes first.
@@ -338,7 +392,8 @@ impl<'e> Breaker<'e> {
     /// Returns how it ends.
     fn close_line(&mut self, pl: &mut ParaLayout, mut sc: Scan) -> LineEnd {
         if sc.end == LineEnd::Para || sc.end == LineEnd::Wrap {
-            let xc = sc.x;
+            let kern = if sc.end == LineEnd::Wrap && sc.j > sc.c0 { line_end_kern(pl, sc.j - 1) } else { 0.0 };
+            let xc = sc.x - kern;
             resolve_tab(pl, &mut sc.pending_tab, &mut sc.xs, sc.c0, xc, &mut sc.x);
         }
         if sc.j >= self.n && sc.end != LineEnd::Wrap && !matches!(sc.end, LineEnd::LineBreak | LineEnd::PageBreak | LineEnd::ColumnBreak) {
@@ -359,6 +414,7 @@ impl<'e> Breaker<'e> {
             baseline: v.baseline,
             text_asc: v.text_asc,
             text_desc: v.text_desc,
+            leading: v.leading,
             c0: sc.c0,
             c1,
             xs: sc.xs,
@@ -399,8 +455,8 @@ impl<'e> Breaker<'e> {
         let hyphen = (sc.end == LineEnd::Wrap && c1 > c0 && pl.hyph_after.binary_search(&((c1 - 1) as u32)).is_ok())
             .then(|| pl.clusters.get(c1 - 1).map(|c| hyphen_glyph(pl, c.style, &mut self.hcache)))
             .flatten();
-        let end_x = match (sc.xs.last(), c1.checked_sub(1).and_then(|k| pl.clusters.get(k))) {
-            (Some(lx), Some(c)) => lx + c.adv + hyphen.map_or(0.0, |h| h.2),
+        let end_x = match (sc.xs.last(), c1.checked_sub(1).and_then(|k| pl.clusters.get(k).map(|c| (k, c)))) {
+            (Some(lx), Some((k, c))) => lx + c.adv - line_end_kern(pl, k) + hyphen.map_or(0.0, |h| h.2),
             _ => sc.line_start_x,
         };
         sc.xs.push(end_x);
@@ -411,11 +467,8 @@ impl<'e> Breaker<'e> {
     /// tallest picture on it (which sits on the baseline).
     fn extents(&self, pl: &ParaLayout, (c0, c1): (usize, usize)) -> Extents {
         let rp = &self.rp;
-        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0 };
+        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
-        // Only pictures on the line, and the document lays such lines out to fit them.
-        let mut only_pictures = self.picture_lines_fit;
-        let mut pictures = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0 };
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
@@ -427,34 +480,42 @@ impl<'e> Breaker<'e> {
                 continue;
             }
             let Some(st) = pl.styles.get(c.style as usize) else { continue };
+            let object = if let ClKind::Object(o) = c.kind { Some(o) } else { None };
+            let math = object.is_some_and(|o| pl.maths.iter().any(|(k, _)| *k == o));
+            let check_box = object.is_some_and(|o| pl.check_boxes.contains(&o));
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
-            let (a, d) = if matches!(c.kind, ClKind::Object(_)) && c.obj_h + c.obj_d > 0.0 {
-                if pl.maths.iter().any(|(k, _)| c.kind == ClKind::Object(*k)) {
-                    only_pictures = false;
+            let (a, d) = if check_box {
+                // Word sizes a line by a legacy check box as by text of the box's size (measured
+                // with Arial at 10 and 20 pt: a 20 pt box's line is 23 pt, times the spacing).
+                let (a, d) = st.line_extent();
+                let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
+                (a * k, d * k)
+            } else if object.is_some() && c.obj_h + c.obj_d > 0.0 {
+                if math {
                     // Exact spacing keeps the run's baseline; tall math may overflow the
                     // fixed line box without moving adjacent text up by its denominator.
                     if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) }
                 } else {
                     ex.obj_asc = ex.obj_asc.max(c.obj_h);
-                    pictures.asc = pictures.asc.max(c.obj_h);
-                    pictures.desc = pictures.desc.max(c.obj_d);
-                    // A lowered picture reaches below the baseline: the line's descent grows.
-                    (st.ascent, st.descent.max(c.obj_d))
+                    // A lowered picture reaches below the baseline, with exact spacing no further
+                    // than its height (the line's box is fixed; its baseline stays where it was).
+                    let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
+                    ex.obj_desc = ex.obj_desc.max(reach);
+                    (st.ascent, st.descent)
                 }
             } else {
-                only_pictures = false;
                 // `obj_h` is set on text clusters only under ruby text, which the line grows to fit.
                 let (a, d) = st.line_extent();
                 (a.max(c.obj_h + st.shift), d)
             };
             ex.asc = ex.asc.max(a);
             ex.desc = ex.desc.max(d);
+            ex.single = ex.single.max(a + d);
             any = true;
-        }
-        if any && only_pictures && pictures.asc + pictures.desc > 0.0 {
-            pictures.obj_asc = pictures.asc;
-            return pictures;
+            // Text needs its descent below the line; so do inline math (an object with its own
+            // descent) and a check box. A line break ending the line is no text.
+            ex.text |= math || check_box || !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
         }
         if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
             && let Some(st) = pl.styles.get(self.mark_style as usize)
@@ -468,10 +529,35 @@ impl<'e> Breaker<'e> {
     /// The line's height, baseline and text extent.
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
-        let Extents { mut asc, mut desc, obj_asc } = self.extents(pl, range);
-        let text_natural = asc + desc;
+        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
+        let mut text_natural = asc + desc;
+        let font_desc = desc;
+        desc = desc.max(obj_desc);
         let (text_asc, text_desc) = (asc.max(obj_asc), desc);
-        let text_pictures = if obj_asc > asc { obj_asc + desc } else { 0.0 };
+        // With multiple spacing a line of only pictures (and spaces) is as tall as they reach,
+        // raised or lowered, and never less than its font's height, a list label's font counting
+        // too: they end at its bottom, and the spacing adds its share of the font's height, not
+        // the label's. Beside text they take the text's ascent and descent too, each only where it
+        // reaches further.
+        // Word, measured with Arial at 10 and 20 pt, single, 1.15 and 1.5 spacing: a 30 pt picture
+        // alone takes 30, 30 + 0.15 and 30 + 0.5 times the font's height, lowered 10 or 30 pt or
+        // not; raised 10 pt, 10 more; a 6 pt one, the font's height; beside text and lowered
+        // 10 pt, 30; lowered 30 pt, a 6 pt one makes a 30 pt line (`drawing` leaves the lowering
+        // whole; exact spacing keeps it to the picture's height, see `extents`).
+        let spacing = if let LineSpacing::Multiple(m) = rp.line_spacing { Some(m) } else { None };
+        let pictures_alone = !text && obj_asc + obj_desc > 0.0 && spacing.is_some();
+        let below = if pictures_alone { obj_desc } else { desc };
+        let text_pictures = if pictures_alone {
+            obj_asc + obj_desc
+        } else if obj_asc > asc || obj_desc > font_desc {
+            asc.max(obj_asc) + desc
+        } else {
+            0.0
+        };
+        // Word for Mac 16.93: a list label's font, set in the level or taken from the paragraph
+        // mark, adds nothing below a picture alone on its line (144 pt at 1.25 spacing with a 24 pt
+        // label: 3.6 pt below it, as without a label).
+        let font_natural = text_natural;
         let mut label_extra = 0.0;
         if self.first
             && let Some(lab) = &pl.label
@@ -481,6 +567,12 @@ impl<'e> Breaker<'e> {
                 // overflow adds room, unscaled by the automatic spacing multiplier.
                 label_extra = (lab.ascent - asc).max(0.0);
                 asc = asc.max(lab.ascent);
+                if pictures_alone {
+                    let styles = lab.runs.iter().filter_map(|r| pl.styles.get(r.style as usize));
+                    let (a, d) = styles.fold((asc, font_desc), |(a, d), st| (a.max(st.ascent), d.max(st.descent)));
+                    text_natural = a + d;
+                    label_extra = 0.0;
+                }
             } else {
                 for st in lab.runs.iter().filter_map(|r| pl.styles.get(r.style as usize)) {
                     asc = asc.max(st.ascent);
@@ -488,10 +580,11 @@ impl<'e> Breaker<'e> {
                 }
             }
         }
-        // Keep the picture floor independent of list-label metrics and line-spacing multipliers.
-        // shortcut: Word leaves less than a full descent below a line of only pictures (0.5pt to
-        // 1.9pt in docxide-pdf's header fixtures case121/case123, where the descent is 3.3pt), and
-        // no rule tried so far (none, only the text's descent) matched both; it needs Word probes.
+        // Multiple spacing adds (m - 1) x the tallest of the line's runs, not of the line: a line
+        // mixing fonts is as much taller as its runs' extents make it, once (Word for Mac and
+        // Windows: 10 pt Times New Roman with 10 pt Courier New at 1.5 and double spacing).
+        let run_leading = if single > 0.0 && !pictures_alone { single.min(text_natural) } else { text_natural };
+        // Keep the picture floor independent of list-label metrics.
         let natural = asc + desc;
         let pictures = if obj_asc > asc { obj_asc + desc } else { 0.0 };
         // Document grid: the line takes whole line pitches, its text centred in them.
@@ -499,17 +592,23 @@ impl<'e> Breaker<'e> {
         let (height, centred) = match (rp.line_spacing, grid) {
             (LineSpacing::Multiple(m), Some(g)) => ((g.snap_height(natural) * m).max(g.snap_height(pictures)), true),
             (LineSpacing::AtLeast(v), Some(g)) => (g.snap_height(natural.max(pictures)).max(v), true),
-            (LineSpacing::Multiple(m), None) => ((text_natural * m + label_extra).max(text_pictures), false),
+            (LineSpacing::Multiple(m), None) => {
+                ((text_natural + (m - 1.0) * run_leading + label_extra).max(text_pictures + (m - 1.0).max(0.0) * font_natural), false)
+            }
             (LineSpacing::AtLeast(v), None) => (natural.max(text_pictures).max(v), false),
             (LineSpacing::Exactly(v), _) => (v, false),
         };
         let baseline = if centred {
             let up = asc.max(obj_asc);
             self.top + ((height - up - desc) / 2.0).max(0.0) + up
+        } else if let Some(m) = spacing.filter(|_| pictures_alone) {
+            self.top + (text_natural * m.min(1.0) - text_pictures).max(0.0) + obj_asc
         } else {
-            self.top + baseline_offset(rp.line_spacing, asc, height, desc).max(obj_asc.min(height - desc))
+            self.top + baseline_offset(rp.line_spacing, asc, height, below).max(obj_asc.min(height - below))
         };
-        Measure { height, baseline, text_asc, text_desc }
+        // A picture alone on its line ends at its own bottom, text at its descent.
+        let leading = (self.top + height - baseline - below).max(0.0);
+        Measure { height, baseline, text_asc, text_desc, leading }
     }
 
     /// Alignment / justification of the line (trailing spaces hang).
@@ -521,7 +620,10 @@ impl<'e> Breaker<'e> {
         let last_tab = (c0..c1).rev().find(|k| pl.clusters.get(*k).is_some_and(|c| c.kind == ClKind::Tab));
         let align_from = last_tab.map(|k| k + 1).unwrap_or(c0);
         let display = pl.displays.iter().find(|(ci, _)| *ci >= c0 && *ci < c1).map(|d| d.1);
-        let shift = match (display, rp.align) {
+        // The line a paragraph shares with the one before, whose mark is hidden, starts in that
+        // one, and takes its place right after that one's text (Word, #3986).
+        let align = if self.joined && self.lines.is_empty() { Align::Left } else { rp.align };
+        let shift = match (display, align) {
             (Some(MathJc::Left), _) => 0.0,
             (Some(MathJc::Right), _) => slack,
             (Some(_), _) => slack / 2.0,
@@ -530,7 +632,10 @@ impl<'e> Breaker<'e> {
             _ => 0.0,
         };
         if shift > 0.0 && slack > 0.0 {
-            for v in sc.xs.iter_mut().skip(align_from - c0) {
+            // Ordinary tabs move with paragraph alignment; positional tabs keep their anchors.
+            let whole_line = display.is_none() && pl.label.is_none() && !self.rtl_para && !pl.ptabs.iter().any(|(ci, ..)| *ci >= c0 && *ci < c1);
+            let shift_from = if whole_line { c0 } else { align_from };
+            for v in sc.xs.iter_mut().skip(shift_from - c0) {
                 *v += shift;
             }
             // After a tab the label stays, as the text before the tab does.
@@ -542,13 +647,15 @@ impl<'e> Breaker<'e> {
         }
         // A line ending in a manual line break is stretched too, unless `doNotExpandShiftReturn` says not to.
         let stretch_end = sc.end == LineEnd::Wrap || (sc.end == LineEnd::LineBreak && self.expand_break);
-        let justify = display.is_none() && ((rp.align == Align::Justify && stretch_end) || rp.align == Align::Distribute);
-        // A line that only fits with shrunk spaces is shrunk, the last line of the paragraph too.
-        let shrink = display.is_none() && self.shrink_spaces && slack < 0.0 && last_tab.is_none();
+        let justify = display.is_none() && ((align == Align::Justify && stretch_end) || align == Align::Distribute);
+        // A line that only fits with shrunk spaces is shrunk, the last line of the paragraph too,
+        // unless its last tab is a non-left tab whose anchor was resolved with unshrunk widths.
+        let can_shrink_tab = last_tab.is_none_or(|k| !sc.non_left_tabs.contains(&k));
+        let shrink = display.is_none() && self.shrink_spaces && slack < 0.0 && can_shrink_tab;
         if shrink {
-            shrink_line_spaces(pl, &mut sc.xs, c0, c1, content_end, slack);
+            shrink_line_spaces(pl, &mut sc.xs, (c0, align_from), c1, content_end, slack);
         } else if justify && slack > 0.0 {
-            justify_line(pl, &mut sc.xs, (c0, c1, align_from), (content_end, slack), rp.align == Align::Distribute);
+            justify_line(pl, &mut sc.xs, (c0, c1, align_from), (content_end, slack), align == Align::Distribute);
         }
     }
 
@@ -584,17 +691,26 @@ impl<'e> Breaker<'e> {
             (LineSpacing::AtLeast(v), None) => natural.max(v),
             (LineSpacing::Exactly(v), _) => v,
         };
+        // The empty line's caret follows the alignment, as an empty paragraph's does.
+        let slack = (self.base_right - rp.indent_left).max(0.0);
+        let shift = match rp.align {
+            Align::Center => slack / 2.0,
+            Align::Right => slack,
+            _ => 0.0,
+        };
         let (width, x0) = (self.width, rp.indent_left);
         let (x0, left, right) = if self.rtl_para { (width - x0, width - self.base_right, width - x0) } else { (x0, x0, self.base_right) };
+        let base = if grid.is_some() { h - desc } else { baseline_offset(rp.line_spacing, asc, h, desc) };
         self.lines.push(Line {
             top: self.top,
             height: h,
-            baseline: self.top + if grid.is_some() { h - desc } else { baseline_offset(rp.line_spacing, asc, h, desc) },
+            baseline: self.top + base,
             text_asc: asc,
             text_desc: desc,
+            leading: (h - base - desc).max(0.0),
             c0: self.n,
             c1: self.n,
-            xs: vec![x0],
+            xs: vec![if self.rtl_para { x0 - shift } else { x0 + shift }],
             leaders: Vec::new(),
             end: LineEnd::Para,
             start: pl.text_len,
@@ -618,8 +734,11 @@ impl<'e> Breaker<'e> {
         let short = lines.len() < dl as usize;
         let dy = if short { (dl as f32 - 1.0) * l0.height } else { ln.baseline - l0.baseline };
         let lead = self.first_x0.unwrap_or(0.0) - self.first_left.max(rp.indent_left);
-        // In margin, the letter's right edge stays the distance away from the text's edge.
-        let dx = if rp.drop_cap_margin { lead.max(0.0) + pl.drop_cap_w + rp.drop_cap_distance } else { dw.min(lead) };
+        // In margin, the letter's right edge stays the distance left of the text column (or of a
+        // hanging first line), whatever the alignment or first-line indent: always in the margin.
+        let edge = self.first_left.min(rp.indent_left);
+        let in_margin = (self.first_x0.unwrap_or(0.0) - edge).max(0.0) + pl.drop_cap_w + rp.drop_cap_distance;
+        let dx = if rp.drop_cap_margin { in_margin } else { dw.min(lead) };
         // Toward the start edge: left, or right (and from the letter's right edge) when mirrored.
         let dx = if self.rtl_para { pl.drop_cap_w - dx } else { dx };
         if short {
@@ -637,6 +756,7 @@ impl<'e> Breaker<'e> {
     fn finish(mut self, pl: &mut ParaLayout) {
         self.hang_drop_cap(pl);
         pl.height = self.top;
+        pl.row_est = self.est_h;
         pl.lines = std::mem::take(&mut self.lines);
         let label_shift = self.label_shifts.get(pl.label_line()).copied().unwrap_or(0.0);
         if let Some(lab) = pl.label.as_mut() {
@@ -653,6 +773,12 @@ struct Extents {
     asc: f32,
     desc: f32,
     obj_asc: f32,
+    /// How far its lowest picture reaches below the baseline.
+    obj_desc: f32,
+    /// Whether the line holds text besides its pictures (spaces and tabs don't count).
+    text: bool,
+    /// The tallest of its runs' own heights (ascent plus descent): the multiple's leading.
+    single: f32,
 }
 
 /// A line's height and baseline, and the extent of its text.
@@ -661,6 +787,8 @@ struct Measure {
     baseline: f32,
     text_asc: f32,
     text_desc: f32,
+    /// Room at the bottom of the line below its text or picture (see `Line::leading`).
+    leading: f32,
 }
 
 /// Where the line's content ends: trailing spaces and markers hang.
@@ -684,16 +812,30 @@ fn content_end(pl: &ParaLayout, sc: &Scan, c1: usize) -> f32 {
 /// Stretch the line to its right edge: its spaces widen by `slack` between them, or all its
 /// clusters by an equal share when `distribute` (or there are no spaces).
 fn justify_line(pl: &ParaLayout, xs: &mut [f32], (c0, c1, align_from): (usize, usize, usize), (content_end, slack): (f32, f32), distribute: bool) {
-    // Spaces inside the content (after the last tab).
-    let spaces: Vec<usize> = (align_from..c1)
+    // Spaces before the line's first character (after the last tab) keep their width, as in Word:
+    // text indented with spaces stays where the spaces put it. Zero-width markers (a bookmark,
+    // hidden text), floating objects' anchors and the break a line ends with don't count as a
+    // character.
+    let blank = |k: usize| {
+        pl.clusters.get(k).is_some_and(|c| {
+            matches!(c.kind, ClKind::Space | ClKind::Marker | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak)
+                || (matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0)
+        })
+    };
+    let text_from = (align_from..c1).find(|k| !blank(*k)).unwrap_or(c1);
+    // Spaces inside the content.
+    let spaces: Vec<usize> = (text_from..c1)
         .filter(|k| pl.clusters.get(*k).is_some_and(|c| c.kind == ClKind::Space) && xs.get(k - c0).copied().unwrap_or(f32::MAX) < content_end - 0.01)
         .collect();
     if distribute || spaces.is_empty() {
-        let cnt = (c1 - align_from).saturating_sub(1).max(1) as f32;
+        // Distributed across the gaps between the first and last characters: spaces hanging at
+        // the line's end take none, so the last character reaches the margin.
+        let text_to = (text_from..c1).rev().find(|k| !blank(*k)).map_or(text_from, |k| k + 1);
+        let cnt = (text_to - text_from).saturating_sub(1).max(1) as f32;
         if distribute {
             let per = slack / cnt;
-            for (q, v) in xs.iter_mut().enumerate().skip(align_from - c0) {
-                let k = (q + c0 - align_from) as f32;
+            for (q, v) in xs.iter_mut().enumerate().skip(text_from - c0) {
+                let k = (q + c0 - text_from) as f32;
                 *v += per * k.min(cnt);
             }
         }
@@ -702,7 +844,7 @@ fn justify_line(pl: &ParaLayout, xs: &mut [f32], (c0, c1, align_from): (usize, u
     let per = slack / spaces.len() as f32;
     let mut add = 0.0;
     let mut si = 0;
-    for k in align_from..c1 {
+    for k in text_from..c1 {
         if let Some(v) = xs.get_mut(k - c0) {
             *v += add;
         }
@@ -745,7 +887,8 @@ impl Scan {
     /// A tab: its stop, and the room to it. True when the line ends before it.
     fn tab(&mut self, bk: &mut Breaker, pl: &mut ParaLayout) -> bool {
         let j = self.j;
-        self.has_tab = true;
+        // Only the spaces after a line's last tab shrink (measured in Word for Mac).
+        self.space_w = 0.0;
         resolve_tab(pl, &mut self.pending_tab, &mut self.xs, self.c0, self.x, &mut self.x);
         let rp = &bk.rp;
         let ptab = pl.ptabs.iter().find(|t| t.0 == j).map(|&(_, a, b, l)| ptab_stop(a, b, l, bk.width, (rp.indent_left, rp.indent_right)));
@@ -765,6 +908,14 @@ impl Scan {
                 self.xs.pop();
                 self.end = LineEnd::Wrap;
                 bk.wrapped_tab = Some(j);
+                return true;
+            }
+            if bk.wrapped_tab == Some(j) && self.narrowed && stop.pos > bk.base_right + 0.01 && bk.skipped < 50 {
+                // A left tab past the right indent that wrapped into a span narrowed by a
+                // floating object (the far side of it, say): like Word, it goes on to the
+                // first line clear of the object (#6577). A stop inside the right indent
+                // keeps the zero-width path below.
+                self.skip = true;
                 return true;
             }
             if bk.wrapped_tab == Some(j) {
@@ -788,6 +939,10 @@ impl Scan {
     /// decimal tab).
     fn place_tab(&mut self, pl: &mut ParaLayout, stop: TabStop) {
         let j = self.j;
+        self.shrink_tab = stop.align == TabAlign::Left;
+        if !self.shrink_tab {
+            self.non_left_tabs.push(j);
+        }
         match stop.align {
             TabAlign::Left | TabAlign::Bar | TabAlign::Clear => {
                 let w = (stop.pos - self.x).max(0.0);
@@ -796,19 +951,31 @@ impl Scan {
                 }
                 self.x += w;
             }
-            _ => self.pending_tab = Some((j, stop, self.x)),
+            _ => {
+                // Its room grows from nothing with its text (a tab moved on from the line before
+                // may still hold the width it had there).
+                if let Some(c) = pl.clusters.get_mut(j) {
+                    c.adv = 0.0;
+                }
+                self.pending_tab = Some((j, stop, self.x));
+            }
         }
         if stop.leader != TabLeader::None {
             self.leaders.push((j, stop.leader));
         }
     }
 
-    /// Whether text after a right/centre tab grows leftwards into the tab's space first.
+    /// Whether text after a right/centre tab grows leftwards into the tab's space first. Up to a
+    /// right stop it fits even past the right indent (Word: a TOC entry whose text ends
+    /// less than a digit short of the indent keeps its page number on its line when the stop is
+    /// at the margin); unshifted, the text after the tab ends at `x - room`.
     fn absorbs(&self, pl: &ParaLayout, advance: f32) -> bool {
         self.pending_tab.is_some_and(|(tj, stop, _)| {
             let room = pl.clusters.get(tj).map(|t| t.adv).unwrap_or(0.0);
             match stop.align {
-                TabAlign::Right | TabAlign::Decimal => room >= advance,
+                // Not where a floating object narrows the line: the text would run into it.
+                TabAlign::Right => room >= advance || (!self.narrowed && self.x - room + advance <= stop.pos + 0.01),
+                TabAlign::Decimal => room >= advance,
                 TabAlign::Center => room >= advance / 2.0 && self.x + advance / 2.0 <= self.right_edge + 0.01,
                 _ => false,
             }
@@ -828,13 +995,13 @@ impl Scan {
         // each segment's font, glyphs and position for painting.
         let advance = pl.atomic_advance(j);
         let absorbs = self.absorbs(pl, advance);
-        let shrink = if bk.shrink_spaces && !self.has_tab {
+        let shrink = if bk.shrink_spaces && self.shrink_tab {
             space_room(self.space_w, self.x + advance - pl.auto_space_after(j) - self.word_from)
         } else {
             0.0
         };
         let fits = absorbs
-            || self.x + advance - pl.auto_space_after(j) <= self.right_edge + shrink + 0.01
+            || self.x + advance - pl.auto_space_after(j) - line_end_kern(pl, j) <= self.right_edge + shrink + 0.01
             || c.kind == ClKind::Space
             || c.kind == ClKind::Marker;
         if !fits && pl.is_edit_boundary(c.start) && (c0..j).any(|k| pl.clusters.get(k).is_some_and(takes_room)) {
@@ -858,19 +1025,43 @@ impl Scan {
         false
     }
 
+    /// The width up to the first '.' of the text after the tab at `tj`, up to cluster `j`. The
+    /// text is shifted after each of its clusters, so the clusters already looked at are not
+    /// walked again: a long run without a '.' after a decimal tab is looked at once, not once
+    /// per cluster.
+    fn width_to_decimal(&mut self, pl: &ParaLayout, tj: usize, j: usize) -> Option<f32> {
+        let start = DecimalScan { tab: tj, next: tj + 1, width: 0.0, found: false };
+        let d = self.decimal.get_or_insert(start);
+        if d.tab != tj || d.next > j.saturating_add(1) {
+            *d = start;
+        }
+        while !d.found && d.next <= j {
+            crate::work::steps(1);
+            let cc = pl.clusters.get(d.next)?;
+            if pl_text_at(cc) {
+                d.found = true;
+            } else {
+                d.width += cc.adv;
+                d.next += 1;
+            }
+        }
+        d.found.then_some(d.width)
+    }
+
     /// Text after a decimal/centre/right tab shifts as it grows.
     fn shift_pending_tab(&mut self, pl: &mut ParaLayout) {
         let Some((tj, stop, tx)) = self.pending_tab else { return };
-        let seg_w = self.x - tx;
+        // For a right tab `x` includes the room the tab has so far (it starts from none).
+        let old = pl.clusters.get(tj).map(|c| c.adv).unwrap_or(0.0);
+        let seg_w = self.x - tx - if stop.align == TabAlign::Right { old } else { 0.0 };
         let shift = match stop.align {
             TabAlign::Right => stop.pos - tx - seg_w,
             TabAlign::Center => stop.pos - tx - seg_w / 2.0,
             // Width up to the first '.' in the segment.
-            TabAlign::Decimal => stop.pos - tx - width_to_decimal(pl, tj, self.j).unwrap_or(seg_w),
+            TabAlign::Decimal => stop.pos - tx - self.width_to_decimal(pl, tj, self.j).unwrap_or(seg_w),
             _ => 0.0,
         };
         let shift = shift.max(0.0);
-        let old = pl.clusters.get(tj).map(|c| c.adv).unwrap_or(0.0);
         if (shift - old).abs() > 0.001 {
             let delta = shift - old;
             if let Some(c) = pl.clusters.get_mut(tj) {
@@ -904,7 +1095,7 @@ impl Scan {
             self.word_from = if c.kind == ClKind::Space { self.x - c.adv } else { self.x };
         } else if self.hyph_ok
             && !pl.clusters.get(j + 1).is_some_and(|n| n.kind == ClKind::Text && n.g1 <= n.g0)
-            && self.x + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= self.right_edge + shrink + 0.01
+            && self.x - line_end_kern(pl, j) + hyphen_glyph(pl, c.style, &mut bk.hcache).2 <= self.right_edge + shrink + 0.01
         {
             self.last_break = Some(j);
         }
@@ -945,6 +1136,7 @@ impl Scan {
             self.last_break = Some(tj - 1);
             self.pending_tab = None;
             self.leaders.retain(|(k, _)| *k < tj);
+            self.non_left_tabs.retain(|&k| k < tj);
         }
     }
 
@@ -977,9 +1169,37 @@ impl Scan {
     }
 }
 
+/// The kerning cluster `j` loses when the line ends after it inside a word: Word measures a line's
+/// last letter without its pair with the letter that goes on to the next line (a cell's width
+/// swept a twip at a time in Word: the letters before a broken kerning pair fit only where they
+/// fit on their own, without the pair).
+fn line_end_kern(pl: &ParaLayout, j: usize) -> f32 {
+    match (pl.clusters.get(j), pl.clusters.get(j + 1)) {
+        (Some(c), Some(next)) if next.kind == ClKind::Text => c.kern,
+        _ => 0.0,
+    }
+}
+
 /// Narrowest span text flows into beside a floating object, points. Word puts an empty
 /// paragraph beside a floating table in a 21.3pt gap but not in an 18.6pt one.
 const MIN_SPAN: f32 = 20.0;
+
+/// Where a row starts under Word 2003's indent rules: right after the floating objects that end
+/// at or before the indent `lo` on this row and let text past their right side (their outline's
+/// right edge for Tight and Through wrapping), never left of the paragraph's own left edge (0) or
+/// right of `lo`; `lo` if there are none.
+fn tight_row_start(exclusions: &[Exclusion], (top, h, table_h): (f32, f32, f32), lo: f32) -> f32 {
+    exclusions
+        .iter()
+        .filter(|e| !e.top_bottom && e.side != WrapText::Left && e.right <= lo && e.intersects_row(top, h, table_h, f32::NEG_INFINITY, lo))
+        .filter_map(|e| match &e.contour {
+            None => Some(e.right),
+            Some(c) => c.occupied(top - e.top, top + h - e.top).into_iter().map(|(_, b)| b + e.left).reduce(f32::max),
+        })
+        .reduce(f32::max)
+        // A float out in the left margin doesn't pull the text into the margin after it.
+        .map_or(lo, |edge| edge.max(0.0).min(lo))
+}
 
 /// How far below a line's top its baseline sits. Multiple spacing at or above single keeps the
 /// text at the top of the line and puts the extra leading below the baseline; below single it
@@ -995,8 +1215,17 @@ fn baseline_offset(spacing: LineSpacing, asc: f32, height: f32, desc: f32) -> f3
 
 /// The spans of a row at `top` (about `h` tall) between `lo` and `hi` that text can use around
 /// the exclusions, left to right (Square wrapping uses both sides of an object). `Err(y)`: none
-/// here, try again at `y` (below what's in the way).
-fn row_spans(exclusions: &[Exclusion], top: f32, h: f32, table_h: f32, lo: f32, hi: f32) -> Result<VecDeque<(f32, f32)>, f32> {
+/// here, try again at `y` (below what's in the way). With `tight_indent` (Word 2003's indent
+/// rules, `w:doNotSuppressIndentation`) a row starts right after a floating object that ends
+/// before `lo`, the indent ignored (ECMA-376 Part 4 §14.8.3.12: a paragraph indented 1" tightly
+/// wraps an object at 0.25").
+fn row_spans(
+    exclusions: &[Exclusion],
+    (top, h, table_h): (f32, f32, f32),
+    (lo, hi): (f32, f32),
+    tight_indent: bool,
+) -> Result<VecDeque<(f32, f32)>, f32> {
+    let lo = if tight_indent { tight_row_start(exclusions, (top, h, table_h), lo) } else { lo };
     let here: Vec<&Exclusion> = exclusions.iter().filter(|e| e.intersects_row(top, h, table_h, lo, hi)).collect();
     if let Some(below) = here.iter().filter(|e| e.top_bottom).map(|e| e.bottom).reduce(f32::max) {
         return Err(below);

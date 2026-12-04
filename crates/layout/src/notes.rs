@@ -1,7 +1,7 @@
 use super::boxes::{BoxInput, BoxLayout, layout_box};
 use super::ctx::Ctx;
 use super::floats::left_out_objects;
-use super::page::{PageBuilder, item_bottom};
+use super::page::PageBuilder;
 use super::placed::Placed;
 use super::{
     Block, Blocks, Border, Document, HashMap, HideDeleted, InlineObject, Page, ParaLayout, Paragraph, Rect, StoryRef, TextDirection, fields, para,
@@ -176,20 +176,7 @@ pub(crate) struct NoteBox {
 
 /// The vertical extent of an item laid out in a horizontal frame.
 pub(crate) fn v_span(it: &Placed) -> (f32, f32) {
-    if let Some(r) = it.turned_bounds() {
-        return (r.y, r.y + r.h);
-    }
-    match it {
-        Placed::Lines { para, l0, l1, y, .. } => (*y, item_bottom(*y, para, *l0, *l1).unwrap_or(*y)),
-        Placed::Fill { rect, .. }
-        | Placed::Image { rect, .. }
-        | Placed::Shape { rect, .. }
-        | Placed::Graphic { rect, .. }
-        | Placed::Clip { rect, .. }
-        | Placed::Cell { rect, .. }
-        | Placed::Object { rect, .. } => (rect.y, rect.y + rect.h),
-        Placed::Rule { y0, y1, .. } => (y0.min(*y1), y0.max(*y1)),
-    }
+    it.vertical_span()
 }
 
 impl NoteBox {
@@ -223,10 +210,31 @@ impl NoteBox {
         cuts
     }
 
-    /// The least of the note that must stay with its reference: its first line (all of it if it
-    /// can't be split).
+    /// Whether widow/orphan control in the note's paragraphs forbids splitting at `cut`: a
+    /// paragraph's first line alone above it (an orphan) or its last line alone below it (a
+    /// widow), as in Word for Mac 16.114.4.
+    pub(crate) fn breaks_widow_control(&self, cut: f32) -> bool {
+        self.items.iter().filter(|it| self.splittable(it)).any(|it| {
+            let Placed::Lines { para, l0, l1, y, .. } = it else { return false };
+            let Some(first) = para.lines.get(*l0) else { return false };
+            let ends_at = |k: usize| para.lines.get(k).is_some_and(|l| (y + l.top - first.top + l.height - cut).abs() < 0.01);
+            let n = para.lines.len();
+            para.rp.widow_control && n >= 2 && ((*l0 == 0 && *l1 >= 2 && ends_at(0)) || (*l1 == n && ends_at(n - 2)))
+        })
+    }
+
+    /// Where the note may be split with its paragraphs' widow/orphan control kept, ascending.
+    pub(crate) fn kept_cuts(&self) -> Vec<f32> {
+        let mut cuts = self.cuts();
+        cuts.retain(|&c| !self.breaks_widow_control(c));
+        cuts
+    }
+
+    /// The least of the note that must stay with its reference: its first line, or more under
+    /// widow/orphan control (all of it if it can't be split).
     pub(crate) fn first_piece(&self) -> f32 {
-        self.cuts().first().copied().unwrap_or(self.h).min(self.h)
+        // Widow/orphan control may keep more lines together (two, or a short paragraph whole).
+        self.kept_cuts().first().copied().unwrap_or(self.h).min(self.h)
     }
 
     /// Split the note at line bottom `cut`: the part above (`cut` tall) and the rest, moved up to

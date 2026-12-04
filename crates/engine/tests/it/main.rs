@@ -1,4 +1,5 @@
 mod comment_ids;
+mod content_controls;
 mod date_fields;
 mod macro_packages;
 mod odt_charts;
@@ -15,3 +16,5 @@ mod rtf_sections;
 #[cfg(not(target_arch = "wasm32"))]
 mod safe_save;
 mod three_column_headers;
+
+mod ref_paragraph_numbers;

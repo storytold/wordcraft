@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
 use wordcraft_doc::para::InlineObject;
+use wordcraft_doc::picfx::PicFx;
 use wordcraft_doc::props::NumRef;
 use wordcraft_doc::{Block, CharProps, Document, ListKind, Paragraph, Table, Watermark, para_block};
+use wordcraft_layout::display::{DeleteMark, MarkupOptions};
 
 use crate::*;
+use wordcraft_layout::LayoutOptions;
+use wordcraft_layout::display::DisplayOptions;
 
 /// Verify preset lines and connectors emit the requested PDF line-cap operator.
 #[test]
@@ -51,9 +55,8 @@ fn shape_line_caps_reach_pdf_content() {
 
 fn png() -> Vec<u8> {
     let img = image::RgbaImage::from_fn(16, 8, |x, y| image::Rgba([(x * 15) as u8, (y * 30) as u8, 200, 255]));
-    let mut buf = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
-    buf
+
+    wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img.clone()), image::ImageFormat::Png).unwrap()
 }
 
 /// Headings, a bold run, a hyperlink, an internal link, a list, a table and a picture.
@@ -101,6 +104,7 @@ fn sample() -> Document {
             alt: "gradient".into(),
             float: Default::default(),
             crop: [0.1, 0.0, 0.0, 0.0],
+            fx: Default::default(),
             ole: None,
         },
         &CharProps::default(),
@@ -162,6 +166,65 @@ fn extract_text(bytes: &[u8]) -> Vec<String> {
             ex.0
         })
         .collect()
+}
+
+/// Extract text runs with their RGB fill colour from `bytes`.
+fn extract_colored_text(bytes: &[u8]) -> Vec<(String, [u8; 3])> {
+    use hayro_interpret::font::Glyph;
+    use hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+        interpret_page,
+    };
+    use hayro_syntax::Pdf;
+    /// A testing device that records extracted text runs along with their RGB fill colour.
+    struct Ex(Vec<(String, [u8; 3])>);
+    impl Device<'_> for Ex {
+        /// Ignore soft masks during text extraction.
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+        /// Ignore blend modes during text extraction.
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        /// Ignore paths during text extraction.
+        fn draw_path(&mut self, _: &kurbo::BezPath, _: kurbo::Affine, _: &Paint<'_>, _: &PathDrawMode) {}
+        /// Ignore clip paths during text extraction.
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        /// Ignore transparency groups during text extraction.
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+        /// Records glyph text with its non-stroking RGB color, merging adjacent glyphs of identical color.
+        fn draw_glyph(&mut self, g: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, paint: &Paint<'_>, mode: &GlyphDrawMode) {
+            if matches!(mode, GlyphDrawMode::Stroke(_)) {
+                return;
+            }
+            let Paint::Color(color) = paint else { return };
+            let rgba = color.to_rgba().to_rgba8();
+            let rgb = [rgba[0], rgba[1], rgba[2]];
+            let ch = match g.as_unicode() {
+                Some(hayro_cmap::BfString::Char(c)) => c.to_string(),
+                Some(hayro_cmap::BfString::String(s)) => s.to_string(),
+                None => "\u{FFFD}".to_string(),
+            };
+            if let Some((last_text, last_rgb)) = self.0.last_mut()
+                && *last_rgb == rgb
+            {
+                last_text.push_str(&ch);
+                return;
+            }
+            self.0.push((ch, rgb));
+        }
+        /// Ignore images during text extraction.
+        fn draw_image(&mut self, _: Image<'_, '_>, _: kurbo::Affine) {}
+        /// Ignore clip path pop during text extraction.
+        fn pop_clip_path(&mut self) {}
+        /// Ignore transparency group pop during text extraction.
+        fn pop_transparency_group(&mut self) {}
+    }
+    let pdf = Pdf::new(bytes.to_vec()).expect("parse");
+    let cache = InterpreterCache::new();
+    let mut ex = Ex(Vec::new());
+    for page in pdf.pages().iter() {
+        let mut ctx = Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
+        interpret_page(page, &mut ctx, &mut ex);
+    }
+    ex.0
 }
 
 fn squash(s: &str) -> String {
@@ -237,6 +300,7 @@ fn hostile_documents_export() {
             alt: String::new(),
             float: Default::default(),
             crop: [f32::NAN; 4],
+            fx: Default::default(),
             ole: None,
         },
         &CharProps::default(),
@@ -244,7 +308,16 @@ fn hostile_documents_export() {
     .unwrap();
     p.insert_object(
         0,
-        InlineObject::Image { media: "missing".into(), w: 10.0, h: 10.0, alt: String::new(), float: Default::default(), crop: [0.0; 4], ole: None },
+        InlineObject::Image {
+            media: "missing".into(),
+            w: 10.0,
+            h: 10.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
         &CharProps::default(),
     )
     .unwrap();
@@ -264,8 +337,8 @@ fn hostile_documents_export() {
 fn tracked_deletions_are_left_out_without_markup() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None });
-    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None });
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     let mut p = Paragraph::with_text("Keep ", CharProps::default());
     let n = p.len();
     p.insert_text(n, "DELETEDTEXT ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
@@ -280,11 +353,94 @@ fn tracked_deletions_are_left_out_without_markup() {
     assert_eq!(text, "Keep DELETEDTEXT INSERTED");
 }
 
+/// #5232: the Track Changes Options colours (blue insertions, red deletions) reach the PDF instead
+/// of every revision taking its author's colour.
+#[test]
+fn markup_takes_the_track_changes_option_colours() {
+    use wordcraft_doc::props::Rgb;
+    use wordcraft_doc::{Revision, RevisionKind};
+    let mut d = Document::new();
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    let mut p = Paragraph::with_text("Keep ", CharProps::default());
+    let n = p.len();
+    p.insert_text(n, "Kansas ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    let n = p.len();
+    p.insert_text(n, "Missouri", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    d.body = vec![para_block(p)];
+
+    // By author: both revisions take Ada's colour (#B01E8F = [176, 30, 143]), no pure blue or red.
+    let by_author_bytes = export(&d, &PdfOptions { include_markup: true, compress: false, ..Default::default() }).unwrap();
+    let by_author_runs = extract_colored_text(&by_author_bytes);
+    let kansas_author = by_author_runs.iter().find(|(s, _)| s.contains("Kansas")).map(|(_, c)| *c).expect("Kansas present");
+    let missouri_author = by_author_runs.iter().find(|(s, _)| s.contains("Missouri")).map(|(_, c)| *c).expect("Missouri present");
+    assert_eq!(kansas_author, missouri_author, "by-author colours must match for the same author");
+    assert_ne!(kansas_author, [255, 0, 0], "by-author is not red");
+    assert_ne!(missouri_author, [0, 0, 255], "by-author is not blue");
+
+    // With explicit Track Changes colours: insertions are blue, deletions are red.
+    let blue = Rgb(0, 0, 255);
+    let red = Rgb(255, 0, 0);
+    let coloured_opts = PdfOptions {
+        include_markup: true,
+        compress: false,
+        revisions: MarkupOptions { insert_color: Some(blue), delete_color: Some(red), ..Default::default() },
+        ..Default::default()
+    };
+    let coloured_bytes = export(&d, &coloured_opts).unwrap();
+    let coloured_runs = extract_colored_text(&coloured_bytes);
+    let kansas_color = coloured_runs.iter().find(|(s, _)| s.contains("Kansas")).map(|(_, c)| *c).expect("Kansas present");
+    let missouri_color = coloured_runs.iter().find(|(s, _)| s.contains("Missouri")).map(|(_, c)| *c).expect("Missouri present");
+    assert_eq!(kansas_color, [255, 0, 0], "deleted Kansas must be red");
+    assert_eq!(missouri_color, [0, 0, 255], "inserted Missouri must be blue");
+
+    // Also assert the PDF content stream has the corresponding color operators preceding each run.
+    let raw = String::from_utf8_lossy(&coloured_bytes);
+    let tokens: Vec<_> = raw.split_ascii_whitespace().collect();
+    let has = |op: &str| {
+        let want: Vec<_> = op.split_ascii_whitespace().collect();
+        tokens.windows(want.len()).any(|w| w == want.as_slice())
+    };
+    assert!(has("1 0 0 rg"), "raw PDF stream contains red non-stroking operator");
+    assert!(has("0 0 1 rg"), "raw PDF stream contains blue non-stroking operator");
+}
+
+/// #5232: deletions marked Hidden in Track Changes Options take no space and are omitted from
+/// the exported PDF with markup.
+#[test]
+fn hidden_deletions_stay_out_of_markup_pdf() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let mut d = Document::new();
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    let mut p = Paragraph::with_text("Keep ", CharProps::default());
+    let n = p.len();
+    p.insert_text(n, "Kansas ", &CharProps { del: Some(0), ..Default::default() }).unwrap();
+    let n = p.len();
+    p.insert_text(n, "Missouri", &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+    d.body = vec![para_block(p)];
+
+    // Strikethrough: deleted Kansas is included in markup PDF.
+    let strike_opts = PdfOptions {
+        include_markup: true,
+        revisions: MarkupOptions { delete_mark: DeleteMark::Strikethrough, ..Default::default() },
+        ..Default::default()
+    };
+    let strike_text = squash(&extract_text(&export(&d, &strike_opts).unwrap()).concat());
+    assert_eq!(strike_text, "Keep Kansas Missouri");
+
+    // Hidden: deleted Kansas is omitted from markup PDF.
+    let hidden_opts =
+        PdfOptions { include_markup: true, revisions: MarkupOptions { delete_mark: DeleteMark::Hidden, ..Default::default() }, ..Default::default() };
+    let hidden_text = squash(&extract_text(&export(&d, &hidden_opts).unwrap()).concat());
+    assert_eq!(hidden_text, "Keep Missouri");
+}
+
 #[test]
 fn deleted_heading_text_stays_out_of_bookmarks_and_tags() {
     use wordcraft_doc::{Revision, RevisionKind};
     let mut d = Document::new();
-    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None });
+    d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
     let del = CharProps { del: Some(0), ..Default::default() };
     // "Intro SECRET Part" with "SECRET " deleted, then a heading deleted as a whole.
     let mut h = Paragraph::with_text("Intro ", CharProps::default()).styled("Heading1");
@@ -377,6 +533,7 @@ fn cost_ratio(scale: usize, mut small: impl FnMut(), mut big: impl FnMut()) -> (
 }
 
 #[test]
+#[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
 fn long_fragmented_hidden_headings_export_in_linear_time() {
     // Headings of n chars in one-char runs: all hidden with bold alternating, and hidden and visible
     // alternating. Layout and the bookmark/tag titles once scanned every left-out range for every
@@ -969,6 +1126,7 @@ fn inline_chart_is_a_figure_with_its_text_inside_it() {
         bold: false,
         align: TextAlign::Center,
         font: None,
+        angle: 0.0,
     }];
     let graphic = Graphic { kind: GraphicKind::Chart, items, ..Default::default() };
     let obj = InlineObject::Graphic { w: 216.0, h: 144.0, alt: "Sales by quarter".into(), float: Default::default(), graphic: Arc::new(graphic) };
@@ -1020,7 +1178,16 @@ fn metafile_pictures_are_drawn_as_vector_paths() {
     let n = p.len();
     p.insert_object(
         n,
-        InlineObject::Image { media, w: 70.0, h: 70.0, alt: "red".into(), float: Default::default(), crop: [0.0; 4], ole: None },
+        InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: "red".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
         &CharProps::default(),
     )
     .unwrap();
@@ -1067,7 +1234,7 @@ fn a_crop_keeping_a_sliver_draws_the_source_that_much_wider() {
         let mut p = Paragraph::new();
         p.insert_object(
             0,
-            InlineObject::Image { media, w: 70.0, h: 70.0, alt: String::new(), float: Default::default(), crop, ole: None },
+            InlineObject::Image { media, w: 70.0, h: 70.0, alt: String::new(), float: Default::default(), crop, fx: Default::default(), ole: None },
             &CharProps::default(),
         )
         .unwrap();
@@ -1094,8 +1261,8 @@ fn a_crop_keeping_a_sliver_draws_the_source_that_much_wider() {
 /// A JPEG whose headers say progressive (SOF2, a DC-only first scan) and `w` × `h`, its three
 /// components unsubsampled, with no pixel data that size.
 fn progressive_jpeg_header(w: u16, h: u16) -> Vec<u8> {
-    let mut jpeg = Vec::new();
-    image::RgbImage::new(16, 16).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+    let mut jpeg =
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::from(image::RgbImage::new(16, 16).clone()), image::ImageFormat::Jpeg).unwrap();
     let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
     jpeg[sof + 1] = 0xC2;
     jpeg[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
@@ -1113,10 +1280,10 @@ fn progressive_jpeg_header(w: u16, h: u16) -> Vec<u8> {
 #[test]
 fn progressive_jpeg_coefficients_count_toward_the_image_budget() {
     assert!(wordcraft_geom::decode_fits(7900, 7900, wordcraft_geom::MAX_DECODED_BYTES));
-    assert!(load_image(&Arc::new(progressive_jpeg_header(7900, 7900))).is_none());
-    let mut baseline = Vec::new();
-    image::RgbImage::new(64, 64).write_to(&mut std::io::Cursor::new(&mut baseline), image::ImageFormat::Jpeg).unwrap();
-    assert!(load_image(&Arc::new(baseline)).is_some(), "other JPEGs still embed");
+    assert!(load_image(&Arc::new(progressive_jpeg_header(7900, 7900)), PicFx::default()).is_none());
+    let baseline =
+        wordcraft_geom::picture::encode_format(&image::DynamicImage::from(image::RgbImage::new(64, 64).clone()), image::ImageFormat::Jpeg).unwrap();
+    assert!(load_image(&Arc::new(baseline), PicFx::default()).is_some(), "other JPEGs still embed");
 }
 
 /// #1502: an inline picture's Figure carries its own alt text, not the "picture" fallback.
@@ -1127,7 +1294,16 @@ fn inline_picture_figure_keeps_its_alt_text() {
         let media = d.add_media(red_right_half_emf(), "emf");
         let mut p = Paragraph::with_text("Figure: ", CharProps::default());
         let n = p.len();
-        let obj = InlineObject::Image { media, w: 70.0, h: 70.0, alt: alt.into(), float: Default::default(), crop: [0.0; 4], ole: None };
+        let obj = InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: alt.into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
         p.insert_object(n, obj, &CharProps::default()).unwrap();
         d.body = vec![para_block(p)];
         String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned()
@@ -1144,7 +1320,7 @@ fn tagged_picture_pdf(float: wordcraft_doc::para::Float) -> String {
     let media = d.add_media(red_right_half_emf(), "emf");
     let mut p = Paragraph::with_text("Figure: ", CharProps::default());
     let n = p.len();
-    let obj = InlineObject::Image { media, w: 70.0, h: 70.0, alt: "A red square".into(), float, crop: [0.0; 4], ole: None };
+    let obj = InlineObject::Image { media, w: 70.0, h: 70.0, alt: "A red square".into(), float, crop: [0.0; 4], fx: Default::default(), ole: None };
     p.insert_object(n, obj, &CharProps::default()).unwrap();
     d.body = vec![para_block(p)];
     String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned()
@@ -1160,6 +1336,8 @@ fn decorative_pictures_are_artifacts_not_figures() {
     let cases = [
         ("inline", Float::default()),
         ("rotated inline", Float { rot: 30.0, ..Default::default() }),
+        // Turned with no room kept for it: drawn cut at its line (a clip), still tagged.
+        ("bare turned inline", Float { rot: 45.0, bare_turn: true, ..Default::default() }),
         ("floating", floating.clone()),
         ("rotated floating", Float { rot: 30.0, ..floating }),
     ];
@@ -1172,6 +1350,141 @@ fn decorative_pictures_are_artifacts_not_figures() {
     }
 }
 
+/// #5534 review: a floating picture or text box in front of the text is drawn after the shaded
+/// paragraph below its anchor, so the shading doesn't cover it, but a tagged PDF still reads it
+/// (the picture's Figure, the box's paragraph) right after its anchor paragraph, not after the
+/// rest of the page.
+#[test]
+fn a_floating_object_is_read_after_its_anchor_though_drawn_over_the_text_below() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    // The marked content in a structure element: its ids number the content in drawing order.
+    fn marked(o: Object<'_>, out: &mut Vec<i64>) {
+        match o {
+            Object::Number(n) => out.push(n.as_i64()),
+            Object::Array(a) => a.iter::<Object>().for_each(|o| marked(o, out)),
+            Object::Dict(d) => match (d.get::<Object>(b"MCID"), d.get::<Object>(b"K")) {
+                (Some(id), _) | (None, Some(id)) => marked(id, out),
+                (None, None) => {}
+            },
+            _ => {}
+        }
+    }
+    let shaded = |text: &str| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        p.props.shading = Some(wordcraft_doc::Rgb(0xEE, 0xEE, 0xEE));
+        p
+    };
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 100.0, y: 4.0, ..Default::default() };
+    for (name, text_box, expected) in [("picture", false, ["P", "Div", "P"]), ("text box", true, ["P", "P", "P"])] {
+        let mut d = Document::new();
+        let object = if text_box {
+            let story = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Inside the box", CharProps::default()))]);
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 120.0,
+                h: 60.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: float.clone(),
+                story: Some(story),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            }
+        } else {
+            let media = d.add_media(red_right_half_emf(), "emf");
+            InlineObject::Image {
+                media,
+                w: 70.0,
+                h: 70.0,
+                alt: "A red square".into(),
+                float: float.clone(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            }
+        };
+        let mut first = shaded("Anchor");
+        first.insert_object(0, object, &CharProps::default()).unwrap();
+        d.body = vec![para_block(first), para_block(shaded("After"))];
+        let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+        let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+        let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+        let mut tops: Vec<Dict> = match root.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        };
+        // A document element holding them all is looked through.
+        while let [only] = tops.as_slice()
+            && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+        {
+            tops = match only.get::<Object>(b"K") {
+                Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+                Some(Object::Dict(d)) => vec![d],
+                _ => Vec::new(),
+            };
+        }
+        let read: Vec<(String, Vec<i64>)> = tops
+            .iter()
+            .map(|e| {
+                let mut ids = Vec::new();
+                if let Some(k) = e.get::<Object>(b"K") {
+                    marked(k, &mut ids);
+                }
+                (e.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default(), ids)
+            })
+            .collect();
+        let names: Vec<&str> = read.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(names, expected, "{name}: three elements: {read:?}");
+        // The second element read is the object's: it is drawn after the third, the paragraph below.
+        let (object, after) = (&read[1].1, &read[2].1);
+        assert!(
+            !object.is_empty() && !after.is_empty() && object.iter().min() > after.iter().max(),
+            "{name}: read after its anchor paragraph, drawn after the paragraph below it: {read:?}"
+        );
+    }
+}
+
+/// A row of exact height cuts its cell's lines (one clip around them): text and a picture in
+/// it are tagged as they are in a row that fits, the text as the paragraph's, the picture as a
+/// Figure with its alt text.
+#[test]
+fn a_clipped_cell_tags_its_text_and_picture() {
+    let raw = |exact: bool| {
+        let mut d = Document::new();
+        let media = d.add_media(red_right_half_emf(), "emf");
+        let mut p = Paragraph::with_text("Cell text ", CharProps::default());
+        let n = p.len();
+        let obj = InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: "A red square".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            ole: None,
+            fx: Default::default(),
+        };
+        p.insert_object(n, obj, &CharProps::default()).unwrap();
+        let mut t = Table::new(1, 1, 300.0);
+        t.rows[0].cells[0].blocks = vec![para_block(p)];
+        if exact {
+            t.rows[0].props.height = Some(30.0);
+            t.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::Exact;
+        }
+        d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::with_text("Below", CharProps::default()))];
+        String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned()
+    };
+    let (fits, cut) = (raw(false), raw(true));
+    assert!(cut.contains("/Alt(A red square)"), "the picture in the cut cell is a Figure with its alt text");
+    // The same marked content either way: the cut cell's text is not dropped as an artifact.
+    assert_eq!(cut.matches("/MCID").count(), fits.matches("/MCID").count());
+    assert_eq!(cut.matches("/S/P").count(), fits.matches("/S/P").count());
+}
+
 /// In a rotated group, each picture is tagged on its own: the decorative one is an artifact, the
 /// other stays a Figure with its alt text.
 #[test]
@@ -1179,8 +1492,16 @@ fn rotated_group_tags_each_picture_on_its_own() {
     use wordcraft_doc::para::{AltText, Float, GroupChild};
     let mut d = Document::new();
     let media = d.add_media(red_right_half_emf(), "emf");
-    let picture =
-        |alt: &str, float: Float| InlineObject::Image { media: media.clone(), w: 70.0, h: 70.0, alt: alt.into(), float, crop: [0.0; 4], ole: None };
+    let picture = |alt: &str, float: Float| InlineObject::Image {
+        media: media.clone(),
+        w: 70.0,
+        h: 70.0,
+        alt: alt.into(),
+        float,
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
     let decorative = Float { alt: AltText { decorative: true, ..Default::default() }, ..Default::default() };
     let group = InlineObject::Group {
         w: 160.0,
@@ -1227,6 +1548,211 @@ fn emf_rec(typ: u32, fields: &[i32]) -> Vec<u8> {
     v
 }
 
+/// The PDF of a document holding one 70 pt metafile picture, uncompressed.
+fn metafile_pdf(emf: Vec<u8>) -> String {
+    String::from_utf8_lossy(&metafile_pdf_bytes(emf)).into_owned()
+}
+
+fn metafile_pdf_bytes(emf: Vec<u8>) -> Vec<u8> {
+    export(&metafile_doc(emf), &PdfOptions { compress: false, tagged: false, ..Default::default() }).unwrap()
+}
+
+/// The uncompressed PDF of a document holding one 70 pt metafile picture, and the picture's box
+/// on the first page in PDF space (points, y up).
+fn metafile_pdf_and_box(emf: Vec<u8>) -> (Vec<u8>, kurbo::Rect) {
+    let d = metafile_doc(emf);
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: false, ..Default::default() }).unwrap();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = &lay.pages[0];
+    let h = f64::from(page.h);
+    let r = wordcraft_layout::display::page_display(&d, page, &DisplayOptions::default())
+        .into_iter()
+        .find_map(|item| if let Draw::Image { rect, .. } = item { Some(rect) } else { None })
+        .expect("the picture is laid out");
+    let (x, y, w, ph) = (f64::from(r.x), f64::from(r.y), f64::from(r.w), f64::from(r.h));
+    (bytes, kurbo::Rect::new(x, h - y - ph, x + w, h - y))
+}
+
+/// The right half of a box.
+fn right_half(r: kurbo::Rect) -> kurbo::Rect {
+    kurbo::Rect::new((r.x0 + r.x1) / 2.0, r.y0, r.x1, r.y1)
+}
+
+/// Whether two boxes have the same edges, to within half a point.
+fn same_box(a: kurbo::Rect, b: kurbo::Rect) -> bool {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.5)
+}
+
+fn metafile_doc(emf: Vec<u8>) -> Document {
+    let mut d = Document::new();
+    let media = d.add_media(emf, "emf");
+    let mut p = Paragraph::with_text("Figure: ", CharProps::default());
+    let n = p.len();
+    p.insert_object(
+        n,
+        InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
+        &CharProps::default(),
+    )
+    .unwrap();
+    d.body = vec![para_block(p)];
+    d
+}
+
+/// #6636: an EMF+ only file whose EmfPlusDrawImage draws a 32bppPARGB bitmap: the bitmap is
+/// embedded as an image, and the page draws it into the EmfPlusDrawImage rectangle.
+#[test]
+fn emf_plus_only_bitmap_is_embedded() {
+    let plus_rec = |typ: u16, flags: u16, data: &[u8]| {
+        let mut v = typ.to_le_bytes().to_vec();
+        v.extend(flags.to_le_bytes());
+        v.extend(((12 + data.len()) as u32).to_le_bytes());
+        v.extend((data.len() as u32).to_le_bytes());
+        v.extend(data);
+        v
+    };
+    let le32 = |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let header = plus_rec(0x4001, 0, &le32(&[0xDBC0_1002_u32 as i32, 1, 96, 96]));
+    let mut image = le32(&[0xDBC0_1002_u32 as i32, 1, 2, 2, 8, 0x000E_200B, 0]);
+    image.extend([0u8, 0, 255, 255].repeat(4));
+    let object = plus_rec(0x4008, 0x0500, &image);
+    let mut draw = le32(&[-1, 2]);
+    draw.extend([0.0f32, 0.0, 2.0, 2.0, 50.0, 0.0, 50.0, 100.0].iter().flat_map(|v| v.to_le_bytes()));
+    let draw = plus_rec(0x401A, 0, &draw);
+    let mut comment = 0x2B46_4D45u32.to_le_bytes().to_vec();
+    comment.extend([header, object, draw, plus_rec(0x4002, 0, &[])].concat());
+    let mut rec = 70u32.to_le_bytes().to_vec();
+    rec.extend(((12 + comment.len()) as u32).to_le_bytes());
+    rec.extend((comment.len() as u32).to_le_bytes());
+    rec.extend(comment);
+    let (bytes, pic) = metafile_pdf_and_box(emf_file(&[rec, emf_rec(14, &[0; 3])]));
+    let images = pdf_images(&bytes);
+    assert!(images.iter().any(|(w, h, ..)| (*w, *h) == (2, 2)), "the 2 × 2 bitmap is embedded");
+    let drawn = pdf_drawn_images(&bytes);
+    assert!(
+        drawn.iter().any(|&(w, h, r)| (w, h) == (2, 2) && same_box(r, right_half(pic))),
+        "the page draws the bitmap over the right half of the picture at {pic:?}: {drawn:?}"
+    );
+    assert!(!String::from_utf8_lossy(&bytes).contains("0.8156"), "the gray placeholder box is not drawn");
+}
+
+/// #6636: an EMF+ only file whose EmfPlusDrawImage draws a bitmap in PixelFormat32bppARGB,
+/// 24bppRGB or 32bppRGB, or a compressed PNG or JPEG bitmap: the bitmap is embedded as an image,
+/// and the page draws it into the EmfPlusDrawImage rectangle.
+#[test]
+fn emf_plus_only_bitmap_formats_are_embedded() {
+    let plus_rec = |typ: u16, flags: u16, data: &[u8]| {
+        let mut v = typ.to_le_bytes().to_vec();
+        v.extend(flags.to_le_bytes());
+        v.extend(((12 + data.len()) as u32).to_le_bytes());
+        v.extend((data.len() as u32).to_le_bytes());
+        v.extend(data);
+        v
+    };
+    let le32 = |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let encoded = |png: bool| {
+        let red = [255u8, 0, 0].repeat(15);
+        if png {
+            let img = image::RgbImage::from_raw(5, 3, red).unwrap();
+            wordcraft_geom::picture::encode_png(&image::DynamicImage::from(img)).unwrap()
+        } else {
+            wordcraft_geom::picture::encode_jpeg(&red, 5, 3, 100).unwrap()
+        }
+    };
+    // Name, width, height, stride, pixel format, bitmap type (0 pixels, 1 compressed) and data.
+    let cases: [(&str, i32, i32, i32, u32, i32, Vec<u8>); 5] = [
+        ("32bppARGB", 2, 2, 8, 0x0026_200A, 0, [0u8, 0, 255, 255].repeat(4)),
+        ("24bppRGB", 2, 2, 8, 0x0002_1808, 0, [0u8, 0, 255, 0, 0, 255, 0, 0].repeat(2)),
+        ("32bppRGB", 2, 2, 8, 0x0002_2009, 0, [0u8, 0, 255, 0].repeat(4)),
+        ("PNG", 5, 3, 0, 0, 1, encoded(true)),
+        ("JPEG", 5, 3, 0, 0, 1, encoded(false)),
+    ];
+    for (name, w, h, stride, format, kind, data) in cases {
+        let header = plus_rec(0x4001, 0, &le32(&[0xDBC0_1002_u32 as i32, 1, 96, 96]));
+        let mut image = le32(&[0xDBC0_1002_u32 as i32, 1, w, h, stride, format as i32, kind]);
+        image.extend(data);
+        // Records are a multiple of 4 bytes long.
+        image.resize(image.len().next_multiple_of(4), 0);
+        let object = plus_rec(0x4008, 0x0500, &image);
+        let mut draw = le32(&[-1, 2]);
+        draw.extend([0.0f32, 0.0, w as f32, h as f32, 50.0, 0.0, 50.0, 100.0].iter().flat_map(|v| v.to_le_bytes()));
+        let draw = plus_rec(0x401A, 0, &draw);
+        let mut comment = 0x2B46_4D45u32.to_le_bytes().to_vec();
+        comment.extend([header, object, draw, plus_rec(0x4002, 0, &[])].concat());
+        let mut rec = 70u32.to_le_bytes().to_vec();
+        rec.extend(((12 + comment.len()) as u32).to_le_bytes());
+        rec.extend((comment.len() as u32).to_le_bytes());
+        rec.extend(comment);
+        let (bytes, pic) = metafile_pdf_and_box(emf_file(&[rec, emf_rec(14, &[0; 3])]));
+        let images = pdf_images(&bytes);
+        assert!(images.iter().any(|(iw, ih, ..)| (*iw, *ih) == (w as u32, h as u32)), "{name}: the {w} × {h} bitmap is embedded");
+        let drawn = pdf_drawn_images(&bytes);
+        assert!(
+            drawn.iter().any(|&(iw, ih, r)| (iw, ih) == (w as u32, h as u32) && same_box(r, right_half(pic))),
+            "{name}: the page draws the bitmap over the right half of the picture at {pic:?}: {drawn:?}"
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("0.8156"), "{name}: the gray placeholder box is not drawn");
+    }
+}
+
+/// A dotted cosmetic pen (CREATEPEN, PS_DOT, width 0) draws hairline dots: its dashes and gaps are
+/// the hairline's width, not the file's device units scaled to the frame (0.7 pt here).
+#[test]
+fn metafile_cosmetic_dotted_pen_draws_hairline_dots() {
+    let recs = [emf_rec(38, &[1, 2, 0, 0, 0]), emf_rec(37, &[1]), emf_rec(27, &[0, 50]), emf_rec(54, &[100, 50]), emf_rec(14, &[0; 3])];
+    let raw = metafile_pdf(emf_file(&recs));
+    assert!(raw.contains("[0.25 0.25]0 d"), "the dots are hairline-sized");
+}
+
+/// A geometric PS_USERSTYLE pen whose dashes and gaps are far below the hairline draws its line
+/// solid: no dash array is written.
+#[test]
+fn metafile_sub_pixel_dashes_draw_solid() {
+    let mut emf = emf_file(&[]);
+    // 10,000 device pixels over 250 mm: a device unit is 0.025 mm. The picture is 1000 units wide.
+    let le32 = |vals: &[i32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    emf[8..24].copy_from_slice(&le32(&[0, 0, 1000, 1000]));
+    emf[72..80].copy_from_slice(&le32(&[10_000, 10_000]));
+    let pen = emf_rec(95, &[1, 0, 0, 0, 0, 0x0001_0207, 80, 0, 0, 0, 2, 1, 1]);
+    let recs = [pen, emf_rec(37, &[1]), emf_rec(27, &[0, 500]), emf_rec(54, &[1000, 500]), emf_rec(14, &[0; 3])];
+    emf.extend(recs.concat());
+    let raw = metafile_pdf(emf);
+    assert!(raw.contains(" w ") && !raw.contains("]0 d"), "a stroke with no dash array");
+}
+
+/// A clip region (INTERSECTCLIPRECT) adds a clip around the rectangle it clips.
+#[test]
+fn metafile_clip_region_is_a_clip() {
+    let clips = |raw: &str| raw.matches("\nW\nn").count() + raw.matches("\nW*\nn").count();
+    let draw = |clip: bool| {
+        let mut recs = vec![emf_rec(39, &[1, 0, 0x0000_00FF, 0]), emf_rec(37, &[1])];
+        if clip {
+            recs.push(emf_rec(30, &[0, 0, 50, 100]));
+        }
+        recs.extend([emf_rec(43, &[0, 0, 100, 100]), emf_rec(14, &[0; 3])]);
+        metafile_pdf(emf_file(&recs))
+    };
+    let (with, without) = (clips(&draw(true)), clips(&draw(false)));
+    assert!(without > 0 && with == without + 1, "one clip more with the region: {with} and {without}");
+}
+
+/// A hatched brush (CREATEBRUSHINDIRECT, BS_HATCHED) fills through a tiling pattern, not with a
+/// solid color.
+#[test]
+fn metafile_hatch_brush_is_a_tiling_pattern() {
+    let recs = [emf_rec(39, &[1, 2, 0x0000_00FF, 1]), emf_rec(37, &[1]), emf_rec(43, &[0, 0, 100, 100]), emf_rec(14, &[0; 3])];
+    let raw = metafile_pdf(emf_file(&recs));
+    assert!(raw.contains("/PatternType 1"), "the hatch is a tiling pattern");
+}
+
 #[test]
 fn metafile_strokes_use_round_caps_and_joins() {
     // A 4-unit black pen (handle 1) outlines a rectangle, so the stroke is drawn with round caps and joins.
@@ -1238,7 +1764,16 @@ fn metafile_strokes_use_round_caps_and_joins() {
     let n = p.len();
     p.insert_object(
         n,
-        InlineObject::Image { media, w: 70.0, h: 70.0, alt: String::new(), float: Default::default(), crop: [0.0; 4], ole: None },
+        InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
         &CharProps::default(),
     )
     .unwrap();
@@ -1269,7 +1804,16 @@ fn metafile_fill_items_carry_no_stroke_state() {
     let n = p.len();
     p.insert_object(
         n,
-        InlineObject::Image { media, w: 70.0, h: 70.0, alt: String::new(), float: Default::default(), crop: [0.0; 4], ole: None },
+        InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
         &CharProps::default(),
     )
     .unwrap();
@@ -1293,7 +1837,16 @@ fn cosmetic_metafile_pens_are_thin_but_visible() {
     let n = p.len();
     p.insert_object(
         n,
-        InlineObject::Image { media, w: 70.0, h: 70.0, alt: String::new(), float: Default::default(), crop: [0.0; 4], ole: None },
+        InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
         &CharProps::default(),
     )
     .unwrap();
@@ -1320,6 +1873,17 @@ fn emf_text_records(text: &str) -> Vec<Vec<u8>> {
     vec![font, emf_rec(37, &[1]), emf_rec(24, &[0]), out]
 }
 
+/// With the opaque background mode (the default) and a red background color (SETBKCOLOR), a text
+/// run's character cells are filled red behind the text.
+#[test]
+fn metafile_text_fills_its_opaque_background() {
+    let mut recs = vec![emf_rec(25, &[0x0000_00FF])];
+    recs.extend(emf_text_records("Hi"));
+    recs.push(emf_rec(14, &[0; 3]));
+    let raw = metafile_pdf(emf_file(&recs));
+    assert!(raw.contains("1 0 0 rg"), "the character cells are filled red");
+}
+
 /// #1764: the text of an EMF picture (EXTTEXTOUTW) is drawn, so it is in the PDF's text layer.
 #[test]
 fn metafile_text_records_are_drawn_as_text() {
@@ -1331,7 +1895,16 @@ fn metafile_text_records_are_drawn_as_text() {
     let n = p.len();
     p.insert_object(
         n,
-        InlineObject::Image { media, w: 70.0, h: 70.0, alt: String::new(), float: Default::default(), crop: [0.0; 4], ole: None },
+        InlineObject::Image {
+            media,
+            w: 70.0,
+            h: 70.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
         &CharProps::default(),
     )
     .unwrap();
@@ -1370,7 +1943,10 @@ fn bookmark_destination_is_the_page_of_its_start() {
         vectors: HashMap::new(),
         tags: Vec::new(),
         tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(&d),
+        at: (0, 0),
         links: Vec::new(),
+        last_link: None,
         bookmarks: std::cell::OnceCell::new(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
@@ -1518,7 +2094,16 @@ fn outline_keeps_visible_objects() {
     let media = base.add_media(png(), "png");
     for object in [
         InlineObject::Field { instr: "QUOTE Visible".into(), result: "Visible".into(), locked: true, dirty: false, code: false, form: String::new() },
-        InlineObject::Image { media, w: 16.0, h: 8.0, alt: String::new(), float: Default::default(), crop: [0.0; 4], ole: None },
+        InlineObject::Image {
+            media,
+            w: 16.0,
+            h: 8.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
     ] {
         let mut d = base.clone();
         let mut heading = Paragraph::with_text("\u{c}After break", CharProps::default()).styled("Heading1");
@@ -1577,6 +2162,7 @@ fn comments_print_in_balloons_beside_scaled_pages() {
 /// references) exports in time proportional to its length: each link looked its bookmark up by
 /// walking the whole document, so NIH's 67-page protocol template took 10.6 s (0.9 s now).
 #[test]
+#[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
 fn internal_links_export_in_linear_time() {
     let doc = |n: usize| {
         let mut d = Document::new();
@@ -2009,6 +2595,194 @@ fn right_to_left_clusters_are_written_whole_left_to_right() {
     assert_eq!(visual_order(text, &glyphs, &ranges, &parts), [5, 4, 2, 3, 0, 1]);
 }
 
+/// The image XObjects in a PDF: (width, height, filters, decoded samples per pixel).
+fn pdf_images(bytes: &[u8]) -> Vec<(u32, u32, Vec<String>, Vec<Vec<u8>>)> {
+    use hayro_syntax::object::{Name, Object};
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("parse");
+    let mut out = Vec::new();
+    for o in pdf.objects() {
+        let Object::Stream(st) = o else { continue };
+        let d = st.dict();
+        if d.get::<Name>(b"Subtype").is_none_or(|n| n.as_str() != "Image") || d.contains_key(b"SMaskInData") {
+            continue;
+        }
+        let (w, h) = (d.get::<f32>(b"Width").unwrap_or(0.0) as u32, d.get::<f32>(b"Height").unwrap_or(0.0) as u32);
+        let filters = match d.get::<Name>(b"Filter") {
+            Some(n) => vec![n.as_str().to_string()],
+            None => d
+                .get::<hayro_syntax::object::Array>(b"Filter")
+                .map(|a| a.iter::<Name>().map(|n| n.as_str().to_string()).collect())
+                .unwrap_or_default(),
+        };
+        let data = st.decoded().map(|c| c.to_vec()).unwrap_or_default();
+        let n = (w as usize * h as usize).max(1);
+        let px = data.chunks((data.len() / n).max(1)).map(<[u8]>::to_vec).collect();
+        out.push((w, h, filters, px));
+    }
+    out
+}
+
+/// The images the pages draw, through hayro's interpreter: pixel width and height, and the box each
+/// one is drawn into, in PDF space (points, y up).
+fn pdf_drawn_images(bytes: &[u8]) -> Vec<(u32, u32, kurbo::Rect)> {
+    use hayro_interpret::font::Glyph;
+    use hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+        interpret_page,
+    };
+    struct Ex(Vec<(u32, u32, kurbo::Rect)>);
+    impl Device<'_> for Ex {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, _: &kurbo::BezPath, _: kurbo::Affine, _: &Paint<'_>, _: &PathDrawMode) {}
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+        fn draw_glyph(&mut self, _: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, image: Image<'_, '_>, t: kurbo::Affine) {
+            // The transform maps the image's pixel grid onto the page.
+            let (w, h) = (image.width(), image.height());
+            self.0.push((w, h, t.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h)))));
+        }
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("parse");
+    let cache = InterpreterCache::new();
+    let mut ex = Ex(Vec::new());
+    for page in pdf.pages().iter() {
+        let mut ctx = Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
+        interpret_page(page, &mut ctx, &mut ex);
+    }
+    ex.0
+}
+
+/// The fill opacities (`ca`) of the PDF's graphics states.
+fn pdf_fill_opacities(bytes: &[u8]) -> Vec<f32> {
+    use hayro_syntax::object::Object;
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("parse");
+    pdf.objects().into_iter().filter_map(|o| if let Object::Dict(d) = o { d.get::<f32>(b"ca") } else { None }).collect()
+}
+
+/// A JPEG with brightness and contrast (#1766) is embedded with its corrected pixels, read back
+/// from the PDF itself (Flate, not passed through as DCT); the same JPEG without them still is
+/// passed through; the same picture and corrections twice are embedded once; transparency alone
+/// keeps the JPEG and reaches the page as a fill opacity.
+#[test]
+fn picture_fx_is_baked_into_the_embedded_image() {
+    use wordcraft_doc::picfx::PicFx;
+    let img = image::RgbImage::from_fn(32, 32, |x, _| image::Rgb([if x < 16 { 100 } else { 0 }, 100, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(img.clone()), image::ImageFormat::Png).unwrap();
+    let jpeg = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::from(image::RgbImage::from_pixel(32, 32, image::Rgb([100, 100, 100])).clone()),
+        image::ImageFormat::Jpeg,
+    )
+    .unwrap();
+    let export_with = |bytes: &[u8], ext: &str, fxs: &[PicFx]| {
+        let mut d = Document::new();
+        let media = d.add_media(bytes.to_vec(), ext);
+        let mut p = Paragraph::new();
+        for fx in fxs {
+            let pic = InlineObject::Image {
+                media: media.clone(),
+                w: 40.0,
+                h: 40.0,
+                alt: "p".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: *fx,
+                ole: None,
+            };
+            p.insert_object(0, pic, &CharProps::default()).unwrap();
+        }
+        d.body = vec![para_block(p)];
+        export(&d, &PdfOptions::default()).unwrap()
+    };
+    let lum = PicFx::new(80_000, -80_000, 0);
+    // PNG: the embedded samples are the corrected ones, Word's 100 → 244, 0 → 224, 255 → 255.
+    let pdf = export_with(&png, "png", &[lum, lum]);
+    let images = pdf_images(&pdf);
+    assert_eq!(images.len(), 1, "the same picture and corrections are embedded once");
+    let (w, h, filters, px) = &images[0];
+    assert_eq!((*w, *h), (32, 32));
+    assert_eq!(filters, &["FlateDecode".to_string()], "compressed");
+    let want = |x: usize| if x % 32 < 16 { [244u8, 244, 255] } else { [224, 244, 255] };
+    for (i, p) in px.iter().enumerate() {
+        assert_eq!(p.len(), 3, "RGB samples");
+        assert!(p.iter().zip(want(i)).all(|(a, b)| a.abs_diff(b) <= 1), "pixel {i}: {p:?}");
+    }
+    // The picture as it is and with corrections: two images.
+    assert_eq!(pdf_images(&export_with(&png, "png", &[lum, PicFx::default()])).len(), 2);
+    // JPEG: passed through without corrections, decoded and corrected with them.
+    let filters = |pdf: &[u8]| pdf_images(pdf).into_iter().map(|i| i.2).collect::<Vec<_>>();
+    assert_eq!(filters(&export_with(&jpeg, "jpeg", &[PicFx::default()])), vec![vec!["DCTDecode".to_string()]]);
+    let baked = pdf_images(&export_with(&jpeg, "jpeg", &[lum]));
+    assert_eq!(baked.len(), 1);
+    assert_eq!(baked[0].2, vec!["FlateDecode".to_string()]);
+    assert!(baked[0].3.iter().all(|p| p.iter().all(|c| c.abs_diff(244) <= 3)), "{:?}", &baked[0].3[..2]);
+    // Transparency alone: the JPEG as it is, drawn at 40% opacity (`a:alphaModFix amt=40000`).
+    let faded = export_with(&jpeg, "jpeg", &[PicFx::new(0, 0, 60_000)]);
+    assert_eq!(filters(&faded), vec![vec!["DCTDecode".to_string()]]);
+    assert!(pdf_fill_opacities(&faded).iter().any(|a| (a - 0.4).abs() < 0.01), "{:?}", pdf_fill_opacities(&faded));
+    assert!(!pdf_fill_opacities(&export_with(&jpeg, "jpeg", &[PicFx::default()])).iter().any(|a| *a < 0.99));
+    // Hostile corrections export.
+    assert_eq!(pdf_images(&export_with(&jpeg, "jpeg", &[PicFx { bright: i32::MAX, contrast: i32::MIN, transparency: -7 }])).len(), 1);
+}
+
+/// A hostile header (a few bytes claiming 20 000 × 20 000 RGBA, 1.6 GB decoded) is refused by
+/// the shared decode budget, the one the screen uses too, with corrections or without:
+/// nothing is allocated for it, nothing panics, and the export still works. Corrections never
+/// make a picture fail where it wouldn't without them.
+#[test]
+fn hostile_picture_header_is_refused_without_allocating() {
+    use wordcraft_doc::picfx::PicFx;
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for b in bytes {
+            c ^= u32::from(*b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    // A PNG signature and an IHDR for 20 000 × 20 000 RGBA, and no pixel data.
+    let mut ihdr = b"IHDR".to_vec();
+    ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(&ihdr);
+    png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+    // An empty data chunk: the header is read up to the first one.
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IDAT");
+    png.extend_from_slice(&crc32(b"IDAT").to_be_bytes());
+    assert_eq!(wordcraft_geom::picture::dimensions(&png).ok_or("bad image").unwrap(), (20_000, 20_000));
+    let data = Arc::new(png.clone());
+    // Refused from the header by the shared decode budget, before anything is decoded, not by
+    // the missing pixel data that follows.
+    assert!(!wordcraft_geom::picture::probe(&png).is_ok_and(|p| p.fits(wordcraft_geom::MAX_DECODED_BYTES)));
+    assert!(load_image(&data, PicFx::new(80_000, -80_000, 0)).is_none());
+    assert!(load_image(&data, PicFx::default()).is_none());
+    let mut d = Document::new();
+    let media = d.add_media(png, "png");
+    let pic = InlineObject::Image {
+        media,
+        w: 40.0,
+        h: 40.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: PicFx::new(80_000, -80_000, 0),
+        ole: None,
+    };
+    let mut p = Paragraph::new();
+    p.insert_object(0, pic, &CharProps::default()).unwrap();
+    d.body = vec![para_block(p)];
+    assert!(pdf_images(&export(&d, &PdfOptions::default()).unwrap()).is_empty());
+}
+
 /// A PNG signature, an IHDR declaring `w`×`h` 8-bit RGBA and a short IDAT (all CRCs valid, so
 /// the header parses), with no real pixel data.
 fn ihdr_only_png(w: u32, h: u32) -> Vec<u8> {
@@ -2202,20 +2976,19 @@ fn zero_width_connector_dashes() {
 fn image_budget_is_checked_from_the_header() {
     let data = Arc::new(png());
     // The decoded image and its RGBA conversion are charged: two buffers at peak.
-    assert!(load_image_within(&data, 1024).is_some());
-    assert!(load_image_within(&data, 1023).is_none());
+    assert!(load_image_within(&data, PicFx::default(), 1024).is_some());
+    assert!(load_image_within(&data, PicFx::default(), 1023).is_none());
     // 16-bit RGBA decodes to 8 bytes a pixel, alive with its RGBA8 conversion: 12 bytes a pixel.
-    let mut wide = Vec::new();
     let img16 = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(16, 8, |x, y| image::Rgba([x as u16 * 999, y as u16, 9, 65535]));
-    image::DynamicImage::ImageRgba16(img16).write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png).unwrap();
+    let wide = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba16(img16).clone(), image::ImageFormat::Png).unwrap();
     let wide = Arc::new(wide);
-    assert!(load_image_within(&wide, 1024).is_none(), "two RGBA8 buffers' worth is not enough for RGBA16");
-    assert!(load_image_within(&wide, 1536).is_some());
+    assert!(load_image_within(&wide, PicFx::default(), 1024).is_none(), "two RGBA8 buffers' worth is not enough for RGBA16");
+    assert!(load_image_within(&wide, PicFx::default(), 1536).is_some());
     // A header (valid CRC) claiming 30000x30000 with no pixel data reads fine, then the budget refuses it.
     let hdr = ihdr_only_png(30_000, 30_000);
-    let dims = image::ImageReader::new(std::io::Cursor::new(hdr.as_slice())).with_guessed_format().unwrap().into_dimensions().unwrap();
+    let dims = wordcraft_geom::picture::dimensions(hdr.as_slice()).unwrap();
     assert_eq!(dims, (30_000, 30_000));
-    assert!(load_image(&Arc::new(hdr)).is_none());
+    assert!(load_image(&Arc::new(hdr), PicFx::default()).is_none());
 }
 
 /// Scale to paper size (#2108): every page goes on the chosen paper, turned to the page's
@@ -2594,6 +3367,7 @@ fn only_safe_link_targets_become_annotations() {
 /// without one), found in one pass: a long run of glyphs sharing a cluster used to rescan the rest
 /// of the run for every glyph.
 #[test]
+#[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
 fn cluster_ends_match_the_next_larger_cluster_in_linear_time() {
     let brute = |cl: &[usize], len: usize| -> Vec<usize> {
         (0..cl.len()).map(|i| cl.iter().skip(i + 1).copied().find(|n| *n > cl[i]).unwrap_or(len)).collect::<Vec<_>>()
@@ -2624,4 +3398,609 @@ fn baseline_is_the_most_shared_y() {
     assert_eq!(baseline(&[(1, 0.0, 7.5), (2, 3.0, 4.0), (3, 6.0, 7.5)]), Some(7.5));
     assert_eq!(baseline(&[(1, 0.0, 9.0), (2, 3.0, 4.0)]), Some(4.0));
     assert_eq!(baseline(&[(1, 0.0, -0.0), (2, 3.0, 0.0)]), Some(0.0));
+}
+
+/// #3614: tagging separately placed pictures must not count every preceding object again.
+#[test]
+fn figure_tag_lookups_do_not_rescan_long_paragraphs() {
+    use wordcraft_doc::para::{AltText, Float, OBJ, Run};
+    use wordcraft_geom::{Rect, Spin};
+    let fixture = |n: usize| {
+        let mut d = Document::new();
+        let media = d.add_media(png(), "png");
+        let mut p = Paragraph::new();
+        // Invisible markers dominate the paragraph, not drawing or PDF compression work.
+        p.text = OBJ.to_string().repeat(16 * n);
+        p.objects = (0..16 * n).map(|_| InlineObject::BookmarkEnd { name: "absent".into() }).collect();
+        let mut items = Vec::new();
+        for i in 0..n {
+            let off = p.len();
+            p.text.push(OBJ);
+            p.objects.push(InlineObject::Image {
+                media: media.clone(),
+                w: 1.0,
+                h: 1.0,
+                alt: format!("Figure {i}"),
+                float: Float { alt: AltText { decorative: i % 2 == 0, ..Default::default() }, ..Default::default() },
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            });
+            items.push(Placed::Image {
+                rect: Rect::new(72.0, 72.0, 1.0, 1.0),
+                media: media.clone(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                story: StoryRef::Body,
+                path: DocPath::top(0),
+                off,
+                spin: Spin::default(),
+            });
+        }
+        p.runs = vec![Run { len: p.len(), props: CharProps::default() }];
+        // Reuse a real empty page to isolate PDF export from pagination cost.
+        let mut lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+        lay.pages[0].items = items;
+        d.body = vec![para_block(p)];
+        (d, lay)
+    };
+    let ((small, small_lay), (big, big_lay)) = (fixture(1_000), fixture(8_000));
+    let opts = PdfOptions { compress: false, tagged: true, ..Default::default() };
+    let (t1, t8, ratio) = cost_ratio(
+        8,
+        || {
+            std::hint::black_box(export_layout(&small, &small_lay, &opts).unwrap());
+        },
+        || {
+            std::hint::black_box(export_layout(&big, &big_lay, &opts).unwrap());
+        },
+    );
+    eprintln!("figure tagging n {t1:.4}s, 8n {t8:.4}s, ratio {ratio:.2}");
+    assert!(ratio < 24.0, "8x the figures cost {ratio:.2}x CPU ({t1:.4}s -> {t8:.4}s)");
+    let raw = String::from_utf8_lossy(&export_layout(&small, &small_lay, &opts).unwrap()).into_owned();
+    assert_eq!(raw.matches("/Alt(").count(), 500);
+    assert!(raw.contains("/Alt(Figure 1)"));
+    assert!(!raw.contains("/Alt(Figure 0)"));
+}
+
+/// The lookup key includes the story and table path; selected/repeated pages retain each alt.
+#[test]
+fn figure_tags_keep_story_paths_and_reordered_pages() {
+    use wordcraft_doc::graphic::{Graphic, GraphicKind};
+    use wordcraft_doc::para::{AltText, Float};
+    use wordcraft_doc::{Part, PartKind};
+    use wordcraft_geom::{Rect, Spin};
+    let mut d = Document::new();
+    let media = d.add_media(png(), "png");
+    let image = |alt: &str, decorative: bool| InlineObject::Image {
+        media: media.clone(),
+        w: 5.0,
+        h: 5.0,
+        alt: alt.into(),
+        float: Float { alt: AltText { decorative, ..Default::default() }, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let para = |object| {
+        let mut p = Paragraph::with_text("é", CharProps::default());
+        p.insert_object(2, object, &Default::default()).unwrap();
+        p
+    };
+    let mut lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let mut body = para(image("Body picture", false));
+    body.insert_object(body.len(), image("Decorative", true), &Default::default()).unwrap();
+    let graphic = Arc::new(Graphic { kind: GraphicKind::Diagram, ..Default::default() });
+    let mut table = Table::new(1, 1, 200.0);
+    table.rows[0].cells[0].blocks = vec![para_block(para(InlineObject::Graphic {
+        w: 5.0,
+        h: 5.0,
+        alt: "Cell diagram".into(),
+        float: Default::default(),
+        graphic: graphic.clone(),
+    }))];
+    d.body = vec![para_block(body), Arc::new(Block::Table(table))];
+    d.parts.insert(7, Part { kind: PartKind::Endnote, blocks: vec![para_block(para(image("Part picture", false)))], ..Default::default() });
+    let placed = |story, path, off| Placed::Image {
+        rect: Rect::new(72.0, 72.0, 5.0, 5.0),
+        media: media.clone(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        story,
+        path,
+        off,
+        spin: Spin::default(),
+    };
+    lay.pages[0].items = vec![
+        placed(StoryRef::Body, DocPath::top(0), 5),
+        Placed::Graphic {
+            rect: Rect::new(80.0, 72.0, 5.0, 5.0),
+            graphic,
+            story: StoryRef::Body,
+            path: DocPath(vec![1, 0, 0, 0]),
+            off: 2,
+            spin: Spin::default(),
+        },
+        placed(StoryRef::Body, DocPath::top(0), 2),
+    ];
+    let mut second = lay.pages[0].clone();
+    second.items = vec![placed(StoryRef::Part(7), DocPath::top(0), 2), placed(StoryRef::Body, DocPath::top(0), 2)];
+    lay.pages.push(second);
+    use hayro_syntax::content::ops::TypedInstruction;
+    use hayro_syntax::object::{Array, Dict, Name, String as PdfString};
+    // Read serialized structure elements rather than inferring their role from an alt string.
+    fn described<'a>(dict: Dict<'a>, out: &mut Vec<Dict<'a>>) {
+        if dict.get::<PdfString<'_>>(b"Alt").is_some() {
+            out.push(dict.clone());
+        }
+        if let Some(kids) = dict.get::<Array<'_>>(b"K") {
+            for child in kids.iter::<Dict<'_>>() {
+                described(child, out);
+            }
+        }
+    }
+    for tagged in [true, false] {
+        let bytes = export_layout(&d, &lay, &PdfOptions { tagged, compress: false, pages: Some(vec![1, 0, 1]), ..Default::default() }).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        assert_eq!(hayro_syntax::Pdf::new(bytes.clone()).unwrap().pages().len(), 3);
+        assert_eq!(raw.matches("/Alt(Body picture)").count(), if tagged { 3 } else { 0 });
+        assert_eq!(raw.matches("/Alt(Part picture)").count(), if tagged { 2 } else { 0 });
+        assert_eq!(raw.matches("/Alt(Cell diagram)").count(), usize::from(tagged));
+        assert!(!raw.contains("/Alt(Decorative)"));
+        let pdf = hayro_syntax::Pdf::new(bytes.clone()).unwrap();
+        let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+        let tree = catalog.get::<Dict<'_>>(b"StructTreeRoot");
+        assert_eq!(tree.is_some(), tagged);
+        let mut figures = Vec::new();
+        if let Some(tree) = tree {
+            described(tree, &mut figures);
+        }
+        let expected = [["Part picture", "Body picture"], ["Cell diagram", "Body picture"], ["Part picture", "Body picture"]];
+        for (i, page) in pdf.pages().iter().enumerate() {
+            let alts: Vec<_> = figures
+                .iter()
+                .filter(|f| f.get::<Dict<'_>>(b"Pg").as_ref() == Some(page.raw()))
+                .map(|f| {
+                    assert_eq!(f.get::<Name<'_>>(b"S").as_deref(), Some(b"Figure".as_slice()), "described image/graphic role");
+                    pdf_text_string(f.get::<PdfString<'_>>(b"Alt").unwrap().as_bytes())
+                })
+                .collect();
+            assert_eq!(alts, if tagged { expected[i].to_vec() } else { Vec::new() }, "output page {i} alt sequence");
+            let mut marked = Vec::new();
+            let mut pictures = Vec::new();
+            let mut ops = page.typed_operations();
+            while let Some(op) = ops.next() {
+                match op {
+                    TypedInstruction::BeginMarkedContent(bmc) => marked.push(bmc.0.as_ref() == b"Artifact"),
+                    TypedInstruction::BeginMarkedContentWithProperties(bdc) => marked.push(bdc.0.as_ref() == b"Artifact"),
+                    TypedInstruction::EndMarkedContent(_) => {
+                        marked.pop();
+                    }
+                    TypedInstruction::XObject(_) => pictures.push(marked.contains(&true)),
+                    _ => {}
+                }
+            }
+            // Only output page 1 has the cached decorative picture, painted before the body figure.
+            assert_eq!(pictures, vec![tagged && i == 1, false], "cached picture Artifact roles on output page {i}");
+        }
+    }
+}
+
+/// The exported PDF shows a body page reference's page and Word's error for a missing bookmark,
+/// as Word's export does, where the document stores "9" for both.
+#[test]
+fn exported_page_references_show_the_page_or_words_error() {
+    let field =
+        |instr: &str| InlineObject::Field { instr: instr.into(), result: "9".into(), locked: false, dirty: false, code: false, form: String::new() };
+    let mut d = Document::from_text("See \nMissing \nTarget");
+    for (i, instr) in [(0, "PAGEREF Target"), (1, "PAGEREF NoSuchMark")] {
+        let p = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+        let n = p.len();
+        p.insert_object(n, field(instr), &CharProps::default()).unwrap();
+    }
+    let target = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap();
+    target.props.page_break_before = Some(true);
+    target.insert_object(0, InlineObject::BookmarkStart { name: "Target".into() }, &CharProps::default()).unwrap();
+    let text = extract_text(&export(&d, &PdfOptions::default()).unwrap());
+    let first = squash(&text[0]);
+    assert!(first.contains("See 2"), "{first}");
+    assert!(first.contains("Missing Error! Bookmark not defined."), "{first}");
+}
+
+#[test]
+fn the_author_is_left_out_when_personal_information_is_removed() {
+    let mut d = Document::from_text("Private");
+    d.core.creator = "Ada Writer".into();
+    let opts = PdfOptions { tagged: false, compress: false, ..Default::default() };
+    let raw = |d: &Document| String::from_utf8_lossy(&export(d, &opts).unwrap()).to_string();
+    assert!(raw(&d).contains("Ada Writer"));
+    d.settings.remove_personal_info = true;
+    assert!(!raw(&d).contains("Ada Writer"), "the creator stays out of the PDF");
+}
+
+/// A page with text and three pictures that don't draw: garbage, a PNG cut off in its data and a
+/// metafile that is only its header. The export is the same bytes as before strict export
+/// existed (#6005): each is a grey box, and the rest of the page is untouched.
+#[test]
+fn undecodable_pictures_keep_their_grey_box_bytes() {
+    let mut whole = png();
+    let cut = whole.len() - 24;
+    whole.truncate(cut);
+    let mut d = Document::new();
+    d.core.created = "2024-01-02T03:04:05Z".into();
+    let mut p = Paragraph::new();
+    for (bytes, ext) in [(b"this is not a picture at all".to_vec(), "bin"), (whole, "png"), (vec![1, 0, 0, 0, 88, 0, 0, 0], "emf")] {
+        let media = d.add_media(bytes, ext);
+        let n = p.len();
+        let obj = InlineObject::Image {
+            media,
+            w: 60.0,
+            h: 40.0,
+            alt: String::new(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(n, obj, &CharProps::default()).unwrap();
+    }
+    d.body = vec![para_block(p)];
+    let opts = PdfOptions { compress: false, ..Default::default() };
+    let a = export(&d, &opts).unwrap();
+    assert_eq!(a, export(&d, &opts).unwrap(), "the export must be deterministic for the golden hash to mean anything");
+    let text = String::from_utf8_lossy(&a);
+    assert!(text.contains("0.8157 0.8157 0.8157") || text.contains(".81"), "the grey box is drawn: {}", text.len());
+    // FNV-1a of the file, recorded from the export before the shared decode check existed.
+    let h = a.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    assert_eq!(h, 0x1edbbffab353d744, "{h:#x}");
+}
+
+/// A page with a chart label and an equation, exported without compression. Chart and equation
+/// runs carry the text each glyph shows since strict export (#6005); this pins the PDF they
+/// produce, ToUnicode maps included, to what they were before.
+#[test]
+fn chart_and_equation_text_keep_their_pdf_bytes() {
+    use wordcraft_doc::graphic::{Graphic, GraphicItem, GraphicKind, TextAlign};
+    let mut d = Document::from_text("Body text");
+    d.core.created = "2024-01-02T03:04:05Z".into();
+    let items = vec![GraphicItem::Text {
+        rect: [0.0, 100.0, 216.0, 20.0],
+        text: "Revenue 2024".into(),
+        size: 10.0,
+        color: wordcraft_doc::props::Rgb::BLACK,
+        bold: false,
+        align: TextAlign::Center,
+        font: None,
+        angle: 0.0,
+    }];
+    let graphic = Graphic { kind: GraphicKind::Chart, items, ..Default::default() };
+    let obj = InlineObject::Graphic { w: 216.0, h: 144.0, alt: String::new(), float: Default::default(), graphic: Arc::new(graphic) };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 0), obj, &CharProps::default()).unwrap();
+    let linear = "x^2+1/2";
+    let math = wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear(linear), ..Default::default() };
+    let n = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .unwrap()
+        .insert_object(n, InlineObject::Equation { linear: linear.into(), display: false, math }, &CharProps::default())
+        .unwrap();
+    let opts = PdfOptions { compress: false, ..Default::default() };
+    let a = export(&d, &opts).unwrap();
+    assert_eq!(a, export(&d, &opts).unwrap(), "the export must be deterministic for the golden hash to mean anything");
+    // What the ToUnicode maps say each glyph shows, across all fonts: the text of the body, the
+    // chart label and the equation (a mathematical italic x is one character beyond the BMP).
+    // Recorded on the code before strict export: the maps are the same. (The whole file's hash
+    // is not pinned: it follows the fonts the host resolves, which differ between runs.)
+    let text = String::from_utf8_lossy(&a).into_owned();
+    let mut shown = std::collections::BTreeSet::new();
+    for block in text.split("beginbfchar").skip(1) {
+        for line in block.split("endbfchar").next().unwrap_or("").lines() {
+            let Some((_, to)) = line.trim().split_once("> <") else { continue };
+            let units: Vec<u16> =
+                to.trim_end_matches('>').as_bytes().chunks(4).filter_map(|c| u16::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect();
+            shown.insert(String::from_utf16_lossy(&units));
+        }
+    }
+    // The equation's x is the mathematical italic 𝑥 when the math face has that alphabet. A host
+    // without a math font (no STIX Two Math, Latin Modern Math…) sets math in a text face that
+    // lacks it, and the layout draws the plain letter slanted instead (`math/nodes.rs`), which the
+    // body's "x" already maps.
+    let (math_face, _) = wordcraft_fonts::math::resolve_math("Cambria Math");
+    let equation_x = if math_face.covers('\u{1D465}') { "\u{1D465}" } else { "x" };
+    let expected: std::collections::BTreeSet<String> =
+        ["B", "o", "d", "y", " ", "t", "e", "x", "R", "v", "n", "u", "2", "0", "4", "+", "1", equation_x].into_iter().map(String::from).collect();
+    assert_eq!(shown, expected, "math face: {}", math_face.family);
+}
+
+#[test]
+fn tables_are_tagged_with_table_tr_th_and_td() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Head"), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text("Cell10"), Cell::with_text("Cell11")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    assert!(raw.contains("/S/Table") || raw.contains("/S /Table"), "missing /S /Table in:\n{raw}");
+    assert!(raw.contains("/S/TR") || raw.contains("/S /TR"), "missing /S /TR in:\n{raw}");
+    assert!(raw.contains("/S/TH") || raw.contains("/S /TH"), "missing /S /TH in:\n{raw}");
+    assert!(raw.contains("/S/TD") || raw.contains("/S /TD"), "missing /S /TD in:\n{raw}");
+    assert!(raw.contains("/Scope/Column") || raw.contains("/Scope /Column"), "missing /Scope /Column on TH");
+}
+
+/// Only the run of header rows at the top of the table are headers, as layout counts them: a
+/// header-flagged row further down is a body row, so its cells are TD and not TH.
+#[test]
+fn a_header_row_below_the_top_of_the_table_is_tagged_td() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Head"), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text("Cell10"), Cell::with_text("Cell11")], ..Default::default() };
+    let later_header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("Mid"), Cell::with_text("Mid2")],
+        ..Default::default()
+    };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body, later_header], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TH"), 2, "only the top header row's cells are TH");
+    assert_eq!(count("TD"), 4, "the body row and the later header row are TD");
+}
+
+/// A blank cell still gets its TD or TH, so a filled cell after it keeps its column.
+#[test]
+fn blank_table_cells_keep_their_td_and_th() {
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text(""), Cell::with_text("Col2")],
+        ..Default::default()
+    };
+    let body = Row { cells: vec![Cell::with_text(""), Cell::with_text("Cell11")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![header, body], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TH"), 2, "both header cells, including the blank one");
+    assert_eq!(count("TD"), 2, "both body cells, including the blank one");
+}
+
+/// A row whose cells are all blank is still a row: its TR and its cells are in the tree.
+#[test]
+fn an_all_blank_row_keeps_its_cells() {
+    use wordcraft_doc::{Cell, Row, Table};
+    let mut d = Document::from_text("A table.");
+    let blank = Row { cells: vec![Cell::with_text(""), Cell::with_text("")], ..Default::default() };
+    let filled = Row { cells: vec![Cell::with_text("A"), Cell::with_text("B")], ..Default::default() };
+    let t = Table { grid: vec![120.0, 120.0], rows: vec![blank, filled], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap()).into_owned();
+    let count = |tag: &str| raw.matches(&format!("/S/{tag}")).count() + raw.matches(&format!("/S /{tag}")).count();
+    assert_eq!(count("TR"), 2, "both rows, including the all-blank one");
+    assert_eq!(count("TD"), 4, "every body cell");
+}
+
+#[test]
+fn link_annotations_are_tagged_with_link_and_objr() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut p = Paragraph::with_text("Visit ", CharProps::default());
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    p.insert_text(p.len(), "Example", &link_props).unwrap();
+    p.insert_text(p.len(), " now", &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.core.title = "Link test".into();
+    d.body = vec![para_block(p)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let page = &pdf.pages()[0];
+    let annots = page.raw().get::<Array>(b"Annots").expect("page Annots");
+    let annot = annots.iter::<Dict>().next().expect("link annotation");
+    assert!(annot.get::<i32>(b"StructParent").is_some(), "link annotation missing /StructParent");
+    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn find_links(dict: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let mut has_mcid = false;
+            let mut objr = None;
+            if let Some(k) = dict.get::<Array>(b"K") {
+                for item in k.iter::<Object>() {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push((has_mcid, objr));
+        }
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(child) = item {
+                    find_links(&child, out);
+                }
+            }
+        } else if let Some(child) = dict.get::<Dict>(b"K") {
+            find_links(&child, out);
+        }
+    }
+
+    let mut links = Vec::new();
+    find_links(&struct_tree, &mut links);
+    assert!(!links.is_empty(), "StructTreeRoot has no /Link structure element (annot {annot_id})");
+    assert!(
+        links.iter().any(|(mcid, objr)| *mcid && objr.as_deref() == Some(&annot_id)),
+        "Link element missing MCID or OBJR for {annot_id}: {links:?}"
+    );
+}
+
+/// Linked text split by unlinked text keeps reading order: two Link elements, not one that
+/// swallows the later run ahead of the text between.
+#[test]
+fn separated_link_runs_are_separate_link_elements() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let link_props = CharProps { link: Some("https://example.com".into()), ..Default::default() };
+    let mut p = Paragraph::with_text("A", link_props.clone());
+    p.insert_text(p.len(), ".", &CharProps::default()).unwrap();
+    p.insert_text(p.len(), "B", &link_props).unwrap();
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn count(dict: &Dict) -> usize {
+        let mut n = usize::from(dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link"));
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(c) = item {
+                    n += count(&c);
+                }
+            }
+        } else if let Some(c) = dict.get::<Dict>(b"K") {
+            n += count(&c);
+        }
+        n
+    }
+    assert_eq!(count(&tree), 2, "each separated link run needs its own Link element");
+}
+
+#[test]
+fn header_and_footer_link_annotations_are_tagged_on_every_page() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let header_props = CharProps { link: Some("https://header.example.com".into()), ..Default::default() };
+    let footer_props = CharProps { link: Some("https://footer.example.com".into()), ..Default::default() };
+    let body_props = CharProps { link: Some("https://body.example.com".into()), ..Default::default() };
+
+    let mut d = Document::new();
+    d.core.title = "Header and footer links".into();
+    let header_id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(Paragraph::with_text("Header site", header_props))]);
+    let footer_id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Footer site", footer_props))]);
+    d.last_section.headers.default = Some(header_id);
+    d.last_section.footers.default = Some(footer_id);
+
+    let mut p1 = Paragraph::with_text("Visit ", CharProps::default());
+    p1.insert_text(p1.len(), "Body", &body_props).unwrap();
+    let mut p2 = Paragraph::with_text("Second page", CharProps::default());
+    p2.props.page_break_before = Some(true);
+    d.body = vec![para_block(p1), para_block(p2)];
+
+    let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2, "expected two pages");
+
+    // Collect every link annotation across both pages and check /StructParent on each.
+    let mut expected_annots: Vec<(usize, String, i32)> = Vec::new();
+    for (page_idx, page) in pdf.pages().iter().enumerate() {
+        let annots = page.raw().get::<Array>(b"Annots").expect("page Annots");
+        for annot in annots.iter::<Dict>() {
+            let sp = annot.get::<i32>(b"StructParent").expect("link annotation missing /StructParent");
+            let id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+            expected_annots.push((page_idx, id, sp));
+        }
+    }
+    assert_eq!(expected_annots.len(), 5, "page 1 has header+body+footer links, page 2 has header+footer links");
+
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let struct_tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn find_links(dict: &Dict, out: &mut Vec<(bool, Option<String>)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let mut has_mcid = false;
+            let mut objr = None;
+            if let Some(k) = dict.get::<Array>(b"K") {
+                for item in k.iter::<Object>() {
+                    match item {
+                        Object::Number(_) => has_mcid = true,
+                        Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                            objr = d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push((has_mcid, objr));
+        }
+        if let Some(k) = dict.get::<Array>(b"K") {
+            for item in k.iter::<Object>() {
+                if let Object::Dict(child) = item {
+                    find_links(&child, out);
+                }
+            }
+        } else if let Some(child) = dict.get::<Dict>(b"K") {
+            find_links(&child, out);
+        }
+    }
+
+    let mut links = Vec::new();
+    find_links(&struct_tree, &mut links);
+    assert_eq!(links.len(), expected_annots.len(), "every link annotation needs a /Link structure element: {links:?}");
+    for (page_idx, annot_id, _) in &expected_annots {
+        assert!(
+            links.iter().any(|(_, objr)| objr.as_deref() == Some(annot_id.as_str())),
+            "page {page_idx} annotation {annot_id} has no /Link OBJR in StructTreeRoot: {links:?}"
+        );
+    }
+    // The 4 header/footer links stay outside artifact content (OBJR only); the body link also holds its MCID.
+    assert_eq!(links.iter().filter(|(mcid, _)| !*mcid).count(), 4, "header/footer links hold only OBJR: {links:?}");
+    assert_eq!(links.iter().filter(|(mcid, _)| *mcid).count(), 1, "body link holds MCID and OBJR: {links:?}");
+
+    // Verify /ParentTree maps every annotation's /StructParent to a /Link structure element.
+    let parent_tree = struct_tree.get::<Dict>(b"ParentTree").expect("ParentTree");
+    let nums = parent_tree.get::<Array>(b"Nums").expect("ParentTree Nums");
+    let num_items: Vec<Object> = nums.iter::<Object>().collect();
+    for (page_idx, annot_id, sp) in &expected_annots {
+        let mut parent_role = None;
+        for pair in num_items.as_chunks::<2>().0 {
+            if let [Object::Number(k), Object::Dict(elem)] = pair
+                && k.as_i64() == i64::from(*sp)
+            {
+                parent_role = elem.get::<Name>(b"S").map(|s| s.as_str().to_string());
+                break;
+            }
+        }
+        assert_eq!(
+            parent_role.as_deref(),
+            Some("Link"),
+            "page {page_idx} annotation {annot_id} /StructParent {sp} must point to /Link in /ParentTree"
+        );
+    }
+
+    // Verify reading order under Document: page 1 header link -> body P -> page 1 footer link -> page 2 header link -> body P -> page 2 footer link.
+    let mut tops: Vec<Dict> = match struct_tree.get::<Object>(b"K") {
+        Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+        Some(Object::Dict(d)) => vec![d],
+        _ => Vec::new(),
+    };
+    while let [only] = tops.as_slice()
+        && only.get::<Name>(b"S").is_some_and(|s| s.as_str() == "Document")
+    {
+        tops = match only.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(d)) => vec![d],
+            _ => Vec::new(),
+        };
+    }
+    let top_roles: Vec<String> = tops.iter().map(|d| d.get::<Name>(b"S").map(|s| s.as_str().to_string()).unwrap_or_default()).collect();
+    assert_eq!(top_roles, vec!["Div", "P", "Div", "Div", "P", "Div"], "header link before body, footer link after body");
 }

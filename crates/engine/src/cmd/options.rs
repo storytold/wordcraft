@@ -5,7 +5,6 @@
 use serde_json::{Value, json};
 
 use crate::{CmdError, CmdResult, CommandSpec, Prefs, Session, p};
-use wordcraft_doc::odf_profile::{OdfPreset, OdfProfile};
 
 /// Options panes, in the order the page lists them (the `pane` param of `file.options`).
 pub const PANES: [&str; 8] = ["general", "display", "proofing", "save", "language", "accessibility", "advanced", "agents"];
@@ -19,11 +18,12 @@ pub const MAX_WORD_CHARS: usize = 64;
 /// Most words one call may add or remove.
 const MAX_WORDS_PER_CALL: usize = 1000;
 
+/// Command specifications for options commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.options", "Options", "File", options)
             .params(
-                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: the system locations only), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "addWords"?: [string], "removeWords"?: [string], "odf"?: {"preset"?: "word|libreoffice|custom" (word: Microsoft Word style, the default; libreoffice: LibreOffice style), "pageMargin"?: pt, "headerMinHeight"?: pt, "headerHeightIncludesSpacing"?: bool, "dynamicSpacing"?: bool, "tabsFromIndent"?: bool, "columnGap"?: pt, "shapeFill"?: "RRGGBB", "shapeLine"?: "RRGGBB", "hairline"?: pt, "pageFrameParagraphIsPage"?: bool, "inlineInvalidRelationIsBaseline"?: bool, "pictureLinesFitPictures"?: bool, "balanceSectionColumns"?: bool, "sumParagraphSpacing"?: bool, "widowControl"?: bool} (how OpenDocument files opened from now on fill in what their standard leaves open, docs/odf-interpretation.md; a value without a preset makes it custom)} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
+                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "addWords"?: [string], "removeWords"?: [string]} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
             )
             .pure(),
         CommandSpec::new("text.overtype", "Overtype", "File › Options › Advanced", |s, v| {
@@ -79,6 +79,7 @@ fn words_param(v: &Value, k: &str) -> Result<Vec<String>, CmdError> {
     Ok(out)
 }
 
+/// Open File › Options (or change settings programmatically via `file.options`).
 fn options(s: &mut Session, v: &Value) -> CmdResult {
     let pane = match p::str(v, "pane") {
         Some(name) if PANES.contains(&name) => name,
@@ -121,6 +122,18 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         Some(Value::String(f)) => Some(folder_setting("dictionariesFolder", f, false)?),
         Some(_) => return Err(CmdError::Params("`dictionariesFolder` must be a folder path, or auto".into())),
     };
+    let custom_dictionary = match v.get("customDictionary") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) => Some(file_setting("customDictionary", f)?),
+        Some(_) => return Err(CmdError::Params("`customDictionary` must be a file path, or auto".into())),
+    };
+    // Decode the requested dictionary while still only validating: a file that passes the
+    // metadata and access checks but can't be decoded refuses the call before `author`, `units`,
+    // `region` or any other setting changes.
+    let custom_dictionary_state = match custom_dictionary {
+        None => None,
+        Some(ref f) => Some((prepare_custom_dictionary(s, f.as_deref())?, f.clone())),
+    };
     let templates_folder = match v.get("userTemplatesFolder") {
         None | Some(Value::Null) => None,
         // Never a folder on another machine (#2852): listing it would make Windows authenticate there.
@@ -146,7 +159,6 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         Some(_) => return Err(CmdError::Params("`marks` must be an object of true/false".into())),
     }
     let check_spelling = bool_param(v, "checkSpelling")?;
-    let odf = odf_param(v, &s.prefs.odf)?;
     let add = words_param(v, "addWords")?;
     let remove = words_param(v, "removeWords")?;
 
@@ -155,11 +167,11 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         || units.is_some()
         || region.is_some()
         || folder.is_some()
+        || custom_dictionary.is_some()
         || templates_folder.is_some()
         || !flag_values.is_empty()
         || !mark_values.is_empty()
         || check_spelling.is_some()
-        || odf.is_some()
         || !add.is_empty()
         || !remove.is_empty();
     if let Some(name) = author {
@@ -178,6 +190,16 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         use_dictionaries_folder(f.as_deref());
         s.prefs.dictionaries_folder = f;
     }
+    if let Some(((new_path, new_words), setting)) = custom_dictionary_state {
+        if s.user_dict_path.as_ref() != new_path.as_ref() {
+            crate::custom_dict::clear_user_dictionary();
+            for w in new_words {
+                wordcraft_proof::add_word(&w);
+            }
+            s.user_dict_path = new_path;
+        }
+        s.prefs.custom_dictionary = setting;
+    }
     if let Some(f) = templates_folder {
         s.prefs.user_templates_folder = f;
     }
@@ -190,10 +212,6 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(b) = check_spelling {
         s.view.proofing = b;
         s.prefs.check_spelling = b;
-    }
-    // ODF files opened from now on fill in what their standard leaves open this way.
-    if let Some(o) = odf {
-        s.prefs.odf = o;
     }
     for w in &add {
         wordcraft_proof::add_word(w);
@@ -238,11 +256,9 @@ pub fn current(s: &Session) -> Value {
         "ignoreNumbers": pr.ignore_numbers,
         "ignoreInternet": pr.ignore_internet,
         "dictionary": wordcraft_proof::user_dictionary(),
+        "customDictionary": pr.custom_dictionary,
         "dictionariesFolder": pr.dictionaries_folder,
         "userTemplatesFolder": pr.user_templates_folder,
-        // How ODF files fill in what the standard leaves open: the chosen preset, the values
-        // that apply, and the custom values kept for when the preset is custom.
-        "odf": {"preset": pr.odf.preset, "effective": pr.odf.effective(), "custom": pr.odf},
         "dictionaries": wordcraft_proof::installed_dictionaries()
             .into_iter()
             .map(|(lang, dic)| json!({"language": lang.tag(), "file": dic.map(|d| d.to_string_lossy().into_owned())}))
@@ -250,43 +266,25 @@ pub fn current(s: &Session) -> Value {
     })
 }
 
-/// The `odf` setting: `{"preset"?: "word|libreoffice|custom" (word: Microsoft Word style, the default; libreoffice: LibreOffice style), …case values}` over `current`.
-/// A case value given without a preset makes the profile custom; the values are kept whatever
-/// the preset, so choosing custom again brings them back. Lengths are points, at most 22 inches;
-/// colours `RRGGBB`.
-fn odf_param(v: &Value, current: &OdfProfile) -> Result<Option<OdfProfile>, CmdError> {
-    let Some(o) = v.get("odf").filter(|o| !o.is_null()) else { return Ok(None) };
-    let obj = o.as_object().ok_or_else(|| CmdError::Params("`odf` must be an object".into()))?;
-    let mut merged = serde_json::to_value(current).map_err(|e| CmdError::Failed(e.to_string()))?;
-    let known: Vec<String> = merged.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-    let mut values = false;
-    for (k, x) in obj {
-        if !known.contains(k) {
-            return Err(CmdError::Params(format!("`odf.{k}`: not a setting; one of {}", known.join(", "))));
+/// The path the custom dictionary becomes and the words it holds, read before any setting is
+/// applied. `None` (`auto`) means the default `custom-dictionary.txt` in the settings folder;
+/// a missing default file is an empty dictionary, as it was before the setting was bound.
+fn prepare_custom_dictionary(s: &Session, setting: Option<&str>) -> Result<(Option<std::path::PathBuf>, Vec<String>), CmdError> {
+    match setting {
+        Some(path_str) => {
+            let path = std::path::PathBuf::from(path_str);
+            let words = crate::custom_dict::read_custom_dictionary_words_checked(&path).map_err(CmdError::Failed)?;
+            Ok((Some(path), words))
         }
-        if let Some(n) = x.as_f64().filter(|_| k != "preset")
-            && !(n.is_finite() && (0.0..=f64::from(wordcraft_doc::odf_profile::MAX_LENGTH)).contains(&n))
-        {
-            return Err(CmdError::Params(format!("`odf.{k}`: a length from 0 to {} points", wordcraft_doc::odf_profile::MAX_LENGTH)));
-        }
-        let x = if k == "preset" {
-            let p = x.as_str().and_then(OdfPreset::from_id).ok_or_else(|| CmdError::Params("`odf.preset`: word, libreoffice or custom".into()))?;
-            json!(p)
-        } else {
-            values = true;
-            x.clone()
-        };
-        if let Some(m) = merged.as_object_mut() {
-            m.insert(k.clone(), x);
+        None => {
+            let path = s.default_user_dict_path.clone();
+            let words = match path.as_deref() {
+                Some(def) if def.exists() => crate::custom_dict::read_custom_dictionary_words_checked(def).map_err(CmdError::Failed)?,
+                _ => Vec::new(),
+            };
+            Ok((path, words))
         }
     }
-    if values
-        && !obj.contains_key("preset")
-        && let Some(m) = merged.as_object_mut()
-    {
-        m.insert("preset".into(), json!(OdfPreset::Custom));
-    }
-    serde_json::from_value(merged).map(Some).map_err(|e| CmdError::Params(format!("`odf`: {e}")))
 }
 
 /// A folder setting (`dictionariesFolder`, `userTemplatesFolder`): `auto` (or nothing) forgets
@@ -316,6 +314,38 @@ fn folder_setting(key: &str, f: &str, local_only: bool) -> Result<Option<String>
     crate::file_access::check_read(&path.to_string_lossy()).map_err(CmdError::Failed)?;
     if !path.is_dir() {
         return Err(CmdError::Failed(format!("no folder at {}", path.display())));
+    }
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+/// A file setting (`customDictionary`): `auto` (or nothing) forgets it; otherwise an existing
+/// file, given as an absolute path or one starting with `~/`.
+fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
+    let f = f.trim();
+    if f.is_empty() || f.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    if f.chars().count() > MAX_FOLDER_CHARS || f.chars().any(char::is_control) {
+        return Err(CmdError::Params(format!("`{key}` isn't a file path")));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
+    let path = if let Some(rest) = f.strip_prefix("~/") {
+        match home {
+            Some(h) => h.join(rest),
+            None => return Err(CmdError::Params(format!("`{key}`: cannot expand `~/` because HOME or USERPROFILE is not set"))),
+        }
+    } else {
+        std::path::PathBuf::from(f)
+    };
+    if !path.is_absolute() {
+        return Err(CmdError::Params(format!("`{key}`: {f:?} isn't a full path")));
+    }
+    match crate::io::check_regular_file_setting(&path, crate::custom_dict::MAX_CUSTOM_FILE_BYTES, key) {
+        Ok(()) => {}
+        Err(crate::io::FileCheckError::IsDirectory(msg) | crate::io::FileCheckError::IsSymlink(msg)) => return Err(CmdError::Params(msg)),
+        Err(crate::io::FileCheckError::Access(msg) | crate::io::FileCheckError::NotFound(msg) | crate::io::FileCheckError::TooLarge(msg)) => {
+            return Err(CmdError::Failed(msg));
+        }
     }
     Ok(Some(path.to_string_lossy().into_owned()))
 }
