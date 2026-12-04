@@ -546,7 +546,6 @@ tools.dictate|no|os|speech recognition service
 insert.onlinePicture|no|os|online image search service
 insert.model3d|no|engine-gap|3-D model files could be inserted by a command
 insert.screenshot|no|os|screen capture of other windows
-addins.get|no|os|add-in store service
 insert.video|no|os|online video service
 insert.inkEquation|no|window|drawn with a pen or pointer
 draw.inkToMath|no|os|handwriting recognition service
