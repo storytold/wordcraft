@@ -166,19 +166,18 @@ mod tests {
             }
         }
 
+        /// Finds the `Font Size` combo box by its role and name, its text input as the one text input inside it, and
+        /// its chevron as its own `Options` button (so neither another text input in the chrome nor a neighbouring
+        /// button such as Increase Font Size can stand in), then checks the chevron's side of the field.
         fn assert_chevron_side<S: 'static>(h: &mut egui_kittest::Harness<'static, S>, rtl: bool) {
-            let combo_rect = h
-                .query_all(By::new().role(Role::ComboBox))
-                .map(|n| n.rect())
-                .filter(|r| r.min.y < 150.0)
-                .min_by(|a, b| a.width().total_cmp(&b.width()))
-                .expect("Font Size combo box");
+            let combo = h.get(By::new().role(Role::ComboBox).label("Font Size"));
+            let combo_rect = combo.rect();
 
-            let input_rect = h
-                .query_all(By::new().role(Role::TextInput))
-                .map(|n| n.rect())
-                .find(|r| combo_rect.contains_rect(r.shrink(2.0)))
-                .unwrap_or_else(|| panic!("rtl={rtl}: no TextInput inside combo {combo_rect:?}"));
+            let inputs: Vec<egui::Rect> =
+                h.query_all(By::new().role(Role::TextInput)).map(|n| n.rect()).filter(|r| combo_rect.contains_rect(r.shrink(2.0))).collect();
+            let [input_rect] = inputs[..] else { panic!("rtl={rtl}: expected one TextInput inside combo {combo_rect:?}, found {inputs:?}") };
+
+            let arrow_rect = combo.get(By::new().role(Role::Button).label("Options")).rect();
 
             let mut stroke_rects = Vec::new();
             for clipped in &h.output().shapes {
@@ -190,12 +189,7 @@ mod tests {
                 .filter(|r| r.min.y <= input_rect.min.y + 2.0 && r.max.y >= input_rect.max.y - 2.0 && r.contains_rect(input_rect.shrink(2.0)))
                 .min_by(|a, b| a.width().total_cmp(&b.width()))
                 .unwrap_or_else(|| panic!("rtl={rtl}: no outer combo outline around {input_rect:?}"));
-
-            let arrow_rect = h
-                .query_all(By::new().role(Role::Button))
-                .map(|n| n.rect())
-                .find(|r| r.width() < 30.0 && outer.contains_rect(r.shrink(1.0)))
-                .unwrap_or_else(|| panic!("rtl={rtl}: no dropdown arrow button inside {outer:?}"));
+            assert!(outer.contains_rect(arrow_rect.shrink(1.0)), "rtl={rtl}: chevron {arrow_rect:?} should sit inside the field outline {outer:?}");
 
             if rtl {
                 assert!(arrow_rect.center().x < input_rect.center().x, "rtl: arrow {arrow_rect:?} should sit left of field {input_rect:?}");
