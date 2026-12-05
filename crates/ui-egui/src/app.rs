@@ -126,6 +126,7 @@ impl WordApp {
             applied_editing: None,
             frame_ms: 0.0,
             quit_requested: false,
+            quit_recheck: false,
             autosave: true,
             zotero: zotero::ZoteroLink::default(),
             ctx: None,
