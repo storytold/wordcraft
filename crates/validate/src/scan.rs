@@ -1188,7 +1188,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.sdt_deferred_errors*1,field.sdt_nesting_warnings*3,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*11";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*7,field.frames*9,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.sdt_deferred_errors*1,field.sdt_nesting_warnings*3,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*11";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1368,26 +1368,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
-                state.declared.pop();
-                if let Some(f) = state.frames.pop() {
-                    on_close_sdt(&mut state, &f, sdt_scoped, part, acc);
-                    if f.alt {
-                        exit_alt(&mut state, sdt_scoped, part, &mut out, acc);
-                    }
-                    // A closing branch element restores the block's
-                    // previous branch value (branch membership is
-                    // scoped to the branch element's subtree).
-                    restore_branch(&mut state, f.alt_branch_prev);
-                    if !f.suppressed {
-                        if f.is_del {
-                            state.del_depth -= 1;
-                        }
-                        if f.is_wrapper {
-                            state.wrapper_depth -= 1;
-                        }
-                        close_cell(&mut state, &f, part, role, acc);
-                    }
-                }
+                handle_end_event(&mut state, &mut out, sdt_scoped, role, part, acc);
             }
             Ok(Event::Text(e)) => {
                 if state.frames.is_empty() && !is_whitespace(&e) {
@@ -1494,6 +1475,40 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, sdt_scope: SdtSc
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
     out
+}
+
+/// Close the top open element frame on an XML end tag, updating SDT, alternate-content,
+/// tracked-deletion/wrapper depth, and table-cell state.
+fn handle_end_event(state: &mut State, out: &mut PartScan, sdt_scoped: bool, role: PartRole, part: &str, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.declared*1,field.frames*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    state.declared.pop();
+    if let Some(f) = state.frames.pop() {
+        on_close_sdt(state, &f, sdt_scoped, part, acc);
+        if f.alt {
+            exit_alt(state, sdt_scoped, part, out, acc);
+        }
+        // A closing branch element restores the block's
+        // previous branch value (branch membership is
+        // scoped to the branch element's subtree).
+        restore_branch(state, f.alt_branch_prev);
+        if !f.suppressed {
+            if f.is_del {
+                state.del_depth -= 1;
+            }
+            if f.is_wrapper {
+                state.wrapper_depth -= 1;
+            }
+            close_cell(state, &f, part, role, acc);
+        }
+    }
 }
 
 /// Apply entity reference validation and update malformed/incomplete status; returns `true` to stop scanning.

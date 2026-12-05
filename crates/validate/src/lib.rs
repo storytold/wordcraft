@@ -1616,7 +1616,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*2,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.header_refs*1,field.ink_content_parts*2,field.note_listings*1,field.reachable*1,field.refs*5,field.sdt_nesting_warnings*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*4,type.Vec*19";
+        collections: "access.prefix*2,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_part_incomplete_owners*1,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.header_refs*1,field.ink_content_parts*1,field.note_listings*1,field.refs*5,field.sdt_nesting_warnings*1,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*13";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1650,12 +1650,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut fact_budget = [0usize; 14];
 
     let mut refs: Vec<(String, Vec<RefFact>)> = Vec::new();
-    let mut content_parts: Vec<(String, Vec<RelId>)> = Vec::new();
-    let mut content_part_total = 0usize;
-    let mut content_part_capped_any = false;
-    let mut content_part_exemptions: Vec<(String, Vec<RelId>)> = Vec::new();
-    let mut content_part_exemptions_total = 0usize;
-    let mut content_part_incomplete_owners: HashSet<String> = HashSet::new();
+    let mut cp = ContentPartAccum::default();
     let mut compat_on = false;
     let mut compat_unknown = false;
     let mut note_listings = (Vec::new(), Vec::new());
@@ -1675,46 +1670,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let l = e.name.to_ascii_lowercase();
         let role = roles.get(&l).copied().unwrap_or_default();
-        if role.is_settings() && e.decode_error.is_some() {
-            compat_unknown = true;
-            *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
-        }
-        if (role.is_footnotes() || role.is_endnotes()) && e.decode_error.is_some() {
-            *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
-        }
         if let Some(err) = &e.decode_error {
-            match err {
-                DecodeError::Malformed(msg) => {
-                    report_malformed(pkg, &e.name, msg, acc);
-                }
-                DecodeError::Unsupported(enc) => {
-                    acc.note(format!("{} declares the unsupported encoding {enc}; its checks were skipped", e.name));
-                    acc.set_incomplete();
-                }
-                DecodeError::IncompleteDeclaration => {
-                    acc.note(format!("{} begins an XML declaration that does not terminate within the scan bound; its encoding could not be decided, so its checks were skipped", e.name));
-                    acc.set_incomplete();
-                }
-            }
+            record_xml_decode_error(pkg, &e.name, role, err, &mut compat_unknown, &mut note_incomplete_parts, acc);
             if main_lower.as_deref() == Some(l.as_str()) {
                 main_scanned = true;
             }
             continue;
         }
         let Some(text) = &e.decoded else { continue };
-        let sdt_scope = if role.is_story() && pkg.reachable.contains(&l) {
-            if header_only.contains(&l) {
-                if main_scanned {
-                    if active_headers.contains(&l) { scan::SdtScope::Active } else { scan::SdtScope::Off }
-                } else {
-                    scan::SdtScope::Deferred
-                }
-            } else {
-                scan::SdtScope::Active
-            }
-        } else {
-            scan::SdtScope::Off
-        };
+        let sdt_scope = sdt_scope_for_part(role, &l, pkg, &header_only, main_scanned, &active_headers);
         let mut scanned = scan::scan_part(&e.name, text, role, sdt_scope, acc);
         if let Some(deferred) = scanned.deferred_sdt.take() {
             deferred_header_sdt.push((e.name.clone(), deferred));
@@ -1770,47 +1734,24 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             PartId::new(&e.name),
             PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
         );
-        if scanned.content_part_capped {
-            content_part_capped_any = true;
-            content_part_incomplete_owners.insert(e.name.clone());
-        }
-        if !scanned.content_parts.is_empty()
-            && append_content_parts(&mut content_parts, &mut content_part_total, &e.name, scanned.content_parts, acc.limits.facts)
-        {
-            content_part_capped_any = true;
-            content_part_incomplete_owners.insert(e.name.clone());
-        }
-        retain_skipped_text_xml_refs(pkg, &e.name, &mut scanned.content_part_exemptions);
-        let ink_targets = retain_native_ink_refs(pkg, &e.name, &mut scanned.ink_content_parts, scanned.ink_content_part_capped);
-        let mut exemptions_capped = append_content_parts(
-            &mut content_part_exemptions,
-            &mut content_part_exemptions_total,
+        record_content_part_observations(
+            pkg,
             &e.name,
-            scanned.content_part_exemptions,
-            acc.limits.facts,
+            PartContentPartInput {
+                content_parts: scanned.content_parts,
+                content_part_capped: scanned.content_part_capped,
+                content_part_exemptions: scanned.content_part_exemptions,
+                content_part_exemptions_capped: scanned.content_part_exemptions_capped,
+                ink_content_parts: scanned.ink_content_parts,
+                ink_content_part_capped: scanned.ink_content_part_capped,
+                syntax_complete: scanned.syntax_complete,
+                fact_capped: scanned.fact_capped,
+                refs_capped: scanned.refs_capped,
+                content_part_unresolved: scanned.content_part_unresolved,
+            },
+            &mut cp,
+            acc,
         );
-        exemptions_capped |= append_content_parts(
-            &mut content_part_exemptions,
-            &mut content_part_exemptions_total,
-            &e.name,
-            scanned.ink_content_parts,
-            acc.limits.facts,
-        );
-        if scanned.content_part_exemptions_capped || (scanned.ink_content_part_capped && ink_targets) || exemptions_capped {
-            // Lost references cannot establish non-consumption; native caps matter only where InkML targets exist.
-            content_part_incomplete_owners.insert(e.name.clone());
-            acc.note(format!(
-                "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing was not checked",
-                e.name
-            ));
-            acc.set_incomplete();
-        }
-        if !scanned.syntax_complete || scanned.fact_capped || scanned.refs_capped || scanned.content_part_unresolved {
-            // An element of unresolved namespace named `contentPart` may be the consumer that exempts a customXml
-            // part, so it too cannot establish non-consumption. A scan stopped by events/depth cannot establish non-consumption, even when no
-            // contentPart id was reached. Fact caps also conservatively invalidate this source.
-            content_part_incomplete_owners.insert(e.name.clone());
-        }
         if !scanned.refs.is_empty() && !refs_pooled_capped {
             if pooled_refs.saturating_add(scanned.refs.len()) > acc.limits.facts {
                 refs_pooled_capped = true;
@@ -1854,15 +1795,165 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     // across parts as well as per part; the allowances were enforced
     // while appending in the loop above, so the accumulated collections
     // never exceeded the fact budget at any point.
-    if content_part_capped_any {
+    if cp.content_part_capped_any {
         acc.note(
             "the fact budget stopped collection of some w:contentPart references, so CONTENTPART-TYPE did not check every reference, and CT-MISMATCH's customXml pairing was not applied to owners whose collection stopped".to_string(),
         );
         acc.set_incomplete();
     }
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
-    store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
+    store_relationship_observations(&mut parts, refs, cp.content_parts, cp.content_part_exemptions, cp.content_part_incomplete_owners);
     XmlScan { graph, parts, compat }
+}
+
+#[derive(Default)]
+struct ContentPartAccum {
+    content_parts: Vec<(String, Vec<RelId>)>,
+    content_part_total: usize,
+    content_part_capped_any: bool,
+    content_part_exemptions: Vec<(String, Vec<RelId>)>,
+    content_part_exemptions_total: usize,
+    content_part_incomplete_owners: HashSet<String>,
+}
+
+/// Record incomplete-compat/note markers and report or note a part's decode error.
+fn record_xml_decode_error(
+    pkg: &Package,
+    name: &str,
+    role: scan::PartRole,
+    err: &DecodeError,
+    compat_unknown: &mut bool,
+    note_incomplete_parts: &mut HashMap<String, u8>,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if role.is_settings() {
+        *compat_unknown = true;
+        *note_incomplete_parts.entry(name.to_ascii_lowercase()).or_default() |= scan::NOTE_ALL;
+    }
+    if role.is_footnotes() || role.is_endnotes() {
+        *note_incomplete_parts.entry(name.to_ascii_lowercase()).or_default() |= scan::NOTE_ALL;
+    }
+    match err {
+        DecodeError::Malformed(msg) => {
+            report_malformed(pkg, name, msg, acc);
+        }
+        DecodeError::Unsupported(enc) => {
+            acc.note(format!("{name} declares the unsupported encoding {enc}; its checks were skipped"));
+            acc.set_incomplete();
+        }
+        DecodeError::IncompleteDeclaration => {
+            acc.note(format!("{name} begins an XML declaration that does not terminate within the scan bound; its encoding could not be decided, so its checks were skipped"));
+            acc.set_incomplete();
+        }
+    }
+}
+
+/// Decide the `STRUCT-SDT-NESTED` scan scope for an XML part.
+fn sdt_scope_for_part(
+    role: scan::PartRole,
+    lower: &str,
+    pkg: &Package,
+    header_only: &HashSet<String>,
+    main_scanned: bool,
+    active_headers: &HashSet<String>,
+) -> scan::SdtScope {
+    observation_contract! {
+        rules: "-";
+        collections: "field.reachable*1,type.HashSet*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if role.is_story() && pkg.reachable.contains(lower) {
+        if header_only.contains(lower) {
+            if main_scanned {
+                if active_headers.contains(lower) { scan::SdtScope::Active } else { scan::SdtScope::Off }
+            } else {
+                scan::SdtScope::Deferred
+            }
+        } else {
+            scan::SdtScope::Active
+        }
+    } else {
+        scan::SdtScope::Off
+    }
+}
+
+struct PartContentPartInput {
+    content_parts: Vec<RelId>,
+    content_part_capped: bool,
+    content_part_exemptions: Vec<RelId>,
+    content_part_exemptions_capped: bool,
+    ink_content_parts: Vec<RelId>,
+    ink_content_part_capped: bool,
+    syntax_complete: bool,
+    fact_capped: bool,
+    refs_capped: bool,
+    content_part_unresolved: bool,
+}
+
+/// Accumulate `w:contentPart` references, pairing exemptions, and incomplete-owner flags for one part.
+fn record_content_part_observations(pkg: &Package, part_name: &str, mut input: PartContentPartInput, cp: &mut ContentPartAccum, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_part_exemptions*4,field.content_part_incomplete_owners*4,field.content_parts*3,field.ink_content_parts*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if input.content_part_capped {
+        cp.content_part_capped_any = true;
+        cp.content_part_incomplete_owners.insert(part_name.to_string());
+    }
+    if !input.content_parts.is_empty()
+        && append_content_parts(&mut cp.content_parts, &mut cp.content_part_total, part_name, input.content_parts, acc.limits.facts)
+    {
+        cp.content_part_capped_any = true;
+        cp.content_part_incomplete_owners.insert(part_name.to_string());
+    }
+    retain_skipped_text_xml_refs(pkg, part_name, &mut input.content_part_exemptions);
+    let ink_targets = retain_native_ink_refs(pkg, part_name, &mut input.ink_content_parts, input.ink_content_part_capped);
+    let mut exemptions_capped = append_content_parts(
+        &mut cp.content_part_exemptions,
+        &mut cp.content_part_exemptions_total,
+        part_name,
+        input.content_part_exemptions,
+        acc.limits.facts,
+    );
+    exemptions_capped |= append_content_parts(
+        &mut cp.content_part_exemptions,
+        &mut cp.content_part_exemptions_total,
+        part_name,
+        input.ink_content_parts,
+        acc.limits.facts,
+    );
+    if input.content_part_exemptions_capped || (input.ink_content_part_capped && ink_targets) || exemptions_capped {
+        // Lost references cannot establish non-consumption; native caps matter only where InkML targets exist.
+        cp.content_part_incomplete_owners.insert(part_name.to_string());
+        acc.note(format!(
+            "the fact budget stopped collection of contentPart pairing exemptions in {part_name}; its customXml pairing was not checked"
+        ));
+        acc.set_incomplete();
+    }
+    if !input.syntax_complete || input.fact_capped || input.refs_capped || input.content_part_unresolved {
+        // An element of unresolved namespace named `contentPart` may be the consumer that exempts a customXml
+        // part, so it too cannot establish non-consumption. A scan stopped by events/depth cannot establish non-consumption, even when no
+        // contentPart id was reached. Fact caps also conservatively invalidate this source.
+        cp.content_part_incomplete_owners.insert(part_name.to_string());
+    }
 }
 
 type DeferredDmlWarning = (String, scan::DmlWarnEvidence, String);
