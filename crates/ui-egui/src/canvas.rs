@@ -1054,7 +1054,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.mini_dismissed = None;
     }
     balloons::balloons(app, ui, &out, layout);
-    rulers::page_rulers(app, ui, &out, layout);
+    if show_rulers {
+        rulers::page_rulers(app, ui, &out, layout);
+    }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
     // frame's options strip, then the tool host's own request by how it was asked for.
     let ask = app.canvas.context_request.take().or_else(|| strip_click.map(ContextAsk::AtPointer));
