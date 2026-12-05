@@ -1522,32 +1522,31 @@ fn a_missing_font_is_drawn_in_its_font_table_alternate() {
     // or modern font, Calibri for a swiss one.
     #[derive(Clone, Copy)]
     enum Family {
-        Swiss,
+        Unclassified,
         Roman,
         Modern,
     }
-    let face_of = |alt: Option<&str>, family: Family| {
+    let face_of = |font: &str, alt: Option<&str>, family: Family| {
         let mut d = Document::from_text("Lanterns");
         if let Some(alt) = alt {
-            d.settings.font_alt_names = vec![("No Such Brand Font".into(), alt.into())];
+            d.settings.font_alt_names = vec![(font.into(), alt.into())];
         }
         match family {
-            Family::Roman => d.settings.roman_fonts = vec!["No Such Brand Font".into()],
-            Family::Modern => d.settings.modern_fonts = vec!["No Such Brand Font".into()],
-            Family::Swiss => {}
+            Family::Roman => d.settings.roman_fonts = vec![font.into()],
+            Family::Modern => d.settings.modern_fonts = vec![font.into()],
+            Family::Unclassified => {}
         }
         let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
-        p.runs[0].props.font = Some("No Such Brand Font".into());
+        p.runs[0].props.font = Some(font.into());
         let l = lay(&d);
         let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!("no text") };
         let first = para.clusters.first().expect("a cluster");
         para.styles[first.style as usize].face
     };
-    let face = |alt: Option<&str>, roman: bool| face_of(alt, if roman { Family::Roman } else { Family::Swiss });
+    let face = |alt: Option<&str>, roman: bool| face_of("No Such Brand Font", alt, if roman { Family::Roman } else { Family::Unclassified });
     let resolve = |f: &str| wordcraft_fonts::word::resolve(f, false, false).face;
     let (courier, times, calibri, cambria) = (resolve("Courier New"), resolve("Times New Roman"), resolve("Calibri"), resolve("Cambria"));
-    // A missing font that isn't roman is drawn in Calibri (Word for Windows 16.0.20625): here the
-    // bundled face Calibri resolves to, on Windows Calibri itself.
+    // A missing font with no recognized family is drawn in Calibri, here its bundled substitute.
     let generic = face(None, false);
     assert_eq!(generic, calibri);
     // Serif and sans faces are bundled, so these differ on any machine.
@@ -1571,9 +1570,16 @@ fn a_missing_font_is_drawn_in_its_font_table_alternate() {
     assert_eq!(face(Some("No Such Alternate, Times New Roman"), true), cambria);
     // A modern font: its installed alternate draws it, a missing alternate leaves it in Cambria,
     // and with no alternate at all it is drawn in Calibri.
-    assert_eq!(face_of(Some("Courier New"), Family::Modern), courier);
-    assert_eq!(face_of(Some("No Such Alternate"), Family::Modern), cambria);
-    assert_eq!(face_of(None, Family::Modern), generic);
+    assert_eq!(face_of("No Such Brand Font", Some("Courier New"), Family::Modern), courier);
+    assert_eq!(face_of("No Such Brand Font", Some("No Such Alternate"), Family::Modern), cambria);
+    assert_eq!(face_of("No Such Brand Font", None, Family::Modern), generic);
+    for font in ["Liberation Serif", "Georgia", "Liberation Mono", "Source Code Pro"] {
+        let fallback = resolve(font);
+        assert_ne!(fallback, generic, "{font} has a different substitute from Calibri");
+        assert_eq!(face_of(font, None, Family::Unclassified), fallback, "{font} keeps its substitute without a recorded class");
+    }
+    assert_eq!(face_of("Liberation Mono", None, Family::Modern), generic, "a recorded class still applies");
+    assert_eq!(face_of("Georgia", Some("Courier New"), Family::Unclassified), courier, "a drawable alternate still wins");
     // An alternate that names another missing font with an alternate of its own: the chain isn't
     // followed.
     let mut d = Document::from_text("Lanterns");

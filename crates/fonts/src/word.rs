@@ -40,7 +40,15 @@ pub fn has_named_substitutes(family: &str) -> bool {
     substitutes_by_name(charset_base_family(family)).1
 }
 
+/// Whether the resolver uses its generic serif or monospace list for the family.
+pub fn uses_generic_serif_or_monospace_fallback(family: &str) -> bool {
+    let candidates = substitutes(charset_base_family(family));
+    candidates == SERIF || candidates == MONO
+}
+
 const SANS: &[&str] = &["Carlito", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Source Sans 3"];
+const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
+const MONO: &[&str] = &["Courier New", "Liberation Mono", "Cousine", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
 
 /// Word's symbol fonts (Symbol, Wingdings…) are proprietary: their characters are drawn as their
 /// Unicode equivalents (`wordcraft_doc::symbol_fonts`) from these faces or any face that has them.
@@ -77,8 +85,6 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
             return substitutes_by_name(first);
         }
     }
-    const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
-    const MONO: &[&str] = &["Courier New", "Liberation Mono", "Cousine", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
     const ARIAL: &[&str] = &["Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Arimo", "Helvetica", "Helvetica Neue", "Source Sans 3"];
     const TIMES: &[&str] = &["Liberation Serif", "Tinos", "Times", "Source Serif 4"];
