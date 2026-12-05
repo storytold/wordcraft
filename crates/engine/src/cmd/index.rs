@@ -27,6 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"type"?: "indented|runIn", "columns"?: 1-4, "rightAlign"?: bool, "tabLeader"?: "dot|hyphen|underscore|none", "headings"?: bool (letter headings)} (replaces an existing index's settings)"#,
         ),
         CommandSpec::new("references.updateIndex", "Update Index", "References › Index", |s, _| {
+            check_index_reachable(s)?;
             super::citations::update_generated(s)?;
             sel_result(s)
         }),
@@ -135,8 +136,67 @@ fn index_field(s: &Session) -> Option<(usize, String)> {
     })
 }
 
+/// Whether an INDEX field (a plain one or a range field, as Word files hold it) sits in the main
+/// text's own paragraphs (`main`), or anywhere else a reader sees: a table cell, a text box, a
+/// header or a footer in use. Stored headers and footers no page shows (a first-page header
+/// while Different First Page is off) don't count. Only an index in the main text is rebuilt.
+fn has_index(s: &Session, main: bool) -> bool {
+    s.doc.shown_stories().into_iter().any(|story| {
+        s.doc
+            .para_paths(story)
+            .iter()
+            .filter(|path| (story == StoryRef::Body && path.depth() == 0) == main)
+            .filter_map(|path| s.doc.para(story, path))
+            .any(|p| {
+                p.objects.iter().any(|o| {
+                    matches!(o, InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } if FieldCode::parse(instr).name == "INDEX")
+                })
+            })
+    })
+}
+
+/// Refuses Insert and Update Index when the document has an index they can't rebuild, even beside
+/// one in the main text, rather than adding a second index or reporting an update that left it
+/// unchanged.
+fn check_index_reachable(s: &Session) -> Result<(), CmdError> {
+    if has_index(s, false) {
+        return Err(CmdError::Failed(
+            "the index is in a table, text box, header or footer, where it can't be updated; move it into the main text, then use Update Index"
+                .into(),
+        ));
+    }
+    // A range-field index after text in its paragraph is not rebuilt either: Update Index only
+    // takes one that starts its paragraph.
+    if range_index_after_text(s) {
+        return Err(CmdError::Failed(
+            "the index follows text in its paragraph, where it can't be updated; put it at the start of its own paragraph in the main text".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a main-text range-field INDEX has text before it in its paragraph.
+fn range_index_after_text(s: &Session) -> bool {
+    s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| {
+        p.objects_with_offsets().any(|(off, o)| {
+            matches!(o, InlineObject::FieldStart { instr, .. } if FieldCode::parse(instr).name == "INDEX")
+                && !p.text.get(..off).is_some_and(|t| t.chars().all(|c| c.is_whitespace() || c == wordcraft_doc::para::OBJ))
+        })
+    })
+}
+
 fn insert_index(s: &mut Session, v: &Value) -> CmdResult {
     let instr = index_instr(v);
+    check_index_reachable(s)?;
+    // An index Word wrote as a range field is first made a plain field in its own paragraph, as
+    // Update Index makes it, so it takes the new settings rather than a second index being added
+    // beside it (#8034).
+    if index_field(s).is_none() && has_index(s, true) {
+        super::citations::update_generated(s)?;
+        if index_field(s).is_none() {
+            return Err(CmdError::Failed("the document already has an index; use Update Index to rebuild it".into()));
+        }
+    }
     match index_field(s) {
         Some((i, _)) => {
             // Settings for the index that is there: a new field code, then rebuild it.
@@ -483,5 +543,158 @@ mod tests {
         s.run("references.updateIndex", &json!({})).unwrap();
         let (i, _) = index_field(&s).unwrap();
         assert_eq!(s.doc.body[i + 2].as_para().unwrap().props.tabs.as_ref().unwrap()[0].leader, TabLeader::Hyphen);
+    }
+
+    /// #3670: an index in a table cell or a text box (as imported documents have it) can't be
+    /// rebuilt where it is, so Insert and Update Index say so, and Insert Index doesn't add a
+    /// second index at the caret.
+    #[test]
+    fn an_index_outside_the_main_text_is_refused_not_doubled() {
+        let indexes = |s: &Session| {
+            std::iter::once(StoryRef::Body)
+                .chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)))
+                .flat_map(|story| s.doc.para_paths(story).into_iter().filter_map(move |path| s.doc.para(story, &path).cloned()))
+                .flat_map(|p| p.objects)
+                .filter(|o| matches!(o, InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } if FieldCode::parse(instr).name == "INDEX"))
+                .count()
+        };
+        for in_box in [false, true] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text(
+                "Kilns are hot.
+End.",
+            ));
+            s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+            s.run("references.markEntry", &json!({})).unwrap();
+            s.run("caret.docEnd", &json!({})).unwrap();
+            let at = if in_box {
+                s.run("insert.textBox", &json!({"text": "Box"})).unwrap();
+                let id = s.doc.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(id, _)| *id).unwrap();
+                Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 }
+            } else {
+                s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+                let cell = s.doc.para_paths(StoryRef::Body).into_iter().find(|path| path.depth() > 0).unwrap();
+                Pos { story: StoryRef::Body, path: cell, off: 0 }
+            };
+            // A range field, as a Word file holds its index.
+            let p = s.doc.para_mut(at.story, &at.path).unwrap();
+            p.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+            p.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
+                .unwrap();
+            s.run("caret.docEnd", &json!({})).unwrap();
+            let r = s.run("references.index", &json!({"columns": 2}));
+            assert!(r.is_err(), "Insert Index with the index in a {}: {r:?}", if in_box { "text box" } else { "table" });
+            assert_eq!(indexes(&s), 1, "INDEX fields after Insert Index");
+            assert!(s.run("references.updateIndex", &json!({})).is_err(), "Update Index reports the index it can't rebuild");
+        }
+    }
+
+    /// #3670: an index in a table is refused even when the main text also has one, so the update
+    /// can't report success and leave the table's index as it was.
+    #[test]
+    fn an_index_in_a_table_is_refused_beside_one_in_the_main_text() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("references.markEntry", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        let cell = s.doc.para_paths(StoryRef::Body).into_iter().find(|path| path.depth() > 0).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &cell).unwrap();
+        p.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default()).unwrap();
+        assert!(s.run("references.index", &json!({"columns": 2})).is_err());
+        assert!(s.run("references.updateIndex", &json!({})).is_err());
+    }
+
+    /// #3670: only the headers a page shows count. An INDEX in a first-page header is out of
+    /// reach while Different First Page is on, and doesn't block Insert Index while it is off.
+    #[test]
+    fn an_index_in_a_header_blocks_insert_only_while_the_header_is_shown() {
+        let with_header_index = |first: bool, title_page: bool| {
+            let mut d = wordcraft_doc::Document::from_text("Kilns are hot.");
+            let mut p = wordcraft_doc::Paragraph::new();
+            p.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+            p.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
+                .unwrap();
+            let id = d.add_part(wordcraft_doc::PartKind::Header, vec![std::sync::Arc::new(wordcraft_doc::Block::Para(p))]);
+            if first {
+                d.last_section.headers.first = Some(id);
+            } else {
+                d.last_section.headers.default = Some(id);
+            }
+            d.last_section.title_page = title_page;
+            let mut s = Session::new(d);
+            s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+            s.run("references.markEntry", &json!({})).unwrap();
+            s.run("caret.docEnd", &json!({})).unwrap();
+            s
+        };
+        let body_has_index = |s: &Session| index_field(s).is_some();
+        // Linked (default) header: shown, so Insert Index is refused.
+        let mut s = with_header_index(false, false);
+        assert!(s.run("references.index", &json!({})).is_err());
+        assert!(!body_has_index(&s));
+        // First-page header with Different First Page off: hidden, so the body gets its index.
+        let mut s = with_header_index(true, false);
+        s.run("references.index", &json!({})).unwrap();
+        assert!(body_has_index(&s));
+        // The same header with Different First Page on is shown again.
+        let mut s = with_header_index(true, true);
+        assert!(s.run("references.index", &json!({})).is_err());
+        assert!(!body_has_index(&s));
+    }
+
+    /// An index Word wrote as a range field in the main text takes Insert Index's settings and is
+    /// rebuilt, rather than a second index being added at the caret (#8034).
+    #[test]
+    fn insert_index_gives_a_range_field_index_in_the_main_text_its_settings() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("references.markEntry", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        let at = s.doc.body.len();
+        let mut para = wordcraft_doc::para::Paragraph::new();
+        para.insert_object(0, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        para.insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
+        s.doc.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Para(para)).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({"columns": 2})).unwrap();
+        let instrs: Vec<String> = s
+            .doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .flat_map(|p| p.objects.iter())
+            .filter_map(|o| match o {
+                InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } if FieldCode::parse(instr).name == "INDEX" => {
+                    Some(instr.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(instrs.len(), 1, "one index, not a second beside it: {instrs:?}");
+        assert!(FieldCode::parse(&instrs[0]).arg('c').is_some(), "the index took the new columns setting: {instrs:?}");
+        let text: String =
+            s.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.text.replace(wordcraft_doc::para::OBJ, "")).collect::<Vec<_>>().join(
+                "
+",
+            );
+        assert!(text.contains("Kilns are hot."), "the text before the index survives: {text:?}");
+        assert!(text.contains("Kilns, 1"), "Update Index generated an entry: {text:?}");
+    }
+
+    #[test]
+    fn a_range_field_index_after_text_is_refused_not_reported_updated() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("references.markEntry", &json!({})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        let end = p.len();
+        p.insert_object(end, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(end, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
+        assert!(s.run("references.updateIndex", &json!({})).is_err());
+        assert!(s.run("references.index", &json!({})).is_err());
     }
 }

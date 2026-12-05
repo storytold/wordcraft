@@ -138,6 +138,110 @@ fn symbol_dialog_uses_compact_tile_grids() {
     assert!(recent.height() < 80.0, "recently used symbols row should be compact: {}", recent.height());
 }
 
+fn h_recent(a: &mut WordApp) {
+    remember_symbol(a, "©", "DejaVu Sans");
+}
+
+/// #7972: the Symbols map shows rows of characters (not one strip), with the Recently used heading
+/// and the note that the code is Unicode hex.
+#[test]
+fn symbol_dialog_shows_the_map_in_rows() {
+    use egui::accesskit::Role;
+    let mut a = app();
+    h_recent(&mut a);
+    let mut h = testing::harness(a);
+    crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("Recently used symbols:").count(), 1, "the heading is the row's one name");
+    h.get_by_role_and_label(Role::ListBox, "Recently used symbols:");
+    let map = h.get_by_role_and_label(Role::ListBox, "Symbols").rect();
+    let tile = h.query_all_by_label("A").map(|n| n.rect()).find(|r| map.contains_rect(*r)).expect("a tile in the map");
+    assert!(map.height() > 3.0 * tile.height(), "the map is several rows tall: {} vs a tile {}", map.height(), tile.height());
+    h.get_by_label("from Unicode (hex)");
+}
+
+/// #7973: Insert Diagram offers every layout in its grid, not the first row of three.
+#[test]
+fn insert_diagram_dialog_shows_every_layout() {
+    use egui::accesskit::Role;
+    let mut h = testing::harness(app());
+    crate::dialogs::open(h.state_mut(), "insertSmartArt", &json!({})).expect("the dialog opens");
+    // The tiles' heights settle over a few passes.
+    h.run_steps(10);
+    let grid = h.get_by_role_and_label(Role::ListBox, "Layouts").rect();
+    for layout in wordcraft_doc::smart_art::SmartArtLayout::ALL {
+        let shown = h.query_all_by_label(layout.label()).any(|n| grid.contains(n.rect().center()));
+        assert!(shown, "{} is shown in the grid", layout.label());
+    }
+}
+
+fn symbol_double_click_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
+    // Its own harness rather than `testing::harness`: a double click needs `with_step_dt` to keep the
+    // two clicks inside egui's double-click window, and `testing::harness` steps the default 0.1 s.
+    crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| a)
+}
+
+fn recent_tile_center(h: &mut egui_kittest::Harness<'static, WordApp>, ch: &str) -> egui::Pos2 {
+    use egui::accesskit::Role;
+
+    let recent_rect = h.get_by_role_and_label(Role::ListBox, "Recently used symbols:").rect();
+    h.query_all_by_label(ch).map(|n| n.rect()).find(|r| recent_rect.contains_rect(*r)).expect("recent symbol tile").center()
+}
+
+fn double_click_recent_symbol(h: &mut egui_kittest::Harness<'static, WordApp>, ch: &str) {
+    use egui::{Event, Modifiers, PointerButton};
+
+    let at = recent_tile_center(h, ch);
+    h.event(Event::PointerMoved(at));
+    for _ in 0..2 {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+/// Double-clicking a recently used symbol in the Symbol dialog inserts it and keeps the dialog open.
+#[test]
+fn double_clicking_a_recent_symbol_inserts_it() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Put © second in the recent list so the dialog opens on Ω instead, proving activation picks and inserts ©.
+    remember_symbol(&mut a, "©", "DejaVu Sans");
+    remember_symbol(&mut a, "Ω", "DejaVu Sans");
+    let mut h = symbol_double_click_harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+
+    double_click_recent_symbol(&mut h, "©");
+
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.starts_with('©'), "double-clicking a recent symbol inserts it: {text:?}");
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "insert mode keeps the Symbol dialog open");
+}
+
+/// Double-clicking a recent symbol whose saved font differs from the dialog's current font and
+/// lacks that glyph still inserts the clicked symbol (not the reloaded font's first character).
+#[test]
+fn cross_font_recent_symbol_inserts_clicked_character() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Use a PUA code point absent from the resolved fallback font so `form.load()` swaps `selected`
+    // to the font's first glyph unless `recent_row` restores it after loading.
+    remember_symbol(&mut a, "\u{E999}", "Missing Recent Font");
+    remember_symbol(&mut a, "Ω", "Source Sans 3");
+    let mut h = symbol_double_click_harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).expect("symbol dialog opens");
+    h.run_steps(3);
+
+    double_click_recent_symbol(&mut h, "\u{E999}");
+
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.starts_with('\u{E999}'), "cross-font recent symbol must insert U+E999 rather than a fallback glyph: {text:?}");
+    let para = h.state().session.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(para.props_of_char(0).font.as_deref(), Some("Missing Recent Font"));
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "insert mode keeps the Symbol dialog open");
+}
+
 /// The Field dialog builds the field code from its options.
 #[test]
 fn field_dialog_builds_the_instruction() {
