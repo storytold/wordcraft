@@ -3587,6 +3587,7 @@ fn change_case_follows_turkic_case_mapping() {
     }
     // Other languages keep the Unicode default.
     let mut s = self::s();
+    run(&mut s, "review.language", json!({"lang": "en-US", "default": true}));
     run(&mut s, "text.insert", json!({"text": "istanbul", "raw": true}));
     run(&mut s, "select.all", json!({}));
     run(&mut s, "format.changeCase", json!({"mode": "title"}));
