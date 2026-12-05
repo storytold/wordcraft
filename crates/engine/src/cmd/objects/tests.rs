@@ -432,6 +432,28 @@ fn two_inserted_pictures_in_a_row_are_both_kept() {
     assert_eq!(s.run("arrange.selectionPane", &json!({})).unwrap().as_array().map(Vec::len), Some(2));
 }
 
+/// #8832: a picture command on several selected pictures changes each, in one undo step.
+#[test]
+fn picture_border_applies_to_every_selected_picture() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("select.addObject", &json!({"index": 0})).unwrap();
+    s.run("select.addObject", &json!({"index": 1})).unwrap();
+    let media = |s: &Session| {
+        all_objects(s)
+            .into_iter()
+            .map(|(_, o)| matches!(o, InlineObject::Image { media, .. } if s.picture_looks.get(&media).is_some_and(|l| l.border.is_some())))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(media(&s), [false, false]);
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    assert_eq!(media(&s), [true, true]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(media(&s), [false, false]);
+}
+
 /// #2019: Insert › Shapes adds each new shape beside the selected one, as Word draws it, so
 /// shapes inserted in a row are all kept (the second used to replace the first, which stays
 /// selected after its insert). Selected text stays too, and the new shape is selected.
