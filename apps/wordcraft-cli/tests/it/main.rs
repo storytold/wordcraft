@@ -2,6 +2,7 @@
 mod closed_stdout;
 mod convert_fields;
 mod convert_region;
+mod folder_options;
 mod help;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc_tuning;
