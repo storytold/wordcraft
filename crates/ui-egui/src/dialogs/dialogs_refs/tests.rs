@@ -96,6 +96,32 @@ fn caption_preview_matches_the_inserted_sequence_after_changing_label() {
     assert!(a.session.doc.plain_text(StoryRef::Body).contains(&format!("{prefix}: Second chart")));
 }
 
+#[test]
+fn numbering_form_prepare_computes_real_next_caption_example() {
+    use super::caption::NumberingForm;
+
+    let mut a = app("Results\nA chart\nAnother chart");
+    a.ui.caption_labels.push("Plate".into());
+    a.run("select.text", json!({"text": "Results"})).unwrap();
+    a.run("styles.apply", json!({"style": "Heading 1"})).unwrap();
+    a.run("select.text", json!({"text": "A chart"})).unwrap();
+    a.run("references.caption", json!({"label": "Plate", "text": "First chart", "chapter": 1, "separator": ".", "format": "ALPHABETIC"})).unwrap();
+    a.run("select.text", json!({"text": "Another chart"})).unwrap();
+
+    let mut f = CaptionForm::read(&a);
+    f.label = "Plate".into();
+    f.format = "ALPHABETIC".into();
+    f.chapter = true;
+    f.separator = ".".into();
+    f.prepare(&a);
+    assert_eq!(f.preview(), "Plate 1.B");
+
+    // Opening Numbering… round-trips CaptionForm through JSON, skipping `preview`.
+    let mut numbering: NumberingForm = serde_json::from_value(json!(NumberingForm(f))).unwrap();
+    numbering.prepare(&a);
+    assert_eq!(numbering.0.preview(), "Plate 1.B");
+}
+
 /// #3120: Insert Caption picks the label used last, and saves it with the preferences.
 #[test]
 fn caption_dialog_remembers_the_last_label() {
