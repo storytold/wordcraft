@@ -13,6 +13,9 @@ use crate::model::{FBlock, ListCounter, from_doc};
 #[cfg(test)]
 mod legacy_oracle_tests;
 
+const UTF32_LE_BOM: &[u8] = &[0xFF, 0xFE, 0x00, 0x00];
+const UTF32_BE_BOM: &[u8] = &[0x00, 0x00, 0xFE, 0xFF];
+
 fn utf32(b: &[u8], le: bool) -> String {
     let units: Vec<char> = b
         .as_chunks::<4>()
@@ -26,34 +29,37 @@ fn utf32(b: &[u8], le: bool) -> String {
     units.into_iter().collect()
 }
 
+fn decode_utf32_bom(b: &[u8]) -> Option<String> {
+    if let Some(rest) = b.strip_prefix(UTF32_LE_BOM) {
+        return Some(utf32(rest, true));
+    }
+    b.strip_prefix(UTF32_BE_BOM).map(|rest| utf32(rest, false))
+}
+
 // Detection is shared with the other Craft apps. WordCraft's `cp1252` and encoding_rs agree on
 // every byte (pinned by `legacy_oracle_tests`), so a Windows-1252 guess needs no local mapping.
 pub use craft_mime::detect::legacy;
 
 /// Does `b` look like plain text ([`craft_mime::detect::is_text`])? A UTF-32 BOM counts as text.
 pub fn is_text(b: &[u8]) -> bool {
-    b.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || b.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) || craft_mime::detect::is_text(b)
+    b.starts_with(UTF32_LE_BOM) || b.starts_with(UTF32_BE_BOM) || craft_mime::detect::is_text(b)
 }
 
 /// Decode text bytes: a UTF-32 BOM first, then [`craft_mime::detect::decode`] (other BOMs, UTF-16
 /// without BOM, UTF-8, the legacy encoding the bytes look like).
 pub fn decode(b: &[u8]) -> String {
-    if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
-        return utf32(rest, true);
-    }
-    if let Some(rest) = b.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
-        return utf32(rest, false);
-    }
-    craft_mime::detect::decode(b)
+    decode_utf32_bom(b).unwrap_or_else(|| craft_mime::detect::decode(b))
 }
 
 /// Decode bytes in a named encoding (a WHATWG label such as `gbk`, `gb18030`, `big5`,
 /// `shift_jis`, `euc-kr`, `utf-16le`, `windows-1251`); `None` when the label isn't known.
+/// The generic `utf-32` label honors either BOM and defaults to little-endian without one.
 pub fn decode_as(b: &[u8], label: &str) -> Option<String> {
     let clean = label.trim().to_ascii_lowercase();
     match clean.as_str() {
-        "utf-32" | "utf-32le" => return Some(utf32(b.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]).unwrap_or(b), true)),
-        "utf-32be" => return Some(utf32(b.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]).unwrap_or(b), false)),
+        "utf-32" => return Some(decode_utf32_bom(b).unwrap_or_else(|| utf32(b, true))),
+        "utf-32le" => return Some(utf32(b.strip_prefix(UTF32_LE_BOM).unwrap_or(b), true)),
+        "utf-32be" => return Some(utf32(b.strip_prefix(UTF32_BE_BOM).unwrap_or(b), false)),
         _ => {}
     }
     let enc = encoding_rs::Encoding::for_label(clean.as_bytes())?;
@@ -143,6 +149,8 @@ mod tests {
         assert!(is_text(&u32le));
         assert_eq!(decode(&u32le), "Hello 🦀");
         assert_eq!(decode_as(&u32le, "utf-32"), Some("Hello 🦀".into()));
+        assert_eq!(decode_as(&u32le, "utf-32le"), Some("Hello 🦀".into()));
+        assert_eq!(decode_as(&u32le[4..], "utf-32"), Some("Hello 🦀".into()));
 
         let mut u32be = vec![0x00, 0x00, 0xFE, 0xFF];
         for c in "World 🌍".chars() {
@@ -150,6 +158,7 @@ mod tests {
         }
         assert!(is_text(&u32be));
         assert_eq!(decode(&u32be), "World 🌍");
+        assert_eq!(decode_as(&u32be, "utf-32"), Some("World 🌍".into()));
         assert_eq!(decode_as(&u32be, "utf-32be"), Some("World 🌍".into()));
     }
 
