@@ -59,7 +59,8 @@ fn bar_over(pick: &str) -> H {
 }
 
 /// `bar_over` for an app whose document and selection are already set up.
-fn bar_over_app(a: WordApp) -> H {
+fn bar_over_app(mut a: WordApp) -> H {
+    a.font_catalog.get_or_insert_with(crate::test_harness::fixed_catalog);
     let mut h = crate::test_harness::builder().with_size(Vec2::new(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -352,16 +353,6 @@ fn hovering_a_bar_member_previews_its_command() {
                 h.get_by_label("20").rect().center()
             }
             Member::Font => {
-                // `FontPicker` scans `Catalog::global()` on a background thread; wait until ready so the
-                // chevron click isn't ignored while the picker is still disabled in a fresh test process.
-                let catalog = craft::font_manager::Catalog::global();
-                catalog.scan_in_background();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !catalog.is_ready() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                assert!(catalog.is_ready(), "font catalog finished scanning");
-                steps(&mut h);
                 let b = font_box(&h);
                 let c = canvas(&h);
                 // A click on a Plain picker's name only selects it (craft-libs #3103); the chevron opens the list.
