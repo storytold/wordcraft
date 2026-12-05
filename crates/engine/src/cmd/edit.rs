@@ -827,12 +827,11 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"replaced": replaced, "remaining": search(s, story)?.len(), "selected": selected}))
 }
 
-/// The stories Replace All covers, as in Word: the main text, then headers, footers, footnotes,
-/// endnotes and text boxes. Comments keep their words.
+/// The stories Replace All covers, as in Word: the main text, then the headers, footers,
+/// footnotes, endnotes and text boxes the document shows. Hidden stories (a removed header, a
+/// deleted note's text) and comments keep their words.
 fn replace_stories(s: &Session) -> Vec<StoryRef> {
-    use wordcraft_doc::PartKind;
-    let parts = s.doc.parts.iter().filter(|(_, p)| !matches!(p.kind, PartKind::Comment)).map(|(id, _)| StoryRef::Part(*id));
-    std::iter::once(StoryRef::Body).chain(parts).collect()
+    s.doc.shown_stories()
 }
 
 /// Every match in every story replaced (wherever the caret is), last first so earlier positions

@@ -37,10 +37,11 @@ fn read_only_with_an_exception_allows_edits_only_inside_it() {
 /// the replacement in the editable region still goes through.
 #[test]
 fn replace_all_in_a_protected_document_skips_protected_matches() {
-    use wordcraft_doc::{CharProps, Paragraph, PartKind, para_block};
     let mut s = Session::new(Document::from_text("Locked [NAME].\nFill [NAME] in."));
-    let header = s.doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header [NAME]", CharProps::default()))]);
-    let note = s.doc.add_part(PartKind::Footnote, vec![para_block(Paragraph::with_text(" Note [NAME]", CharProps::default()))]);
+    let header = s.run("insert.header", &json!({"text": "Header [NAME]"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.docStart", &json!({})).unwrap();
+    let note = s.run("references.footnote", &json!({"text": "Note [NAME]"})).unwrap()["id"].as_u64().unwrap() as u32;
+    s.sel = Selection::caret(Pos::body(0, 0));
     select(&mut s, "Fill [NAME] in.");
     s.run("review.restrict", &json!({"exception": "add"})).unwrap();
     s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
