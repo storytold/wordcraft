@@ -378,14 +378,7 @@ impl WordApp {
             self.keep_web_font(id, &params, v);
         }
         self.after_command(id);
-        if r.is_ok()
-            && matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")
-            && let Some(comment) = panes::resolved_comment_draft(self)
-        {
-            // The history command still acts on its own step. A draft excluded from the
-            // restored comment stays pending and the status line explains how to recover it.
-            let _ = panes::commit_comment(self, comment);
-        }
+        panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
         }

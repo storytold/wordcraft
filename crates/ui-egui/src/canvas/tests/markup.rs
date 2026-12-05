@@ -1157,6 +1157,64 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     assert!(!h.state().session.doc.comments[&id].resolved);
 }
 
+/// Bringing back a lower-ID reply through Undo must not move another reply's draft onto it.
+#[test]
+fn saving_a_reply_draft_after_undo_keeps_its_original_reply() {
+    use egui::accesskit::Role;
+
+    let (mut h, root) = comment_harness();
+    let a = h.state_mut();
+    let reply = |a: &mut WordApp, text: &str| {
+        let result = a.run("review.reply", json!({"id": root, "text": text})).unwrap();
+        u32::try_from(result["id"].as_u64().unwrap()).unwrap()
+    };
+    let b = reply(a, "Reply B");
+    let c = reply(a, "Reply C");
+    assert!(b < c);
+    a.run("review.deleteComment", json!({"id": b})).unwrap();
+    a.run("review.resolveComment", json!({"id": root, "value": true})).unwrap();
+    a.run("review.resolveComment", json!({"id": root, "value": false})).unwrap();
+    a.run("view.commentsPane", json!({"value": true})).unwrap();
+    steps(&mut h, 3);
+    let field = h
+        .query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+        .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+        .find(|node| node.value().as_deref() == Some("Reply C"))
+        .expect("the pane shows Reply C's editor")
+        .rect()
+        .center();
+    click_at(&mut h, field);
+    type_in(&mut h, "Edited ");
+    let draft = draft_text(h.state()).expect("the pane has an uncommitted reply draft");
+    assert!(draft.contains("Edited"));
+    assert_eq!(comment_text(h.state(), c), "Reply C");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&c].resolved);
+    steps(&mut h, 3);
+    leave_field(&mut h);
+    assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(comment_text(h.state(), b), "Reply B");
+    assert_eq!(comment_text(h.state(), c), "Reply C");
+    let ordinal = h.state().canvas.comments.editing.as_ref().unwrap().1;
+
+    let path = std::env::temp_dir().join(format!("wordcraft-9448-reply-draft-{}.docx", std::process::id()));
+    h.state_mut().run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(comment_text(h.state(), root), "Original");
+    assert_eq!(comment_text(h.state(), b), "Reply B");
+    assert_eq!(comment_text(h.state(), c), draft);
+    assert!(draft_text(h.state()).is_none());
+    let saved = wordcraft_engine::io::open_path(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut replies =
+        saved.comments.values().filter(|comment| comment.parent.is_some()).map(|comment| saved.plain_text(StoryRef::Part(comment.part)));
+    assert!(replies.clone().any(|text| text == "Reply B"));
+    assert!(replies.any(|text| text == draft));
+    assert_eq!(ordinal, 2, "the editor now points at the restored reply order");
+}
+
 /// #9190: double-clicking a resolved comment balloon must not open it for editing.
 #[test]
 fn double_clicking_a_resolved_comment_balloon_does_not_open_edit() {

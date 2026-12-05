@@ -123,6 +123,8 @@ pub struct CanvasState {
     pub(crate) glide: crate::caret_glide::CaretGlide,
     /// The comment selection and drafts, shared by the Comments pane and the balloons.
     pub(crate) comments: craft::review::ui::CommentsPanelState,
+    /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
+    pub(crate) comment_draft_id: Option<u32>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -315,6 +317,8 @@ impl CanvasState {
             // The pages it placed were the old document's.
             shown: ShownPages { pages: Vec::new(), laid: Vec::new(), ..old.shown },
             scroll_to_caret: !seen,
+            comments: old.comments,
+            comment_draft_id: old.comment_draft_id,
             ime_reset,
             ..CanvasState::default()
         };
@@ -431,6 +435,7 @@ impl Default for CanvasState {
             resident_pictures: 0,
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
+            comment_draft_id: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
