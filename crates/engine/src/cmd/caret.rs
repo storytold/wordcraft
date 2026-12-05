@@ -3,6 +3,7 @@
 use serde_json::Value;
 use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::{NBSP, OBJ};
+use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
 use wordcraft_layout::ViewMode;
 
@@ -113,6 +114,45 @@ fn bidi_para(s: &Session) -> bool {
 
 /// Left/Right: with a selection and no Shift, collapse to its edge.
 fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
+    if let Some(t) = turn(s) {
+        // Vertical text (#8986): Left/Right change line; top-to-bottom lines stack leftwards.
+        return line_step(s, v, (t == TextDirection::Down) == is_left);
+    }
+    lr_along(s, v, is_left)
+}
+
+/// The text direction at the caret when it is in turned (vertical) text.
+fn turn(s: &mut Session) -> Option<TextDirection> {
+    let l = s.layout();
+    l.turn_at(&s.sel.focus, s.page_hint)
+}
+
+/// Vertical text: to the next (`next`) or previous line, at the same distance along it.
+fn line_step(s: &mut Session, v: &Value, next: bool) -> CmdResult {
+    let ext = extend(v);
+    if !ext && !s.sel.is_collapsed() {
+        let (a, b) = s.sel.ordered();
+        s.sel = Selection::caret(if next { b } else { a });
+        s.goal_x = None;
+        return sel_result(s);
+    }
+    let l = s.layout();
+    let from = s.sel.focus.clone();
+    let to = match l.turned_line(&from, s.goal_x, next, s.page_hint) {
+        Some((p, g)) => {
+            s.goal_x = Some(g);
+            p
+        }
+        None => from,
+    };
+    let gx = s.goal_x;
+    apply(s, to, ext);
+    s.goal_x = gx;
+    sel_result(s)
+}
+
+/// Left/Right as a step along the text (`is_left`: backwards).
+fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     let ext = extend(v);
     if !ext && !s.sel.is_collapsed() {
         let (a, b) = s.sel.ordered();
@@ -374,6 +414,10 @@ fn para_down(s: &mut Session, p: &Pos) -> Pos {
 }
 
 fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
+    if let Some(t) = turn(s) {
+        // Vertical text (#8986): Up/Down step along the line (top-to-bottom text runs down).
+        return lr_along(s, v, (dir < 0) == (t == TextDirection::Down));
+    }
     let ext = extend(v);
     let l = s.layout();
     let from = s.sel.focus.clone();

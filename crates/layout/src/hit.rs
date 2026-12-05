@@ -786,6 +786,36 @@ impl DocLayout {
         None
     }
 
+    /// The text direction of the lines holding `pos`; `None` for upright (horizontal) text.
+    pub fn turn_at(&self, pos: &Pos, page_hint: usize) -> Option<TextDirection> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, l0, l1, turn, .. } if turn.is_turned() && (*l0..*l1).contains(&para.line_of(pos.off)) => Some(*turn),
+            _ => None,
+        })
+    }
+
+    /// In turned text, the position on the next (`next`) or previous line in reading order, at
+    /// `goal` along the line (its own frame; `None` keeps the caret's). Returns it with that
+    /// along-line coordinate; `None` at the first/last turned line of the page.
+    pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
+        let c = self.caret_on(pos, page_hint)?;
+        let lines: Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> = items_of(self.pages.get(c.page)?, pos.story)
+            .filter_map(|it| match it {
+                Placed::Lines { story, path, para, l0, l1, turn, .. } if *story == pos.story && turn.is_turned() => Some((path, para, *l0, *l1)),
+                _ => None,
+            })
+            .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+            .collect();
+        let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
+        let (path, para, li) = lines.get(if next { here + 1 } else { here.checked_sub(1)? })?;
+        let gx = match goal {
+            Some(g) => g,
+            None => lines[here].1.x_of(lines[here].2, pos.off)?,
+        };
+        let off = para.off_at_x(*li, gx);
+        Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
+    }
+
     /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
     pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
         let c = self.caret_on(pos, page_hint)?;
