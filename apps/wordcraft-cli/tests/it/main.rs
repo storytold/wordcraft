@@ -2,6 +2,8 @@
 mod closed_stdout;
 mod convert_fields;
 mod convert_region;
+mod custom_dictionary;
+mod folder_options;
 mod help;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc_tuning;
@@ -9,5 +11,7 @@ mod mcp_roots;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod non_utf8_args;
 mod picture_then_typing;
+mod reproducible_pdf;
 mod strict;
 mod text_tracked;
+mod wrote_on_stdout;

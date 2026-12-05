@@ -54,7 +54,13 @@ type Reset = (fn(&CharProps) -> bool, fn(&mut CharProps));
 const RESETS: [Reset; 24] = [
     (|c| c.font.is_some(), |c| c.font = None),
     (|c| c.font_cs.is_some(), |c| c.font_cs = None),
-    (|c| c.font_ea.is_some(), |c| c.font_ea = None),
+    (
+        |c| c.font_ea.is_some() || c.font_ea_theme.is_some(),
+        |c| {
+            c.font_ea = None;
+            c.font_ea_theme = None;
+        },
+    ),
     (|c| c.size.is_some(), |c| c.size = None),
     (|c| c.size_cs.is_some(), |c| c.size_cs = None),
     (|c| c.color.is_some(), |c| c.color = None),
@@ -181,12 +187,45 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"id": id}))
 }
 
+/// Capture `T`'s serde struct field list so unknown keys in `v` are rejected instead of silently ignored (#9203).
+fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) -> Result<T, CmdError> {
+    struct ProbeDe<'a>(&'a mut Option<&'static [&'static str]>);
+    impl<'de> serde::Deserializer<'de> for ProbeDe<'_> {
+        type Error = serde::de::value::Error;
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = Some(fields);
+            Err(serde::de::Error::custom(""))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+        fn deserialize_any<V: serde::de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom(""))
+        }
+    }
+    let mut fields = None;
+    let _ = T::deserialize(ProbeDe(&mut fields));
+    if let (Some(fields), Some(map)) = (fields, v.as_object()) {
+        for key in map.keys() {
+            if !fields.contains(&key.as_str()) {
+                return Err(CmdError::Params(format!("unknown field `{key}` in `{section}`")));
+            }
+        }
+    }
+    serde_json::from_value(v.clone()).map_err(|e| CmdError::Params(e.to_string()))
+}
+
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     let id = style_id(s, p::req_str(v, "style")?)?;
-    let chr: Option<CharProps> = v.get("chr").map(|c| serde_json::from_value(c.clone())).transpose().map_err(|e| CmdError::Params(e.to_string()))?;
-    let para: Option<ParaProps> =
-        v.get("para").map(|c| serde_json::from_value(c.clone())).transpose().map_err(|e| CmdError::Params(e.to_string()))?;
+    let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
+    let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
     let next = p::str(v, "next").map(str::to_string);
     let name = p::str(v, "name").map(str::to_string);
     let d = &s.doc.styles.default_chr;
