@@ -219,8 +219,10 @@ pub(crate) fn wrap_area(r: Rect, float: &Float, outline: Option<&[(f32, f32)]>) 
     Some((Rect::new(r.x - side, r.y - top, r.w + side * 2.0, r.h + top + bottom), float.wrap == Wrap::TopAndBottom, None, float.wrap_text, false))
 }
 
-/// Wrap areas relative to a paragraph whose column starts at `x0` and whose top is `y0`.
-pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32) -> Vec<para::Exclusion> {
+/// Wrap areas relative to a paragraph whose column starts at `x0` and whose top is `y0`, with
+/// `space_before` the space before it that the flow laid out above it.
+pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: f32) -> Vec<para::Exclusion> {
+    let before = if space_before > 0.0 { space_before } else { 0.0 };
     excl.iter()
         .map(|(r, tb, c, side, table)| para::Exclusion {
             top: r.y - y0,
@@ -232,7 +234,11 @@ pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32) -> Vec<para::E
             side: *side,
             table: *table,
         })
-        .filter(|e| e.bottom > 0.0)
+        // Top-and-Bottom areas ending within the paragraph's applied space before can still take
+        // room, with that space laid out again below them (#7143). Any ending at or above it
+        // (like side-wrapping areas above the first line) cannot reach the paragraph and is
+        // dropped so paragraphs below keep empty exclusions and hit the cache (#8613).
+        .filter(|e| e.bottom > 0.0 || (e.top_bottom && e.bottom > -before))
         .collect()
 }
 
@@ -343,7 +349,7 @@ pub(crate) fn anchor_floats(
     pb: &mut PageBuilder,
     anchor: FloatAnchor,
     force: &[usize],
-) -> (HashMap<usize, Rect>, Arc<ParaLayout>, Vec<para::Exclusion>, Vec<usize>) {
+) -> (HashMap<usize, AnchoredFloat>, Arc<ParaLayout>, Vec<para::Exclusion>, Vec<usize>) {
     let FloatAnchor { p, block, y0, place, .. } = anchor;
     ctx.fields.page = pb.number;
     // Each layout of it here counts its automatic equation numbers from the same place.
@@ -465,18 +471,32 @@ pub(crate) fn anchor_lines(p: &Paragraph, pl: &ParaLayout) -> Vec<Option<usize>>
     out
 }
 
+/// A float placed before its paragraph's objects are drawn.
+pub(crate) struct AnchoredFloat {
+    rect: Rect,
+    /// The origin used when the float was placed again from the pushed first line.
+    pushed_origin: Option<f32>,
+}
+
+impl AnchoredFloat {
+    pub(crate) fn new(rect: Rect) -> Self {
+        Self { rect, pushed_origin: None }
+    }
+}
+
 /// [`anchor_floats`], leaving out the floats in `late` (in order).
 fn anchor_floats_but(
     ctx: &mut Ctx,
     pb: &mut PageBuilder,
     anchor: FloatAnchor,
     late: &[usize],
-) -> (HashMap<usize, Rect>, Arc<ParaLayout>, Vec<para::Exclusion>) {
+) -> (HashMap<usize, AnchoredFloat>, Arc<ParaLayout>, Vec<para::Exclusion>) {
     let FloatAnchor { p, block, y0, before, excl_mark, label, place } = anchor;
     ctx.fields.page = pb.number;
     ctx.fields.page_format = pb.page_format;
     let (col_x, width) = (pb.col_x(), pb.col_w());
     let mut rects = HashMap::new();
+    let mut areas = HashMap::new();
     if !pb.web && place {
         // (A mark from a page before may be short of the areas this page started with.)
         pb.excl.truncate(excl_mark.max(pb.seeded));
@@ -508,25 +528,68 @@ fn anchor_floats_but(
                 let seed = early.and_then(|v| v.iter().find(|(b, k, _)| (*b, *k) == (block, oi))).map(|(_, _, a)| a);
                 (r, area) = settle_early(r, area, seed, top, |r| wrap_area(r, float, outline));
             }
-            rects.insert(oi, r);
+            rects.insert(oi, AnchoredFloat::new(r));
             // Above the paragraph, beside text laid out before it: the page is laid out again
             // with it known from the start (#2048).
             let above = area.as_ref().filter(|a| text_before && a.0.y < top - 0.5).map(|a| (page, a.clone()));
             ctx.floats_above.insert((block, oi), above);
-            if let Some(area) = area {
-                match early.and_then(|v| v.iter().position(|(b, k, _)| (*b, *k) == (block, oi))).filter(|k| *k < pb.seeded) {
+            let slot = if let Some(area) = area {
+                let b = area.0.bottom();
+                let k = match early.and_then(|v| v.iter().position(|(b, k, _)| (*b, *k) == (block, oi))).filter(|k| *k < pb.seeded) {
                     Some(k) => {
                         if let Some(slot) = pb.excl.get_mut(k) {
                             *slot = area;
                         }
+                        k
                     }
-                    None => pb.excl.push(area),
+                    None => {
+                        let k = pb.excl.len();
+                        pb.excl.push(area);
+                        k
+                    }
+                };
+                Some((k, b))
+            } else {
+                None
+            };
+            areas.insert(oi, slot);
+        }
+    }
+    let rel = rel_exclusions(&body_wraps(ctx, pb), col_x, y0, before);
+    let pl = ctx.para_labelled(p, width, None, &rel, before, label.clone());
+    let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0));
+    if !pb.web && place && lead > 0.0 {
+        let page = pb.pages.len().saturating_sub(1);
+        let top = y0 - before;
+        let text_before = top > pb.top + 0.5 || pb.col > 0;
+        let frame = PageFrame { sect: pb.sect, margin_top: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
+        for (oi, o) in p.objects.iter().enumerate() {
+            let Some((_, _, float)) = floating(o) else { continue };
+            let Some(&area) = areas.get(&oi) else { continue };
+            let Some(placed) = rects.get_mut(&oi) else { continue };
+            let r = placed.rect;
+            if float.y < 0.0 && area.map_or(r.bottom(), |(_, b)| b) < y0 + lead - 0.5 {
+                // Only down: across it stays where it was placed (`settle_early` may have moved it).
+                let moved = Rect { y: float_rect(Some(frame), (col_x, width), top + lead, r.w, r.h, float).y, ..r };
+                // A wrap area moved onto the first line would cover text laid out without it.
+                if area.is_some_and(|(_, b)| b + (moved.y - r.y) > y0 + lead - 0.5) {
+                    continue;
+                }
+                placed.rect = moved;
+                placed.pushed_origin = match float.v_rel {
+                    Anchor::Page | Anchor::Margin | Anchor::TopMargin | Anchor::BottomMargin | Anchor::InsideMargin | Anchor::OutsideMargin => None,
+                    _ => Some(top + lead),
+                };
+                if let Some((k, _)) = area
+                    && let Some(slot) = pb.excl.get_mut(k)
+                {
+                    slot.0.y += moved.y - r.y;
+                    let above = (text_before && slot.0.y < top - 0.5).then(|| (page, slot.clone()));
+                    ctx.floats_above.insert((block, oi), above);
                 }
             }
         }
     }
-    let rel = rel_exclusions(&body_wraps(ctx, pb), col_x, y0);
-    let pl = ctx.para_labelled(p, width, None, &rel, label.clone());
     (rects, pl, rel)
 }
 
@@ -693,7 +756,7 @@ pub(crate) struct ObjectPlacement<'a> {
     pub lines: (usize, usize),
     pub origin: (f32, f32),
     pub at: &'a ObjFrame<'a>,
-    pub floats: &'a HashMap<usize, Rect>,
+    pub floats: &'a HashMap<usize, AnchoredFloat>,
     pub depth: usize,
 }
 
@@ -753,22 +816,23 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 continue;
             }
             let pinned = at.pinned.and_then(|m| m.get(&oi)).copied().filter(|_| floating);
-            let rect = if let Some(r) = pinned {
-                r
+            let (rect, origin_y) = if let Some(r) = pinned {
+                (r, at.para_y)
             } else if let Some(l) = late_here {
-                l.rect
+                (l.rect, l.top)
             } else if floating {
                 match floats.get(&oi) {
-                    Some(r) => *r,
+                    Some(placed) => (placed.rect, placed.pushed_origin.unwrap_or(at.para_y)),
                     None => {
                         let h = ctx.float_height(obj, w, h);
-                        float_rect(at.page, at.col, at.para_y, w, h, float)
+                        (float_rect(at.page, at.col, at.para_y, w, h, float), at.para_y)
                     }
                 }
             } else {
                 let cx = x + line.cl_left(k).unwrap_or(0.0);
                 let modern = ctx.doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT;
-                display::inline_rect(Some(obj), cx, y + (line.baseline - fl.top), c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern)
+                let r = display::inline_rect(Some(obj), cx, y + (line.baseline - fl.top), c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
+                (r, at.para_y)
             };
             let (mut behind, mut front) = (Vec::new(), Vec::new());
             let layer = if float.wrap == Wrap::BehindText { &mut behind } else { &mut front };
@@ -815,7 +879,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
                 off: c.start,
                 text_box: shown,
                 wrap: float.wrap,
-                origin: Point::new(at.col.0, late_here.map_or(at.para_y, |l| l.top)),
+                origin: Point::new(at.col.0, origin_y),
                 group_boxes,
             });
             for (id, rect) in boxes {
@@ -861,7 +925,7 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
 /// touch its lines and are left out.
 pub(crate) fn continued_exclusions(rel: &[para::Exclusion], excl: &[WrapArea], x0: f32, y: f32, t: f32, width: f32) -> Vec<para::Exclusion> {
     let before = rel.iter().filter(|e| e.top < t).map(|e| para::Exclusion { bottom: e.bottom.min(t), ..e.clone() });
-    let here = rel_exclusions(excl, x0, y - t)
+    let here = rel_exclusions(excl, x0, y - t, 0.0)
         .into_iter()
         .filter(|e| e.bottom > t && e.right > -width && e.left < 2.0 * width)
         .map(|e| if e.top < t && e.contour.is_none() { para::Exclusion { top: t, ..e } } else { e });

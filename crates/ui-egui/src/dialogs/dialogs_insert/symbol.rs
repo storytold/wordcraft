@@ -39,10 +39,9 @@ pub struct RecentSymbol {
 }
 
 /// Characters per row of the Symbols map (Word's grid is 16 wide).
-// lean: the cap assumes this many columns; read the laid-out count if the map becomes resizable.
 const GRID_COLUMNS: usize = 16;
 /// Rows of the Symbols map shown before it scrolls.
-const GRID_ROWS: usize = 8;
+const GRID_ROWS: u16 = 8;
 
 /// How many recent symbols are kept.
 pub const RECENT_SYMBOLS: usize = 20;
@@ -554,7 +553,7 @@ fn special_table(ui: &mut Ui, form: &mut SymbolForm) -> bool {
     let columns = vec![
         ColumnSpec::new(glyph.clone(), Label::Empty, ColumnWidth::fill(0.5)),
         ColumnSpec::new(name.clone(), word("Special Characters"), ColumnWidth::fill(2.0)),
-        ColumnSpec::new(keys.clone(), word("Shortcut key:"), ColumnWidth::Controls(5.5)),
+        ColumnSpec::new(keys.clone(), word("Shortcut key:"), ColumnWidth::Content),
     ];
     let positions: Vec<usize> = (0..SPECIAL.len()).collect();
     let source = keyed(&positions, |at: &usize| *at);
@@ -624,8 +623,7 @@ fn symbol_page(ui: &mut Ui, form: &mut SymbolForm, catalog: Option<&Arc<Catalog>
     }
     // The theme's mode, not egui's `dark_mode`, which the craft theme does not drive (light tiles in the light theme, #8021).
     let dark = Env::of(ui).view().mode() == Mode::Dark;
-    let activated = glyph_grid(ui, form, dark);
-    recent_row(ui, form, dark);
+    let activated = glyph_grid(ui, form, dark) | recent_row(ui, form, dark);
     if let Some(c) = form.selected {
         Text::new(Label::from(format!("U+{:04X}", c as u32))).show(ui);
     }
@@ -644,12 +642,13 @@ fn symbol_page(ui: &mut Ui, form: &mut SymbolForm, catalog: Option<&Arc<Catalog>
     activated
 }
 
-/// The recently inserted symbols as one row of glyphs, each in its own font; a click picks one.
-fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) {
+/// The recently inserted symbols as one row of glyphs, each in its own font; a click picks one,
+/// and whether one was activated.
+fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
     // The heading shows while the row is empty too, as Word does; with symbols it labels the row.
     if form.recent.is_empty() {
         Text::new(word("Recently used symbols:")).show(ui);
-        return;
+        return false;
     }
     let positions: Vec<usize> = (0..form.recent.len()).collect();
     let source = keyed(&positions, |at: &usize| *at);
@@ -672,18 +671,30 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) {
             .response
             .events;
     });
+    let (mut picked, mut activated) = (None, false);
     for event in events {
-        if let CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } = event
-            && let Some(r) = rows.last().and_then(|i| form.recent.get(*i)).cloned()
-            && let Some(c) = r.ch.chars().next()
-        {
-            form.font = r.font;
-            form.selected = Some(c);
-            form.load();
-            form.sync_code();
-            form.reveal = form.index_of(c);
+        match event {
+            CollectionEvent::Selection { change: SelectionChange::Set(rows), .. } => picked = rows.last().copied().or(picked),
+            CollectionEvent::Activate(row) => {
+                picked = Some(row);
+                activated = true;
+            }
+            _ => {}
         }
     }
+    if let Some(r) = picked.and_then(|i| form.recent.get(i)).cloned()
+        && let Some(c) = r.ch.chars().next()
+    {
+        form.font = r.font;
+        form.selected = Some(c);
+        form.load();
+        // `load()` falls back to the font's first glyph if `c` is absent; keep `c` so selecting
+        // or activating a cross-font recent entry inserts the clicked symbol, not a fallback.
+        form.selected = Some(c);
+        form.sync_code();
+        form.reveal = form.index_of(c);
+    }
+    activated
 }
 
 /// The characters of the shown font as a single-selection grid, each painted in the font; whether
@@ -703,7 +714,7 @@ fn glyph_grid(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
         let mut grid = TileGrid::new(word("Symbols"))
             .thumb_size(ThumbSize::Medium)
             .select(SelectMode::Single)
-            .max_rows(crate::dialogs::tile_rows_cap(form.chars.len(), GRID_COLUMNS, GRID_ROWS))
+            .max_rows(GRID_ROWS)
             .card_columns(GRID_COLUMNS)
             .caption(CaptionPlace::None)
             .selection(Bind::bound(&mut selection));

@@ -1,5 +1,7 @@
 use std::ops::RangeInclusive;
 
+use craft::behavior::cursor::{Cursor, CursorPriority, PaintedCursor};
+use craft::host::target::{Os, Runtime};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button};
@@ -11,7 +13,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, MenuOutput};
 use craft::ui::primitives::{FacePaint, IconSpec};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::text::NumberField;
 
 use serde_json::Value;
@@ -53,6 +55,86 @@ pub(crate) fn icon_only<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
             overrides.values.set(craft::ui::buttons::GroupLevel::Compact);
         },
         add,
+    )
+}
+
+/// Shows `add` with its inline buttons keeping their labels in a compact group (#7985): the ribbon then gains nothing by
+/// compacting the group, so a wider group (Window) gives way first, as in v0.19.1.
+pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    craft::ui::runtime::env::with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(craft::ui::buttons::GroupLevel::Full);
+        },
+        add,
+    )
+}
+
+/// On Windows the system I-beam is the legacy white XOR cursor over the GPU surface; the page
+/// replaces it with the framework's painted beam. Do the same over a ribbon or mini-toolbar text
+/// field on hover.
+pub(crate) fn painted_ibeam_over(ui: &Ui, response: &egui::Response) {
+    let env = Env::of(ui);
+    let shell = env.view().shell();
+    if shell.os == Os::Windows && shell.runtime == Runtime::Native && response.hovered() {
+        craft::ui::runtime::cursor::request(ui.ctx(), Cursor::Painted(PaintedCursor::IBeam), CursorPriority::Hover);
+    }
+}
+
+/// Two rows of small controls spread over the ribbon's body, `row(ui, 0)` above `row(ui, 1)`, with as much room above
+/// the first, between them and under the second, so a two-row group fills the height of the three rows beside it and
+/// leaves no empty band over its title.
+pub(super) fn two_rows(ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize)) {
+    // The third row's height and the two gaps of three rows, shared out three ways.
+    let air = (f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui)) / 3.0;
+    Stack::new().gap(Gap::None).show(ui, |ui, _| {
+        for at in 0..2 {
+            ui.add_space(air);
+            Row::new().gap(Gap::None).show(ui, |ui, _| row(ui, at));
+        }
+        ui.add_space(air);
+    });
+}
+
+/// Shows a ribbon gallery with the old ribbon's 20-point small rows for its column of scroll buttons, in the middle of
+/// the ribbon's body. A gallery is as high as its tiles or that column of three, whichever is taller, and its tiles
+/// take that height: with the ribbon's 24-point rows the column would outgrow the tiles and stretch them out of shape.
+/// The body's height left over is shared above and under the gallery, so it leaves no band of its own over the title.
+/// `None` when the gallery wasn't shown this pass.
+pub(crate) fn gallery_rows<R>(ui: &mut Ui, mut show: impl FnMut(&mut Ui) -> R) -> Option<R> {
+    // lean: the old ribbon's 20-point rows, so the column of three scroll buttons fits a 60-point gallery, and the
+    // centring below assumes that height; the framework should give a gallery its row height and centre it itself
+    // (storytold/craft-libs#4369).
+    const ROW: u8 = 20;
+    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
+    let air = ((body - 3.0 * f32::from(ROW)) / 2.0).max(0.0);
+    Stack::new()
+        .gap(Gap::None)
+        .show(ui, |ui, _| {
+            ui.add_space(air);
+            craft::ui::runtime::env::with_env(
+                ui,
+                |overrides| {
+                    overrides.values.set(super::RIBBON_LOOK.row(ROW));
+                },
+                &mut show,
+            )
+        })
+        .inner
+}
+
+/// Shows a ribbon gallery whose tiles take any height (captioned tiles keep their picture at the top and their name
+/// under it) with its column of three scroll buttons as tall as the ribbon's body, so the gallery fills the body as
+/// the three small rows beside it do.
+pub(crate) fn body_gallery<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
+    let body = 3.0 * f32::from(super::RIBBON_LOOK.row) + 2.0 * Gap::Tight.points(ui);
+    let row = (body / 3.0).floor() as u8;
+    craft::ui::runtime::env::with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(super::RIBBON_LOOK.row(row));
+        },
+        show,
     )
 }
 

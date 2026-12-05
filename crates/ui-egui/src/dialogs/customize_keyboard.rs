@@ -339,6 +339,26 @@ mod tests {
         assert!(under(smart.id, "Contextual Tabs") && !under(smart.id, "Other"), "{} is under the contextual tabs", smart.id);
     }
 
+    #[test]
+    fn unimplemented_commands_keep_their_catalog_categories_and_disabled_state() {
+        let mut a = app();
+        let _ = a.command_input();
+        let catalog = a.catalog().expect("catalog");
+        let areas = super::areas();
+
+        for (id, tab, group) in [("insert.video", "Insert", "Media"), ("draw.inkToMath", "Draw", "Convert")] {
+            let command = CommandRef::new(id);
+            assert!(a.session.registry.get(id).is_none(), "{id} is still unimplemented");
+            let def = catalog.defs().iter().find(|def| def.command == command).unwrap_or_else(|| panic!("{id} in catalog"));
+            assert_eq!(def.paths, [vec![tab.to_owned(), group.to_owned()]], "{id} keeps its full ribbon path");
+            let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(def)).map(|area| area.id).collect();
+            assert_eq!(categories, [tab, "All Commands"], "{id} is filed under its ribbon tab");
+            assert!(def.defaults.is_empty(), "{id} has no default chord");
+            let state = a.command_states.get(&command);
+            assert!(state.is_some_and(|state| !state.is_enabled()), "{id} publishes an explicit disabled state");
+        }
+    }
+
     /// #7971: the board's catalog files each engine command under its ribbon tab.
     #[test]
     fn catalog_paths_follow_the_ribbon_location() {
