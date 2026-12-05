@@ -307,12 +307,12 @@ fn diff_notes(
     }
     for &new_id in &notes.inserted {
         if let Some(part) = ctx.doc.parts.get_mut(&new_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins), &|_| {}))).collect();
         }
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = ctx.doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
         }
     }
 }
@@ -524,11 +524,15 @@ fn diff_blocks(ctx: &mut CompareCtx<'_>, old: &[Arc<Block>], new: &[Arc<Block>],
                                 if depth >= PARA_WALK_DEPTH && x.as_table().is_some() {
                                     *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
                                 } else {
-                                    out.push(Arc::new(mark_block(x, &|c| {
-                                        // An existing deletion is another author's: keep their revision
-                                        // stamp instead of re-attributing the paragraph to this compare.
-                                        c.del.get_or_insert(ctx.del);
-                                    })));
+                                    out.push(Arc::new(mark_block(
+                                        x,
+                                        &|c| {
+                                            // An existing deletion is another author's: keep their revision
+                                            // stamp instead of re-attributing the paragraph to this compare.
+                                            c.del.get_or_insert(ctx.del);
+                                        },
+                                        &|_| {},
+                                    )));
                                     emitted = true;
                                 }
                             }
@@ -1962,7 +1966,7 @@ fn diff_tables(ctx: &mut CompareCtx<'_>, out: &mut Vec<Arc<Block>>, a: &Arc<Bloc
         out.push(clean_revised_block(b));
         return;
     }
-    out.push(Arc::new(mark_block(a, &|c| c.del = Some(ctx.del))));
+    out.push(Arc::new(mark_block(a, &|c| c.del = Some(ctx.del), &|_| {})));
     out.push(Arc::new(mark_inserted_block(b, ctx.ins)));
     *ctx.changes += 1;
 }
@@ -2590,7 +2594,7 @@ fn block_text(b: &Block, depth: usize) -> String {
 /// marked inserted with `ins`.
 fn mark_inserted_block(b: &Block, ins: u32) -> Block {
     let clean = strip_block_revs(b, 0, 0);
-    mark_block(&clean, &|c| c.ins = Some(ins))
+    mark_block(&clean, &|c| c.ins = Some(ins), &|_| {})
 }
 
 /// A copy of the block with every run (in tables, every cell's) changed by `f`, and a paragraph's
@@ -2598,13 +2602,18 @@ fn mark_inserted_block(b: &Block, ins: u32) -> Block {
 /// the paragraph is empty (`format` returns early for a length-0 range). Walks nested tables
 /// iteratively, without recursion or depth truncation.
 ///
-/// Known limitation: resolving a revision needs a following paragraph, so a paragraph inserted at
-/// the very end (rejected) or deleted from the very end (accepted) still leaves one empty
-/// paragraph. That is a separate follow-up, not handled here. A section-carrying inserted
-/// paragraph is not such a case: `resolve_para` removes the section break first (#5734, issue
-/// #5667), so rejecting it takes the paragraph out whole and the following paragraph keeps its
-/// own properties.
-fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
+/// A whole-paragraph revision on the last paragraph of a story or cell is removed together with
+/// the paragraph on Accept/Reject All (see `remove_trailing_para` in `review::changes`), except
+/// where the paragraph carries a section break or is the container's only paragraph. A
+/// non-terminal section-carrying paragraph is removed whole too: `resolve_para` removes the
+/// section break first (#5734, issue #5667), so the following paragraph keeps its own properties.
+///
+/// `mark` additionally updates each paragraph mark. A whole inserted block keeps only the
+/// compare's insertion on its mark: a `del` the revised document's mark already carried (a pending
+/// deletion by another author) must not survive next to the compare's `ins` — on accept the
+/// deletion branch would resolve the inserted paragraph away (#6899). Run-level revisions of the
+/// source block are left alone.
+fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps), mark: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];
     while let Some(blk) = todo.pop() {
@@ -2613,6 +2622,7 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
                 let len = p.len();
                 let _ = p.format(0, len, f);
                 f(&mut p.mark);
+                mark(&mut p.mark);
                 p.touch();
             }
             Block::Table(t) => {

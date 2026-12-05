@@ -52,7 +52,15 @@ fn assignable(binding: &Binding) -> bool {
 
 /// The ribbon tab a command lives on, in English (the first part of its path).
 fn tab(def: &CommandDef) -> &str {
-    def.paths.first().and_then(|path| path.first()).map_or("", String::as_str)
+    if let Some(tab) = def.paths.first().and_then(|path| path.first()) {
+        return tab;
+    }
+    // The runtime owns these definitions and their bindings. Use the engine's ribbon location
+    // for classification when the linked definition has no path of its own.
+    match def.command.id.as_str() {
+        "edit.cut" | "edit.copy" | "edit.paste" => wordcraft_engine::cmd::edit::LINKED_CLIPBOARD_LOCATION.split(" › ").next().unwrap_or_default(),
+        _ => "",
+    }
 }
 
 /// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
@@ -339,6 +347,26 @@ mod tests {
         assert!(under(smart.id, "Contextual Tabs") && !under(smart.id, "Other"), "{} is under the contextual tabs", smart.id);
     }
 
+    #[test]
+    fn unimplemented_commands_keep_their_catalog_categories_and_disabled_state() {
+        let mut a = app();
+        let _ = a.command_input();
+        let catalog = a.catalog().expect("catalog");
+        let areas = super::areas();
+
+        for (id, tab, group) in [("insert.video", "Insert", "Media"), ("draw.inkToMath", "Draw", "Convert")] {
+            let command = CommandRef::new(id);
+            assert!(a.session.registry.get(id).is_none(), "{id} is still unimplemented");
+            let def = catalog.defs().iter().find(|def| def.command == command).unwrap_or_else(|| panic!("{id} in catalog"));
+            assert_eq!(def.paths, [vec![tab.to_owned(), group.to_owned()]], "{id} keeps its full ribbon path");
+            let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(def)).map(|area| area.id).collect();
+            assert_eq!(categories, [tab, "All Commands"], "{id} is filed under its ribbon tab");
+            assert!(def.defaults.is_empty(), "{id} has no default chord");
+            let state = a.command_states.get(&command);
+            assert!(state.is_some_and(|state| !state.is_enabled()), "{id} publishes an explicit disabled state");
+        }
+    }
+
     /// #7971: the board's catalog files each engine command under its ribbon tab.
     #[test]
     fn catalog_paths_follow_the_ribbon_location() {
@@ -346,5 +374,29 @@ mod tests {
         let catalog = a.catalog().expect("catalog");
         let bold = catalog.defs().iter().find(|def| def.command == CommandRef::new("format.bold")).expect("format.bold");
         assert_eq!(bold.paths.first().and_then(|p| p.first()).map(String::as_str), Some("Home"));
+    }
+
+    #[test]
+    fn linked_clipboard_commands_are_listed_once_under_home() {
+        let mut a = app();
+        let app_catalog = a.catalog().expect("app catalog");
+        let mut h = crate::test_harness::builder().build_eframe(|_| a);
+        h.run_steps(2);
+        let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("command board installs a keymap");
+        let areas = super::areas();
+
+        for (id, category, shortcut) in
+            [("edit.cut", "Home", "Mod+X"), ("edit.copy", "Home", "Mod+C"), ("edit.paste", "Home", "Mod+V"), ("edit.undo", "Other", "Mod+Z")]
+        {
+            let command = CommandRef::new(id);
+            assert!(app_catalog.defs().iter().all(|def| def.command != command), "{id} is owned by the linked set");
+            let mut rows = keymap.catalog().iter().filter(|def| def.command == command);
+            let row = rows.next().unwrap_or_else(|| panic!("{id} is listed"));
+            assert!(rows.next().is_none(), "{id} is listed once");
+            let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(row)).map(|area| area.id).collect();
+            assert_eq!(categories, [category, "All Commands"], "{id} is filed under the expected tab");
+            let shortcut = Binding::parse(shortcut).unwrap();
+            assert!(keymap.bindings(&command).iter().any(|binding| binding.trigger == shortcut.trigger), "{id} retains its shortcut");
+        }
     }
 }
