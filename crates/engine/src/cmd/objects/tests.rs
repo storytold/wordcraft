@@ -534,6 +534,25 @@ fn picture_border_colour_keeps_the_width_and_null_removes_the_border() {
     assert_eq!(border(&s), Some((Rgb(255, 0, 0), 6)), "one undo step brings the border back");
 }
 
+/// #9231: the command invoked without params draws the border it always drew: command search
+/// and saved macros send it bare, and a picture without a border used to get a black 4 px one.
+#[test]
+fn picture_border_without_params_draws_the_default_border() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    let border = |s: &Session| {
+        let (_, o) = selected(s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        s.picture_looks.get(&media).and_then(|l| l.border)
+    };
+    assert_eq!(border(&s), None, "the picture has no border");
+    s.run("picture.border", &json!({})).unwrap();
+    assert_eq!(border(&s), Some((Rgb::BLACK, 4)), "a bare invocation draws the default border");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert_eq!(border(&s), None, "a null colour still takes the border away");
+}
+
 /// #9231: a width pick keeps the picture's border colour.
 #[test]
 fn picture_border_width_keeps_the_colour() {

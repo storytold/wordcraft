@@ -239,8 +239,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let c = l.border.map_or(Rgb::BLACK, |b| b.0);
                         l.border = Some((c, w));
                     }
-                    // Neither: the border stays as it is.
-                    (None, None) => {}
+                    // Neither: the border it has always drawn when the command is invoked
+                    // without params, as command search and saved macros invoke it.
+                    (None, None) => l.border = Some((Rgb::BLACK, 4)),
                 })
             })
         })

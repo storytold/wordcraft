@@ -435,7 +435,9 @@ fn item_preview(ctx: &egui::Context, key: egui::Id, hovered: bool, open: bool) -
 fn swatches(ui: &mut Ui, palette: &Palette, current: Option<Rgb>, standard: bool) -> (Option<Rgb>, craft::behavior::Preview<Rgb>) {
     let (mut picked, mut preview, _) = swatch_table(ui, "Theme Colors", &palette.theme, THEME_PER_ROW, current);
     if standard {
-        let (p, v, _) = swatch_table(ui, "Standard Colors", &STANDARD_COLORS, THEME_PER_ROW, current);
+        // The row's name is what a screen reader announces, so it is translated like the rows
+        // around it (#9231).
+        let (p, v, _) = swatch_table(ui, crate::tl!("Standard Colors"), &STANDARD_COLORS, THEME_PER_ROW, current);
         picked = picked.or(p);
         preview = merge_preview(preview, v);
     }
