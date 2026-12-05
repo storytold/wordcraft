@@ -200,17 +200,20 @@ pinned pack index and installed through the font store into `<font store>/langua
   or a test index named in `CRAFT_LANGUAGE_PACK_INDEX`. The default build still keeps the
   carry-over data embedded (English, plus the German, Polish, Portuguese and Italian patterns and
   `ru-extra`) until craft-proof's default embed becomes English only. A Language build embeds English plus the locales named in `CRAFT_PROOF_EMBED`
-  (`en` alone: English only); `cargo xtask language` checks nothing else is embedded. The web
-  build is English only. All release builds (`craft-common-actions` `release.yml`,
-  `nightly-unsigned.yml`, `checkout-craft-i18n`) and Flatpak builds check out `craft-i18n.rev` and
-  set `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`. At `217f413` (against a build with the same
-  interface catalogs and no `language-data/`), English plus the small `*-extra.txt` supplements
-  (2,629,371 bytes raw English data plus 7,498 bytes `ru-extra.txt`) add 2,672,384 bytes to the
-  stripped Linux x86_64 release binary (+1,253,249 bytes gzip-9, +809,089 bytes zstd) and
-  2,675,400 bytes to the `wasm-opt -Oz` `.wasm` (+1,252,928 bytes gzip-9, +805,898 bytes zstd);
-  the four carry-over pattern files (`de`, `pl`, `pt`, `it`; 319,225 bytes raw) add a further
-  320,000 bytes to the stripped native binary (+138,475 bytes gzip-9, +129,241 bytes zstd) and
-  319,637 bytes to the `.wasm` (+138,849 bytes gzip-9, +99,764 bytes zstd).
+  (`en` alone: English only); `cargo xtask language` checks nothing else is embedded. A web build
+  configured with `CRAFT_PROOF_EMBED=en` is English only (`packaging/web/package.sh` currently
+  runs `trunk build --release` leaving `CRAFT_PROOF_EMBED` unchanged, so an exported value
+  reaches `trunk` and an unset variable selects the default embed). All
+  release builds (`craft-common-actions` `release.yml`, `nightly-unsigned.yml`, `checkout-craft-i18n`)
+  and Flatpak builds check out `craft-i18n.rev` and set `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
+  At `217f413` (against a build with the same interface catalogs and no `language-data/`), English
+  plus the small `*-extra.txt` supplements (2,629,371 bytes raw English data plus 7,498 bytes
+  `ru-extra.txt`) add 2,672,384 bytes to the stripped Linux x86_64 release binary (+1,253,249 bytes
+  gzip-9, +809,089 bytes zstd) and 2,675,400 bytes to the `wasm-opt -Oz` `.wasm` (+1,252,928 bytes
+  gzip-9, +805,898 bytes zstd); the four carry-over pattern files (`de`, `pl`, `pt`, `it`; 319,225
+  bytes raw) add a further 320,000 bytes to the stripped native binary (+138,475 bytes gzip-9,
+  +129,241 bytes zstd) and 319,637 bytes to the default-embed `.wasm` (+138,849 bytes gzip-9,
+  +99,764 bytes zstd; omitted when built with `CRAFT_PROOF_EMBED=en`).
 - Lithuanian [#4707](https://github.com/storytold/wordcraft/issues/4707), Romanian [#3438](https://github.com/storytold/wordcraft/issues/3438), Catalan [#2895](https://github.com/storytold/wordcraft/issues/2895)/[#4947](https://github.com/storytold/wordcraft/issues/4947), French [#1325](https://github.com/storytold/wordcraft/issues/1325), Greek [#2561](https://github.com/storytold/wordcraft/issues/2561), Slovak [#3806](https://github.com/storytold/wordcraft/issues/3806), Serbian [#4968](https://github.com/storytold/wordcraft/issues/4968) and Latvian [#4438](https://github.com/storytold/wordcraft/issues/4438) are available as Language packs, with Polish, Portuguese, Italian, Russian, Czech, Spanish, Bulgarian, Bosnian, Slovenian and the rest; language-packs-2 (75 packs) adds Dutch [#4145](https://github.com/storytold/wordcraft/issues/4145)/[#2505](https://github.com/storytold/wordcraft/issues/2505), German (Germany, Austria, Switzerland), Danish, Persian, Esperanto, Estonian, Croatian, Hungarian, Norwegian and Swedish through craft-proof's flag-based compounding. Mongolian (slow suggestions) and Thai (word segmentation) wait on craft-proof; Basque, Ukrainian and Uyghur are excluded on licence grounds. A language craft-proof has no rules of its own for
   (Lithuanian, Romanian, Dutch…) is spell-checked from its pack alone (`ProofLang::Pack`: the
   shared affix engine with default tuning, the pack's hyphenation, no grammar rules).
