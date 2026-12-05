@@ -638,11 +638,12 @@ fn decode_entry(e: &mut Entry) {
     e.decode_error = decode_error;
 }
 
-/// Whether a content type denotes XML text: a `+xml` suffix, `text/xml` or `application/xml`. The
-/// relationships type (`application/vnd.openxmlformats-package.relationships+xml`) matches by
-/// suffix.
+/// Whether a content type denotes XML text: a `+xml` suffix (ASCII case-insensitive), `text/xml`
+/// or `application/xml`. The relationships type
+/// (`application/vnd.openxmlformats-package.relationships+xml`) matches by suffix.
 pub(crate) fn is_xml_content_type(ct: &str) -> bool {
-    ct.ends_with("+xml") || ct == "text/xml" || ct == "application/xml"
+    let bytes = ct.as_bytes();
+    (bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"+xml")) || ct == "text/xml" || ct == "application/xml"
 }
 
 /// Whether a part is XML text (a part the XML pass decodes and parses).
