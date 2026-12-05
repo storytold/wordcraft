@@ -234,6 +234,26 @@ pub(crate) enum TextCarrier {
     Other,
 }
 
+/// Whether `(container, child_class, carrier)` can enter the literal measured `Error` table or
+/// trigger carrier-level withholding once main-part header/chart references are resolved.
+///
+/// Candidates for which this returns `false` can only ever grade interim `Warning`.
+pub(crate) fn is_potentially_measured_text_hit(container: TextContainer, child_class: TextChildClass, carrier: TextCarrier) -> bool {
+    match (container, child_class, carrier) {
+        (
+            TextContainer::Wt,
+            TextChildClass::NoNamespace | TextChildClass::ForeignNonWmlNonDml | TextChildClass::DrawingMlBr | TextChildClass::DrawingMlOther,
+            TextCarrier::MainDocument,
+        ) => true,
+        (TextContainer::Wt, TextChildClass::NoNamespace, TextCarrier::HeaderPart) => true,
+        (TextContainer::WInstrText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
+        (TextContainer::WDelText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
+        (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::MainDrawingTable) => true,
+        (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::ChartTitle) => true,
+        _ => false,
+    }
+}
+
 /// One resolved `STRUCT-TEXT-CHILD` candidate recorded during `scan_part` and graded once active
 /// main-part header/chart references are known.
 pub(crate) struct TextChildHit {
@@ -595,10 +615,12 @@ pub(crate) struct PartScan {
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
     pub syntax_complete: bool,
-    /// `STRUCT-TEXT-CHILD` candidates collected during this part scan, graded after active
-    /// main-part header/chart references are resolved.
-    pub text_child_hits: Vec<TextChildHit>,
-    /// Whether `text_child_hits` reached the per-rule finding cap.
+    /// Potentially measured `STRUCT-TEXT-CHILD` candidates collected during this part scan,
+    /// bounded independently from interim-only candidates so interim hits cannot discard them.
+    pub text_child_measured_hits: Vec<TextChildHit>,
+    /// Interim-only `STRUCT-TEXT-CHILD` candidates collected during this part scan.
+    pub text_child_interim_hits: Vec<TextChildHit>,
+    /// Whether either per-part `STRUCT-TEXT-CHILD` candidate buffer reached the per-rule finding cap.
     pub text_child_hits_capped: bool,
     /// Qualifying `w:headerReference/@r:id` values from the main document part (active or withheld).
     pub active_header_refs: Vec<CarrierRef>,
@@ -970,9 +992,13 @@ struct State {
     text_a_ext_withheld: bool,
     /// Whether `STRUCT-TEXT-CHILD` bailed out inside a leading-`mc:Fallback` block.
     text_leading_fallback_withheld: bool,
-    /// `STRUCT-TEXT-CHILD` candidates collected in this part, capped at `findings_per_rule + 1`.
-    text_child_hits: Vec<TextChildHit>,
-    /// Whether `text_child_hits` hit the per-rule finding cap.
+    /// Potentially measured `STRUCT-TEXT-CHILD` candidates collected in this part, capped at
+    /// `findings_per_rule + 1`.
+    text_child_measured_hits: Vec<TextChildHit>,
+    /// Interim-only `STRUCT-TEXT-CHILD` candidates collected in this part, capped at
+    /// `findings_per_rule + 1`.
+    text_child_interim_hits: Vec<TextChildHit>,
+    /// Whether either per-part `STRUCT-TEXT-CHILD` candidate buffer hit the per-rule finding cap.
     text_child_hits_capped: bool,
     /// Proven-active qualifying `w:headerReference/@r:id` values collected from `MainDocument`.
     active_header_refs: Vec<CarrierRef>,
@@ -1289,7 +1315,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: TextPartScope, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*7,field.frames*7,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*13";
+        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*7,field.frames*7,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*14";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1323,7 +1349,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, text_scope: Text
         dml_coordinate_warnings: Vec::new(),
         facts_complete: false,
         syntax_complete: false,
-        text_child_hits: Vec::new(),
+        text_child_measured_hits: Vec::new(),
+        text_child_interim_hits: Vec::new(),
         text_child_hits_capped: false,
         active_header_refs: Vec::new(),
         active_chart_refs: Vec::new(),
@@ -1587,7 +1614,7 @@ fn handle_end_event(state: &mut State, part: &str, role: PartRole, text_scope: T
 fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut state: State, mut out: PartScan, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*2,field.active_chart_refs*5,field.active_header_refs*5,field.frames*1,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.text_child_hits*2,field.unknown_prefixes*2,field.withheld_chart_refs*3,field.withheld_header_refs*3";
+        collections: "access.invalidate*2,field.active_chart_refs*5,field.active_header_refs*5,field.frames*1,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.text_child_interim_hits*2,field.text_child_measured_hits*2,field.unknown_prefixes*2,field.withheld_chart_refs*3,field.withheld_header_refs*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1647,7 +1674,8 @@ fn finalize_scan_part(part: &str, role: PartRole, outcome: LoopOutcome, mut stat
     out.refs_capped = state.refs_capped;
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
-    out.text_child_hits = state.text_child_hits;
+    out.text_child_measured_hits = state.text_child_measured_hits;
+    out.text_child_interim_hits = state.text_child_interim_hits;
     out.text_child_hits_capped = state.text_child_hits_capped;
     out.active_header_refs = if state.active_header_refs.is_empty() {
         state.withheld_header_refs
@@ -3811,7 +3839,7 @@ fn check_text_container_child(
 ) {
     observation_contract! {
         rules: "STRUCT-TEXT-CHILD";
-        collections: "field.alt_stack*3,field.frames*3,field.text_child_hits*2,field.withheld*5";
+        collections: "field.alt_stack*3,field.frames*3,field.text_child_interim_hits*1,field.text_child_measured_hits*1,field.withheld*5";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; per-rule finding cap";
         fallback: "withhold on entity-obscured namespaces, a:ext payloads, leading mc:Fallback, or MCE uncertainty; never guess Error";
@@ -3889,8 +3917,13 @@ fn check_text_container_child(
     }
     let carrier = text_carrier(text_scope, container, &state.frames);
     let child = format_text_child(id);
-    if state.text_child_hits.len() < finding_cap.saturating_add(1) {
-        state.text_child_hits.push(TextChildHit { container, child_class, carrier, child });
+    let bucket = if is_potentially_measured_text_hit(container, child_class, carrier) {
+        &mut state.text_child_measured_hits
+    } else {
+        &mut state.text_child_interim_hits
+    };
+    if bucket.len() < finding_cap.saturating_add(1) {
+        bucket.push(TextChildHit { container, child_class, carrier, child });
     } else {
         state.text_child_hits_capped = true;
     }
