@@ -118,6 +118,8 @@ fn page_of<'a>(id: &'a str, title: &'a str, groups: Vec<GroupSpec<'a>>) -> PageS
 struct Strings {
     sizes: Vec<(String, String)>,
     size_id: String,
+    zoom_choices: Vec<(String, String)>,
+    zoom_id: String,
     languages: Vec<(String, String)>,
     units: Vec<(String, String)>,
     unit_id: String,
@@ -147,6 +149,36 @@ impl Strings {
         let mut sizes = vec![("auto".to_string(), auto)];
         sizes.extend(InterfaceSize::PRESETS.iter().map(|p| (p.to_string(), format!("{p}%"))));
         let size_id = app.ui.interface_size.percent().map_or_else(|| "auto".to_string(), |p| p.to_string());
+
+        use wordcraft_doc::ZoomFit;
+
+        let mut zoom_choices: Vec<_> = [
+            ("document", tl!("Use document zoom")),
+            ("onePage", tl!("One Page")),
+            ("pageWidth", tl!("Page Width")),
+            ("textWidth", tl!("Text Width")),
+        ]
+        .into_iter()
+        .map(|(id, label)| (id.to_string(), label.to_string()))
+        .collect();
+        let zoom_presets = [75, 90, 100, 125, 150, 200];
+        zoom_choices.extend(zoom_presets.map(|percent| (percent.to_string(), format!("{percent}%"))));
+        let zoom_id = match app.session.prefs.default_zoom {
+            None => "document".to_string(),
+            Some(zoom) => match zoom.fit {
+                Some(ZoomFit::OnePage) => "onePage".to_string(),
+                Some(ZoomFit::PageWidth) => "pageWidth".to_string(),
+                Some(ZoomFit::TextWidth) => "textWidth".to_string(),
+                None => {
+                    let percent = zoom.percent;
+                    let key = percent.to_string();
+                    if !zoom_presets.contains(&percent) {
+                        zoom_choices.push((key.clone(), format!("{percent}%")));
+                    }
+                    key
+                }
+            },
+        };
 
         let system = crate::i18n::system_lang();
         let mut languages = vec![(AUTO.to_string(), crate::i18n::fmt(tl!("Automatic ({language})"), &[("language", system.name())]))];
@@ -190,6 +222,8 @@ impl Strings {
         Strings {
             sizes,
             size_id,
+            zoom_choices,
+            zoom_id,
             languages,
             units,
             unit_id,
@@ -285,6 +319,8 @@ impl<'a> OptionsModel<'a> {
                 ("advanced.insertKeyOvertype", Bool(prefs.insert_key_overtype)),
                 ("advanced.overtype", Bool(prefs.overtype)),
                 ("advanced.alignmentGuides", Bool(ui.alignment_guides)),
+                ("advanced.defaultZoom", Choice("document".to_string())),
+                ("advanced.overrideDocumentZoom", Bool(false)),
                 ("advanced.recentCount", Int(ui.recent_shown() as i64)),
                 ("advanced.units", Choice("auto".to_string())),
                 ("advanced.region", Choice("auto".to_string())),
@@ -537,7 +573,18 @@ impl PreferencesModel for OptionsModel<'_> {
             ],
         );
 
-        let display_group = vec![
+        let mut display_group = vec![
+            RowSpec::new("advanced.defaultZoom", tl!("Default document zoom:"), RowKind::choice(&s.zoom_id, owned(&s.zoom_choices)))
+                .help(tl!("Applies to new and opened documents. Saved document zoom takes priority unless you override it.")),
+        ];
+        if let Some(zoom) = prefs.default_zoom.filter(|zoom| zoom.fit.is_none()) {
+            display_group.push(RowSpec::new("advanced.zoomPercent", tl!("Zoom"), RowKind::int(i64::from(zoom.percent), 10..=500).unit_text("%")));
+        }
+        display_group.push(
+            b("advanced.overrideDocumentZoom", tl!("Override zoom saved in documents"), prefs.override_document_zoom)
+                .enabled(prefs.default_zoom.is_some()),
+        );
+        display_group.extend([
             RowSpec::new(
                 "advanced.recentCount",
                 tl!("Recent documents to show:"),
@@ -546,7 +593,7 @@ impl PreferencesModel for OptionsModel<'_> {
             RowSpec::new("advanced.units", tl!("Measurement units:"), RowKind::choice(&s.unit_id, owned(&s.units))),
             RowSpec::new("advanced.region", tl!("Region:"), RowKind::choice(&s.region_id, owned(&s.regions))),
             b("advanced.keytips", tl!("Show KeyTips (Alt or F10)"), app.ui.keytips_enabled),
-        ];
+        ]);
 
         let mut groups = vec![
             GroupSpec::new(
@@ -692,6 +739,12 @@ impl PreferencesModel for OptionsModel<'_> {
             ("advanced.insertKeyOvertype", Bool(v)) => self.options(json!({"insertKeyOvertype": v})),
             ("advanced.overtype", Bool(v)) => self.options(json!({"overtype": v})),
             ("advanced.alignmentGuides", Bool(v)) => self.run("ui.alignmentGuides", json!({"value": v})),
+            ("advanced.defaultZoom", Choice(c)) => {
+                let zoom = c.parse::<u32>().map_or_else(|_| json!(c), |percent| json!(percent));
+                self.options(json!({"defaultZoom": zoom}));
+            }
+            ("advanced.zoomPercent", Int(percent)) => self.options(json!({"defaultZoom": percent})),
+            ("advanced.overrideDocumentZoom", Bool(v)) => self.options(json!({"overrideDocumentZoom": v})),
             ("advanced.recentCount", Int(n)) => self.app.ui.recent_count = n.clamp(0, crate::MAX_RECENT as i64) as _,
             ("advanced.units", Choice(c)) => self.options(json!({"units": c})),
             ("advanced.region", Choice(c)) => self.options(json!({"region": c})),
