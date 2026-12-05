@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 
 use craft::behavior::IconId;
+mod glyphs;
+
 use craft::ui::primitives::{AppIcons, Glyph, IconSpec, register_app_icons};
 use craft::ui::style::UiTokens;
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
@@ -88,6 +90,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("designMode", include_bytes!("../icons/designMode.svg")),
     ("dictate", include_bytes!("../icons/dictate.svg")),
     ("discord", include_bytes!("../icons/discord.svg")),
+    ("discordPill", include_bytes!("../icons/discordPill.svg")),
     ("distributeCols", include_bytes!("../icons/distributeCols.svg")),
     ("distributeRows", include_bytes!("../icons/distributeRows.svg")),
     ("docPrefs", include_bytes!("../icons/docPrefs.svg")),
@@ -285,6 +288,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("size", include_bytes!("../icons/size.svg")),
     ("smartArt", include_bytes!("../icons/smartArt.svg")),
     ("smartArtColors", include_bytes!("../icons/smartArtColors.svg")),
+    ("smartArtLayouts", include_bytes!("../icons/smartArtLayouts.svg")),
     ("sort", include_bytes!("../icons/sort.svg")),
     ("sources", include_bytes!("../icons/sources.svg")),
     ("spaceAfter", include_bytes!("../icons/spaceAfter.svg")),
@@ -304,6 +308,8 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("table", include_bytes!("../icons/table.svg")),
     ("tableOfAuthorities", include_bytes!("../icons/tableOfAuthorities.svg")),
     ("tableOfFigures", include_bytes!("../icons/tableOfFigures.svg")),
+    ("tableStyleOptions", include_bytes!("../icons/tableStyleOptions.svg")),
+    ("tableStyles", include_bytes!("../icons/tableStyles.svg")),
     ("textBox", include_bytes!("../icons/textBox.svg")),
     ("textBoxLink", include_bytes!("../icons/textBoxLink.svg")),
     ("textBoxUnlink", include_bytes!("../icons/textBoxUnlink.svg")),
@@ -341,8 +347,13 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
 ];
 
 /// The app icon set. Every document is drawn with the pen width 1.25 of the 20-unit view box,
-/// which the framework scales to its own stroke.
-pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE);
+/// which the framework scales to its own stroke. The Format Painter's yellow bar is a fill drawn
+/// under the icon, so its outline keeps its full stroke instead of the fixed layer covering it.
+pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE).with_fills(&[(
+    "painter",
+    include_bytes!("../icons/painter-fill.svg"),
+    [0xF2, 0xC8, 0x11, 0xFF],
+)]);
 
 /// Registers the app icon set beside the framework's catalog; runs before the first pass.
 pub fn register() {
@@ -351,6 +362,15 @@ pub fn register() {
 
 /// The app icons whose names the framework's catalog also has. The catalog wins a clash, so the
 /// app registers its own drawings of these as `wordcraft.<name>`, and [`id`] names them so.
+/// The icon art's fixed inks, the same in every theme: the red, green, orange and pink the SVG
+/// icon set draws with (`icons/*.svg`), and the soft shadow under the Text Effects letter. The
+/// text-drawn glyphs (`glyphs.rs`) take theirs from here; every other ink comes from the theme.
+pub(crate) const ART_RED: Color32 = Color32::from_rgb(0xD1, 0x3B, 0x3B);
+pub(crate) const ART_GREEN: Color32 = Color32::from_rgb(0x2E, 0x8B, 0x57);
+pub(crate) const ART_ORANGE: Color32 = Color32::from_rgb(0xE0, 0x7B, 0x1F);
+pub(crate) const ART_PINK: Color32 = Color32::from_rgb(0xE8, 0x6F, 0xA0);
+pub(crate) const ART_SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 40);
+
 const OWN_OVER_CATALOG: &[(&str, &str)] = &[
     ("bookmark", "wordcraft.bookmark"),
     ("check", "wordcraft.check"),
@@ -387,6 +407,15 @@ pub fn id(name: &'static str) -> IconId {
     }
 }
 
+/// The icon `name` shows in a ribbon button or group: the icon is drawn as text in the interface font
+/// when it shows a letter or a symbol (see `glyphs`), else it is the SVG document of [`id`].
+pub fn spec(name: &'static str) -> IconSpec<'static> {
+    match glyphs::ICONS.iter().find(|icon| icon.0 == name) {
+        Some(icon) => IconSpec::glyph(icon),
+        None => IconSpec::svg(id(name)),
+    }
+}
+
 /// The icon a command's button shows outside its own ribbon group (custom groups, the Quick
 /// Access Toolbar): the one its ribbon button uses, which is usually named after the id's last
 /// part. A name the set doesn't have draws the framework's fallback tile.
@@ -418,25 +447,31 @@ pub fn for_command(id: &str) -> IconSpec<'static> {
         Some((_, icon)) => Cow::Borrowed(icon),
         None => Cow::Owned(id.rsplit('.').next().unwrap_or(id).to_owned()),
     };
-    let name = match OWN_OVER_CATALOG.iter().find(|(plain, _)| *plain == name) {
-        Some((_, own)) => Cow::Borrowed(*own),
-        None => name,
-    };
-    IconSpec::svg(IconId::from(name))
+    // A text glyph is found by the plain name (`pilcrow`); the app's own SVG of a catalog name
+    // (`wordcraft.pilcrow`) applies only to the SVG fallback.
+    if let Some(icon) = glyphs::ICONS.iter().find(|icon| icon.0 == name) {
+        return IconSpec::glyph(icon);
+    }
+    match OWN_OVER_CATALOG.iter().find(|(plain, _)| *plain == name) {
+        Some((_, own)) => IconSpec::svg(IconId::new(own)),
+        None => IconSpec::svg(IconId::from(name)),
+    }
 }
 
 /// An Insert › Icons library icon as a value glyph, drawn from the same path data the inserted
 /// picture is rendered from (`wordcraft_render::icon_lib`).
-pub struct LibraryGlyph<'a> {
-    icon: &'a wordcraft_render::icon_lib::Icon,
+#[derive(craft::ui::contract::MemoProps)]
+pub struct LibraryGlyph {
+    #[memo_props(address = "library icons are items of the static `ICONS`")]
+    icon: &'static wordcraft_render::icon_lib::Icon,
 }
 
 /// The glyph of a library icon; bind it to a local so `IconSpec::glyph(&glyph)` can borrow it.
-pub fn library_glyph(icon: &wordcraft_render::icon_lib::Icon) -> impl Glyph + '_ {
+pub fn library_glyph(icon: &'static wordcraft_render::icon_lib::Icon) -> impl Glyph {
     LibraryGlyph { icon }
 }
 
-impl Glyph for LibraryGlyph<'_> {
+impl Glyph for LibraryGlyph {
     fn paint(&self, p: &Painter, _tokens: &UiTokens, r: Rect, c: Color32, _mirrored: bool) {
         use wordcraft_render::icon_lib::{GRID, STROKE};
         let s = r.width().min(r.height()) / GRID;
@@ -462,6 +497,17 @@ impl Glyph for LibraryGlyph<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7694: Bold, Italic and Underline draw their filled SVGs while the other letter icons beside them are
+    /// drawn as text.
+    #[test]
+    fn bold_italic_and_underline_are_svgs_beside_the_text_letters() {
+        use craft::ui::primitives::IconSource;
+        for name in ["bold", "italic", "underline"] {
+            assert!(matches!(spec(name).source, IconSource::Svg(_)), "{name} should draw its SVG");
+        }
+        assert!(matches!(spec("strike").source, IconSource::Glyph(_)));
+    }
 
     /// The numbers of the outline path's `d` attribute, in order (the arrow's paths are only M, L, Z). The
     /// icon fills the tail and the head as two translucent paths and ends with the stroked outline of the
@@ -495,6 +541,13 @@ mod tests {
         assert_eq!(undo, "wordcraft.undo");
     }
 
+    /// QAT and custom-group buttons draw `view.marks` as the pilcrow text glyph, as the ribbon does, not the
+    /// app's SVG of the same name.
+    #[test]
+    fn for_command_picks_the_text_glyph_before_the_own_svg() {
+        assert!(matches!(for_command("view.marks").source, craft::ui::primitives::IconSource::Glyph(_)));
+    }
+
     /// #6768: the Insert › Shapes Arrow tile is the block arrow that tile inserts, outlined as the
     /// document draws it, not a thin line with a head.
     #[test]
@@ -507,6 +560,166 @@ mod tests {
         for ((x, y), (u, v)) in got.iter().zip(want) {
             let (ex, ey) = (3.0 + u * 14.0, 5.0 + v * 10.0);
             assert!((x - ex).abs() < 0.05 && (y - ey).abs() < 0.05, "({x}, {y}) vs ({ex}, {ey})");
+        }
+    }
+
+    /// #7149 item 8: every icon name the UI source gives a button, group or menu exists in the app set or the
+    /// catalog; a name that does not paints nothing. Names built at run time are not found here.
+    #[test]
+    fn every_icon_name_the_ui_uses_resolves() {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        register();
+        let mut files = Vec::new();
+        rs_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let (mut seen, mut missing, mut svg_only) = (0, Vec::new(), Vec::new());
+        for file in files.iter().filter(|f| !f.ends_with("icons.rs")) {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            for call in ["IconId::new(\"", "icons::id(\"", "icons::spec(\""] {
+                for part in text.split(call).skip(1) {
+                    let Some(name) = part.split('"').next() else { continue };
+                    seen += 1;
+                    // A text glyph resolves only through `icons::spec`; the SVG-only calls draw its SVG instead.
+                    if call != "icons::spec(\"" && glyphs::ICONS.iter().any(|g| g.0 == name) {
+                        svg_only.push(format!("{name} ({}): use icons::spec", file.display()));
+                        continue;
+                    }
+                    let known = match call {
+                        "IconId::new(\"" => craft::ui::primitives::has_icon(&IconId::from(Cow::Owned(name.to_owned()))),
+                        _ => {
+                            glyphs::ICONS.iter().any(|g| g.0 == name)
+                                || craft::ui::primitives::has_icon(&match OWN_OVER_CATALOG.iter().find(|(p, _)| *p == name) {
+                                    Some((_, own)) => IconId::new(own),
+                                    None => IconId::from(Cow::Owned(name.to_owned())),
+                                })
+                        }
+                    };
+                    if !known {
+                        missing.push(format!("{name} ({})", file.display()));
+                    }
+                }
+            }
+        }
+        assert!(seen > 200, "the scan found only {seen} names");
+        assert!(missing.is_empty(), "icons used but not in the app set or the catalog: {missing:?}");
+        assert!(svg_only.is_empty(), "text glyphs passed through the SVG-only IconId::new / icons::id: {svg_only:?}");
+    }
+
+    /// #7317: the `fitOnePage` app icon is a document the registry resolves and the rasteriser draws.
+    /// A document the engine fails to parse or draw gives no texture, and so no shape: the tile would
+    /// be blank. The pre-#7101 test painted the hand-written vector path; this checks the same icon
+    /// through the SVG set that replaced it.
+    #[test]
+    fn fit_one_page_icon_paints_without_panic() {
+        const KEY: &str = "fitOnePage";
+        use craft::theme::{Contrast, Mode};
+        use craft::ui::primitives::{Draw, DrawEnv, PaintRecord};
+        use craft::ui::testing::{Frames, style};
+
+        register();
+        let tokens = style::tokens(Mode::Light, Contrast::Standard);
+        let record = std::cell::RefCell::new(PaintRecord::default());
+        let mut frames = Frames::new();
+        let shapes = frames.frame_shapes(|ui| {
+            let env =
+                DrawEnv { tokens: &tokens, direction: craft::i18n::Direction::Ltr, ink: craft::ui::style::Ink::OnPanel, mark: Default::default() };
+            let icon = IconSpec::svg(IconId::new(KEY));
+            Draw::new(ui.painter(), &record, env).icon(Rect::from_min_size(Pos2::ZERO, egui::vec2(20.0, 20.0)), &icon);
+        });
+        assert!(!shapes.is_empty(), "{KEY} icon must paint");
+    }
+
+    /// #7450: the Dictate microphone icon parses cleanly on a `0 0 20 20` viewBox, keeps a
+    /// rounded capsule (`rx >= width / 2`) clear of the U-stand cradle, and renders at 16–22 pt.
+    #[test]
+    fn dictate_icon_geometry_and_rendering() {
+        use craft::theme::{Contrast, Mode};
+        use craft::ui::testing::{Frames, style};
+
+        let (_, bytes) = WORDCRAFT_ICONS.icons.iter().find(|(name, _)| *name == "dictate").expect("dictate is registered");
+        let svg = std::str::from_utf8(bytes).expect("an SVG document is text");
+
+        let tree = craft::ui::primitives::svg_tree::parse(bytes).expect("dictate.svg must parse as a valid SVG document");
+        let size = tree.size();
+        assert_eq!(size.width(), 20.0, "icon viewBox width must be 20");
+        assert_eq!(size.height(), 20.0, "icon viewBox height must be 20");
+
+        fn attr_str<'a>(tag: &'a str, name: &str) -> &'a str {
+            let elem = tag.split('>').next().unwrap_or(tag);
+            let needle = format!("{name}=\"");
+            let start = elem
+                .match_indices(&needle)
+                .find(|&(idx, _)| idx == 0 || elem.as_bytes()[idx - 1].is_ascii_whitespace())
+                .map(|(idx, _)| idx + needle.len())
+                .unwrap_or_else(|| panic!("missing {name} on {elem}"));
+            &elem[start..elem[start..].find('"').map_or(elem.len(), |i| start + i)]
+        }
+        let attr = |tag: &str, name: &str| -> f32 {
+            let val = attr_str(tag, name);
+            val.parse::<f32>().unwrap_or_else(|_| panic!("non-numeric {name}: {val}"))
+        };
+
+        let root = svg.split("<svg").nth(1).expect("dictate.svg must contain a root <svg> element");
+        assert_eq!(attr_str(root, "viewBox"), "0 0 20 20", "root SVG viewBox must be 0 0 20 20");
+
+        let rect = svg.split("<rect").nth(1).expect("dictate.svg must contain a <rect> capsule");
+        let cap_x = attr(rect, "x");
+        let cap_y = attr(rect, "y");
+        let width = attr(rect, "width");
+        let height = attr(rect, "height");
+        let rx = attr(rect, "rx");
+        let cap_stroke = attr(rect, "stroke-width");
+        let cradle = svg.split("<path").nth(1).expect("dictate.svg must contain a cradle <path>");
+        let cradle_stroke = attr(cradle, "stroke-width");
+        let half_strokes = (cap_stroke + cradle_stroke) / 2.0;
+
+        assert!(rx >= width / 2.0, "capsule corner radius ({rx}) must be at least half the width ({width})");
+        assert!(cap_y + height < 15.0, "capsule bottom ({}) must stay clear of the cradle bottom (15.0)", cap_y + height);
+        assert!(cap_x > 5.0 && cap_x + width < 15.0, "capsule x-span ({}..{}) must stay inside the cradle arms (5..15)", cap_x, cap_x + width);
+
+        fn dist_point_to_seg(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+            let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+            let len_sq = vx * vx + vy * vy;
+            let t = if len_sq > 0.0 { (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+            let (dx, dy) = (p.0 - (a.0 + t * vx), p.1 - (a.1 + t * vy));
+            (dx * dx + dy * dy).sqrt()
+        }
+        let cradle_segs = [((5.0_f32, 9.5_f32), (5.0, 11.0)), ((5.0, 11.0), (10.0, 15.0)), ((10.0, 15.0), (15.0, 11.0)), ((15.0, 11.0), (15.0, 9.5))];
+        let mut cap_points = vec![(cap_x, 9.5_f32), (cap_x + width, 9.5_f32), (cap_x + width / 2.0, cap_y + height)];
+        let (arc_cx, arc_cy, arc_r) = (cap_x + width / 2.0, cap_y + height - rx, rx);
+        for step in 0..=8 {
+            let angle = std::f32::consts::PI * (step as f32) / 8.0;
+            cap_points.push((arc_cx - arc_r * angle.cos(), arc_cy + arc_r * angle.sin()));
+        }
+        let min_clearance =
+            cap_points.iter().flat_map(|&p| cradle_segs.iter().map(move |&(a, b)| dist_point_to_seg(p, a, b))).fold(f32::INFINITY, f32::min);
+        assert!(min_clearance > half_strokes, "capsule outline clearance ({min_clearance:.2}) must exceed combined half-strokes ({half_strokes:.2})");
+
+        register();
+        let tokens = style::tokens(Mode::Light, Contrast::Standard);
+        let mut frames = Frames::new();
+        for pt in [16.0_f32, 19.0, 20.0, 22.0] {
+            let target = Rect::from_min_size(Pos2::ZERO, egui::vec2(pt, pt));
+            let icon = IconSpec::svg(IconId::new("dictate"));
+            let (shapes, _) = style::paint_frame(&mut frames, &tokens, craft::i18n::Direction::Ltr, craft::ui::style::Ink::OnPanel, |draw| {
+                draw.icon(target, &icon)
+            });
+            assert!(!shapes.is_empty(), "dictate icon must paint at {pt} pt");
+            let bounds = shapes.iter().map(|s| s.visual_bounding_rect()).fold(Rect::NOTHING, |acc, r| acc.union(r));
+            assert!(bounds.is_positive(), "dictate icon must have positive rendered bounds at {pt} pt, got {bounds:?}");
+            assert!(target.expand(1.0).contains_rect(bounds), "dictate icon at {pt} pt overflowed target {target:?}: {bounds:?}");
+            assert!(
+                bounds.width() >= pt * 0.5 && bounds.height() >= pt * 0.5 && bounds.width() <= 22.5 && bounds.height() <= 22.5,
+                "dictate icon rendered size at {pt} pt out of 16-22 pt bounds: {bounds:?}"
+            );
         }
     }
 }
