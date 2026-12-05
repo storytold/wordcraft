@@ -911,6 +911,16 @@ fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
     }
 }
 
+/// Remember the fill (or none) each restart cell gives its merge's continuation.
+fn note_restart_fills(merge_fill: &mut std::collections::HashMap<usize, Rgb>, cells: &[CellBox]) {
+    for c in cells.iter().filter(|c| c.vmerge == VMerge::Restart) {
+        match c.fill {
+            Some(f) => merge_fill.insert(c.g, f),
+            None => merge_fill.remove(&c.g),
+        };
+    }
+}
+
 struct TableRows<'a> {
     story: StoryRef,
     table: &'a Table,
@@ -953,6 +963,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
         if only.is_some_and(|(row, _)| row != ri) {
+            // The restart fills of earlier rows still shade the continuation of a merge.
+            note_restart_fills(&mut merge_fill, &cells);
             continue;
         }
         let rh = heights.get(ri).copied().unwrap_or(0.0);

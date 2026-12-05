@@ -249,16 +249,17 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
     // The page of the last body row placed, and the closing borders of its merges that run on
     // (drawn if the next row starts a new page).
-    let last_page = std::cell::Cell::new(0u32);
-    let page_from = std::cell::Cell::new(0usize);
+    let last_page = std::cell::Cell::new((0u32, usize::MAX));
+    // Where the items of this table's rows on the page and column start; none before a row is placed.
+    let page_from = std::cell::Cell::new(None::<usize>);
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
         let limit = pb.bottom.max(y + row.height);
         // A merged cell runs over the pages of its rows: on each its area is the rows there.
-        let starts_page = body && last_page.get() != pb.number;
+        let starts_page = body && last_page.get() != (pb.number, pb.col);
         if body {
-            last_page.set(pb.number);
+            last_page.set((pb.number, pb.col));
             *pending_end.borrow_mut() = row
                 .merge
                 .end
@@ -272,7 +273,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
         if let Some(pg) = pb.page() {
             if starts_page {
-                page_from.set(pg.items.len());
+                page_from.set(Some(pg.items.len()));
             }
             let top = if starts_page { row.merge.top.as_slice() } else { &[] };
             for it in row.items.iter().chain(top) {
@@ -296,7 +297,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let bottom = pb.y;
         if let Some(pg) = pb.page() {
             // The merged cells' areas end with the last row on the page.
-            for it in pg.items.iter_mut().skip(page_from.get()) {
+            for it in pg.items.iter_mut().skip(page_from.get().unwrap_or(usize::MAX)) {
                 if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = it
                     && rect.y < bottom
                     && rect.bottom() > bottom
@@ -306,6 +307,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
             pg.items.extend(end);
         }
+        page_from.set(None);
     };
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
