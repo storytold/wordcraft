@@ -29,6 +29,7 @@ struct StateKey {
 pub(crate) struct StateCache {
     key: StateKey,
     value: Arc<Value>,
+    named_east_asian: bool,
 }
 
 impl StateCache {
@@ -936,19 +937,26 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
 /// What the ribbon shows: the formatting at the selection (mixed values are null), cached per
 /// document revision, selection, pending caret state, column selection, and font generation.
 pub fn cached_state(s: &Session) -> Arc<Value> {
+    state_with_named_east_asian_font(s).0
+}
+
+/// The cached formatting state and whether its common East Asian family comes from a
+/// named face or a resolved theme slot, rather than solely from Latin fallbacks.
+pub fn state_with_named_east_asian_font(s: &Session) -> (Arc<Value>, bool) {
     let key = state_key(s);
     {
         let cache = s.format_state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cached) = cache.as_ref()
             && cached.key == key
         {
-            return Arc::clone(&cached.value);
+            return (Arc::clone(&cached.value), cached.named_east_asian);
         }
     }
-    let value = Arc::new(compute_state(s));
+    let (value, named_east_asian) = compute_state(s);
+    let value = Arc::new(value);
     let mut cache = s.format_state.lock().unwrap_or_else(PoisonError::into_inner);
-    *cache = Some(StateCache { key, value: Arc::clone(&value) });
-    value
+    *cache = Some(StateCache { key, value: Arc::clone(&value), named_east_asian });
+    (value, named_east_asian)
 }
 
 /// What the ribbon shows: the formatting at the selection (mixed values are null).
@@ -958,20 +966,29 @@ pub fn state(s: &Session) -> Value {
 
 /// The common East Asian family shown by the font controls. A theme slot without a face uses
 /// the run's ordinary font, as layout does. Resolve each theme slot once per selection.
-fn selection_east_asian_font<'a>(doc: &'a Document, runs: &'a [ResolvedChar]) -> Option<&'a str> {
+fn selection_east_asian_font<'a>(doc: &'a Document, runs: &'a [ResolvedChar]) -> (Option<&'a str>, bool) {
     let mut themes = HashMap::new();
     let mut fonts = runs.iter().map(|run| match run.font_ea_theme {
         Some(slot) => {
             let face = *themes.entry(slot).or_insert_with(|| wordcraft_layout::para::east_asian_font(doc, run));
-            Some(face.unwrap_or(&run.font))
+            (Some(face.unwrap_or(&run.font)), face.is_some())
         }
-        None => run.font_ea.as_deref(),
+        None => {
+            let face = run.font_ea.as_deref();
+            (face, face.is_some_and(|name| !name.trim().is_empty()))
+        }
     });
-    let first = fonts.next().flatten()?;
-    fonts.all(|font| font == Some(first)).then_some(first)
+    let Some((Some(first), mut named)) = fonts.next() else { return (None, false) };
+    for (font, from_named_face) in fonts {
+        if font != Some(first) {
+            return (None, false);
+        }
+        named |= from_named_face;
+    }
+    (Some(first), named)
 }
 
-fn compute_state(s: &Session) -> Value {
+fn compute_state(s: &Session) -> (Value, bool) {
     let all = resolved(s);
     let first = all.first().cloned();
     let same = |f: &dyn Fn(&ResolvedChar) -> Value| -> Value {
@@ -988,10 +1005,11 @@ fn compute_state(s: &Session) -> Value {
     // characters the substitute lacks. `font.missing` lists every face the shown text is drawn
     // in, fallback faces too, and which fonts change the layout.
     let shown_as = font.as_str().and_then(|f| crate::cmd::font::shown_as(&s.doc, f));
-    json!({
+    let (font_ea, named_east_asian) = selection_east_asian_font(&s.doc, &all);
+    let state = json!({
         "font": font,
         "fontShownAs": shown_as,
-        "fontEastAsia": selection_east_asian_font(&s.doc, &all),
+        "fontEastAsia": font_ea,
         "size": same(&|r| json!(r.size)),
         "bold": all.iter().all(shown_bold),
         "italic": all.iter().all(shown_italic),
@@ -1016,7 +1034,8 @@ fn compute_state(s: &Session) -> Value {
         // The proofing language (a BCP 47 tag; null when mixed or unset) and "Do not check".
         "lang": same(&|r| json!(r.lang)),
         "noProof": all.iter().all(|r| r.no_proof),
-    })
+    });
+    (state, named_east_asian)
 }
 
 /// The selection's uniform highlight colour (`Some(None)` when uniformly unhighlighted), or `None`

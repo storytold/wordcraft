@@ -764,6 +764,61 @@ fn paragraph_dialog_changes_direction() {
 // ---------------------------------------------------------------- Font
 
 #[test]
+fn font_dialog_shows_asian_picker_for_a_named_face_text_or_locale_but_not_a_latin_fallback() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::ThemeFont;
+    use wordcraft_doc::{Path, StoryRef};
+
+    let en = crate::i18n::Lang::EN;
+    let ja = crate::i18n::fixture_lang("ja", "\tFont\tFont\n");
+    assert_eq!(ja.code(), "ja");
+    let latin = "Source Sans 3";
+    for (text, lang, theme, expect_asian) in
+        [("Example", en, true, false), ("Example", en, false, true), ("Example 日本", en, true, true), ("Example", ja, true, true)]
+    {
+        let mut app = app_with(text);
+        let doc = &mut app.session.doc;
+        let defaults = &mut Arc::make_mut(&mut doc.styles).default_chr;
+        defaults.font = Some(latin.into());
+        defaults.font_ea = Some("SimSun".into());
+        let para = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        para.format(0, para.len(), &|props| {
+            if theme {
+                props.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+            } else {
+                props.font_ea = Some(latin.into());
+            }
+        })
+        .unwrap();
+        app.session.touch();
+        app.run("select.all", json!({})).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        let before = h.state_mut().session.run("format.state", &json!({})).unwrap();
+        assert_eq!(before["fontEastAsia"], latin, "both cases report the same displayed family");
+
+        let previous = crate::i18n::current();
+        crate::i18n::apply_language(lang);
+        let opened = super::open(h.state_mut(), "font", &json!({}));
+        crate::i18n::apply_language(previous);
+        let id = opened.expect("Font dialog opened");
+        h.run_steps(2);
+        assert_eq!(fields_of(h.state(), "font")["asian"], expect_asian, "{text} in {}", lang.code());
+        let visible = |label| h.query_all_by_label(label).any(|node| !node.accesskit_node().is_hidden());
+        assert_eq!(visible("Asian text font:"), expect_asian);
+        assert_eq!(visible("Latin text font:"), expect_asian);
+        assert_eq!(visible("Font:"), !expect_asian);
+        let props = char_props_at_start(h.state());
+        let undo = h.state().session.undo_depth();
+        confirm(&mut h, id);
+        assert_eq!(h.state().session.undo_depth(), undo);
+        let after = char_props_at_start(h.state());
+        assert_eq!((after.font_ea_theme, after.font_ea), (props.font_ea_theme, props.font_ea));
+        assert_eq!(h.state_mut().session.run("format.state", &json!({})).unwrap(), before);
+    }
+}
+
+#[test]
 fn font_dialog_shows_the_east_asian_theme_face_and_only_replaces_it_when_edited() {
     use std::sync::Arc;
     use wordcraft_doc::props::ThemeFont;
