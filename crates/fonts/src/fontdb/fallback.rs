@@ -1,7 +1,7 @@
 use super::face::{FALLBACK_FAMILY, FontFace};
 use super::fallback_data::{
     BALLOT_BOXES, DiagramFallbackKey, FALLBACK_CACHE_MAX, RTL_FALLBACKS, RUN_FALLBACK_CACHE_CHARS, RUN_FALLBACK_CACHE_MAX, arabic_block,
-    fallback_order,
+    fallback_order, is_serif_family, rtl_fallback_rank,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::fallback_data::{CoverageIndex, IndexedFile, SYS_MISSES_MAX, SYSTEM_FALLBACKS, file_stamp, ranges_hold, read_fallback_file};
@@ -159,16 +159,17 @@ impl FontDb {
     /// The best loaded face covering `c`, and the number of loaded faces it was chosen from.
     fn loaded_fallback(&self, c: char, exclude: u32) -> (Option<Arc<FontFace>>, usize) {
         let faces = self.read_faces();
+        let prefer_serif = faces.iter().find(|f| f.id == exclude).is_some_and(|f| is_serif_family(&f.family));
         let mut order: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.id != exclude).collect();
         // Right-to-left letters prefer a font made for the script, so a word isn't split across
         // fonts (that breaks Arabic joining). Emoji prefer a colour emoji font.
         let rank = |f: &FontFace| {
             if crate::is_rtl(c) || arabic_block(c) {
-                RTL_FALLBACKS.iter().position(|n| f.family.eq_ignore_ascii_case(n)).unwrap_or(RTL_FALLBACKS.len())
+                rtl_fallback_rank(&f.family, prefer_serif)
             } else if crate::is_emoji(c) {
-                crate::fallback_rank(c, &f.family)
+                (crate::fallback_rank(c, &f.family), 0)
             } else {
-                0
+                (0, 0)
             }
         };
         // Complex scripts (Myanmar, Khmer, Indic…): a font with OpenType layout tables, preferring
@@ -416,9 +417,7 @@ impl FontDb {
         let rtl = chars.iter().any(|c| crate::is_rtl(*c) || arabic_block(*c));
         let complex = chars.iter().copied().find(|c| crate::needs_layout_tables(*c));
         let mut candidates: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.id != exclude && chars.iter().all(|c| f.covers(*c))).collect();
-        let rank = |f: &FontFace| {
-            if rtl { RTL_FALLBACKS.iter().position(|n| f.family.eq_ignore_ascii_case(n)).unwrap_or(RTL_FALLBACKS.len()) } else { 0 }
-        };
+        let rank = |f: &FontFace| if rtl { rtl_fallback_rank(&f.family, prefer_serif) } else { (0, 0) };
         let shaping = |f: &FontFace| match complex {
             Some(c) => (!f.has_layout_tables(), crate::fallback_rank(c, &f.family)),
             None => (false, 0),
