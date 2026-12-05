@@ -1173,6 +1173,71 @@ fn page_setup_refuses_margins_that_dont_fit_and_applies_smaller_ones_first() {
     assert_eq!((s.page_w.round(), s.page_h.round(), s.margin_left.round(), s.margin_top.round()), (100.0, 500.0, 18.0, 18.0));
 }
 
+/// #9412: the final fit uses the submitted gutter. When the paper also shrinks,
+/// the size-first check still uses the gutter already in the document.
+#[test]
+fn page_setup_accepts_a_reduced_gutter_and_refuses_an_invalid_increase() {
+    let section = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    for width in [595.0, 700.0] {
+        let mut app = app_with("Page");
+        let s = &mut app.session.doc.last_section;
+        (s.page_w, s.page_h, s.landscape) = (width, 420.0, true);
+        (s.margin_top, s.margin_bottom, s.margin_left, s.margin_right, s.gutter) = (50.0, 50.0, 230.0, 230.0, 120.0);
+        let mut h = app_harness(app);
+        let before = section(&h);
+        let undo = h.state().session.undo_depth();
+
+        page_setup(&mut h, |setup| {
+            set_paper(setup, (595.0, 420.0));
+            setup.gutter = 20.0;
+        });
+        assert!(!is_open(h.state(), "pageSetup"), "width {width}: the submitted margins fit");
+        let after = section(&h);
+        assert_eq!((after.page_w, after.page_h, after.landscape), (595.0, 420.0, true));
+        assert_eq!((after.margin_left, after.margin_right, after.gutter), (230.0, 230.0, 20.0));
+        assert_eq!(h.state().session.undo_depth(), undo + 1, "the accepted change is one step");
+
+        let id = open_named(&mut h, "pageSetup", json!({}));
+        h.state_mut().dialog_host.get_mut_by_id::<PageSetupHost>(id).unwrap().setup.gutter = 120.0;
+        h.run_steps(2);
+        confirm(&mut h, id);
+        assert!(is_open(h.state(), "pageSetup"));
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))));
+        assert_eq!((section(&h), h.state().session.undo_depth()), (after, undo + 1), "the refused change leaves no step");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.cancel_by_id(&ctx, id);
+        h.run_steps(2);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(section(&h), before, "one undo restores the whole section");
+    }
+}
+
+#[test]
+fn page_setup_leaves_the_gutter_unchanged_until_the_final_margins() {
+    let mut app = app_with("Page");
+    let s = &mut app.session.doc.last_section;
+    (s.page_w, s.page_h) = (500.0, 900.0);
+    (s.margin_top, s.margin_bottom, s.margin_left, s.margin_right, s.gutter) = (400.0, 400.0, 50.0, 50.0, 20.0);
+    let mut h = app_harness(app);
+    let before = wordcraft_engine::cmd::page::sect(&h.state().session);
+    let undo = h.state().session.undo_depth();
+    page_setup(&mut h, |setup| {
+        set_paper(setup, (700.0, 800.0));
+        set_margins(setup, (200.0, 200.0, 220.0, 220.0));
+        setup.gutter = 100.0;
+    });
+    // Old margins do not fit the new height, and the new margins plus gutter
+    // do not fit the old width. Only the intermediate zero margins fit both.
+    assert!(!is_open(h.state(), "pageSetup"));
+    let after = wordcraft_engine::cmd::page::sect(&h.state().session);
+    assert_eq!((after.page_w, after.page_h, after.gutter), (700.0, 800.0, 100.0));
+    assert_eq!((after.margin_top, after.margin_bottom, after.margin_left, after.margin_right), (200.0, 200.0, 220.0, 220.0));
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(wordcraft_engine::cmd::page::sect(&h.state().session), before);
+}
+
 /// #7108: an exact (negative) top or bottom margin Page Setup's OK didn't change stays exact
 /// when another side changes, as with the ruler and `layout.margins`; one changed in the
 /// dialog takes the value shown.
