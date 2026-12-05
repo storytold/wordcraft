@@ -1827,6 +1827,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
         "link",
         "pasteSpecial",
         "watermark",
+        "greetingLine",
         "renameDocument",
         "zoom",
         "noteOptions",
@@ -2653,4 +2654,24 @@ fn manage_styles_opens_on_caret_style() {
 
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
+}
+
+/// Mailings › Greeting Line asks how to greet: the salutation, name format and punctuation picked shape each
+/// recipient's greeting.
+#[test]
+fn the_greeting_line_button_asks_how_to_greet() {
+    let mut app = app_with("");
+    app.run("mailings.recipients", json!({"csv": "Title,First Name,Last Name\nDr.,Ada,Lovelace"})).unwrap();
+    assert_eq!(app.run("mailings.greetingLine", json!({})).unwrap(), json!({"pending": "greetingLine"}));
+    let mut h = app_harness(app);
+    h.run_steps(4);
+    assert!(is_open(h.state(), "greetingLine"));
+    set_text_field(&mut h, "Salutation", "Hello");
+    h.get_by_label("Title and last name (Ms. Lee)").click();
+    h.get_by_label("Colon").click();
+    h.run_steps(2);
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "greetingLine"));
+    h.state_mut().run("mailings.preview", json!({"value": true})).unwrap();
+    assert_eq!(body_of(h.state()).trim(), "Hello Dr. Lovelace:");
 }

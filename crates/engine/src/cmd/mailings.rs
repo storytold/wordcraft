@@ -130,9 +130,12 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("mailings.addressBlock", "Address Block", "Mailings › Write & Insert Fields", |s, _| {
             insert_field(s, "ADDRESSBLOCK", "«AddressBlock»")
         }),
-        CommandSpec::new("mailings.greetingLine", "Greeting Line", "Mailings › Write & Insert Fields", |s, _| {
-            insert_field(s, "GREETINGLINE", "«GreetingLine»")
-        }),
+        CommandSpec::new("mailings.greetingLine", "Greeting Line", "Mailings › Write & Insert Fields", |s, v| {
+            insert_field(s, &greeting_instr(v)?, "«GreetingLine»")
+        })
+        .params(
+            r#"{"salutation"?: string (e.g. "Dear"; "" for none), "name"?: "first" | "full" | "titleLast" | "titleFull", "punctuation"?: string (e.g. ","), "fallback"?: string (the line for a record without a name)} (no settings: Dear and the full name, as before)"#,
+        ),
         CommandSpec::new("mailings.rules", "Rules", "Mailings › Write & Insert Fields", |s, v| {
             let rule = p::str(v, "rule").unwrap_or("NEXT").to_ascii_uppercase();
             let instr = match rule.as_str() {
@@ -227,6 +230,34 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"text"?: string, "product"?: "letter-3x10|letter-2x10|letter-2x7|letter-2x5|letter-4x20|a4-3x7|a4-2x7|a4-3x8|a4-2x4", "rows"?: n, "cols"?: n, "fromRecipients"?: bool (one label per selected recipient, continuing across sheets), "single"?: {"row": n, "col": n}}"#,
         ),
     ]
+}
+
+/// The GREETINGLINE instruction for `mailings.greetingLine`'s settings: with none, the bare field (Dear and the full
+/// name); otherwise Word's `\f` format (a `<<…>>` group per part, shown only when its part has a value) and `\e`
+/// text for a record without a name, as ECMA-376 describes the field.
+fn greeting_instr(v: &Value) -> Result<String, CmdError> {
+    if v.as_object().is_none_or(|o| o.is_empty()) {
+        return Ok("GREETINGLINE".into());
+    }
+    let name = match p::str(v, "name").unwrap_or("full") {
+        "first" => "<<_FIRST0_>>",
+        "full" => "<<_FIRST0_>><< _LAST0_>>",
+        "titleLast" => "<<_TITLE0_ >><<_LAST0_>>",
+        "titleFull" => "<<_TITLE0_ >><<_FIRST0_ >><<_LAST0_>>",
+        other => return Err(CmdError::Params(format!("unknown name format `{other}` (first, full, titleLast or titleFull)"))),
+    };
+    let salutation = p::str(v, "salutation").unwrap_or("Dear").trim();
+    let punctuation = p::str(v, "punctuation").unwrap_or(",");
+    let fallback = p::str(v, "fallback").unwrap_or("Dear Sir or Madam,");
+    // A `<<` or `>>` in typed text would end its group early.
+    for text in [salutation, punctuation, fallback] {
+        if text.contains("<<") || text.contains(">>") {
+            return Err(CmdError::Params("greeting text can't contain << or >>".into()));
+        }
+    }
+    let before = if salutation.is_empty() { String::new() } else { format!("<<_BEFORE_ {salutation} >>") };
+    let after = if punctuation.is_empty() { String::new() } else { format!("<<_AFTER_ {punctuation}>>") };
+    Ok(format!("GREETINGLINE \\f {} \\e {}", quoted(&format!("{before}{name}{after}")), quoted(fallback)))
 }
 
 fn insert_field(s: &mut Session, instr: &str, placeholder: &str) -> CmdResult {
