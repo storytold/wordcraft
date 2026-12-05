@@ -50,6 +50,9 @@ pub(crate) struct Ctx<'a> {
     /// How many turned cells' draft layouts (rows with no height, laid out again at the row's
     /// height) are under way around the current point: tables in them skip their second pass.
     pub(crate) turned_draft: u32,
+    /// How many turned cells are being laid out again for their row's height around the current
+    /// point: turned cells holding tables in rows that may grow are drafted first inside them.
+    pub(crate) turned_relay: u32,
     /// Whether body text (or its notes) laid out so far shows a page total (`NUMPAGES`,
     /// `SECTIONPAGES`), which is only known once the whole body is paginated.
     pub(crate) uses_totals: bool,
@@ -630,6 +633,7 @@ mod tests {
             turned_cell: None,
             turned_depth: 0,
             turned_draft: 0,
+            turned_relay: 0,
             uses_totals: false,
             track_totals: false,
             pct_base: None,

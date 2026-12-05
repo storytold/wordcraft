@@ -3898,6 +3898,38 @@ fn turned_text_never_makes_a_row_taller() {
     assert!(cell(&lay(&d)).0 < 72.0 + 2.0);
 }
 
+/// Turned cells nested in one another in at-least rows that their upright cells make taller are
+/// laid out a bounded number of times, not doubling with each level: each level's first layout,
+/// at the minimum, was laid out again in full at the row's height, and so on down (8 levels
+/// took 510 layouts).
+#[test]
+fn nested_turned_cells_in_growing_at_least_rows_do_not_double_per_level() {
+    let levels = 8;
+    let mut inner: Option<Table> = None;
+    for _ in 0..levels {
+        let mut t = Table::new(1, 2, 300.0);
+        let mut blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&"word ".repeat(20), Default::default()))];
+        if let Some(i) = inner.take() {
+            blocks.insert(0, wordcraft_doc::Block::Table(i).into());
+        }
+        t.rows[0].cells[1].blocks = blocks;
+        t.rows[0].cells[1].props.text_direction = TextDirection::Down;
+        // Upright lines past the minimum: the row grows.
+        t.rows[0].cells[0].blocks =
+            (0..8).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("line {i}"), Default::default()))).collect();
+        t.rows[0].props.height = Some(36.0);
+        t.rows[0].props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+        inner = Some(t);
+    }
+    let mut d = Document::from_text("before\nafter");
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(inner.unwrap())).unwrap();
+    crate::table::TURNED_LAYOUTS.with(|n| n.set(0));
+    let l = lay(&d);
+    let n = crate::table::TURNED_LAYOUTS.with(std::cell::Cell::get);
+    assert!(!l.pages.is_empty());
+    assert!(n <= 4 * levels * levels, "turned cells laid out {n} times");
+}
+
 /// Turned cells in at-least rows nested in one another are laid out a bounded number of times
 /// (an earlier search for each one's line length multiplied the layouts per level, so a few
 /// nested levels took millions of layouts and opening the file hung).

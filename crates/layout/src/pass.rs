@@ -86,6 +86,7 @@ fn new_ctx<'a>(
         turned_cell: None,
         turned_depth: 0,
         turned_draft: 0,
+        turned_relay: 0,
         counters: Counters::default(),
         fields: FieldCtx {
             page: 1,

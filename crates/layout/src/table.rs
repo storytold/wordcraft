@@ -130,8 +130,8 @@ fn valign_offset(valign: VAlign, cw: f32, across: f32) -> f32 {
 /// once: the outer cell's own layouts lay it out again, and retrying at every level would
 /// multiply the layouts with each level of nesting. So is a draft (its row has no height): it is
 /// laid out again at the row's height. With the layout comes, when objects in it keep its text
-/// clear, the offset its lines were laid out at: they are placed there, clear of the objects,
-/// even when their alignment would move them on again.
+/// clear and it was aligned, the offset its lines were laid out at: they are placed there, clear
+/// of the objects, even when their alignment would move them on again.
 fn turned_box_aligned(
     ctx: &mut Ctx,
     (turn, cw, len): (TextDirection, f32, f32),
@@ -156,7 +156,8 @@ fn turned_box_aligned(
         (ctx.counters, ctx.eq_count) = (snap.0.clone(), snap.1);
         b = lay(ctx, TurnedCell::new(turn, cw, len, off));
     }
-    let at = wraps(&b).then_some(off);
+    // Laid out once (see above), its lines go where their alignment puts them, as before.
+    let at = (retries > 0 && wraps(&b)).then_some(off);
     (b, at)
 }
 
@@ -222,8 +223,8 @@ thread_local! {
 
 struct Turned {
     turn: TextDirection,
-    /// Line length it was laid out with, whether that layout was a draft (its row has no
-    /// height), and how far its lines reach across the cell.
+    /// Line length it was laid out with, whether that layout was a draft (laid out again in any
+    /// case: its row has no height, say), and how far its lines reach across the cell.
     len: f32,
     draft: bool,
     across: f32,
@@ -921,8 +922,12 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 };
                 // A row with no height: this layout is a draft, always laid out again in the second
                 // pass, so tables in it leave out their own second pass (with each level of
-                // nesting it would double the layouts).
-                let draft = set.is_none();
+                // nesting it would double the layouts). So is one holding a table, in a row that
+                // may still grow past its minimum, inside a turned cell laid out again for its own
+                // grown row: laid out in full here and again for its own row, each level would
+                // double the layouts of the levels inside it.
+                let exact = matches!((row.props.height, row.props.height_rule), (Some(h), HeightRule::Exact) if h > 0.0);
+                let draft = set.is_none() || (ctx.turned_relay > 0 && !exact && cell.blocks.iter().any(|b| matches!(**b, Block::Table(_))));
                 let len = set.unwrap_or(4.0);
                 let valign = cell.props.valign.or_else(|| look.and_then(|l| l.v_align)).unwrap_or_default();
                 ctx.turned_draft += u32::from(draft);
@@ -933,7 +938,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let across = height.max(floats_bottom);
                 // A row with no height is at least one of its lines thick (Word for Windows: a row
                 // of turned cells with nothing upright is as tall as one line of their text).
-                let least = if draft { first_line_height(&items, story) } else { 0.0 };
+                let least = if set.is_none() { first_line_height(&items, story) } else { 0.0 };
                 turned = Some(Turned { turn, len, draft, across, at, least, snap, region, ci, top: margins[0] + band_t });
                 (items, least)
             } else {
@@ -1165,9 +1170,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     let cw = (c.w - m[1] - m[3]).max(4.0);
                     let off = valign_offset(c.valign, cw, tn.across);
                     let b;
+                    ctx.turned_relay += 1;
                     (b, at) = turned_box_aligned(ctx, (tn.turn, cw, len), c.valign, off, &tn.snap, |ctx, tc| {
                         turned_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth), tc)
                     });
+                    ctx.turned_relay -= 1;
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
                     (ctx.counters, ctx.eq_count) = now;
                 }
