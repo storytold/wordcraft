@@ -263,7 +263,9 @@ fn the_typed_list_shows_on_the_frame_of_the_keystroke() {
         "missing-font advice should wait until the pointer rests on the warning mark"
     );
     h.event(egui::Event::PointerMoved(warning_pos));
-    let delay_frames = (tooltip::DELAY / 0.25).ceil() as usize + 3;
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "harness step_dt must be positive, got {step_dt}");
+    let delay_frames = (tooltip::DELAY / step_dt).ceil() as usize + 3;
     h.run_steps(delay_frames);
     assert!(
         h.query_by_label(expected_note.as_str()).is_some(),
