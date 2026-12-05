@@ -120,6 +120,35 @@ pub(super) fn edit_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
     Ok(json!({"story": id}))
 }
 
+/// Remove the first-page variant while it is being edited, keeping the other page variants.
+pub(super) fn remove_first_hf(s: &mut Session, header: bool) -> Result<bool, CmdError> {
+    let StoryRef::Part(story) = s.sel.focus.story else { return Ok(false) };
+    let page = s.page_hint;
+    let layout = s.layout();
+    let Some(page) = layout.pages.get(page) else { return Ok(false) };
+    let shown = if header { page.header_story } else { page.footer_story };
+    if page.hf_slot != wordcraft_layout::HfSlot::First || shown != Some(story) {
+        return Ok(false);
+    }
+    let index = page.section;
+    let sections = s.doc.sections();
+    let Some(&(end, _)) = sections.get(index) else { return Ok(false) };
+    let last = index + 1 == sections.len();
+    let inherits_first = sections[..index].iter().any(|(_, sec)| if header { sec.headers.first.is_some() } else { sec.footers.first.is_some() });
+    // An absent slot would show the previous section's first-page story again.
+    let replacement = if inherits_first {
+        let (kind, style) = if header { (PartKind::Header, "Header") } else { (PartKind::Footer, "Footer") };
+        Some(s.doc.try_add_part(kind, vec![para_block(Paragraph::new().styled(style))])?)
+    } else {
+        None
+    };
+    let section = if last { &mut s.doc.last_section } else { s.doc.section_mut(end) };
+    let set = if header { &mut section.headers } else { &mut section.footers };
+    set.first = replacement;
+    s.sel = s.hf_return.take().unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
+    Ok(true)
+}
+
 /// The header (or footer) page `page` shows, if any; an error for a page that isn't there.
 fn shown_hf(s: &mut Session, page: usize, header: bool) -> Result<Option<u32>, CmdError> {
     let layout = s.layout();

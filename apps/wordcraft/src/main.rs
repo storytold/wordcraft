@@ -67,8 +67,8 @@ struct App {
     settings: SharedSettings<Prefs>,
     /// The print spool, a handle on the one in the app's services: jobs being sent finish first.
     spool: Spool,
-    /// The control server, when `--control` started one; it removes the token file it made.
-    control: Option<control_server::Control>,
+    /// The token file `--control` wrote, removed at exit; its server runs in the agent link.
+    control: Option<control_server::TokenFile>,
     /// The app binary's last step as the app leaves, run once at the end of `finish` (a Nightly
     /// quit ends the process inside AppKit's terminate, after eframe's `on_exit`).
     exit: Option<Box<dyn FnOnce()>>,
@@ -118,8 +118,8 @@ impl App {
         if let Err(e) = self.settings.lock().flush() {
             log::warn!("preferences: {e}");
         }
-        if let Some(control) = self.control.take() {
-            control.shut_down();
+        if let Some(file) = self.control.take() {
+            file.remove();
         }
         if !launch_profile::current().is_nightly() {
             self.app.start_pending_update();
@@ -858,13 +858,41 @@ fn main() -> eframe::Result {
                 log::warn!("local recovery unavailable: {e}");
             }
         }
+        // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
+        // names WordCraft, the agent link serves them and publishes where, so `wordcraft-cli mcp`
+        // finds the window. `--control` runs its own server for the whole run instead. Allow
+        // Agent Control off (File › Options › Agents) refuses both. A Nightly window serves none.
         let mut control_server = None;
-        if !nightly
-            && let Some(port) = control.port
-            && let Some((rx, started)) = control_server::start(&control, port, WindowHost::of(&ctx), wordcraft_control_key::settings_dir().as_deref())
-        {
-            app = app.with_control(ControlChannel::new(rx));
-            control_server = Some(started);
+        if !nightly {
+            let settings_dir = wordcraft_control_key::settings_dir();
+            // A file a crashed launch left behind names a port nothing serves; before this
+            // launch's own listener, so it doesn't keep it.
+            if let Some(dir) = &settings_dir {
+                craft::automation::agents::remove_stale_connection(dir);
+            }
+            let allow = settings.lock().get().integrations.allow_agent_control;
+            let launched = match control.port {
+                Some(port) if !allow => {
+                    complain(format_args!("File › Options › Agents › Allow Agent Control is off: not listening on port {port}"));
+                    None
+                }
+                Some(port) => control_server::start(&control, port, WindowHost::of(&ctx), settings_dir.as_deref()),
+                None => None,
+            };
+            let link = match launched {
+                Some((rx, started)) => {
+                    app = app.with_control(ControlChannel::new(rx));
+                    let (listening, token_file) = started.split();
+                    control_server = Some(token_file);
+                    craft::automation::agents::AgentLink::from_launch(listening)
+                }
+                None => craft::automation::agents::AgentLink::new(settings_dir, format!("WordCraft {}", env!("CARGO_PKG_VERSION"))),
+            };
+            let switch = craft::automation::agents::AgentSwitch::watch(wordcraft_ui_egui::agents::LAUNCHER_APP_ID, {
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+            app = app.with_agents(wordcraft_ui_egui::agents::Agents::new(link, switch));
         }
         // Nothing to open (no files, no sample, no control channel driving the editor): start
         // on File › Home, as Word does (#766), unless the Start screen option is off. Files

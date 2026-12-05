@@ -36,6 +36,7 @@ craft = { workspace = true, features = [
     "ui-app",
     "dialogs",
     "automation",
+    "automation-agents",
     "gpu-startup",
     "print",
     "settings",

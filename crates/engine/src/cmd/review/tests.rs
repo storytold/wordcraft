@@ -566,6 +566,73 @@ fn horizontal_arrows_distinguish_hidden_deletions_from_hidden_move_sources() {
     }
 }
 
+#[test]
+fn word_moves_follow_layout_visibility_for_balloons_and_hidden_marks() {
+    use wordcraft_doc::{Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let mut s = Session::new(Document::from_text("one del two"));
+    let id = s.run("insert.header", &json!({"text": "one del two"})).unwrap()["story"].as_u64().unwrap() as u32;
+    let header = StoryRef::Part(id);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    let del_start = "one ".len();
+    let two_start = "one del ".len();
+    for story in [StoryRef::Body, header] {
+        s.run("select.range", &json!({"anchor": Pos::new(story, Path::top(0), del_start), "focus": Pos::new(story, Path::top(0), two_start)}))
+            .unwrap();
+        s.run("text.delete", &json!({})).unwrap();
+    }
+
+    s.run("review.trackingOptions", &json!({"balloons": "revisions"})).unwrap();
+    assert!(s.revisions_in_balloons());
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("caret.wordRight", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos::body(0, two_start), "Body in balloons skips deleted word on Ctrl+Right");
+    s.run("caret.wordLeft", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Body in balloons skips deleted word on Ctrl+Left");
+
+    s.run("caret.set", &json!({"pos": Pos::new(header, Path::top(0), 0)})).unwrap();
+    s.run("caret.wordRight", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos::new(header, Path::top(0), del_start), "Header inline keeps deleted word stop on Ctrl+Right");
+
+    s.run("view.commentsPane", &json!({"value": true})).unwrap();
+    assert!(!s.revisions_in_balloons());
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("caret.wordRight", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos::body(0, del_start), "Body stops at deleted word once revisions move inline");
+
+    let mut doc = Document::from_text("one del mov two");
+    let deletion = Revision::new(RevisionKind::Delete, "Author", "");
+    let source = Revision { move_name: Some("Move1".into()), ..deletion.clone() };
+    let destination = Revision { kind: RevisionKind::Insert, ..source.clone() };
+    doc.revisions.extend([deletion, source, destination]);
+    let mov_start = "one del ".len();
+    let end_two_start = "one del mov ".len();
+    doc.format_range(&Pos::body(0, del_start), &Pos::body(0, mov_start), &|c| c.del = Some(0)).unwrap();
+    doc.format_range(&Pos::body(0, mov_start), &Pos::body(0, end_two_start), &|c| c.del = Some(1)).unwrap();
+    doc.format_range(&Pos::body(0, end_two_start), &Pos::body(0, "one del mov two".len()), &|c| c.ins = Some(2)).unwrap();
+    let mut s = Session::new(doc);
+
+    for (delete_mark, move_from_mark, right_from, right_to, left_to) in [
+        ("strikethrough", "strikethrough", del_start, mov_start, mov_start),
+        ("hidden", "strikethrough", 0, mov_start, mov_start),
+        ("strikethrough", "hidden", del_start, end_two_start, del_start),
+        ("hidden", "hidden", 0, end_two_start, 0),
+    ] {
+        s.run("review.trackingOptions", &json!({"balloons": "inline", "deleteMark": delete_mark, "moveFromMark": move_from_mark})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(0, right_from)})).unwrap();
+        s.run("caret.wordRight", &json!({})).unwrap();
+        assert_eq!(s.sel.focus, Pos::body(0, right_to), "Ctrl+Right ({delete_mark}, {move_from_mark})");
+        s.run("caret.set", &json!({"pos": Pos::body(0, end_two_start)})).unwrap();
+        s.run("caret.wordLeft", &json!({})).unwrap();
+        assert_eq!(s.sel.focus, Pos::body(0, left_to), "Ctrl+Left ({delete_mark}, {move_from_mark})");
+    }
+    s.run("review.trackingOptions", &json!({"balloons": "inline", "deleteMark": "hidden", "moveFromMark": "strikethrough"})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos::body(0, mov_start)})).unwrap();
+    s.run("caret.wordLeft", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, Pos::body(0, 0), "Ctrl+Left from mov skips hidden del");
+}
+
 fn body_para(s: &Session) -> &wordcraft_doc::Paragraph {
     s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap()
 }

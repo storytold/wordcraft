@@ -1,4 +1,4 @@
-use super::select::{edit_obj, is_shape_or_canvas, obj_size, selected, target_objects, with_obj};
+use super::select::{edit_obj, is_shape_or_canvas, obj_size, select_object, selected, target_objects, with_obj};
 use super::{CmdError, CmdResult, InlineObject, Pos, Rgb, Session, Value, Wrap, json, p};
 use wordcraft_doc::picfx::PicFx;
 
@@ -184,6 +184,30 @@ pub fn fit_size(w: f32, h: f32, keep: bool) -> (f32, f32) {
         }
     }
     (side(w), side(h))
+}
+
+/// Runs a one-picture command on each selected picture in turn (several selected with Shift or
+/// Ctrl+click, #8832), one undo step. The selection is as it was afterwards.
+pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdResult) -> CmdResult {
+    let picks = target_objects(s, |o| matches!(o, InlineObject::Image { .. }));
+    if picks.len() < 2 {
+        return run(s);
+    }
+    let (sel, also) = (s.sel.clone(), s.also_selected.clone());
+    // The failed command's rollback restores the document but not these maps: put them back too.
+    let (originals, looks) = (s.originals.clone(), s.picture_looks.clone());
+    let mut out = Ok(Value::Null);
+    for (pos, _) in &picks {
+        select_object(s, pos);
+        s.also_selected.clear();
+        out = run(s);
+        if out.is_err() {
+            (s.originals, s.picture_looks) = (originals, looks);
+            break;
+        }
+    }
+    (s.sel, s.also_selected) = (sel, also);
+    out
 }
 
 /// Apply an image operation to the selected picture's bitmap (stored as a new PNG).

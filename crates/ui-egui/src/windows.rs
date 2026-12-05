@@ -254,11 +254,18 @@ impl WordApp {
 
     /// Quit the app (the app menu's Quit): ask about every document with unsaved work, each in
     /// its window, as [`WordApp::close_requested`] does. True when the app may quit now; the
-    /// host closes it once `quit_requested` is set.
+    /// host closes it once `quit_requested` is set. The text typed in a focused field commits
+    /// only on that close, so a quit that found nothing unsaved checks once more there and asks
+    /// then if the text left something unsaved: a true answer can still turn into a prompt.
     pub fn quit(&mut self) -> bool {
+        // A quit already pending: leave `quit_recheck` for the host's close, which a second quit must not use up.
+        if self.quit_requested && !self.printing.busy() {
+            return true;
+        }
         let go = self.close_requested();
         if go {
             self.quit_requested = true;
+            self.quit_recheck = true;
         }
         go
     }
@@ -671,6 +678,18 @@ impl WordApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        // A press or a key in this window makes it the active one, as gaining focus does: a desktop that keeps focus
+        // on this window when another opens (GNOME on Wayland) sends it no focus change when it is used again, and the
+        // commands it fires would run in the other window (#9128).
+        let used = ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. }))
+        });
+        if self.windows.native
+            && used
+            && let Some(id) = self.windows.id_of(key)
+        {
+            self.windows.list.focus(id);
+        }
         let queued = self.windows.get_mut(key).map(|w| std::mem::take(&mut w.requests)).unwrap_or_default();
         for req in queued {
             self.handle_request(&req);
