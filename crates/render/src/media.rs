@@ -753,8 +753,7 @@ impl RasterLevel {
     }
 
     fn cacheable(self) -> Self {
-        let bytes = usize::from(self.pixmap.width()) * usize::from(self.pixmap.height()) * 4;
-        let factor = if bytes <= CACHE_BYTES { 1 } else { shrink_factor(&self.pixmap, (CACHE_BYTES / 2 / 4) as u64) };
+        let factor = if bitmap_bytes(&self.pixmap) <= CACHE_BYTES { 1 } else { shrink_factor(&self.pixmap, (CACHE_BYTES / 2 / 4) as u64) };
         self.reduce(factor)
     }
 }
