@@ -116,7 +116,7 @@ fn bidi_para(s: &Session) -> bool {
 fn lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
     if let Some(t) = turn(s) {
         // Vertical text (#8986): Left/Right change line; top-to-bottom lines stack leftwards.
-        return line_step(s, v, (t == TextDirection::Down) == is_left);
+        return line_step(s, v, (t == TextDirection::Down) == is_left, is_left);
     }
     lr_along(s, v, is_left)
 }
@@ -127,8 +127,10 @@ fn turn(s: &mut Session) -> Option<TextDirection> {
     l.turn_at(&s.sel.focus, s.page_hint)
 }
 
-/// Vertical text: to the next (`next`) or previous line, at the same distance along it.
-fn line_step(s: &mut Session, v: &Value, next: bool) -> CmdResult {
+/// Vertical text: to the next (`next`) or previous line, at the same distance along it. With no
+/// such line in the caret's flow (a table cell's only line, the last column), Left/Right step along
+/// the text as they did before (`is_left`: backwards).
+fn line_step(s: &mut Session, v: &Value, next: bool, is_left: bool) -> CmdResult {
     let ext = extend(v);
     if !ext && !s.sel.is_collapsed() {
         let (a, b) = s.sel.ordered();
@@ -143,7 +145,7 @@ fn line_step(s: &mut Session, v: &Value, next: bool) -> CmdResult {
             s.goal_x = Some(g);
             p
         }
-        None => from,
+        None => return lr_along(s, v, is_left),
     };
     let gx = s.goal_x;
     apply(s, to, ext);

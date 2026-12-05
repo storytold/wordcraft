@@ -796,12 +796,18 @@ impl DocLayout {
 
     /// In turned text, the position on the next (`next`) or previous line in reading order, at
     /// `goal` along the line (its own frame; `None` keeps the caret's). Returns it with that
-    /// along-line coordinate; `None` at the first/last turned line of the page.
+    /// along-line coordinate. Only lines of the same flow count (the paragraphs of one story
+    /// level or of one table cell, not another cell's), so `None` at the first/last line of the
+    /// caret's flow on the page.
     pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
         let c = self.caret_on(pos, page_hint)?;
         let lines: Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> = items_of(self.pages.get(c.page)?, pos.story)
             .filter_map(|it| match it {
-                Placed::Lines { story, path, para, l0, l1, turn, .. } if *story == pos.story && turn.is_turned() => Some((path, para, *l0, *l1)),
+                Placed::Lines { story, path, para, l0, l1, turn, .. }
+                    if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
+                {
+                    Some((path, para, *l0, *l1))
+                }
                 _ => None,
             })
             .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
