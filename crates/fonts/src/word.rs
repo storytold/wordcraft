@@ -78,6 +78,12 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
     const SERIF: &[&str] = &["Caladea", "Times New Roman", "Liberation Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Source Serif 4"];
     const MONO: &[&str] = &["Courier New", "Liberation Mono", "Menlo", "Consolas", "DejaVu Sans Mono", "JetBrains Mono"];
     const ARIAL: &[&str] = &["Liberation Sans", "Helvetica", "Helvetica Neue", "Arimo", "Source Sans 3"];
+    // Condensed Arials (Arial Narrow, Office's Arial Nova Cond): narrow faces drawn to about the
+    // same widths, so a document set in one keeps its line and page breaks. The generic sans
+    // list's faces are a fifth wider: lines wrap sooner and pages spill (a list that filled a
+    // page to its foot pushes the page break after it onto a page of its own).
+    const ARIAL_NARROW: &[&str] =
+        &["Arial Narrow", "Liberation Sans Narrow", "Nimbus Sans Narrow", "Helvetica Narrow", "Arial", "Liberation Sans", "Source Sans 3"];
     const ARIAL_UNICODE: &[&str] = &["Arial", "Liberation Sans", "Helvetica", "Helvetica Neue", "Arimo", "Source Sans 3"];
     const TIMES: &[&str] = &["Liberation Serif", "Times", "Tinos", "Source Serif 4"];
     // Persian / Arabic document fonts. Naskh (book) faces such as B Nazanin, B Lotus, B Zar and
@@ -163,6 +169,7 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
     match f.as_str() {
         "palatino linotype" | "book antiqua" | "palatino" => (PALATINO, true),
         "arial" | "helvetica" | "arial nova" => (ARIAL, true),
+        "arial narrow" | "arial nova cond" | "arial nova cond light" | "helvetica narrow" => (ARIAL_NARROW, true),
         "arial unicode ms" => (ARIAL_UNICODE, true),
         "times new roman" | "times" => (TIMES, true),
         "courier new" | "courier" | "consolas" | "lucida console" | "cascadia code" | "cascadia mono" => (MONO, true),
@@ -1082,6 +1089,23 @@ mod tests {
         let (bare, stacked) = (tone("\u{0E1B}\u{0E48}"), tone("\u{0E1B}\u{0E31}\u{0E48}"));
         assert!(bare.is_some() && stacked.is_some());
         assert_ne!(bare, stacked, "the tone mark over ั is raised or swapped");
+    }
+
+    /// A condensed Arial that isn't installed is drawn in a narrow face when there is one, not in
+    /// a full-width sans: text set in it keeps about its width.
+    #[test]
+    fn a_condensed_arial_takes_a_narrow_substitute() {
+        let db = FontDb::global();
+        if db.has_family("Arial Nova Cond") || !["Arial Narrow", "Liberation Sans Narrow", "Nimbus Sans Narrow"].iter().any(|f| db.has_family(f)) {
+            eprintln!("skipped: Arial Nova Cond installed, or no narrow face to stand in for it");
+            return;
+        }
+        let width = |family: &str| {
+            let r = resolve(family, false, false);
+            let adv: i32 = crate::shape(&r.face, "Sample text for the width check", &[], |c| c).iter().map(|g| g.x_advance).sum();
+            f64::from(adv) / r.face.upem
+        };
+        assert!(width("Arial Nova Cond") < width("Arial") * 0.9, "the condensed face is narrower than Arial");
     }
 
     #[test]
