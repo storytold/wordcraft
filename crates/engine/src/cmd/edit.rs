@@ -858,9 +858,15 @@ fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
         found.push(results);
     }
     let n: usize = found.iter().map(Vec::len).sum();
-    // The main text comes last, so under Track Changes the caret ends where it did before.
+    let saved_sel = s.sel.clone();
+    let orig_story_matched = found.iter().any(|r| r[0].a.story == saved_sel.focus.story);
+    // The main text comes last, so under Track Changes the caret ends where it did before;
+    // when the original story had no match, restore the selection so it stays there.
     for results in found.into_iter().rev() {
         replace_found(s, results)?;
+    }
+    if s.doc.settings.track_changes && !orig_story_matched {
+        s.sel = saved_sel;
     }
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
