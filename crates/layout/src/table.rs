@@ -2056,6 +2056,23 @@ mod width_tests {
     }
 
     #[test]
+    fn grid_after_row_keeps_grid() {
+        let mut table = Table::new(2, 3, 300.0);
+        for row in &mut table.rows {
+            for cell in &mut row.cells {
+                cell.props.width = Some(100.0);
+            }
+        }
+        table.rows[1].props.grid_after = 1;
+        table.grid = vec![150.0, 150.0, 150.0];
+        table.props.width = Some(300.0);
+        let mut grid = table.grid.clone();
+
+        apply_cell_widths(&table, &mut grid);
+        assert_eq!(grid, [150.0, 150.0, 150.0]);
+    }
+
+    #[test]
     fn disagreeing_row_edges_keep_grid() {
         let mut table = Table::new(2, 3, 300.0);
         for (cell, width) in table.rows[0].cells.iter_mut().zip([100.0, 100.0, 100.0]) {
