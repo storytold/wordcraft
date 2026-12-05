@@ -3617,6 +3617,18 @@ fn change_case_follows_turkic_case_mapping() {
         run(&mut s, "format.changeCase", json!({"mode": mode}));
         assert_eq!(s.doc.plain_text(StoryRef::Body), want, "mixed runs {mode}");
     }
+    // Mixed runs tagged on selections within existing text: each run's own language decides.
+    let mut s = self::s();
+    run(&mut s, "text.insert", json!({"text": "IŞIK IŞIK", "raw": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 5), "extend": true}));
+    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 11), "extend": true}));
+    run(&mut s, "review.language", json!({"lang": "en-US"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ışık işik", "mixed runs on selection");
 }
 
 // Spelling as you type (#1552): the word being typed gets no red squiggle until the caret leaves
