@@ -112,8 +112,8 @@ pub(crate) fn ensure_heading_style(s: &mut Session, n: u8) -> String {
 pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
     // Outline view: the headings hidden under a collapsed heading move a level with it.
     let carried = crate::cmd::outline::hidden_subheadings(s);
-    let (a, b) = s.sel.ordered();
-    let paths = s.doc.paths_between(&a, &b);
+    let (a, _) = s.sel.ordered();
+    let paths = crate::cmd::selected_paths(s);
     // The heading before the selection, for promoted body text.
     let before = s
         .doc

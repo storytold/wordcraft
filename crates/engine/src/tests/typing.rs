@@ -2340,6 +2340,44 @@ fn alt_shift_left_and_right_promote_and_demote_headings_and_list_items() {
 }
 
 #[test]
+fn outline_step_on_column_selection_leaves_unselected_cells_alone() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let (table, _, _) = s.sel.focus.path.cell().unwrap();
+    let cell = |r: u32, c: u32| {
+        let mut p = table.0.clone();
+        p.extend([r, c, 0]);
+        wordcraft_doc::Path(p)
+    };
+    for (r, c, text) in [(0, 0, "* a"), (0, 1, "* b"), (1, 0, "* c"), (1, 1, "* d")] {
+        let pos = Pos { story: StoryRef::Body, path: cell(r, c), off: 0 };
+        run(&mut s, "caret.set", json!({"pos": pos}));
+        typ(&mut s, text);
+    }
+    // Select column 0 across both rows (leaving (0, 1) and (1, 1) unselected).
+    run(&mut s, "caret.set", json!({"pos": Pos { story: StoryRef::Body, path: cell(0, 0), off: 0 }}));
+    run(&mut s, "caret.down", json!({"extend": true}));
+    assert_eq!(s.cell_range().map(|r| (r.rows, r.cols)), Some(((0, 1), (0, 0))));
+
+    press(&mut s, &outline_key("Right")).unwrap();
+    let level = |r: u32, c: u32| s.doc.para(StoryRef::Body, &cell(r, c)).unwrap().props.numbering.map(|n| n.level);
+    assert_eq!(level(0, 0), Some(1));
+    assert_eq!(level(1, 0), Some(1));
+    assert_eq!(level(0, 1), Some(0), "unselected cell (0, 1) must keep its level");
+    assert_eq!(level(1, 1), Some(0), "unselected cell (1, 1) must keep its level");
+
+    // A selection ending at offset 0 of the next paragraph does not touch that next paragraph.
+    let mut s = typed("First\nSecond");
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "caret.down", json!({"extend": true}));
+    assert_eq!(s.sel.focus.path, wordcraft_doc::Path::top(1));
+    assert_eq!(s.sel.focus.off, 0);
+    press(&mut s, &outline_key("Left")).unwrap();
+    assert_eq!(style_of(&s, 0).as_deref(), Some("Heading1"));
+    assert_ne!(style_of(&s, 1).as_deref(), Some("Heading1"));
+}
+
+#[test]
 fn down_and_up_from_a_line_start_beside_a_table_go_into_it() {
     let mut s = typed("Intro line\n");
     run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
