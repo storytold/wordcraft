@@ -442,7 +442,10 @@ fn escape_reverts_a_comment_draft() {
     assert_eq!(draft_text(h.state()), None, "the draft is gone");
     assert_eq!(comment_text(h.state(), id), "Original", "nothing was written");
     assert!(edit_field(&h).is_none(), "Escape closes the inline Edit field");
-    assert!(h.query_by_label_contains("Original").is_some(), "the balloon shows the comment's original text again");
+    // Look inside the balloon, not the whole window: the picture Size dialog's "Original size" and Compare's
+    // "Original document" would otherwise satisfy this even if the balloon showed nothing (#9218).
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    assert!(h.query_all_by_label_contains("Original").any(|n| card.contains_rect(n.rect())), "the balloon shows the comment's original text again");
     assert!(h.query_by_label_contains("Discarded").is_none(), "no discarded draft remains shown in the balloon");
     leave_field(&mut h);
     assert_eq!(h.state().canvas.selected_balloon(), None, "the click on the page left the balloon");
