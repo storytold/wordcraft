@@ -194,7 +194,7 @@ try:
   return s+'\nfn unregistered_nested_reader() { #[derive(Debug)] '+definition[1]+' }'
  probe(41,'same exact DTO fields transferred into function scope','lib.rs',nested_reader,diagnostic='<function unregistered_nested_reader>::Limits',compile=True)
  probe(41,'same named DTO in another module','package.rs',lambda s:s+'\n#[derive(Debug)] struct Finding { rule: String }',diagnostic='unauthorized reader derive')
- probe(41,'registry field added to allowed DTO','lib.rs',lambda s:s.replace('pub struct Finding {','pub struct Finding { hidden_registry: package::ContentTypes,',1),diagnostic='changed representation/DTO field shape')
+ probe(41,'registry field added to allowed DTO','lib.rs',lambda s:s.replace('pub struct Finding {','pub struct Finding { hidden_registry: package::ContentTypes,',1),diagnostic='DTO field shape changed: + hidden_registry: package :: ContentTypes')
  probe(42,'qualified consuming format','lib.rs',lambda s:s+'\nfn unregistered_read(pkg: &Package) -> String { std::format!("{}", pkg.entries.len()) }',diagnostic='field.entries*1')
  for body in ['{ let v = std::vec![1, 2]; v.len() }','{ std::debug_assert!(true); 1 }','{ if std::matches!(true, true) { 1 } else { 0 } }']:
   probe(42,'qualified nonconsuming grammar/'+body,'lib.rs',lambda s,b=body:s+'\nfn nonconsuming() -> usize '+b,accept=True,compile=True)

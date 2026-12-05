@@ -388,8 +388,12 @@ def declarations(sources):
         actual = reader.get('shape', {}).get('struct')
         if not isinstance(expected, list) or not isinstance(actual, list):
             return None
-        want = {f['name']: f['type'] for f in expected}
-        got = {f['name']: f['type'] for f in actual}
+        def keyed(fields):
+            # Tuple fields carry no name: key them by position so they cannot collide on None.
+            return {(f.get('name') if f.get('name') is not None else f'#{i}'): f['type']
+                    for i, f in enumerate(fields)}
+        want = keyed(expected)
+        got = keyed(actual)
         changes = [f"+ {n}: {got[n]}" for n in sorted(set(got) - set(want))]
         changes += [f"- {n}: {want[n]}" for n in sorted(set(want) - set(got))]
         changes += [f"~ {n}: {want[n]} -> {got[n]}" for n in sorted(set(want) & set(got)) if want[n] != got[n]]
