@@ -1661,3 +1661,30 @@ fn a_size_typed_in_the_font_size_box_formats_the_selection() {
     let page = h.state().canvas.shown.canvas.expect("the page is shown");
     assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter");
 }
+
+/// #9233: Up and Down in the focused Font Size box step the size and leave the box focused, so a second press steps again.
+#[test]
+fn down_in_the_font_size_box_steps_the_size_again_and_keeps_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    app.run("format.size", json!({"size": 12.0})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    let size =
+        |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::format::cached_state(&h.state().session).get("size").and_then(Value::as_f64);
+    assert_eq!(size(&h), Some(12.0));
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let first = size(&h).expect("a size");
+    assert_ne!(first, 12.0, "one Down steps the size");
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    let second = size(&h).expect("a size");
+    assert_ne!(second, first, "a second Down steps again");
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard while stepping");
+}
