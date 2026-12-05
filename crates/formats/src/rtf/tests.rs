@@ -1527,22 +1527,43 @@ fn long_numeric_parameters_dont_leak_digits_into_text() {
         (r"{\rtf1\ansi\li-999999999999 z}", "z"),
         (r"{\rtf1\ansi\li2147483647 w}", "w"),
         (r"{\rtf1\ansi\li9999999999 v}", "v"),
+        (r"{\rtf1\ansi\fs12345678901234567890 u}", "u"),
     ] {
         let f = parse(rtf.as_bytes()).unwrap();
         let all = texts(&f).join("|");
         assert!(all.contains(expect), "{all}");
-        assert!(!all.contains('9'), "{all}");
+        assert!(!all.chars().any(|c| c.is_ascii_digit()), "digits leaked as text: {all}");
     }
+}
+
+/// The spacing of the first paragraph of `rtf`.
+fn first_spacing(rtf: &str) -> model::Spacing {
+    let f = parse(rtf.as_bytes()).unwrap();
+    f.blocks.iter().find_map(|b| if let FBlock::Para(p) = b { Some(p.spacing) } else { None }).unwrap()
+}
+
+#[test]
+fn long_numeric_parameters_keep_their_value() {
+    // Consuming the whole run must still give the right value: a too-long
+    // value acts like the largest one, and zero padding changes nothing.
+    // (`\par` ends each paragraph, which is when its indent is applied.)
+    let li = |rtf: &str| first_spacing(rtf).left.unwrap_or_else(|| panic!("no indent: {rtf}"));
+    let sb = |rtf: &str| first_spacing(rtf).before.unwrap_or_else(|| panic!("no space before: {rtf}"));
+    assert_eq!(li(r"{\rtf1\ansi\li999999999999 x\par}"), li(r"{\rtf1\ansi\li2147483647 x\par}"));
+    assert_eq!(li(r"{\rtf1\ansi\li-999999999999 x\par}"), li(r"{\rtf1\ansi\li-2147483648 x\par}"));
+    assert_eq!(sb(r"{\rtf1\ansi\sb9999999999999999 x\par}"), sb(r"{\rtf1\ansi\sb2147483647 x\par}"));
+    let padded = li(r"{\rtf1\ansi\li0000000000000120 x\par}");
+    assert!(padded > 0.0, "{padded}");
+    assert_eq!(padded, li(r"{\rtf1\ansi\li120 x\par}"));
 }
 
 #[test]
 fn bin_counts_of_any_length_consume_the_data() {
     // A zero-padded binary count (12 digits) used to parse the first 10
     // digits as 0, so the tail digits and the payload were imported as text.
+    // Exactly the one payload byte is skipped: the text is that of the file without it.
     let f = parse(br"{\rtf1\ansi\bin000000000001 X\par Y}").unwrap();
-    let all = texts(&f).join("|");
-    assert!(all.contains("Y"), "{all}");
-    assert!(!all.contains('0') && !all.contains('1') && !all.contains('X'), "{all}");
+    assert_eq!(texts(&f), texts(&parse(br"{\rtf1\ansi\par Y}").unwrap()));
 }
 
 #[test]
@@ -1550,7 +1571,5 @@ fn bin_count_padded_past_fifteen_digits() {
     // With 16 digits the first 15 can all be zeros; parsing only the first
     // 15 turned the count into 0 and the payload byte leaked as text.
     let f = parse(br"{\rtf1\ansi\bin0000000000000001 X\par Y}").unwrap();
-    let all = texts(&f).join("|");
-    assert!(all.contains("Y"), "{all}");
-    assert!(!all.contains('X'), "the payload byte leaked as text: {all}");
+    assert_eq!(texts(&f), texts(&parse(br"{\rtf1\ansi\par Y}").unwrap()), "only the payload byte is skipped");
 }
