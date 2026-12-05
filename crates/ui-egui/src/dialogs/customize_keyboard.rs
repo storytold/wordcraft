@@ -4,6 +4,9 @@
 //! reach the session's keymap in `settle`, and the hub saves the preferences. Every change a script makes goes
 //! through `tools.customizeKeyboard`, so agents get the same result without the dialog.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use craft::keymap::{Binding, CommandDef, Keymap, Overrides};
 use craft::menu::shortcuts::{Area, DialogState, Layout, Options, Outcome, ShortcutsDialog};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
@@ -50,17 +53,29 @@ fn assignable(binding: &Binding) -> bool {
     chord.mods.cmd || chord.mods.ctrl || chord.mods.alt || chord.is_function_key()
 }
 
+fn registry_tab(id: &str) -> &'static str {
+    static TABS_BY_ID: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    let map = TABS_BY_ID.get_or_init(|| {
+        wordcraft_engine::cmd::registry()
+            .all()
+            .iter()
+            .filter_map(|spec| {
+                let tab = crate::app::command_board::location_path(spec.location)?.into_iter().next()?;
+                Some((spec.id, tab))
+            })
+            .collect()
+    });
+    map.get(id).copied().unwrap_or("")
+}
+
 /// The ribbon tab a command lives on, in English (the first part of its path).
 fn tab(def: &CommandDef) -> &str {
     if let Some(tab) = def.paths.first().and_then(|path| path.first()) {
         return tab;
     }
-    // The runtime owns these definitions and their bindings. Use the engine's ribbon location
-    // for classification when the linked definition has no path of its own.
-    match def.command.id.as_str() {
-        "edit.cut" | "edit.copy" | "edit.paste" => wordcraft_engine::cmd::edit::LINKED_CLIPBOARD_LOCATION.split(" › ").next().unwrap_or_default(),
-        _ => "",
-    }
+    // Linked framework commands have no path on their CommandDef; fall back to the engine
+    // registry's ribbon location for the same id.
+    registry_tab(&def.command.id)
 }
 
 /// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
@@ -223,6 +238,17 @@ mod tests {
     /// The bindings the session's overrides give `id`; `None` when the command has no override.
     fn chords(app: &WordApp, id: &str) -> Option<Vec<Binding>> {
         app.session.keymap().get(id).map(|texts| texts.iter().map(|text| Binding::parse(text).unwrap()).collect())
+    }
+
+    #[test]
+    fn linked_commands_without_paths_use_registry_tab() {
+        for id in ["edit.cut", "edit.copy", "edit.paste"] {
+            let def = super::CommandDef::new(CommandRef::new(id), tl!(id), craft::keymap::Scope::app());
+            assert!(def.paths.is_empty(), "{id} has no paths on its CommandDef");
+            assert_eq!(super::tab(&def), "Home", "{id} falls back to its registry location tab");
+        }
+        let ui_def = super::CommandDef::new(CommandRef::new("ui.backstage"), tl!("File"), craft::keymap::Scope::app());
+        assert_eq!(super::tab(&ui_def), "", "interface command without registry location has no tab");
     }
 
     /// #368: a chord assigned through `tools.customizeKeyboard` leaves its built-in holder and survives a restart
