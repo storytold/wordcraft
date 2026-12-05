@@ -303,8 +303,7 @@ fn open_edit(h: &mut H, id: u32) {
         double_click_at(h, card.left_top() + vec2(30.0, 8.0));
         assert!(h.state().canvas.comments.editing.is_some(), "a double click on the card opens its edit");
     }
-    use egui::accesskit::Role;
-    let field = h.query_by_role_and_label(Role::MultilineTextInput, "Edit").or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"));
+    let field = edit_field(h);
     if let Some(n) = field
         && !n.is_focused()
     {
@@ -312,6 +311,12 @@ fn open_edit(h: &mut H, id: u32) {
         click_at(h, at);
         assert_eq!(h.state().canvas.selected_balloon(), Some(id), "the card stays selected");
     }
+}
+
+/// Returns the inline comment `Edit` text field node from the accessibility tree, if open.
+fn edit_field(h: &H) -> Option<egui_kittest::Node<'_>> {
+    use egui::accesskit::Role;
+    h.query_by_role_and_label(Role::MultilineTextInput, "Edit").or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
 }
 
 /// Clicks comment `id`'s card (from no selected balloon): it is selected with no edit open, so Reply shows.
@@ -424,15 +429,11 @@ fn a_refused_comment_edit_keeps_the_draft() {
 /// #1348: Escape in a balloon throws the draft away and shows the comment's text again, and leaving the field writes nothing.
 #[test]
 fn escape_reverts_a_comment_draft() {
-    use egui_kittest::kittest::Queryable;
-    // No settle frames of its own (`click_balloon` settles before it clicks) keep the test fast. The window stays
-    // wide enough for the click on the page's centre to land on the page, not on a balloon.
+    // Zero post-build settle frames keep the test fast (`sized_window` with `with_max_steps(0)` still runs kittest's
+    // initial build frame, which populates `balloon_rects` before `click_balloon` clicks). The window stays wide enough
+    // for the click on the page's centre to land on the page, not on a balloon.
     let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
     click_balloon(&mut h, id);
-    fn edit_field(h: &H) -> Option<egui_kittest::Node<'_>> {
-        use egui::accesskit::Role;
-        h.query_by_role_and_label(Role::MultilineTextInput, "Edit").or_else(|| h.query_by_role_and_label(Role::TextInput, "Edit"))
-    }
     type_in(&mut h, "Discarded ");
     assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
     assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains("Discarded")), "the Edit field showed the typed draft before Escape");

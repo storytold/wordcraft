@@ -591,8 +591,7 @@ fn resolve_removed_final_hf_slots(doc: &mut wordcraft_doc::Document) {
     }
 }
 
-/// Byte offset after resolving the runs in the endpoint's original paragraph. Only apply it
-/// when paragraph removal or joining also moves the endpoint.
+/// Byte offset after resolving the runs in the endpoint's original paragraph.
 fn resolved_offset(s: &Session, end: &Pos, accept: bool) -> usize {
     let Some(para) = s.doc.para_at(end) else { return end.off };
     let removed: usize = para
@@ -640,6 +639,8 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     }
     crate::cmd::insert::clear_removed_final_hf_slots(&mut s.doc);
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
+    s.sel.anchor.off = offsets[0];
+    s.sel.focus.off = offsets[1];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {

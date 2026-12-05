@@ -301,19 +301,25 @@ fn home_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsS
     set(first).or_else(|| set(second))
 }
 
-/// The path a folder setting names: `~/…` under the home folder, or the path as given. With no
-/// home folder to expand under, `~/` is refused rather than left as a relative path.
+/// Expand a folder path under the home folder with the saved settings' platform-specific prefix.
 fn expand_home(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, CmdError> {
-    match (f.strip_prefix("~/"), home) {
-        (Some(rest), Some(h)) => Ok(h.join(rest)),
-        (Some(_), None) => Err(CmdError::Params(format!("`{key}`: cannot expand `~/` because HOME or USERPROFILE is not set"))),
-        (None, _) => Ok(std::path::PathBuf::from(f)),
+    let prefix = if cfg!(windows) && f.starts_with("~\\") { "~\\" } else { "~/" };
+    let Some(rest) = f.strip_prefix(prefix) else { return Ok(std::path::PathBuf::from(f)) };
+    let Some(home) = home else {
+        return Err(CmdError::Params(format!("`{key}`: cannot expand `{prefix}` because HOME or USERPROFILE is not set")));
+    };
+    // A Windows drive, device or root in the suffix would replace the home path on join.
+    if prefix == "~\\"
+        && matches!(std::path::Path::new(rest).components().next(), Some(std::path::Component::Prefix(_) | std::path::Component::RootDir))
+    {
+        return Err(CmdError::Params(format!("`{key}`: {f:?} must be relative to the home folder")));
     }
+    Ok(home.join(rest))
 }
 
 /// A folder setting (`dictionariesFolder`, `userTemplatesFolder`): `auto` (or nothing) forgets
-/// it; otherwise an existing folder, given as an absolute path or one starting with `~/`. With
-/// `local_only`, a network folder is refused before anything looks at it (#2852): even checking
+/// it; otherwise an existing folder, given as an absolute path or one starting with `~/` (`~\` also works on Windows).
+/// With `local_only`, a network folder is refused before anything looks at it (#2852): even checking
 /// that it exists would make Windows authenticate to that host.
 fn folder_setting(key: &str, f: &str, local_only: bool) -> Result<Option<String>, CmdError> {
     let f = f.trim();

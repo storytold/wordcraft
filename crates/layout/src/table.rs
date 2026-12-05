@@ -348,8 +348,12 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
-/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset in every
-/// mode: Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// Windows). A right-to-left table (`w:bidiVisual`) is put with its left edge at the offset in
+/// every mode, because Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// That matches Word before Word 2013 layout. From it Word still puts the table slightly off the
+/// offset: 0.72 pt to the right with no `w:left` border at its start, and 0.36 pt to the left
+/// with a 2 pt `w:left` border on its second cell. No rule for this was found, so it isn't
+/// modelled (#8949).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     if t.props.bidi_visual {
         return 0.0;
