@@ -798,9 +798,13 @@ impl DocLayout {
     /// In turned text, the position on the next (`next`) or previous line in reading order, at
     /// `goal` along the line (its own frame; `None` keeps the caret's). Returns it with that
     /// along-line coordinate. Only lines of the same flow count (the paragraphs of one story
-    /// level or of one table cell, not another cell's), crossing page boundaries when the flow
-    /// continues onto the adjacent page, so `None` only at the first/last line of the flow.
+    /// level or of one table cell, not another cell's). In the body the step crosses page
+    /// boundaries, so `None` only at the first/last line of the flow; in any other story (laid
+    /// out again on every page) it stops at the first/last line on the page.
     pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
+        // Only the body flows from page to page: a header, a footer or a text box in one is laid
+        // out again on every page, so the adjacent page holds the caret's own lines again.
+        let crosses_pages = pos.story == StoryRef::Body;
         let page_lines = |page_idx: usize| -> Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> {
             let Some(page) = self.pages.get(page_idx) else { return Vec::new() };
             items_of(page, pos.story)
@@ -823,13 +827,13 @@ impl DocLayout {
             if let Some(t) = lines.get(here + 1) {
                 t
             } else {
-                adjacent = page_lines(c.page + 1);
+                adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
                 adjacent.first()?
             }
         } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
             prev
         } else {
-            adjacent = page_lines(c.page.checked_sub(1)?);
+            adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
             adjacent.last()?
         };
         let gx = match goal {
