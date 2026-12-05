@@ -4106,9 +4106,9 @@ fn table_cell_links_with_same_target_stay_in_their_own_cells() {
     }
 }
 
-/// A paragraph's continuation must follow the footer and header between its pages.
+/// A split heading has one heading tag, with its continuation read after the intervening footer and header.
 #[test]
-fn spanning_paragraph_links_follow_page_reading_order() {
+fn spanning_heading_has_one_heading_tag_and_keeps_link_order() {
     use hayro_syntax::object::{Array, Dict, Name, Object};
 
     let mut d = Document::new();
@@ -4119,7 +4119,9 @@ fn spanning_paragraph_links_follow_page_reading_order() {
     let footer = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(linked("Footer", "footer"))]);
     d.last_section.headers.default = Some(header);
     d.last_section.footers.default = Some(footer);
-    d.body = vec![para_block(linked("First page\u{c}Second page", "body"))];
+    let mut heading = linked("First page\u{c}Second page", "body");
+    heading.props.outline_level = Some(0);
+    d.body = vec![para_block(heading)];
 
     let bytes = export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
     let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
@@ -4133,14 +4135,17 @@ fn spanning_paragraph_links_follow_page_reading_order() {
             expected.push(format!("{:?}", annots[i].obj_id().unwrap()));
         }
     }
-    fn collect(o: Object<'_>, out: &mut Vec<String>) {
+    fn collect(o: Object<'_>, links: &mut Vec<String>, headings: &mut usize) {
         match o {
-            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, out)),
+            Object::Array(a) => a.iter::<Object>().for_each(|o| collect(o, links, headings)),
             Object::Dict(d) => {
+                if d.get::<Name>(b"S").is_some_and(|role| role.as_ref() == b"H1") {
+                    *headings += 1;
+                }
                 if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") {
-                    out.push(format!("{:?}", d.get::<Dict>(b"Obj").unwrap().obj_id().unwrap()));
+                    links.push(format!("{:?}", d.get::<Dict>(b"Obj").unwrap().obj_id().unwrap()));
                 } else if let Some(k) = d.get::<Object>(b"K") {
-                    collect(k, out);
+                    collect(k, links, headings);
                 }
             }
             _ => {}
@@ -4149,6 +4154,8 @@ fn spanning_paragraph_links_follow_page_reading_order() {
     let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
     let tree = root.get::<Dict>(b"StructTreeRoot").unwrap();
     let mut actual = Vec::new();
-    collect(tree.get::<Object>(b"K").unwrap(), &mut actual);
+    let mut headings = 0;
+    collect(tree.get::<Object>(b"K").unwrap(), &mut actual, &mut headings);
+    assert_eq!(headings, 1, "the second page continues the heading text without a duplicate heading tag");
     assert_eq!(actual, expected, "links must follow page reading order across a split paragraph");
 }

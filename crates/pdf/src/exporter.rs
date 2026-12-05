@@ -351,8 +351,8 @@ impl Exporter<'_> {
             self.at.1 = page.reading.get(i).copied().unwrap_or(i).saturating_add(1).min(usize::MAX - 1);
             let draws = shown.draws(it, &dopts);
             match it {
-                Placed::Lines { story, path, para, .. } => {
-                    let idx = self.entry(*story, path, para);
+                Placed::Lines { story, path, para, l0, .. } => {
+                    let idx = self.entry(*story, path, para, *l0 == 0);
                     for d in &draws {
                         self.line_item(s, d, idx, *story, path);
                     }
@@ -412,13 +412,13 @@ impl Exporter<'_> {
         p.text_without(&dropped)
     }
 
-    /// The structure entry for a paragraph on this page (created on first sight, in reading order).
-    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout) -> usize {
+    /// The structure entry for a paragraph on this page. Its first fragment can be a heading.
+    fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, starts_here: bool) -> usize {
         if let Some(i) = self.tag_index.get(&(story, path.clone())) {
             return *i;
         }
         let kind: TagKind = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
-            Some(Some(l)) if l < 6 => {
+            Some(Some(l)) if starts_here && l < 6 => {
                 let title = self.doc.para(story, path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
                 Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into()
             }
