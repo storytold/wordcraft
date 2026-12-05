@@ -3192,6 +3192,24 @@ fn backspacing_an_automatic_i_keeps_the_retyped_word_lowercase() {
 }
 
 #[test]
+fn automatic_i_keeps_pending_first_letter_exception_from_earlier_sentence_capital() {
+    let mut s = typed("hello there. so i ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. So I ");
+    // Backspacing back to "hello there. " and retyping "so " still learns "there.".
+    typ(&mut s, "\u{8}\u{8}\u{8}\u{8}\u{8}so ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. so ");
+    assert_eq!(first_letter_list(&s), ["there."]);
+
+    // Restoring lowercase "i" first still leaves the earlier sentence-capital record intact.
+    let mut s = typed("hello there. so i ");
+    typ(&mut s, "\u{8}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. So i");
+    typ(&mut s, " \u{8}\u{8}\u{8}\u{8}\u{8}so ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Hello there. so ");
+    assert_eq!(first_letter_list(&s), ["there."]);
+}
+
+#[test]
 fn restoring_a_lowercase_i_preserves_the_deleted_separators_formatting_for_typing() {
     let mut s = typed("so ");
     run(&mut s, "format.bold", json!({"value": true}));

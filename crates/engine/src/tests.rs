@@ -4508,6 +4508,14 @@ fn tracked_style_definition_changes_are_recorded_and_resolved() {
     run(&mut s, "review.acceptAll", json!({}));
     assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.bold, Some(true), "accepting keeps the change");
     assert!(s.doc.revisions.is_empty());
+
+    for (command, italic) in [("review.rejectAndNext", None), ("review.acceptAndNext", Some(true))] {
+        run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"italic": true}}));
+        run(&mut s, "review.nextChange", json!({}));
+        run(&mut s, command, json!({}));
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().chr.italic, italic, "{command} resolves the navigated style definition");
+        assert_eq!(run(&mut s, "review.changes", json!({})), json!([]), "{command} leaves no style change behind");
+    }
 }
 
 /// #2697 review: Update Style to Match Selection also rewrites the selected paragraph. Its body
@@ -8446,10 +8454,21 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     let err = s.run("styles.modify", &json!({"style": "Heading1", "chr": {"unknownKey": true}})).unwrap_err();
     assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error, got {err:?}");
 
-    s.run("styles.modify", &json!({"style": "Heading1", "para": {"spaceBefore": 123.0, "pageBreakBefore": true}})).unwrap();
+    // #9291: unknown keys inside nested structs (such as Borders / Border) are rejected too.
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"Top": {"width": 1.0}}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Borders key, got {err:?}");
+    let err = s.run("styles.modify", &json!({"style": "Heading1", "para": {"borders": {"top": {"bogus": 1.0}}}})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(_)), "expected Params error for nested Border key, got {err:?}");
+
+    s.run(
+        "styles.modify",
+        &json!({"style": "Heading1", "para": {"spaceBefore": 123.0, "pageBreakBefore": true, "borders": {"top": {"width": 1.5, "style": "single"}}}}),
+    )
+    .unwrap();
     let h1 = s.doc.styles.get("Heading1").unwrap();
     assert_eq!(h1.para.space_before, Some(123.0));
     assert_eq!(h1.para.page_break_before, Some(true));
+    assert!(h1.para.borders.as_ref().and_then(|b| b.top).is_some_and(|t| (t.width - 1.5).abs() < 0.01));
 }
 
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
@@ -15057,7 +15076,7 @@ fn export_png_refuses_a_path_that_is_not_png() {
 #[test]
 fn ime_body_epoch_marks_body_replacements_not_edits() {
     let mut s = s();
-    let id = s.document_id();
+    let document_id = s.document_id();
     run(&mut s, "text.insert", json!({"text": "one"}));
     let first = s.ime_body_epoch();
     run(&mut s, "text.insert", json!({"text": " two"}));
@@ -15066,7 +15085,7 @@ fn ime_body_epoch_marks_body_replacements_not_edits() {
     run(&mut s, "document.setText", json!({"text": "same text"}));
     let replaced = s.ime_body_epoch();
     assert!(replaced > first, "setText replaces the body under the same document id");
-    assert_eq!(s.document_id(), id, "the document id itself is unchanged");
+    assert_eq!(s.document_id(), document_id, "the document id itself is unchanged");
 
     // The same text again still replaces the body: a composition must not survive on content
     // equality.
@@ -16000,6 +16019,26 @@ fn replace_all_with_track_changes_keeps_caret_when_original_story_has_no_match()
     assert!(
         t.doc.para_at(&wordcraft_doc::Pos::new(StoryRef::Part(header_id), wordcraft_doc::Path::top(0), 0)).is_some_and(|p| p.text.contains("Jane"))
     );
+}
+
+/// #9186: With Track Changes on, Replace All must keep the caret in its original story even when
+/// both that story and the main text have matches.
+#[test]
+fn replace_all_with_track_changes_keeps_caret_in_original_story_when_both_match() {
+    use wordcraft_doc::StoryRef;
+    let mut t = s();
+    run(&mut t, "document.setText", json!({"text": "Body: [NAME]."}));
+    let header_id = run(&mut t, "insert.header", json!({"text": "Header: [NAME]"}))["story"].as_u64().unwrap() as u32;
+    let header_story = StoryRef::Part(header_id);
+    t.sel = crate::session::Selection::caret(Pos::new(header_story, wordcraft_doc::Path::top(0), 0));
+
+    run(&mut t, "review.trackChanges", json!({"enabled": true}));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 2, "{r}");
+    assert_eq!(t.sel.focus.story, header_story, "caret must stay in the header story");
+    assert!(t.in_header_footer());
+    assert!(t.doc.plain_text(StoryRef::Body).contains("Jane"));
+    assert!(t.doc.plain_text(header_story).contains("Jane"));
 }
 
 /// #9064: Replace All skips stories nothing shows any more (a removed header, a footnote whose

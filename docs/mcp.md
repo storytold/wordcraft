@@ -106,6 +106,11 @@ open another one and make it active; later commands and the saves work on the ac
 `view.switchWindows={"id": n}` makes one active. A failing command stops the run with `command N (id): …` and exit
 status 1, and nothing is saved. Every output is checked (known extension, folder exists) before the first is written. Paths inside command params (a picture to insert, say) are relative to the working folder, not the script's. Scripts are capped at 4 MiB.
 
+With `--print`, successful commands write `id: <JSON>` records to stdout. Successful saves then
+write `wrote <path>` confirmations on the same stream, including when `--print` is absent. A script
+that consumes command results should parse the JSON only in the result records. Use the MCP server
+for framed JSON responses.
+
 ## Tracked changes by an agent
 
 Tracked changes and comments are recorded under the session's user name ("WordCraft User" by

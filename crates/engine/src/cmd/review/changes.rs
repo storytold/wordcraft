@@ -320,10 +320,11 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept)?;
             if trailing && remove_trailing_para(s, st, &path)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
-                // clamping later would keep their offsets in that paragraph's text (#8500).
-                for end in [&mut s.sel.anchor, &mut s.sel.focus] {
+                // keep that offset through any later remapping when earlier edits resolve.
+                for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
                     if end.story == st && end.path == path {
                         *end = s.doc.clamp(&Pos { off: usize::MAX, ..end.clone() });
+                        *offset = end.off;
                     }
                 }
             }

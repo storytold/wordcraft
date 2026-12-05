@@ -74,7 +74,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
                 && letters.chars().nth(1).is_some_and(char::is_uppercase)
                 && letters.chars().next().is_some_and(char::is_uppercase))
             .then(|| letters.clone()),
-            pronoun_i: false,
+            pronoun: None,
             backspaced: false,
         });
         let fixed: String = reps.concat();
@@ -86,10 +86,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
     // same way (#835); every English (en-GB, en-CA…) counts (#1281).
     let english = s.doc.para_at(&f).is_none_or(|_| wordcraft_proof::ProofLang::from_tag(lang.as_deref()).is_english());
     // A rejected pronoun is kept at this occurrence only, including at the start of a sentence.
-    let keep_i = s
-        .autocap
-        .take_if(|c| c.pronoun_i)
-        .is_some_and(|c| english && word == "i" && c.backspaced && c.story == f.story && c.path == f.path && c.start == start);
+    let keep_i = AutoCap::take_backspaced_pronoun(&mut s.autocap, english, &word, &f, start);
     let found = if ac.replace_text && !keep_i { ac.replacement_in(&word, english) } else { None };
     let (from, rep) = match found {
         Some(r) => (start, Some(r)),
@@ -113,16 +110,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
         caret = (f.off + rep.len()).saturating_sub(end - from);
         s.sel = Selection::caret(Pos { off: caret, ..f.clone() });
         if english && word == "i" && rep == "I" {
-            s.autocap = Some(AutoCap {
-                depth: u64::MAX,
-                story: f.story,
-                path: f.path.clone(),
-                start,
-                prev: String::new(),
-                two_caps: None,
-                pronoun_i: true,
-                backspaced: false,
-            });
+            AutoCap::record_pronoun(&mut s.autocap, f.story, f.path.clone(), start);
         }
     }
     let end = caret.saturating_sub(trigger);
@@ -198,7 +186,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
                             start,
                             prev,
                             two_caps: None,
-                            pronoun_i: false,
+                            pronoun: None,
                             backspaced: false,
                         });
                     }

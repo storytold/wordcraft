@@ -665,7 +665,8 @@ impl<'a> Flow<'a> {
         // Not in the full-height fallback pass, which must keep the original layout.
         let column = pb.uncapped_bottom() - pb.top;
         let balancing = pb.balance.is_some_and(|(page, h)| page + 1 == pb.pages.len() && h + 0.01 < column);
-        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || !balancing || pb.web {
+        // A paragraph closing a section never shares its column with the next section's first block (#9206).
+        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || self.p.section.is_some() || !balancing || pb.web {
             return fit.l1;
         }
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
@@ -1372,6 +1373,38 @@ mod tests {
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
     use wordcraft_geom::Rect;
+
+    #[test]
+    fn kept_paragraphs_reserve_no_room_for_suppressed_spacing() {
+        crate::test_fonts();
+        let room = |doc: &Document| {
+            let mut reserved = None;
+            crate::pass::with_flow_page(doc, |ctx, pb| {
+                reserved = Some(next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone()));
+            });
+            reserved.expect("the flow page was measured")
+        };
+        for automatic_list in [false, true] {
+            let mut base = Document::from_text("Kept paragraph\nFollowing paragraph");
+            if automatic_list {
+                let num = Arc::make_mut(&mut base.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+                for block in 0..2 {
+                    base.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+                }
+            }
+            let q = base.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            q.props.space_before = Some(0.0);
+            let mut spaced = base.clone();
+            let q = spaced.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            q.props.space_before = Some(48.0);
+            if automatic_list {
+                q.props.space_before_auto = Some(true);
+            } else {
+                q.props.contextual_spacing = Some(true);
+            }
+            assert_eq!(room(&spaced), room(&base), "suppressed spacing takes no room (list: {automatic_list})");
+        }
+    }
 
     #[test]
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {

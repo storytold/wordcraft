@@ -326,6 +326,10 @@ impl WordForm for NumberingForm {
         Vec::new()
     }
 
+    fn prepare(&mut self, app: &WordApp) {
+        self.0.prepare(app);
+    }
+
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         let f = &mut self.0;
         let format_title = Label::from(tl!("Format:").to_string());
