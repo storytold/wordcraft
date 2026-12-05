@@ -170,8 +170,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         };
         let face = Button::new(tl!("Paste").to_string()).icon(IconId::new("paste")).tooltip(paste_tip).arrangement(Arrangement::Stacked);
         menu_button(ui, face, tl!("Paste").to_string(), Some("edit.paste"), |ui, _| {
+            crate::canvas::context_menu::paste_menu_item(app, ui);
             for (label, id) in [
-                ("Paste", "edit.paste"),
                 ("Keep Text Only", "edit.pasteText"),
                 ("Merge Formatting", "edit.pasteMerge"),
                 ("Paste as Nested Table", "edit.pasteNestedTable"),
@@ -312,6 +312,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 ("I. II. III.", "outline"),
                                 ("A. B. C.", "upperLetter"),
                                 ("a) b) c)", "lowerLetter"),
+                                ("a. b. c.", "lowerLetterDot"),
                                 ("i. ii. iii.", "lowerRoman"),
                             ] {
                                 MenuItem::command(CommandRef::with_params("para.numbering", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
