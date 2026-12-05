@@ -85,8 +85,8 @@ pub(crate) fn float_rect(frame: Option<PageFrame>, col: (f32, f32), y0: f32, w: 
         match float.v_rel {
             Anchor::Page => Some((0.0, s.page_h)),
             Anchor::Margin => Some(margin_y(f)),
-            Anchor::TopMargin | Anchor::InsideMargin => Some((0.0, s.margin_top)),
-            Anchor::BottomMargin | Anchor::OutsideMargin => Some((s.page_h - s.margin_bottom, s.margin_bottom)),
+            Anchor::TopMargin | Anchor::InsideMargin => Some((0.0, s.margin_top.abs())),
+            Anchor::BottomMargin | Anchor::OutsideMargin => Some((s.page_h - s.margin_bottom.abs(), s.margin_bottom.abs())),
             _ => None,
         }
     };
