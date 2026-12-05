@@ -15884,36 +15884,47 @@ fn page_down_and_up_move_by_a_page_in_the_continuous_views() {
 
 #[test]
 fn page_down_and_up_never_stay_on_a_line_in_the_continuous_views() {
-    // A page with less than an inch of text area: the views move by the one-inch minimum. The
-    // caret ends a long line and the paragraphs after it are narrow (a large right indent): the
-    // line a page away, not the one the caret is on, is where Page Down goes, however far right
-    // of it the caret is.
+    use wordcraft_doc::props::LineSpacing;
+
+    // The text area is less than an inch high, so the views use a 72 pt step. A step can cross
+    // different numbers of 30 pt lines in the two directions. Start inside the document so the
+    // test exercises movement in both directions without running into the first line.
+    let lead_in = 12;
+    let long = "Lorem ipsum dolor sit amet ".repeat(2);
+    let text = format!("{}{long}{}", "a\n".repeat(lead_in), "\na".repeat(60));
     for view in ["view.draft", "view.outline", "view.webLayout"] {
-        let mut s = s();
+        let mut s = Session::new(wordcraft_doc::Document::from_text(&text));
         run(&mut s, "layout.margins", json!({"top": 370, "bottom": 370}));
-        let long = "Lorem ipsum dolor sit amet ".repeat(2);
-        run(&mut s, "text.insert", json!({"text": long}));
-        run(&mut s, "text.newParagraph", json!({}));
-        run(&mut s, "para.indents", json!({"right": 700}));
-        for i in 0..60 {
-            if i > 0 {
-                run(&mut s, "text.newParagraph", json!({}));
+        for (i, path) in s.doc.para_paths(StoryRef::Body).iter().enumerate() {
+            let p = s.doc.para_mut(StoryRef::Body, path).unwrap();
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            p.props.line_spacing = Some(LineSpacing::Exactly(30.0));
+            if i != lead_in {
+                p.props.indent_right = Some(700.0);
             }
-            run(&mut s, "text.insert", json!({"text": "a"}));
         }
         run(&mut s, view, json!({}));
-        run(&mut s, "caret.docStart", json!({}));
+        run(&mut s, "caret.set", json!({"pos": {"block": lead_in}}));
         run(&mut s, "caret.end", json!({}));
-        assert_eq!(s.sel.focus.off, long.chars().count(), "{view}: the first paragraph is one line");
+        assert_eq!(s.sel.focus, Pos::body(lead_in, long.len()), "{view}: the long paragraph is one line");
         let mut at = s.sel.focus.clone();
+        let layout = s.layout();
+        let start = layout.caret(&at).unwrap();
+        let first = layout.caret(&Pos::body(0, 0)).unwrap();
+        assert!(start.top - first.top > 3.0 * 72.0, "{view}: there is room above the long line for all three reverse steps");
         for step in 0..3 {
             run(&mut s, "caret.pageDown", json!({}));
-            assert!(s.sel.focus > at, "{view}: Page Down {step} moves on from {at:?}");
+            assert!(s.sel.focus.path > at.path, "{view}: Page Down {step} moves to a later paragraph from {at:?}");
             at = s.sel.focus.clone();
+            if step == 0 {
+                let next = s.layout().caret(&at).unwrap();
+                assert!(next.x < start.x, "{view}: the destination line ends left of the starting caret");
+            }
         }
         for step in 0..3 {
             run(&mut s, "caret.pageUp", json!({}));
-            assert!(s.sel.focus < at, "{view}: Page Up {step} moves back from {at:?}");
+            assert!(s.sel.focus.path < at.path, "{view}: Page Up {step} moves to an earlier paragraph from {at:?}");
             at = s.sel.focus.clone();
         }
     }
@@ -16000,6 +16011,28 @@ fn replace_all_replaces_in_every_story() {
     let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
     assert_eq!(r["replaced"], 7, "{r}");
     assert!(story_text(&t, StoryRef::Part(ids[0])).contains("Jane"));
+}
+
+/// #9063: With Track Changes on, Replace All must not leave the caret in another story (e.g. a
+/// header or footnote) when the caret's original story had no match.
+#[test]
+fn replace_all_with_track_changes_keeps_caret_when_original_story_has_no_match() {
+    use wordcraft_doc::StoryRef;
+    let mut t = s();
+    run(&mut t, "document.setText", json!({"text": "Main text only."}));
+    let header_id = run(&mut t, "insert.header", json!({"text": "Header: [NAME]"}))["story"].as_u64().unwrap() as u32;
+    t.sel = crate::session::Selection::caret(Pos::body(0, 0));
+    let before = t.sel.clone();
+    assert_eq!(before.focus.story, StoryRef::Body);
+
+    run(&mut t, "review.trackChanges", json!({"enabled": true}));
+    let r = run(&mut t, "edit.replaceAll", json!({"text": "[NAME]", "with": "Jane"}));
+    assert_eq!(r["replaced"], 1, "{r}");
+    assert_eq!(t.sel, before);
+    assert!(!t.in_header_footer());
+    assert!(
+        t.doc.para_at(&wordcraft_doc::Pos::new(StoryRef::Part(header_id), wordcraft_doc::Path::top(0), 0)).is_some_and(|p| p.text.contains("Jane"))
+    );
 }
 
 /// #9064: Replace All skips stories nothing shows any more (a removed header, a footnote whose

@@ -348,8 +348,12 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 /// How far left of its offset (`w:tblpX`) a floating table placed by one has its edge. Before
 /// Word 2013 layout the first cell's text is at the offset, moved by the table's indent; from it
 /// the edge is, moved in by half its left border, the indent ignored (measured in Word for
-/// Windows). A right-to-left table (`w:bidiVisual`) has its left edge at the offset in every
-/// mode: Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// Windows). A right-to-left table (`w:bidiVisual`) is put with its left edge at the offset in
+/// every mode, because Word moves it by neither a cell margin nor the indent nor a border (#8517).
+/// That matches Word before Word 2013 layout. From it Word still puts the table slightly off the
+/// offset: 0.72 pt to the right with no `w:left` border at its start, and 0.36 pt to the left
+/// with a 2 pt `w:left` border on its second cell. No rule for this was found, so it isn't
+/// modelled (#8949).
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     if t.props.bidi_visual {
         return 0.0;
@@ -2132,18 +2136,22 @@ mod width_tests {
     #[test]
     fn grid_before_row_keeps_grid() {
         let mut table = Table::new(2, 3, 300.0);
+        let cell_widths = [80.0, 100.0, 120.0];
         for row in &mut table.rows {
-            for cell in &mut row.cells {
-                cell.props.width = Some(100.0);
+            for (cell, width) in row.cells.iter_mut().zip(cell_widths) {
+                cell.props.width = Some(width);
             }
         }
-        table.rows[1].props.grid_before = 1;
         table.grid = vec![150.0, 150.0, 150.0];
         table.props.width = Some(300.0);
-        let mut grid = table.grid.clone();
+        assert_eq!(stale_grid_widths(&table, &table.grid).as_deref(), Some(cell_widths.as_slice()));
 
-        apply_cell_widths(&table, &mut grid);
-        assert_eq!(grid, [150.0, 150.0, 150.0]);
+        // Omit the first grid column. The cells still end at the same two edges as row one.
+        let row = &mut table.rows[1];
+        row.cells.remove(0);
+        row.props.grid_before = 1;
+        row.props.w_before = Some(cell_widths[0]);
+        assert_eq!(stale_grid_widths(&table, &table.grid), None);
     }
 
     #[test]
