@@ -610,16 +610,14 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     let markup = rest.iter().any(|a| a == "--markup");
     let strict = rest.iter().any(|a| a == "--strict");
     // Before the input is opened: a wrong output type is a usage error, not a file error.
-    let to_png = o.to_ascii_lowercase().ends_with(".png");
-    if strict && !(to_png || o.to_ascii_lowercase().ends_with(".pdf")) {
+    let lower_output = o.to_ascii_lowercase();
+    let to_png = lower_output.ends_with(".png");
+    let rendered = to_png || lower_output.ends_with(".pdf");
+    if strict && !rendered {
         return Err("convert: --strict needs a .pdf or .png output".into());
     }
     let password = password_from(rest)?;
     let mut s = open(&i, password.as_deref())?;
-    // A refused strict export prints only its report, so its note waits for the export to succeed.
-    if !strict {
-        report_missing_metric_fonts();
-    }
     if rest.iter().any(|a| a == "--update-fields") {
         update_fields(&mut s)?;
     }
@@ -635,8 +633,9 @@ fn run_convert(rest: &[String], open: impl Fn(&str, Option<&str>) -> Result<Sess
     if let Err(e) = r {
         return Err(if strict { refusal(&mut s, e, markup, to_png.then_some(1)) } else { engine_error(e) });
     }
-    if strict {
-        report_missing_metric_fonts();
+    // A refusal already returned its report. Word, text and other non-rendered copies need no layout.
+    if rendered {
+        report_missing_metric_fonts(&s, markup, to_png);
     }
     // The confirmation is a result, so it goes to stdout with the others (#7070).
     write_stdout(|w| writeln!(w, "wrote {o}"))
@@ -663,12 +662,13 @@ fn run_source_paths(rest: &[String], script: Option<&script::Script>) -> (Option
     (from_file, from_template)
 }
 
-fn report_missing_metric_fonts() {
-    for (word, used) in wordcraft_fonts::word::missing_metric_fonts() {
+fn report_missing_metric_fonts(s: &Session, markup: bool, to_png: bool) {
+    for (word, used) in wordcraft_engine::cmd::font::output_metric_font_notices(s, markup, to_png) {
+        let used = escape_peer(&used);
         use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr().lock(),
-            "note: {word} and its metric-compatible twins aren't installed; the primary family is {used}, so lines and pages may not match Word's; uncovered characters may use glyph fallback"
+            "note: {word} is drawn in {used}, which measures differently, so lines and pages may not match Word's; uncovered characters may use glyph fallback"
         );
     }
 }
