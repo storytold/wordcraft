@@ -489,10 +489,13 @@ pub(crate) fn headers_footers(ctx: &mut Ctx, pages: &mut [Page], sections: &[(us
             // from the same place and only the layout kept advances them.
             let before = (ctx.counters.clone(), ctx.eq_count);
             let (mut laid, mut behind, mut front) = lay_header(ctx, frame);
-            // The body top was measured with the declared margins (`body_top_for`). If the rendered
-            // area moves a wrapping Margin-anchored object into the header's text and the header
-            // grows past that body top, keep the measured layout: its text can't run into the body.
-            if sect.header + laid.height > page.body.y + 0.01 {
+            // The body top was measured with the declared margins (`body_top_for`), only for the
+            // default and first-page headers of non-turned sections (`section_tops`). If the
+            // rendered area moves a wrapping Margin-anchored object into that header's text and
+            // it grows past that body top, keep the measured layout. Even-page headers and
+            // fixed-margin sections were never measured for `page.body.y`, so skip the retry (#9226).
+            let header_measured = !sect.text_direction.is_turned() && (page.hf_slot != HfSlot::Even || hf.heads.set(page.section).even.is_none());
+            if header_measured && sect.header + laid.height > page.body.y + 0.01 {
                 let rendered = (std::mem::replace(&mut ctx.counters, before.0), ctx.eq_count);
                 ctx.eq_count = before.1;
                 let measured = lay_header(ctx, PageFrame { margin_area: None, ..frame });

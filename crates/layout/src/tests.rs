@@ -19630,6 +19630,41 @@ fn header_margin_wrap_retry_counts_labels_once() {
     assert_eq!(retried, labels(Wrap::BehindText), "the retried header counts like the one laid out once");
 }
 
+/// #9226: an even-page header is never measured for `page.body.y`, so it keeps its rendered
+/// margin-area layout instead of retrying with the declared margins.
+#[test]
+fn even_page_header_does_not_retry_with_declared_margins() {
+    use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
+    let even_shape_y = |wrap: Wrap| {
+        let mut doc = Document::from_text(&"Body\n".repeat(120));
+        doc.settings.even_odd_headers = true;
+        let s = &mut doc.last_section;
+        s.margin_top = 20.0;
+        s.margin_bottom = 20.0;
+        s.header = 36.0;
+        s.footer = 36.0;
+        let (pw, ph) = (s.page_w, s.page_h);
+        // Short default header/footer so `page.body.y == 36.0 + 10.0 = 46.0` (smaller than the even header).
+        let def_h = doc.add_part(
+            wordcraft_doc::PartKind::Header,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Odd", Default::default()))],
+        );
+        let def_f = doc.add_part(wordcraft_doc::PartKind::Footer, vec![wordcraft_doc::para_block(boundary_header_para())]);
+        let mut hp = boundary_header_para();
+        let float = Float { wrap, h_rel: Anchor::Page, v_rel: Anchor::Margin, v_align: Some(FloatAlign::End), ..Default::default() };
+        hp.insert_object(0, rect_shape(pw, ph - 136.0, float), &Default::default()).unwrap();
+        let even_h = doc.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+        let s = &mut doc.last_section;
+        s.headers.default = Some(def_h);
+        s.headers.even = Some(even_h);
+        s.footers.default = Some(def_f);
+        let laid = lay(&doc);
+        assert!(laid.pages.len() >= 2);
+        shapes(&laid.pages[1].header)[0].y
+    };
+    assert!((even_shape_y(Wrap::Square) - even_shape_y(Wrap::BehindText)).abs() < 0.01);
+}
+
 #[test]
 fn header_boundary_obstacle() {
     use wordcraft_doc::para::Anchor;
