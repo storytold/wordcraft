@@ -1426,7 +1426,7 @@ fn status_bar_version_tracks_layout_inputs_outside_rev_and_ignores_expired_messa
     app.status = None;
 
     // Layout inputs that relayout() without bumping rev: Review > Display for Review, and Read Mode sizing.
-    let mut changed = |app: &mut WordApp, f: &dyn Fn(&mut WordApp), what: &str| {
+    let changed = |app: &mut WordApp, f: &dyn Fn(&mut WordApp), what: &str| {
         let before = app.status_bar_slot_version().unwrap();
         f(app);
         assert_eq!(app.session.rev(), rev);
