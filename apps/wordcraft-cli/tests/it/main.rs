@@ -11,4 +11,5 @@ mod non_utf8_args;
 mod picture_then_typing;
 mod reproducible_pdf;
 mod strict;
+mod styles;
 mod text_tracked;
