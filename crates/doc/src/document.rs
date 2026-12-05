@@ -865,6 +865,11 @@ impl Document {
     /// document: a picture that draws a border keeps its own bitmap, so two pictures that draw
     /// the same one keep their own borders (#9231).
     pub fn add_media_own(&mut self, bytes: Vec<u8>, ext: &str) -> String {
+        if self.media_index.len != self.media.len() {
+            // Stale (`media` was edited directly without changing its size): rebuild the index,
+            // so the bytes already in the document are known and it stays in step with them.
+            self.media_index.rebuild(&self.media);
+        }
         let n = self.media.len().saturating_add(1);
         let mut i = n.max(self.media_index.next);
         let mut key = format!("image{i}.{ext}");

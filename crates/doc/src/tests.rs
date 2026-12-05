@@ -172,6 +172,18 @@ fn many_distinct_media_add_in_linear_time() {
 }
 
 #[test]
+fn owned_media_rebuilds_a_stale_index() {
+    let mut d = Document::new();
+    // Media put in directly: the lookup cache does not know them.
+    d.media.insert("direct.png".into(), Arc::new(vec![9, 9]));
+    // An owned copy keeps its own key, even with the same bytes.
+    let own = d.add_media_own(vec![9, 9], "png");
+    assert_ne!(own, "direct.png");
+    // The index is in step again, so the same bytes are found where they already are.
+    assert_eq!(d.add_media(vec![9, 9], "png"), "direct.png");
+}
+
+#[test]
 fn media_keys_skip_taken_names_once() {
     let mut d = Document::new();
     // A file whose media already use the names add_media would pick next.
