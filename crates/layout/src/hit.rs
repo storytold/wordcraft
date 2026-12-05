@@ -12,7 +12,7 @@ use crate::{DocLayout, Page, Placed};
 
 /// Caret geometry on a page: a bar from (`x`, `top`) to (`x + width`, `top + height`). It is
 /// upright (`width` 0) except in turned text (a table cell's text direction), where it lies
-/// across the page (`height` 0).
+/// across the page (`height` 0), and `turn` is the direction its line reads in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Caret {
     pub page: usize,
@@ -20,6 +20,7 @@ pub struct Caret {
     pub top: f32,
     pub height: f32,
     pub width: f32,
+    pub turn: TextDirection,
 }
 
 /// An equation as [`DocLayout::equation_box`] finds it, in page coordinates: its left edge
@@ -757,7 +758,7 @@ impl DocLayout {
             let base = top + (l.baseline - l.top);
             let ctop = (base - asc).max(top);
             let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
-            return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
+            return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w, turn: *turn });
         }
         None
     }
@@ -765,17 +766,14 @@ impl DocLayout {
     /// The style run text typed at `pos` would take (the character's before it, or at the start
     /// of a paragraph the first character's) and the baseline it sits on, on the page: `pos`'s
     /// line's, raised or lowered by the run's shift (superscript, `w:position`). An input method's
-    /// composition is drawn with them, as Word draws it in the text's own font and size. `None` in
-    /// turned text, whose lines aren't horizontal.
+    /// composition is drawn with them, as Word draws it in the text's own font and size. In turned
+    /// text the baseline is meaningless (the lines aren't horizontal); use the run only.
     pub fn typing_style(&self, pos: &Pos, page_hint: usize) -> Option<(StyleRun, f32)> {
         for (_, it) in self.pieces(pos.story, &pos.path, page_hint) {
-            let Placed::Lines { para, l0, l1, y, turn, .. } = it else { continue };
+            let Placed::Lines { para, l0, l1, y, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
                 continue;
-            }
-            if *turn != TextDirection::Horizontal {
-                return None;
             }
             let first = para.lines.get(*l0)?;
             let line = para.lines.get(li)?;
