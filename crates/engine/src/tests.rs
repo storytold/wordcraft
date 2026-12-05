@@ -8431,8 +8431,6 @@ fn styles_apply_multi_paragraph_selection() {
     }
 }
 
-/// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
-/// still reads the serialized forms, and rejects a bad colour without touching the style.
 /// #9203: `styles.modify` rejects unknown keys in `para` and `chr` (such as snake_case names)
 /// instead of silently dropping them, while applying camelCase `ParaProps` fields.
 #[test]
@@ -8454,6 +8452,8 @@ fn styles_modify_rejects_unknown_para_and_chr_fields() {
     assert_eq!(h1.para.page_break_before, Some(true));
 }
 
+/// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
+/// still reads the serialized forms, and rejects a bad colour without touching the style.
 #[test]
 fn modify_style_takes_hex_colours_like_format_color() {
     use wordcraft_doc::{CharProps, Rgb, TextColor};
