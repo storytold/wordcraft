@@ -239,3 +239,84 @@ pub(crate) fn weight_menu(ui: &mut Ui, _app: &mut WordApp, id: &str, current: Op
             .show(ui);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::WordApp;
+    use egui::accesskit::Role;
+    use egui::vec2;
+    use egui_kittest::kittest::{By, Queryable};
+    use serde_json::json;
+    use wordcraft_engine::Session;
+
+    /// #7317: the real ribbon `Font Size` `ComboBox` places its dropdown chevron on the trailing
+    /// side of the field in LTR (right) and a `ComboBox` in an RTL flow places it on the left.
+    #[test]
+    fn combo_chevron_sits_on_the_trailing_side_in_ltr_and_rtl() {
+        use craft::ui::contract::{Bind, Entry, Show as _};
+        use craft::ui::pickers::ComboBox;
+
+        fn collect_stroke_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_stroke_rects(child, out);
+                    }
+                }
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => out.push(r.rect),
+                _ => {}
+            }
+        }
+
+        /// Finds the `Font Size` combo box by its role and name, its text input as the one text input inside it, and
+        /// its chevron as its own `Options` button (so neither another text input in the chrome nor a neighbouring
+        /// button such as Increase Font Size can stand in), then checks the chevron's side of the field.
+        fn assert_chevron_side<S: 'static>(h: &mut egui_kittest::Harness<'static, S>, rtl: bool) {
+            let combo = h.get(By::new().role(Role::ComboBox).label("Font Size"));
+            let combo_rect = combo.rect();
+
+            let inputs: Vec<egui::Rect> =
+                h.query_all(By::new().role(Role::TextInput)).map(|n| n.rect()).filter(|r| combo_rect.contains_rect(r.shrink(2.0))).collect();
+            let [input_rect] = inputs[..] else { panic!("rtl={rtl}: expected one TextInput inside combo {combo_rect:?}, found {inputs:?}") };
+
+            let arrow_rect = combo.get(By::new().role(Role::Button).label("Options")).rect();
+
+            let mut stroke_rects = Vec::new();
+            for clipped in &h.output().shapes {
+                collect_stroke_rects(&clipped.shape, &mut stroke_rects);
+            }
+
+            let outer = stroke_rects
+                .into_iter()
+                .filter(|r| r.min.y <= input_rect.min.y + 2.0 && r.max.y >= input_rect.max.y - 2.0 && r.contains_rect(input_rect.shrink(2.0)))
+                .min_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap_or_else(|| panic!("rtl={rtl}: no outer combo outline around {input_rect:?}"));
+            assert!(outer.contains_rect(arrow_rect.shrink(1.0)), "rtl={rtl}: chevron {arrow_rect:?} should sit inside the field outline {outer:?}");
+
+            if rtl {
+                assert!(arrow_rect.center().x < input_rect.center().x, "rtl: arrow {arrow_rect:?} should sit left of field {input_rect:?}");
+            } else {
+                assert!(arrow_rect.center().x > input_rect.center().x, "ltr: arrow {arrow_rect:?} should sit right of field {input_rect:?}");
+            }
+        }
+
+        // 1. LTR: real WordApp ribbon Font Size ComboBox.
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
+        app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_eframe(|_| app);
+        h.run_steps(3);
+        assert_chevron_side(&mut h, false);
+
+        // 2. RTL: ComboBox inside an RTL flow places its chevron on the left (trailing) side.
+        let entries = [Entry::new("12".to_string(), "12".to_string()), Entry::new("14".to_string(), "14".to_string())];
+        let mut value = "12".to_string();
+        let mut h_rtl = crate::test_harness::builder().with_size(vec2(300.0, 120.0)).build_ui(move |ui| {
+            let _ = ComboBox::new("Font Size", Bind::bound(&mut value), &entries).show(ui);
+        });
+        craft::ui::shell::embed::before_input(&h_rtl.ctx, |_| {
+            craft::ui::runtime::frame::FrameInput::new(craft::ui::runtime::env::RootEnv::new().direction(craft::i18n::Direction::Rtl))
+        });
+        h_rtl.step();
+        assert_chevron_side(&mut h_rtl, true);
+    }
+}
