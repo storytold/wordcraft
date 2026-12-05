@@ -244,23 +244,22 @@ pub(crate) enum TextCarrier {
 ///
 /// Candidates for which this returns `false` can only ever grade interim `Warning`.
 pub(crate) fn is_potentially_measured_text_hit(container: TextContainer, child_class: TextChildClass, carrier: TextCarrier) -> bool {
-    match (container, child_class, carrier) {
+    matches!(
+        (container, child_class, carrier),
         (
             TextContainer::Wt,
             TextChildClass::NoNamespace | TextChildClass::ForeignNonWmlNonDml | TextChildClass::DrawingMlBr | TextChildClass::DrawingMlOther,
             TextCarrier::MainDocument,
-        ) => true,
-        (TextContainer::Wt, TextChildClass::NoNamespace, TextCarrier::HeaderPart | TextCarrier::UnresolvedHeaderPart) => true,
-        (TextContainer::WInstrText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
-        (TextContainer::WDelText, TextChildClass::NoNamespace, TextCarrier::MainDocument) => true,
-        (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::MainDrawingTable) => true,
-        (
-            TextContainer::AT,
-            TextChildClass::NoNamespace | TextChildClass::DrawingMlBr,
-            TextCarrier::ChartTitle | TextCarrier::UnresolvedChartTitle,
-        ) => true,
-        _ => false,
-    }
+        ) | (TextContainer::Wt, TextChildClass::NoNamespace, TextCarrier::HeaderPart | TextCarrier::UnresolvedHeaderPart)
+            | (TextContainer::WInstrText, TextChildClass::NoNamespace, TextCarrier::MainDocument)
+            | (TextContainer::WDelText, TextChildClass::NoNamespace, TextCarrier::MainDocument)
+            | (TextContainer::AT, TextChildClass::NoNamespace | TextChildClass::DrawingMlBr, TextCarrier::MainDrawingTable)
+            | (
+                TextContainer::AT,
+                TextChildClass::NoNamespace | TextChildClass::DrawingMlBr,
+                TextCarrier::ChartTitle | TextCarrier::UnresolvedChartTitle,
+            )
+    )
 }
 
 /// One resolved `STRUCT-TEXT-CHILD` candidate recorded during `scan_part` and graded once active
