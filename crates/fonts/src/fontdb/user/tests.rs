@@ -506,3 +506,101 @@ fn a_woff2_collection_font_listing_a_table_twice_is_refused() {
     let file = woff2_collection(3, &[vec![0, 1, 2], vec![0, 1, 2]]);
     assert_ne!(decode_font_file(&file), Err(UserFontError::BadWebFont(BAD_COLLECTION.into())));
 }
+
+fn with_custom_name_table(file: &str, records: &[(u16, u16, u16, u16, &str)]) -> Vec<u8> {
+    let data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap();
+    let mut encoded: Vec<(u16, u16, u16, u16, Vec<u8>)> = records
+        .iter()
+        .map(|&(pid, eid, lid, id, text)| {
+            let bytes = if pid == 1 { text.as_bytes().to_vec() } else { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+            (pid, eid, lid, id, bytes)
+        })
+        .collect();
+    encoded.sort_by_key(|&(pid, eid, lid, id, _)| (pid, eid, lid, id));
+    let mut name = Vec::new();
+    for v in [0u16, encoded.len() as u16, (6 + 12 * encoded.len()) as u16] {
+        name.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut offset = 0u16;
+    for &(pid, eid, lid, id, ref bytes) in &encoded {
+        for v in [pid, eid, lid, id, bytes.len() as u16, offset] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        offset += bytes.len() as u16;
+    }
+    for (_, _, _, _, bytes) in &encoded {
+        name.extend_from_slice(bytes);
+    }
+    let mut tbls: Vec<([u8; 4], Vec<u8>)> = tables(&data).into_iter().filter(|(tag, _)| tag != b"name").collect();
+    tbls.push((*b"name", name));
+    tbls.sort_by_key(|(tag, _)| *tag);
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+    out.extend_from_slice(&(tbls.len() as u16).to_be_bytes());
+    out.extend_from_slice(&[0; 6]);
+    let mut off = 12 + 16 * tbls.len();
+    for (tag, body) in &tbls {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(off as u32).to_be_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        off += body.len().next_multiple_of(4);
+    }
+    for (_, body) in &tbls {
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+#[test]
+fn forked_user_font_installs_alongside_parent_and_removes_cleanly() {
+    let db = db();
+    let psk = with_custom_name_table(
+        "SourceSerif4-Regular.ttf",
+        &[
+            (1, 0, 0, 1, "TH TestPSK"),
+            (1, 0, 0, 2, "Regular"),
+            (1, 0, 0, 16, "TH TestPSK"),
+            (1, 0, 0, 17, "Regular"),
+            (3, 1, 0x0409, 1, "TH TestPSK"),
+            (3, 1, 0x0409, 2, "Regular"),
+            (3, 1, 0x0409, 4, "THTestPSK"),
+            (3, 1, 0x0409, 16, "TH TestPSK"),
+            (3, 1, 0x0409, 17, "Regular"),
+            (3, 1, 0x0804, 16, "测试PSK"),
+        ],
+    );
+    let it9 = with_custom_name_table(
+        "SourceSerif4-Regular.ttf",
+        &[
+            (1, 0, 0, 1, "TH TestPSK"),
+            (1, 0, 0, 2, "Regular"),
+            (1, 0, 0, 16, "TH TestPSK"),
+            (1, 0, 0, 17, "Regular"),
+            (3, 1, 0x0409, 1, "TH TestIT๙"),
+            (3, 1, 0x0409, 2, "Regular"),
+            (3, 1, 0x0409, 4, "THTestIT๙"),
+            (3, 1, 0x0409, 16, "TH TestPSK"),
+            (3, 1, 0x0409, 17, "Regular"),
+            (3, 1, 0x0804, 16, "不应绑定"),
+        ],
+    );
+
+    let r_psk = db.install_font("THTestPSK.ttf", &psk).unwrap();
+    assert_eq!(r_psk.font.families(), vec!["TH TestPSK".to_string()]);
+    assert_eq!(db.english_family("测试PSK").as_deref(), Some("TH TestPSK"), "user font keeps localized names");
+
+    let r_it9 = db.install_font("THTestIT9.ttf", &it9).expect("forked font installs alongside parent");
+    assert_eq!(r_it9.font.families(), vec!["TH TestIT๙".to_string()]);
+    assert_eq!(db.face("TH TestIT๙", "Regular").family, "TH TestIT๙");
+    assert_eq!(db.face("TH TestPSK", "Regular").family, "TH TestPSK");
+    assert_ne!(db.face("TH TestIT๙", "Regular").id(), db.face("TH TestPSK", "Regular").id());
+    assert!(db.english_family("不应绑定").is_none(), "stale id16 localized name is ignored");
+
+    let gone = db.remove_user_font("TH TestIT๙").unwrap();
+    assert_eq!(gone.len(), 1);
+    assert!(!db.has_family("TH TestIT๙"));
+    assert!(db.has_family("TH TestPSK"), "removing forked font leaves parent untouched");
+    assert_eq!(db.face("TH TestPSK", "Regular").family, "TH TestPSK");
+}

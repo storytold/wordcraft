@@ -123,7 +123,7 @@ impl FontDb {
     /// family with only some of its styles (which would resolve, and be cached as, the wrong
     /// face). A file given a `name` its faces don't go by (a document's font table's, see
     /// [`FontDb::add_document_fonts`]) has them go by that name instead. Faces already present
-    /// (same family and style) are skipped. Returns how many were added.
+    /// (same family, style and legacy family) are skipped. Returns how many were added.
     pub(super) fn add_fonts(&self, files: Vec<(Vec<u8>, Option<String>)>) -> usize {
         let mut new = Vec::new();
         for (bytes, name) in files {
@@ -142,7 +142,7 @@ impl FontDb {
         }
         let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Indexed: a document's fonts may add hundreds of faces to thousands (#3716).
-        let key = |f: &FontFace| (f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase());
+        let key = |f: &FontFace| (f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase(), f.legacy_family.to_ascii_lowercase());
         let mut present: std::collections::HashSet<_> = faces.iter().map(|g| key(g)).collect();
         let mut added = 0;
         for f in new {
