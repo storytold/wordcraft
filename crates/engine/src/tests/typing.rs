@@ -272,6 +272,19 @@ fn shift_tab_and_tab_change_list_levels() {
 }
 
 #[test]
+fn tab_anywhere_in_bullet_item_indents_to_nested_levels() {
+    let mut s = typed("* One\nTwo\t");
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(1))]);
+    typ(&mut s, "\t");
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(2))]);
+    // Shift+Tab promotes back, and Undo reverts the last Tab step.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(1))]);
+    run(&mut s, "text.backTab", json!({}));
+    assert_eq!(paras(&s), vec![para("One", Some(0)), para("Two", Some(0))]);
+}
+
+#[test]
 fn backspace_at_the_start_of_an_item_removes_the_number_then_the_indent() {
     let mut s = typed("* One\nTwo");
     run(&mut s, "caret.home", json!({}));
