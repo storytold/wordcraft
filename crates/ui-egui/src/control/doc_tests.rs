@@ -112,11 +112,13 @@ fn closing_an_addressed_document_keeps_unsaved_work_unless_forced() {
     let r = send(&mut a, "engine.execute", json!({"command": "text.insert", "params": {"text": "x"}, "doc": first}));
     assert_eq!(r["ok"], false, "a closed document can't be addressed: {r}");
 
-    // A document without unsaved changes closes at once.
+    // A document without unsaved changes closes at once. (New replaces an untouched blank in its
+    // window, so the second document is one from a template: it opens beside the blank.)
     assert_eq!(exec(&mut a, "file.new", json!({}))["ok"], true);
     let clean = a.session.document_id();
-    assert_eq!(exec(&mut a, "file.new", json!({}))["ok"], true);
+    assert_eq!(exec(&mut a, "file.new", json!({"template": "letter"}))["ok"], true);
     let active = a.session.document_id();
+    assert_ne!(clean, active, "the template opened beside the blank");
     let r = send(&mut a, "engine.execute", json!({"command": "file.close", "doc": clean}));
     assert_eq!(r["ok"], true, "{r}");
     assert!(!a.session.is_open(clean) && a.session.is_open(second));

@@ -9408,7 +9408,7 @@ fn reading_page_color_follows_saved_prefs_and_new_documents() {
     assert_eq!(s.view.read_page_color, ReadPageColor::Sepia);
     let first = s.document_id();
     s.view.read_page_color = ReadPageColor::None;
-    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.new", json!({"replaceBlank": false}));
     assert_eq!(s.view.read_page_color, ReadPageColor::Sepia);
     run(&mut s, "view.readPageColor", json!({"value": "inverse"}));
     s.activate(first).unwrap();
@@ -13882,6 +13882,36 @@ fn rename_unsaved_document_names_the_file_not_the_document() {
     s.run("file.rename", &json!({"name": "Draft"})).unwrap();
     s.run("review.compare", &json!({"text": "changed", "showIn": "new"})).unwrap();
     assert!(s.file_name.is_none() && s.path.is_none());
+}
+
+/// New blank from an untouched blank replaces it in place, as Word does: no extra document
+/// (and so no extra window) is left behind. A used document or a template still gets its own.
+#[test]
+fn new_blank_replaces_an_untouched_blank_but_not_a_used_one() {
+    let mut session = s();
+    assert!(session.is_untouched_blank());
+    let first = session.document_id();
+    // The startup blank gives way to the new blank: one document, a fresh id.
+    run(&mut session, "file.new", json!({}));
+    assert_eq!(session.documents().len(), 1, "the untouched blank was replaced, not left open");
+    assert_ne!(session.document_id(), first, "it is a new document");
+    assert!(session.is_untouched_blank());
+
+    // A template still opens beside, even from an untouched blank.
+    run(&mut session, "file.new", json!({"template": "letter"}));
+    assert_eq!(session.documents().len(), 2, "a template opens beside the blank");
+
+    // A used blank is kept: New doesn't discard anything the user could want.
+    let mut used = s();
+    run(&mut used, "text.insert", json!({"text": "Keep me"}));
+    run(&mut used, "file.new", json!({}));
+    assert_eq!(used.documents().len(), 2, "the edited blank stays open");
+    assert!(used.documents().iter().any(|d| d.dirty), "the edited document is still dirty");
+
+    // An explicit replaceBlank:false forces a new document even from an untouched blank.
+    let mut kept = s();
+    run(&mut kept, "file.new", json!({"replaceBlank": false}));
+    assert_eq!(kept.documents().len(), 2, "replaceBlank:false keeps the blank");
 }
 
 /// A version snapshot belongs to the document it was taken from: opening another document (or
