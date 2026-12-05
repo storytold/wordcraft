@@ -258,11 +258,14 @@ impl WordApp {
     /// only on that close, so a quit that found nothing unsaved checks once more there and asks
     /// then if the text left something unsaved: a true answer can still turn into a prompt.
     pub fn quit(&mut self) -> bool {
-        let answered = self.quit_requested;
+        // A quit already pending: leave `quit_recheck` for the host's close, which a second quit must not use up.
+        if self.quit_requested && !self.printing.busy() {
+            return true;
+        }
         let go = self.close_requested();
         if go {
             self.quit_requested = true;
-            self.quit_recheck |= !answered;
+            self.quit_recheck = true;
         }
         go
     }
