@@ -91,6 +91,14 @@ fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
 /// Run a frame per entry of `steps` (its events), then a few quiet ones, and return every text
 /// drawn in the last.
 fn frames(ctx: &egui::Context, app: &mut WordApp, steps: Vec<Vec<egui::Event>>) -> Vec<String> {
+    let mut drawn = Vec::new();
+    for shape in draw_frames(ctx, app, steps) {
+        texts(&shape.shape, &mut drawn);
+    }
+    drawn
+}
+
+fn draw_frames(ctx: &egui::Context, app: &mut WordApp, steps: Vec<Vec<egui::Event>>) -> Vec<egui::epaint::ClippedShape> {
     // Wide enough that no ribbon tab overflows behind its scroll arrows.
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 900.0));
     let mut drawn = Vec::new();
@@ -108,11 +116,9 @@ fn frames(ctx: &egui::Context, app: &mut WordApp, steps: Vec<Vec<egui::Event>>) 
             app.ui(ui);
         });
         note_global_names();
-        drawn.clear();
-        for s in &out.shapes {
-            texts(&s.shape, &mut drawn);
-        }
+        // The audit reads shapes without rendering textures. Discard these deltas deliberately.
         out.textures_delta.clear();
+        drawn = out.shapes;
     }
     drawn
 }
@@ -413,11 +419,27 @@ fn runtime_data_is_exempt_and_wording_is_not() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the check went through the stub, not GitHub");
 }
 
+/// Locate the pointer target from the visible face, not from a fixed pixel or command dispatch.
+fn painted_control(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
+    fn find(shape: &egui::Shape, clip: egui::Rect, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let bounds = text.visual_bounding_rect().intersect(clip);
+                bounds.is_positive().then(|| bounds.center())
+            }
+            egui::Shape::Vec(children) => children.iter().find_map(|s| find(s, clip, label)),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|s| find(&s.shape, s.clip_rect, label)).unwrap_or_else(|| panic!("ribbon face {label:?} is not painted"))
+}
+
 /// Fails on interface text drawn without going through the catalog, listed per UI state, and
 /// prints the missing-translation report (`report_catalog_gaps`). `cargo xtask i18n-report` runs it
 /// with `--nocapture`; `cargo xtask test` and `ci` run it that way instead of in the main test run.
 /// It can also run with the other tests: input is synthetic and timed by `TIME`, Read Aloud never
 /// starts a speech thread, and process-wide names other tests change are gathered every frame.
+/// The daily audit also hovers and clicks every ribbon control.
 #[test]
 fn untranslated_interface_text() {
     let ctx = crate::test_harness::context();
@@ -534,8 +556,39 @@ fn untranslated_interface_text() {
     let _ = app.run("ui.tab", json!({"tab": "Equation"}));
     let drawn = frame(&ctx, &mut app);
     record(&app, "tab Equation", drawn);
-    // Every ribbon control on every tab, and whatever menu or dialog it opens. A fresh app per
-    // tab keeps one tab's commands from changing the next.
+    // A composed ribbon face, a separately translated tooltip, and menu rows reached by a real click.
+    // Start clean so a preceding contextual tab or dialog can't cover the pointer target.
+    let ctx = crate::test_harness::context();
+    super::embedded_host(&ctx);
+    let mut app = pseudo_app(&ctx);
+    app.run("ui.tab", json!({"tab": "References"})).unwrap();
+    let title = crate::i18n::fmt(super::tr(super::Lang::PSEUDO, "Style: {style}"), &[("style", &app.session.bib_style)]);
+    let shapes = draw_frames(&ctx, &mut app, Vec::new());
+    let at = painted_control(&shapes, &title);
+    let mut hover = vec![vec![egui::Event::PointerMoved(at)]];
+    hover.resize_with(6, Vec::new);
+    let hovered = frames(&ctx, &mut app, hover);
+    assert!(hovered.iter().any(|t| t == "⟦Citation Style⟧"), "Citation Style tooltip was not translated");
+    record(&app, "References › Citation Style hover", hovered);
+    let drawn = frames(&ctx, &mut app, click(at, egui::PointerButton::Primary));
+    assert!(drawn.iter().any(|t| t == "⟦Harvard (Anglia)⟧"), "click did not open the translated Citation Style menu");
+    record(&app, "References › Citation Style click", drawn);
+    if crate::test_harness::full_locale_audit() {
+        audit_ribbon_controls(&tabs, &mut record);
+    }
+    super::apply_language(super::Lang::EN);
+    let mut report = String::new();
+    for (text, states) in &found {
+        let mut states = states.clone();
+        states.sort();
+        states.dedup();
+        report.push_str(&format!("{:?}  [{}]\n", unmarked(text), states.join(", ")));
+    }
+    report_catalog_gaps(super::I18N.looked_up());
+    assert!(found.is_empty(), "{} interface texts skip translation (wrap them in tl!):\n{report}", found.len());
+}
+
+fn audit_ribbon_controls(tabs: &[&str], mut record: impl FnMut(&WordApp, &str, Vec<String>)) {
     // A fresh app per control, set up the same way, so no click changes what the next one hits
     // (Escape, for one, leaves an equation and takes the Equation tab with it).
     let contextual = ["Table Design", "Table Layout", "Equation", "Chart Design", "SmartArt Design"];
@@ -565,16 +618,6 @@ fn untranslated_interface_text() {
             record(&app, &format!("{tab} › click"), drawn);
         }
     }
-    super::apply_language(super::Lang::EN);
-    let mut report = String::new();
-    for (text, states) in &found {
-        let mut states = states.clone();
-        states.sort();
-        states.dedup();
-        report.push_str(&format!("{:?}  [{}]\n", unmarked(text), states.join(", ")));
-    }
-    report_catalog_gaps(super::I18N.looked_up());
-    assert!(found.is_empty(), "{} interface texts skip translation (wrap them in tl!):\n{report}", found.len());
 }
 
 /// The missing-translation report (craft-i18n's S3; `cargo xtask i18n-report`, part of `cargo xtask
@@ -803,16 +846,15 @@ fn frame_at(ctx: &egui::Context, app: &mut WordApp, width: f32) -> Vec<(String, 
     drawn
 }
 
-/// The Arabic interface is mirrored: reading starts at the right. And nothing in it can panic:
-/// every tab (wide, and narrow enough to scroll), File page, dialog, pane, context menu and
-/// ribbon control is laid out right to left.
+/// The Arabic interface is mirrored: reading starts at the right. The daily audit also renders
+/// every tab at several widths, every File page, dialog and pane, and exercises the context menu
+/// and ribbon controls right to left.
 #[test]
 fn the_arabic_interface_is_mirrored_and_never_panics() {
-    // Arabic comes from the craft-i18n catalogs: a build without them (English only) has nothing to mirror.
-    let Some(ar) = super::Lang::from_code("ar") else {
-        eprintln!("skipped: built without the craft-i18n Arabic catalog (set CRAFT_I18N_DIR to a checkout)");
+    let Some(ar) = crate::test_harness::locale_for_audit("ar") else {
         return;
     };
+    let full = crate::test_harness::full_locale_audit();
     let start = |ctx: &egui::Context| {
         let mut app = fresh_app(ctx);
         app.ui.language = "ar".into();
@@ -830,6 +872,7 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
         drawn.iter().find(|(t, _)| t == label).map(|(_, x)| *x).unwrap_or_else(|| panic!("{english} is not drawn"))
     };
     // Tabs run from the right: File, Home, Insert … and the Share button is at the far left.
+    assert_ne!(super::tr(ar, "Home"), "Home", "exercise a translated tab, not just English fallback");
     let drawn = frame_at(&ctx, &mut app, 1600.0);
     let (file, home, insert, share) = (x_of(&drawn, "File"), x_of(&drawn, "Home"), x_of(&drawn, "Insert"), x_of(&drawn, "Share"));
     assert!(file > home && home > insert && insert > 800.0, "tabs: {file} {home} {insert}");
@@ -861,15 +904,20 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
         assert_eq!(app.root_env().direction, craft::i18n::Direction::Ltr);
         super::apply_language(ar);
     }
-    // Everything else: no panic at any width.
+    // #910: also exercise Layout's dense Paragraph grid at the narrowest RTL width on PRs.
     let tabs: Vec<&str> = crate::ribbon::TABS.iter().copied().filter(|t| *t != "File").collect();
-    for tab in &tabs {
-        let _ = app.run("ui.tab", json!({"tab": tab}));
-        for width in [2560.0, 1100.0, 420.0] {
-            frame_at(&ctx, &mut app, width);
+    if full {
+        for tab in &tabs {
+            app.run("ui.tab", json!({"tab": tab})).unwrap();
+            for width in [2560.0, 1100.0, 420.0] {
+                frame_at(&ctx, &mut app, width);
+            }
         }
+    } else {
+        app.run("ui.tab", json!({"tab": "Layout"})).unwrap();
+        frame_at(&ctx, &mut app, 420.0);
     }
-    let _ = app.run("ui.tab", json!({"tab": "Home"}));
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
     // Reading Mode's toolbar is mirrored too: its far-side button ("Edit Document") is at the left.
     let _ = app.run("view.readMode", json!({}));
     let drawn = frame_at(&ctx, &mut app, 1600.0);
@@ -887,10 +935,12 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
         assert!(preview < f32::MAX, "the preview's page indicator is drawn");
         assert!(preview + 100.0 < settings, "print page at {width}: settings {settings}, preview {preview}");
     }
-    for page in ["home", "new", "open", "info", "export", "print", "options"] {
-        let _ = app.run("ui.backstage", json!({"value": true, "page": page}));
-        frame(&ctx, &mut app);
-        frame_at(&ctx, &mut app, 500.0);
+    if full {
+        for page in ["home", "new", "open", "info", "export", "print", "options"] {
+            let _ = app.run("ui.backstage", json!({"value": true, "page": page}));
+            frame(&ctx, &mut app);
+            frame_at(&ctx, &mut app, 500.0);
+        }
     }
     let _ = app.run("ui.backstage", json!({"value": false}));
     // A dialog's columns start at the right too. Main's Go To set its list of targets beside its page number box; the
@@ -901,6 +951,13 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
     let (targets, buttons) = (x_of(&drawn, "Go to what:"), x_of(&drawn, "Next"));
     assert!(targets > buttons, "Go To: targets {targets}, buttons {buttons}");
     crate::dialogs::host::close_all(&mut app, &ctx);
+    if full {
+        audit_arabic_states(&ctx, &mut app, &tabs, start);
+    }
+    super::apply_language(super::Lang::EN);
+}
+
+fn audit_arabic_states(ctx: &egui::Context, app: &mut WordApp, tabs: &[&str], start: impl Fn(&egui::Context) -> WordApp) {
     let dialogs = [
         "font",
         "paragraph",
@@ -965,28 +1022,28 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
     ];
     for name in dialogs {
         let _ = app.run("ui.dialog", json!({"name": name}));
-        frame(&ctx, &mut app);
-        crate::dialogs::host::close_all(&mut app, &ctx);
+        frame(ctx, app);
+        crate::dialogs::host::close_all(app, ctx);
     }
     let panes: Vec<String> =
         app.session.registry.all().iter().map(|c| c.id.to_string()).filter(|id| id.starts_with("view.") && id.ends_with("Pane")).collect();
     for pane in &panes {
         let _ = app.run(pane, json!({"value": true}));
-        frame(&ctx, &mut app);
-        frame_at(&ctx, &mut app, 600.0);
+        frame(ctx, app);
+        frame_at(ctx, app, 600.0);
         let _ = app.run(pane, json!({"value": false}));
     }
-    frames(&ctx, &mut app, click(egui::pos2(1280.0, 520.0), egui::PointerButton::Secondary));
-    frames(&ctx, &mut app, escape());
+    frames(ctx, app, click(egui::pos2(1280.0, 520.0), egui::PointerButton::Secondary));
+    frames(ctx, app, escape());
     let _ = app.run("insert.table", json!({"rows": 2, "cols": 2}));
     for tab in ["Table Design", "Table Layout"] {
         let _ = app.run("ui.tab", json!({"tab": tab}));
-        frame(&ctx, &mut app);
-        frame_at(&ctx, &mut app, 600.0);
+        frame(ctx, app);
+        frame_at(ctx, app, 600.0);
     }
     let _ = app.run("insert.equation", json!({}));
     let _ = app.run("ui.tab", json!({"tab": "Equation"}));
-    frame(&ctx, &mut app);
+    frame(ctx, app);
     // Every ribbon control on every tab, hovered and clicked: its tooltip, menu or dialog.
     let contextual = ["Table Design", "Table Layout", "Equation"];
     let open = |tab: &str| {
@@ -1014,5 +1071,4 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
             }
         }
     }
-    super::apply_language(super::Lang::EN);
 }

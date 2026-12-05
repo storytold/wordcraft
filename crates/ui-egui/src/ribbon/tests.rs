@@ -408,11 +408,13 @@ fn smart_art_design_layouts_are_one_strip_and_size_is_labelled() {
     }
 }
 
-/// No group's content runs into its label: View › Show stacked four check boxes in a column
-/// made for three, so "Hide White Space" was drawn under "Show". Every tab, every language: each
-/// control lies inside its group's access node.
+/// No group's content runs into its label. Keep the #910 View, Developer and Layout regressions,
+/// including long German and RTL Arabic labels; the daily run checks every tab in every locale.
 #[test]
 fn ribbon_groups_fit_above_their_labels() {
+    use crate::i18n::{Lang, tr};
+    use egui::accesskit::Role;
+
     fn rects(node: &egui_kittest::Node<'_>, out: &mut Vec<egui::Rect>) {
         for child in node.children() {
             // The framework's parts (a split button's arrow, a field's adornments) can be nodes with no
@@ -438,16 +440,53 @@ fn ribbon_groups_fit_above_their_labels() {
     // Menu and popup bodies the framework measures in a hidden layer below the window carry access nodes under the
     // app's groups; they are never drawn, so they cannot run into a label. Only what lies on screen is checked.
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(2560.0, 900.0));
-    for lang in crate::i18n::Lang::all() {
+    let full = crate::test_harness::full_locale_audit();
+    let german = crate::test_harness::locale_for_audit("de");
+    let arabic = crate::test_harness::locale_for_audit("ar");
+    let all_tabs = super::TABS.iter().copied().filter(|&t| t != "File").collect::<Vec<_>>();
+    for lang in Lang::all() {
+        let smoke: &[&str] = if lang == Lang::EN {
+            &["View", "Developer", "Layout"]
+        } else if Some(lang) == german {
+            &["View", "Layout"]
+        } else if Some(lang) == arabic {
+            &["View", "Home"]
+        } else {
+            &[]
+        };
+        let tabs = if full || lang == Lang::EN { all_tabs.as_slice() } else { smoke };
+        if tabs.is_empty() {
+            continue;
+        }
         h.state_mut().run("ui.language", json!({"value": lang.code()})).unwrap();
-        for tab in super::TABS.iter().filter(|t| **t != "File") {
+        for &tab in tabs {
             h.state_mut().run("ui.tab", json!({"tab": tab})).unwrap();
             crate::test_harness::frames(&mut h, 3);
+            if smoke.contains(&tab) {
+                let group = match tab {
+                    "View" => "Show",
+                    "Developer" => "Controls",
+                    "Layout" => "Paragraph",
+                    "Home" => "Clipboard",
+                    _ => unreachable!("every smoke tab has a group witness"),
+                };
+                let bounds = h.get_by_role_and_label(Role::Group, tr(lang, group)).rect();
+                assert!(bounds.is_positive() && screen.intersects(bounds), "{lang:?} {tab}: {group} must be on screen");
+                if tab == "View" {
+                    let label = tr(lang, "Hide White Space");
+                    if lang != Lang::EN {
+                        assert_ne!(label, "Hide White Space", "{lang:?}: exercise translated checkbox text");
+                    }
+                    let hide = h.get_by_role_and_label(Role::CheckBox, label).rect();
+                    let last = h.get_by_role_and_label(Role::CheckBox, tr(lang, "Navigation Pane")).rect();
+                    assert!(hide.bottom() <= last.bottom() + 1.0, "{lang:?}: Hide White Space runs below the third row: {hide:?}, {last:?}");
+                }
+            }
             // The ribbon's groups: every labelled container is a group node (the document, its page text, the task
             // pane area), and those below the ribbon are not what this checks.
             let ribbon_bottom = h.state().canvas.canvas_rect().map_or(f32::INFINITY, |c| c.top());
             let groups = h
-                .query_all(By::new().role(egui::accesskit::Role::Group))
+                .query_all(By::new().role(Role::Group))
                 .filter(|g| g.accesskit_node().raw_bounds().is_some() && g.rect().bottom() <= ribbon_bottom + 1.0);
             for group in groups {
                 let frame = group.rect();

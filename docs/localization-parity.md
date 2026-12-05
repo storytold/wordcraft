@@ -115,9 +115,14 @@ region's language is Spanish (`es-UY` on a Uruguayan system, `es-MX` on a Mexica
 Spain's `es-ES` (#3360).
 
 **Interface audit (runs in CI).** `cargo xtask i18n-report` runs `untranslated_interface_text`,
-which lays the app out in a pseudo-language (every tab, File page, dialog, pane, the right-click
-menu, and a hover and a click on every ribbon control) and fails on visible text that skipped the
-catalog. It then prints the missing-translation report described above, which never fails. Proper names (citation styles such as APA or
+which lays the app out in a pseudo-language (tabs, File pages, dialogs, panes, the right-click
+menu, and a real hover and click on the Citation Style ribbon menu) and fails on visible text that
+skipped the catalog. It then prints the missing-translation report described above, which never fails.
+PR checks also retain the Arabic placement checks and the ribbon overlap cases in English, German and
+Arabic. The daily FreeBSD x86_64 workspace test run sets `WORDCRAFT_FULL_LOCALE_AUDIT=1` to also
+crawl every ribbon control in the original audit, run the full Arabic width/state sweep and check every
+offered locale on every ordinary ribbon tab. Set that same variable with the pinned catalogs to run
+the full sweep locally. Proper names (citation styles such as APA or
 GOST, LaTeX, Unicode) and `bad parameters:` errors, which name a command's JSON parameters for
 scripts and MCP, stay English. Size labels (Envelopes, Labels, Layout › Size) are translated
 patterns (`{name}   {height} × {width} in`) with the region's decimal separator; paper names
