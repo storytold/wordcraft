@@ -143,6 +143,9 @@ pub(super) const MISSING_SANS_FONT: &str = "Calibri";
 /// 4. in [`MISSING_SANS_FONT`] otherwise: a swiss font with or without an alternate, and a modern
 ///    one with none.
 ///
+/// With no roman or modern hint, a family with a serif or monospace fallback keeps its name so
+/// the font resolver can use that fallback instead of Calibri.
+///
 /// Rules 2 to 4 skip a Thai font (drawn in a Thai face, #1549), a symbol font, and a font with
 /// substitutes of its own (Times New Roman is roman in every font table, and where it isn't
 /// installed Liberation Serif has its metrics; Word never meets it missing): those keep `font`,
@@ -186,7 +189,7 @@ fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
     if let Some(alt) = alternate.map(str::trim).filter(drawable) {
         return alt;
     }
-    let modern_alternate_missing = alternate.is_some() && listed(&settings.modern_fonts);
+    let modern = listed(&settings.modern_fonts);
     // Thai, symbol and fonts with substitutes of their own keep their name: those substitutes
     // draw them, Cambria and Calibri wouldn't.
     let keeps_name = wordcraft_fonts::word::is_thai_family(font)
@@ -196,9 +199,9 @@ fn lookup<'f>(doc: &'f Document, font: &'f str, run_font: bool) -> &'f str {
         font
     } else if let Some(core) = run_font.then(|| core_font_named_by(font)).flatten() {
         core
-    } else if roman || modern_alternate_missing {
+    } else if roman || (modern && alternate.is_some()) {
         MISSING_ROMAN_FONT
-    } else if run_font && !font.contains(';') {
+    } else if run_font && !font.contains(';') && (modern || !wordcraft_fonts::word::uses_generic_serif_or_monospace_fallback(font)) {
         MISSING_SANS_FONT
     } else {
         font
