@@ -4812,24 +4812,3 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
         assert_eq!(second.drop_cap_font, None, "{position}");
     }
 }
-
-/// #8986: in top-to-bottom vertical text Up/Down step along the line and Left/Right go to the
-/// line left/right of it (the next/previous paragraph here), as in Word.
-#[test]
-fn arrows_follow_vertical_text() {
-    let mut d = wordcraft_doc::Document::from_text("abc\ndef\nghi");
-    d.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
-    let mut s = Session::new(d);
-    run(&mut s, "caret.set", json!({"pos": {"block": 1, "off": 1}}));
-    let at = |s: &Session| (s.sel.focus.path.clone(), s.sel.focus.off);
-    run(&mut s, "caret.down", json!({}));
-    assert_eq!(at(&s), (wordcraft_doc::Path::top(1), 2));
-    run(&mut s, "caret.up", json!({}));
-    run(&mut s, "caret.up", json!({}));
-    assert_eq!(at(&s), (wordcraft_doc::Path::top(1), 0));
-    run(&mut s, "caret.left", json!({}));
-    assert_eq!(at(&s), (wordcraft_doc::Path::top(2), 0), "Left is the next line");
-    run(&mut s, "caret.right", json!({}));
-    run(&mut s, "caret.right", json!({}));
-    assert_eq!(at(&s), (wordcraft_doc::Path::top(0), 0), "Right is the previous line");
-}

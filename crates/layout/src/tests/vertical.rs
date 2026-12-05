@@ -171,3 +171,21 @@ fn a_click_outside_a_floating_table_in_a_vertical_section_skips_its_cells() {
     // Inside the table a click still lands in a cell.
     assert!(l.hit(0, cx, cy, StoryRef::Body).unwrap().path.0.len() > 1);
 }
+
+/// #8986: in vertical text the next line is the next paragraph's, left of this one, at the same
+/// distance along it; the first and last lines have no previous/next.
+#[test]
+fn turned_line_steps_to_the_adjacent_column() {
+    crate::test_fonts();
+    let mut d = Document::from_text("abc\ndef\nghi");
+    d.last_section.text_direction = TextDirection::Down;
+    let l = lay(&d);
+    let p = Pos::body(1, 1);
+    assert_eq!(l.turn_at(&p, 0), Some(TextDirection::Down));
+    let (next, g) = l.turned_line(&p, None, true, 0).unwrap();
+    assert_eq!((next.path, next.off), (Path::top(2), 1));
+    let (prev, _) = l.turned_line(&p, Some(g), false, 0).unwrap();
+    assert_eq!((prev.path, prev.off), (Path::top(0), 1));
+    assert!(l.turned_line(&Pos::body(2, 0), None, true, 0).is_none());
+    assert_eq!(lay(&Document::from_text("abc")).turn_at(&Pos::body(0, 0), 0), None);
+}
