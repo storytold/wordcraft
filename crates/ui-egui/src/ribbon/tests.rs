@@ -556,7 +556,9 @@ fn picture_format_offers_multi_picture_commands_for_a_shape_first_selection() {
     assert!(h.query_by_label("Crop").is_none());
     h.get_by_role_and_label(Role::Button, "Border").click();
     crate::test_harness::frames(&mut h, 2);
-    assert!(h.query_by_label("Thin").is_some(), "the Picture Border menu can be opened");
+    // The border's rows are Word's list: the weight in points and the dash patterns (#9231).
+    assert!(h.query_by_label("Weight").is_some(), "the Picture Border menu can be opened");
+    assert!(h.query_by_label("Dashes").is_some(), "the Picture Border menu offers the dashes");
 }
 
 /// #2573, #1901: Picture Format › Size's width shows the interface unit and takes a size typed
