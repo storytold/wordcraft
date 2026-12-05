@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::props::{
-    Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont, Underline, VertAlign,
+    Align, Border, Borders, CharProps, CombineBrackets, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont,
+    Underline, VertAlign,
 };
 use crate::styles::{StyleKind, StyleSheet};
 
@@ -78,6 +79,11 @@ pub struct ResolvedChar {
     pub size_cs: f32,
     pub bold_cs: bool,
     pub italic_cs: bool,
+    /// Two lines in one (`w:eastAsianLayout/@w:combine`, 割注): the run is set on two half-size
+    /// sub-lines inside one line, with these brackets around it. `None` = ordinary text. Word
+    /// shows round brackets when `combineBrackets` is not given (the dialog's default).
+    #[serde(default)]
+    pub combine: Option<CombineBrackets>,
 }
 
 impl ResolvedChar {
@@ -130,6 +136,7 @@ impl ResolvedChar {
             // `w:szCs` (#4197).
             bold_cs: c.bold_cs.or(c.bold.filter(|_| c.cs != Some(true))).unwrap_or(false),
             italic_cs: c.italic_cs.or(c.italic.filter(|_| c.cs != Some(true))).unwrap_or(false),
+            combine: c.east_asian_layout.as_ref().filter(|l| l.combine == Some(true)).map(|l| l.combine_brackets.unwrap_or(CombineBrackets::Round)),
         }
     }
     /// The formatting complex-script text in this run is drawn with: the complex-script font,
