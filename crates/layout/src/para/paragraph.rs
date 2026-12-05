@@ -63,6 +63,7 @@ impl Slot {
             obj_d,
             dot: false,
             kern: 0.0,
+            metric_notice: 0,
         }
     }
 }
@@ -594,7 +595,8 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         }
         x += c.adv;
     }
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x })
+    let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
@@ -697,6 +699,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         levels,
         shown: Vec::new(),
         substituted: Vec::new(),
+        metric_notices: Default::default(),
     };
     let mut cx =
         Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
@@ -732,6 +735,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let mut pl = ParaLayout {
         rp,
         substituted: b.substituted,
+        metric_notices: b.metric_notices.sets,
         styles: b.styles,
         glyphs: b.glyphs,
         clusters: b.clusters,
@@ -835,6 +839,7 @@ fn collapse(pl: &mut ParaLayout) {
     pl.label = None;
     // It draws nothing, so no font it asks for is shown in another (its label was shaped).
     pl.substituted.clear();
+    pl.metric_notices.clear();
     // Its shading and borders would be drawn across the page at no height.
     pl.rp.shading = None;
     pl.rp.borders = None;
