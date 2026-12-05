@@ -7014,6 +7014,7 @@ mod tests {
             )
         };
         let markup_dt = r#"<!DOCTYPE w:document [<!ENTITY rep "<w15:repeatingSection/>">]>"#;
+        let sdt_pr_dt = r#"<!DOCTYPE w:document [<!ENTITY repPr "<w:sdtPr><w15:repeatingSection/></w:sdtPr>">]>"#;
         let ext_dt = r#"<!DOCTYPE w:document SYSTEM "ext.dtd">"#;
         let plain_dt = r#"<!DOCTYPE w:document [<!ENTITY plain "text">]>"#;
 
@@ -7051,8 +7052,8 @@ mod tests {
             (
                 "direct child of outer sdt before sdtContent",
                 wrap(
-                    markup_dt,
-                    "<w:p><w:sdt>&rep;<w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
+                    sdt_pr_dt,
+                    "<w:p><w:sdt>&repPr;<w:sdtContent><w:sdt><w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:sdtContent></w:sdt></w:p>",
                 ),
             ),
         ] {
