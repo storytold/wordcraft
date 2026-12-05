@@ -1194,6 +1194,27 @@ fn page_setup_keeps_an_exact_margin_it_didnt_change() {
     assert_eq!((x.margin_top, x.margin_bottom, x.margin_left), (50.0, -40.0, 80.0), "the changed one set, the other kept");
 }
 
+#[test]
+fn page_setup_turning_page_keeps_exact_margin_size_on_new_side() {
+    let mut h = app_harness(app_with("Page"));
+    h.run_steps(2);
+    let sect = |h: &egui_kittest::Harness<'_, WordApp>| wordcraft_engine::cmd::page::sect(&h.state().session);
+    {
+        let x = &mut h.state_mut().session.doc.last_section;
+        (x.margin_top, x.margin_bottom, x.margin_left, x.margin_right) = (-60.0, -40.0, 72.0, 54.0);
+    }
+    // Turning portrait -> landscape in the dialog rotates the shown margins (top -> right, bottom -> left).
+    page_setup(&mut h, |f| {
+        set_landscape(f, true);
+        let (t, b, l, r) = (f.margins.top, f.margins.bottom, f.margins.left, f.margins.right);
+        (f.margins.top, f.margins.bottom, f.margins.left, f.margins.right) = (l, r, b, t);
+    });
+    assert!(!is_open(h.state(), "pageSetup"));
+    let x = sect(&h);
+    assert!(x.landscape);
+    assert_eq!((x.margin_top, x.margin_bottom, x.margin_left, x.margin_right), (72.0, 54.0, 40.0, 60.0));
+}
+
 /// #1433: one OK in Page Setup is one undo step, whichever order its commands run in (the
 /// size first; the margins first; margins of 0 in between), and Undo restores the section.
 #[test]
