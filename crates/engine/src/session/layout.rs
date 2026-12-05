@@ -300,6 +300,7 @@ mod tests {
 
     #[test]
     fn layout_drops_stale_revision_slot_but_keeps_same_revision_mode() {
+        let _dict_guard = crate::custom_dict::dict_test_lock();
         let mut session = Session::new(Document::new());
         let first = session.layout();
         let first_weak = Arc::downgrade(&first);
