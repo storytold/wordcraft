@@ -2005,7 +2005,7 @@ fn emit_part_text_child_hits(
         collections: "field.charts*1,field.headers*1,type.Vec*1";
         scope: "per-part literal measured-cell Error, MCE carrier withholding, and interim Warning emission";
         loss: "per-rule finding cap";
-        fallback: "emit Error only for active measured REFUSES cells; withhold to Incomplete when activation depends on a leading mc:Fallback or unresolved branch; otherwise grade Warning interim";
+        fallback: "emit Error only for active measured REFUSES cells; withhold to Incomplete only for candidates that would grade Error on an active carrier when activation depends on a leading mc:Fallback or unresolved carrier reference; otherwise grade Warning interim (candidates that would only grade interim Warning still emit Warning)";
         package_loss: "independent";
     }
 
@@ -2072,7 +2072,7 @@ fn emit_struct_text_child_findings(pkg: &Package, pending: PendingTextScans, acc
         collections: "field.hits_by_part*1,field.main_chart_refs*1,field.main_header_refs*1";
         scope: "literal measured-cell Error table and interim Warning emission for STRUCT-TEXT-CHILD";
         loss: "per-rule finding cap or pooled candidate cap";
-        fallback: "emit Error only for exact measured REFUSES cells; withhold when activation depends on a leading mc:Fallback or unresolved branch; grade all other candidates Warning (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848)";
+        fallback: "emit Error only for exact measured REFUSES cells; withhold to Incomplete only for candidates that would grade Error on an active carrier when activation depends on a leading mc:Fallback or unresolved carrier reference; grade all other candidates Warning (EXPEDIENT INTERIM — measurement owed; see #8839 and #8848; interim-only candidates still emit Warning)";
         package_loss: "independent";
     }
 

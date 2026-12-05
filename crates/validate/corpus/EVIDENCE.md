@@ -595,7 +595,9 @@ and unit-qualified coordinate measures are preserved.
 **Inclusion criterion (critic disposition (a)):** Emit `Error / Observed` ONLY
 when `(container, child_class, placement)` matches an exact, unconfounded
 REFUSES cell on record below. Unmeasured sibling containers stay out of the rule
-set; confounded rows (`V9` / `F40`) withhold to `Incomplete`; every other
+set; the confounded `V9` row (a text container inside an `a:ext` payload subtree
+with a non-exempt element child; `F40` is its clean refusal control, not a
+withheld fixture) withholds to `Incomplete`; every other
 candidate combination in the four checked containers (`w:t`, `w:instrText`,
 `w:delText`, `a:t`) grades `Warning / MsDocumented` (`EXPEDIENT INTERIM —
 measurement owed`, tracked under #8839 and #8848).
@@ -617,7 +619,10 @@ measurement owed`, tracked under #8839 and #8848).
 Every unconfounded refusing row below is graded `Error / Observed`
 (`Verdict::Fail`) for its exact probed `(container, child_class, placement)`
 cell only. Every opening row produces no finding (`Verdict::Pass`). The
-confounded `a:ext` row (`V9` / `F40`) is withheld (`Verdict::Incomplete`).
+confounded `a:ext` row (`V9`, paired with refusal control `F40`) is withheld
+(`Verdict::Incomplete`) only when a non-exempt element child is present; `F40`
+has no element child in any text container and expects `Verdict::Pass` from this
+check.
 
 | Fixture | Shape (exact probed cell) | Word for Windows | Validator verdict & grade |
 | --- | --- | --- | --- |
@@ -631,20 +636,23 @@ confounded `a:ext` row (`V9` / `F40`) is withheld (`Verdict::Incomplete`).
 | `V7` | `a:t` with no-namespace element child (`<br/>`) in the exact root-to-`a:t` probed DrawingML table carrier (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/table"]/a:tbl/a:tr/a:tc/a:txBody/a:p/a:r/a:t`) or active chart title (`w:document/w:body/w:p/w:r/w:drawing/wp:inline/a:graphic/a:graphicData[@uri="http://schemas.openxmlformats.org/drawingml/2006/chart"]/c:chart` -> `chart` rel -> exact `chart+xml` -> exact root-to-`a:t` `c:chartSpace/c:chart/c:title/c:tx/c:rich/a:p/a:r/a:t`) | Refuses | `Fail` — `Error / Observed` |
 | `F41` | `a:t` with `<a:br/>` child in the same probed DrawingML table or active chart-title carrier (`a:t` tolerates no `<a:br/>`, unlike `w:t` with `<w:br/>`) | Refuses | `Fail` — `Error / Observed` |
 | `V8` | `w:t` in a `w:hdr` part bound by an active `w:headerReference` (`w:type` in `default`/`first`/`even`) under an active `w:sectPr` (`w:document/w:body/w:sectPr` or `w:document/w:body/w:p/w:pPr/w:sectPr`) in `document.xml` (`header` rel + exact `header+xml` CT), with no-namespace element child (`<br/>`) | Refuses | `Fail` — `Error / Observed` |
-| `V9` | `w:t` inside an `a:ext` payload subtree (`wp:docPr/a:extLst/a:ext`) with an element child | Refuses (**confounded** — see `F40` below) | **Withheld** — `Incomplete` (no finding; never Errors) |
-| `F40` | Benign `a:ext` inside `wp:docPr/a:extLst` (no text-container child defect) | Refuses on its own | Confound negative control for `V9` (paired-control design owed under #8848) |
+| `V9` | `w:t` inside an `a:ext` payload subtree (`wp:docPr/a:extLst/a:ext`) with a non-exempt element child | Refuses (**confounded** — see `F40` below) | **Withheld** — `Incomplete` (no finding; never Errors) |
+| `F40` | Benign `a:ext` inside `wp:docPr/a:extLst` (no text-container element child defect) | Refuses on its own | `Pass` from `STRUCT-TEXT-CHILD` (refusal control demonstrating `V9` is confounded; paired-control design owed under #8848) |
 | `V1` | `w:t` with WML-vocabulary `<w:br/>` child | Opens | `Pass` (no finding) |
 | `V2` | `w:t` with WML-vocabulary `<w:tab/>` child | Opens | `Pass` (no finding) |
 | `V10` | Element child in a text container in an unreferenced/orphan part, even with a header or chart content-type override | Opens | `Pass` (no finding) |
 | `V11` | Run wrapped in `mc:Ignorable` content that Word discards | Opens | `Pass` (no finding) |
 
 **Confound note (`a:ext`, `V9` / `F40`):** Batch 2 (`F40`) shows that the
-negative control — a benign `a:ext` inside `wp:docPr/a:extLst` with no
-text-container child defect — refuses on its own, so `V9` is confounded and
-does not establish that the `w:t` child caused refusal. Any text container
-inside an `a:ext` payload subtree is therefore **withheld to `Incomplete`**
-(never graded `Error`). A paired-control measurement design for `a:ext`
-payloads is owed under #8848.
+refusal control — a benign `a:ext` inside `wp:docPr/a:extLst` with no
+text-container element child defect — refuses on its own, so `V9` is confounded
+and does not establish that the `w:t` child caused refusal. Withholding inside
+an `a:ext` payload subtree applies **only when a text container contains a
+non-exempt element child** (excluding known-open `<w:br/>` and `<w:tab/>` in
+`w:t`); such candidates are **withheld to `Incomplete`** (never graded `Error`).
+A text-only `w:t` inside `a:ext` (like the clean refusal control `F40`) does not
+trigger `STRUCT-TEXT-CHILD` and expects `Pass`. A paired-control measurement
+design for `a:ext` payloads is owed under #8848.
 
 ### Expedient interim scope (`Warning / MsDocumented` — measurement owed)
 
@@ -704,9 +712,16 @@ MsDocumented** (`EXPEDIENT INTERIM — measurement owed`; tracked under #8839 an
     `Incomplete` instead of resolving — both for in-branch text-container
     defects and when a header or chart part's only otherwise-qualifying carrier
     reference (`w:headerReference` or `c:chart`) sits inside a leading
-    `mc:Fallback` (or unresolved MCE branch). References in definitively
-    resolved `mc:Choice` / unselected `mc:Fallback` branches behave normally.
-    Local handling is replaced when #8848 lands.
+    `mc:Fallback` (or unresolved MCE branch). Carrier withholding applies
+    **only to candidates that would grade `Error` on an active carrier** (for
+    example, `w:t` with a no-namespace child in `w:hdr`, or `a:t` with a
+    no-namespace or `<a:br/>` child in a chart title); a candidate that would
+    only grade interim `Warning` regardless of carrier activation (for example,
+    `w:t` with a resolved foreign child in a header whose only reference is in
+    a leading `mc:Fallback`) is not withheld and still emits its interim
+    `Warning`. References in definitively resolved `mc:Choice` / unselected
+    `mc:Fallback` branches behave normally. Local handling is replaced when
+    #8848 lands.
   - **Accepted safe false negative (ignorable chart namespace, #8848):** Because
     `http://schemas.openxmlformats.org/drawingml/2006/chart` is not in the local
     `is_ignorable_understood` set, declaring `mc:Ignorable="c"` on a chart
