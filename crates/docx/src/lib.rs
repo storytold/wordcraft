@@ -6,6 +6,7 @@
 
 mod fit;
 mod model_bridge;
+mod text_wrap;
 
 pub use craft_docx::{
     DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
@@ -60,16 +61,44 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
         to_shared_model(&doc).ok()
     };
 
+    if is_encrypted(bytes) {
+        let decrypted = zeroize::Zeroizing::new(decrypt(bytes, opts.password)?);
+        let normalized = text_wrap::normalize_package_encrypted(&decrypted);
+        let shared_opts =
+            craft_docx::ReadOptions { password: None, chunks: opts.chunks.as_ref().map(|_| &bridge_importer as craft_docx::ChunkImporter) };
+        let package_bytes = normalized.as_deref().map_or(decrypted.as_slice(), Vec::as_slice);
+        let shared = craft_docx::read_with(package_bytes, &shared_opts)?;
+        return from_shared_model(shared);
+    }
+
+    let normalized = text_wrap::normalize_package(bytes);
     let shared_opts =
         craft_docx::ReadOptions { password: opts.password, chunks: opts.chunks.as_ref().map(|_| &bridge_importer as craft_docx::ChunkImporter) };
 
-    let shared = craft_docx::read_with(bytes, &shared_opts)?;
+    let shared = craft_docx::read_with(normalized.as_deref().unwrap_or(bytes), &shared_opts)?;
     from_shared_model(shared)
 }
 
 /// Read a Word XML file (`.xml`).
 pub fn read_xml(bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
-    let shared = craft_docx::read_xml(bytes)?;
+    read_xml_with_limits(bytes, MAX_XML_FILE, text_wrap::MAX_PART, craft_docx::sniff_xml)
+}
+
+fn read_xml_with_limits(
+    bytes: &[u8],
+    max_xml_file: usize,
+    max_flat_opc_input: u64,
+    sniff: impl FnOnce(&[u8]) -> craft_docx::XmlKind,
+) -> Result<wordcraft_doc::Document, DocxError> {
+    if bytes.len() > max_xml_file {
+        return craft_docx::read_xml(bytes).and_then(from_shared_model);
+    }
+    let normalized = if bytes.len() as u64 <= max_flat_opc_input && sniff(bytes) == craft_docx::XmlKind::FlatOpc {
+        text_wrap::normalize_flat_opc(bytes)
+    } else {
+        None
+    };
+    let shared = craft_docx::read_xml(normalized.as_deref().unwrap_or(bytes))?;
     from_shared_model(shared)
 }
 
@@ -152,4 +181,50 @@ pub fn embedded_fonts(doc: &wordcraft_doc::Document) -> Vec<EmbeddedFont> {
 pub struct Sources {
     pub sources: Vec<wordcraft_doc::Source>,
     pub style: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_xml_skips_sniffing_when_input_exceeds_size_limits() {
+        let flat = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+  <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">
+    <pkg:xmlData>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+      </Relationships>
+    </pkg:xmlData>
+  </pkg:part>
+  <pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">
+    <pkg:xmlData><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve"><w:p><w:r><w:t>Recovered</w:t></w:r></w:p></w:t></w:r></w:p></w:body></w:document></pkg:xmlData>
+  </pkg:part>
+</pkg:package>"#;
+
+        // Encode as UTF-16LE with BOM so sniff_xml would have to decode the whole buffer if called.
+        let mut utf16 = Vec::with_capacity(2 + flat.len() * 2);
+        utf16.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in flat.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        // Exceeding MAX_XML_FILE skips sniffing and delegates straight to the shared reader.
+        let doc_over_xml =
+            read_xml_with_limits(&utf16, utf16.len() - 1, text_wrap::MAX_PART, |_| panic!("sniff_xml must not run when input exceeds MAX_XML_FILE"))
+                .expect("delegates to shared reader");
+        assert_eq!(doc_over_xml.plain_text(wordcraft_doc::StoryRef::Body), "", "normalization was skipped");
+
+        // Exceeding the Flat OPC repair cap also skips sniffing before delegating.
+        let doc_over_part = read_xml_with_limits(&utf16, MAX_XML_FILE, (utf16.len() - 1) as u64, |_| {
+            panic!("sniff_xml must not run when input exceeds Flat OPC normalization cap")
+        })
+        .expect("delegates to shared reader");
+        assert_eq!(doc_over_part.plain_text(wordcraft_doc::StoryRef::Body), "", "normalization was skipped");
+
+        // Within limits, UTF-16 Flat OPC is sniffed and repaired.
+        let doc_ok = read_xml_with_limits(&utf16, utf16.len(), utf16.len() as u64, craft_docx::sniff_xml).expect("within limits");
+        assert_eq!(doc_ok.plain_text(wordcraft_doc::StoryRef::Body), "Recovered");
+    }
 }

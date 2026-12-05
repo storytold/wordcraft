@@ -433,7 +433,8 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
             }
             Some(_) => {
                 // A run of deletions and insertions: changed paragraphs pair up and are diffed
-                // word by word (or by character); the rest are deleted or inserted whole.
+                // word by word (or by character), compatible tables are diffed cell by cell, and
+                // the rest are deleted or inserted whole.
                 let run = ops.get(k..).unwrap_or_default().iter().take_while(|o| **o != Op::Same).count();
                 let dels = ops.get(k..k + run).unwrap_or_default().iter().filter(|o| **o == Op::Del).count();
                 let inss = run - dels;
@@ -441,6 +442,16 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
+                        (Some(Block::Table(ta)), Some(Block::Table(tb)))
+                            if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx, depth) =>
+                        {
+                            let before = ctx.changes;
+                            out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
+                            if ctx.changes == before {
+                                ctx.changes = ctx.changes.saturating_add(1);
+                            }
+                            continue;
+                        }
                         _ => {
                             if let Some(x) = a {
                                 out.push(Arc::new(mark_block(
@@ -1331,7 +1342,7 @@ fn diff_matched_table(
         if let Some(x) = b.or(a) {
             out.push(x.clone());
         }
-    } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
+    } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx, depth) {
         out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
     } else {
         if let Some(x) = a.or(b) {
@@ -1342,9 +1353,9 @@ fn diff_matched_table(
 }
 
 /// Whether two tables have compatible grid widths, content controls, row counts, cell counts,
-/// spans and vertical merges so their properties and cells can be diffed 1-to-1 without losing
-/// untrackable layout changes.
-fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table, ctx: &DiffCtx<'_>) -> bool {
+/// spans, vertical merges, and cell nested-table block topology so their properties and cells
+/// can be diffed 1-to-1 without losing untrackable layout changes or mis-pairing nested tables.
+fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::Table, ctx: &DiffCtx<'_>, depth: usize) -> bool {
     let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     (!track_fmt || a.grid == b.grid)
         && a.controls == b.controls
@@ -1354,11 +1365,30 @@ fn same_table_cells(a: &wordcraft_doc::table::Table, b: &wordcraft_doc::table::T
                 && ra.props.grid_before == rb.props.grid_before
                 && ra.props.grid_after == rb.props.grid_after
                 && ra.cells.len() == rb.cells.len()
-                && ra
-                    .cells
-                    .iter()
-                    .zip(&rb.cells)
-                    .all(|(ca, cb)| ca.controls == cb.controls && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
+                && ra.cells.iter().zip(&rb.cells).all(|(ca, cb)| {
+                    ca.controls == cb.controls
+                        && ca.span() == cb.span()
+                        && ca.props.vmerge == cb.props.vmerge
+                        && same_cell_blocks(&ca.blocks, &cb.blocks, ctx, depth)
+                })
+        })
+}
+
+/// Whether two cells have compatible block topology. Paragraph-only cells are always compatible;
+/// when either cell contains a nested table, both cells must align block-by-block in paragraph vs
+/// table positions and every paired nested table must itself be compatible within
+/// [`wordcraft_doc::table::MAX_TABLE_DEPTH`].
+fn same_cell_blocks(a: &[Arc<Block>], b: &[Arc<Block>], ctx: &DiffCtx<'_>, depth: usize) -> bool {
+    let a_has_tbl = a.iter().any(|x| x.as_table().is_some());
+    let b_has_tbl = b.iter().any(|x| x.as_table().is_some());
+    if !a_has_tbl && !b_has_tbl {
+        return true;
+    }
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(ba, bb)| match (&**ba, &**bb) {
+            (Block::Para(_), Block::Para(_)) => true,
+            (Block::Table(ta), Block::Table(tb)) => depth + 1 < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx, depth + 1),
+            _ => false,
         })
 }
 
@@ -1433,7 +1463,11 @@ fn diff_table(
             cb.props.fmt_change = None;
             cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props);
             if ca.blocks != cb.blocks {
-                cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);
+                cb.blocks = if ca.blocks.iter().any(|x| x.as_table().is_some()) {
+                    diff_cell_blocks_with_tables(doc, &ca.blocks, &cb.blocks, ctx, depth + 1)
+                } else {
+                    diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1)
+                };
                 if cb.blocks.is_empty() {
                     cb.blocks.push(para_block(Paragraph::new()));
                 }
@@ -1441,6 +1475,38 @@ fn diff_table(
         }
     }
     t
+}
+
+/// Diff cell blocks whose nested tables are pre-verified by [`same_cell_blocks`] to align 1-to-1
+/// at identical indices, diffing paragraph segments between tables via [`diff_blocks`] and
+/// pairing each nested table directly so LCS cannot split a nested table pair across paragraphs.
+fn diff_cell_blocks_with_tables(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
+    let mut out: Vec<Arc<Block>> = Vec::with_capacity(new.len());
+    let mut seg_start = 0usize;
+    for (idx, (ba, bb)) in old.iter().zip(new).enumerate() {
+        if let (Block::Table(ta), Block::Table(tb)) = (&**ba, &**bb) {
+            if seg_start < idx {
+                out.extend(diff_blocks(doc, old.get(seg_start..idx).unwrap_or_default(), new.get(seg_start..idx).unwrap_or_default(), ctx, depth));
+            }
+            if ta == tb {
+                out.push(bb.clone());
+            } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx, depth) {
+                let keys_differ = ctx.opts.key(&block_text(ba, depth)) != ctx.opts.key(&block_text(bb, depth));
+                let before = ctx.changes;
+                out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
+                if keys_differ && ctx.changes == before {
+                    ctx.changes = ctx.changes.saturating_add(1);
+                }
+            } else {
+                diff_matched_table(doc, (Some(ba), ta), (Some(bb), tb), ctx, depth, &mut out);
+            }
+            seg_start = idx + 1;
+        }
+    }
+    if seg_start < old.len() {
+        out.extend(diff_blocks(doc, old.get(seg_start..).unwrap_or_default(), new.get(seg_start..).unwrap_or_default(), ctx, depth));
+    }
+    out
 }
 
 /// Find or create the formatting revision entry for `author` and `date`.
