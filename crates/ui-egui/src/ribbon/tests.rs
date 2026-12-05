@@ -1656,4 +1656,8 @@ fn a_size_typed_in_the_font_size_box_formats_the_selection() {
     crate::test_harness::frames(&mut h, 3);
     let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
     assert_eq!(st.get("size").and_then(Value::as_f64), Some(15.0));
+    // #9233: Enter hands the keyboard to the document, so the wheel over the box no longer steps the size.
+    let ctx = h.ctx.clone();
+    let page = h.state().canvas.shown.canvas.expect("the page is shown");
+    assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter");
 }
