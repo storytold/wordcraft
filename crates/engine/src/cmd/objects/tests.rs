@@ -1,3 +1,4 @@
+use super::picture::DEFAULT_BORDER_WEIGHT;
 use super::*;
 use wordcraft_doc::picfx::PicFx;
 
@@ -563,6 +564,23 @@ fn picture_border_colour_keeps_the_weight_and_null_removes_the_border() {
     assert!(picture_border(&s).is_none(), "No Outline takes the border away");
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(picture_border(&s).map(|b| b.color), Some(Rgb(255, 0, 0)), "one undo step brings the border back");
+}
+
+/// #9231: the command invoked without params draws a border: command search and saved macros
+/// send it bare, and a picture without a border used to get one. Here that is the default
+/// weight in points, which is what this pull request's Weight list offers.
+#[test]
+fn picture_border_without_params_draws_the_default_border() {
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    assert!(picture_border(&s).is_none(), "the picture has no border");
+    s.run("picture.border", &json!({})).unwrap();
+    let border = picture_border(&s).expect("a bare invocation draws a border");
+    assert_eq!(border.color, Rgb::BLACK, "the default colour");
+    assert_eq!(border.weight, DEFAULT_BORDER_WEIGHT, "the default weight");
+    s.run("picture.border", &json!({"color": null})).unwrap();
+    assert!(picture_border(&s).is_none(), "a null colour still takes the border away");
 }
 
 /// #9231: a width pick keeps the picture's border colour, and the band is as thick in the
