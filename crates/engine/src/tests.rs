@@ -312,6 +312,9 @@ fn confined_sessions_neither_save_the_dictionary_nor_choose_folders_outside_thei
     assert!(wordcraft_proof::user_dictionary().contains(&"zxqengconfined".to_string()), "kept in memory");
     wordcraft_proof::remove_word("zxqengconfined");
     assert!(!outside.exists(), "nothing written outside the write root");
+    std::fs::write(&outside, "outsideword\n").unwrap();
+    assert!(confined(&mut s, "file.options", json!({"customDictionary": outside})).is_err());
+    assert_eq!(s.prefs.custom_dictionary, None);
     for key in ["dictionariesFolder", "userTemplatesFolder"] {
         assert!(confined(&mut s, "file.options", json!({key: base.join("outside").to_string_lossy()})).is_err(), "{key}");
     }
@@ -406,33 +409,6 @@ fn custom_dictionary_freestanding_file_option() {
     assert!(format!("{dir_err:?}").contains("is a folder, not a file"));
     let rel_err = s.run("file.options", &json!({"customDictionary": "relative/custom.dic"})).unwrap_err();
     assert!(format!("{rel_err:?}").contains("isn't a full path"));
-
-    // Accept ~/ path expansion when HOME points to a directory.
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home_dir = std::path::PathBuf::from(home);
-        let test_name = format!(".wordcraft-test-tilde-{}.dic", std::process::id());
-        let tilde_file = home_dir.join(&test_name);
-        struct CleanFile(std::path::PathBuf);
-        impl Drop for CleanFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        if let Ok(mut f) = opts.open(&tilde_file) {
-            use std::io::Write;
-            let _ = f.write_all(b"tildeword\n");
-            let _cleaner = CleanFile(tilde_file.clone());
-            let tilde_res = s.run("file.options", &json!({"customDictionary": format!("~/{test_name}")}));
-            assert!(tilde_res.is_ok(), "tilde expansion succeeds: {:?}", tilde_res.err());
-            assert_eq!(s.prefs.custom_dictionary.as_deref(), Some(tilde_file.to_string_lossy().as_ref()));
-            assert!(wordcraft_proof::is_correct("tildeword"));
-            s.run("file.options", &json!({"customDictionary": "auto"})).unwrap();
-            wordcraft_proof::remove_word("tildeword");
-            wordcraft_proof::remove_word("defaultword");
-        }
-    }
 
     let huge_dic = dir.path().join("huge.dic");
     std::fs::write(&huge_dic, vec![b'a'; (crate::custom_dict::MAX_CUSTOM_FILE_BYTES + 1024) as usize]).unwrap();

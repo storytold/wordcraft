@@ -345,7 +345,7 @@ fn folder_setting(key: &str, f: &str, local_only: bool) -> Result<Option<String>
 }
 
 /// A file setting (`customDictionary`): `auto` (or nothing) forgets it; otherwise an existing
-/// file, given as an absolute path or one starting with `~/`.
+/// file, given as an absolute path or one starting with `~/` (`~\` also works on Windows).
 fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
     let f = f.trim();
     if f.is_empty() || f.eq_ignore_ascii_case("auto") {
@@ -354,15 +354,7 @@ fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
     if f.chars().count() > MAX_FOLDER_CHARS || f.chars().any(char::is_control) {
         return Err(CmdError::Params(format!("`{key}` isn't a file path")));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
-    let path = if let Some(rest) = f.strip_prefix("~/") {
-        match home {
-            Some(h) => h.join(rest),
-            None => return Err(CmdError::Params(format!("`{key}`: cannot expand `~/` because HOME or USERPROFILE is not set"))),
-        }
-    } else {
-        std::path::PathBuf::from(f)
-    };
+    let path = expand_home(key, f, home_dir().as_deref())?;
     if !path.is_absolute() {
         return Err(CmdError::Params(format!("`{key}`: {f:?} isn't a full path")));
     }
