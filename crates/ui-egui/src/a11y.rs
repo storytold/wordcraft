@@ -248,8 +248,8 @@ impl<'a, 'o> Walk<'a, 'o> {
                     (ClKind::Text | ClKind::Space, None) => dp.text.get(cl.start..cl.end).unwrap_or(""),
                     (ClKind::Tab, None) => "\t",
                     (ClKind::LineBreak, None) => "\n",
-                    (ClKind::Object(_), None) => {
-                        if let Some(InlineObject::Image { alt, .. } | InlineObject::Graphic { alt, .. }) = dp.object_at(cl.start) {
+                    (ClKind::Object(index), None) => {
+                        if let Some(InlineObject::Image { alt, .. } | InlineObject::Graphic { alt, .. }) = dp.objects.get(index) {
                             flush(&mut cur, &mut pieces, &mut runs, false);
                             let rect = pictures.get(&(path.0.clone(), cl.start)).copied().or_else(|| {
                                 let (x0, x1) = (line.cl_left(k)?, line.cl_right(k)?);
@@ -445,6 +445,84 @@ mod tests {
                 s
             })
             .collect()
+    }
+
+    fn pictures_after_markers(markers: usize, pictures: usize) -> Document {
+        use wordcraft_doc::para::{OBJ, PAGE_BREAK, Run};
+
+        let mut doc = Document::new();
+        let mut para = wordcraft_doc::Paragraph::new();
+        para.text = format!("{}Before{PAGE_BREAK}{} Fin Γ", OBJ.to_string().repeat(markers), OBJ.to_string().repeat(pictures));
+        para.runs.push(Run { len: para.text.len(), props: Default::default() });
+        para.objects.extend((0..markers).map(|_| InlineObject::BookmarkStart { name: "padding".into() }));
+        for index in 0..pictures {
+            let alt = if index % 3 == 0 { String::new() } else { format!("Picture {index} Γ") };
+            para.objects.push(if index % 2 == 0 {
+                InlineObject::Image {
+                    media: "original".into(),
+                    w: 8.0,
+                    h: 8.0,
+                    alt,
+                    float: Default::default(),
+                    crop: Default::default(),
+                    fx: Default::default(),
+                    ole: None,
+                }
+            } else {
+                InlineObject::Graphic { w: 8.0, h: 8.0, alt, float: Default::default(), graphic: Arc::new(Default::default()) }
+            });
+        }
+        *doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap() = para;
+        doc
+    }
+
+    #[test]
+    fn picture_labels_follow_object_indices_past_offscreen_markers() {
+        let doc = pictures_after_markers(17, 8);
+        let end = doc.end_of(StoryRef::Body);
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+        app.run("caret.set", json!({"pos": end})).unwrap();
+        app.canvas.view.go_to(1);
+        assert_eq!(selection_offsets(&app), Some((6, 6)));
+
+        let fixture = shown(&Rc::new(RefCell::new(app)), None);
+        let tree = fixture.tree();
+        let images: Vec<_> = tree
+            .with_role(role(accesskit::Role::Paragraph))
+            .into_iter()
+            .flat_map(|paragraph| tree.children_of(paragraph))
+            .filter(|&key| tree.role_of(key) == Some(role(accesskit::Role::Image)))
+            .collect();
+        // The accessibility tree omits decorative images with empty alt text.
+        let labelled = [1, 2, 4, 5, 7];
+        assert_eq!(images.len(), labelled.len());
+        for (index, image) in labelled.into_iter().zip(images) {
+            let label = format!("Picture {index} Γ");
+            assert_eq!(tree.name_of(image), Some(label.as_str()));
+            assert!(tree.bounds_of(image).is_some());
+        }
+    }
+
+    #[test]
+    fn picture_lookup_does_not_rescan_the_offscreen_prefix() {
+        let steps = |markers| {
+            let doc = pictures_after_markers(markers, 32);
+            let layout = wordcraft_layout::layout(&doc, &mut wordcraft_layout::LayoutCache::new(), &Default::default());
+            assert_eq!(layout.pages.len(), 2);
+            let end = doc.end_of(StoryRef::Body);
+            let page = &layout.pages[1];
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(page.w, page.h));
+            let placed = PlacedPage::new(1, rect, 1.0, (0.0, page.h));
+            let describer = DocumentDescriber::new(Arc::new(doc), Arc::new(layout), (end.clone(), end));
+            let mut out = AccessBuilder::new();
+            let steps = wordcraft_doc::work::count(|| describer.describe(&[placed], &mut out));
+            assert!(out.len() >= 32 && describer.selection().is_some());
+            (steps, out.len())
+        };
+        let (short, short_nodes) = steps(0);
+        let (padded, padded_nodes) = steps(4096);
+        assert_eq!(short_nodes, padded_nodes);
+        assert!(padded < short + 4096, "{short} steps without padding, {padded} with padding");
     }
 
     /// The document's selection as the describer reports it for `app`'s whole layout: the character
